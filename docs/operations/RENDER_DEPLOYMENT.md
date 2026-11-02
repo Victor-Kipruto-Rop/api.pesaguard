@@ -25,7 +25,7 @@ The Blueprint provisions billable Render resources: a 1 CPU/2 GB API, a 1 CPU/2 
 
 The API's FastAPI application mounts the Flask dashboard and webhook gateway. Therefore, the Compose-only `dashboard_api` and `webhook_receiver` processes are represented by the single Render API service in this deployment shape; do not deploy duplicate public APIs unless a later scaling/isolation decision requires it.
 
-The Redpanda service uses a 1 CPU/2 GB plan and a 20 GB persistent disk. Its automatic deploy is disabled after initial creation to avoid restarting the stateful broker on every application release; manually deploy it when its Dockerfile or entrypoint changes. The API uses 1 CPU/2 GB; each background worker uses 0.5 CPU/512 MB. These are explicit staging starting sizes, not production capacity recommendations. Adjust them after measuring real staging load.
+The Redpanda service uses a 1 CPU/2 GB plan and a 20 GB persistent disk mounted at the broker data directory. Only data written under this mount persists; the disk is not shared with other services and cannot be accessed by build/pre-deploy commands or one-off jobs. Its automatic deploy is disabled after initial creation to avoid restarting the stateful broker on every application release; manually deploy it when its Dockerfile or entrypoint changes. The API uses 1 CPU/2 GB; each background worker uses 0.5 CPU/512 MB. These are explicit staging starting sizes, not production capacity recommendations. Adjust them after measuring real staging load.
 
 The following Compose services are deliberately not part of the initial Render application stack: Prometheus, Grafana, Alertmanager, Jaeger, and the OpenTelemetry Collector. Use managed observability (for example, Sentry and a hosted OTLP/Grafana backend) initially. The application already supports optional Sentry and OTLP configuration. Deploying the complete self-managed monitoring stack is a separate, costed operations change.
 
@@ -37,7 +37,7 @@ The following Compose services are deliberately not part of the initial Render a
 - Redpanda is a private service with no public listener; application services receive its internal host and port through `fromService`.
 - The local Windows Docker Desktop broker is not used by Render. Local addresses such as `localhost:19092` and Compose DNS names such as `redpanda:9092` must never be configured in Render.
 - The Redpanda disk is mounted at `/var/lib/redpanda/data`. Do not remove or replace it without a planned broker backup/recovery operation.
-- Redpanda is a single-node staging broker. It is not a high-availability production Kafka design.
+- Redpanda is a single-node staging broker. Its 20 GB disk is attached to that one private service instance; it cannot be scaled horizontally. Redeploys briefly interrupt the broker because Render must stop the disk-backed instance before starting its replacement. It is not a high-availability production Kafka design.
 
 ## One-time Render setup
 
