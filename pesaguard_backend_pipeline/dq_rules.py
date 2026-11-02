@@ -101,7 +101,7 @@ def _rule_currency_valid(raw: Dict[str, Any], normalized: Optional[Dict[str, Any
 
 def _rule_provider_valid(raw: Dict[str, Any], normalized: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[DataQualityFailure]]:
     value = _pick_string(raw, "Provider", "provider", "source", "provider_id")
-    if value and value.strip().lower() in {"mpesa", "safaricom", "daraja", "africas_talking"}:
+    if value and value.strip().lower() in {"mpesa", "safaricom", "daraja"}:
         return True, None
     return False, DataQualityFailure(
         rule=DataQualityRule("provider_valid", "validity", "Provider must be recognized", "provider in known set"),
