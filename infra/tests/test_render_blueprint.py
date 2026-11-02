@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parents[2]
 BLUEPRINT = ROOT / "render.yaml"
 
 
-def test_render_blueprint_is_staging_only_and_network_isolated():
+def test_render_blueprint_is_staging_only_and_has_explicit_resource_plans():
     data = yaml.safe_load(BLUEPRINT.read_text(encoding="utf-8"))
     assert data["version"] == "1"
     assert data["previews"]["generation"] == "off"
@@ -69,6 +69,12 @@ def test_render_blueprint_is_staging_only_and_network_isolated():
     assert databases[0]["name"] == "pesaguard-staging-postgres"
     assert databases[0]["postgresMajorVersion"] == "16"
     assert databases[0]["databaseName"] == "pesaguard_staging"
+    assert databases[0]["plan"] == "0.5c-1g"
+    assert "ipAllowList" not in databases[0]
+    assert names["pesaguard-staging-api"]["plan"] == "1c-2g"
+    assert names["pesaguard-staging-redpanda"]["plan"] == "1c-2g"
+    assert names["pesaguard-staging-redis"]["plan"] == "256mb"
+    assert names["pesaguard-staging-redpanda"]["autoDeployTrigger"] == "off"
 
     runtime_group = environment["envVarGroups"][0]
     runtime_values = {item["key"]: item for item in runtime_group["envVars"]}
