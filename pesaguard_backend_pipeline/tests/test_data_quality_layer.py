@@ -52,3 +52,23 @@ def test_invalid_data_is_quarantined_with_dimension_scores(tmp_path):
     assert decision["quality"]["status"] == DataQualityStatus.FAIL
     assert quarantine.rejection_context["dq_status"] == DataQualityStatus.FAIL
     assert quarantine.rejection_context["dimension_scores"]["validity"] == 0.0
+
+
+def test_data_quality_rejects_non_finite_monetary_values():
+    for amount in ("NaN", "Infinity", "-Infinity", float("inf"), float("-inf"), float("nan")):
+        result = run_data_quality(_payload(TransAmount=amount))
+        assert result.status == DataQualityStatus.FAIL, amount
+        failures = [failure for failure in result.failures if failure.rule.code == "amount_positive"]
+        assert failures, amount
+
+
+def test_data_quality_rejects_boolean_and_malformed_monetary_values():
+    for amount in (True, False, "not-a-number", None):
+        result = run_data_quality(_payload(TransAmount=amount))
+        assert result.status == DataQualityStatus.FAIL, repr(amount)
+        assert any(failure.rule.code == "amount_positive" for failure in result.failures)
+
+
+def test_data_quality_accepts_exact_decimal_string():
+    result = run_data_quality(_payload(TransAmount="90071992547409.93"))
+    assert result.status == DataQualityStatus.PASS
