@@ -39,7 +39,6 @@ from dq_rules import (
     _rule_provider_valid,
     _rule_reference_valid,
     _rule_schema_version_present,
-    _rule_tenant_exists,
     _rule_transaction_id_not_null,
 )
 from models import QuarantineRecord, TransactionProvenance
