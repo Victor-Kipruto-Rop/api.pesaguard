@@ -215,6 +215,7 @@ def persist_provenance(
         dq_consistency=row["dq_consistency"],
         dq_uniqueness=row["dq_uniqueness"],
         dq_failures=row["dq_failures"],
+        dq_dimension_status=result.dimension_status,
         lineage_snapshot=row.get("lineage_snapshot"),
         dq_checked_at=datetime.now(timezone.utc),
         normalized_payload_sha256=_sha256_json(row["normalized_snapshot"]),
@@ -270,6 +271,7 @@ def quarantine_record(
         rejection_context={
             "dq_status": row["dq_status"],
             "dimension_scores": result.dimension_scores,
+            "dimension_status": result.dimension_status,
             "failures": row["dq_failures"],
             "schema_version": row["schema_version"],
             "pipeline_version": row["pipeline_version"],
