@@ -50,6 +50,7 @@ def test_render_blueprint_is_staging_only_and_has_explicit_resource_plans():
     }
     for name in workers:
         assert names[name]["type"] == "worker"
+        assert names[name]["plan"] == "starter"
         assert names[name]["image"]["url"] == api["image"]["url"]
         assert names[name]["dockerCommand"]
 
