@@ -162,7 +162,23 @@ jobs:
               missing=1
             fi
           done
-          exit "$missing"
+          if [[ "$missing" -ne 0 ]]; then exit "$missing"; fi
+          if [[ "$DATABASE_URL" != *"/pesaguard_staging"* ]]; then
+            echo "::error title=Unsafe staging database::STAGING_DATABASE_URL must target the pesaguard_staging database"
+            exit 1
+          fi
+          if [[ "$DATABASE_URL" != *"sslmode=require"* ]]; then
+            echo "::error title=Unsafe staging database::STAGING_DATABASE_URL must require TLS with sslmode=require"
+            exit 1
+          fi
+          if [[ "$PROVIDER_ENCRYPTION_KEY" != "$PESAGUARD_PAYLOAD_ENCRYPTION_KEY" ]]; then
+            echo "::error title=Encryption key mismatch::PROVIDER_ENCRYPTION_KEY and PESAGUARD_PAYLOAD_ENCRYPTION_KEY must match"
+            exit 1
+          fi
+          if [[ "$HEALTH_URL" != https://*staging*"/health" ]]; then
+            echo "::error title=Unsafe staging health URL::STAGING_HEALTH_URL must be an HTTPS staging /health endpoint"
+            exit 1
+          fi
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
@@ -181,7 +197,7 @@ jobs:
           PESAGUARD_PAYLOAD_ENCRYPTION_KEY: ${{ secrets.PESAGUARD_PAYLOAD_ENCRYPTION_KEY }}
           PESAGUARD_ENVIRONMENT: staging
           PYTHONPATH: .
-        run: alembic upgrade head
+        run: python -m alembic upgrade head
       - name: Deploy the same scanned image digest to all staging application services
         id: deploy
         env:
