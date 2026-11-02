@@ -23,6 +23,9 @@ variables:
   JWT_SECRET_KEY: "ci-only-jwt-secret-with-at-least-32-bytes"
   DARAJA_SHARED_SECRET: "ci-only-daraja-shared-secret"
   PYTHON_DOTENV_DISABLED: "1"
+  POSTGRES_USER: "pesaguard"
+  POSTGRES_PASSWORD: "pesaguard"
+  POSTGRES_DB: "pesaguard_test"
 
 cache:
   key:
@@ -53,6 +56,7 @@ unit-tests:
     - name: redis:7-alpine
       alias: redis
   script:
+    - mkdir -p reports
     - pytest -v --tb=short --durations=10 --junitxml=reports/junit.xml
   artifacts:
     when: always
@@ -90,6 +94,22 @@ integration-services:
   script:
     - pip install alembic
     - alembic upgrade head
+    - |
+      python - <<'PY'
+      import time
+      from kafka import KafkaAdminClient
+      last_error = None
+      for _ in range(60):
+          try:
+              client = KafkaAdminClient(bootstrap_servers="redpanda:9092", request_timeout_ms=2000)
+              client.close()
+              break
+          except Exception as exc:
+              last_error = exc
+              time.sleep(2)
+      else:
+          raise SystemExit(f"Redpanda did not become ready: {last_error}")
+      PY
     - pytest -q pesaguard_backend_pipeline/tests/test_postgres_concurrency.py
     - pytest -q pesaguard_backend_pipeline/tests/test_security_event_instrumentation.py -k redis_rate_limit_state_is_shared_across_instances
     - pytest -q pesaguard_backend_pipeline/tests/test_kafka_lag_live.py
