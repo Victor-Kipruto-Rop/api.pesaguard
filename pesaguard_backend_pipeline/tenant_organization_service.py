@@ -16,6 +16,8 @@ from models import (
     TenantLimit,
     TenantUsage,
     UserAccount,
+    PlatformIdentity,
+    TenantRecord,
 )
 
 
@@ -41,6 +43,41 @@ class TenantOrganizationService:
         return slug or "organization"
 
     @staticmethod
+    def _require_tenant_id(value: Any) -> str:
+        tenant_id = str(value or "").strip()
+        if not tenant_id:
+            raise ValueError("Tenant ID is required")
+        return tenant_id
+
+    @staticmethod
+    def _tenant_is_active(session: Session, tenant_id: str) -> bool:
+        return session.query(TenantRecord.tenant_id).join(
+            PlatformIdentity,
+            TenantRecord.platform_id == PlatformIdentity.id,
+        ).filter(
+            TenantRecord.tenant_id == tenant_id,
+            TenantRecord.status == "active",
+            PlatformIdentity.status == "active",
+        ).first() is not None
+
+    @classmethod
+    def _require_active_tenant(cls, session: Session, tenant_id: Any) -> str:
+        normalized = cls._require_tenant_id(tenant_id)
+        if not cls._tenant_is_active(session, normalized):
+            raise ValueError("An active tenant on an active platform is required")
+        return normalized
+
+    @staticmethod
+    def _require_organization(session: Session, tenant_id: str, organization_id: str) -> Organization:
+        organization = session.query(Organization).filter_by(
+            id=str(organization_id or "").strip(),
+            tenant_id=tenant_id,
+        ).first()
+        if organization is None:
+            raise ValueError("Organization not found for tenant")
+        return organization
+
+    @staticmethod
     def _serialize(obj: Any) -> Dict[str, Any]:
         if obj is None:
             return {}
@@ -57,10 +94,10 @@ class TenantOrganizationService:
         owner_user_id: Optional[str] = None,
         settings: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        tenant_id = str(tenant_id or "default")
-        slug = self._slugify(name)
         session = self._session()
         try:
+            tenant_id = self._require_active_tenant(session, tenant_id)
+            slug = self._slugify(name)
             if owner_user_id is not None:
                 owner = session.query(UserAccount).filter_by(
                     id=str(owner_user_id),
@@ -100,9 +137,14 @@ class TenantOrganizationService:
             session.close()
 
     def get_organization_by_slug(self, tenant_id: str, slug: str) -> Optional[Dict[str, Any]]:
+        if not str(tenant_id or "").strip():
+            return None
         session = self._session()
         try:
-            record = session.query(Organization).filter_by(tenant_id=str(tenant_id or "default"), slug=self._slugify(slug)).first()
+            tenant_id = str(tenant_id).strip()
+            if not self._tenant_is_active(session, tenant_id):
+                return None
+            record = session.query(Organization).filter_by(tenant_id=tenant_id, slug=self._slugify(slug)).first()
             return None if record is None else self._serialize(record)
         finally:
             session.close()
@@ -110,10 +152,8 @@ class TenantOrganizationService:
     def create_team(self, organization_id: str, name: str, tenant_id: Optional[str] = None) -> Dict[str, Any]:
         session = self._session()
         try:
-            requested_tenant_id = str(tenant_id or "")
-            org_query = session.query(Organization).filter_by(id=organization_id)
-            if requested_tenant_id:
-                org_query = org_query.filter_by(tenant_id=requested_tenant_id)
+            requested_tenant_id = self._require_active_tenant(session, tenant_id)
+            org_query = session.query(Organization).filter_by(id=organization_id, tenant_id=requested_tenant_id)
             org = org_query.first()
             if org is None:
                 raise ValueError(f"Organization {organization_id} not found")
@@ -182,10 +222,11 @@ class TenantOrganizationService:
     ) -> Dict[str, Any]:
         session = self._session()
         try:
-            org = session.query(Organization).filter_by(id=organization_id, tenant_id=str(tenant_id or "default")).first()
+            tenant_id = self._require_active_tenant(session, tenant_id)
+            org = session.query(Organization).filter_by(id=organization_id, tenant_id=tenant_id).first()
             if org is None:
                 raise ValueError(f"Organization {organization_id} not found for tenant {tenant_id}")
-            user = session.query(UserAccount).filter_by(id=str(user_id), tenant_id=str(tenant_id or "default"), status="active").first()
+            user = session.query(UserAccount).filter_by(id=str(user_id), tenant_id=tenant_id, status="active").first()
             if user is None:
                 raise ValueError(f"User {user_id} not found for tenant {tenant_id}")
             if team_id:
@@ -216,9 +257,9 @@ class TenantOrganizationService:
             session.close()
 
     def upsert_tenant_configuration(self, tenant_id: str, config_patch: Dict[str, Any]) -> Dict[str, Any]:
-        tenant_id = str(tenant_id or "default")
         session = self._session()
         try:
+            tenant_id = self._require_active_tenant(session, tenant_id)
             config_row = session.query(TenantConfiguration).filter_by(tenant_id=tenant_id).first()
             if config_row is None:
                 config_row = TenantConfiguration(
@@ -244,6 +285,8 @@ class TenantOrganizationService:
     def set_limit(self, tenant_id: str, organization_id: str, metric_name: str, limit_value: float, period: str = "monthly") -> Dict[str, Any]:
         session = self._session()
         try:
+            tenant_id = self._require_active_tenant(session, tenant_id)
+            self._require_organization(session, tenant_id, organization_id)
             row = session.query(TenantLimit).filter_by(
                 tenant_id=str(tenant_id or "default"),
                 organization_id=str(organization_id),
@@ -272,6 +315,8 @@ class TenantOrganizationService:
     def record_usage(self, tenant_id: str, organization_id: str, metric_name: str, delta: float, period: str = "monthly") -> Dict[str, Any]:
         session = self._session()
         try:
+            tenant_id = self._require_active_tenant(session, tenant_id)
+            self._require_organization(session, tenant_id, organization_id)
             row = session.query(TenantUsage).filter_by(
                 tenant_id=str(tenant_id or "default"),
                 organization_id=str(organization_id),
@@ -301,6 +346,8 @@ class TenantOrganizationService:
     def check_limit(self, tenant_id: str, organization_id: str, metric_name: str, requested_value: float = 0.0, period: str = "monthly") -> bool:
         session = self._session()
         try:
+            tenant_id = self._require_active_tenant(session, tenant_id)
+            self._require_organization(session, tenant_id, organization_id)
             limit_row = session.query(TenantLimit).filter_by(
                 tenant_id=str(tenant_id or "default"),
                 organization_id=str(organization_id),
@@ -324,6 +371,8 @@ class TenantOrganizationService:
     def get_usage_summary(self, tenant_id: str, organization_id: str) -> Dict[str, Any]:
         session = self._session()
         try:
+            tenant_id = self._require_active_tenant(session, tenant_id)
+            self._require_organization(session, tenant_id, organization_id)
             config_row = session.query(TenantConfiguration).filter_by(tenant_id=str(tenant_id or "default")).first()
             usage_rows = session.query(TenantUsage).filter_by(
                 tenant_id=str(tenant_id or "default"),
