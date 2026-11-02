@@ -3,14 +3,39 @@ from __future__ import annotations
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from models import Base, UserAccount
+from models import Base, PlatformIdentity, TenantRecord, UserAccount
 from tenant_organization_service import TenantOrganizationService
 
 
 def _build_service():
     engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
     Base.metadata.create_all(engine)
-    return TenantOrganizationService(session_factory=sessionmaker(bind=engine, expire_on_commit=False))
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    with factory() as session:
+        session.add(PlatformIdentity(
+            id="platform-test",
+            name="Test Platform",
+            slug="test-platform",
+            status="active",
+        ))
+        session.add_all([
+            TenantRecord(
+                tenant_id="tenant-a",
+                platform_id="platform-test",
+                name="Tenant A",
+                slug="tenant-a",
+                status="active",
+            ),
+            TenantRecord(
+                tenant_id="tenant-b",
+                platform_id="platform-test",
+                name="Tenant B",
+                slug="tenant-b",
+                status="active",
+            ),
+        ])
+        session.commit()
+    return TenantOrganizationService(session_factory=factory)
 
 
 def test_organization_service_supports_tenant_scoped_orgs_and_teams():
@@ -102,3 +127,34 @@ def test_organization_owner_must_belong_to_the_same_tenant():
         assert str(error) == "Organization owner not found for tenant"
     else:
         raise AssertionError("cross-tenant organization owner was accepted")
+
+
+
+def test_organization_service_rejects_missing_or_inactive_tenant():
+    service = _build_service()
+    with pytest.raises(ValueError, match="Tenant ID is required"):
+        service.create_organization("No Tenant", tenant_id="")
+
+    with service._session() as session:
+        tenant = session.get(TenantRecord, "tenant-a")
+        tenant.status = "suspended"
+        session.commit()
+
+    with pytest.raises(ValueError, match="active tenant"):
+        service.create_organization("Suspended Tenant", tenant_id="tenant-a")
+
+
+def test_organization_service_rejects_cross_tenant_organization_limits():
+    service = _build_service()
+    org = service.create_organization("Tenant A Org", tenant_id="tenant-a")
+    with pytest.raises(ValueError, match="Organization not found for tenant"):
+        service.set_limit("tenant-b", org["id"], "api_requests", 10)
+
+
+def test_team_and_department_creation_require_explicit_tenant_scope():
+    service = _build_service()
+    org = service.create_organization("Scoped Org", tenant_id="tenant-a")
+    with pytest.raises(ValueError, match="Tenant ID is required"):
+        service.create_team(org["id"], "Unscoped Team")
+    with pytest.raises(ValueError, match="Tenant ID is required"):
+        service.create_department(org["id"], "Unscoped Department")
