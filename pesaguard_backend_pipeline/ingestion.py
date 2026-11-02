@@ -361,6 +361,7 @@ class IngestionService:
             envelope.payload,
             tenant_id=envelope.tenant_id,
             idempotency_key_override=envelope.idempotency_key,
+            provenance_required=envelope.provider == "mpesa",
         )
         return IngestionResult(result=result, envelope=envelope)
 
