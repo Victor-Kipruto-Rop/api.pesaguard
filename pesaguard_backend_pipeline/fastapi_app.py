@@ -22,11 +22,29 @@ except ImportError:  # pragma: no cover - package-only import environments
 
 
 app = FastAPI(
-    title="PesaGuard Control Plane",
+    title="PesaGuard API",
+    summary="M-Pesa transaction ingestion, reconciliation and operational control plane.",
+    description=(
+        "PesaGuard provides tenant-aware financial transaction ingestion, "
+        "reconciliation, operational monitoring and M-Pesa Daraja integration. "
+        "The interactive OpenAPI schema documents routes registered directly "
+        "on the FastAPI control plane. Legacy Flask applications are mounted "
+        "under this ASGI application and are not automatically included in "
+        "the generated OpenAPI schema; consult the repository API reference "
+        "and the route inventory for those operations. Never place live "
+        "credentials or real financial data in documentation examples."
+    ),
     version=os.getenv("PESAGUARD_RELEASE", "1"),
-    docs_url=None,
-    redoc_url=None,
-    openapi_url=None,
+    docs_url="/docs",
+    redoc_url="/redoc",
+    openapi_url="/openapi.json",
+    openapi_tags=[
+        {
+            "name": "System",
+            "description": "Service metadata, liveness and dependency readiness probes.",
+        }
+    ],
+    contact={"name": "PesaGuard API Support", "url": "https://pesaguard.co.ke"},
 )
 
 # Instrument the production ASGI entry point, not only the legacy Flask webhook.
@@ -40,7 +58,12 @@ def root_head() -> Response:
     return Response(status_code=200, headers={"Cache-Control": "no-store"})
 
 
-@app.get("/")
+@app.get(
+    "/",
+    tags=["System"],
+    summary="API service information",
+    description="Returns the service identity and links to its operational probes.",
+)
 def root() -> Dict[str, str]:
     """Return service information at the public API base URL."""
     return {
@@ -49,10 +72,21 @@ def root() -> Dict[str, str]:
         "message": "The API process is running. Dependency readiness is reported by /health.",
         "health": "/health",
         "liveness": "/livez",
+        "documentation": "/docs",
+        "openapi": "/openapi.json",
     }
 
 
-@app.get("/livez")
+@app.get(
+    "/livez",
+    tags=["System"],
+    summary="Liveness probe",
+    description=(
+        "Confirms that the API process is running. This probe intentionally "
+        "does not check PostgreSQL, Redis, Kafka/Redpanda or Daraja."
+    ),
+    responses={200: {"description": "The API process is alive."}},
+)
 def livez() -> Dict[str, str]:
     """Liveness probe: the process is up and serving. Checks no dependencies.
 
@@ -62,11 +96,25 @@ def livez() -> Dict[str, str]:
     return {"status": "alive"}
 
 
-@app.get("/health")
+@app.get(
+    "/health",
+    tags=["System"],
+    summary="Dependency readiness probe",
+    description=(
+        "Checks PostgreSQL, Redis, Kafka/Redpanda and Safaricom Daraja "
+        "connectivity. The response intentionally exposes only each "
+        "dependency's status, not connection strings, hostnames or error "
+        "details. HTTP 200 means ready; HTTP 503 means degraded or not ready."
+    ),
+    responses={
+        200: {"description": "All required dependencies are healthy."},
+        503: {"description": "A required dependency is unavailable or degraded."},
+    },
+)
 def health() -> JSONResponse:
-    """Expose sanitized dependency states and signal database failures to probes."""
+    """Expose sanitized dependency states and signal non-ready states to probes."""
     payload = sanitize_health_payload(build_health_payload())
-    return JSONResponse(payload, status_code=503 if payload.get("status") == "failed" else 200)
+    return JSONResponse(payload, status_code=200 if payload.get("status") == "ok" else 503)
 
 
 class _RestoreMountPrefix:
