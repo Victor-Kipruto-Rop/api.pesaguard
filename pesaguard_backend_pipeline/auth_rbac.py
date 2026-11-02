@@ -265,6 +265,35 @@ def _account_is_active_and_current(user_id: str, tenant_id: str, authorization_v
     _ensure_revocation_store_ready()
     session = _RevocationSession()
     try:
+        if runtime_environment() in {"production", "staging"}:
+            # A valid user account is not sufficient if its tenant or parent
+            # platform has been suspended. Join the canonical IAM registry
+            # in the same authoritative database read used for account status.
+            row = session.execute(
+                text(
+                    """
+                    SELECT account.status, account.authorization_version,
+                           tenant.status, platform.status
+                    FROM user_accounts AS account
+                    JOIN iam_tenants AS tenant
+                      ON tenant.tenant_id = account.tenant_id
+                    JOIN iam_platforms AS platform
+                      ON platform.id = tenant.platform_id
+                    WHERE account.id = :user_id
+                      AND account.tenant_id = :tenant_id
+                    """
+                ),
+                {"user_id": user_id, "tenant_id": tenant_id},
+            ).first()
+            if row is None:
+                return False
+            return (
+                row[0] == "active"
+                and int(row[1]) == authorization_version
+                and row[2] == "active"
+                and row[3] == "active"
+            )
+
         row = session.execute(
             text("SELECT status, authorization_version FROM user_accounts WHERE id = :user_id AND tenant_id = :tenant_id"),
             {"user_id": user_id, "tenant_id": tenant_id},
