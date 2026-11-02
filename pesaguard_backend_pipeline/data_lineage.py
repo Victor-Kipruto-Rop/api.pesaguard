@@ -4,7 +4,29 @@ import hashlib
 import json
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, Iterable, List, Optional, Mapping, Tuple
+from types import MappingProxyType
+import copy
+
+def _freeze(value):
+    if isinstance(value, dict):
+        return MappingProxyType({key: _freeze(item) for key, item in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze(item) for item in value)
+    if isinstance(value, set):
+        return frozenset(_freeze(item) for item in value)
+    return copy.deepcopy(value)
+
+
+def _thaw(value):
+    if isinstance(value, Mapping):
+        return {key: _thaw(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_thaw(item) for item in value]
+    if isinstance(value, (set, frozenset)):
+        return sorted(_thaw(item) for item in value)
+    return copy.deepcopy(value)
+
 
 LINEAGE_STAGES = [
     "provider",
@@ -31,7 +53,11 @@ class LineageEntry:
     action: str
     schema_version: Optional[str] = None
     occurred_at: str = field(default_factory=lambda: _iso_now())
-    metadata: Optional[Dict[str, object]] = None
+    metadata: Optional[Mapping[str, object]] = None
+
+    def __post_init__(self):
+        if self.metadata is not None:
+            object.__setattr__(self, 'metadata', _freeze(dict(self.metadata)))
 
     def to_dict(self) -> Dict[str, object]:
         payload: Dict[str, object] = {
@@ -43,7 +69,7 @@ class LineageEntry:
         if self.schema_version:
             payload["schema_version"] = self.schema_version
         if self.metadata:
-            payload["metadata"] = self.metadata
+            payload["metadata"] = _thaw(self.metadata)
         return payload
 
 
@@ -65,8 +91,11 @@ class DataLineage:
     event_id: str
     transaction_id: str
     provider_id: str
-    entries: List[LineageEntry] = field(default_factory=list)
+    entries: Tuple[LineageEntry, ...] = field(default_factory=tuple)
     final_decision: Optional[str] = None
+
+    def __post_init__(self):
+        object.__setattr__(self, 'entries', tuple(self.entries))
 
     def add(self, entry: LineageEntry) -> DataLineage:
         """Return a new lineage with an appended stage entry (immutable)."""
@@ -76,7 +105,7 @@ class DataLineage:
             event_id=self.event_id,
             transaction_id=self.transaction_id,
             provider_id=self.provider_id,
-            entries=[*self.entries, entry],
+            entries=(*self.entries, entry),
             final_decision=self.final_decision,
         )
 
@@ -87,7 +116,7 @@ class DataLineage:
             event_id=self.event_id,
             transaction_id=self.transaction_id,
             provider_id=self.provider_id,
-            entries=list(self.entries),
+            entries=tuple(self.entries),
             final_decision=final_decision,
         )
 
@@ -102,7 +131,7 @@ class DataLineage:
             "stages": [entry.to_dict() for entry in self.entries],
         }
 
-    def snapshot(self, stage: str, service: str, action: str, schema_version: Optional[str] = None, metadata: Optional[Dict[str, object]] = None) -> DataLineage:
+    def snapshot(self, stage: str, service: str, action: str, schema_version: Optional[str] = None, metadata: Optional[Mapping[str, object]] = None) -> DataLineage:
         entry = LineageEntry(stage=stage, service=service, action=action, schema_version=schema_version, metadata=metadata)
         return self.add(entry)
 

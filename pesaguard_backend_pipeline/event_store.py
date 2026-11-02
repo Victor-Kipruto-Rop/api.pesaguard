@@ -124,8 +124,8 @@ class ProcessResult(str, Enum):
     """Outcome of attempting to record a provider transaction.
 
     STORED is a new durable transaction; DUPLICATE is an identical replay;
-    CONFLICT is the same scoped provider identity with conflicting facts and a
-    durable quarantine event; ERROR is a persistence/validation failure.
+    QUARANTINED is a durable data-quality rejection without transaction acceptance;
+    CONFLICT is a replay with conflicting canonical facts; ERROR is a persistence failure.
     Webhook handlers acknowledge durable conflicts to avoid retry storms, while
     authenticated API callers receive a conflict response.
     """
@@ -133,6 +133,7 @@ class ProcessResult(str, Enum):
     STORED = "stored"        # new transaction, successfully recorded
     DUPLICATE = "duplicate"  # already processed before â€” safe no-op
     CONFLICT = "conflict"    # same provider identity with conflicting facts; quarantined
+    QUARANTINED = "quarantined"  # durable DQ rejection; no transaction row was accepted
     ERROR = "error"          # genuine failure â€” caller should signal retry
 
 
@@ -356,6 +357,7 @@ class EventStore:
         source_ip: Optional[str] = None,
         signature_verified: bool = False,
         idempotency_key_override: Optional[str] = None,
+        provenance_required: bool = False,
     ) -> ProcessResult:
         """Atomically record that a webhook callback has been processed.
 
@@ -468,6 +470,55 @@ class EventStore:
                         tenant_id, trans_id,
                     )
                     return ProcessResult.ERROR
+
+                if provenance_required:
+                    try:
+                        from provenance import DataProvenance, ProvenanceError
+
+                        original_payload = payload.get("raw_payload")
+                        provenance_payload = (
+                            dict(original_payload) if isinstance(original_payload, dict) else dict(payload)
+                        )
+                        if isinstance(original_payload, dict) and "tenant_id" in original_payload:
+                            provenance_payload["TenantID"] = original_payload["tenant_id"]
+                        provenance_payload["tenant_id"] = tenant_id
+                        provenance_payload["provider"] = provider
+                        provenance_payload["schema_version"] = str(
+                            payload.get("schema_version") or os.getenv("DATA_SCHEMA_VERSION", "1.0")
+                        )
+                        provenance_payload["event_id"] = idempotency_key
+                        decision = DataProvenance().process(
+                            provenance_payload,
+                            session,
+                            quarantine_on_failure=True,
+                            trusted_tenant_id=tenant_id,
+                        )
+                        if decision.get("decision") != "accepted":
+                            session.commit()
+                            logger.warning(
+                                "Inbound transaction quarantined by provenance gate",
+                                extra={
+                                    "tenant_id": tenant_id,
+                                    "trans_id": trans_id,
+                                    "dq_status": (decision.get("quality") or {}).get("status"),
+                                },
+                            )
+                            return ProcessResult.QUARANTINED
+                    except ProvenanceError:
+                        session.rollback()
+                        logger.exception(
+                            "Provenance rejected untrusted tenant evidence for trans_id=%s",
+                            trans_id,
+                        )
+                        return ProcessResult.ERROR
+                    except Exception:
+                        session.rollback()
+                        logger.exception(
+                            "Provenance gate failed; transaction was not accepted for trans_id=%s",
+                            trans_id,
+                        )
+                        return ProcessResult.ERROR
+
                 pt_record = ProcessedTransaction(
                     id=f"pt_{uuid.uuid4().hex[:12]}",
                     daraja_trans_id=trans_id,

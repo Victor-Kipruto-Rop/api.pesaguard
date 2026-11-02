@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Any, Dict, Tuple
+from decimal import Decimal, InvalidOperation
+from typing import Any, Dict, Optional, Tuple
 
 try:
     from rapidfuzz.distance import Levenshtein
@@ -9,11 +10,15 @@ except Exception:  # pragma: no cover - optional dependency
     Levenshtein = None
 
 
-def _to_float(value: Any) -> float:
+def _to_decimal(value: Any) -> Optional[Decimal]:
+    """Parse a finite monetary amount without binary floating-point conversion."""
+    if value is None or isinstance(value, bool):
+        return None
     try:
-        return float(value)
-    except (TypeError, ValueError):
-        return 0.0
+        amount = Decimal(str(value).strip())
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+    return amount if amount.is_finite() and amount > 0 else None
 
 
 def _norm_text(value: Any) -> str:
@@ -58,16 +63,28 @@ def _similarity(left: str, right: str) -> float:
 
 
 def score_match(event: Dict[str, Any], record: Dict[str, Any]) -> Tuple[float, Dict[str, Any]]:
+    """Return an explainable ranking score; this is not a match probability.
+
+    Amount evidence is calculated with Decimal. Invalid, boolean, missing, or
+    non-finite amounts contribute no positive amount evidence and are exposed
+    in the reason payload so callers can route the candidate for review.
+    """
     event_ref = _norm_text(event.get("BillRefNumber") or event.get("reference") or event.get("TransID") or event.get("trans_id"))
     record_ref = _norm_text(record.get("internal_ref") or record.get("reference") or record.get("trans_id"))
 
     ref_exact = 1.0 if event_ref and record_ref and event_ref == record_ref else 0.0
     ref_similarity = _similarity(event_ref, record_ref)
 
-    event_amount = _to_float(event.get("TransAmount") or event.get("amount"))
-    record_amount = _to_float(record.get("amount"))
-    max_amount = max(abs(event_amount), abs(record_amount), 1.0)
-    amount_diff_normalized = max(0.0, 1.0 - (abs(event_amount - record_amount) / max_amount))
+    event_amount = _to_decimal(event.get("TransAmount") if "TransAmount" in event else event.get("amount"))
+    record_amount = _to_decimal(record.get("amount"))
+    amount_valid = event_amount is not None and record_amount is not None
+    if amount_valid:
+        max_amount = max(abs(event_amount), abs(record_amount), Decimal("1"))
+        amount_diff_normalized = float(
+            max(Decimal("0"), Decimal("1") - (abs(event_amount - record_amount) / max_amount))
+        )
+    else:
+        amount_diff_normalized = 0.0
 
     event_time = _parse_time(event.get("TransTime") or event.get("trans_time") or event.get("timestamp"))
     record_time = _parse_time(record.get("timestamp") or record.get("synced_at") or record.get("created_at"))
@@ -105,6 +122,8 @@ def score_match(event: Dict[str, Any], record: Dict[str, Any]) -> Tuple[float, D
 
     matched_features = [name for name, value in components.items() if value > 0]
     anomaly_features = [name for name, value in components.items() if value == 0]
+    if not amount_valid and "amount_invalid_or_missing" not in anomaly_features:
+        anomaly_features.append("amount_invalid_or_missing")
 
     reasons = {
         "components": components,
@@ -112,5 +131,12 @@ def score_match(event: Dict[str, Any], record: Dict[str, Any]) -> Tuple[float, D
         "time_delta_seconds": time_delta_seconds,
         "matched_features": matched_features,
         "anomaly_features": anomaly_features,
+        "amount_evidence": {
+            "valid": amount_valid,
+            "event_amount": str(event_amount) if event_amount is not None else None,
+            "record_amount": str(record_amount) if record_amount is not None else None,
+            "exact": bool(amount_valid and event_amount == record_amount),
+        },
+        "score_is_probability": False,
     }
     return score, reasons

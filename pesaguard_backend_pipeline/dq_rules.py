@@ -8,6 +8,7 @@ validator wrappers used by tests or processors.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, Optional, Tuple
 
 from data_quality import DataQualityFailure, DataQualityRule
@@ -24,14 +25,25 @@ def _pick_string(payload: Dict[str, Any], *keys: str) -> Optional[str]:
     return None
 
 
+def _try_amount(payload: Dict[str, Any], *keys: str) -> Optional[Decimal]:
+    """Parse a monetary value without binary floating-point conversion.
 
-def _try_amount(payload: Dict[str, Any], *keys: str) -> Optional[float]:
+    Non-finite values (NaN and +/-Infinity), booleans, missing values and
+    malformed strings are rejected. Decimal(str(value)) preserves the
+    caller's decimal representation when values arrive as JSON numbers or
+    strings; financial API boundaries should still prefer strings.
+    """
     for key in keys:
-        if key in payload:
-            try:
-                return float(payload[key])
-            except (TypeError, ValueError):
-                return None
+        if key not in payload:
+            continue
+        raw_value = payload[key]
+        if raw_value is None or isinstance(raw_value, bool):
+            return None
+        try:
+            amount = Decimal(str(raw_value).strip())
+        except (InvalidOperation, TypeError, ValueError):
+            return None
+        return amount if amount.is_finite() else None
     return None
 
 
@@ -46,6 +58,7 @@ def _parse_timestamp(value: str) -> Optional[datetime]:
         except ValueError:
             continue
     return None
+
 
 def _rule_transaction_id_not_null(raw: Dict[str, Any], normalized: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[DataQualityFailure]]:
     value = _pick_string(raw, "TransactionID", "TransID", "transaction_id", "trans_id")
@@ -62,9 +75,9 @@ def _rule_amount_positive(raw: Dict[str, Any], normalized: Optional[Dict[str, An
     value = _try_amount(raw, "TransAmount", "amount", "TransTotal")
     if value is None:
         return False, DataQualityFailure(
-            rule=DataQualityRule("amount_positive", "validity", "Transaction amount must be greater than zero", "amount > 0"),
+            rule=DataQualityRule("amount_positive", "validity", "Transaction amount must be a finite number greater than zero", "is_finite(amount) AND amount > 0"),
             value=None,
-            reason="amount is missing or not numeric",
+            reason="amount is missing, malformed, boolean, NaN, or infinite",
         )
     if value > 0:
         return True, None
@@ -88,7 +101,7 @@ def _rule_currency_valid(raw: Dict[str, Any], normalized: Optional[Dict[str, Any
 
 def _rule_provider_valid(raw: Dict[str, Any], normalized: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[DataQualityFailure]]:
     value = _pick_string(raw, "Provider", "provider", "source", "provider_id")
-    if value and value.strip().lower() in {"mpesa", "safaricom", "daraja", "africas_talking"}:
+    if value and value.strip().lower() in {"mpesa", "safaricom", "daraja"}:
         return True, None
     return False, DataQualityFailure(
         rule=DataQualityRule("provider_valid", "validity", "Provider must be recognized", "provider in known set"),
@@ -108,14 +121,14 @@ def _rule_reference_valid(raw: Dict[str, Any], normalized: Optional[Dict[str, An
     )
 
 
-def _rule_tenant_exists(raw: Dict[str, Any], normalized: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[DataQualityFailure]]:
+def _rule_tenant_context_present(raw: Dict[str, Any], normalized: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[DataQualityFailure]]:
     value = _pick_string(raw, "tenant_id", "TenantID", "ClientID", "client_id")
     if value and value.strip():
         return True, None
     return False, DataQualityFailure(
-        rule=DataQualityRule("tenant_exists", "consistency", "Tenant must exist in the system", "tenant exists"),
+        rule=DataQualityRule("tenant_context_present", "consistency", "Trusted tenant context must be supplied by server-side integration routing", "trusted tenant context present"),
         value=value,
-        reason="tenant identifier is missing or empty",
+        reason="trusted tenant context is missing or empty",
     )
 
 
@@ -128,4 +141,3 @@ def _rule_schema_version_present(raw: Dict[str, Any], normalized: Optional[Dict[
         value=value,
         reason="schema version is missing or empty",
     )
-

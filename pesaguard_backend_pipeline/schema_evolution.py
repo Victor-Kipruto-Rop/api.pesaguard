@@ -45,11 +45,10 @@ def assess_schema_compatibility(current_version: str, incoming_version: str) -> 
     This is a conservative placeholder contract. Real deployments should extend
     it with explicit version-to-version migration rules.
     """
-    if current_version == incoming_version:
-        return _COMPATIBLE, "same version"
-    if incoming_version in ("1.0", "1.1") and current_version.startswith("1."):
-        return _MIGRATION_REQUIRED, "minor schema change may require normalization"
-    return _INCOMPATIBLE, "unsupported schema version"
+    supported = {item.strip() for item in current_version.split(",") if item.strip()}
+    if incoming_version in supported:
+        return _COMPATIBLE, "explicitly supported schema version"
+    return _INCOMPATIBLE, "schema version is not in the configured supported-version registry"
 
 
 def _pick(source: Dict[str, Any], *keys: str) -> Optional[str]:
