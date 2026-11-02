@@ -2,7 +2,7 @@
 
 ## GitHub Actions billing restriction
 
-The GitHub Actions job pages observed on 2026-11-02 report that jobs were not started because the linked account is locked due to a billing issue. This is an account/runner availability blocker, not a test assertion failure. Restore Actions billing to use the existing GitHub workflows, or mirror the repository to GitLab and run the pipeline defined in `.gitlab-ci.yml`.
+The GitHub Actions job pages observed on 2026-11-02 for the unit-test, PostgreSQL/Redis/Redpanda integration, Docker build, dependency audit, secret scan, Python scan, frontend scan and Sourcery jobs all show: `The job was not started because your account is locked due to a billing issue.` These are runner/account provisioning failures, not test assertion failures. Restore Actions billing to use the existing GitHub workflows, or mirror the repository to GitLab and run the pipeline defined in `.gitlab-ci.yml`.
 
 ## GitLab CI
 
