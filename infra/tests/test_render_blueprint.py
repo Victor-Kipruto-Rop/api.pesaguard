@@ -92,7 +92,7 @@ def test_render_blueprint_uses_internal_references_for_runtime_dependencies():
     assert api_env["DATABASE_URL"]["fromDatabase"]["name"] == "pesaguard-staging-postgres"
     assert api_env["REDIS_URL"]["fromService"]["name"] == "pesaguard-staging-redis"
     assert api_env["KAFKA_BOOTSTRAP_SERVERS"]["fromService"]["name"] == "pesaguard-staging-redpanda"
-    assert api_env["PESAGUARD_API_URL"]["sync"] is False
+    assert api_env["PESAGUARD_API_URL"]["fromService"]["envVarKey"] == "RENDER_EXTERNAL_URL"
 
     for name, service in services.items():
         if service["type"] != "worker":
