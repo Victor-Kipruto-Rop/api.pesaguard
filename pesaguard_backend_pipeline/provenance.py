@@ -51,6 +51,11 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_SCHEMA_VERSION = os.getenv("DATA_SCHEMA_VERSION", "1.0")
 DEFAULT_PIPELINE_VERSION = os.getenv("DATA_PIPELINE_VERSION", "1.0")
+SUPPORTED_SCHEMA_VERSIONS = frozenset(
+    item.strip()
+    for item in os.getenv("DATA_SUPPORTED_SCHEMA_VERSIONS", DEFAULT_SCHEMA_VERSION).split(",")
+    if item.strip()
+)
 DATETIME_FACTORY = datetime.now
 
 
@@ -318,7 +323,13 @@ class DataProvenance:
             tenant_id=tenant_id,
             provider_id=_provider_from_payload(raw) or "mpesa",
         )
-        return run_data_quality(effective_raw, lineage=lineage)
+        effective_raw.setdefault(SCHEMA_VERSION_KEY, self.schema_version)
+        return run_data_quality(
+            effective_raw,
+            lineage=lineage,
+            schema_version=self.schema_version,
+            pipeline_version=self.pipeline_version,
+        )
 
     def process(
         self,
@@ -349,15 +360,19 @@ class DataProvenance:
                 "provider_id": quality.provider_id,
                 "quality": quality.to_dict(),
             }
-        schema_compat = assess_schema_compatibility(effective_raw, self.schema_version)
-        if schema_compat == "incompatible":
+        incoming_schema_version = schema_version_from_payload(effective_raw) or self.schema_version
+        schema_compat, schema_note = assess_schema_compatibility(
+            ",".join(sorted(SUPPORTED_SCHEMA_VERSIONS)),
+            incoming_schema_version,
+        )
+        if schema_compat != "compatible":
             quarantine_record(
                 session,
                 quality,
                 effective_raw,
                 schema_version=self.schema_version,
                 pipeline_version=self.pipeline_version,
-                quarantine_reason="schema_incompatible",
+                quarantine_reason=f"schema_incompatible: {schema_note}",
             )
             return {
                 "decision": "quarantined",
