@@ -90,13 +90,20 @@ jobs:
             sleep 5
           done
           test "$migration_ok" = true
-          for service in postgres redis redpanda webhook_receiver dashboard_api reconciliation_job workflow_scheduler rq_worker communications_worker; do
+          for service in postgres redis redpanda webhook_receiver dashboard_api reconciliation_job workflow_scheduler rq_worker communications_worker prometheus grafana alertmanager jaeger otel_collector; do
             "${compose[@]}" ps --all --format json | jq -e --arg s "$service" 'select(.Service==$s and .State=="running" and (.Health=="healthy" or .Health==""))' >/dev/null
           done
       - name: Verify API and webhook liveness
         run: |
           curl --fail --retry 20 --retry-delay 3 http://127.0.0.1:5001/livez
           curl --fail --retry 20 --retry-delay 3 http://127.0.0.1:5000/livez
+      - name: Verify monitoring service endpoints
+        run: |
+          curl --fail --retry 20 --retry-delay 3 http://127.0.0.1:9090/-/healthy
+          curl --fail --retry 20 --retry-delay 3 http://127.0.0.1:3000/api/health
+          curl --fail --retry 20 --retry-delay 3 http://127.0.0.1:9093/-/healthy
+          curl --fail --retry 20 --retry-delay 3 http://127.0.0.1:16686/
+          curl --fail --retry 20 --retry-delay 3 http://127.0.0.1:8888/metrics
       - name: Verify database, Redis and Kafka readiness
         run: |
           python - <<'PY'
