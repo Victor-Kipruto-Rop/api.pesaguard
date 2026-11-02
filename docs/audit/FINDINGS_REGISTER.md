@@ -24,7 +24,7 @@ Statuses: `OPEN`, `IN_PROGRESS`, `FIXED_UNVERIFIED`, `VERIFIED`, `BLOCKED`, `ACC
 | PG-015 | Medium | Active product documentation and adapter scope must consistently describe M-Pesa Daraja only. | 6 | OPEN |
 | PG-016 | High | Reconciliation certification requires an approved ground-truth dataset and recorded finance sign-off. | 4, 9 | OPEN |
 | PG-017 | High | Backup restoration, disaster recovery, stress, spike and soak claims need executable evidence. | 8, 9 | OPEN |
-| PG-018 | High | Secrets lifecycle, scanning and rotation procedures require documented ownership and verifiable controls. | 1, 8 | OPEN |
+| PG-018 | High | Secrets lifecycle, scanning and rotation procedures require documented ownership and verifiable controls. | 1, 8 | OPEN |\n| PG-019 | High | The existing production certification document contains claims that do not match the inspected main source and needs a revision-specific re-run. | 0, 9 | OPEN |
 
 ## Change log
 
