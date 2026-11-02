@@ -152,3 +152,12 @@ def test_unsupported_schema_version_is_quarantined_as_quality_failure(tmp_path):
     )
     assert quarantine.rejection_context["dq_status"] == DataQualityStatus.FAIL
     assert quarantine.failure_rule == "schema_compatibility"
+
+
+
+def test_measured_dimensions_come_from_the_executed_rule_set():
+    result = run_data_quality(_payload())
+    assert result.measured_dimensions == frozenset({"completeness", "validity", "consistency"})
+    assert result.dimension_status["accuracy"] == "not_measured"
+    assert result.dimension_status["timeliness"] == "not_measured"
+    assert result.dimension_status["uniqueness"] == "not_measured"
