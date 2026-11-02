@@ -15,6 +15,7 @@ from models import (
     IAMRole,
     IAMRoleBinding,
     OIDCProvider,
+    PlatformIdentity,
     ServiceIdentity,
     UserAccount,
 )
@@ -410,3 +411,30 @@ def test_resource_scoped_role_is_enforced_on_service_identity_route(client, iam_
         json={"status": "suspended"},
     )
     assert denied.status_code == 403
+
+
+
+def test_tenant_cannot_be_created_under_suspended_platform(client, iam_token):
+    with SessionLocal() as session:
+        session.add(PlatformIdentity(
+            id="platform-suspended-test",
+            name="Suspended Platform",
+            slug="suspended-platform-test",
+            status="suspended",
+        ))
+        session.commit()
+
+    response = client.post(
+        "/api/v1/iam/tenants",
+        headers={"Authorization": f"Bearer {iam_token}"},
+        json={
+            "platform_id": "platform-suspended-test",
+            "name": "Blocked Tenant",
+            "slug": "blocked-tenant-test",
+            "tenant_id": "blocked-tenant-test",
+        },
+    )
+    assert response.status_code == 409, response.get_data(as_text=True)
+    assert response.get_json()["error"]["code"] == "platform_inactive"
+    with SessionLocal() as session:
+        assert session.get(__import__("models").TenantRecord, "blocked-tenant-test") is None
