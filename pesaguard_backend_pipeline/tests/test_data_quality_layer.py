@@ -110,3 +110,21 @@ def test_provenance_uses_trusted_tenant_when_payload_omits_tenant():
         trusted_tenant_id="tenant-a",
     )
     assert result.tenant_id == "tenant-a"
+
+
+
+def test_data_quality_does_not_accept_out_of_scope_payment_rails():
+    result = run_data_quality(_payload(Provider="africas_talking"))
+    assert result.status == DataQualityStatus.FAIL
+    assert any(
+        failure.rule.code == "provider_valid"
+        for failure in result.failures
+    )
+
+
+def test_dq_report_exposes_unmeasured_dimensions_without_fake_scores():
+    report = dq_report(run_data_quality(_payload()))
+    assert report["dimension_scores"]["uniqueness"] is None
+    assert report["dimension_scores"]["accuracy"] is None
+    assert report["dimension_scores"]["timeliness"] is None
+    assert report["dimension_status"]["uniqueness"] == "not_measured"
