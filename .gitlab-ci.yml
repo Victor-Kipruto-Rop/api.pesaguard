@@ -24,6 +24,7 @@ variables:
   PESAGUARD_ENVIRONMENT: "test"
   PESAGUARD_HEALTH_REQUIRE_KAFKA: "1"
   PESAGUARD_HEALTH_REQUIRE_REDIS: "1"
+  DARAJA_SHARED_SECRET: "gitlab-ci-only-daraja-secret"
 
 .python-job:
   image: python:3.12-slim
@@ -93,15 +94,17 @@ compose-validation:
   before_script:
     - apk add --no-cache python3 py3-pip py3-virtualenv
     - python3 -m venv /tmp/ci-venv
-    - /tmp/ci-venv/bin/pip install python-dotenv
+    - /tmp/ci-venv/bin/pip install python-dotenv pytest
     - until docker info >/dev/null 2>&1; do sleep 2; done
   script:
     - docker version
-    - python3 infra/configure.py --env-file .env.example compose -- -f infra/docker/docker-compose.yml config --quiet
-    - docker compose --env-file .env.example -f infra/docker/docker-compose.full.yml config --quiet
-    - docker compose --env-file .env.staging.example -f infra/docker/docker-compose.staging.yml config --quiet
-    - API_SERVER_NAME=api.example.invalid docker compose --env-file .env.example -f infra/docker/docker-compose.yml -f infra/docker/docker-compose.aws.yml config --quiet
-    - API_SERVER_NAME=api.example.invalid CLOUDFLARE_TUNNEL_TOKEN=ci-only docker compose --env-file .env.example -f infra/docker/docker-compose.yml -f infra/docker/docker-compose.tunnel.yml config --quiet
+    - mkdir -p .local-secrets
+    - printf "ci-only-secret" > .local-secrets/alertmanager_webhook_secret
+    - /tmp/ci-venv/bin/python infra/configure.py --env-file .env.example compose -- -f infra/docker/docker-compose.yml config --quiet
+    - PESAGUARD_COMPOSE_ENV_FILE="$CI_PROJECT_DIR/.env.example" docker compose --env-file .env.example -f infra/docker/docker-compose.full.yml config --quiet
+    - PESAGUARD_COMPOSE_ENV_FILE="$CI_PROJECT_DIR/.env.staging.example" docker compose --env-file .env.staging.example -f infra/docker/docker-compose.staging.yml config --quiet
+    - PESAGUARD_COMPOSE_ENV_FILE="$CI_PROJECT_DIR/.env.example" API_SERVER_NAME=api.example.invalid docker compose --env-file .env.example -f infra/docker/docker-compose.yml -f infra/docker/docker-compose.aws.yml config --quiet
+    - PESAGUARD_COMPOSE_ENV_FILE="$CI_PROJECT_DIR/.env.example" API_SERVER_NAME=api.example.invalid CLOUDFLARE_TUNNEL_TOKEN=ci-only docker compose --env-file .env.example -f infra/docker/docker-compose.yml -f infra/docker/docker-compose.tunnel.yml config --quiet
     - /tmp/ci-venv/bin/python -m pytest -q infra/tests/test_configuration.py
 
 compose-smoke:
