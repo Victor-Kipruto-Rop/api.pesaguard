@@ -11,6 +11,7 @@ from auth_rbac import ACCESS_TOKEN_TTL_MINUTES, AuthRBAC
 from data_protection import decrypt_value
 from models import (
     ApiClientIdentity,
+    ApiKeyRecord,
     ExternalIdentity,
     IAMRole,
     IAMRoleBinding,
@@ -19,6 +20,7 @@ from models import (
     ServiceIdentity,
     TenantRecord,
     UserAccount,
+    UserSession,
 )
 
 
@@ -439,3 +441,102 @@ def test_tenant_cannot_be_created_under_suspended_platform(client, iam_token):
     assert response.get_json()["error"]["code"] == "platform_inactive"
     with SessionLocal() as session:
         assert session.get(TenantRecord, "blocked-tenant-test") is None
+
+
+
+def test_suspending_tenant_revokes_sessions_and_machine_credentials(client, iam_token):
+    with SessionLocal() as session:
+        session.add(PlatformIdentity(
+            id="platform-lifecycle-test",
+            name="Lifecycle Platform",
+            slug="lifecycle-platform-test",
+            status="active",
+        ))
+        session.add(TenantRecord(
+            tenant_id="tenant-lifecycle-test",
+            platform_id="platform-lifecycle-test",
+            name="Lifecycle Tenant",
+            slug="tenant-lifecycle-test",
+            status="active",
+        ))
+        session.add_all([
+            UserSession(
+                id="session-lifecycle-test",
+                tenant_id="tenant-lifecycle-test",
+                user_id="user-lifecycle-test",
+                state="ACTIVE",
+                active=True,
+            ),
+            ApiKeyRecord(
+                id="key-lifecycle-test",
+                tenant_id="tenant-lifecycle-test",
+                key_hash="hash-lifecycle-test",
+                key_prefix="pg_test",
+                active=True,
+            ),
+            ServiceIdentity(
+                id="service-lifecycle-test",
+                tenant_id="tenant-lifecycle-test",
+                name="worker-lifecycle-test",
+                status="active",
+                authorization_version=2,
+            ),
+            ApiClientIdentity(
+                id="client-lifecycle-test",
+                tenant_id="tenant-lifecycle-test",
+                client_identifier="client-lifecycle-test",
+                name="Client Lifecycle Test",
+                status="active",
+            ),
+        ])
+        session.commit()
+
+    response = client.patch(
+        "/api/v1/iam/tenants/tenant-lifecycle-test",
+        headers={"Authorization": f"Bearer {iam_token}"},
+        json={"status": "suspended"},
+    )
+    assert response.status_code == 200, response.get_data(as_text=True)
+    assert response.get_json()["status"] == "suspended"
+
+    with SessionLocal() as session:
+        tenant = session.get(TenantRecord, "tenant-lifecycle-test")
+        user_session = session.get(UserSession, "session-lifecycle-test")
+        api_key = session.get(ApiKeyRecord, "key-lifecycle-test")
+        service = session.get(ServiceIdentity, "service-lifecycle-test")
+        client_identity = session.get(ApiClientIdentity, "client-lifecycle-test")
+        assert tenant.status == "suspended"
+        assert user_session.active is False
+        assert user_session.state == "REVOKED"
+        assert user_session.revoked_at is not None
+        assert api_key.active is False
+        assert api_key.revoked_at is not None
+        assert service.status == "suspended"
+        assert service.authorization_version == 3
+        assert client_identity.status == "suspended"
+
+
+def test_tenant_cannot_be_reactivated_under_suspended_platform(client, iam_token):
+    with SessionLocal() as session:
+        session.add(PlatformIdentity(
+            id="platform-inactive-test",
+            name="Inactive Platform",
+            slug="inactive-platform-test",
+            status="suspended",
+        ))
+        session.add(TenantRecord(
+            tenant_id="tenant-inactive-platform-test",
+            platform_id="platform-inactive-test",
+            name="Inactive Platform Tenant",
+            slug="inactive-platform-tenant-test",
+            status="suspended",
+        ))
+        session.commit()
+
+    response = client.patch(
+        "/api/v1/iam/tenants/tenant-inactive-platform-test",
+        headers={"Authorization": f"Bearer {iam_token}"},
+        json={"status": "active"},
+    )
+    assert response.status_code == 409, response.get_data(as_text=True)
+    assert response.get_json()["error"]["code"] == "platform_inactive"
