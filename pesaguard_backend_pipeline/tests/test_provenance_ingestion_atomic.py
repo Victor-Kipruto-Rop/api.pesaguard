@@ -1,9 +1,5 @@
-from sqlalchemy import create_engine, select
-from sqlalchemy.orm import sessionmaker
-
 from event_store import EventStore, ProcessResult
 from models import (
-    Base,
     ProcessedTransaction,
     QuarantineRecord,
     Transaction,
