@@ -207,8 +207,6 @@ services:
       dockerfile: infra/docker/Dockerfile
     command: ["python", "pesaguard_backend_pipeline/reconciliation_job.py"]
     healthcheck:
-      disable: true
-    healthcheck:
       test: ["CMD", "python", "-c", "from health import check_database_connection, check_redis_connectivity, check_kafka_connectivity; import sys; checks=(check_database_connection(), check_redis_connectivity(), check_kafka_connectivity()); sys.exit(0 if all(c.get('status') == 'ok' for c in checks) else 1)"]
       interval: 30s
       timeout: 10s
@@ -276,8 +274,6 @@ services:
       dockerfile: infra/docker/Dockerfile
     command: ["python", "pesaguard_backend_pipeline/workflow_scheduler.py"]
     healthcheck:
-      disable: true
-    healthcheck:
       test: ["CMD", "python", "-c", "from health import check_database_connection; import sys; sys.exit(0 if check_database_connection().get('status') == 'ok' else 1)"]
       interval: 30s
       timeout: 10s
@@ -306,8 +302,6 @@ services:
       context: ../..
       dockerfile: infra/docker/Dockerfile
     command: ["/bin/sh", "pesaguard_backend_pipeline/worker_entrypoint.sh"]
-    healthcheck:
-      disable: true
     healthcheck:
       test: ["CMD", "python", "-c", "from health import check_database_connection, check_redis_connectivity; import sys; checks=(check_database_connection(), check_redis_connectivity()); sys.exit(0 if all(c.get('status') == 'ok' for c in checks) else 1)"]
       interval: 30s
