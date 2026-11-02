@@ -56,36 +56,47 @@ class DataQualityResult:
         return self.status == DataQualityStatus.PASS
 
     @property
-    def dimension_scores(self) -> Dict[str, float]:
-        """Return a bounded 0..1 score for every declared quality dimension."""
-        failed_dimensions = {failure.rule.dimension for failure in self.failures}
+    def dimension_status(self) -> Dict[str, str]:
+        """Only claim measurement for dimensions with executable rules."""
+        measured = {failure.rule.dimension for failure in self.failures}
+        measured.update({"completeness", "validity", "consistency"})
         return {
-            dimension: 0.0 if dimension in failed_dimensions else 1.0
+            dimension: "measured" if dimension in measured else "not_measured"
             for dimension in DQ_DIMENSIONS
         }
 
     @property
-    def completeness(self) -> float:
+    def dimension_scores(self) -> Dict[str, Optional[float]]:
+        """Unmeasured dimensions are null, never fabricated passing scores."""
+        failed_dimensions = {failure.rule.dimension for failure in self.failures}
+        return {
+            dimension: (0.0 if dimension in failed_dimensions else 1.0)
+            if state == "measured" else None
+            for dimension, state in self.dimension_status.items()
+        }
+
+    @property
+    def completeness(self) -> Optional[float]:
         return self.dimension_scores["completeness"]
 
     @property
-    def uniqueness(self) -> float:
+    def uniqueness(self) -> Optional[float]:
         return self.dimension_scores["uniqueness"]
 
     @property
-    def validity(self) -> float:
+    def validity(self) -> Optional[float]:
         return self.dimension_scores["validity"]
 
     @property
-    def consistency(self) -> float:
+    def consistency(self) -> Optional[float]:
         return self.dimension_scores["consistency"]
 
     @property
-    def accuracy(self) -> float:
+    def accuracy(self) -> Optional[float]:
         return self.dimension_scores["accuracy"]
 
     @property
-    def timeliness(self) -> float:
+    def timeliness(self) -> Optional[float]:
         return self.dimension_scores["timeliness"]
 
     def to_dict(self) -> Dict[str, Any]:
@@ -98,6 +109,8 @@ class DataQualityResult:
             "schema_version": self.schema_version,
             "pipeline_version": self.pipeline_version,
             "failures": [self._failure_dict(f) for f in self.failures],
+            "dimension_scores": self.dimension_scores,
+            "dimension_status": self.dimension_status,
             "raw_payload_hash": self.raw_payload_hash,
             "profile": self.profile,
             "lineage_snapshot": self.lineage_snapshot,
@@ -230,6 +243,7 @@ def dq_report(result: DataQualityResult) -> Dict[str, Any]:
         "status": result.status,
         "dimensions": DQ_DIMENSIONS,
         "dimension_scores": result.dimension_scores,
+        "dimension_status": result.dimension_status,
         "failures": result.to_dict()["failures"],
         "transaction_id": result.transaction_id,
         "tenant_id": result.tenant_id,
