@@ -17,7 +17,7 @@ Write-Host "Building and starting the complete local stack..."
 if ($LASTEXITCODE -ne 0) { throw "Docker Compose failed to build/start the stack." }
 
 $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
-$required = @("postgres","redis","redpanda","webhook_receiver","dashboard_api","reconciliation_job","workflow_scheduler","rq_worker","communications_worker")
+$required = @("postgres","redis","redpanda","webhook_receiver","dashboard_api","reconciliation_job","workflow_scheduler","rq_worker","communications_worker","prometheus","grafana","alertmanager","jaeger","otel_collector")
 do {
     $raw = & docker compose @compose ps --all --format json
     if ($LASTEXITCODE -ne 0) { throw "Could not read Compose service state." }
@@ -52,6 +52,15 @@ $apiLive = Test-Http "http://127.0.0.1:5001/livez"
 $webhookLive = Test-Http "http://127.0.0.1:5000/livez"
 if ($apiLive.status -ne "alive" -or $webhookLive.status -ne "alive") { throw "API or webhook liveness probe returned an unexpected response." }
 
+foreach ($url in @(
+    "http://127.0.0.1:9090/-/healthy",
+    "http://127.0.0.1:3000/api/health",
+    "http://127.0.0.1:9093/-/healthy",
+    "http://127.0.0.1:16686/",
+    "http://127.0.0.1:8888/metrics"
+)) {
+    try { Invoke-WebRequest -Uri $url -TimeoutSec 10 | Out-Null } catch { throw "Observability endpoint failed: $url" }
+}
 $health = $null
 try {
     $health = Invoke-RestMethod -Uri "http://127.0.0.1:5001/health" -TimeoutSec 15
