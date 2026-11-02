@@ -4753,6 +4753,87 @@ def create_iam_tenant():
         session.close()
 
 
+@_idempotent_route("/api/v1/iam/tenants/<tenant_id>", methods=["PATCH"])
+@require_auth("manage:all_tenants")
+@require_privileged_operation_mfa
+def update_iam_tenant(tenant_id: str):
+    """Change tenant lifecycle state and revoke tenant credentials when disabling it."""
+    data = request.get_json(silent=True) or {}
+    status = data.get("status")
+    allowed_statuses = {"active", "provisioning", "suspended", "deleting"}
+    if status not in allowed_statuses:
+        return _api_error("invalid_status", "Unsupported tenant lifecycle status.", 400)
+
+    session = SessionLocal()
+    try:
+        tenant = session.get(TenantRecord, tenant_id)
+        if tenant is None:
+            return _api_error("resource_not_found", "Tenant not found.", 404)
+        platform = session.get(PlatformIdentity, tenant.platform_id)
+        if platform is None:
+            return _api_error("platform_not_found", "Tenant platform not found.", 409)
+        if status == "active" and platform.status != "active":
+            return _api_error("platform_inactive", "A tenant cannot be activated while its platform is inactive.", 409)
+
+        previous_status = tenant.status
+        tenant.status = status
+        tenant.updated_at = _now_utc()
+        if status != "active":
+            now = _now_utc()
+            session.query(UserSession).filter_by(
+                tenant_id=tenant_id,
+                active=True,
+            ).update(
+                {"active": False, "state": "REVOKED", "revoked_at": now},
+                synchronize_session=False,
+            )
+            session.query(ApiKeyRecord).filter_by(
+                tenant_id=tenant_id,
+                active=True,
+            ).update(
+                {"active": False, "revoked_at": now},
+                synchronize_session=False,
+            )
+            session.query(ServiceIdentity).filter_by(
+                tenant_id=tenant_id,
+                status="active",
+            ).update(
+                {
+                    "status": "suspended",
+                    "authorization_version": ServiceIdentity.authorization_version + 1,
+                    "updated_at": now,
+                },
+                synchronize_session=False,
+            )
+            session.query(ApiClientIdentity).filter_by(
+                tenant_id=tenant_id,
+                status="active",
+            ).update(
+                {"status": "suspended", "updated_at": now},
+                synchronize_session=False,
+            )
+
+        _audit_iam_mutation(
+            session,
+            tenant_id,
+            "iam_tenant.status_changed",
+            "tenant",
+            tenant_id,
+            {"previous_status": previous_status, "status": status},
+        )
+        session.commit()
+        return _api_success({
+            "tenant_id": tenant.tenant_id,
+            "platform_id": tenant.platform_id,
+            "status": tenant.status,
+        }, 200)
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+
+
 @_idempotent_route("/api/v1/iam/service-identities", methods=["GET", "POST"])
 @require_auth("manage:users")
 @require_privileged_operation_mfa
