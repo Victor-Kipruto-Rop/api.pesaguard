@@ -83,9 +83,10 @@ def test_alternate_file_supplies_interpolation_and_service_env(deployment, files
                 assert service["environment"]["DATABASE_URL"].endswith("/config_test")
             else:
                 assert "CONFIG_TEST_MARKER" not in service.get("environment", {})
-    for worker in ("reconciliation_job", "rq_worker"):
+    for worker in ("reconciliation_job", "workflow_scheduler", "rq_worker", "communications_worker"):
         if worker in services:
-            assert services[worker]["healthcheck"]["disable"] is True
+            assert "test" in services[worker]["healthcheck"]
+            assert services[worker]["healthcheck"]["retries"] == 3
     if "redpanda" in services:
         for service_name in (
             "webhook_receiver",
@@ -95,11 +96,12 @@ def test_alternate_file_supplies_interpolation_and_service_env(deployment, files
             "communications_worker",
         ):
             dependencies = services[service_name]["depends_on"]
-            assert set(dependencies) == {"redpanda", "postgres", "redis"}
+            assert set(dependencies) == {"redpanda", "postgres", "redis", "migrate"}
             assert all(
                 dependencies[name]["condition"] == "service_healthy"
-                for name in dependencies
+                for name in ("redpanda", "postgres", "redis")
             )
+            assert dependencies["migrate"]["condition"] == "service_completed_successfully"
     if "nginx" in services:
         assert services["nginx"]["environment"]["NGINX_ENVSUBST_FILTER"] == r"^API_SERVER_NAME\b"
     for service in services.values():
