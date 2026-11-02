@@ -3,7 +3,15 @@
   "info": {
     "title": "PesaGuard API",
     "version": "1.0.0",
-    "description": "Planned target contract for tenant-scoped transaction, reconciliation, fraud, and authentication operations. This design contract is not evidence that every listed route is registered or enabled. Use docs/api/openapi.implemented.json for the route-derived implementation snapshot, and verify the deployed /openapi.json before integrating."
+    "description": "Authoritative contract for registered tenant-scoped transaction, reconciliation, fraud, operations, and authentication routes. Verify the deployed /openapi.json before integrating."
+  },
+  "x-api-contract-version": {
+    "version": "1.0",
+    "supported_versions": [
+      "1.0"
+    ],
+    "deprecated_versions": [],
+    "migration": "/api/v1 remains stable; add /api/v2 for breaking changes."
   },
   "servers": [
     {
@@ -27,6 +35,9 @@
     },
     {
       "name": "Authentication"
+    },
+    {
+      "name": "Operations"
     }
   ],
   "paths": {
@@ -503,6 +514,607 @@
           },
           "429": {
             "$ref": "#/components/responses/RateLimited"
+          }
+        }
+      }
+    },
+    "/auth/login/email-otp/verify": {
+      "post": {
+        "tags": [
+          "Authentication"
+        ],
+        "summary": "Verify a login email one-time password",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LoginEmailOtpRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Login challenge verified"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/auth/onboarding/registry-lookup": {
+      "get": {
+        "tags": [
+          "Authentication"
+        ],
+        "summary": "Look up an organization registry record",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-user-authenticated": true,
+        "responses": {
+          "200": {
+            "description": "Registry lookup result"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/auth/onboarding/verification": {
+      "get": {
+        "tags": [
+          "Authentication"
+        ],
+        "summary": "Get organization verification status",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-user-authenticated": true,
+        "responses": {
+          "200": {
+            "description": "Verification status"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/auth/onboarding/verification/submit": {
+      "post": {
+        "tags": [
+          "Authentication"
+        ],
+        "summary": "Submit organization verification",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-user-authenticated": true,
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Verification submitted"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/auth/review/organization-verification": {
+      "get": {
+        "tags": [
+          "Authentication"
+        ],
+        "summary": "List organization verification cases for review",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-user-authenticated": true,
+        "x-required-permission": "manage:security",
+        "responses": {
+          "200": {
+            "description": "Organization verification cases"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/auth/review/organization-verification/{case_id}": {
+      "post": {
+        "tags": [
+          "Authentication"
+        ],
+        "summary": "Review an organization verification case",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-user-authenticated": true,
+        "x-required-permission": "manage:security",
+        "parameters": [
+          {
+            "name": "case_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Review decision recorded"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/auth/review/onboarding-verification": {
+      "get": {
+        "tags": [
+          "Authentication"
+        ],
+        "summary": "List onboarding verification reviews",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-user-authenticated": true,
+        "x-required-permission": "manage:security",
+        "responses": {
+          "200": {
+            "description": "Onboarding verification review queue"
+          }
+        }
+      }
+    },
+    "/auth/review/onboarding-verification/{job_id}": {
+      "get": {
+        "tags": [
+          "Authentication"
+        ],
+        "summary": "Get an onboarding verification review",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-user-authenticated": true,
+        "x-required-permission": "manage:security",
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Onboarding verification review"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "Authentication"
+        ],
+        "summary": "Record an onboarding verification decision",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-user-authenticated": true,
+        "x-required-permission": "manage:security",
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Onboarding verification decision recorded"
+          }
+        }
+      }
+    },
+    "/auth/review/onboarding-verification/{job_id}/documents/{document_id}": {
+      "get": {
+        "tags": [
+          "Authentication"
+        ],
+        "summary": "Retrieve a verification review document",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-user-authenticated": true,
+        "x-required-permission": "manage:security",
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "document_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Verification review document"
+          }
+        }
+      }
+    },
+    "/operations/scheduled-jobs": {
+      "get": {
+        "tags": [
+          "Operations"
+        ],
+        "summary": "List tenant scheduled jobs",
+        "x-required-permission": "read:analytics",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "apiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantHeader"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Scheduled jobs"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "Operations"
+        ],
+        "summary": "Create a tenant scheduled job",
+        "x-required-permission": "manage:settings",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "apiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          },
+          {
+            "$ref": "#/components/parameters/TenantHeader"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Scheduled job created"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/operations/scheduled-jobs/{job_key}/history": {
+      "get": {
+        "tags": [
+          "Operations"
+        ],
+        "summary": "List run history for a scheduled job",
+        "x-required-permission": "read:analytics",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "apiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "job_key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/TenantHeader"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Scheduled job run history"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/operations/scheduled-jobs/{job_key}/backfills": {
+      "post": {
+        "tags": [
+          "Operations"
+        ],
+        "summary": "Queue a scheduled-job backfill",
+        "x-required-permission": "manage:settings",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "apiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          },
+          {
+            "name": "job_key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/TenantHeader"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Backfill queued"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/operations/scheduled-runs/{run_id}/resolve": {
+      "post": {
+        "tags": [
+          "Operations"
+        ],
+        "summary": "Resolve an interrupted scheduled run",
+        "x-required-permission": "manage:settings",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "apiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          },
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/TenantHeader"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Scheduled run resolved"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/operations/dead-letters": {
+      "get": {
+        "tags": [
+          "Operations"
+        ],
+        "summary": "List tenant dead-letter items",
+        "x-required-permission": "read:analytics",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "apiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantHeader"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Dead-letter items"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/operations/dead-letters/{dead_letter_id}/replay": {
+      "post": {
+        "tags": [
+          "Operations"
+        ],
+        "summary": "Replay an eligible dead-letter item",
+        "x-required-permission": "resolve:discrepancies",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "apiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          },
+          {
+            "name": "dead_letter_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/TenantHeader"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Replay queued"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           }
         }
       }
@@ -993,6 +1605,28 @@
           },
           "details": {
             "type": "object"
+          }
+        }
+      },
+      "LoginEmailOtpRequest": {
+        "type": "object",
+        "required": [
+          "challenge_id",
+          "tenant_id",
+          "code"
+        ],
+        "properties": {
+          "challenge_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "tenant_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "code": {
+            "type": "string",
+            "minLength": 1
           }
         }
       }

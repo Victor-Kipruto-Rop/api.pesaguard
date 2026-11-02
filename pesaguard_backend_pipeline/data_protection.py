@@ -9,13 +9,18 @@ import json
 import os
 from typing import Any
 
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.fernet import Fernet, InvalidToken
-from environment import runtime_environment
 
-_ENCRYPTED_PREFIX = "enc:v1:"
+_LEGACY_ENCRYPTED_PREFIX = "enc:v1:"
+_ENCRYPTED_PREFIX = "enc:v2:"
+_AES_GCM_NONCE_LENGTH = 12
+_PAYLOAD_AAD = b"pesaguard:payload:enc:v2"
 _SENSITIVE_KEYS = {
     "msisdn",
     "phone",
+    "phonenumber",
     "phone_number",
     "account_number",
     "bank_account",
@@ -31,10 +36,8 @@ def _configured_secrets() -> tuple[str, ...]:
     active = os.getenv("PESAGUARD_PAYLOAD_ENCRYPTION_KEY") or os.getenv("PROVIDER_ENCRYPTION_KEY")
     previous = os.getenv("PESAGUARD_PAYLOAD_ENCRYPTION_KEY_PREVIOUS") or os.getenv("PROVIDER_ENCRYPTION_KEY_PREVIOUS")
     if not active:
-        if runtime_environment() in {"production", "staging"}:
-            raise RuntimeError(
-                "PESAGUARD_PAYLOAD_ENCRYPTION_KEY must be configured in staging and production"
-            )
+        if os.getenv("PESAGUARD_ENVIRONMENT", "development").lower() in {"production", "prod"}:
+            raise RuntimeError("PESAGUARD_PAYLOAD_ENCRYPTION_KEY must be configured in production")
         active = os.getenv("JWT_SECRET_KEY", "development-payload-key")
     return tuple(dict.fromkeys(secret for secret in (active, previous) if secret))
 
@@ -44,30 +47,53 @@ def _fernet(secret: str) -> Fernet:
     return Fernet(key)
 
 
-def _active_fernet() -> Fernet:
-    return _fernet(_configured_secrets()[0])
+def _aes_gcm(secret: str) -> AESGCM:
+    return AESGCM(hashlib.sha256(secret.encode("utf-8")).digest())
 
 
 def encrypt_value(value: Any) -> str:
     plaintext = json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
-    return _ENCRYPTED_PREFIX + _active_fernet().encrypt(plaintext).decode("ascii")
+    nonce = os.urandom(_AES_GCM_NONCE_LENGTH)
+    ciphertext = _aes_gcm(_configured_secrets()[0]).encrypt(nonce, plaintext, _PAYLOAD_AAD)
+    envelope = base64.urlsafe_b64encode(nonce + ciphertext).decode("ascii")
+    return _ENCRYPTED_PREFIX + envelope
 
 
 def decrypt_value(value: Any) -> Any:
-    if not isinstance(value, str) or not value.startswith(_ENCRYPTED_PREFIX):
+    if not isinstance(value, str):
         return value
-    ciphertext = value[len(_ENCRYPTED_PREFIX):].encode("ascii")
-    for secret in _configured_secrets():
+    if value.startswith(_ENCRYPTED_PREFIX):
+        secrets = _configured_secrets()
         try:
-            return json.loads(_fernet(secret).decrypt(ciphertext))
-        except (InvalidToken, ValueError, TypeError, json.JSONDecodeError):
-            continue
+            envelope = base64.urlsafe_b64decode(value[len(_ENCRYPTED_PREFIX):].encode("ascii"))
+            if len(envelope) < _AES_GCM_NONCE_LENGTH + 16:
+                raise ValueError("Invalid AES-GCM envelope")
+            nonce = envelope[:_AES_GCM_NONCE_LENGTH]
+            ciphertext = envelope[_AES_GCM_NONCE_LENGTH:]
+            for secret in secrets:
+                try:
+                    plaintext = _aes_gcm(secret).decrypt(nonce, ciphertext, _PAYLOAD_AAD)
+                    return json.loads(plaintext)
+                except (InvalidTag, ValueError, TypeError, json.JSONDecodeError):
+                    continue
+        except (UnicodeEncodeError, ValueError):
+            pass
+    elif value.startswith(_LEGACY_ENCRYPTED_PREFIX):
+        secrets = _configured_secrets()
+        ciphertext = value[len(_LEGACY_ENCRYPTED_PREFIX):].encode("ascii")
+        for secret in secrets:
+            try:
+                return json.loads(_fernet(secret).decrypt(ciphertext))
+            except (InvalidToken, ValueError, TypeError, json.JSONDecodeError):
+                continue
+    else:
+        return value
     raise ValueError("Unable to decrypt protected value with configured encryption keys")
 
 
 def rotate_encrypted_value(value: Any) -> Any:
     """Re-encrypt a stored ciphertext with the active key during a key-rotation window."""
-    if not isinstance(value, str) or not value.startswith(_ENCRYPTED_PREFIX):
+    if not isinstance(value, str) or not value.startswith((_LEGACY_ENCRYPTED_PREFIX, _ENCRYPTED_PREFIX)):
         return value
     return encrypt_value(decrypt_value(value))
 
@@ -94,10 +120,7 @@ def protect_payload(payload: Any) -> Any:
         protected = {}
         for key, value in payload.items():
             if key.lower() in _SENSITIVE_KEYS and value not in (None, ""):
-                if isinstance(value, str) and value.startswith("enc:v1:"):
-                    protected[key] = value
-                else:
-                    protected[key] = encrypt_value(value)
+                protected[key] = encrypt_value(value)
             else:
                 protected[key] = protect_payload(value)
         return protected

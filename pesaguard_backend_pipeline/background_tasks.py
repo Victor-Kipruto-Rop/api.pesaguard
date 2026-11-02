@@ -17,6 +17,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from observability import capture_exception, init_sentry
+from tenant_context import tenant_scope
 
 logger = logging.getLogger("pesaguard.background_tasks")
 
@@ -26,6 +27,12 @@ REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 RQ_QUEUE_NAME = os.getenv("RQ_QUEUE_NAME", "transaction_events")
 DATABASE_URL = required_env("DATABASE_URL")
 OUTBOX_MAX_ATTEMPTS = max(1, int(os.getenv("OUTBOX_MAX_ATTEMPTS", "5")))
+UNATTRIBUTED_TENANT_ID = os.getenv("PESAGUARD_UNATTRIBUTED_TENANT_ID", "pesaguard-unattributed")
+DEAD_LETTER_REPLAY_LEASE_SECONDS = 900
+
+
+class DeadLetterReplayRecoveryRequired(RuntimeError):
+    """A stale replay needs an operator decision before another attempt."""
 
 # Global thread-safe engine for task-level database persistence
 if DATABASE_URL.startswith("sqlite"):
@@ -67,25 +74,29 @@ def handle_job_failure(job, connection, type, value, traceback) -> None:
     # Persist job failure into DeadLetter store if job payload is present
     try:
         from models import DeadLetter
-        session = TaskSessionLocal()
-        try:
-            payload = args[1] if len(args) > 1 and isinstance(args[1], dict) else {"raw_args": str(args)}
-            dead_letter = DeadLetter(
-                id=f"dlq_job_{job_id}",
-                tenant_id=payload.get("tenant_id", "default") if isinstance(payload, dict) else "default",
-                reason="background_job_failed",
-                error_detail=f"Job {func_name} failed: {str(value)}",
-                payload=payload,
-                created_at=datetime.now(timezone.utc),
-            )
-            session.add(dead_letter)
-            session.commit()
-            logger.info("Successfully recorded job failure %s to DeadLetter table.", job_id)
-        except Exception as exc:
-            logger.exception("Failed writing job failure %s to DeadLetter table: %s", job_id, exc)
-            session.rollback()
-        finally:
-            session.close()
+        payload = args[1] if len(args) > 1 and isinstance(args[1], dict) else {"raw_args": str(args)}
+        tenant_id = payload.get("tenant_id") if isinstance(payload, dict) else None
+        if not isinstance(tenant_id, str) or not tenant_id.strip():
+            tenant_id = UNATTRIBUTED_TENANT_ID
+        with tenant_scope(tenant_id):
+            session = TaskSessionLocal()
+            try:
+                dead_letter = DeadLetter(
+                    id=f"dlq_job_{job_id}",
+                    tenant_id=tenant_id,
+                    reason="background_job_failed",
+                    error_detail=f"Job {func_name} failed: {str(value)}",
+                    payload=payload,
+                    created_at=datetime.now(timezone.utc),
+                )
+                session.add(dead_letter)
+                session.commit()
+                logger.info("Successfully recorded job failure %s to DeadLetter table.", job_id)
+            except Exception as exc:
+                logger.exception("Failed writing job failure %s to DeadLetter table: %s", job_id, exc)
+                session.rollback()
+            finally:
+                session.close()
     except Exception as exc:
         logger.error("Could not import DeadLetter model for failure handling: %s", exc)
 
@@ -136,8 +147,7 @@ def enqueue_transaction_event(topic: str, payload: dict) -> Dict[str, Any]:
         Retry = getattr(rq, "Retry", None)
         if Retry is not None:
             enqueue_kwargs["retry"] = Retry(max=3, interval=[10, 30, 60])
-            Callback = getattr(rq, "Callback", None)
-            enqueue_kwargs["on_failure"] = Callback(handle_job_failure) if Callback is not None else handle_job_failure
+            enqueue_kwargs["on_failure"] = handle_job_failure
 
         job = queue.enqueue(
             _publish_transaction_event,
@@ -190,8 +200,7 @@ def enqueue_reconciliation_request(
         retry = getattr(rq, "Retry", None)
         if retry is not None:
             enqueue_kwargs["retry"] = retry(max=3, interval=[10, 30, 60])
-            callback = getattr(rq, "Callback", None)
-            enqueue_kwargs["on_failure"] = callback(handle_job_failure) if callback is not None else handle_job_failure
+            enqueue_kwargs["on_failure"] = handle_job_failure
         queue.enqueue(
             "api_core_jobs.process_reconciliation_request",
             tenant_id,
@@ -204,6 +213,57 @@ def enqueue_reconciliation_request(
             "Failed to enqueue reconciliation for tenant_id=%s transaction_id=%s",
             tenant_id,
             transaction_id,
+        )
+        return {"status": "failed", "error": "queue_unavailable"}
+
+
+def enqueue_onboarding_verification(
+    tenant_id: str,
+    user_id: str,
+    verification_job_id: str,
+) -> Dict[str, Any]:
+    """Dispatch one durable onboarding verification request through RQ."""
+    try:
+        import redis
+        import rq
+        from onboarding_verification_worker import mark_onboarding_verification_job_failed
+    except ImportError:
+        logger.exception("RQ or Redis dependencies are unavailable for onboarding verification")
+        return {"status": "failed", "error": "queue_unavailable"}
+
+    queue_job_id = f"onboarding-verification-{verification_job_id}"
+    try:
+        connection = redis.from_url(REDIS_URL, socket_connect_timeout=5, socket_timeout=5)
+        queue = rq.Queue(name=RQ_QUEUE_NAME, connection=connection)
+        existing = queue.fetch_job(queue_job_id)
+        if existing is not None:
+            existing_status = existing.get_status(refresh=True)
+            existing_status = str(getattr(existing_status, "value", existing_status)).lower()
+            if existing_status in {"queued", "started", "deferred", "scheduled", "busy"}:
+                return {"status": "queued", "job_id": queue_job_id, "queue": RQ_QUEUE_NAME}
+            existing.delete()
+
+        retry = getattr(rq, "Retry", None)
+        enqueue_kwargs: Dict[str, Any] = {
+            "job_id": queue_job_id,
+            "job_timeout": 300,
+            "on_failure": mark_onboarding_verification_job_failed,
+        }
+        if retry is not None:
+            enqueue_kwargs["retry"] = retry(max=3, interval=[10, 30, 60])
+        queue.enqueue(
+            "onboarding_verification_worker.process_onboarding_verification",
+            tenant_id,
+            user_id,
+            verification_job_id,
+            **enqueue_kwargs,
+        )
+        return {"status": "queued", "job_id": queue_job_id, "queue": RQ_QUEUE_NAME}
+    except Exception:
+        logger.exception(
+            "Failed to enqueue onboarding verification job_id=%s tenant_id=%s",
+            verification_job_id,
+            tenant_id,
         )
         return {"status": "failed", "error": "queue_unavailable"}
 
@@ -230,35 +290,80 @@ def _publish_transaction_event(topic: str, payload: dict) -> None:
 
 
 def replay_dead_letter_job(dead_letter_id: str, tenant_id: str) -> None:
-    """Load and decrypt a dead-letter only inside the worker process."""
+    """Claim and replay one tenant dead-letter without concurrent redelivery."""
     from data_protection import unprotect_payload
     from models import DeadLetter
     from producer import publish_transaction_event
 
     session_factory = sessionmaker(bind=_task_db_engine, expire_on_commit=False)
-    with session_factory() as session:
-        entry = session.query(DeadLetter).filter(
-            DeadLetter.id == dead_letter_id,
-            DeadLetter.tenant_id == tenant_id,
-        ).first()
-        if entry is None or entry.replay_status not in {"queued", "replaying"}:
-            return
-        entry.replay_status = "replaying"
-        session.commit()
-        try:
-            publish_transaction_event(
-                os.getenv("KAFKA_TOPIC_TRANSACTIONS", "pesaguard.transactions.raw"),
-                unprotect_payload(entry.payload or {}),
-            )
-            entry.replay_status = "published"
-            entry.processed = True
-            entry.processed_at = datetime.now(timezone.utc)
+    with tenant_scope(tenant_id):
+        with session_factory() as session:
+            entry = session.query(DeadLetter).filter(
+                DeadLetter.id == dead_letter_id,
+                DeadLetter.tenant_id == tenant_id,
+            ).with_for_update().first()
+            if entry is None:
+                raise LookupError("tenant-scoped dead-letter entry was not found")
+            if entry.replay_status in {"published", "ingested", "duplicate"}:
+                return
+            if entry.replay_status == "replaying":
+                last_attempt = entry.replayed_at
+                if last_attempt is None:
+                    stale = True
+                else:
+                    if last_attempt.tzinfo is None:
+                        last_attempt = last_attempt.replace(tzinfo=timezone.utc)
+                    stale = (
+                        datetime.now(timezone.utc) - last_attempt
+                    ).total_seconds() >= DEAD_LETTER_REPLAY_LEASE_SECONDS
+                if stale:
+                    entry.replay_status = "failed"
+                    entry.error_detail = (
+                        "replay lease expired; operator review required before retry"
+                    )
+                    session.commit()
+                    raise DeadLetterReplayRecoveryRequired(
+                        "stale replay requires operator review"
+                    )
+                return
+            if entry.replay_status != "queued":
+                raise RuntimeError("dead-letter entry is not queued for replay")
+
+            entry.replay_status = "replaying"
+            entry.replayed_at = datetime.now(timezone.utc)
             session.commit()
-        except Exception as exc:
-            entry.replay_status = "failed"
-            entry.error_detail = str(exc)[:2000]
-            session.commit()
-            raise
+            try:
+                payload = unprotect_payload(entry.payload or {})
+                if entry.reason == "validation_failed":
+                    from event_store import EventStore, ProcessResult
+                    from ingestion import IngestionError, IngestionService
+
+                    result = IngestionService(EventStore(database_url=DATABASE_URL)).ingest(
+                        "mpesa",
+                        payload,
+                        tenant_id=tenant_id,
+                    )
+                    if result.result in {ProcessResult.ERROR, ProcessResult.CONFLICT}:
+                        raise IngestionError(
+                            f"transaction replay was not accepted: {result.result.value}"
+                        )
+                    entry.replay_status = (
+                        "duplicate" if result.result is ProcessResult.DUPLICATE else "ingested"
+                    )
+                else:
+                    publish_transaction_event(
+                        os.getenv("KAFKA_TOPIC_TRANSACTIONS", "pesaguard.transactions.raw"),
+                        payload,
+                    )
+                    entry.replay_status = "published"
+                entry.processed = True
+                entry.processed_at = datetime.now(timezone.utc)
+                session.commit()
+            except Exception as exc:
+                entry.replay_status = "failed"
+                entry.error_detail = str(exc)[:2000]
+                session.commit()
+                raise
 
 
 def drain_transaction_outbox(limit: int = 100) -> Dict[str, Any]:
@@ -268,7 +373,17 @@ def drain_transaction_outbox(limit: int = 100) -> Dict[str, Any]:
     from data_protection import unprotect_payload
 
     store = EventStore(database_url=DATABASE_URL)
-    claimed = store.claim_outbox_batch(limit=limit)
+    store._ensure_ready()
+    claimed = []
+    remaining = max(1, limit)
+    tenant_ids = store.list_active_tenants() if store.engine.dialect.name == "postgresql" else [None]
+    for tenant_id in tenant_ids:
+        kwargs = {"tenant_id": tenant_id} if tenant_id is not None else {}
+        tenant_rows = store.claim_outbox_batch(limit=remaining, **kwargs)
+        claimed.extend(tenant_rows)
+        remaining -= len(tenant_rows)
+        if remaining <= 0:
+            break
     published = 0
     failed = 0
 
@@ -301,7 +416,7 @@ def drain_transaction_outbox(limit: int = 100) -> Dict[str, Any]:
             outcomes.extend([False] * (len(topic_rows) - len(outcomes)))
         for (row, _), delivered in zip(topic_rows, outcomes):
             if delivered:
-                store.mark_outbox_published(row["id"])
+                store.mark_outbox_published(row["id"], tenant_id=row["tenant_id"])
                 published += 1
             else:
                 failed += 1
@@ -312,13 +427,18 @@ def drain_transaction_outbox(limit: int = 100) -> Dict[str, Any]:
 
 def _record_outbox_failure(store: Any, row: dict, error: Any) -> None:
     if row["attempts"] >= OUTBOX_MAX_ATTEMPTS:
-        store.mark_outbox_dead_lettered(row["id"], str(error))
+        store.mark_outbox_dead_lettered(row["id"], str(error), tenant_id=row["tenant_id"])
         from metrics import record_pipeline_event
         record_pipeline_event("dead_lettered", tenant_id=row.get("tenant_id", "default"))
         logger.error("Transaction outbox row moved to dead letter after %s attempts: row=%s", row["attempts"], row["id"])
     else:
         retry_seconds = min(30 * (2 ** max(row["attempts"] - 1, 0)), 3600)
-        store.mark_outbox_failed(row["id"], str(error), retry_seconds=retry_seconds)
+        store.mark_outbox_failed(
+            row["id"],
+            str(error),
+            retry_seconds=retry_seconds,
+            tenant_id=row["tenant_id"],
+        )
         from metrics import record_event_retry, record_pipeline_event
         record_event_retry()
         record_pipeline_event("retried", tenant_id=row.get("tenant_id", "default"))
@@ -343,6 +463,17 @@ def enqueue_notification_event(event: dict) -> Dict[str, Any]:
     """Queue a notification command without coupling business workers to providers."""
     if not isinstance(event, dict) or not event.get("event") or not event.get("tenant_id"):
         return {"status": "failed", "error": "invalid_notification_event"}
+    from communications.events import SUPPORTED_NOTIFICATION_EVENTS
+
+    if event.get("event") not in SUPPORTED_NOTIFICATION_EVENTS:
+        return {"status": "failed", "error": "unsupported_notification_event"}
+    event = dict(event)
+    event_id = event.get("event_id")
+    if event_id is None:
+        event_id = uuid.uuid4().hex
+    if not isinstance(event_id, str) or not event_id.strip() or len(event_id) > 255:
+        return {"status": "failed", "error": "invalid_notification_event_id"}
+    event["event_id"] = event_id.strip()
     try:
         import redis
         import rq
@@ -361,15 +492,70 @@ def enqueue_notification_event(event: dict) -> Dict[str, Any]:
         return {"status": "failed", "error": "notification_queue_unavailable"}
 
 
+def _notification_alert_context(event: dict) -> dict:
+    """Normalize a typed notification event into an alert-center record."""
+    from communications.events import SUPPORTED_NOTIFICATION_EVENTS
+
+    event_name = event.get("event")
+    if event_name not in SUPPORTED_NOTIFICATION_EVENTS:
+        raise ValueError("unsupported notification event")
+    context = dict(event.get("context") or {})
+    context.setdefault("event", event_name)
+    context["alert_type"] = context.get("alert_type") or event_name.replace(".", "_")
+    context["source"] = context.get("source") or event_name.split(".", 1)[0]
+    context["title"] = context.get("title") or event_name.replace(".", " ").replace("_", " ").title()
+    if not context.get("message"):
+        context["message"] = context.get("details") or context["title"]
+    if not any(context.get(key) for key in (
+        "deduplication_key", "fingerprint", "id", "trans_id", "transaction_id",
+    )):
+        context["deduplication_key"] = event.get("event_id")
+
+    default_severity = {
+        "fraud.confirmed": "critical",
+        "fraud.blocked": "critical",
+        "security.mfa_required": "critical",
+        "provider.failed": "critical",
+        "fraud.suspected": "warning",
+        "transaction.failed": "warning",
+        "transaction.reversed": "warning",
+        "transaction.duplicate": "warning",
+        "transaction.mismatch": "warning",
+        "reconciliation.exception_created": "warning",
+        "provider.degraded": "warning",
+    }.get(event_name, "info")
+    context["severity"] = context.get("severity") or default_severity
+    context["tenant_id"] = str(event["tenant_id"])
+    context["event_id"] = str(event["event_id"])
+    context.setdefault("request_id", event.get("correlation_id"))
+    return context
+
+
 def _process_notification_event(event: dict) -> None:
-    """Worker-owned compatibility adapter for the existing alerting service."""
+    """Persist an event-triggered alert and queue configured channels from a worker session."""
     from alerting_service import AlertingService
+    from event_store import EventStore
     from tenant_settings import TenantSettingsStore
 
     tenant_id = str(event["tenant_id"])
-    context = dict(event.get("context") or {})
-    context["tenant_id"] = tenant_id
-    AlertingService(tenant_settings=TenantSettingsStore().get(tenant_id)).handle_discrepancy(context)
+    context = _notification_alert_context(event)
+    store = EventStore()
+    store._ensure_ready()
+    session = store.Session()
+    try:
+        result = AlertingService(
+            session=session,
+            tenant_settings=TenantSettingsStore().get(tenant_id),
+        ).handle_discrepancy(context)
+        if result.get("status") == "failed":
+            raise RuntimeError("one or more alert channels failed; retrying the durable event")
+        if any(item.get("status") == "processing" for item in result.get("deliveries", [])):
+            raise RuntimeError("alert channel delivery is still processing; retrying the durable event")
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
 
 
 def _list_tenant_ids(store: Any) -> List[str]:

@@ -21,6 +21,8 @@ import ipaddress
 import json
 import os
 import re
+import secrets
+import sys
 import uuid
 from datetime import datetime, timedelta, timezone
 from functools import wraps
@@ -29,9 +31,8 @@ from typing import Any, Dict, List, Optional
 
 import jwt
 from flask import g, jsonify, request
-from sqlalchemy import Boolean, Column, DateTime, String, Text, and_, create_engine, inspect, or_, text
+from sqlalchemy import Boolean, Column, DateTime, String, Text, and_, inspect, or_, text
 from sqlalchemy.orm import declarative_base, sessionmaker
-from sqlalchemy.pool import StaticPool
 
 logger = logging.getLogger("pesaguard.auth_rbac")
 
@@ -43,31 +44,23 @@ def _record_security_event() -> None:
     except Exception:
         logger.debug("Unable to record authentication security metric", exc_info=True)
 
-_INSECURE_DEV_SECRET = "pesaguard-secret-key-change-in-prod"
+SECRET_KEY = os.getenv("JWT_SECRET_KEY")
 
 
 def _allow_insecure_development_secret() -> bool:
-    """Permit the bootstrap signing secret only in explicit dev/test environments."""
     return (
-        os.getenv("PESAGUARD_ALLOW_INSECURE_DEV_SECRET") == "1"
-        and runtime_environment() in {"development", "test"}
+        runtime_environment() in {"development", "test"}
+        and os.getenv("PESAGUARD_ALLOW_INSECURE_DEV_SECRET", "").strip().lower()
+        in {"1", "true", "yes", "on"}
     )
 
 
-SECRET_KEY = os.getenv("JWT_SECRET_KEY")
 if not SECRET_KEY:
-    if _allow_insecure_development_secret():
-        SECRET_KEY = _INSECURE_DEV_SECRET
-        logger.warning(
-            "JWT_SECRET_KEY is not set â€” using an insecure dev secret because "
-            "PESAGUARD_ALLOW_INSECURE_DEV_SECRET=1. Never use this in production."
-        )
-    else:
-        raise RuntimeError(
-            "JWT_SECRET_KEY environment variable is required and was not set. "
-            "Generate one with: python -c \"import secrets; print(secrets.token_hex(32))\" "
-            "and set it as JWT_SECRET_KEY."
-        )
+    raise RuntimeError(
+        "JWT_SECRET_KEY environment variable is required and was not set. "
+        "Generate one with: python -c \"import secrets; print(secrets.token_hex(32))\" "
+        "and set it as JWT_SECRET_KEY."
+    )
 if len(SECRET_KEY.encode("utf-8")) < 32:
     raise RuntimeError("JWT_SECRET_KEY must contain at least 32 bytes.")
 
@@ -182,12 +175,24 @@ def _jwt_verification_key(token: str) -> str:
     return key
 
 
+def _session_timestamp(value: Any) -> Optional[datetime]:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError as exc:
+            raise AuthenticationUnavailable("Session timestamp is invalid") from exc
+    if not isinstance(value, datetime):
+        raise AuthenticationUnavailable("Session timestamp is invalid")
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
 def _session_is_active(session_id: Optional[str], user_id: str, tenant_id: str) -> bool:
     if not session_id:
-        # Production and staging user tokens must be tied to persisted session
-        # state so revocation and idle/absolute expiry cannot be bypassed by
-        # omitting the session claim. Machine principals are handled separately.
-        return runtime_environment() not in {"production", "staging"}
+        return runtime_environment() not in {"staging", "production"}
     if not isinstance(session_id, str):
         return False
     _ensure_revocation_store_ready()
@@ -200,17 +205,14 @@ def _session_is_active(session_id: Optional[str], user_id: str, tenant_id: str) 
         if not row or not row[0] or (row[1] or "ACTIVE") != "ACTIVE":
             return False
         now = datetime.now(timezone.utc)
-        last_activity = row[2]
-        expires_at = row[3]
-        absolute_expires_at = row[4]
-        for timestamp in (last_activity, expires_at, absolute_expires_at):
-            if timestamp is not None and timestamp.tzinfo is None:
-                timestamp = timestamp.replace(tzinfo=timezone.utc)
+        last_activity = _session_timestamp(row[2])
+        expires_at = _session_timestamp(row[3])
+        absolute_expires_at = _session_timestamp(row[4])
         idle_minutes = max(1, int(os.getenv("PESAGUARD_SESSION_IDLE_TIMEOUT_MINUTES", "60")))
         expired = (
-            (expires_at is not None and (expires_at.replace(tzinfo=timezone.utc) if expires_at.tzinfo is None else expires_at) <= now)
-            or (absolute_expires_at is not None and (absolute_expires_at.replace(tzinfo=timezone.utc) if absolute_expires_at.tzinfo is None else absolute_expires_at) <= now)
-            or (last_activity is not None and (last_activity.replace(tzinfo=timezone.utc) if last_activity.tzinfo is None else last_activity) + timedelta(minutes=idle_minutes) <= now)
+            (expires_at is not None and expires_at <= now)
+            or (absolute_expires_at is not None and absolute_expires_at <= now)
+            or (last_activity is not None and last_activity + timedelta(minutes=idle_minutes) <= now)
         )
         if expired:
             session.execute(
@@ -227,19 +229,6 @@ def _session_is_active(session_id: Optional[str], user_id: str, tenant_id: str) 
         return True
     except Exception as exc:
         session.rollback()
-        # Legacy bootstrap schemas are tolerated only for local development/tests.
-        # Production and staging must fail closed if lifecycle columns or session
-        # state cannot be read; otherwise a migration error could bypass expiry
-        # and idle-timeout enforcement.
-        if runtime_environment() not in {"production", "staging"}:
-            try:
-                legacy_row = session.execute(
-                    text("SELECT active FROM user_sessions WHERE id = :session_id AND user_id = :user_id AND tenant_id = :tenant_id"),
-                    {"session_id": session_id, "user_id": user_id, "tenant_id": tenant_id},
-                ).first()
-                return bool(legacy_row and legacy_row[0])
-            except Exception:
-                session.rollback()
         raise AuthenticationUnavailable("Session state is unavailable") from exc
     finally:
         session.close()
@@ -280,9 +269,9 @@ def _account_is_active_and_current(user_id: str, tenant_id: str, authorization_v
 
 
 def auth_required() -> bool:
-    """Require API authentication in staging and production regardless of overrides."""
+    """Allow auth bypass only outside production deployments."""
     environment = runtime_environment()
-    if environment in {"production", "staging"}:
+    if environment in {"staging", "production"}:
         return True
     return os.getenv("PESAGUARD_API_AUTH_REQUIRED", "1") == "1"
 
@@ -356,23 +345,9 @@ def _ensure_revocation_store_ready() -> None:
         try:
             if _RevocationSession is None:
                 database_url = required_env("DATABASE_URL")
-                if database_url.startswith("sqlite"):
-                    engine_kwargs = {"connect_args": {"check_same_thread": False}}
-                    if database_url in {"sqlite://", "sqlite:///:memory:"}:
-                        engine_kwargs["poolclass"] = StaticPool
-                    engine = create_engine(database_url, **engine_kwargs)
-                else:
-                    engine = create_engine(
-                        database_url,
-                        pool_pre_ping=True,
-                        pool_size=int(os.getenv("DB_POOL_SIZE", "5")),
-                        max_overflow=int(os.getenv("DB_MAX_OVERFLOW", "10")),
-                    )
-                try:
-                    from metrics import instrument_engine_query_timing
-                    instrument_engine_query_timing(engine)
-                except Exception:
-                    logger.debug("Revocation store engine query timing instrumentation skipped.", exc_info=True)
+                from database_service import create_database_engine
+
+                engine = create_database_engine(database_url)
                 _revocation_engine = engine
                 _RevocationSession = sessionmaker(bind=engine, expire_on_commit=False)
             engine = _revocation_engine
@@ -475,6 +450,9 @@ class AuthRBAC:
             "read:settings",
             "write:settings",
             "manage:webhooks",
+            "read:webhooks",
+            "read:reconciliation",
+            "write:reports",
             "manage:users",
             "manage:on_call",
             "manage:settings",
@@ -485,10 +463,12 @@ class AuthRBAC:
             "manage:providers",
             "read:providers",
             "read:usage",
+            "manage:imports",
             "bulk:operations",
             "read:metrics",
             "send:communications",
             "read:communications",
+            "manage:communications",
             "export:communications",
             "manage:api_keys",
             "manage:mfa",
@@ -506,6 +486,9 @@ class AuthRBAC:
             "read:settings",
             "write:settings",
             "manage:webhooks",
+            "read:webhooks",
+            "read:reconciliation",
+            "write:reports",
             "manage:users",
             "manage:on_call",
             "manage:settings",
@@ -516,10 +499,12 @@ class AuthRBAC:
             "manage:providers",
             "read:providers",
             "read:usage",
+            "manage:imports",
             "bulk:operations",
             "read:metrics",
             "send:communications",
             "read:communications",
+            "manage:communications",
             "export:communications",
             "manage:api_keys",
             "manage:mfa",
@@ -536,6 +521,7 @@ class AuthRBAC:
             "read:reports",
             "read:transactions",
             "read:revenue",
+            "read:reconciliation",
         ],
         "operations": [
             "read:discrepancies",
@@ -547,6 +533,7 @@ class AuthRBAC:
             "bulk:operations",
             "read:metrics",
             "read:transactions",
+            "read:reconciliation",
         ],
         "analyst": [
             "read:discrepancies",
@@ -557,6 +544,7 @@ class AuthRBAC:
             "read:metrics",
             "read:reports",
             "read:transactions",
+            "read:reconciliation",
         ],
         "auditor": [
             "read:discrepancies",
@@ -569,6 +557,7 @@ class AuthRBAC:
             "read:transactions",
             "read:audit_logs",
             "read:revenue",
+            "read:reconciliation",
         ],
         "read-only": [
             "read:discrepancies",
@@ -585,6 +574,9 @@ class AuthRBAC:
             "read:settings",
             "write:settings",
             "manage:webhooks",
+            "read:webhooks",
+            "read:reconciliation",
+            "write:reports",
             "manage:users",
             "manage:on_call",
             "manage:settings",
@@ -599,6 +591,7 @@ class AuthRBAC:
             "read:metrics",
             "send:communications",
             "read:communications",
+            "manage:communications",
             "export:communications",
             "manage:api_keys",
             "manage:mfa",
@@ -609,6 +602,7 @@ class AuthRBAC:
             "read:discrepancies",
             "write:discrepancies",
             "read:analytics",
+            "read:transactions",
             "read:providers",
             "read:settings",
             "manage:teams",
@@ -629,6 +623,8 @@ class AuthRBAC:
             "manage:teams",
             "manage:departments",
             "manage:billing",
+            "manage:providers",
+            "read:providers",
             "read:usage",
             "read:settings",
             "write:settings",
@@ -860,12 +856,10 @@ class AuthRBAC:
         organization_id: Optional[str] = None,
     ) -> str:
         """Generate a short-lived access JWT with explicit security claims and minimal payload data."""
-        if runtime_environment() in {"production", "staging"} and not (
-            isinstance(session_id, str) and session_id.strip()
-        ):
-            raise ValueError("session_id is required for user access tokens in staging and production.")
         if not _valid_tenant_id(tenant_id):
             raise ValueError("tenant_id must match the configured tenant ID format.")
+        if not session_id and runtime_environment() in {"staging", "production"}:
+            raise ValueError("session_id is required in staging and production.")
         authorization_version = _account_authorization_version(user_id, tenant_id)
         normalized_roles = cls._normalize_roles_for_token(roles)
         permissions = cls._get_permissions_for_roles(normalized_roles)
@@ -896,6 +890,31 @@ class AuthRBAC:
             payload["roles"] = normalized_roles
         if permissions:
             payload["permissions"] = permissions
+        return jwt.encode(payload, _jwt_signing_key(), algorithm=ALGORITHM, headers={"kid": JWT_ACTIVE_KID})
+
+    @classmethod
+    def generate_mfa_enrollment_token(cls, user_id: str, tenant_id: str) -> str:
+        """Issue a short-lived credential restricted to completing MFA enrollment."""
+        if not isinstance(user_id, str) or not user_id.strip():
+            raise ValueError("user_id must be a non-empty string.")
+        if not _valid_tenant_id(tenant_id):
+            raise ValueError("tenant_id must match the configured tenant ID format.")
+        now = datetime.now(timezone.utc)
+        payload = {
+            "type": "mfa_enrollment",
+            "purpose": "mfa_enrollment",
+            "iss": JWT_ISSUER,
+            "aud": JWT_AUDIENCE,
+            "sub": user_id,
+            "user_id": user_id,
+            "tenant_id": tenant_id,
+            "auth_version": _account_authorization_version(user_id, tenant_id),
+            "jti": str(uuid.uuid4()),
+            "iat": now,
+            "nbf": now,
+            "exp": now + timedelta(minutes=10),
+            "scope": "auth:mfa:enroll",
+        }
         return jwt.encode(payload, _jwt_signing_key(), algorithm=ALGORITHM, headers={"kid": JWT_ACTIVE_KID})
 
     @classmethod
@@ -987,9 +1006,45 @@ class AuthRBAC:
         except (jwt.ExpiredSignatureError, jwt.InvalidTokenError):
             return None
 
-        if payload.get("type", "access") != "access":
+        tenant_id = payload.get("tenant_id")
+        token_type = payload.get("type", "access")
+        if not _valid_tenant_id(tenant_id):
             return None
+        from tenant_context import tenant_scope
 
+        with tenant_scope(tenant_id):
+            if token_type == "mfa_enrollment":
+                user_id = payload.get("sub")
+                jti = payload.get("jti")
+                if (
+                    payload.get("purpose") != "mfa_enrollment"
+                    or payload.get("user_id") != user_id
+                    or not isinstance(user_id, str)
+                    or not user_id.strip()
+                    or not isinstance(jti, str)
+                    or not jti.strip()
+                    or payload.get("scope") != "auth:mfa:enroll"
+                    or any(claim in payload for claim in ("roles", "permissions", "session_id", "principal_type"))
+                ):
+                    return None
+                if cls.is_token_revoked(jti) or not _account_is_active_and_current(
+                    user_id, tenant_id, payload.get("auth_version")
+                ):
+                    return None
+                return User(
+                    user_id=user_id,
+                    username="mfa-enrollment",
+                    tenant_id=tenant_id,
+                    roles=[],
+                    permissions=["auth:mfa:enroll"],
+                    principal_type="mfa_enrollment",
+                )
+            if token_type != "access":
+                return None
+            return cls._verify_access_payload(payload, tenant_id)
+
+    @classmethod
+    def _verify_access_payload(cls, payload: Dict[str, Any], tenant_id: str) -> Optional[User]:
         jti = payload.get("jti")
         if not isinstance(jti, str) or not jti.strip():
             return None
@@ -1000,7 +1055,6 @@ class AuthRBAC:
         try:
             user_id = payload.get("sub") or payload["user_id"]
             username = payload.get("username") or payload.get("sub") or "unknown-user"
-            tenant_id = payload["tenant_id"]
         except KeyError as exc:
             logger.warning("JWT payload missing mandatory claim: %s", exc)
             return None
@@ -1010,9 +1064,6 @@ class AuthRBAC:
             return None
         if not isinstance(username, str) or not username.strip():
             logger.warning("JWT payload has invalid username claim")
-            return None
-        if not _valid_tenant_id(tenant_id):
-            logger.warning("JWT payload has invalid tenant_id claim")
             return None
         principal_type = payload.get("principal_type")
         if principal_type is not None:
@@ -1093,7 +1144,88 @@ class AuthRBAC:
 
         if payload.get("type", "access") != "refresh":
             return None
+        tenant_id = payload.get("tenant_id")
+        if not _valid_tenant_id(tenant_id):
+            return None
+        from tenant_context import tenant_scope
 
+        with tenant_scope(tenant_id):
+            return cls._verify_refresh_payload(token, payload, tenant_id)
+
+    @classmethod
+    def inspect_refresh_token_reuse(
+        cls,
+        token: str,
+        trusted_tenant_id: str,
+        session: Any,
+    ) -> str:
+        """Inspect persisted rotation state without consuming or revoking a token."""
+        if (
+            not isinstance(token, str)
+            or not token
+            or len(token) > 8192
+            or not _valid_tenant_id(trusted_tenant_id)
+            or session is None
+            or not callable(getattr(session, "query", None))
+        ):
+            return "invalid_input"
+        try:
+            payload = jwt.decode(
+                token,
+                _jwt_verification_key(token),
+                algorithms=[ALGORITHM],
+                issuer=JWT_ISSUER,
+                audience=JWT_AUDIENCE,
+                leeway=JWT_LEEWAY_SECONDS,
+                options={"require": _REFRESH_TOKEN_REQUIRED_CLAIMS},
+            )
+        except jwt.InvalidTokenError:
+            return "invalid_token"
+
+        tenant_id = payload.get("tenant_id")
+        jti = payload.get("jti")
+        family_id = payload.get("family_id")
+        if payload.get("type") != "refresh":
+            return "invalid_token"
+        if tenant_id != trusted_tenant_id:
+            return "tenant_mismatch"
+        if (
+            not isinstance(jti, str)
+            or not jti
+            or len(jti) > 128
+            or not isinstance(family_id, str)
+            or not family_id
+            or len(family_id) > 128
+        ):
+            return "invalid_token"
+
+        record = session.query(RefreshTokenRecord).filter_by(
+            jti=jti,
+            tenant_id=trusted_tenant_id,
+        ).one_or_none()
+        if (
+            record is None
+            or record.family_id != family_id
+            or not isinstance(record.token_hash, str)
+            or not hmac.compare_digest(
+                record.token_hash,
+                cls._hash_refresh_token(token),
+            )
+        ):
+            return "invalid_token"
+        if record.used_at is not None:
+            return "reused"
+        if record.revoked_at is not None or record.family_revoked:
+            return "inactive"
+        return "not_reused"
+
+    @classmethod
+    def _verify_refresh_payload(
+        cls,
+        token: str,
+        payload: Dict[str, Any],
+        tenant_id: str,
+    ) -> Optional[User]:
         jti = payload.get("jti")
         family_id = payload.get("family_id")
         if not isinstance(jti, str) or not jti.strip() or not isinstance(family_id, str):
@@ -1121,7 +1253,6 @@ class AuthRBAC:
         try:
             user_id = payload["user_id"]
             username = payload["username"]
-            tenant_id = payload["tenant_id"]
         except KeyError as exc:
             logger.warning("JWT payload missing mandatory claim: %s", exc)
             return None
@@ -1131,9 +1262,6 @@ class AuthRBAC:
             return None
         if not isinstance(username, str) or not username.strip():
             logger.warning("JWT payload has invalid username claim")
-            return None
-        if not _valid_tenant_id(tenant_id):
-            logger.warning("JWT payload has invalid tenant_id claim")
             return None
         if not _session_is_active(payload.get("session_id"), user_id, tenant_id):
             logger.warning("JWT payload references an inactive or unknown session")
@@ -1176,6 +1304,7 @@ class AuthRBAC:
             tenant_id=tenant_id,
             roles=normalized_roles,
             permissions=trusted_permissions,
+            session_id=payload.get("session_id"),
         )
 
     @classmethod
@@ -1321,7 +1450,7 @@ class AuthRBAC:
         _ensure_revocation_store_ready()
         session = _RevocationSession()
         try:
-            return session.get(RevokedToken, jti) is not None
+            return session.query(RevokedToken.jti).filter_by(jti=jti).first() is not None
         except Exception as exc:
             session.rollback()
             logger.exception("Failed checking token revocation status for JTI %s", jti)
@@ -1350,7 +1479,7 @@ class AuthRBAC:
         _ensure_revocation_store_ready()
         session = _RevocationSession()
         try:
-            existing = session.get(RevokedToken, jti)
+            existing = session.query(RevokedToken.jti).filter_by(jti=jti).first()
             if not existing:
                 session.add(RevokedToken(jti=jti, reason=reason, revoked_at=datetime.now(timezone.utc)))
                 session.commit()
@@ -1557,9 +1686,10 @@ class AuthRBAC:
                     IAMRoleBinding,
                     IAMRolePermission,
                     OrganizationMembership,
+                    TenantRecord,
                 )
             except ImportError:
-                from models import IAMPermission, IAMRole, IAMRoleBinding, IAMRolePermission, OrganizationMembership
+                from models import IAMPermission, IAMRole, IAMRoleBinding, IAMRolePermission, OrganizationMembership, TenantRecord
 
             subject_type = getattr(user, "principal_type", "user")
             scope_filters = [
@@ -1618,6 +1748,11 @@ class AuthRBAC:
                         permissions.add(cls.normalize_machine_scopes([name])[0])
                     except ValueError:
                         logger.warning("Ignoring malformed database role permission")
+                tenant_owner_id = session.query(TenantRecord.owner_user_id).filter_by(
+                    tenant_id=user.tenant_id,
+                ).scalar()
+                if subject_type == "user" and tenant_owner_id == user.user_id:
+                    permissions.update({"manage:providers", "read:providers"})
                 return permissions
             finally:
                 session.close()
@@ -1641,19 +1776,29 @@ class AuthRBAC:
             return None
 
         _ensure_revocation_store_ready()
-        try:
-            from pesaguard_backend_pipeline.models import ApiKeyRecord
-        except ImportError:
-            from models import ApiKeyRecord
 
         key_hash = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
         session = _RevocationSession()
         try:
-            record = session.query(ApiKeyRecord).filter(
-                ApiKeyRecord.key_hash == key_hash,
-                ApiKeyRecord.active.is_(True),
-                ApiKeyRecord.revoked_at.is_(None),
-            ).first()
+            if session.get_bind().dialect.name == "postgresql":
+                record = session.execute(
+                    text(
+                        "SELECT id, tenant_id, key_prefix, scopes, api_metadata, expires_at "
+                        "FROM public.pesaguard_authenticate_api_key(:key_hash)"
+                    ),
+                    {"key_hash": key_hash},
+                ).first()
+                session.commit()
+            else:
+                try:
+                    from pesaguard_backend_pipeline.models import ApiKeyRecord
+                except ImportError:
+                    from models import ApiKeyRecord
+                record = session.query(ApiKeyRecord).filter(
+                    ApiKeyRecord.key_hash == key_hash,
+                    ApiKeyRecord.active.is_(True),
+                    ApiKeyRecord.revoked_at.is_(None),
+                ).first()
             now = datetime.now(timezone.utc)
             if record is None or (record.expires_at is not None and record.expires_at <= now):
                 return None
@@ -1678,8 +1823,9 @@ class AuthRBAC:
                     return None
             # The role column is retained for compatibility and display only.
             # Every API key is authorized solely by validated persisted scopes.
-            record.last_used_at = now
-            session.commit()
+            if session.get_bind().dialect.name != "postgresql":
+                record.last_used_at = now
+                session.commit()
             return User(
                 user_id=record.id,
                 username=f"api-key:{record.key_prefix}",
@@ -1742,60 +1888,73 @@ def require_auth(required_permission: Optional[str] = None):
                 _record_security_event()
                 return jsonify({"error": "invalid_token", "message": "Token is invalid, expired, or revoked."}), 401
 
-            if getattr(user, "principal_type", "") == "developer_api_key" and user.api_key_ip_allowlist:
-                try:
-                    from security_helpers import get_client_ip
+            if getattr(user, "principal_type", "") == "mfa_enrollment" and (
+                request.method != "POST"
+                or request.path not in {"/auth/mfa/enroll", "/auth/mfa/enroll/verify"}
+            ):
+                _record_security_event()
+                return jsonify({
+                    "error": "mfa_enrollment_token_restricted",
+                    "message": "This credential can only complete MFA enrollment.",
+                }), 403
 
-                    client_ip = ipaddress.ip_address(get_client_ip(request))
-                    ip_permitted = any(
-                        client_ip in ipaddress.ip_network(network, strict=False)
-                        for network in user.api_key_ip_allowlist
-                    )
-                except ValueError:
-                    ip_permitted = False
-                if not ip_permitted:
-                    _record_security_event()
-                    return jsonify({"error": "ip_not_allowed", "message": "This API key is not allowed from this IP address."}), 403
+            from tenant_context import tenant_scope
 
-            if required_permission:
-                try:
-                    permitted = AuthRBAC.check_permission(user, required_permission)
-                except AuthenticationUnavailable:
-                    _record_security_event()
-                    return jsonify({
-                        "error": "authorization_unavailable",
-                        "message": "Authorization state is temporarily unavailable.",
-                    }), 503
-                if not permitted:
-                    _record_security_event()
-                    # Safe denial: internal reason stays server-side; the
-                    # caller learns only the mapped public error code.
+            with tenant_scope(user.tenant_id):
+                if getattr(user, "principal_type", "") == "developer_api_key" and user.api_key_ip_allowlist:
                     try:
-                        from pesaguard_backend_pipeline.authorization_policy import (
-                            safe_public_error,
-                        )
-                    except ImportError:
-                        from authorization_policy import safe_public_error
-                    internal_reason = (
-                        "missing_scope"
-                        if required_permission not in user.permissions
-                        else "resource_denied"
-                    )
-                    logger.warning(
-                        "authorization.denied reason=%s user=%s permission=%s",
-                        user.user_id, internal_reason, required_permission,
-                    )
-                    public_error = safe_public_error(internal_reason)
-                    status = 403
-                    return jsonify({"error": public_error, "message": "Access denied."}), status
+                        from security_helpers import get_client_ip
 
-            g.user = user
-            try:
-                from logging_utils import bind_observability_context
-                bind_observability_context(tenant_id=user.tenant_id)
-            except Exception:
-                logger.debug("Unable to bind authenticated observability context", exc_info=True)
-            return f(*args, **kwargs)
+                        client_ip = ipaddress.ip_address(get_client_ip(request))
+                        ip_permitted = any(
+                            client_ip in ipaddress.ip_network(network, strict=False)
+                            for network in user.api_key_ip_allowlist
+                        )
+                    except ValueError:
+                        ip_permitted = False
+                    if not ip_permitted:
+                        _record_security_event()
+                        return jsonify({"error": "ip_not_allowed", "message": "This API key is not allowed from this IP address."}), 403
+
+                if required_permission:
+                    try:
+                        permitted = AuthRBAC.check_permission(user, required_permission)
+                    except AuthenticationUnavailable:
+                        _record_security_event()
+                        return jsonify({
+                            "error": "authorization_unavailable",
+                            "message": "Authorization state is temporarily unavailable.",
+                        }), 503
+                    if not permitted:
+                        _record_security_event()
+                        # Safe denial: internal reason stays server-side; the
+                        # caller learns only the mapped public error code.
+                        try:
+                            from pesaguard_backend_pipeline.authorization_policy import (
+                                safe_public_error,
+                            )
+                        except ImportError:
+                            from authorization_policy import safe_public_error
+                        internal_reason = (
+                            "missing_scope"
+                            if required_permission not in user.permissions
+                            else "resource_denied"
+                        )
+                        logger.warning(
+                            "authorization.denied reason=%s user=%s permission=%s",
+                            user.user_id, internal_reason, required_permission,
+                        )
+                        public_error = safe_public_error(internal_reason)
+                        status = 403
+                        return jsonify({"error": public_error, "message": "Access denied."}), status
+
+                g.user = user
+                try:
+                    from logging_utils import bind_observability_context
+                    bind_observability_context(tenant_id=user.tenant_id)
+                except Exception:
+                    logger.debug("Unable to bind authenticated observability context", exc_info=True)
+                return f(*args, **kwargs)
 
         setattr(decorated_function, "required_permission", required_permission)
         return decorated_function
@@ -1837,7 +1996,10 @@ def require_tenant_access():
                 logger.warning("Tenant access violation attempt by user %s on tenant %s", g.user.user_id, tenant_id)
                 return jsonify({"error": "tenant_access_denied", "message": "Access to this tenant scope is forbidden."}), 403
 
-            return f(*args, **kwargs)
+            from tenant_context import tenant_scope
+
+            with tenant_scope(tenant_id):
+                return f(*args, **kwargs)
 
         return decorated_function
 
@@ -1877,7 +2039,10 @@ def require_resource_access(required_permission: str, resource_id_argument: str 
                 if not AuthRBAC.check_permission(user, required_permission):
                     return jsonify({"error": "insufficient_scope", "message": "The credential lacks the required scope."}), 403
                 return jsonify({"error": "resource_not_found", "message": "The requested resource was not found."}), 404
-            return f(*args, **kwargs)
+            from tenant_context import tenant_scope
+
+            with tenant_scope(user.tenant_id):
+                return f(*args, **kwargs)
         return decorated_function
     return decorator
 
@@ -1885,3 +2050,8 @@ def require_resource_access(required_permission: str, resource_id_argument: str 
 def get_current_user() -> Optional[User]:
     """Retrieve the authenticated User principal from the Flask request context."""
     return getattr(g, "user", None)
+
+
+_auth_module = sys.modules[__name__]
+sys.modules["auth_rbac"] = _auth_module
+sys.modules["pesaguard_backend_pipeline.auth_rbac"] = _auth_module

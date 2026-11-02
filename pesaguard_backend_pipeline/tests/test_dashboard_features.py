@@ -3,9 +3,6 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 import app_2
-import auth_rbac
-from auth_rbac import AuthRBAC, _RevocationBase, configure_revocation_store
-from auth_seed import seed_account
 from models import Base, Discrepancy
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -16,11 +13,11 @@ def client(monkeypatch):
     engine = create_engine("sqlite:///:memory:")
     SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
     Base.metadata.create_all(engine)
-    _RevocationBase.metadata.create_all(engine)
 
     monkeypatch.setattr(app_2, "engine", engine)
     monkeypatch.setattr(app_2, "primary_engine", engine)
     monkeypatch.setattr(app_2, "SessionLocal", SessionLocal)
+    from auth_rbac import _RevocationBase, configure_revocation_store
     from models import UserAccount
 
     _RevocationBase.metadata.create_all(engine)
@@ -48,23 +45,6 @@ def client(monkeypatch):
 
     with app_2.app.test_client() as test_client:
         yield test_client, {"Authorization": f"Bearer {token}"}
-
-
-@pytest.fixture
-def auth_headers(client):
-    seed_account(
-        app_2.SessionLocal,
-        user_id="features-ops",
-        tenant_id="tenant-a",
-        roles=["operations"],
-    )
-    token = AuthRBAC.generate_token(
-        user_id="features-ops",
-        username="features-ops",
-        tenant_id="tenant-a",
-        roles=["operations"],
-    )
-    return {"Authorization": f"Bearer {token}"}
 
 
 def seed_discrepancy(session, **overrides):

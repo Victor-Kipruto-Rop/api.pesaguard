@@ -45,6 +45,14 @@ PesaGuard currently runs a Flask and SQLAlchemy backend with PostgreSQL as the p
 6. Publish or enqueue work through the outbox or worker boundary.
 7. Reconcile, notify, measure, and expose a traceable result.
 
+## Onboarding organization verification
+
+The onboarding verification submission persists a tenant- and user-scoped job keyed by an HMAC of the saved profile and evidence manifest before dispatching the job to the configured RQ queue. Repeated submissions of an unchanged profile and evidence set reuse the same job identity. The authenticated status endpoint exposes the persisted state so a later session can resume polling. Progress beyond verification and final workspace provisioning require a persisted `verified` decision; changes to verification profile fields or evidence invalidate a prior approval.
+
+The worker retrieves private R2 objects by tenant-scoped database reference, verifies signatures and SHA-256 digests, then runs local OCR, metadata/timestamp indicators, tenant-scoped duplicate checks, entity/registration fuzzy matching, and the existing KRA PIN checksum. Automated results are persisted as review signals: they do not establish authenticity, query a government registry, or approve an organization. Missing OCR or suspicious/mismatching signals route to `review_required`. Users with the existing `manage:security` permission can review tenant-scoped submissions through the `/organization-verification-reviews` dashboard page and authorized review APIs. Approval is allowed only when the saved profile and evidence still match the submitted manifest and integrity checks pass; decisions require an idempotency key and reason and create an append-only audit record. No applicant-facing or operator notification is emitted on completion at this stage.
+
+The `20261023_onboarding_evidence` migration adds the evidence and verification-job tables with tenant row-level security. The `20261024_onboarding_r2_checks` migration adds R2 references, storage state, and persisted check results. Apply migrations only with a least-privilege `PESAGUARD_APPLICATION_DB_ROLE`; migrations are not applied automatically by application startup.
+
 ## Interfaces and invariants
 
 - Public API routes belong under `/api/v1` unless a documented compatibility alias exists.

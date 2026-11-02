@@ -237,7 +237,9 @@ def test_broker_unavailable_raises_without_acknowledging_event(monkeypatch):
     producer._circuit_breaker.state = "CLOSED"
     producer._circuit_breaker.failure_count = 0
     with pytest.raises(ConnectionError):
-        producer.publish_transaction_event("mpesa.transactions.raw", {"TransID": "broker-down"})
+        producer.publish_transaction_event(
+            "mpesa.transactions.raw", {"TransID": "broker-down", "tenant_id": "tenant-a"}
+        )
 
 
 def test_batch_publish_preserves_per_message_delivery_results(monkeypatch):
@@ -271,7 +273,11 @@ def test_batch_publish_preserves_per_message_delivery_results(monkeypatch):
 
     results = producer.publish_transaction_batch_results(
         "mpesa.transactions.raw",
-        [{"TransID": "tx-1"}, {"TransID": "tx-2"}, {"TransID": "tx-3"}],
+        [
+            {"TransID": "tx-1", "tenant_id": "tenant-a"},
+            {"TransID": "tx-2", "tenant_id": "tenant-a"},
+            {"TransID": "tx-3", "tenant_id": "tenant-a"},
+        ],
     )
 
     assert results == [True, False, True]
@@ -293,8 +299,6 @@ def test_network_failure_is_retried_then_dead_lettered():
 
 def test_durable_retry_and_dlq_state_loads_timestamp_alias(monkeypatch):
     import json
-    import sys
-    import types
 
     event = _event(event_id="durable-state")
 
@@ -320,16 +324,14 @@ def test_durable_retry_and_dlq_state_loads_timestamp_alias(monkeypatch):
                 })]
             return []
 
-    redis_client = FakeRedis()
-    monkeypatch.setitem(
-        sys.modules,
-        "redis",
-        types.SimpleNamespace(from_url=lambda *args, **kwargs: redis_client),
-    )
-    monkeypatch.setenv("PESAGUARD_EVENT_STATE_REDIS_URL", "redis://event-state-test")
-    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "test")
+        def sadd(self, key, member):
+            return 1
 
-    controller = EventDeliveryController()
+        def delete(self, key):
+            return 1
+
+    redis_client = FakeRedis()
+    controller = EventDeliveryController(redis_client=redis_client)
 
     assert controller.retry_queue[0].event.event_id == event.event_id
     assert controller.dlq[0].event.event_id == event.event_id

@@ -13,17 +13,26 @@ from typing import Any, Callable
 
 from sqlalchemy.orm import Session
 
+from data_protection import decrypt_value
+from tenant_context import tenant_scope
 import time
 from .core.enums import CommunicationChannel, CommunicationPriority
-from .core.error_categories import ProviderErrorCategory, category_for_exception, is_retryable
+from .core.error_categories import category_for_exception, is_retryable
 from .core.interfaces import NotificationRequest
 from .core.state_machine import transition
 from .core.exceptions import CommunicationError
 from .cost import build_cost
 from .incidents import report_incident, sla_breach
-from .models import CommunicationAttempt, CommunicationNotification
+from .models import (
+    CommunicationAttempt,
+    CommunicationConsent,
+    CommunicationNotification,
+    CommunicationPreference,
+)
 from .outbox import claim_entries, complete_entry, fail_entry
 from .providers.factory import build_africas_talking_provider
+from .providers.email import EmailProviderConfig, EmailProviderFactory
+from worker_health import refresh_worker_heartbeat
 
 logger = logging.getLogger(__name__)
 
@@ -31,25 +40,103 @@ _PROVIDER_FAILURE_THRESHOLD = max(1, int(os.getenv("PESAGUARD_COMMUNICATION_PROV
 _MAX_ATTEMPTS_DEFAULT = 5
 
 
+def _default_channel_provider(
+    channel: CommunicationChannel,
+    *,
+    fallback_factory: Callable[[], Any] | None = None,
+) -> Any:
+    if channel is CommunicationChannel.EMAIL:
+        return EmailProviderFactory(config=EmailProviderConfig.from_environment()).create()
+    if channel is CommunicationChannel.SMS:
+        return (fallback_factory or build_africas_talking_provider)()
+    return (fallback_factory or build_africas_talking_provider)()
+
+
 def process_outbox_once(
     session: Session,
     *,
     provider_factory: Callable[[], Any] = build_africas_talking_provider,
+    channel_provider_factory: Callable[[CommunicationChannel], Any] | None = None,
     worker_id: str | None = None,
     limit: int = 50,
     publish_events: bool = True,
 ) -> int:
     worker_id = worker_id or f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
-    entries = claim_entries(session, worker_id=worker_id, limit=limit)
+    if limit <= 0:
+        return 0
+    if session.get_bind().dialect.name == "postgresql":
+        from tenant_registry import list_active_tenant_ids
+
+        tenant_ids = list_active_tenant_ids()
+
+        processed = 0
+        remaining = limit
+        for tenant_id in tenant_ids:
+            if remaining <= 0:
+                break
+            with tenant_scope(tenant_id):
+                tenant_session = Session(bind=session.get_bind())
+                try:
+                    tenant_processed = _process_outbox_in_scope(
+                        tenant_session,
+                        worker_id=worker_id,
+                        limit=remaining,
+                        provider_factory=provider_factory,
+                        channel_provider_factory=channel_provider_factory,
+                        publish_events=publish_events,
+                        tenant_id=tenant_id,
+                    )
+                    processed += tenant_processed
+                    remaining -= tenant_processed
+                finally:
+                    tenant_session.close()
+        return processed
+
+    return _process_outbox_in_scope(
+        session,
+        worker_id=worker_id,
+        limit=limit,
+        provider_factory=provider_factory,
+        channel_provider_factory=channel_provider_factory,
+        publish_events=publish_events,
+        tenant_id=None,
+    )
+
+
+def _process_outbox_in_scope(
+    session: Session,
+    *,
+    worker_id: str,
+    limit: int,
+    provider_factory: Callable[[], Any],
+    channel_provider_factory: Callable[[CommunicationChannel], Any] | None,
+    publish_events: bool,
+    tenant_id: str | None,
+) -> int:
+    entries = claim_entries(session, worker_id=worker_id, limit=limit, tenant_id=tenant_id)
     provider_failures: dict[str, int] = {}
     for entry in entries:
         notification = session.query(CommunicationNotification).filter_by(id=entry.notification_id).one()
+        metadata = dict(notification.metadata_json or {})
+        if (
+            metadata.get("purpose") == "marketing"
+            and not _marketing_consent_is_active(session, notification)
+        ):
+            notification.status = transition(notification.status, "cancelled")
+            notification.metadata_json = {
+                **metadata,
+                "suppression_reason": "marketing_consent_revoked_or_disabled",
+            }
+            complete_entry(session, entry, worker_id=worker_id)
+            session.commit()
+            continue
         notification.status = transition(notification.status, "processing")
         _report_sla_breach_if_needed(session, notification)
         started_at = datetime.now(timezone.utc)
         attempt = CommunicationAttempt(
             id=f"attempt_{uuid.uuid4().hex}",
             notification_id=notification.id,
+            tenant_id=notification.tenant_id,
             attempt_number=entry.attempt_count,
             provider=notification.provider or "unknown",
             status="processing",
@@ -58,17 +145,31 @@ def process_outbox_once(
         )
         session.add(attempt)
         try:
-            provider = provider_factory()
+            channel = CommunicationChannel(notification.channel)
+            provider = (
+                channel_provider_factory(channel)
+                if channel_provider_factory
+                else _default_channel_provider(channel, fallback_factory=provider_factory)
+            )
+            recipient = notification.recipient
+            if channel is CommunicationChannel.PUSH:
+                recipient = decrypt_value(recipient)
+                if not isinstance(recipient, str) or not recipient:
+                    raise ValueError("stored push recipient is invalid")
             request = NotificationRequest(
                 tenant_id=notification.tenant_id,
-                recipient=notification.recipient,
+                recipient=recipient,
                 message=notification.message,
-                channel=CommunicationChannel(notification.channel),
+                channel=channel,
                 priority=CommunicationPriority(notification.priority),
                 idempotency_key=notification.idempotency_key,
                 notification_id=notification.id,
                 template_id=notification.template_id,
-                variables=notification.metadata_json or {},
+                variables={
+                    key: value
+                    for key, value in dict(notification.metadata_json or {}).items()
+                    if key not in {"request_fingerprint", "email_cost", "email_latency_ms"}
+                },
                 correlation_id=notification.correlation_id,
                 trace_id=notification.trace_id,
             )
@@ -98,6 +199,28 @@ def process_outbox_once(
                                  provider_failures=provider_failures)
         session.commit()
     return len(entries)
+
+
+def _marketing_consent_is_active(session: Session, notification: CommunicationNotification) -> bool:
+    consent = session.query(CommunicationConsent.id).filter_by(
+        tenant_id=notification.tenant_id,
+        recipient=notification.recipient,
+        channel=notification.channel,
+        purpose="marketing",
+        granted=1,
+    ).one_or_none()
+    if consent is None:
+        return False
+    preference = session.query(CommunicationPreference).filter_by(
+        tenant_id=notification.tenant_id,
+        recipient=notification.recipient,
+    ).one_or_none()
+    if preference is None:
+        return True
+    if not bool(preference.marketing_opt_in):
+        return False
+    channels = preference.channels or []
+    return not channels or notification.channel in channels
 
 
 def _handle_send_failure(
@@ -236,6 +359,7 @@ def run_worker(session_factory: Callable[[], Session], *, provider_factory: Call
     interval = max(1, int(os.getenv("PESAGUARD_OUTBOX_POLL_SECONDS", "5")))
     governor = RateGovernor(provider_rates={"africas_talking": default_provider_rate_per_minute()})
     while True:
+        refresh_worker_heartbeat("communications")
         session = session_factory()
         try:
             processed = process_outbox_once(session, provider_factory=provider_factory, worker_id=worker_id)

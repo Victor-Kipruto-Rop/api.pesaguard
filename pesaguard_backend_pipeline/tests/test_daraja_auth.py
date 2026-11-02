@@ -7,23 +7,7 @@ import pytest
 sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
 
 from shared.daraja.auth_client import DarajaAuthClient
-from shared.daraja.oauth import DarajaOAuth
-
-
-@pytest.fixture(autouse=True)
-def no_durable_oauth_cache(monkeypatch):
-    """Keep these tests hermetic against a real REDIS_URL in the environment.
-
-    DarajaOAuth durably caches tokens in Redis, keyed by ``base_url:client_id``
-    (tenant_id is not part of that key). Both tests below use the same
-    placeholder ``consumer_key="k"``, so with a live Redis they read back each
-    other's cached token instead of driving the DummySession these tests
-    define -- passing or failing depending on suite run order rather than on
-    the caching/refresh logic under test. Two real tenants would never share a
-    live consumer_key, so this collision is a test fixture artifact, not a
-    production concern; disable the durable cache here rather than change it.
-    """
-    monkeypatch.setattr(DarajaOAuth, "_get_redis_client", lambda self: None)
+from shared.daraja.circuit_breaker import CircuitBreaker, CircuitOpenError
 
 
 class DummyResponse:
@@ -37,6 +21,8 @@ class DummyResponse:
 
 
 def test_token_is_cached(monkeypatch):
+    monkeypatch.delenv("REDIS_URL", raising=False)
+
     class DummySession:
         def __init__(self):
             self.calls = 0
@@ -61,6 +47,8 @@ def test_token_is_cached(monkeypatch):
 
 
 def test_401_triggers_refresh(monkeypatch):
+    monkeypatch.delenv("REDIS_URL", raising=False)
+
     class DummySession:
         def __init__(self):
             self.oauth_calls = 0
@@ -89,3 +77,158 @@ def test_401_triggers_refresh(monkeypatch):
     assert response.status_code == 200
     assert session.oauth_calls >= 2
     assert session.request_calls == 2
+
+
+def test_circuit_breaker_opens_and_recovers_after_a_single_probe():
+    current_time = [100.0]
+    breaker = CircuitBreaker(
+        failure_threshold=2,
+        recovery_timeout_seconds=30,
+        clock=lambda: current_time[0],
+    )
+
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="provider unavailable"):
+            breaker.call(lambda: (_ for _ in ()).throw(RuntimeError("provider unavailable")))
+
+    assert breaker.snapshot() == {
+        "state": "open",
+        "consecutive_failures": 2,
+        "retry_after_seconds": 30,
+        "probe_in_flight": False,
+    }
+    with pytest.raises(CircuitOpenError):
+        breaker.call(lambda: "not called")
+
+    current_time[0] += 30
+    result = breaker.call(lambda: "recovered")
+
+    assert result == "recovered"
+    assert breaker.snapshot() == {
+        "state": "closed",
+        "consecutive_failures": 0,
+        "retry_after_seconds": 0,
+        "probe_in_flight": False,
+    }
+
+
+def test_circuit_breaker_allows_only_one_half_open_probe():
+    from threading import Event, Thread
+
+    current_time = [0.0]
+    breaker = CircuitBreaker(
+        failure_threshold=1,
+        recovery_timeout_seconds=1,
+        clock=lambda: current_time[0],
+    )
+    with pytest.raises(RuntimeError):
+        breaker.call(lambda: (_ for _ in ()).throw(RuntimeError("failure")))
+    current_time[0] = 1.0
+    probe_started = Event()
+    release_probe = Event()
+    probe_result = []
+
+    def probe():
+        return breaker.call(
+            lambda: (probe_started.set(), release_probe.wait(timeout=2), "ok")[-1]
+        )
+
+    thread = Thread(target=lambda: probe_result.append(probe()))
+    thread.start()
+    assert probe_started.wait(timeout=1)
+    with pytest.raises(CircuitOpenError):
+        breaker.call(lambda: "second probe")
+    release_probe.set()
+    thread.join(timeout=2)
+
+    assert not thread.is_alive()
+    assert probe_result == ["ok"]
+    assert breaker.snapshot()["state"] == "closed"
+
+
+def test_in_flight_success_does_not_close_circuit_after_another_call_opens_it():
+    from threading import Event, Thread
+
+    breaker = CircuitBreaker(failure_threshold=1, recovery_timeout_seconds=5)
+    operation_started = Event()
+    release_operation = Event()
+    operation_result = []
+
+    def operation():
+        return breaker.call(
+            lambda: (
+                operation_started.set(),
+                release_operation.wait(timeout=2),
+                "ok",
+            )[-1]
+        )
+
+    thread = Thread(target=lambda: operation_result.append(operation()))
+    thread.start()
+    assert operation_started.wait(timeout=1)
+
+    with pytest.raises(RuntimeError, match="provider unavailable"):
+        breaker.call(
+            lambda: (_ for _ in ()).throw(RuntimeError("provider unavailable"))
+        )
+    assert breaker.snapshot()["state"] == "open"
+
+    release_operation.set()
+    thread.join(timeout=2)
+
+    assert not thread.is_alive()
+    assert operation_result == ["ok"]
+    assert breaker.snapshot()["state"] == "open"
+
+
+def test_daraja_request_circuit_breaker_blocks_calls_until_recovery(monkeypatch):
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    current_time = [10.0]
+    breaker = CircuitBreaker(
+        failure_threshold=1,
+        recovery_timeout_seconds=5,
+        clock=lambda: current_time[0],
+    )
+
+    class DummySession:
+        def __init__(self):
+            self.oauth_calls = 0
+            self.request_calls = 0
+
+        def get(self, url, auth=None, timeout=None):
+            self.oauth_calls += 1
+            return DummyResponse(
+                status_code=200,
+                json_data={"access_token": "token-1", "expires_in": 3600},
+            )
+
+        def request(self, method, url, headers=None, **kwargs):
+            self.request_calls += 1
+            if self.request_calls == 1:
+                return DummyResponse(status_code=503)
+            return DummyResponse(status_code=200)
+
+    session = DummySession()
+    client = DarajaAuthClient(
+        tenant_id="tenant-circuit",
+        credentials={"consumer_key": "k", "consumer_secret": "s"},
+        session=session,
+        circuit_breaker=breaker,
+    )
+    monkeypatch.setattr(
+        "shared.daraja.auth_client.retry_with_backoff",
+        lambda operation, **_: operation(),
+    )
+
+    with pytest.raises(RuntimeError, match="temporary failure"):
+        client.request("GET", "https://sandbox.safaricom.co.ke/test")
+    with pytest.raises(CircuitOpenError):
+        client.request("GET", "https://sandbox.safaricom.co.ke/test")
+    assert session.request_calls == 1
+
+    current_time[0] += 5
+    response = client.request("GET", "https://sandbox.safaricom.co.ke/test")
+
+    assert response.status_code == 200
+    assert session.request_calls == 2
+    assert breaker.snapshot()["state"] == "closed"

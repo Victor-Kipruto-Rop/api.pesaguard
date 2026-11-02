@@ -12,6 +12,7 @@ from typing import Any, Dict, Optional
 
 import requests
 
+from shared.daraja.circuit_breaker import CircuitBreaker
 from shared.daraja.oauth import DarajaOAuth
 from utils.retries import retry_with_backoff
 
@@ -27,12 +28,14 @@ class DarajaAuthClient:
         credentials: Optional[Dict[str, Any]] = None,
         cache: Optional[Any] = None,
         session: Optional[requests.Session | Any] = None,
+        circuit_breaker: Optional[CircuitBreaker] = None,
     ):
         self.tenant_id = tenant_id or "default"
         self.credentials = credentials or {}
         self.cache = cache
         self._token_cache_key = f"pesaguard:daraja:token:{self.tenant_id}"
         self.session = session or requests.Session()
+        self.circuit_breaker = circuit_breaker or CircuitBreaker()
 
         self.oauth = DarajaOAuth(
             client_id=self.credentials.get("consumer_key", ""),
@@ -93,23 +96,42 @@ class DarajaAuthClient:
         """Execute an authenticated HTTP request against Daraja APIs, handling token expiration."""
         headers = dict(kwargs.pop("headers", {}) or {})
 
-        def _send_once() -> requests.Response:
-            token = self.get_access_token()
-            headers["Authorization"] = "Bearer " + token
-            response = self.session.request(method=method, url=url, headers=headers, **kwargs)
-            if response.status_code >= 500:
-                raise RuntimeError(f"daraja upstream temporary failure: {response.status_code}")
+        def _request_with_retries() -> requests.Response:
+            def _send_once() -> requests.Response:
+                token = self.get_access_token()
+                headers["Authorization"] = "Bearer " + token
+                response = self.session.request(
+                    method=method,
+                    url=url,
+                    headers=headers,
+                    **kwargs,
+                )
+                if response.status_code >= 500:
+                    raise RuntimeError(
+                        f"daraja upstream temporary failure: {response.status_code}"
+                    )
+                return response
+
+            response = retry_with_backoff(
+                _send_once,
+                retries=5,
+                base=0.5,
+                max_backoff=30,
+                jitter="full",
+            )
+            if response.status_code == 401:
+                logger.warning(
+                    "Daraja API request returned 401 for tenant=%s. Refreshing token and retrying once.",
+                    self.tenant_id,
+                )
+                refreshed = self.force_refresh()
+                headers["Authorization"] = "Bearer " + refreshed
+                response = self.session.request(
+                    method=method,
+                    url=url,
+                    headers=headers,
+                    **kwargs,
+                )
             return response
 
-        response = retry_with_backoff(_send_once, retries=5, base=0.5, max_backoff=30, jitter="full")
-
-        if response.status_code == 401:
-            logger.warning(
-                "Daraja API request returned 401 for tenant=%s. Refreshing token and retrying once.",
-                self.tenant_id,
-            )
-            refreshed = self.force_refresh()
-            headers["Authorization"] = "Bearer " + refreshed
-            response = self.session.request(method=method, url=url, headers=headers, **kwargs)
-
-        return response
+        return self.circuit_breaker.call(_request_with_retries)

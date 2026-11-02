@@ -67,6 +67,19 @@ def test_api_idempotency_key_replays_without_duplication(api_client):
         assert session.query(IdempotencyRecord).count() == 1
 
 
+def test_api_idempotency_rejects_reuse_with_different_payload(api_client):
+    client, store = api_client
+    first = _request(client, "api-key-conflict", transaction_id="first-transaction")
+    conflicting = _request(client, "api-key-conflict", transaction_id="different-transaction")
+
+    assert first.status_code == 200
+    assert conflicting.status_code == 409
+    assert conflicting.json["error"] == "idempotency_conflict"
+    with store.Session() as session:
+        assert session.query(Transaction).count() == 1
+        assert session.query(IdempotencyRecord).count() == 1
+
+
 def test_api_idempotency_requires_key_and_tenant(api_client):
     client, _ = api_client
     assert client.post("/api/v1/transactions", json={}).status_code == 400

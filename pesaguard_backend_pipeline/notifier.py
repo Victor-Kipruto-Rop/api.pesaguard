@@ -8,15 +8,18 @@ exponential backoff retries, localized templates (English/Swahili), and structur
 from __future__ import annotations
 
 import json
+import hashlib
+from html import escape
 import logging
+import math
 import os
 import smtplib
 import time
-import urllib.error
-import urllib.request
-from urllib.parse import urlsplit
 from email.message import EmailMessage
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
+from urllib.parse import urlsplit
+
+import requests
 
 try:
     from africas_talking import AfricasTalkingClient
@@ -25,8 +28,10 @@ except ImportError:
     HAS_AFRICAS_TALKING = False
 
 from alert_template_loader import load_alert_fields, render_message_template
-from email_branding import escape_email_value, render_branded_email
+from email_addresses import EMAIL_ADDRESSES
+from email_branding import render_branded_email_html
 from localization_utils import format_ke_currency, format_ke_datetime, normalise_locale
+from resend_email import ResendAPIError, ResendEmailClient
 
 logger = logging.getLogger("pesaguard.alerting")
 
@@ -48,36 +53,73 @@ RETRY_BACKOFF_SECONDS = float(os.getenv("ALERT_RETRY_BACKOFF_SECONDS", "1.0"))
 sms_client = AfricasTalkingClient() if HAS_AFRICAS_TALKING else None
 
 
-def send_slack_alert(discrepancy: Dict[str, Any], locale: str = "en", max_retries: int = SLACK_RETRIES) -> bool:
+def _is_allowed_slack_webhook_url(value: str) -> bool:
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+    except ValueError:
+        return False
+    return (
+        parsed.scheme == "https"
+        and parsed.hostname is not None
+        and parsed.hostname.lower() == "hooks.slack.com"
+        and port in {None, 443}
+        and parsed.username is None
+        and parsed.password is None
+        and parsed.path.startswith("/services/")
+        and not parsed.query
+        and not parsed.fragment
+    )
+
+
+def is_alert_channel_configured(channel: str) -> bool:
+    """Return whether a direct alert channel can make a delivery attempt."""
+    if channel == "slack":
+        return bool(SLACK_WEBHOOK_URL and _is_allowed_slack_webhook_url(SLACK_WEBHOOK_URL))
+    if channel == "sms":
+        return bool(SMS_RECIPIENT and sms_client)
+    return False
+
+
+def _slack_retry_delay_seconds(
+    attempt: int,
+    status_code: Optional[int] = None,
+    retry_after: Optional[str] = None,
+) -> float:
+    if status_code == 429 and retry_after:
+        try:
+            requested_delay = float(retry_after)
+        except ValueError:
+            requested_delay = -1
+        if math.isfinite(requested_delay) and requested_delay >= 0:
+            return min(requested_delay, 300)
+    configured_delay = RETRY_BACKOFF_SECONDS * (2 ** min(attempt, 10))
+    return max(0, min(configured_delay, 300))
+
+
+def send_slack_alert(
+    discrepancy: Dict[str, Any],
+    locale: str = "en",
+    max_retries: int = SLACK_RETRIES,
+    on_attempt: Callable[[int], None] | None = None,
+) -> bool:
     """Send alert payload to Slack via webhook with exponential retries.
 
     Args:
         discrepancy: Discrepancy anomaly dictionary
         locale: Message locale code ('en' or 'sw')
-        max_retries: Maximum retry attempts on network error
+        max_retries: Maximum retry attempts on network or retryable HTTP errors
 
     Returns:
         True if delivered successfully, False otherwise
     """
+    if max_retries < 0:
+        raise ValueError("max_retries must not be negative")
     if not SLACK_WEBHOOK_URL:
         logger.warning("SLACK_WEBHOOK_URL is not set; skipping Slack alert dispatch for trans_id=%s", discrepancy.get("trans_id"))
         return False
-    try:
-        webhook_url = urlsplit(SLACK_WEBHOOK_URL)
-        webhook_port = webhook_url.port
-    except ValueError:
-        logger.error("Slack webhook URL is malformed.")
-        return False
-    if (
-        webhook_url.scheme != "https"
-        or webhook_url.hostname != "hooks.slack.com"
-        or webhook_port not in (None, 443)
-        or webhook_url.username
-        or webhook_url.password
-        or webhook_url.query
-        or webhook_url.fragment
-    ):
-        logger.error("Slack webhook URL must target hooks.slack.com over HTTPS without credentials.")
+    if not _is_allowed_slack_webhook_url(SLACK_WEBHOOK_URL):
+        logger.error("SLACK_WEBHOOK_URL must use the approved HTTPS Slack webhook endpoint")
         return False
 
     trans_id = discrepancy.get("trans_id", "unknown")
@@ -87,37 +129,62 @@ def send_slack_alert(discrepancy: Dict[str, Any], locale: str = "en", max_retrie
     body = json.dumps({"text": text}).encode("utf-8")
 
     for attempt in range(max_retries + 1):
+        if on_attempt is not None:
+            on_attempt(attempt + 1)
         try:
-            req = urllib.request.Request(
+            with requests.post(
                 SLACK_WEBHOOK_URL,
                 data=body,
                 headers={"Content-Type": "application/json"},
-            )
-            with urllib.request.urlopen(req, timeout=5) as resp:  # nosec B310: HTTPS Slack hostname and port are allowlisted above.
-                if resp.status == 200:
+                timeout=5,
+                allow_redirects=False,
+            ) as resp:
+                if resp.status_code == 200:
                     logger.info("Slack alert sent successfully trans_id=%s tenant_id=%s", trans_id, tenant_id)
                     return True
-                
-                logger.error("Slack alert failed with status %d (attempt %d/%d)", resp.status, attempt + 1, max_retries + 1)
-        except urllib.error.URLError as e:
-            if attempt < max_retries:
-                backoff = RETRY_BACKOFF_SECONDS * (2 ** attempt)
-                logger.warning(
-                    "Slack alert delivery failed (attempt %d/%d): %s. Retrying in %.1fs...",
-                    attempt + 1, max_retries + 1, e, backoff
+                if resp.status_code != 429 and resp.status_code < 500:
+                    logger.error("Slack alert rejected with status %d", resp.status_code)
+                    return False
+                if attempt >= max_retries:
+                    logger.error(
+                        "Slack alert delivery failed after %d attempts with status %d",
+                        max_retries + 1,
+                        resp.status_code,
+                    )
+                    return False
+                backoff = _slack_retry_delay_seconds(
+                    attempt,
+                    resp.status_code,
+                    resp.headers.get("Retry-After"),
                 )
-                time.sleep(backoff)
-            else:
+                logger.warning(
+                    "Slack alert delivery failed with status %d (attempt %d/%d). Retrying in %.1fs.",
+                    resp.status_code,
+                    attempt + 1,
+                    max_retries + 1,
+                    backoff,
+                )
+            time.sleep(backoff)
+        except requests.RequestException as e:
+            if attempt >= max_retries:
                 logger.error("Slack alert delivery failed after %d attempts: %s", max_retries + 1, e)
                 return False
-        except Exception as e:
-            logger.exception("Unexpected error dispatching Slack alert for trans_id=%s: %s", trans_id, e)
-            return False
+            backoff = _slack_retry_delay_seconds(attempt)
+            logger.warning(
+                "Slack alert delivery failed (attempt %d/%d): %s. Retrying in %.1fs...",
+                attempt + 1, max_retries + 1, e, backoff
+            )
+            time.sleep(backoff)
 
     return False
 
 
-def send_sms_alert(discrepancy: Dict[str, Any], locale: str = "en", max_retries: int = SMS_RETRIES) -> bool:
+def send_sms_alert(
+    discrepancy: Dict[str, Any],
+    locale: str = "en",
+    max_retries: int = SMS_RETRIES,
+    on_attempt: Callable[[int], None] | None = None,
+) -> bool:
     """Send alert via Africa's Talking SMS API with exponential retries.
 
     Args:
@@ -143,6 +210,8 @@ def send_sms_alert(discrepancy: Dict[str, Any], locale: str = "en", max_retries:
     message = _format_sms_alert_text(discrepancy, locale=locale)
 
     for attempt in range(max_retries + 1):
+        if on_attempt is not None:
+            on_attempt(attempt + 1)
         try:
             sms_client.send_sms(recipient, message)
             logger.info("SMS alert sent successfully trans_id=%s recipient=%s", trans_id, recipient)
@@ -163,7 +232,7 @@ def send_sms_alert(discrepancy: Dict[str, Any], locale: str = "en", max_retries:
 
 
 def send_email_alert(discrepancy: Dict[str, Any], locale: str = "en", max_retries: int = EMAIL_RETRIES) -> bool:
-    """Send alert via SMTP with retries on network failures.
+    """Send an alert through configured Resend or explicitly enabled SMTP.
 
     Args:
         discrepancy: Discrepancy anomaly dictionary
@@ -173,21 +242,105 @@ def send_email_alert(discrepancy: Dict[str, Any], locale: str = "en", max_retrie
     Returns:
         True if delivered successfully, False otherwise
     """
+    if max_retries < 0:
+        raise ValueError("max_retries must not be negative")
     recipients = os.getenv("ALERT_EMAIL_RECIPIENTS")
     trans_id = discrepancy.get("trans_id", "unknown")
     tenant_id = discrepancy.get("tenant_id", "default")
 
-    if not recipients or not SMTP_HOST:
-        logger.debug("Email SMTP host or recipient configuration missing; skipping email dispatch.")
+    if not recipients:
+        logger.debug("Alert email recipients are not configured; skipping email dispatch.")
         return False
 
     message_text = _format_alert_text(discrepancy, locale=locale)
+    subject = f"PesaGuard Alert: {str(discrepancy.get('severity', 'alert')).upper()} - {trans_id}"
+    email_provider = os.getenv("PESAGUARD_EMAIL_PROVIDER", "resend").strip().lower()
+    recipient_list = [value.strip() for value in recipients.split(",") if value.strip()]
+    if not recipient_list:
+        logger.warning("Alert email recipient configuration is empty")
+        return False
+
+    if email_provider == "resend":
+        alert_fingerprint = json.dumps(
+            {
+                "id": discrepancy.get("id"),
+                "trans_id": trans_id,
+                "severity": discrepancy.get("severity"),
+                "status": discrepancy.get("status"),
+                "anomalies": discrepancy.get("anomalies"),
+                "anomaly_type": discrepancy.get("anomaly_type"),
+                "detected_at": discrepancy.get("detected_at") or discrepancy.get("checked_at"),
+                "amount": discrepancy.get("amount") or discrepancy.get("amount_value"),
+            },
+            sort_keys=True,
+            default=str,
+            separators=(",", ":"),
+        )
+        client = ResendEmailClient()
+        for attempt in range(max_retries + 1):
+            try:
+                for recipient in recipient_list:
+                    idempotency_key = hashlib.sha256(
+                        f"{tenant_id}:{alert_fingerprint}:{recipient.casefold()}".encode("utf-8")
+                    ).hexdigest()
+                    client.send_message({
+                        "to": recipient,
+                        "from_email": EMAIL_ADDRESSES.alerts,
+                        "reply_to": EMAIL_ADDRESSES.incidents,
+                        "subject": subject,
+                        "text": message_text,
+                        "preheader": "Review the discrepancy alert and its current status.",
+                        "idempotency_key": idempotency_key,
+                    })
+                logger.info(
+                    "Resend alert accepted trans_id=%s tenant_id=%s recipient_count=%d",
+                    trans_id,
+                    tenant_id,
+                    len(recipient_list),
+                )
+                return True
+            except ResendAPIError as exc:
+                if not exc.retryable or attempt >= max_retries:
+                    logger.error(
+                        "Resend alert delivery failed code=%s retryable=%s",
+                        exc.code,
+                        exc.retryable,
+                    )
+                    return False
+            except Exception as exc:
+                if attempt >= max_retries:
+                    logger.error("Resend alert delivery failed error_type=%s", type(exc).__name__)
+                    return False
+            backoff = RETRY_BACKOFF_SECONDS * (2 ** attempt)
+            logger.warning(
+                "Resend alert delivery retry attempt=%d/%d delay_seconds=%.1f",
+                attempt + 1,
+                max_retries + 1,
+                backoff,
+            )
+            time.sleep(backoff)
+        return False
+
+    if email_provider != "smtp":
+        logger.error("Unsupported PESAGUARD_EMAIL_PROVIDER for alert email")
+        return False
+    if not SMTP_HOST:
+        logger.debug("SMTP host is not configured; skipping email dispatch.")
+        return False
+
     msg = EmailMessage()
-    msg["Subject"] = f"PesaGuard Alert: {str(discrepancy.get('severity', 'alert')).upper()} - {trans_id}"
+    msg["Subject"] = subject
     msg["From"] = EMAIL_FROM
     msg["To"] = recipients
     msg.set_content(message_text)
-    msg.add_alternative(_format_alert_html(discrepancy, locale=locale), subtype="html")
+    msg.add_alternative(
+        render_branded_email_html(
+            subject,
+            text_body=message_text,
+            preheader="Review the discrepancy alert and its current status.",
+        ),
+        subtype="html",
+    )
 
     for attempt in range(max_retries + 1):
         try:
@@ -196,21 +349,29 @@ def send_email_alert(discrepancy: Dict[str, Any], locale: str = "en", max_retrie
                     s.starttls()
                     s.login(SMTP_USER, SMTP_PASS)
                 s.send_message(msg)
-            logger.info("Email alert sent successfully trans_id=%s recipients=%s", trans_id, recipients)
+            logger.info("Email alert accepted recipient_count=%d", len(recipient_list))
             return True
-        except smtplib.SMTPException as e:
+        except smtplib.SMTPException as exc:
             if attempt < max_retries:
                 backoff = RETRY_BACKOFF_SECONDS * (2 ** attempt)
                 logger.warning(
-                    "Email alert delivery failed (attempt %d/%d): %s. Retrying in %.1fs...",
-                    attempt + 1, max_retries + 1, e, backoff
+                    "Email alert delivery failed (attempt %d/%d, error_type=%s). Retrying in %.1fs...",
+                    attempt + 1, max_retries + 1, type(exc).__name__, backoff
                 )
                 time.sleep(backoff)
             else:
-                logger.error("Email alert delivery failed after %d attempts: %s", max_retries + 1, e)
+                logger.error(
+                    "Email alert delivery failed after %d attempts (error_type=%s)",
+                    max_retries + 1,
+                    type(exc).__name__,
+                )
                 return False
-        except Exception as e:
-            logger.exception("Unexpected error sending email alert trans_id=%s: %s", trans_id, e)
+        except Exception as exc:
+            logger.error(
+                "Unexpected email alert failure trans_id=%s error_type=%s",
+                trans_id,
+                type(exc).__name__,
+            )
             return False
 
     return False
@@ -218,15 +379,14 @@ def send_email_alert(discrepancy: Dict[str, Any], locale: str = "en", max_retrie
 
 def _template_context(discrepancy: Dict[str, Any]) -> Dict[str, Any]:
     anomalies = discrepancy.get("anomalies", [])
-    anomaly_type = (
-        ", ".join(anomalies)
-        if isinstance(anomalies, list) and anomalies
-        else discrepancy.get("anomaly_type") or "discrepancy"
-    )
     amount = discrepancy.get("amount") or discrepancy.get("amount_value")
     return {
         "tenant_name": discrepancy.get("tenant_name") or discrepancy.get("tenant_id") or "default",
-        "anomaly_type": anomaly_type,
+        "anomaly_type": (
+            ", ".join(anomalies)
+            if isinstance(anomalies, list) and anomalies
+            else discrepancy.get("anomaly_type") or "discrepancy"
+        ),
         "amount": format_ke_currency(amount) if amount is not None else "N/A",
         "summary": ", ".join(anomalies) if isinstance(anomalies, list) else discrepancy.get("status") or "needs_review",
         "trans_id": discrepancy.get("trans_id", discrepancy.get("TransID", "unknown")),
@@ -282,9 +442,8 @@ def _format_alert_text(discrepancy: Dict[str, Any], locale: str = "en") -> str:
 
 
 def _format_alert_html(discrepancy: Dict[str, Any], locale: str = "en") -> str:
-    """Render discrepancy alerts with the shared premium PesaGuard email styling."""
     locale_code = normalise_locale(locale)
-    fields = load_alert_fields(locale_code)
+    template = load_alert_fields(locale_code)
     context = _template_context(discrepancy)
     detected_at = (
         discrepancy.get("checked_at")
@@ -293,52 +452,16 @@ def _format_alert_html(discrepancy: Dict[str, Any], locale: str = "en") -> str:
         or discrepancy.get("created_at")
         or "unknown"
     )
-    detected_at_display = format_ke_datetime(detected_at) or str(detected_at)
-    severity_key = str(context["severity"]).strip().lower()
-    severity_color, severity_background = {
-        "critical": ("#a72d2d", "#fff0ef"),
-        "high": ("#a72d2d", "#fff0ef"),
-        "medium": ("#80561c", "#fff7e9"),
-        "low": ("#23623f", "#eff7f1"),
-    }.get(severity_key, ("#526158", "#f2f5f3"))
-    details = [
-        (fields.get("transaction", "Transaction"), context["trans_id"]),
-        (fields.get("status", "Status"), context["status"]),
-        (fields.get("issues", "Issues"), context["anomaly_type"]),
-        (fields.get("detected_at", "Detected at"), detected_at_display),
-    ]
-    amount = discrepancy.get("amount")
-    if amount is None:
-        amount = discrepancy.get("amount_value")
-    if amount is not None:
-        details.append((fields.get("amount", "Amount"), format_ke_currency(amount)))
-
-    rows = "".join(
-        f"""<tr>
-            <td style="padding:13px 0;color:#65736a;font-size:13px;border-bottom:1px solid #e8ede9;">{escape_email_value(label)}</td>
-            <td align="right" style="padding:13px 0;color:#26352c;font-size:13px;font-weight:700;border-bottom:1px solid #e8ede9;">{escape_email_value(value)}</td>
-        </tr>"""
-        for label, value in details
-    )
-    title = fields.get("title", "PesaGuard discrepancy detected")
-    subtitle = (
-        "Tukio hili linahitaji ukaguzi wako."
-        if locale_code == "sw"
-        else "This item needs your review."
-    )
-    content = f"""
-        <p style="margin:0 0 18px;color:#58675e;font-size:15px;line-height:1.65;">{escape_email_value(subtitle)}</p>
-        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="width:100%;padding:18px 20px;background-color:#fbfcfb;border:1px solid #e4ebe6;border-radius:12px;">
-            <tr>
-                <td style="padding:0 0 13px;color:#65736a;font-size:13px;">{escape_email_value(fields.get("severity", "Severity"))}</td>
-                <td align="right" style="padding:0 0 13px;"><span style="display:inline-block;padding:6px 10px;background-color:{severity_background};border-radius:20px;color:{severity_color};font-size:11px;font-weight:700;letter-spacing:.6px;">{escape_email_value(str(context["severity"]).upper())}</span></td>
-            </tr>
-            {rows}
-        </table>"""
-    return render_branded_email(
-        str(title),
-        subtitle,
-        content,
-        locale_code,
-        eyebrow="PESAGUARD ALERT",
+    content = f"""<h1>PESAGUARD ALERT</h1>
+<p><strong>{escape(str(template.get('transaction', 'Transaction')))}:</strong> {escape(str(context['trans_id']))}</p>
+<p><strong>{escape(str(template.get('severity', 'Severity')))}:</strong> {escape(str(context['severity']))}</p>
+<p><strong>{escape(str(template.get('status', 'Status')))}:</strong> {escape(str(context['status']))}</p>
+<p><strong>{escape(str(template.get('issues', 'Issues')))}:</strong> {escape(str(context['anomaly_type']))}</p>
+<p><strong>{escape(str(template.get('amount', 'Amount')))}:</strong> {escape(str(context['amount']))}</p>
+<p><strong>{escape(str(template.get('detected_at', 'Detected At')))}:</strong> {escape(format_ke_datetime(detected_at) or str(detected_at))}</p>"""
+    return render_branded_email_html(
+        "PesaGuard Alert",
+        html_body=content,
+        preheader="Review the discrepancy alert and its current status.",
+        locale=locale_code,
     )

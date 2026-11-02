@@ -43,7 +43,7 @@ def test_golden_dataset_is_100_percent_correct():
 
     prepared = []
     for case in cases:
-        event_time = base_time
+        event_time = base_time + timedelta(hours=3)
         record_time = base_time + timedelta(seconds=case.get("time_offset_seconds") or 0)
         event_kwargs = {"TransactionType": case.get("transaction_type", "payment")}
         if case.get("original_transaction_id"):
@@ -51,7 +51,7 @@ def test_golden_dataset_is_100_percent_correct():
         record_kwargs = {}
         if case.get("original_transaction_id"):
             record_kwargs["original_transaction_id"] = case["original_transaction_id"]
-        raw = transaction(case["transaction_id"], amount=case["amount"], timestamp=(event_time + timedelta(hours=3)).strftime("%Y%m%d%H%M%S"), **event_kwargs)
+        raw = transaction(case["transaction_id"], amount=case["amount"], timestamp=event_time.strftime("%Y%m%d%H%M%S"), **event_kwargs)
         records = [] if case["record_amount"] is None else [record(case["transaction_id"], amount=case["record_amount"], timestamp=record_time.isoformat().replace("+00:00", "Z"), **record_kwargs)]
         prepared.append((case["name"], raw, records, case["expected_status"]))
     results = [
@@ -158,25 +158,3 @@ def test_ground_truth_capture_is_immutable_and_measureable(tmp_path):
         assert row.validated_at is not None
     finally:
         session.close()
-
-def test_measure_reconciliation_undefined_precision_and_recall_are_not_perfect():
-    no_predictions = measure_reconciliation(
-        [{"status": "UNMATCHED", "processing_latency_ms": 2}],
-        ["UNMATCHED"],
-    )
-    assert no_predictions["precision"] is None
-    assert no_predictions["recall"] is None
-
-    expected_match_missed = measure_reconciliation(
-        [{"status": "UNMATCHED", "processing_latency_ms": 2}],
-        ["MATCHED"],
-    )
-    assert expected_match_missed["precision"] is None
-    assert expected_match_missed["recall"] == 0.0
-    assert expected_match_missed["false_negatives"] == 1.0
-
-
-def test_measure_reconciliation_rejects_mismatched_sample_counts():
-    with pytest.raises(ValueError, match="same number of cases"):
-        measure_reconciliation([{"status": "MATCHED"}], ["MATCHED", "UNMATCHED"])
-

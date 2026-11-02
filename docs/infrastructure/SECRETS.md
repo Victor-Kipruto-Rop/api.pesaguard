@@ -57,6 +57,10 @@ PesaGuard currently runs a Flask and SQLAlchemy backend with PostgreSQL as the p
 
 Use least privilege, short-lived credentials, hashed API keys, explicit scopes, expiry, revocation, rotation, and last-used metadata. Redact sensitive fields at logging boundaries. Apply retention and archival policies by tenant, legal hold, and residency requirements.
 
+Supply production values from the deployment's external secret manager (for example, AWS Secrets Manager via the workload's secret injection); do not commit populated environment files. Set `JWT_SECRET_KEY` and `PESAGUARD_PAYLOAD_ENCRYPTION_KEY` independently. Configure `JWT_KEYS_JSON` with the active and retiring JWT key IDs and select the active key with `JWT_ACTIVE_KID` during signing-key rotation. Retain retiring JWT keys until all access and refresh tokens signed with them have expired or been revoked.
+
+For payload/MFA encryption-key rotation, deploy the new `PESAGUARD_PAYLOAD_ENCRYPTION_KEY` together with the old value in `PESAGUARD_PAYLOAD_ENCRYPTION_KEY_PREVIOUS`. Run `python -m pesaguard_backend_pipeline.operations.rotate_encryption_keys` once against the production database; it rewraps encrypted user attributes, OIDC client secrets, and provider configuration with the active keys. New writes use authenticated AES-256-GCM `enc:v2:` envelopes; existing Fernet `enc:v1:` values remain readable and are upgraded during rotation. Verify values decrypt with only the new keys configured, then remove previous keys from the external secret manager. Provider credentials use the analogous `PROVIDER_ENCRYPTION_KEY` and `PROVIDER_ENCRYPTION_KEY_PREVIOUS` rotation path. The `20261002_encrypt_oidc_client_secrets` migration encrypts existing OIDC client secrets; configure the active payload-encryption key before applying it.
+
 ## Operations
 
 Monitor request success and latency, reconciliation health, database pool health, Kafka and outbox lag, retry and dead-letter rates, provider errors, audit delivery, and backup freshness. Every alert should identify an owner, a runbook, a severity, and a recovery target.

@@ -14,11 +14,14 @@ without live infrastructure.
 from __future__ import annotations
 
 import importlib
+import hashlib
+import hmac
 import json
 import logging
 import os
 import tempfile
 import uuid
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -28,6 +31,7 @@ from event_consumer import ConsumerGroup, EventConsumer
 
 
 DARAJA_SECRET = "e2e-trace-secret"
+DARAJA_SIGNING_SECRET = "e2e-callback-signing-secret"
 
 
 @pytest.fixture()
@@ -36,7 +40,9 @@ def gateway(monkeypatch):
         monkeypatch.setenv("DATABASE_URL", f"sqlite:///{os.path.join(tmpdir, 'e2e.db')}")
         monkeypatch.setenv("DARAJA_ALLOWED_IPS", "127.0.0.1")
         monkeypatch.setenv("DARAJA_SHARED_SECRET", DARAJA_SECRET)
+        monkeypatch.setenv("DARAJA_WEBHOOK_SIGNING_SECRET", DARAJA_SIGNING_SECRET)
         monkeypatch.setenv("TENANT_ID", "tenant-a")
+        monkeypatch.setenv("DARAJA_BUSINESS_SHORT_CODE", "123456")
         import app as webhook_app
 
         webhook_app = importlib.reload(webhook_app)
@@ -65,11 +71,7 @@ def _json_logs(caplog):
 
 def test_gateway_to_notification_trace_survives_every_boundary(monkeypatch, caplog, gateway):
     caplog.set_level(logging.INFO)
-    # normalize_identifier() (ingestion.py) upper-cases every provider transaction
-    # id on the way in, so the id used throughout this test must already be
-    # upper-case or the "PostgreSQL boundary" query below won't find the row
-    # the gateway actually wrote.
-    transaction_id = f"E2E-TRACE-{uuid.uuid4().hex[:10].upper()}"
+    transaction_id = f"e2e-trace-{uuid.uuid4().hex[:10]}"
     trace_id = uuid.uuid4().hex
     correlation_id = f"corr-{trace_id[:12]}"
     payload = {
@@ -81,13 +83,17 @@ def test_gateway_to_notification_trace_survives_every_boundary(monkeypatch, capl
         "MSISDN": "254700000000",
         "BillRefNumber": transaction_id,
     }
+    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    signature = hmac.new(DARAJA_SIGNING_SECRET.encode(), body, hashlib.sha256).hexdigest()
 
     # 1. Gateway boundary: submit a real webhook through the Flask gateway.
     response = gateway.app.test_client().post(
         "/webhook/mpesa/confirmation",
-        json=payload,
+        data=body,
+        content_type="application/json",
         headers={
             "X-Daraja-Shared-Secret": DARAJA_SECRET,
+            "X-Daraja-Signature": signature,
             "X-Trace-ID": trace_id,
             "X-Correlation-ID": correlation_id,
             "X-Tenant-ID": "tenant-a",
@@ -196,7 +202,23 @@ def test_gateway_to_notification_trace_survives_every_boundary(monkeypatch, capl
 
     persist_result = reconciliation_job._persist_atomically(
         payload,
-        {"status": "missing_payment", "anomalies": ["missing_payment"]},
+        {
+            "status": "missing_payment",
+            "phase3_status": "UNMATCHED",
+            "severity": "critical",
+            "match": {"match_type": "none"},
+            "anomalies": ["missing_payment"],
+            "event": payload,
+            "tenant_id": "tenant-a",
+            "evidence": {
+                "matched_record": None,
+                "matching_rules": ["no_matching_candidate"],
+                "match_score": 0.0,
+                "match_timestamp": datetime.now(timezone.utc).isoformat(),
+                "engine_version": "phase3.3",
+                "rule_version": "phase3.3",
+            },
+        },
         transaction_id,
         "tenant-a",
     )

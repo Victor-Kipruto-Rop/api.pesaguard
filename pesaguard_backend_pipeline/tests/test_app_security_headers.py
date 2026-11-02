@@ -3,8 +3,14 @@
 from __future__ import annotations
 
 from flask import Response
+import pytest
 
 import app as webhook_app
+
+
+@pytest.fixture(autouse=True)
+def clear_alertmanager_secret_file(monkeypatch):
+    monkeypatch.delenv("PESAGUARD_ALERTMANAGER_WEBHOOK_SECRET_FILE", raising=False)
 
 
 def test_security_headers_are_added_to_api_responses(monkeypatch):
@@ -67,7 +73,7 @@ def test_alertmanager_receiver_rejects_wrong_secret(monkeypatch):
 
 
 def test_alertmanager_receiver_accepts_configured_bearer_secret(monkeypatch):
-    secret = "test-alertmanager-secret-value"
+    secret = "test-alertmanager-secret-value-32"
     monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "production")
     for name in ("PESAGUARD_ENV", "ENVIRONMENT", "FLASK_ENV"):
         monkeypatch.delenv(name, raising=False)

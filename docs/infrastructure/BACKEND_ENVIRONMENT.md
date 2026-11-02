@@ -1,11 +1,11 @@
 # PesaGuard backend environment configuration
 
-In development, the backend can load `.env` from the backend checkout root using
-the existing `python-dotenv` dependency. The default path is resolved from the
-installed backend source, not the shell's current directory. Package startup
-loads it before legacy compatibility imports; database consumers also import the
-shared loader. Docker services receive explicitly configured values through
-Compose `env_file`, never through an image layer.
+The backend loads `c:\Users\kipru\pesaguard\.env` using the existing
+`python-dotenv` dependency. The default path is relative to the installed backend
+source, not the shell's current directory. Package startup loads it before the
+legacy compatibility imports; database consumers also import the shared loader.
+Docker services receive the file through Compose `env_file` rather than through
+an image layer.
 
 ## Precedence and required values
 
@@ -13,10 +13,6 @@ Compose `env_file`, never through an image layer.
 - Set `PESAGUARD_ENV_FILE` to an absolute path to choose another deployment file.
   A missing explicitly selected file fails with a value-free error.
 - Set `PYTHON_DOTENV_DISABLED=1` for environment-only deployment or testing.
-- Production and staging do not load the implicit checkout `.env`; inject their
-  values from the approved deployment secret store. The API image defaults to
-  `PESAGUARD_ENVIRONMENT=production`, which makes Redis and Kafka readiness gates
-  required unless an explicit environment override is supplied.
 - An absent default file is permitted when configuration is injected externally.
 - Values are literal: `${NAME}` interpolation is disabled. Write complete URLs.
 - `DATABASE_URL` must be supplied; backend modules no longer embed database
@@ -67,67 +63,53 @@ rotation needs a recovery/migration plan; do not discard keys needed to decrypt
 existing financial records. This code change does not rotate credentials or
 remove them from existing logs or previously built images.
 
-## Transactional and alert email
+## Resend email delivery
 
-`EmailService` uses Python's SMTP transport, not an email-provider HTTP API.
-Configure these keys in the ignored deployment file:
+Resend is the default email provider for development and production. Add the
+provider key to the repository-root `c:\Users\kipru\pesaguard\.env` file loaded
+by the backend, or inject it through the deployment secret manager:
+
+```dotenv
+PESAGUARD_EMAIL_PROVIDER=resend
+RESEND_API_KEY=
+PESAGUARD_EMAIL_FROM=no-reply@pesaguard.co.ke
+PESAGUARD_EMAIL_REPLY_TO=support@pesaguard.co.ke
+```
+
+Keep the key empty in templates and out of source control. Resend must have the
+`pesaguard.co.ke` sender domain verified, and the configured sender must belong
+to that domain. Account-verification, password-reset, MFA, password-expiration,
+discrepancy-alert, and communications-outbox emails use the configured Resend
+provider. Configure `ALERT_EMAIL_RECIPIENTS` for discrepancy alert recipients.
+The application sends these messages in development as well as production when
+the provider is configured; only test runtime suppresses external email and
+allows test-only verification/reset/MFA codes in API responses.
+
+The backend loads its email provider configuration during process startup.
+Restart it after changing `.env` or the deployment environment. A missing key,
+invalid sender, provider rejection, or network failure is reported as a failed
+delivery; it is not treated as successful delivery. Local unit tests use a
+mocked transport and do not verify live Resend acceptance or inbox placement.
+
+### Optional SMTP provider
+
+SMTP is available as an explicitly selected alternative. Set
+`PESAGUARD_EMAIL_PROVIDER=smtp` and configure:
 
 ```dotenv
 SMTP_HOST=
 SMTP_PORT=587
 SMTP_USERNAME=
 SMTP_PASSWORD=
-SMTP_FROM_EMAIL=
+SMTP_FROM_EMAIL=no-reply@pesaguard.co.ke
 SMTP_FROM_NAME=PesaGuard
 SMTP_USE_TLS=true
 SMTP_USE_SSL=false
 ```
 
-Supply the real host, authorized sender, and credentials from your SMTP provider.
 For implicit TLS (usually port 465), set `SMTP_USE_TLS=false` and
-`SMTP_USE_SSL=true`. Certificate and hostname verification are enabled in both
-modes. Plaintext delivery is rejected. Both credential fields must be supplied
-for authenticated SMTP; an unauthenticated TLS relay may leave both empty.
-Missing host/sender fails delivery without opening a connection. Invalid ports,
-boolean values, or conflicting TLS modes fail service initialization.
-
-Explicit constructor arguments take precedence, then canonical `SMTP_*` keys,
-then legacy `EMAIL_*` keys (`EMAIL_FROM` for the sender). `SMTP_SERVER` is the
-last host fallback. Explicitly empty values do not fall back. Remove duplicate
-aliases when migrating: a canonical key in the deployment file takes precedence
-over a differently named legacy key, even in the process environment.
-SMTP credentials are never embedded in source. `EMAIL_PROVIDER` is not a selector.
-
-### Manual checks
-
-The manual utility loads the same configuration as `EmailService`. Importing it
-or collecting it with pytest does not load credentials or connect to SMTP.
-
-```powershell
-python 'c:\Users\kipru\pesaguard\pesaguard_backend_pipeline\tests\test_smtp.py' --check-only
-python 'c:\Users\kipru\pesaguard\pesaguard_backend_pipeline\tests\test_smtp.py' --send --to 'kiprutovictor39@gmail.com'
-```
-
-`--check-only` validates configuration without networking. Sending requires an
-explicit recipient and makes one attempt, with no automatic retry. Failure exits
-nonzero. Success means SMTP acceptance, not confirmed inbox delivery. Diagnostics
-report the stage and exception type, never credentials or raw provider responses.
-
-On 2026-09-17 the Windows TCP check to `smtp.gmail.com:587` resolved DNS but failed
-to connect. Local configuration validation passed; live SMTP authentication and
-delivery remain unverified. Check outbound network policy with your administrator;
-do not disable TLS or firewall protections to work around this blocker.
-
-The report, daily-summary, account-security, and public status subscription
-messages use an inline-styled, table-based PesaGuard email layout with a
-plain-text alternative. Discrepancy alert messages use the same brand palette
-and escape provider-supplied values before rendering HTML. The layout uses an
-in-message wordmark and requires no externally hosted images. Email-client
-rendering still needs a real inbox/client review before production sign-off.
-
-This configures transactional mail in the feature applications. The separate
-discrepancy alert notifier still uses `ALERT_SMTP_HOST`,
-`ALERT_SMTP_PORT`, `ALERT_SMTP_USER`, `ALERT_SMTP_PASS`, `ALERT_EMAIL_FROM`, and
-`ALERT_EMAIL_RECIPIENTS`. The communications gateway abstraction is separate and
-is not wired to this SMTP service by this change. Mock transport tests do not
-verify live delivery, provider configuration, or recipient inbox placement.
+`SMTP_USE_SSL=true`. Certificate and hostname verification are enabled; plaintext
+delivery is rejected. Authenticated SMTP requires both credentials. Explicit
+constructor arguments take precedence, then canonical `SMTP_*` keys, then legacy
+`EMAIL_*` aliases. Explicitly empty values do not fall back. SMTP credentials are
+never embedded in source.

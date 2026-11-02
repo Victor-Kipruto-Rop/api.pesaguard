@@ -105,7 +105,6 @@ def main() -> int:
     sentry_dsn = (os.getenv("SENTRY_DSN") or "").strip()
     if sentry_dsn:
         # Validate syntax without echoing the DSN or its project key.
-        from urllib.parse import urlparse
         parsed = urlparse(sentry_dsn)
         valid = parsed.scheme in {"https", "http"} and bool(parsed.netloc) and bool(parsed.path.strip("/"))
         print(f'{"PASS" if valid else "FAIL"} Sentry DSN syntax: {"configured" if valid else "malformed (value not shown)"}')

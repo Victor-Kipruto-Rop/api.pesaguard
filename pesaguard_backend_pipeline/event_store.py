@@ -1,7 +1,7 @@
-"""A lightweight durable event store for idempotency and replay.
+"""A durable event store for transaction idempotency and replay.
 
-Uses ProcessedTransaction table as the idempotency source of truth.
-Each webhook callback from Daraja is recorded exactly once via unique constraint.
+IdempotencyRecord preserves request identity and payload hashes; unique
+constraints on transaction records close concurrent duplicate-write races.
 """
 
 from __future__ import annotations
@@ -17,26 +17,28 @@ import json
 from decimal import Decimal
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
-from sqlalchemy import create_engine, or_
+from sqlalchemy import or_
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from lifecycle import transition_data_lifecycle, transition_transaction
 from event_bus import build_event
-from idempotency import derive_idempotency_key
-from normalization import normalize_amount
+from idempotency import (
+    classify_request_fingerprint,
+    derive_idempotency_key,
+    hash_request_payload,
+)
+from normalization import NormalizationError, normalize_amount, normalize_currency
 from models import AuditEvent, Base, IdempotencyRecord, ProcessedTransaction, ReconciliationOutbox, Transaction, TransactionEvent, TransactionOutbox
 from transformation_store import record_transformation_stage
 from lineage import record_lineage
-from data_protection import protect_payload, tokenize_identifier, unprotect_payload
-try:
-    from .algorithmic_intelligence import transaction_payload_fingerprint
-except ImportError:  # pragma: no cover - top-level service execution
-    from algorithmic_intelligence import transaction_payload_fingerprint
+from data_protection import protect_payload, tokenize_identifier
 
 logger = logging.getLogger("pesaguard.event_store")
+
+from tenant_context import tenant_scoped_argument
 
 # Providers recognised by the ingestion layer. A provider that is NOT in this
 # set is rejected as an "invalid provider reference" so garbled or forged
@@ -53,13 +55,18 @@ VALID_PROVIDERS = frozenset(
         "csv",
         "external-api",
         "webhook",
+        "equity",
+        "kcb",
+        "absa",
+        "visa",
+        "mastercard",
     }
 )
 
 
-def _money(value: Any) -> Decimal:
+def _money(value: Any, currency: str = "KES") -> Decimal:
     """Normalize provider amounts without binary floating-point conversion."""
-    amount = Decimal(normalize_amount(value))
+    amount = Decimal(normalize_amount(value, currency=currency))
     if amount <= 0:
         raise ValueError("transaction amount must be greater than zero")
     return amount
@@ -71,13 +78,12 @@ def _currency(value: Any) -> str:
     Missing keys are resolved to the provider default (KES) by callers; an
     explicit empty or non-ISO string is a hard validation error.
     """
-    raw = str(value).strip()
-    if not raw:
+    if value is None or not str(value).strip():
         raise ValueError("transaction currency is required and must be a three-letter ISO code")
-    currency = raw.upper()
-    if len(currency) != 3 or not currency.isalpha():
-        raise ValueError("transaction currency must be a three-letter ISO code")
-    return currency
+    try:
+        return normalize_currency(value)
+    except NormalizationError as exc:
+        raise ValueError(str(exc)) from exc
 
 
 def _resolve_currency(payload: Dict[str, Any]) -> str:
@@ -106,7 +112,20 @@ def _provider(value: Any) -> str:
 
 
 def _payload_hash(payload: Dict[str, Any]) -> str:
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return hash_request_payload(payload)
+
+
+def _source_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
+    raw_payload = payload.get("raw_payload")
+    return raw_payload if isinstance(raw_payload, dict) else payload
+
+
+def _source_schema_version(payload: Dict[str, Any]) -> str:
+    return str(_source_payload(payload).get("schema_version", "1.0"))
+
+
+def _source_payload_hash(payload: Dict[str, Any]) -> str:
+    canonical = json.dumps(_source_payload(payload), sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -121,19 +140,44 @@ def provider_account_id(payload: Dict[str, Any]) -> str:
 
 
 class ProcessResult(str, Enum):
-    """Outcome of attempting to record a provider transaction.
+    """Outcome of attempting to record a webhook callback.
 
-    STORED is a new durable transaction; DUPLICATE is an identical replay;
-    CONFLICT is the same scoped provider identity with conflicting facts and a
-    durable quarantine event; ERROR is a persistence/validation failure.
-    Webhook handlers acknowledge durable conflicts to avoid retry storms, while
-    authenticated API callers receive a conflict response.
+    Conflicts mean a request identity was reused for different financial
+    content and must not be acknowledged as a duplicate. Errors indicate a
+    genuine persistence failure that callers should retry or investigate.
     """
 
     STORED = "stored"        # new transaction, successfully recorded
-    DUPLICATE = "duplicate"  # already processed before â€” safe no-op
-    CONFLICT = "conflict"    # same provider identity with conflicting facts; quarantined
-    ERROR = "error"          # genuine failure â€” caller should signal retry
+    DUPLICATE = "duplicate"  # identical request already recorded
+    CONFLICT = "conflict"    # request identity reused with different content
+    ERROR = "error"          # genuine failure; callers should retry
+    QUARANTINED = "quarantined"  # durably retained for data-quality remediation
+
+
+def _existing_request_result(
+    session: Session,
+    *,
+    tenant_id: str,
+    provider: str,
+    idempotency_key: str,
+    trans_id: str,
+    request_hash: str,
+) -> Optional[ProcessResult]:
+    existing = session.query(IdempotencyRecord).filter(
+        IdempotencyRecord.tenant_id == tenant_id,
+        IdempotencyRecord.provider == provider,
+        IdempotencyRecord.idempotency_key == idempotency_key,
+    ).one_or_none()
+    if existing is None:
+        existing = session.query(IdempotencyRecord).filter(
+            IdempotencyRecord.tenant_id == tenant_id,
+            IdempotencyRecord.provider == provider,
+            IdempotencyRecord.provider_transaction_id == trans_id,
+        ).one_or_none()
+    if existing is None:
+        return None
+    result = classify_request_fingerprint(existing.request_hash, request_hash)
+    return ProcessResult(result) if result is not None else None
 
 
 class EventStore:
@@ -167,21 +211,13 @@ class EventStore:
             if "postgresql" in self.database_url:
                 connect_args["connect_timeout"] = int(os.getenv("DB_CONNECT_TIMEOUT", "5"))
 
-            if self.database_url.startswith("sqlite"):
-                self.engine = create_engine(
-                    self.database_url,
-                    connect_args={"check_same_thread": False},
-                    isolation_level=self.isolation_level if "postgresql" in self.database_url else None,
-                )
-            else:
-                self.engine = create_engine(
-                    self.database_url,
-                    pool_pre_ping=True,
-                    pool_size=int(os.getenv("DB_POOL_SIZE", "10")),
-                    max_overflow=int(os.getenv("DB_MAX_OVERFLOW", "20")),
-                    isolation_level=self.isolation_level if "postgresql" in self.database_url else None,
-                    connect_args=connect_args,
-                )
+            from database_service import create_database_engine
+
+            self.engine = create_database_engine(
+                self.database_url,
+                isolation_level=self.isolation_level if "postgresql" in self.database_url else None,
+                connect_args=connect_args,
+            )
             # Production PostgreSQL schemas are owned by Alembic. SQLite is
             # retained as an explicit test/development convenience only.
             from observability import instrument_sqlalchemy_engine
@@ -192,6 +228,7 @@ class EventStore:
             self.Session = sessionmaker(bind=self.engine, expire_on_commit=False)
             self._initialized = True
 
+    @tenant_scoped_argument()
     def already_processed(
         self,
         trans_id: str,
@@ -233,122 +270,7 @@ class EventStore:
             )
             return True
 
-    @staticmethod
-    def _classify_existing_replay(
-        session: Session,
-        payload: Dict[str, Any],
-        *,
-        tenant_id: str,
-        provider: str,
-        account_id: str,
-        trans_id: str,
-        commit: bool = True,
-    ) -> ProcessResult | None:
-        """Compare canonical facts for an existing scoped provider transaction."""
-        existing = session.query(Transaction).filter(
-            Transaction.tenant_id == tenant_id,
-            Transaction.provider == provider,
-            Transaction.provider_account_id == account_id,
-            Transaction.trans_id == trans_id,
-        ).with_for_update().one_or_none()
-        if existing is None:
-            return None
-
-        reason_codes: list[str] = []
-        incoming_fingerprint = None
-        stored_fingerprint = None
-        try:
-            incoming_fingerprint = transaction_payload_fingerprint(payload)
-            stored_payload = unprotect_payload(existing.raw_payload)
-            if not isinstance(stored_payload, dict):
-                raise ValueError("stored transaction payload is not an object")
-            stored_fingerprint = transaction_payload_fingerprint(stored_payload)
-            if incoming_fingerprint == stored_fingerprint:
-                return ProcessResult.DUPLICATE
-            reason_codes.append("same_external_id_different_payload")
-        except Exception:
-            logger.exception(
-                "Unable to compare replay payload for tenant_id=%s trans_id=%s",
-                tenant_id, trans_id,
-            )
-            reason_codes.append("replay_comparison_unavailable")
-
-        conflict_fingerprint = incoming_fingerprint or _payload_hash(payload)
-        event_key = f"conflicting-replay:{existing.id}:{conflict_fingerprint[:24]}"
-        event_exists = session.query(TransactionEvent).filter(
-            TransactionEvent.tenant_id == tenant_id,
-            TransactionEvent.event_key == event_key,
-        ).one_or_none()
-        details = {
-            "reason_codes": reason_codes,
-            "provider": provider,
-            "provider_account_id": account_id,
-            "existing_payload_fingerprint": stored_fingerprint,
-            "incoming_payload_fingerprint": incoming_fingerprint,
-            "algorithm_version": "canonical-replay-v1",
-        }
-        if event_exists is None:
-            session.add(TransactionEvent(
-                id=f"te_{hashlib.sha256(event_key.encode('utf-8')).hexdigest()[:24]}",
-                tenant_id=tenant_id,
-                transaction_id=existing.id,
-                trans_id=trans_id,
-                event_key=event_key,
-                event_type="transaction.conflicting_replay",
-                from_state=existing.status,
-                to_state="QUARANTINED",
-                actor="event_store",
-                reason="Provider transaction identity was replayed with conflicting or unverifiable facts",
-                payload_hash=_payload_hash(payload),
-                details=details,
-                created_at=datetime.now(timezone.utc),
-            ))
-        audit_exists = session.query(AuditEvent).filter(
-            AuditEvent.tenant_id == tenant_id,
-            AuditEvent.event_key == event_key,
-        ).one_or_none()
-        if audit_exists is None:
-            session.add(AuditEvent(
-                id=f"audit_{hashlib.sha256(event_key.encode('utf-8')).hexdigest()[:24]}",
-                tenant_id=tenant_id,
-                event_key=event_key,
-                event_type="transaction.conflicting_replay",
-                aggregate_type="transaction",
-                aggregate_id=existing.id,
-                actor="event_store",
-                payload_hash=_payload_hash(payload),
-                details=details,
-                created_at=datetime.now(timezone.utc),
-            ))
-        if commit:
-            session.commit()
-        logger.error(
-            "Conflicting provider replay quarantined for tenant_id=%s trans_id=%s reason_codes=%s",
-            tenant_id, trans_id, reason_codes,
-        )
-        return ProcessResult.CONFLICT
-
-    def classify_existing_replay(
-        self,
-        payload: Dict[str, Any],
-        *,
-        tenant_id: str,
-        provider: str,
-        account_id: str,
-        trans_id: str,
-    ) -> ProcessResult | None:
-        """Classify an existing transaction identity before any side effect."""
-        try:
-            self._ensure_ready()
-            with self.Session() as session:
-                return self._classify_existing_replay(
-                    session, payload, tenant_id=tenant_id, provider=provider,
-                    account_id=account_id, trans_id=trans_id,
-                )
-        except SQLAlchemyError:
-            logger.exception("Replay classification failed closed for trans_id=%s", trans_id)
-            return ProcessResult.ERROR
-
+    @tenant_scoped_argument()
     def mark_processed(
         self,
         payload: Dict[str, Any],
@@ -356,6 +278,9 @@ class EventStore:
         source_ip: Optional[str] = None,
         signature_verified: bool = False,
         idempotency_key_override: Optional[str] = None,
+        quality_processor: Optional[
+            Callable[[Session, Dict[str, Any], str, str], Dict[str, Any]]
+        ] = None,
     ) -> ProcessResult:
         """Atomically record that a webhook callback has been processed.
 
@@ -373,6 +298,7 @@ class EventStore:
         Returns:
             ProcessResult.STORED    â€” new transaction, recorded successfully
             ProcessResult.DUPLICATE â€” already recorded, safe no-op
+            ProcessResult.QUARANTINED â€” invalid financial input durably quarantined
             ProcessResult.ERROR     â€” genuine failure, caller should signal retry
         """
         trans_id = str(payload.get("TransID", "")).strip()
@@ -387,7 +313,7 @@ class EventStore:
             return ProcessResult.ERROR
         try:
             currency = _resolve_currency(payload)
-            amount = _money(payload.get("TransAmount", 0))
+            amount = _money(payload.get("TransAmount", 0), currency)
             raw_provider = str(payload.get("provider") or "").strip()
             provider = _provider(raw_provider) if raw_provider else "mpesa"
         except ValueError as exc:
@@ -396,6 +322,7 @@ class EventStore:
         if not trans_id or not provider or provider == "unknown" or not account_id:
             logger.error("mark_processed() called with missing TransID in payload")
             return ProcessResult.ERROR
+        request_hash = _payload_hash(payload)
         from logging_utils import get_observability_context
         from observability import extract_trace_context
 
@@ -435,48 +362,71 @@ class EventStore:
 
         try:
             with self.Session() as session:
-                replay_result = self._classify_existing_replay(
-                    session, payload, tenant_id=tenant_id, provider=provider,
-                    account_id=account_id, trans_id=trans_id,
+                existing_result = _existing_request_result(
+                    session,
+                    tenant_id=tenant_id,
+                    provider=provider,
+                    idempotency_key=idempotency_key,
+                    trans_id=trans_id,
+                    request_hash=request_hash,
                 )
-                if replay_result is not None:
-                    return replay_result
-
-                existing_identity = session.query(IdempotencyRecord).filter(
-                    IdempotencyRecord.tenant_id == tenant_id,
-                    IdempotencyRecord.provider == provider,
-                    IdempotencyRecord.idempotency_key == idempotency_key,
-                ).one_or_none()
-                if existing_identity is not None:
-                    # SQLite may let a session observe two successive SELECTs
-                    # against different committed snapshots. Recheck the
-                    # transaction after ending that read transaction before
-                    # treating the idempotency ledger as corrupt.
-                    session.rollback()
-                    replay_result = self._classify_existing_replay(
-                        session,
-                        payload,
-                        tenant_id=tenant_id,
-                        provider=provider,
-                        account_id=account_id,
-                        trans_id=trans_id,
-                    )
-                    if replay_result is not None:
-                        return replay_result
-                    logger.error(
-                        "Idempotency record exists without matching transaction row for tenant_id=%s trans_id=%s",
-                        tenant_id, trans_id,
-                    )
-                    return ProcessResult.ERROR
+                if existing_result is not None:
+                    if existing_result is ProcessResult.DUPLICATE:
+                        session.query(ProcessedTransaction).filter(
+                            ProcessedTransaction.tenant_id == tenant_id,
+                            ProcessedTransaction.provider_account_id == account_id,
+                            ProcessedTransaction.daraja_trans_id == trans_id,
+                        ).update(
+                            {
+                                ProcessedTransaction.webhook_attempt_number:
+                                    ProcessedTransaction.webhook_attempt_number + 1
+                            },
+                            synchronize_session=False,
+                        )
+                        session.commit()
+                    return existing_result
+                if quality_processor is not None and provider == "mpesa":
+                    try:
+                        quality_decision = quality_processor(
+                            session,
+                            payload,
+                            tenant_id,
+                            provider,
+                        )
+                        if (
+                            not isinstance(quality_decision, dict)
+                            or quality_decision.get("decision") not in {"accepted", "quarantined"}
+                        ):
+                            raise ValueError("data-quality processor returned an invalid decision")
+                    except Exception:
+                        session.rollback()
+                        logger.exception(
+                            "Data-quality gate failed for tenant=%s trans_id=%s",
+                            tenant_id,
+                            trans_id,
+                        )
+                        return ProcessResult.ERROR
+                    if quality_decision["decision"] == "quarantined":
+                        session.commit()
+                        quality_details = quality_decision.get("quality") or {}
+                        logger.warning(
+                            "Transaction durably quarantined by data-quality gate",
+                            extra={
+                                "tenant_id": tenant_id,
+                                "trans_id": trans_id,
+                                "quality_status": quality_details.get("status"),
+                            },
+                        )
+                        return ProcessResult.QUARANTINED
                 pt_record = ProcessedTransaction(
                     id=f"pt_{uuid.uuid4().hex[:12]}",
                     daraja_trans_id=trans_id,
                     tenant_id=tenant_id,
                     provider_account_id=account_id,
-                    status="received",
+                    status="stored",
                     source_ip=source_ip,
                     signature_verified=signature_verified,
-                    webhook_attempt_number=int(payload.get("retry_count", 1)),
+                    webhook_attempt_number=1,
                     received_at=datetime.now(timezone.utc),
                 )
                 session.add(pt_record)
@@ -495,6 +445,8 @@ class EventStore:
                     business_short_code=str(payload.get("BusinessShortCode", "")),
                     trans_time=str(payload.get("TransTime", "")),
                     raw_payload=protect_payload(payload),
+                    raw_payload_hash=_source_payload_hash(payload),
+                    source_schema_version=_source_schema_version(payload),
                     lifecycle_stage="STORED",
                     created_at=datetime.now(timezone.utc),
                 )
@@ -509,7 +461,7 @@ class EventStore:
                     event_type="transaction.received",
                     to_state="RECEIVED",
                     actor="event_store",
-                    payload_hash=_payload_hash(payload),
+                    payload_hash=request_hash,
                     correlation_id=str(payload.get("correlation_id") or "") or None,
                     details={"provider_account_id": account_id},
                     created_at=datetime.now(timezone.utc),
@@ -554,7 +506,7 @@ class EventStore:
                     idempotency_key=idempotency_key,
                     external_reference=str(payload.get("BillRefNumber") or payload.get("external_reference") or "").strip() or None,
                     provider_transaction_id=trans_id,
-                    request_hash=_payload_hash(payload),
+                    request_hash=request_hash,
                 ))
                 session.add(AuditEvent(
                     id=f"audit_{uuid.uuid4().hex[:12]}",
@@ -564,7 +516,7 @@ class EventStore:
                     aggregate_type="transaction",
                     aggregate_id=t_record.id,
                     actor="event_store",
-                    payload_hash=_payload_hash(payload),
+                    payload_hash=request_hash,
                     details={"provider": provider, "provider_transaction_id": trans_id},
                 ))
 
@@ -576,20 +528,38 @@ class EventStore:
                 return ProcessResult.STORED
 
         except IntegrityError:
-            # A concurrent writer may have committed this provider identity
-            # after the initial lookup; compare its canonical facts after rollback.
-            try:
-                self._ensure_ready()
-                with self.Session() as replay_session:
-                    replay_result = self._classify_existing_replay(
-                        replay_session, payload, tenant_id=tenant_id, provider=provider,
-                        account_id=account_id, trans_id=trans_id,
-                    )
-                    if replay_result is not None:
-                        return replay_result
-            except SQLAlchemyError:
-                logger.exception("Could not classify concurrent transaction replay for trans_id=%s", trans_id)
-                return ProcessResult.ERROR
+            with self.Session() as session:
+                existing_result = _existing_request_result(
+                    session,
+                    tenant_id=tenant_id,
+                    provider=provider,
+                    idempotency_key=idempotency_key,
+                    trans_id=trans_id,
+                    request_hash=request_hash,
+                )
+            if existing_result is not None:
+                if existing_result is ProcessResult.DUPLICATE:
+                    with self.Session() as session:
+                        session.query(ProcessedTransaction).filter(
+                            ProcessedTransaction.tenant_id == tenant_id,
+                            ProcessedTransaction.provider_account_id == account_id,
+                            ProcessedTransaction.daraja_trans_id == trans_id,
+                        ).update(
+                            {
+                                ProcessedTransaction.webhook_attempt_number:
+                                    ProcessedTransaction.webhook_attempt_number + 1
+                            },
+                            synchronize_session=False,
+                        )
+                        session.commit()
+                logger.info(
+                    "Concurrent idempotency replay resolved as %s for tenant=%s provider=%s key=%s",
+                    existing_result.value,
+                    tenant_id,
+                    provider,
+                    idempotency_key,
+                )
+                return existing_result
             if self.already_processed(trans_id, tenant_id=tenant_id, provider_account=account_id):
                 logger.info(
                     "Duplicate webhook callback ignored for trans_id=%s idempotency_key=%s",
@@ -613,6 +583,7 @@ class EventStore:
             )
             return ProcessResult.ERROR
 
+    @tenant_scoped_argument()
     def mark_processed_in_session(
         self,
         session: Session,
@@ -631,7 +602,7 @@ class EventStore:
         idempotency_key = derive_idempotency_key(payload)
         try:
             currency = _resolve_currency(payload)
-            amount = _money(payload.get("TransAmount", 0))
+            amount = _money(payload.get("TransAmount", 0), currency)
             raw_provider = str(payload.get("provider") or "").strip()
             provider = _provider(raw_provider) if raw_provider else "mpesa"
         except ValueError as exc:
@@ -640,6 +611,7 @@ class EventStore:
         if not trans_id or not provider or provider == "unknown" or not account_id:
             logger.error("mark_processed_in_session() called with missing TransID in payload")
             return ProcessResult.ERROR
+        request_hash = _payload_hash(payload)
         from logging_utils import get_observability_context
         from observability import extract_trace_context
 
@@ -664,12 +636,24 @@ class EventStore:
         ).to_dict()
         event_payload["TransID"] = trans_id
 
-        replay_result = self._classify_existing_replay(
-            session, payload, tenant_id=tenant_id, provider=provider,
-            account_id=account_id, trans_id=trans_id, commit=False,
+        existing_request_result = _existing_request_result(
+            session,
+            tenant_id=tenant_id,
+            provider=provider,
+            idempotency_key=idempotency_key,
+            trans_id=trans_id,
+            request_hash=request_hash,
         )
-        if replay_result is not None:
-            return replay_result
+        if existing_request_result is not None:
+            if existing_request_result is ProcessResult.DUPLICATE:
+                existing = session.query(ProcessedTransaction).filter(
+                    ProcessedTransaction.tenant_id == tenant_id,
+                    ProcessedTransaction.provider_account_id == account_id,
+                    ProcessedTransaction.daraja_trans_id == trans_id,
+                ).one_or_none()
+                if existing is not None:
+                    existing.webhook_attempt_number += 1
+            return existing_request_result
 
         existing = session.query(ProcessedTransaction).filter(
             ProcessedTransaction.daraja_trans_id == trans_id,
@@ -677,13 +661,9 @@ class EventStore:
             ProcessedTransaction.provider_account_id == account_id,
         ).first()
         if existing is not None:
-            # If the scoped transaction row was not found by replay classification,
-            # a processed marker without its transaction is inconsistent state.
-            logger.error(
-                "Processed marker exists without a matching transaction row for tenant_id=%s trans_id=%s",
-                tenant_id, trans_id,
-            )
-            return ProcessResult.ERROR
+            existing.webhook_attempt_number += 1
+            logger.info("Duplicate trans_id=%s detected in pre-flight session check", trans_id)
+            return ProcessResult.DUPLICATE
 
         try:
             # Create a savepoint to catch duplicate constraints without breaking the parent transaction
@@ -694,10 +674,10 @@ class EventStore:
                 daraja_trans_id=trans_id,
                 tenant_id=tenant_id,
                 provider_account_id=account_id,
-                status="received",
+                status="stored",
                 source_ip=source_ip,
                 signature_verified=signature_verified,
-                webhook_attempt_number=int(payload.get("retry_count", 1)),
+                webhook_attempt_number=1,
                 received_at=datetime.now(timezone.utc),
             )
             session.add(pt_record)
@@ -716,6 +696,8 @@ class EventStore:
                 business_short_code=str(payload.get("BusinessShortCode", "")),
                 trans_time=str(payload.get("TransTime", "")),
                 raw_payload=protect_payload(payload),
+                raw_payload_hash=_source_payload_hash(payload),
+                source_schema_version=_source_schema_version(payload),
                 lifecycle_stage="STORED",
                 created_at=datetime.now(timezone.utc),
             )
@@ -730,7 +712,7 @@ class EventStore:
                 event_type="transaction.received",
                 to_state="RECEIVED",
                 actor="event_store",
-                payload_hash=_payload_hash(payload),
+                payload_hash=request_hash,
                 correlation_id=str(payload.get("correlation_id") or "") or None,
                 details={"provider_account_id": account_id},
                 created_at=datetime.now(timezone.utc),
@@ -753,7 +735,7 @@ class EventStore:
                 idempotency_key=idempotency_key,
                 external_reference=str(payload.get("BillRefNumber") or payload.get("external_reference") or "").strip() or None,
                 provider_transaction_id=trans_id,
-                request_hash=_payload_hash(payload),
+                request_hash=request_hash,
             ))
             session.add(AuditEvent(
                 id=f"audit_{uuid.uuid4().hex[:12]}",
@@ -763,7 +745,7 @@ class EventStore:
                 aggregate_type="transaction",
                 aggregate_id=t_record.id,
                 actor="event_store",
-                payload_hash=_payload_hash(payload),
+                payload_hash=request_hash,
                 details={"provider": provider, "provider_transaction_id": trans_id},
             ))
 
@@ -772,6 +754,16 @@ class EventStore:
 
         except IntegrityError:
             savepoint.rollback()
+            existing_request_result = _existing_request_result(
+                session,
+                tenant_id=tenant_id,
+                provider=provider,
+                idempotency_key=idempotency_key,
+                trans_id=trans_id,
+                request_hash=request_hash,
+            )
+            if existing_request_result is not None:
+                return existing_request_result
             existing = session.query(ProcessedTransaction).filter(
                 ProcessedTransaction.daraja_trans_id == trans_id,
                 ProcessedTransaction.tenant_id == tenant_id,
@@ -899,29 +891,44 @@ class EventStore:
             session.commit()
             return True
 
+    @tenant_scoped_argument()
     def write_dead_letter(
         self,
         payload: Optional[Dict[str, Any]],
         reason: str,
         error_detail: Optional[str] = None,
         tenant_id: Optional[str] = None,
-    ) -> None:
+    ) -> bool:
         """Persist a malformed or rejected webhook payload for later inspection and replay."""
-        try:
-            from models import DeadLetter
+        from models import DeadLetter
 
+        scoped_tenant = str(tenant_id or "").strip()
+        if not scoped_tenant:
+            logger.error("write_dead_letter() rejected missing tenant context")
+            return False
+        raw_payload = payload or {}
+        canonical_payload = json.dumps(raw_payload, sort_keys=True, separators=(",", ":"), default=str)
+        payload_hash = hashlib.sha256(canonical_payload.encode("utf-8")).hexdigest()
+        account_id = provider_account_id(raw_payload)
+        trans_id = str(raw_payload.get("TransID") or raw_payload.get("trans_id") or "unknown")
+        event_key = hashlib.sha256(
+            f"{scoped_tenant}:{account_id}:{trans_id}:{reason}:{payload_hash}".encode("utf-8")
+        ).hexdigest()
+        try:
             self._ensure_ready()
             with self.Session() as session:
-                scoped_tenant = tenant_id or "default"
-                account_id = provider_account_id(payload or {})
-                trans_id = str((payload or {}).get("TransID") or (payload or {}).get("trans_id") or "unknown")
-                event_key = hashlib.sha256(f"{scoped_tenant}:{account_id}:{trans_id}:{reason}".encode("utf-8")).hexdigest()
+                duplicate = session.query(DeadLetter.id).filter(
+                    DeadLetter.tenant_id == scoped_tenant,
+                    DeadLetter.event_key == event_key,
+                ).first()
+                if duplicate is not None:
+                    return True
                 dl = DeadLetter(
                     id=f"dl_{event_key[:24]}",
                     tenant_id=scoped_tenant,
                     reason=reason,
-                    payload=protect_payload(payload or {}),
-                    error_detail=str(error_detail) if error_detail else None,
+                    payload=protect_payload(raw_payload),
+                    error_detail=str(error_detail)[:2000] if error_detail else None,
                     attempts=0,
                     processed=False,
                     processed_at=None,
@@ -933,19 +940,32 @@ class EventStore:
                 session.add(dl)
                 session.commit()
                 logger.info("Recorded dead-letter entry id=%s reason=%s", dl.id, reason)
+                return True
+        except IntegrityError:
+            with self.Session() as session:
+                duplicate = session.query(DeadLetter.id).filter(
+                    DeadLetter.tenant_id == scoped_tenant,
+                    DeadLetter.event_key == event_key,
+                ).first()
+                if duplicate is not None:
+                    return True
+            logger.exception("write_dead_letter() could not persist reason=%s", reason)
+            return False
         except SQLAlchemyError:
             logger.exception(
                 "write_dead_letter() failed for reason=%s â€” payload could not be persisted.",
                 reason,
             )
+            return False
 
-    def claim_outbox_batch(self, limit: int = 100, lease_seconds: int = 60):
+    @tenant_scoped_argument()
+    def claim_outbox_batch(self, limit: int = 100, lease_seconds: int = 60, tenant_id: str | None = None):
         """Claim a bounded batch of pending outbox rows for one worker lease."""
         self._ensure_ready()
         now = datetime.now(timezone.utc)
         lease_until = now + timedelta(seconds=lease_seconds)
         with self.Session() as session:
-            rows = (
+            query = (
                 session.query(TransactionOutbox)
                 .filter(
                     TransactionOutbox.status.in_(["pending", "failed"]),
@@ -954,9 +974,10 @@ class EventStore:
                 )
                 .order_by(TransactionOutbox.created_at.asc())
                 .with_for_update(skip_locked=True)
-                .limit(max(1, min(limit, 1000)))
-                .all()
             )
+            if tenant_id:
+                query = query.filter(TransactionOutbox.tenant_id == tenant_id)
+            rows = query.limit(max(1, min(limit, 1000))).all()
             for row in rows:
                 row.status = "processing"
                 row.attempts += 1
@@ -973,11 +994,15 @@ class EventStore:
                 for row in rows
             ]
 
-    def mark_outbox_published(self, outbox_id: str) -> None:
+    @tenant_scoped_argument()
+    def mark_outbox_published(self, outbox_id: str, tenant_id: str | None = None) -> None:
         """Mark a successfully published outbox row."""
         self._ensure_ready()
         with self.Session() as session:
-            row = session.get(TransactionOutbox, outbox_id)
+            query = session.query(TransactionOutbox).filter(TransactionOutbox.id == outbox_id)
+            if tenant_id is not None:
+                query = query.filter(TransactionOutbox.tenant_id == tenant_id)
+            row = query.one_or_none()
             if row is None:
                 return
             row.status = "published"
@@ -985,11 +1010,15 @@ class EventStore:
             row.locked_until = None
             session.commit()
 
-    def mark_outbox_failed(self, outbox_id: str, error: str, retry_seconds: int = 30) -> None:
+    @tenant_scoped_argument()
+    def mark_outbox_failed(self, outbox_id: str, error: str, retry_seconds: int = 30, tenant_id: str | None = None) -> None:
         """Release a failed outbox row with bounded retry backoff."""
         self._ensure_ready()
         with self.Session() as session:
-            row = session.get(TransactionOutbox, outbox_id)
+            query = session.query(TransactionOutbox).filter(TransactionOutbox.id == outbox_id)
+            if tenant_id is not None:
+                query = query.filter(TransactionOutbox.tenant_id == tenant_id)
+            row = query.one_or_none()
             if row is None:
                 return
             row.status = "failed"
@@ -998,13 +1027,17 @@ class EventStore:
             row.locked_until = None
             session.commit()
 
-    def mark_outbox_dead_lettered(self, outbox_id: str, error: str) -> None:
+    @tenant_scoped_argument()
+    def mark_outbox_dead_lettered(self, outbox_id: str, error: str, tenant_id: str | None = None) -> None:
         """Atomically stop retrying an exhausted outbox row and record it for replay."""
         from models import DeadLetter
 
         self._ensure_ready()
         with self.Session() as session:
-            row = session.get(TransactionOutbox, outbox_id)
+            query = session.query(TransactionOutbox).filter(TransactionOutbox.id == outbox_id)
+            if tenant_id is not None:
+                query = query.filter(TransactionOutbox.tenant_id == tenant_id)
+            row = query.one_or_none()
             if row is None or row.status == "dead_lettered":
                 return
 
@@ -1030,13 +1063,19 @@ class EventStore:
             row.locked_until = None
             session.commit()
 
-    def claim_reconciliation_outbox_batch(self, limit: int = 100, lease_seconds: int = 60):
+    @tenant_scoped_argument()
+    def claim_reconciliation_outbox_batch(
+        self,
+        limit: int = 100,
+        lease_seconds: int = 60,
+        tenant_id: str | None = None,
+    ):
         """Claim due reconciliation publications with an expiring lease."""
         self._ensure_ready()
         now = datetime.now(timezone.utc)
         lease_until = now + timedelta(seconds=lease_seconds)
         with self.Session() as session:
-            rows = (
+            query = (
                 session.query(ReconciliationOutbox)
                 .filter(
                     ReconciliationOutbox.status.in_(["pending", "failed"]),
@@ -1045,9 +1084,10 @@ class EventStore:
                 )
                 .order_by(ReconciliationOutbox.created_at.asc())
                 .with_for_update(skip_locked=True)
-                .limit(max(1, min(limit, 1000)))
-                .all()
             )
+            if tenant_id:
+                query = query.filter(ReconciliationOutbox.tenant_id == tenant_id)
+            rows = query.limit(max(1, min(limit, 1000))).all()
             for row in rows:
                 row.status = "processing"
                 row.attempts += 1
@@ -1059,11 +1099,17 @@ class EventStore:
                 for row in rows
             ]
 
-    def mark_reconciliation_outbox_published(self, outbox_id: str) -> None:
+    @tenant_scoped_argument()
+    def mark_reconciliation_outbox_published(self, outbox_id: str, tenant_id: str | None = None) -> None:
         """Mark a successfully published reconciliation row."""
         self._ensure_ready()
         with self.Session() as session:
-            row = session.get(ReconciliationOutbox, outbox_id)
+            query = session.query(ReconciliationOutbox).filter(
+                ReconciliationOutbox.id == outbox_id
+            )
+            if tenant_id is not None:
+                query = query.filter(ReconciliationOutbox.tenant_id == tenant_id)
+            row = query.one_or_none()
             if row is None:
                 return
             row.status = "published"
@@ -1071,11 +1117,23 @@ class EventStore:
             row.locked_until = None
             session.commit()
 
-    def mark_reconciliation_outbox_failed(self, outbox_id: str, error: str, retry_seconds: int = 30) -> None:
+    @tenant_scoped_argument()
+    def mark_reconciliation_outbox_failed(
+        self,
+        outbox_id: str,
+        error: str,
+        retry_seconds: int = 30,
+        tenant_id: str | None = None,
+    ) -> None:
         """Release a failed reconciliation row for a later retry."""
         self._ensure_ready()
         with self.Session() as session:
-            row = session.get(ReconciliationOutbox, outbox_id)
+            query = session.query(ReconciliationOutbox).filter(
+                ReconciliationOutbox.id == outbox_id
+            )
+            if tenant_id is not None:
+                query = query.filter(ReconciliationOutbox.tenant_id == tenant_id)
+            row = query.one_or_none()
             if row is None:
                 return
             row.status = "failed"
@@ -1083,6 +1141,12 @@ class EventStore:
             row.available_at = datetime.now(timezone.utc) + timedelta(seconds=min(max(retry_seconds, 1), 3600))
             row.locked_until = None
             session.commit()
+
+    def list_active_tenants(self) -> list[str]:
+        """Enumerate tenants through the isolated registry-only worker role."""
+        from tenant_registry import list_active_tenant_ids
+
+        return list_active_tenant_ids()
 
 
 # Default singleton instance

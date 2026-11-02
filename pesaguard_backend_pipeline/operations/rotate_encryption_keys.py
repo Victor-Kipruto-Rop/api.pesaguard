@@ -47,7 +47,7 @@ def rotate_encryption_keys() -> dict[str, int]:
                 continue
             rotated_secret = (
                 rotate_encrypted_value(secret)
-                if secret.startswith("enc:v1:")
+                if secret.startswith(("enc:v1:", "enc:v2:"))
                 else encrypt_value(secret)
             )
             if rotated_secret != secret:

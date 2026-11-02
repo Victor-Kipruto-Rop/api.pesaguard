@@ -1,71 +1,102 @@
+"""Release workflow contract checks for blocking security and database gates."""
+
 from pathlib import Path
 
 import yaml
 
-REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
+
+BACKEND_ROOT = Path(__file__).resolve().parents[2]
 
 
-def _workflow(path: str):
-    # BaseLoader preserves Actions' `on` key and constructs scalar values only.
-    return yaml.load(  # nosec B506
-        (REPOSITORY_ROOT / path).read_text(encoding="utf-8"),
-        Loader=yaml.BaseLoader,
+def test_security_workflow_blocks_bandit_findings_and_scans_repository_secrets():
+    workflow_path = BACKEND_ROOT / ".github" / "workflows" / "dependency-scan.yml"
+    workflow = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
+    jobs = workflow["jobs"]
+    python_steps = jobs["python-scan"]["steps"]
+    bandit_step = next(
+        step for step in python_steps
+        if step.get("name") == "Scan Python code for security flaws (bandit)"
+    )
+    report_step = next(
+        step for step in python_steps
+        if step.get("name") == "Upload Bandit Security Report"
     )
 
-
-def test_release_promotes_only_staging_verified_digest_after_manual_request():
-    workflow = _workflow(".github/workflows/release.yml")
-    jobs = workflow["jobs"]
-    staging = jobs["staging"]
-    production = jobs["production"]
-
-    assert "workflow_dispatch" in workflow["on"]
-    assert workflow["on"]["workflow_dispatch"]["inputs"]["promote_production"]["default"] == "false"
-    assert production["environment"] == "production"
-    assert "staging" in production["needs"]
-    assert "inputs.promote_production" in production["if"]
-    assert "github.ref == 'refs/heads/main'" in production["if"]
-    assert "github.event_name == 'workflow_dispatch'" in production["if"]
-
-    expected_digest = "${{ needs.publish.outputs.image }}@${{ needs.publish.outputs.digest }}"
-    for deployment in (staging, production):
-        deploy_step = deployment["steps"][0]
-        assert deploy_step["env"]["IMAGE_REF"] == expected_digest
-        assert '--data-urlencode "imgURL=$IMAGE_REF"' in deploy_step["run"]
-        health_step = deployment["steps"][-1]
-        assert health_step["env"]["EXPECTED_REVISION"] == "${{ github.sha }}"
-        assert 'payload.get("release") == os.environ["EXPECTED_REVISION"]' in health_step["run"]
-
-    publish = jobs["publish"]
-    build_step = next(step for step in publish["steps"] if step.get("id") == "build")
-    assert "PESAGUARD_BUILD_REVISION=${{ github.sha }}" in build_step["with"]["build-args"]
-
-
-def test_service_integration_uses_a_dedicated_kafka_gate():
-    workflow = _workflow(".github/workflows/integration-services.yml")
-    steps = workflow["jobs"]["integration"]["steps"]
-    kafka_step = next(step for step in steps if step["name"] == "Verify broker-derived Kafka lag")
-
-    assert kafka_step["env"]["PESAGUARD_RUN_KAFKA_INTEGRATION"] == "1"
-    assert "PESAGUARD_LIVE_E2E" not in kafka_step["env"]
-    assert kafka_step["run"] == "pytest -q pesaguard_backend_pipeline/tests/test_kafka_lag_live.py"
-
-
-def test_ci_workflows_never_enable_unrestricted_webhook_sources():
-    workflow_dir = REPOSITORY_ROOT / ".github" / "workflows"
-    references = [
-        path.relative_to(REPOSITORY_ROOT).as_posix()
-        for path in workflow_dir.glob("*.yml")
-        if "PESAGUARD_ALLOW_UNRESTRICTED_WEBHOOK_SOURCE" in path.read_text(encoding="utf-8")
+    blocking_scans = [
+        command for command in bandit_step["run"].splitlines()
+        if command.strip().startswith("bandit ") and "-f txt" in command
     ]
-    assert references == []
+    assert len(blocking_scans) == 1
+    assert "|| true" not in blocking_scans[0]
+    assert report_step["if"].startswith("always()")
+    assert jobs["secret-scan"]["permissions"]["contents"] == "read"
+    assert jobs["secret-scan"]["steps"][-1]["uses"] == "gitleaks/gitleaks-action@v2"
 
 
-def test_ci_and_release_run_fatal_lint_and_undefined_name_checks():
-    for path, job_name in ((".github/workflows/ci.yml", "test"), (".github/workflows/release.yml", "verify")):
-        workflow = _workflow(path)
-        steps = workflow["jobs"][job_name]["steps"]
-        lint_step = next(
-            step for step in steps if step.get("name") == "Check fatal lint errors and undefined names"
-        )
-        assert lint_step["run"] == "ruff check --select E9,F821 ."
+def test_ci_runs_backend_tests_and_reusable_integration_workflow():
+    workflow_path = BACKEND_ROOT / ".github" / "workflows" / "ci.yml"
+    workflow = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
+    test_step = next(
+        step for step in workflow["jobs"]["test"]["steps"]
+        if step.get("name") == "Run test suite"
+    )
+
+    assert "DATABASE_URL" in test_step["env"]
+    assert "REDIS_URL" in test_step["env"]
+    assert "pytest" in test_step["run"]
+    assert workflow["jobs"]["integration"]["uses"] == (
+        "./.github/workflows/integration-services.yml"
+    )
+    assert workflow["jobs"]["restore-drill"]["needs"] == ["test", "integration"]
+
+
+def test_deploying_release_gate_provisions_and_tests_required_services():
+    workflow_path = BACKEND_ROOT / ".github" / "workflows" / "release.yml"
+    workflow = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
+    verify = workflow["jobs"]["verify"]
+    steps = verify["steps"]
+    step_names = [step.get("name", "") for step in steps]
+
+    assert {"postgres", "redis"}.issubset(verify["services"])
+    assert "Validate migrations against PostgreSQL" in step_names
+    assert step_names.index("Validate migrations against PostgreSQL") < step_names.index(
+        "Run tests"
+    )
+    test_step = next(step for step in steps if step.get("name") == "Run tests")
+    assert "pytest" in test_step["run"]
+    assert "JWT_SECRET_KEY" in test_step["env"]
+    compile_step = next(step for step in steps if step.get("name") == "Compile Python modules")
+    assert "compileall" in compile_step["run"]
+
+
+def test_staging_deploys_only_from_staging_and_production_is_manual():
+    workflow_path = BACKEND_ROOT / ".github" / "workflows" / "release.yml"
+    workflow = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
+    # PyYAML's YAML 1.1 loader converts the key `on` to True.
+    triggers = workflow.get("on", workflow.get(True, {}))
+    manual_inputs = triggers["workflow_dispatch"]["inputs"]
+
+    assert manual_inputs["promote_production"]["type"] == "boolean"
+    assert manual_inputs["promote_production"]["default"] is False
+    staging = workflow["jobs"]["staging"]
+    production = workflow["jobs"]["production"]
+    assert "refs/heads/staging" in staging["if"]
+    assert "workflow_dispatch" in production["if"]
+    assert "refs/heads/main" in production["if"]
+    assert "inputs.promote_production" in production["if"]
+    assert production["needs"] == ["publish", "staging"]
+
+
+def test_release_builds_and_scans_the_backend_image():
+    workflow_path = BACKEND_ROOT / ".github" / "workflows" / "release.yml"
+    workflow = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
+    publish = workflow["jobs"]["publish"]
+    build_step = next(
+        step for step in publish["steps"]
+        if step.get("name") == "Build and publish immutable image"
+    )
+
+    assert build_step["with"]["context"] == "."
+    assert build_step["with"]["file"] == "infra/docker/Dockerfile"
+    assert (BACKEND_ROOT / "infra" / "docker" / "Dockerfile").is_file()
+    assert any(step.get("name") == "Scan published image" for step in publish["steps"])

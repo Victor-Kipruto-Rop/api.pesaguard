@@ -29,6 +29,12 @@ topics:
   - name: pesaguard.reconciliation.exceptions
     partitions: 3
     retention_ms: 7776000000
+  - name: pesaguard.reconciliation.suspense
+    partitions: 3
+    retention_ms: 7776000000
+  - name: pesaguard.reconciliation.dead-letter
+    partitions: 3
+    retention_ms: 7776000000
   - name: pesaguard.fraud.analysis
     partitions: 3
     retention_ms: 2592000000

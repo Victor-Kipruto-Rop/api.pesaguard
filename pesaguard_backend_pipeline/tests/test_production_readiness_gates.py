@@ -80,6 +80,10 @@ def test_production_reports_ok_when_required_dependencies_are_healthy(monkeypatc
         "status": "ok",
         "daraja": {"status": "ok"},
     })
+    monkeypatch.setattr(health, "check_webhook_ingestion_configuration", lambda: {
+        "status": "ok",
+        "webhook_ingestion": {"status": "ok", "missing_configuration": []},
+    })
 
     assert health.build_health_payload()["status"] == "ok"
 
@@ -127,6 +131,19 @@ def test_explicit_health_gate_overrides_environment_default(monkeypatch):
     assert health.REDIS_REQUIRED_FOR_OK is True
 
 
+def test_explicit_health_gate_can_disable_environment_default(monkeypatch):
+    health = _reload_health(
+        monkeypatch,
+        PESAGUARD_ENVIRONMENT="production",
+        PESAGUARD_HEALTH_REQUIRE_KAFKA="0",
+        PESAGUARD_HEALTH_REQUIRE_REDIS="false",
+        DATABASE_URL="sqlite:///:memory:",
+    )
+
+    assert health.KAFKA_REQUIRED_FOR_OK is False
+    assert health.REDIS_REQUIRED_FOR_OK is False
+
+
 def test_release_revision_is_reported_and_survives_public_health_sanitization(monkeypatch):
     revision = "a" * 40
     health = _reload_health(
@@ -155,3 +172,15 @@ def test_release_revision_is_reported_and_survives_public_health_sanitization(mo
     assert payload["release"] == revision
     assert sanitized["release"] == revision
     assert "url" not in sanitized["checks"]["database"]
+
+
+def test_public_health_sanitization_rejects_malformed_release_revision():
+    import health
+
+    payload = {
+        "status": "ok",
+        "checks": {},
+        "release": "revision-secret",
+    }
+
+    assert "release" not in health.sanitize_health_payload(payload)

@@ -1,4 +1,5 @@
 import pytest
+
 from event_store import _money
 from validators import extract_canonical_event, validate_daraja_payload
 
@@ -33,16 +34,6 @@ def test_malformed_nested_callbacks_return_validation_errors_not_exceptions():
         assert error
 
 
-def test_failed_stk_callback_uses_its_own_result_description():
-    is_valid, error = validate_daraja_payload(
-        {"Body": {"stkCallback": {"ResultCode": 1, "ResultDesc": "cancelled"}}}
-    )
-
-    assert not is_valid
-    assert "STK Push payment failed" in error
-    assert "cancelled" in error
-
-
 def test_flat_callback_rejects_nonfinite_and_subcent_amounts():
     for amount in ("NaN", "Infinity", "1.005"):
         is_valid, error = validate_daraja_payload(_flat_payload(amount))
@@ -53,3 +44,19 @@ def test_flat_callback_rejects_nonfinite_and_subcent_amounts():
 def test_event_store_does_not_round_subcent_amounts():
     with pytest.raises(ValueError, match="minor unit"):
         _money("1.005")
+
+
+def test_stk_callback_failure_result_is_rejected_without_name_error():
+    payload = {
+        "Body": {
+            "stkCallback": {
+                "ResultCode": 1032,
+                "ResultDesc": "Request cancelled by user",
+            }
+        }
+    }
+
+    is_valid, error = validate_daraja_payload(payload)
+    assert not is_valid
+    assert "STK Push payment failed" in error
+    assert "Request cancelled by user" in error

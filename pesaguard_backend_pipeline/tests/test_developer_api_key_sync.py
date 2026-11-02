@@ -54,9 +54,20 @@ def pipeline_sync_client(monkeypatch, tmp_path):
     dashboard_module.Base.metadata.create_all(dashboard_module.primary_engine)
     from action_audit import Base as AuditBase
     from auth_rbac import _RevocationBase
+    from rate_limiter import TokenBucketRateLimiter
 
     AuditBase.metadata.create_all(dashboard_module.primary_engine)
     _RevocationBase.metadata.create_all(dashboard_module.primary_engine)
+    class TestDistributedLimiter:
+        def __init__(self):
+            self._limiter = TokenBucketRateLimiter()
+
+        def is_allowed(self, client_id, endpoint, max_per_minute, tokens_required=1):
+            self._limiter.set_limits(max_per_minute)
+            return self._limiter.is_allowed(client_id, endpoint, tokens_required)
+
+    for limiter in dashboard_module.internal_service_rate_limiters.values():
+        limiter._redis = TestDistributedLimiter()
     dashboard_module.app.config.update(TESTING=True)
     with dashboard_module.app.test_client() as client:
         yield client, dashboard_module

@@ -23,6 +23,7 @@ import requests
 
 from .run_auth_load_test import LatencyHistogram
 
+
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 _SUPPORTED_METHODS = {"DELETE", "GET", "PATCH", "POST", "PUT"}
 _PLACEHOLDER = re.compile(r"\{\{(request_id|sequence|profile|stage)\}\}")
@@ -53,11 +54,9 @@ def validate_target(endpoint_url: str, allow_nonlocal_target: bool) -> str:
     ):
         raise ValueError("target URL must be an HTTP(S) endpoint without credentials, query, or fragment")
     try:
-        port = parsed.port
+        parsed.port
     except ValueError as exc:
         raise ValueError("target URL contains an invalid port") from exc
-    if port == 0:
-        raise ValueError("target URL port must be greater than zero")
     if parsed.hostname.lower() not in _LOCAL_HOSTS:
         if parsed.scheme != "https":
             raise ValueError("non-local targets must use HTTPS")
@@ -68,7 +67,7 @@ def validate_target(endpoint_url: str, allow_nonlocal_target: bool) -> str:
 
 def validate_headers(headers: dict[str, str]) -> dict[str, str]:
     if not isinstance(headers, dict):
-        raise TypeError("load-test headers must be a JSON object")
+        raise ValueError("load-test headers must be a JSON object")
     normalized: dict[str, str] = {}
     for name, value in headers.items():
         if not isinstance(name, str) or not name or not isinstance(value, str):
@@ -141,7 +140,7 @@ def _validate_template(value: Any) -> None:
             if name not in {"request_id", "sequence", "profile", "stage"}
         }
         if unsupported:
-            raise ValueError(f"unsupported load-test template placeholder: {min(unsupported)}")
+            raise ValueError(f"unsupported load-test template placeholder: {sorted(unsupported)[0]}")
 
 
 def _request(

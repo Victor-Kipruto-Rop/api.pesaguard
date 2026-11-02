@@ -2,7 +2,7 @@ import pytest
 
 from ingestion import IngestionError, IngestionService
 from source_contracts import SourceContractError, validate_source_payload
-from tests.test_ingestion import FakeEventStore
+from test_ingestion import FakeEventStore
 
 
 @pytest.mark.parametrize(

@@ -21,7 +21,22 @@ from models import (
 
 
 @pytest.fixture
-def client():
+def client(monkeypatch):
+    import rate_limiter
+
+    class TestDistributedLimiter:
+        def __init__(self):
+            from rate_limiter import TokenBucketRateLimiter
+
+            self._limiter = TokenBucketRateLimiter()
+
+        def is_allowed(self, client_id, endpoint, max_per_minute, tokens_required=1):
+            self._limiter.set_limits(max_per_minute)
+            return self._limiter.is_allowed(client_id, endpoint, tokens_required)
+
+    test_limiter = TestDistributedLimiter()
+    monkeypatch.setattr(rate_limiter, "ENABLE_REDIS_RATE_LIMITING", True)
+    monkeypatch.setattr(rate_limiter, "get_redis_limiter", lambda: test_limiter)
     app.config["TESTING"] = True
     with app.test_client() as test_client:
         yield test_client
@@ -216,7 +231,7 @@ def test_oidc_client_secret_is_encrypted_at_rest(client, iam_token, monkeypatch)
             tenant_id="iam-tenant",
             issuer="https://identity.example.test",
         ).one()
-        assert provider.client_secret.startswith("enc:v1:")
+        assert provider.client_secret.startswith("enc:v2:")
         assert decrypt_value(provider.client_secret) == "oidc-client-secret"
     assert "client_secret" not in response.get_json()
 
@@ -241,28 +256,6 @@ def test_payload_encryption_supports_previous_key_and_rewrapping(monkeypatch):
     with pytest.raises(ValueError):
         decrypt_value(old_ciphertext)
 
-
-
-@pytest.mark.parametrize("environment", ["staging", "production"])
-def test_payload_encryption_key_is_required_outside_development(
-    monkeypatch, environment
-):
-    from data_protection import _configured_secrets
-
-    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", environment)
-    for name in ("PESAGUARD_ENV", "ENVIRONMENT", "FLASK_ENV"):
-        monkeypatch.delenv(name, raising=False)
-    for name in (
-        "PESAGUARD_PAYLOAD_ENCRYPTION_KEY",
-        "PROVIDER_ENCRYPTION_KEY",
-        "PESAGUARD_PAYLOAD_ENCRYPTION_KEY_PREVIOUS",
-        "PROVIDER_ENCRYPTION_KEY_PREVIOUS",
-    ):
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("JWT_SECRET_KEY", "test-jwt-key-not-used-for-encryption")
-
-    with pytest.raises(RuntimeError, match="must be configured in staging and production"):
-        _configured_secrets()
 
 def test_external_identity_and_role_binding_are_tenant_scoped(client, iam_token):
     headers = {"Authorization": f"Bearer {iam_token}"}

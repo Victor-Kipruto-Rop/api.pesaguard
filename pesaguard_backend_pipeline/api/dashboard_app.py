@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from environment import required_env, runtime_environment
 
+import boto3
+import botocore
 import csv
 import hashlib
 import hmac
@@ -16,21 +18,48 @@ import os
 import threading
 import time
 import uuid
+from functools import wraps
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from collections import Counter
 import re
+import secrets
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
 from flask import Flask, Response, g, has_request_context, jsonify, request, send_file
 from werkzeug.exceptions import BadRequest, HTTPException
 
-from action_audit import ActionAuditRecord, AuditOutboxEntry, Base as AuditBase, persist_audit_event
+from api_governance import (
+    ApiContractService,
+    ApiDeprecationService,
+    ApiVersioningService,
+    OpenAPISpecService,
+    standardize_error_response,
+)
+from action_audit import ACTION_RECONCILIATION_CONFIG_UPDATED, ActionAuditRecord, AuditOutboxEntry, Base as AuditBase, persist_audit_event
 from auth_rbac import AuthenticationUnavailable, AuthRBAC, TENANT_ID_PATTERN, assert_auth_configuration, auth_required, configure_revocation_store, developer_scope_tenant_id, get_current_user, parse_bearer_token, require_auth
-from batch_ingestion import BatchImportError, BatchImportService
+from batch_ingestion import MAX_IMPORT_BYTES, BatchImportError, BatchImportService
 from data_catalog import CatalogError, load_catalog
 from event_store import EventStore
+from financial_sources import (
+    CONFIGURABLE_FINANCIAL_SOURCE_IDS,
+    FINANCIAL_SOURCE_ROLES,
+    RECONCILIATION_METHOD_SOURCE_ROLES,
+    SUPPORTED_FINANCIAL_SOURCES,
+    SUPPORTED_FINANCIAL_SOURCE_IDS,
+    SUPPORTED_TRANSACTION_PROVIDER_IDS,
+)
+from reconciliation_configuration import (
+    evaluate_configuration_test,
+    fetch_source_transactions,
+    protect_reconciliation_configuration,
+    unprotect_reconciliation_configuration,
+    validate_reconciliation_configuration as _validate_reconciliation_configuration,
+)
+from service_registry import SERVICE_CATALOG
+from shared.daraja.circuit_breaker import CircuitBreaker, CircuitOpenError
 from export_routes import bp as export_bp, sanitize_csv_cell
 from ingestion import IngestionService
 from health import build_health_payload, sanitize_health_payload
@@ -45,28 +74,56 @@ from logging_utils import (
 )
 from metrics import build_metrics_payload, record_security_event
 from prometheus_auth import prometheus_token_matches
-from models import Base, DeadLetter, Discrepancy, DiscrepancyFilterPreset, ImportJob, LineageRecord, MerchantMetric, Transaction, UserAccount
-# Register durable workflow models on the shared SQLAlchemy metadata before migration/test setup.
-import workflow_models  # noqa: F401
-from workflow_api import create_workflow_blueprint
-from provider_management_service import ProviderManagementService
-from rate_limiter import ENABLE_REDIS_RATE_LIMITING, RateLimiter
+from models import (
+    Base,
+    DeadLetter,
+    Discrepancy,
+    DiscrepancyFilterPreset,
+    ImportJob,
+    LineageRecord,
+    MerchantMetric,
+    Organization,
+    OrganizationMembership,
+    OrganizationVerificationCase,
+    OrganizationVerificationCheck,
+    PaymentProvider,
+    ProviderShortcodeRoute,
+    ReconciliationConfiguration,
+    ReconciliationMatch,
+    Transaction,
+    UserAccount,
+)
+from provider_management_service import ProviderManagementService, ProviderShortcodeConflict
+from rate_limiter import RateLimiter, redis_rate_limiting_enabled
 from runtime_config import RuntimeConfig
 from security_helpers import get_client_ip, is_allowed_source, is_payload_within_limit
-from observability import build_traceparent, new_span_id, new_trace_id
-from otel_tracing import extract_trace_context
-from sqlalchemy import create_engine, func, text
+from request_context import RequestContextService
+from version_service import VersionService
+from sqlalchemy import func, or_, text
 from sqlalchemy.exc import DBAPIError, DisconnectionError, IntegrityError, InterfaceError, InvalidRequestError, OperationalError, SQLAlchemyError
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import Session, sessionmaker, selectinload, joinedload, with_loader_criteria
 from sqlalchemy.sql.selectable import SelectBase
 from sqlalchemy.sql.elements import TextClause
-from sqlalchemy.pool import NullPool, StaticPool
+from .pagination import paginate_query, cursor_paginate_query
 from tenant_org_routes import bp as tenant_org_bp
 from tenant_settings import TenantSettingsStore
+from organization_verification_service import (
+    create_case,
+    get_case,
+    get_case_checks,
+    tenant_dashboard_access_status,
+    tenant_verification_status,
+)
 from transaction_routes import create_transaction_blueprint
+from ledger_routes import create_ledger_blueprint
+from database_service import create_database_engine
 
 configure_logging()
 logger = logging.getLogger("pesaguard.dashboard")
+api_versioning_service = ApiVersioningService()
+api_deprecation_service = ApiDeprecationService()
+api_contract_service = ApiContractService()
+openapi_spec_service = OpenAPISpecService()
 
 
 def _env_int(name: str, default: int) -> int:
@@ -85,14 +142,33 @@ def _env_int(name: str, default: int) -> int:
 
 app = Flask(__name__)
 app.register_blueprint(tenant_org_bp)
+# Directory for tenant-scoped verification document uploads. Override with
+# PESAGUARD_VERIFICATION_DOCUMENT_UPLOAD_DIR. In production this should point
+# to an encrypted, version-controlled audit vault (e.g. an S3 bucket with
+# Object Lock enabled).
+VERIFICATION_DOCUMENT_UPLOAD_DIR = Path(
+    os.getenv("PESAGUARD_VERIFICATION_DOCUMENT_UPLOAD_DIR", "uploads/verification-documents")
+)
+VERIFICATION_DOCUMENT_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+MAX_VERIFICATION_DOCUMENT_BYTES = 5 * 1024 * 1024
+ALLOWED_VERIFICATION_DOCUMENT_MIME_TYPES = {
+    "application/pdf",
+    "image/jpeg",
+    "image/png",
+    "image/jpg",
+}
 runtime_config = RuntimeConfig.from_env()
 PUBLIC_API_URL = runtime_config.public_api_url
 DEFAULT_CORS_ALLOWED_ORIGINS = ",".join((
     PUBLIC_API_URL,
     "https://app.pesaguard.co.ke",
+    "https://dashboard.pesaguard.victorkipruto.com",
     "https://docs.pesaguard.co.ke",
     "https://developers.pesaguard.co.ke",
+    "https://pesaguard.co.ke",
+    "https://public.pesaguard.victorkipruto.com",
     "https://status.pesaguard.co.ke",
+    "https://status.pesaguard.victorkipruto.com",
 ))
 DEFAULT_CORS_ALLOWED_HEADERS = (
     "Authorization, Content-Type, Idempotency-Key, traceparent, "
@@ -100,7 +176,8 @@ DEFAULT_CORS_ALLOWED_HEADERS = (
 )
 DEFAULT_CORS_EXPOSED_HEADERS = (
     "Retry-After, X-Correlation-ID, X-RateLimit-Limit, "
-    "X-RateLimit-Remaining, X-RateLimit-Reset, X-Request-ID"
+    "X-RateLimit-Remaining, X-RateLimit-Reset, X-Request-ID, "
+    "X-API-Version, Deprecation, Sunset"
 )
 assert_auth_configuration()
 app.config["MAX_CONTENT_LENGTH"] = runtime_config.api_body_limit
@@ -151,7 +228,7 @@ for _operation in _internal_service_rate_limits:
 
 
 def _internal_service_rate_limit_response(operation: str, service_claims):
-    if _environment in {"prod", "production"} and not ENABLE_REDIS_RATE_LIMITING:
+    if _environment in {"prod", "production"} and not redis_rate_limiting_enabled():
         logger.error("Distributed rate limiting is not configured for internal operation %s", operation)
         return jsonify({
             "error": "rate_limiter_unavailable",
@@ -194,21 +271,7 @@ READ_REPLICA_DATABASE_URL = os.getenv("READ_REPLICA_DATABASE_URL")
 engine = None
 
 def _create_engine(database_url: str, **kwargs):
-    if database_url.startswith("sqlite"):
-        kwargs["connect_args"] = {"check_same_thread": False}
-        if database_url in {"sqlite://", "sqlite:///:memory:"}:
-            kwargs["poolclass"] = StaticPool
-        else:
-            kwargs.setdefault("poolclass", NullPool)
-        engine = create_engine(database_url, **kwargs)
-    else:
-        engine = create_engine(database_url, **kwargs)
-    try:
-        from metrics import instrument_engine_query_timing
-        instrument_engine_query_timing(engine)
-    except Exception:
-        logger.debug("Database query timing instrumentation skipped.", exc_info=True)
-    return engine
+    return create_database_engine(database_url, **kwargs)
 
 
 if DATABASE_URL.startswith("sqlite"):
@@ -217,19 +280,11 @@ else:
     primary_engine = _create_engine(
         DATABASE_URL,
         pool_pre_ping=True,
-        pool_size=_env_int("DB_POOL_SIZE", 10),
-        max_overflow=_env_int("DB_MAX_OVERFLOW", 20),
+        pool_size=_env_int("DB_POOL_SIZE", 20),
+        max_overflow=_env_int("DB_MAX_OVERFLOW", 10),
     )
 
 engine = primary_engine
-
-# All workflow reads and writes use the primary database and authenticated tenant scope.
-workflow_session_factory = sessionmaker(bind=primary_engine, expire_on_commit=False)
-app.register_blueprint(create_workflow_blueprint(workflow_session_factory))
-
-# Read-only, tenant-scoped registry evidence lookup (server-to-server only).
-from pesaguard_backend_pipeline.registry_datasource_routes import create_registry_datasource_blueprint
-app.register_blueprint(create_registry_datasource_blueprint(workflow_session_factory))
 
 if READ_REPLICA_DATABASE_URL and READ_REPLICA_DATABASE_URL.startswith("sqlite"):
     replica_engine = _create_engine(READ_REPLICA_DATABASE_URL)
@@ -237,8 +292,8 @@ elif READ_REPLICA_DATABASE_URL:
     replica_engine = _create_engine(
         READ_REPLICA_DATABASE_URL,
         pool_pre_ping=True,
-        pool_size=_env_int("DB_POOL_SIZE", 10),
-        max_overflow=_env_int("DB_MAX_OVERFLOW", 20),
+        pool_size=_env_int("DB_POOL_SIZE", 20),
+        max_overflow=_env_int("DB_MAX_OVERFLOW", 10),
         connect_args={"connect_timeout": 5} if "postgresql" in READ_REPLICA_DATABASE_URL else {},
     )
 else:
@@ -505,7 +560,7 @@ app.register_blueprint(
     )
 )
 app.register_blueprint(
-    create_public_status_blueprint(SessionLocal, lambda: build_health_payload())
+    create_public_status_blueprint(SessionLocal, build_health_payload)
 )
 
 
@@ -520,6 +575,13 @@ def _open_session(read_only: Optional[bool] = None):
 app.register_blueprint(
     create_transaction_blueprint(
         transaction_event_store,
+        lambda: _open_session(read_only=True),
+        lambda: _open_session(read_only=False),
+    )
+)
+
+app.register_blueprint(
+    create_ledger_blueprint(
         lambda: _open_session(read_only=True),
         lambda: _open_session(read_only=False),
     )
@@ -565,6 +627,66 @@ def _current_tenant_id() -> Optional[str]:
     if _api_auth_required():
         return None
     return runtime_config.tenant_id
+
+
+def _verification_gate_response(tenant_id: str):
+    """Block financial data operations until existing tenant organizations are verified."""
+    from tenant_context import tenant_scope
+
+    with tenant_scope(tenant_id):
+        session = _open_session(read_only=True)
+        try:
+            status = tenant_verification_status(session, tenant_id)
+        finally:
+            session.close()
+    if status is None:
+        return None
+    return jsonify({
+        "error": "organization_verification_required",
+        "message": "Complete organization verification before starting live financial processing.",
+        "verification_status": status,
+    }), 403
+
+
+def _dashboard_approval_gate_response(tenant_id: str, user_id: str):
+    from tenant_context import tenant_scope
+
+    with tenant_scope(tenant_id):
+        session = _open_session(read_only=True)
+        try:
+            status = tenant_dashboard_access_status(session, tenant_id, user_id)
+        finally:
+            session.close()
+    if status is None:
+        return None
+    return jsonify({
+        "error": "organization_approval_required",
+        "message": "An approved organization membership is required to access the tenant dashboard.",
+        "verification_status": status,
+    }), 403
+
+
+def require_dashboard_approval(view_func):
+    """Require an approved organization membership before serving dashboard data.
+
+    Applied only to dashboard-data routes (opt-in) so that administrative and
+    operations API routes remain governed by RBAC alone rather than being blocked
+    by the organization-approval gate.
+    """
+
+    @wraps(view_func)
+    def decorated(*args, **kwargs):
+        user = getattr(g, "user", None)
+        if user is not None:
+            tenant_id = getattr(user, "tenant_id", None)
+            user_id = getattr(user, "user_id", None)
+            if tenant_id and user_id:
+                gate_response = _dashboard_approval_gate_response(tenant_id, user_id)
+                if gate_response is not None:
+                    return gate_response
+        return view_func(*args, **kwargs)
+
+    return decorated
 
 
 def _json_object():
@@ -625,7 +747,8 @@ def _validate_filter(name: str, value: str, allowed: set[str]):
 
 _LOCALE_PATTERN = re.compile(r"^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$")
 _PROVIDER_ID_PATTERN = re.compile(r"^provider_[0-9a-f]{12}$")
-_PROVIDER_TYPES = {"payment", "mpesa"}
+_PROVIDER_TYPES = {"payment", *SUPPORTED_FINANCIAL_SOURCE_IDS, *SUPPORTED_TRANSACTION_PROVIDER_IDS}
+_PROVIDER_TYPES.update({"accounting-erp", "sacco", "custom-api"})
 _PROVIDER_STATUSES = {"active", "inactive", "disabled", "maintenance"}
 _CONNECTION_STATUSES = {"unknown", "connected", "disconnected", "error"}
 _HEALTH_STATUSES = {"unknown", "healthy", "degraded", "unhealthy"}
@@ -642,11 +765,17 @@ _ALLOWED_PROVIDER_CONFIG_KEYS = {
     },
     "api_configuration": {
         "base_url", "endpoint", "host", "port", "timeout", "verify_tls",
-        "api_version", "region", "sandbox",
+        "api_version", "region", "sandbox", "currency", "auth_method",
+        "endpoint_base_url", "software_platform", "company_id", "register_callbacks",
     },
     "account_configuration": {
         "account_id", "account_name", "country", "currency", "paybill",
-        "shortcode", "till_number", "merchant_id",
+        "shortcode", "shortcode_type", "till_number", "merchant_id",
+        "business_identifier_name", "account_holder_name", "bank_institution",
+        "bank_account_number", "iban", "terminal_vendor", "terminal_id",
+        "branch_id", "software_platform", "company_id", "platform_name",
+        "institution_code", "member_group_reference", "statement_format",
+        "mapping_mode", "auth_method", "endpoint_base_url",
     },
     "metadata": {"description", "environment", "owner", "tags"},
     "webhook_configuration": {"url", "events", "timeout", "verify_tls", "secret", "signing_secret"},
@@ -662,6 +791,171 @@ def _validate_locale(value: Any, field: str = "preferred_locale"):
     ):
         return jsonify({"error": "invalid_request", "message": f"{field} must be a valid locale."}), 400
     return None
+
+
+def _daraja_callback_urls() -> Optional[Dict[str, str]]:
+    try:
+        parts = urlsplit(PUBLIC_API_URL.strip())
+        port = parts.port
+    except (AttributeError, ValueError):
+        return None
+    hostname = (parts.hostname or "").lower().rstrip(".")
+    if (
+        parts.scheme != "https"
+        or not hostname
+        or parts.username
+        or parts.password
+        or parts.query
+        or parts.fragment
+        or (port is not None and port != 443)
+        or hostname == "localhost"
+        or hostname.endswith((".localhost", ".local", ".internal", ".lan", ".test"))
+    ):
+        return None
+    try:
+        address = ipaddress.ip_address(hostname)
+    except ValueError:
+        if "." not in hostname:
+            return None
+    else:
+        if not address.is_global:
+            return None
+
+    base_url = PUBLIC_API_URL.rstrip("/")
+    return {
+        "confirmation": f"{base_url}/webhook/confirmation",
+        "validation": f"{base_url}/webhook/validation",
+    }
+
+
+class _DarajaConnectionCheckFailure(RuntimeError):
+    def __init__(self, reason_code: str):
+        self.reason_code = reason_code
+        super().__init__(reason_code)
+
+
+def _run_daraja_connection_check(
+    *,
+    base_url: str,
+    consumer_key: str,
+    consumer_secret: str,
+    shortcode: str,
+    callback_urls: Dict[str, str],
+) -> Optional[str]:
+    import requests
+
+    try:
+        response = requests.get(
+            f"{base_url}/oauth/v1/generate?grant_type=client_credentials",
+            auth=(consumer_key, consumer_secret),
+            timeout=(3, 8),
+        )
+    except requests.Timeout as exc:
+        raise _DarajaConnectionCheckFailure("provider_timeout") from exc
+    except requests.RequestException as exc:
+        raise _DarajaConnectionCheckFailure("provider_unavailable") from exc
+
+    if response.status_code in {401, 403}:
+        return "credentials_rejected"
+    if response.status_code != 200:
+        raise _DarajaConnectionCheckFailure("provider_unavailable")
+    try:
+        token_response = response.json()
+    except ValueError as exc:
+        raise _DarajaConnectionCheckFailure("invalid_provider_response") from exc
+    if (
+        not isinstance(token_response, dict)
+        or not isinstance(token_response.get("access_token"), str)
+        or not token_response["access_token"].strip()
+    ):
+        raise _DarajaConnectionCheckFailure("invalid_provider_response")
+    access_token = token_response["access_token"].strip()
+
+    try:
+        registration_response = requests.post(
+            f"{base_url}/mpesa/c2b/v1/registerurl",
+            headers={"Authorization": f"Bearer {access_token}"},
+            json={
+                "ShortCode": shortcode,
+                "ResponseType": "Completed",
+                "ConfirmationURL": callback_urls["confirmation"],
+                "ValidationURL": callback_urls["validation"],
+            },
+            timeout=(3, 8),
+        )
+    except requests.Timeout as exc:
+        raise _DarajaConnectionCheckFailure("provider_timeout") from exc
+    except requests.RequestException as exc:
+        raise _DarajaConnectionCheckFailure("provider_unavailable") from exc
+
+    if registration_response.status_code not in {200, 201}:
+        if registration_response.status_code in {400, 401, 403}:
+            return "shortcode_registration_rejected"
+        raise _DarajaConnectionCheckFailure("provider_unavailable")
+    try:
+        registration_result = registration_response.json()
+    except ValueError as exc:
+        raise _DarajaConnectionCheckFailure("invalid_provider_response") from exc
+    if not isinstance(registration_result, dict):
+        raise _DarajaConnectionCheckFailure("invalid_provider_response")
+    if str(registration_result.get("ResponseCode", "")).strip() != "0":
+        return "shortcode_registration_rejected"
+    return None
+
+
+_DARAJA_CONNECTION_BREAKERS = {
+    "sandbox": CircuitBreaker(),
+    "production": CircuitBreaker(),
+}
+
+
+def _proxy_daraja_callback(path: str):
+    receiver_url = os.getenv("PESAGUARD_WEBHOOK_RECEIVER_URL", "").strip().rstrip("/")
+    if not receiver_url:
+        logger.error("Daraja callback receiver URL is not configured")
+        return jsonify({"ResultCode": 1, "ResultDesc": "Callback service unavailable"}), 503
+
+    signing_secret = os.getenv("DARAJA_WEBHOOK_SIGNING_SECRET", "").strip()
+    if not signing_secret:
+        logger.error("Daraja callback proxy signing is not configured")
+        return jsonify({"ResultCode": 1, "ResultDesc": "Callback service unavailable"}), 503
+
+    import requests
+
+    body = request.get_data(cache=True)
+    client_ip = get_client_ip(request)
+    headers = {
+        "Content-Type": request.content_type or "application/json",
+        "X-Daraja-Signature": hmac.new(
+            signing_secret.encode("utf-8"),
+            body,
+            hashlib.sha256,
+        ).hexdigest(),
+        "X-Forwarded-For": client_ip,
+    }
+    try:
+        response = requests.post(
+            f"{receiver_url}{path}",
+            data=body,
+            headers=headers,
+            timeout=(2, 8),
+        )
+    except requests.RequestException:
+        logger.exception("Daraja callback receiver unavailable", extra={"path": path})
+        return jsonify({"ResultCode": 1, "ResultDesc": "Callback service unavailable"}), 503
+
+    content_type = response.headers.get("Content-Type", "application/json")
+    return Response(response.content, status=response.status_code, content_type=content_type)
+
+
+@app.route("/webhook/confirmation", methods=["POST"])
+def daraja_confirmation_proxy():
+    return _proxy_daraja_callback("/webhook/confirmation")
+
+
+@app.route("/webhook/validation", methods=["POST"])
+def daraja_validation_proxy():
+    return _proxy_daraja_callback("/webhook/validation")
 
 
 def _public_provider(provider: Dict[str, Any]) -> Dict[str, Any]:
@@ -713,6 +1007,19 @@ def _validate_provider_payload(payload: Dict[str, Any], partial: bool = False):
             return (jsonify({"error": "invalid_request", "message": f"Unsupported {field} option."}), 400), None
         if not _valid_nested_mapping(payload[field], allowed_keys=allowed_keys):
             return (jsonify({"error": "invalid_request", "message": f"{field} is too large, deeply nested, or contains invalid values."}), 400), None
+    account_configuration = normalized_payload.get("account_configuration")
+    if account_configuration and "shortcode_type" in account_configuration and account_configuration["shortcode_type"] not in {"paybill", "till"}:
+        return (jsonify({"error": "invalid_request", "message": "shortcode_type must be paybill or till."}), 400), None
+    api_configuration = normalized_payload.get("api_configuration")
+    if api_configuration and "sandbox" in api_configuration and not isinstance(api_configuration["sandbox"], bool):
+        return (jsonify({"error": "invalid_request", "message": "sandbox must be a boolean."}), 400), None
+    if api_configuration and "register_callbacks" in api_configuration and not isinstance(
+        api_configuration["register_callbacks"], bool
+    ):
+        return (jsonify({
+            "error": "invalid_request",
+            "message": "register_callbacks must be a boolean.",
+        }), 400), None
     for field in {"supported_currencies", "capabilities"} & set(payload):
         if not isinstance(payload[field], list) or len(payload[field]) > 100:
             return (jsonify({"error": "invalid_request", "message": f"{field} must be a list of short strings."}), 400), None
@@ -729,6 +1036,43 @@ def _validate_provider_payload(payload: Dict[str, Any], partial: bool = False):
         normalized_payload[field] = normalized
     if "provider_type" in normalized_payload and normalized_payload["provider_type"] not in _PROVIDER_TYPES:
         return (jsonify({"error": "invalid_request", "message": "Unsupported provider type."}), 400), None
+    provider_type = normalized_payload.get("provider_type")
+    if (
+        provider_type in {"mpesa", "safaricom-api"}
+        and set(normalized_payload.get("credentials", {})) & {"consumer_key", "consumer_secret"}
+    ):
+        return (jsonify({
+            "error": "invalid_configuration",
+            "message": "Daraja consumer credentials are managed by PesaGuard and must not be supplied per tenant.",
+        }), 400), None
+    config_error = _validate_source_configuration(
+        provider_type,
+        normalized_payload.get("account_configuration", {}),
+        normalized_payload.get("api_configuration", {}),
+        require_complete=not partial,
+    )
+    if config_error:
+        return (jsonify({"error": "invalid_configuration", "message": config_error}), 400), None
+    if normalized_payload.get("provider_type") == "custom-api" and api_configuration:
+        auth_method = api_configuration.get("auth_method")
+        credential_fields = {
+            "bearer_token": ("access_token",),
+            "api_key": ("api_key",),
+            "oauth2": ("client_id", "client_secret"),
+        }.get(auth_method)
+        credentials = normalized_payload.get("credentials", {})
+        if not credential_fields or any(
+            not isinstance(credentials.get(field), str)
+            or not credentials[field].strip()
+            or len(credentials[field]) > 4096
+            for field in credential_fields
+        ):
+            return (jsonify({
+                "error": "invalid_configuration",
+                "message": "Custom API credentials must match the selected authentication method.",
+            }), 400), None
+    if provider_type not in CONFIGURABLE_FINANCIAL_SOURCE_IDS:
+        return None, normalized_payload
     if "status" in payload:
         if not isinstance(payload["status"], str):
             return (jsonify({"error": "invalid_request", "message": "Provider status must be a string."}), 400), None
@@ -737,6 +1081,107 @@ def _validate_provider_payload(payload: Dict[str, Any], partial: bool = False):
             return (jsonify({"error": "invalid_request", "message": "Unsupported provider status."}), 400), None
         normalized_payload["status"] = normalized_status
     return None, normalized_payload
+
+
+def _validate_source_configuration(
+    provider_type: Optional[str],
+    account: Dict[str, Any],
+    api: Dict[str, Any],
+    *,
+    require_complete: bool = False,
+) -> Optional[str]:
+    if not provider_type:
+        return None
+
+    def required(values: Dict[str, Any], fields: tuple[str, ...]) -> bool:
+        return all(
+            isinstance(values.get(field), str)
+            and bool(values[field].strip())
+            and len(values[field]) <= 256
+            for field in fields
+        )
+
+    if provider_type == "mpesa" and (account or require_complete):
+        if not required(account, ("shortcode", "shortcode_type", "business_identifier_name")):
+            return "M-Pesa setup requires a business name, shortcode, and shortcode type."
+        if len(account["business_identifier_name"].strip()) > 128:
+            return "M-Pesa business identifier name must be 128 characters or fewer."
+        shortcode = account["shortcode"]
+        if (
+            not shortcode.isascii()
+            or not shortcode.isdecimal()
+            or len(shortcode) not in {5, 6, 7}
+            or account["shortcode_type"] not in {"paybill", "till"}
+        ):
+            return "M-Pesa shortcode must contain 5 to 7 digits and use paybill or till."
+
+    if provider_type in {"bank", "equity", "kcb", "absa"} and account:
+        if not required(account, ("bank_institution", "account_holder_name", "currency")):
+            return "Bank setup requires an institution, account holder name, and currency."
+        if not required(account, ("bank_account_number",)) and not required(account, ("iban",)):
+            return "Bank setup requires an account number or IBAN."
+        if account["currency"].upper() not in {"KES", "USD", "EUR", "GBP"}:
+            return "Bank currency must be KES, USD, EUR, or GBP."
+
+    if provider_type == "pos" and account and not required(
+        account, ("terminal_vendor", "terminal_id", "branch_id")
+    ):
+        return "POS setup requires a vendor, terminal ID, and branch identifier."
+
+    if provider_type == "accounting-erp" and (account or api):
+        combined = {**account, **api}
+        if not required(combined, ("software_platform", "company_id")):
+            return "Accounting setup requires a software platform and company identifier."
+
+    if provider_type == "sacco" and account and not required(
+        account, ("platform_name", "institution_code", "member_group_reference")
+    ):
+        return "SACCO setup requires a platform, institution code, and member/group reference."
+
+    if provider_type == "csv" and account:
+        if account.get("statement_format") not in {"csv", "xlsx", "ofx", "pdf"}:
+            return "Statement format must be CSV, XLSX, OFX, or PDF."
+        if account.get("mapping_mode") not in {"auto_detect", "custom_schema"}:
+            return "Column mapping must use auto-detect or a custom schema."
+
+    if provider_type == "custom-api" and (account or api):
+        combined = {**account, **api}
+        endpoint = combined.get("endpoint_base_url")
+        auth_method = combined.get("auth_method")
+        if not isinstance(endpoint, str) or not endpoint.strip() or auth_method not in {
+            "bearer_token", "api_key", "oauth2",
+        }:
+            return "Custom API setup requires an HTTPS endpoint and supported authentication method."
+        try:
+            parsed = urlsplit(endpoint.strip())
+            hostname = parsed.hostname
+            if (
+                parsed.scheme != "https"
+                or not hostname
+                or parsed.username is not None
+                or parsed.password is not None
+                or parsed.port not in {None, 443}
+                or parsed.query
+                or parsed.fragment
+            ):
+                return "Custom API endpoint must be a valid HTTPS base URL without credentials, query, or fragment."
+            try:
+                address = ipaddress.ip_address(hostname)
+            except ValueError:
+                address = None
+            normalized_hostname = hostname.lower().rstrip(".")
+            if (
+                (address is not None and not address.is_global)
+                or normalized_hostname == "localhost"
+                or normalized_hostname.endswith(".localhost")
+                or normalized_hostname.endswith((".local", ".internal", ".lan", ".test"))
+                or "." not in normalized_hostname
+            ):
+                return "Custom API endpoint cannot target a private or reserved address."
+        except ValueError:
+            return "Custom API endpoint is invalid."
+
+    return None
 
 
 def _valid_nested_mapping(value: Any, depth: int = 0, allowed_keys: Optional[set[str]] = None) -> bool:
@@ -817,6 +1262,8 @@ def current_tenant_locale():
         if not user_id or len(user_id) > 128:
             return jsonify({"error": "invalid_parameter", "message": "user_id is invalid."}), 400
         current_user = get_current_user()
+        if current_user is None:
+            return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
         if user_id != current_user.user_id and not AuthRBAC.check_permission(current_user, "manage:users"):
             return jsonify({"error": "forbidden", "message": "You may only inspect your own locale."}), 403
         if _load_tenant_user(user_id, tenant_id) is None:
@@ -904,7 +1351,358 @@ def list_providers():
     tenant_id = _current_tenant_id()
     if not tenant_id:
         return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
-    return jsonify({"providers": [_public_provider(provider) for provider in provider_management.list(tenant_id)]}), 200
+    return jsonify({
+        "providers": [_public_provider(provider) for provider in provider_management.list(tenant_id)],
+        "supported_sources": [
+            dict(source) for source in SUPPORTED_FINANCIAL_SOURCES
+            if not source.get("configuration_only")
+        ],
+        "services": [dict(service) for service in SERVICE_CATALOG],
+        "callback_endpoints": {
+            "mpesa_confirmation": f"{PUBLIC_API_URL}/webhook/confirmation",
+            "mpesa_validation": f"{PUBLIC_API_URL}/webhook/validation",
+        },
+        "callback_tenant_routing": "deployment_tenant",
+    }), 200
+
+
+def _public_reconciliation_configuration(record: ReconciliationConfiguration) -> Dict[str, Any]:
+    configuration = unprotect_reconciliation_configuration(record.configuration)
+    return {
+        "id": record.id,
+        "version": record.version,
+        "configuration": configuration,
+        "test_result": configuration.get("_test_result"),
+        "is_active": record.is_active,
+        "created_at": record.created_at.isoformat(),
+    }
+
+
+def _reconciliation_configuration_save_response(
+    tenant_id: str,
+    record: ReconciliationConfiguration,
+):
+    configuration = unprotect_reconciliation_configuration(record.configuration)
+    worker_status = "not_requested"
+    if configuration.get("fraud_guardrails", {}).get("isolation_forest_enabled"):
+        try:
+            from anomaly_detection_job import enqueue_tenant_anomaly_detection
+
+            result = enqueue_tenant_anomaly_detection(
+                tenant_id,
+                f"reconciliation-config-{record.version}",
+            )
+            worker_status = (
+                result["status"]
+                if result.get("status") in {"queued", "completed"}
+                else "unavailable"
+            )
+            if worker_status == "unavailable":
+                logger.error(
+                    "Isolation-forest scan enqueue returned an invalid status for reconciliation config tenant=%s version=%s",
+                    tenant_id,
+                    record.version,
+                )
+        except (ImportError, RuntimeError, ValueError):
+            logger.exception(
+                "Isolation-forest scan could not be queued for reconciliation config tenant=%s version=%s",
+                tenant_id,
+                record.version,
+            )
+            worker_status = "unavailable"
+    return jsonify({
+        "configuration": _public_reconciliation_configuration(record),
+        "isolation_forest_scan_status": worker_status,
+    }), 200
+
+
+@app.route("/api/v1/reconciliation/configurations/active", methods=["GET"])
+@require_auth("read:settings")
+def get_active_reconciliation_configuration():
+    tenant_id = _current_tenant_id()
+    if not tenant_id:
+        return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+    session = _open_session(read_only=True)
+    try:
+        record = session.query(ReconciliationConfiguration).filter_by(
+            tenant_id=tenant_id,
+            is_active=True,
+        ).one_or_none()
+        if record is None:
+            return jsonify({"error": "not_found", "message": "No active reconciliation configuration exists."}), 404
+        return jsonify({"configuration": _public_reconciliation_configuration(record)}), 200
+    finally:
+        session.close()
+
+
+def _workspace_reconciliation_tenant(workspace_id: str) -> Optional[str]:
+    tenant_id = _current_tenant_id()
+    if not tenant_id:
+        return None
+    if workspace_id != tenant_id:
+        return ""
+    return tenant_id
+
+
+@app.route(
+    "/api/v1/workspaces/<workspace_id>/reconciliation/config",
+    methods=["GET"],
+)
+@require_auth("read:settings")
+def get_workspace_reconciliation_configuration(workspace_id: str):
+    tenant_id = _workspace_reconciliation_tenant(workspace_id)
+    if tenant_id is None:
+        return jsonify({"error": "tenant_context_required", "message": "Authenticated workspace context is required."}), 403
+    if not tenant_id:
+        return jsonify({"error": "not_found", "message": "Workspace configuration was not found."}), 404
+    session = _open_session(read_only=True)
+    try:
+        record = session.query(ReconciliationConfiguration).filter_by(
+            tenant_id=tenant_id,
+        ).order_by(ReconciliationConfiguration.version.desc()).first()
+        if record is None:
+            return jsonify({"error": "not_found", "message": "No reconciliation configuration exists."}), 404
+        return jsonify({"configuration": _public_reconciliation_configuration(record)}), 200
+    except Exception:
+        logger.exception("Workspace reconciliation configuration load failed")
+        return jsonify({
+            "error": "configuration_load_failed",
+            "message": "Reconciliation configuration could not be loaded.",
+        }), 500
+    finally:
+        session.close()
+
+
+@app.route(
+    "/api/v1/workspaces/<workspace_id>/reconciliation/config",
+    methods=["POST"],
+)
+@require_auth("write:settings")
+def save_workspace_reconciliation_configuration(workspace_id: str):
+    tenant_id = _workspace_reconciliation_tenant(workspace_id)
+    if tenant_id is None:
+        return jsonify({"error": "tenant_context_required", "message": "Authenticated workspace context is required."}), 403
+    if not tenant_id:
+        return jsonify({"error": "not_found", "message": "Workspace configuration was not found."}), 404
+    payload, error = _json_object()
+    if error:
+        return error
+    configuration = _validate_reconciliation_configuration(payload)
+    if configuration is None:
+        return jsonify({
+            "error": "invalid_request",
+            "message": "Reconciliation configuration is incomplete or contains unsupported values.",
+        }), 400
+    idempotency_key = request.headers.get("Idempotency-Key", "").strip()
+    if not idempotency_key or len(idempotency_key) > 255 or not idempotency_key.isascii():
+        return jsonify({
+            "error": "invalid_request",
+            "message": "A valid Idempotency-Key header is required.",
+        }), 400
+    request_hash = hashlib.sha256(
+        json.dumps(configuration, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    ).hexdigest()
+    current_user = get_current_user()
+    session = _open_session(read_only=False)
+    try:
+        prior = session.query(ReconciliationConfiguration).filter_by(
+            tenant_id=tenant_id,
+            idempotency_key=idempotency_key,
+        ).one_or_none()
+        if prior is not None:
+            if prior.request_sha256 != request_hash:
+                return jsonify({
+                    "error": "idempotency_conflict",
+                    "message": "Idempotency-Key was already used for a different configuration.",
+                }), 409
+            return _reconciliation_configuration_save_response(tenant_id, prior)
+
+        records = session.query(ReconciliationConfiguration).filter_by(
+            tenant_id=tenant_id,
+        ).order_by(ReconciliationConfiguration.version.desc()).with_for_update().all()
+        version = records[0].version + 1 if records else 1
+        for record in records:
+            if record.is_active:
+                record.is_active = False
+        stored_configuration = protect_reconciliation_configuration(configuration)
+        new_record = ReconciliationConfiguration(
+            tenant_id=tenant_id,
+            version=version,
+            configuration=stored_configuration,
+            is_active=True,
+            idempotency_key=idempotency_key,
+            request_sha256=request_hash,
+            created_by=str(current_user.user_id),
+        )
+        session.add(new_record)
+        persist_audit_event(session, ActionAuditRecord(
+            tenant_id=tenant_id,
+            actor=str(current_user.user_id),
+            actor_type="user",
+            actor_id=str(current_user.user_id),
+            action=ACTION_RECONCILIATION_CONFIG_UPDATED,
+            category="configuration",
+            resource_type="reconciliation_configuration",
+            resource_id=f"{tenant_id}:{version}",
+            outcome="success",
+            details={
+                "version": version,
+                "name": configuration["name"],
+                "matching_passes": [
+                    item["id"] for item in configuration["matching_passes"] if item["enabled"]
+                ],
+                "exception_routing": configuration["exception_routing"],
+            },
+        ))
+        session.commit()
+        return _reconciliation_configuration_save_response(tenant_id, new_record)
+    except IntegrityError:
+        session.rollback()
+        prior = session.query(ReconciliationConfiguration).filter_by(
+            tenant_id=tenant_id,
+            idempotency_key=idempotency_key,
+        ).one_or_none()
+        if prior is not None and prior.request_sha256 == request_hash:
+            return _reconciliation_configuration_save_response(tenant_id, prior)
+        return jsonify({
+            "error": "configuration_conflict",
+            "message": "A reconciliation configuration was saved concurrently. Reload and try again.",
+        }), 409
+    except Exception:
+        session.rollback()
+        logger.exception("Workspace reconciliation configuration save failed")
+        return jsonify({
+            "error": "configuration_save_failed",
+            "message": "Reconciliation configuration could not be saved.",
+        }), 500
+    finally:
+        session.close()
+
+
+@app.route("/api/v1/reconciliation/configurations", methods=["POST"])
+@require_auth("write:settings")
+def create_reconciliation_configuration():
+    tenant_id = _current_tenant_id()
+    if not tenant_id:
+        return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+    payload, error = _json_object()
+    if error:
+        return error
+    configuration = _validate_reconciliation_configuration(payload)
+    if configuration is None:
+        return jsonify({
+            "error": "invalid_request",
+            "message": "Reconciliation configuration is incomplete or contains unsupported values.",
+        }), 400
+    idempotency_key = request.headers.get("Idempotency-Key", "").strip()
+    if not idempotency_key or len(idempotency_key) > 255 or not idempotency_key.isascii():
+        return jsonify({
+            "error": "invalid_request",
+            "message": "A valid Idempotency-Key header is required.",
+        }), 400
+    request_hash = hashlib.sha256(
+        json.dumps(configuration, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    ).hexdigest()
+
+    current_user = get_current_user()
+    session = _open_session(read_only=False)
+    try:
+        prior = session.query(ReconciliationConfiguration).filter_by(
+            tenant_id=tenant_id,
+            idempotency_key=idempotency_key,
+        ).one_or_none()
+        if prior is not None:
+            if prior.request_sha256 != request_hash:
+                return jsonify({
+                    "error": "idempotency_conflict",
+                    "message": "Idempotency-Key was already used for a different configuration.",
+                }), 409
+            return jsonify({"configuration": _public_reconciliation_configuration(prior)}), 201
+        source_ids = {
+            source_id
+            for workflow in configuration.get("workflows", [{
+                "primary_source_id": configuration["primary_source_id"],
+                "comparison_source_id": configuration["comparison_source_id"],
+            }])
+            for source_id in (workflow["primary_source_id"], workflow["comparison_source_id"])
+        }
+        source_transactions = {
+            source_id: fetch_source_transactions(session, tenant_id, source_id)
+            for source_id in source_ids
+        }
+        test_result = evaluate_configuration_test(
+            configuration,
+            source_transactions=source_transactions,
+        )
+        if test_result["status"] != "passed":
+            return jsonify({
+                "error": "reconciliation_test_failed",
+                "message": (
+                    "Configuration was not activated because no real matching source records "
+                    "were found. Import or ingest records for both selected sources, then retry."
+                ),
+                "test_result": test_result,
+            }), 409
+        records = session.query(ReconciliationConfiguration).filter_by(
+            tenant_id=tenant_id,
+        ).order_by(ReconciliationConfiguration.version.desc()).with_for_update().all()
+        version = records[0].version + 1 if records else 1
+        for record in records:
+            if record.is_active:
+                record.is_active = False
+        new_record = ReconciliationConfiguration(
+            tenant_id=tenant_id,
+            version=version,
+            configuration={**configuration, "_test_result": test_result},
+            is_active=True,
+            idempotency_key=idempotency_key,
+            request_sha256=request_hash,
+            created_by=str(current_user.user_id),
+        )
+        session.add(new_record)
+        persist_audit_event(session, ActionAuditRecord(
+            tenant_id=tenant_id,
+            actor=str(current_user.user_id),
+            actor_type="user",
+            actor_id=str(current_user.user_id),
+            action="configuration.updated",
+            category="configuration",
+            resource_type="reconciliation_configuration",
+            resource_id=f"{tenant_id}:{version}",
+            outcome="success",
+            details={
+                "version": version,
+                "name": configuration["name"],
+                "test_result": test_result,
+                "selected_source_ids": sorted({
+                    configuration["primary_source_id"],
+                    configuration["comparison_source_id"],
+                }),
+            },
+        ))
+        session.commit()
+        return jsonify({"configuration": _public_reconciliation_configuration(new_record)}), 201
+    except IntegrityError:
+        session.rollback()
+        prior = session.query(ReconciliationConfiguration).filter_by(
+            tenant_id=tenant_id,
+            idempotency_key=idempotency_key,
+        ).one_or_none()
+        if prior is not None and prior.request_sha256 == request_hash:
+            return jsonify({"configuration": _public_reconciliation_configuration(prior)}), 201
+        return jsonify({
+            "error": "configuration_conflict",
+            "message": "A reconciliation configuration was saved concurrently. Reload and try again.",
+        }), 409
+    except Exception:
+        session.rollback()
+        logger.exception("Tenant reconciliation configuration save failed")
+        return jsonify({
+            "error": "configuration_save_failed",
+            "message": "Reconciliation configuration could not be saved.",
+        }), 500
+    finally:
+        session.close()
 
 
 @app.route("/providers", methods=["POST"])
@@ -920,14 +1718,35 @@ def providers():
     payload, error = _json_object()
     if error:
         return error
+    provider_type = str(payload.get("provider_type", "")).strip().lower()
+    if provider_type and provider_type not in _PROVIDER_TYPES:
+        return jsonify({"error": "invalid_request", "message": "Unsupported provider type."}), 400
     error, payload = _validate_provider_payload(payload)
     if error:
         return error
+    if payload["provider_type"] not in CONFIGURABLE_FINANCIAL_SOURCE_IDS:
+        return jsonify({
+            "error": "source_coming_soon",
+            "message": "This financial source is not supported for live onboarding yet.",
+        }), 409
+    if payload.get("status") == "active":
+        return jsonify({
+            "error": "verified_check_required",
+            "message": "A provider cannot be active until a supported live verification succeeds.",
+        }), 409
+    generated_webhook_secret = None
+    if payload.get("provider_type") == "custom-api":
+        generated_webhook_secret = secrets.token_urlsafe(32)
+        webhook_configuration = dict(payload.get("webhook_configuration") or {})
+        webhook_configuration["signing_secret"] = generated_webhook_secret
+        payload["webhook_configuration"] = webhook_configuration
     try:
+        current_user = get_current_user()
         provider = provider_management.register(
             tenant_id,
             payload.get("name"),
             payload.get("provider_type", "payment"),
+            actor_id=str(current_user.user_id),
             credentials=payload.get("credentials"),
             api_configuration=payload.get("api_configuration"),
             account_configuration=payload.get("account_configuration"),
@@ -937,13 +1756,21 @@ def providers():
             webhook_configuration=payload.get("webhook_configuration"),
             status=payload.get("status"),
         )
+    except ProviderShortcodeConflict:
+        return jsonify({
+            "error": "shortcode_already_reserved",
+            "message": "This business shortcode is already registered or reserved.",
+        }), 409
     except ValueError as error:
         logger.info("Provider registration rejected: %s", error)
         return jsonify({"error": "invalid_request", "message": "Invalid provider configuration."}), 400
     except Exception:
         logger.exception("Provider registration failed")
         return jsonify({"error": "provider_operation_failed", "message": "Provider registration failed."}), 500
-    return jsonify(_public_provider(provider)), 201
+    response = _public_provider(provider)
+    if generated_webhook_secret:
+        response["webhook_signing_secret_once"] = generated_webhook_secret
+    return jsonify(response), 201
 
 
 @app.route("/providers/<provider_id>", methods=["GET"])
@@ -976,8 +1803,39 @@ def provider_detail(provider_id: str):
     error, payload = _validate_provider_payload(payload, partial=True)
     if error:
         return error
+    if {"account_configuration", "api_configuration", "credentials"} & set(payload):
+        existing_provider = provider_management.get(tenant_id, provider_id)
+        if existing_provider is None:
+            return jsonify({"error": "not_found", "message": "Provider not found."}), 404
+        if existing_provider["provider_type"] not in CONFIGURABLE_FINANCIAL_SOURCE_IDS:
+            return jsonify({
+                "error": "source_coming_soon",
+                "message": "Only M-Pesa and generic payment providers can be configured right now; this financial source is coming soon.",
+            }), 409
+    if payload.get("status") == "active":
+        return jsonify({
+            "error": "verified_check_required",
+            "message": "A provider cannot be active until a supported live verification succeeds.",
+        }), 409
+    if "account_configuration" in payload or "api_configuration" in payload:
+        existing_provider = provider_management.get(tenant_id, provider_id)
+        if existing_provider is None:
+            return jsonify({"error": "not_found", "message": "Provider not found."}), 404
+        config_error = _validate_source_configuration(
+            payload.get("provider_type", existing_provider["provider_type"]),
+            payload.get("account_configuration", {}),
+            payload.get("api_configuration", {}),
+        )
+        if config_error:
+            return jsonify({"error": "invalid_configuration", "message": config_error}), 400
     try:
-        provider = provider_management.update(tenant_id, provider_id, payload)
+        current_user = get_current_user()
+        provider = provider_management.update(
+            tenant_id,
+            provider_id,
+            payload,
+            actor_id=str(current_user.user_id),
+        )
     except Exception:
         logger.exception("Provider update failed: %s", provider_id)
         return jsonify({"error": "provider_operation_failed", "message": "Provider update failed."}), 500
@@ -1004,6 +1862,11 @@ def provider_connection(provider_id: str):
     if payload["status"] not in _CONNECTION_STATUSES:
         return jsonify({"error": "invalid_request", "message": "Unsupported connection status."}), 400
     status = str(payload.get("status") or "unknown")
+    if status == "connected":
+        return jsonify({
+            "error": "verified_check_required",
+            "message": "A provider can only be marked connected by a supported live connection test.",
+        }), 409
     try:
         provider = provider_management.update_connection(tenant_id, provider_id, status, payload.get("details"))
     except Exception:
@@ -1012,6 +1875,140 @@ def provider_connection(provider_id: str):
     if provider is None:
         return jsonify({"error": "not_found", "message": "Provider not found."}), 404
     return jsonify(_public_provider(provider)), 200
+
+
+@app.route("/providers/<provider_id>/test-connection", methods=["POST"])
+@require_auth("manage:providers")
+def test_provider_connection(provider_id: str):
+    error = _validate_provider_id(provider_id)
+    if error:
+        return error
+    tenant_id = _current_tenant_id()
+    if not tenant_id:
+        return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+    payload, error = _json_object()
+    if error:
+        return error
+    if payload:
+        return jsonify({"error": "invalid_request", "message": "Connection tests do not accept credentials or configuration in the request body."}), 400
+
+    provider = provider_management.get(tenant_id, provider_id)
+    if provider is None:
+        return jsonify({"error": "not_found", "message": "Provider not found."}), 404
+    if provider["provider_type"] != "mpesa":
+        return jsonify({
+            "error": "connection_test_unavailable",
+            "message": "A direct connection test is not implemented for this source; its status remains unchanged.",
+        }), 409
+
+    try:
+        configuration = provider_management.get_decrypted_configuration(tenant_id, provider_id)
+    except Exception:
+        logger.exception("Unable to decrypt provider credentials for connection test: %s", provider_id)
+        return jsonify({"error": "provider_configuration_unavailable", "message": "Provider configuration is unavailable."}), 503
+    if configuration is None:
+        return jsonify({"error": "not_found", "message": "Provider not found."}), 404
+
+    api_configuration = configuration.get("api_configuration") or {}
+    consumer_key = os.getenv("DARAJA_CONSUMER_KEY", "").strip()
+    consumer_secret = os.getenv("DARAJA_CONSUMER_SECRET", "").strip()
+    shortcode = (configuration.get("account_configuration") or {}).get("shortcode")
+    if api_configuration.get("register_callbacks") is not True:
+        return jsonify({
+            "error": "callback_registration_consent_required",
+            "message": "Confirm that PesaGuard may register its Daraja callback URLs before testing this shortcode.",
+        }), 409
+    callback_urls = _daraja_callback_urls()
+    if callback_urls is None:
+        return jsonify({
+            "error": "public_callback_url_required",
+            "message": "Daraja callback registration requires a public HTTPS API URL.",
+        }), 409
+    is_sandbox = api_configuration.get("sandbox", True)
+    now = datetime.now(timezone.utc).isoformat()
+    environment = "sandbox" if is_sandbox is True else "production" if is_sandbox is False else None
+    reason_code = None
+    if (
+        not isinstance(consumer_key, str)
+        or not consumer_key.strip()
+        or not isinstance(consumer_secret, str)
+        or not consumer_secret.strip()
+        or not isinstance(shortcode, str)
+        or not shortcode.isascii()
+        or not shortcode.isdigit()
+        or len(shortcode) not in {5, 6, 7}
+        or environment is None
+    ):
+        reason_code = "credentials_or_environment_missing"
+    else:
+        base_url = "https://sandbox.safaricom.co.ke" if environment == "sandbox" else "https://api.safaricom.co.ke"
+        try:
+            reason_code = _DARAJA_CONNECTION_BREAKERS[environment].call(
+                lambda: _run_daraja_connection_check(
+                    base_url=base_url,
+                    consumer_key=consumer_key.strip(),
+                    consumer_secret=consumer_secret.strip(),
+                    shortcode=shortcode,
+                    callback_urls=callback_urls,
+                )
+            )
+        except CircuitOpenError:
+            reason_code = "provider_circuit_open"
+        except _DarajaConnectionCheckFailure as exc:
+            reason_code = exc.reason_code
+
+    connected = reason_code is None
+    if reason_code is not None:
+        logger.warning(
+            "Daraja provider verification did not complete",
+            extra={"provider_id": provider_id, "reason_code": reason_code, "environment": environment},
+        )
+    connection_status = "connected" if connected else "error"
+    health_status = "degraded" if connected or reason_code in {
+        "provider_timeout",
+        "provider_unavailable",
+        "provider_circuit_open",
+    } else "unhealthy"
+    details = {
+        "check": "daraja_c2b_register_url",
+        "environment": environment,
+        "reason_code": reason_code or "callback_delivery_pending",
+        "callback_status": "registered" if connected else "not_registered",
+        "checked_at": now,
+    }
+    try:
+        if connected:
+            updated = provider_management.activate_verified_mpesa(
+                tenant_id,
+                provider_id,
+                shortcode,
+                environment,
+                actor_id=str(get_current_user().user_id),
+            )
+        else:
+            updated = provider_management.update_connection(
+                tenant_id,
+                provider_id,
+                connection_status,
+                {**details, "reason_code": reason_code},
+                health_status=health_status,
+                actor_id=str(get_current_user().user_id),
+                audit_action="provider.connection_test",
+                outcome="failure",
+            )
+    except ProviderShortcodeConflict:
+        return jsonify({
+            "error": "shortcode_already_routed",
+            "message": "This business shortcode is already routed to another provider.",
+        }), 409
+    except LookupError:
+        return jsonify({"error": "not_found", "message": "Provider not found."}), 404
+    except Exception:
+        logger.exception("Unable to save provider connection test result: %s", provider_id)
+        return jsonify({"error": "provider_operation_failed", "message": "Connection test result could not be saved."}), 500
+    if updated is None:
+        return jsonify({"error": "not_found", "message": "Provider not found."}), 404
+    return jsonify(_public_provider(updated)), 200
 
 
 @app.route("/providers/<provider_id>/health", methods=["POST"])
@@ -1032,6 +2029,11 @@ def provider_health(provider_id: str):
     if payload["status"] not in _HEALTH_STATUSES:
         return jsonify({"error": "invalid_request", "message": "Unsupported health status."}), 400
     status = str(payload.get("status") or "unknown")
+    if status == "healthy":
+        return jsonify({
+            "error": "verified_check_required",
+            "message": "A provider can only be marked healthy by a supported live health check.",
+        }), 409
     try:
         provider = provider_management.update_health(tenant_id, provider_id, status, payload.get("details"))
     except Exception:
@@ -1044,29 +2046,38 @@ def provider_health(provider_id: str):
 
 @app.before_request
 def establish_correlation_context():
-    def valid_context_id(value: str) -> str:
-        normalized = value.strip()
-        return normalized if len(normalized) <= 128 and re.fullmatch(r"[A-Za-z0-9._:-]+", normalized) else ""
-
     clear_observability_context()
-    request_id = valid_context_id(request.headers.get("X-Request-ID", "")) or str(uuid.uuid4())
-    correlation_id = (
-        valid_context_id(request.headers.get("X-Correlation-ID", ""))
-        or request_id
-    )
-    incoming_trace = extract_trace_context({
-        "traceparent": request.headers.get("traceparent", ""),
-    })
-    trace_id = (incoming_trace or {}).get("trace_id") or new_trace_id()
-    span_id = (incoming_trace or {}).get("span_id") or new_span_id()
-    set_correlation_id(correlation_id)
-    bind_observability_context(
-        request_id=request_id,
-        correlation_id=correlation_id,
-        trace_id=trace_id,
-        span_id=span_id,
-        traceparent=build_traceparent(trace_id, span_id),
-    )
+    context = RequestContextService.create(request.headers)
+    set_correlation_id(context.correlation_id)
+    bind_observability_context(**context.as_dict())
+
+
+@app.before_request
+def enforce_supported_api_version():
+    try:
+        api_versioning_service.validate_path(request.path)
+    except ValueError as exc:
+        return jsonify({"error": "unsupported_api_version", "message": str(exc)}), 400
+
+
+def _error_instance_path() -> str:
+    """Return a non-identifying RFC 9457 ``instance`` value for error bodies.
+
+    Echoing ``request.path`` verbatim would leak caller-supplied resource and
+    tenant identifiers (e.g. ``/v1/customers/tenant-b/transactions/tx-b-secret``)
+    into error responses -- an information-exposure / existence-oracle risk on a
+    financial API (PesaGuard Rule #18). When a route matched, use its URL rule
+    template (placeholders such as ``<tenant_id>``/``<trans_id>``) so the error
+    identifies *which endpoint* failed without disclosing *which resource* was
+    requested. Fall back to the raw path only when no rule matched (e.g. 404s).
+    """
+    try:
+        url_rule = getattr(request, "url_rule", None)
+    except RuntimeError:  # outside request context (defensive)
+        return ""
+    if url_rule is not None and getattr(url_rule, "rule", None):
+        return str(url_rule.rule)
+    return request.path
 
 
 @app.after_request
@@ -1075,11 +2086,15 @@ def inject_correlation_id(response: Response) -> Response:
     context = get_observability_context()
     if context.get("request_id"):
         response.headers["X-Request-ID"] = context["request_id"]
-        if response.status_code >= 400 and response.is_json:
-            error_payload = response.get_json(silent=True)
-            if isinstance(error_payload, dict) and "error" in error_payload:
-                error_payload.setdefault("request_id", context["request_id"])
-                response.set_data(app.json.dumps(error_payload))
+    response = standardize_error_response(
+        response,
+        instance=_error_instance_path(),
+        request_id=context.get("request_id"),
+        json_dumps=app.json.dumps,
+    )
+    api_versioning_service.apply_response_headers(response.headers, request.path)
+    response_version = api_versioning_service.version_for_path(request.path)
+    api_deprecation_service.apply_response_headers(response.headers, response_version)
     if context.get("trace_id"):
         response.headers["X-Trace-ID"] = context["trace_id"]
     if context.get("traceparent"):
@@ -1103,7 +2118,23 @@ def inject_correlation_id(response: Response) -> Response:
 
 @app.teardown_request
 def clear_dashboard_observability_context(_error=None):
+    for tenant_scope_context in reversed(getattr(g, "_pesaguard_tenant_scopes", [])):
+        tenant_scope_context.__exit__(None, None, None)
+    g.pop("_pesaguard_tenant_scopes", None)
     clear_observability_context()
+
+
+def _retain_request_tenant_scope(tenant_id: str) -> None:
+    """Keep authenticated internal-service scope active through request teardown."""
+    from tenant_context import tenant_scope
+
+    scope_context = tenant_scope(tenant_id)
+    scope_context.__enter__()
+    scopes = getattr(g, "_pesaguard_tenant_scopes", None)
+    if scopes is None:
+        scopes = []
+        g._pesaguard_tenant_scopes = scopes
+    scopes.append(scope_context)
 
 
 def _ensure_test_tables() -> None:
@@ -1134,13 +2165,6 @@ def enforce_api_security():
         origin = request.headers.get("Origin")
         if origin and origin not in allowed_origins:
             return jsonify({"error": "cors_origin_denied", "message": "Origin is not allowed."}), 403
-        return None
-
-    # Root requests are served by the FastAPI control plane in production, but
-    # some hosting probes may still reach this legacy Flask mount. Keep GET/HEAD
-    # root probes from consuming the distributed rate-limit bucket or returning
-    # 429/503 merely because Redis is unavailable. API routes stay protected.
-    if request.method in {"GET", "HEAD"} and request.path == "/":
         return None
 
     if request.path.startswith("/health"):
@@ -1269,22 +2293,6 @@ def enforce_api_security():
         client_identity = user.user_id
 
     allowed, status = api_rate_limiter.is_allowed(client_identity, request.path)
-    if status.get("unavailable"):
-        # Do not mislabel an infrastructure/security-control outage as a client
-        # rate-limit violation. Production must remain fail-closed, but callers
-        # need a retryable 503 and operators need an actionable signal.
-        record_security_event()
-        logger.error(
-            "Distributed rate limiter unavailable; rejecting request safely for path: %s",
-            request.path,
-        )
-        response = jsonify({
-            "error": "rate_limiter_unavailable",
-            "message": "Request protection is temporarily unavailable. Please retry shortly.",
-        })
-        response.status_code = 503
-        response.headers["Retry-After"] = str(max(1, int(status.get("retry_after", 1))))
-        return response
     if not allowed:
         record_security_event()
         logger.warning("API rate limit exceeded for identity: %s on path: %s", client_identity, request.path)
@@ -1292,7 +2300,6 @@ def enforce_api_security():
         response.status_code = 429
         response.headers["Retry-After"] = str(status.get("retry_after", 60))
         return response
-
 
 class _InvalidDeveloperApiKeySyncPayload(ValueError):
     def __init__(self, reason):
@@ -1462,6 +2469,7 @@ def sync_developer_api_key():
     except ServiceAuthError as error:
         return jsonify({"error": error.code, "message": error.message}), error.status_code
 
+    _retain_request_tenant_scope(tenant_id)
     requested_status = status
     now = datetime.now(timezone.utc)
     if status == "ACTIVE" and expires_at is not None and expires_at <= now:
@@ -1715,6 +2723,7 @@ def _apply_developer_api_key_lifecycle(key_id: str, operation: str):
         if service_jwt_claims is not None
         else SERVICE_JWT_SUBJECT
     )
+    _retain_request_tenant_scope(tenant_id)
     now = datetime.now(timezone.utc)
     session = _open_session(read_only=False)
     try:
@@ -1935,6 +2944,23 @@ def health():
     return jsonify(payload), status_code
 
 
+@app.route("/live", methods=["GET"])
+def liveness():
+    return jsonify({"status": "ok"}), 200, {"Cache-Control": "no-store"}
+
+
+@app.route("/ready", methods=["GET"])
+def readiness():
+    payload = sanitize_health_payload(build_health_payload())
+    status_code = 200 if payload.get("status") == "ok" else 503
+    return jsonify(payload), status_code, {"Cache-Control": "no-store"}
+
+
+@app.route("/version", methods=["GET"])
+def version():
+    return jsonify(VersionService().snapshot()), 200, {"Cache-Control": "no-store"}
+
+
 @app.route("/v1/settings", methods=["GET"])
 @require_auth("read:settings")
 def get_settings():
@@ -1977,31 +3003,119 @@ def update_settings():
     return jsonify(updated_settings), 200
 
 
-_API_SPEC_DIR = Path(__file__).resolve().parents[2] / "docs" / "api"
-
-
-def _load_spec(filename: str):
-    return jsonify(json.loads((_API_SPEC_DIR / filename).read_text(encoding="utf-8"))), 200
-
-
 @app.route("/openapi.json", methods=["GET"])
 def openapi_spec():
-    """Return the implemented API surface with mounted dashboard routes."""
-    spec = json.loads((_API_SPEC_DIR / "openapi.implemented.json").read_text(encoding="utf-8"))
-    spec["servers"] = [{"url": "/api/v1"}]
-    for rule in app.url_map.iter_rules():
-        if rule.rule.startswith("/api/v1"):
-            continue
-        path = re.sub(r"<(?:[^:<>]+:)?([^<>]+)>", r"{\1}", rule.rule)
-        if path in spec.get("paths", {}):
-            spec["paths"][path]["servers"] = [{"url": "/"}]
+    contract_path = Path(__file__).resolve().parents[1] / "docs" / "api" / "openapi.json"
+    spec = openapi_spec_service.load(contract_path)
+    spec.setdefault("info", {})["title"] = "PesaGuard API and Operations Dashboard"
+    spec["x-api-contract-version"] = api_contract_service.metadata()
+    spec["x-api-versioning"] = {
+        "strategy": "URL major version",
+        "versioned_path_patterns": ["/api/v{major}", "/v{major}"],
+        "response_header": "X-API-Version",
+        "breaking_change_policy": "Introduce a new major version and retain supported prior versions.",
+    }
+    provider_path_parameters = [
+        {
+            "name": "provider_id",
+            "in": "path",
+            "required": True,
+            "schema": {"type": "string", "minLength": 1},
+        }
+    ]
+    discrepancy_path_parameters = [
+        {
+            "name": "discrepancy_id",
+            "in": "path",
+            "required": True,
+            "schema": {"type": "string", "minLength": 1},
+        }
+    ]
+    dashboard_paths = {
+        "/public/status": {
+            "get": {
+                "summary": "Get sanitized public platform status",
+                "description": (
+                    "Unauthenticated read-only status for the API and its reported "
+                    "dependencies. A degraded or failed health check returns HTTP 503 "
+                    "with the status payload."
+                ),
+                "security": [],
+                "responses": {
+                    "200": {"description": "Covered health checks are operational."},
+                    "503": {"description": "A covered health check is degraded or failed."},
+                },
+            },
+        },
+        "/tenant/current": {
+            "get": {"summary": "Get current tenant configuration", "responses": {"200": {"description": "Tenant configuration"}}},
+        },
+        "/tenant/current/locale": {
+            "get": {"summary": "Get effective tenant locale", "responses": {"200": {"description": "Locale configuration"}}},
+            "post": {"summary": "Update tenant locale", "responses": {"200": {"description": "Locale updated"}}},
+        },
+        "/tenant/current/user-locale": {
+            "post": {"summary": "Set or clear a user locale override", "responses": {"200": {"description": "User locale updated"}}},
+        },
+        "/providers": {
+            "get": {"summary": "List payment providers", "responses": {"200": {"description": "Provider list"}}},
+            "post": {"summary": "Register a payment provider", "responses": {"201": {"description": "Provider registered"}}},
+        },
+        "/providers/{provider_id}": {
+            "parameters": provider_path_parameters,
+            "get": {"summary": "Get provider details", "responses": {"200": {"description": "Provider details"}}},
+            "patch": {"summary": "Update provider configuration", "responses": {"200": {"description": "Provider updated"}}},
+        },
+        "/providers/{provider_id}/connection": {
+            "parameters": provider_path_parameters,
+            "post": {
+                "summary": "Report a non-connected provider status",
+                "description": "Caller reports cannot assert a verified connection; use a supported live connection test.",
+                "responses": {
+                    "200": {"description": "Non-connected status updated"},
+                    "409": {"description": "A live check is required to report connected"},
+                },
+            },
+        },
+        "/providers/{provider_id}/test-connection": {
+            "parameters": provider_path_parameters,
+            "post": {
+                "summary": "Test a supported provider connection",
+                "description": "Registers PesaGuard callback URLs through the Daraja C2B API and verifies callback setup for the configured shortcode. This operation supports callback registration and live connectivity validation for Daraja callbacks.",
+                "responses": {
+                    "200": {"description": "Provider connection test result"},
+                    "409": {"description": "A direct test is not implemented for this provider"},
+                    "503": {"description": "Provider credentials or test configuration are unavailable"},
+                },
+            },
+        },
+        "/providers/{provider_id}/health": {
+            "parameters": provider_path_parameters,
+            "post": {
+                "summary": "Report a non-healthy provider status",
+                "description": "Caller reports cannot assert healthy status without a verified health check.",
+                "responses": {
+                    "200": {"description": "Non-healthy status updated"},
+                    "409": {"description": "A live check is required to report healthy"},
+                },
+            },
+        },
+        "/discrepancies": {
+            "get": {"summary": "List discrepancies with advanced filters", "responses": {"200": {"description": "Paginated list"}}},
+        },
+        "/discrepancies/{discrepancy_id}/resolve": {
+            "parameters": discrepancy_path_parameters,
+            "post": {"summary": "Resolve single discrepancy", "responses": {"200": {"description": "Successfully resolved"}}},
+        },
+        "/discrepancies/bulk-resolve": {
+            "post": {"summary": "Bulk resolve discrepancies", "responses": {"200": {"description": "Batch operation completed"}}},
+        },
+    }
+    for path_item in dashboard_paths.values():
+        path_item["servers"] = [{"url": "/"}]
+    spec.setdefault("paths", {}).update(dashboard_paths)
+    openapi_spec_service.validate(spec)
     return jsonify(spec), 200
-
-
-@app.route("/openapi.contract.json", methods=["GET"])
-def openapi_contract():
-    """Return the public target contract, including routes not yet implemented."""
-    return _load_spec("openapi.json")
 
 
 @app.route("/docs", methods=["GET"])
@@ -2082,70 +3196,69 @@ def metrics():
     if prometheus_token_matches(request):
         return Response(build_metrics_payload(), mimetype="text/plain; version=0.0.4")
     return _authenticated_metrics()
-    return Response(build_metrics_payload(), mimetype="text/plain; version=0.0.4")
 
 
-@app.route("/api/v1/imports", methods=["GET"])
-@require_auth(required_permission="read:transactions")
-def list_imports():
-    """List durable import jobs for the authenticated tenant."""
+def _import_permission_response():
     user = get_current_user()
-    tenant_id = str(getattr(user, "tenant_id", "") or "").strip()
-    if not tenant_id:
-        return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
-
-    page, error = _query_int("page", 1, 1, 1000000)
-    if error:
-        return error
-    per_page, error = _query_int("per_page", 20, 1, 100)
-    if error:
-        return error
-    status = request.args.get("status", "").strip().lower()
-    if status and status not in {"queued", "running", "completed", "failed"}:
-        return jsonify({"error": "invalid_status", "message": "status must be queued, running, completed, or failed."}), 400
-
-    session = _open_session(read_only=True)
     try:
-        query = session.query(ImportJob).filter(ImportJob.tenant_id == tenant_id)
-        if status:
-            query = query.filter(ImportJob.status == status)
-        total = query.count()
-        rows = (
-            query.order_by(ImportJob.created_at.desc(), ImportJob.id.asc())
-            .offset((page - 1) * per_page)
-            .limit(per_page)
-            .all()
-        )
+        if user and (
+            AuthRBAC.check_permission(user, "manage:imports")
+            or AuthRBAC.check_permission(user, "write:transactions")
+        ):
+            return None
+    except AuthenticationUnavailable:
         return jsonify({
-            "items": [{
-                "import_id": job.id,
-                "source": job.source,
-                "filename": job.filename,
-                "file_format": job.file_format,
-                "status": job.status,
-                "records_received": job.records_received,
-                "records_valid": job.records_valid,
-                "records_failed": job.records_failed,
-                "created_at": job.created_at.isoformat() if job.created_at else None,
-                "started_at": job.started_at.isoformat() if job.started_at else None,
-                "completed_at": job.completed_at.isoformat() if job.completed_at else None,
-            } for job in rows],
-            "page": page,
-            "per_page": per_page,
-            "total": total,
-        }), 200
-    except SQLAlchemyError:
-        logger.exception("Tenant import listing failed")
-        return jsonify({"error": "imports_unavailable", "message": "Import history is temporarily unavailable."}), 503
-    finally:
-        session.close()
+            "error": "authorization_unavailable",
+            "message": "Authorization state is temporarily unavailable.",
+        }), 503
+    logger.warning(
+        "authorization.denied user=%s permission=manage:imports|write:transactions",
+        getattr(user, "user_id", "unknown"),
+    )
+    return jsonify({"error": "insufficient_scope", "message": "Access denied."}), 403
+
+
+@app.route("/api/v1/imports/preview", methods=["POST"])
+@require_auth()
+def preview_import():
+    """Preview a bounded sample without storing the file or creating a job."""
+    permission_response = _import_permission_response()
+    if permission_response is not None:
+        return permission_response
+    tenant_id = get_current_user().tenant_id
+    gate_response = _verification_gate_response(tenant_id)
+    if gate_response is not None:
+        return gate_response
+    uploaded = request.files.get("file")
+    source = (request.form.get("source") or "bank").strip().lower()
+    if uploaded is None or not uploaded.filename:
+        return jsonify({"error": "file_required", "message": "Multipart field 'file' is required."}), 400
+
+    content = uploaded.stream.read(MAX_IMPORT_BYTES + 1)
+    if len(content) > MAX_IMPORT_BYTES:
+        return jsonify({"error": "request_too_large", "message": "Import file exceeds the configured size limit."}), 413
+    try:
+        preview = batch_import_service.preview(
+            source=source,
+            filename=uploaded.filename,
+            content=content,
+        )
+        return jsonify(preview), 200
+    except BatchImportError as exc:
+        return jsonify({"error": "invalid_import", "message": str(exc)}), 400
 
 
 @app.route("/api/v1/imports", methods=["POST"])
-@require_auth(required_permission="write:transactions")
+@require_auth()
 def create_import():
     """Store a tenant-scoped import object and create a queued batch job."""
+    permission_response = _import_permission_response()
+    if permission_response is not None:
+        return permission_response
     tenant_id = get_current_user().tenant_id
+    gate_response = _verification_gate_response(tenant_id)
+    if gate_response is not None:
+        return gate_response
     uploaded = request.files.get("file")
     source = request.form.get("source", "bank").strip().lower()
     if uploaded is None or not uploaded.filename:
@@ -2169,6 +3282,7 @@ def create_import():
             "records_received": job.records_received,
             "records_valid": job.records_valid,
             "records_failed": job.records_failed,
+            "attempts": job.attempts,
         }), 202
     except BatchImportError as exc:
         session.rollback()
@@ -2178,9 +3292,12 @@ def create_import():
 
 
 @app.route("/api/v1/imports/<import_id>", methods=["GET"])
-@require_auth(required_permission="read:transactions")
+@require_auth()
 def get_import(import_id: str):
     """Return tenant-scoped import progress and validation counters."""
+    permission_response = _import_permission_response()
+    if permission_response is not None:
+        return permission_response
     tenant_id = get_current_user().tenant_id
     session = _open_session(read_only=True)
     try:
@@ -2198,8 +3315,10 @@ def get_import(import_id: str):
             "records_received": job.records_received,
             "records_valid": job.records_valid,
             "records_failed": job.records_failed,
+            "attempts": job.attempts,
             "started_at": job.started_at.isoformat() if job.started_at else None,
             "completed_at": job.completed_at.isoformat() if job.completed_at else None,
+            "lease_expires_at": job.lease_expires_at.isoformat() if job.lease_expires_at else None,
             "status": job.status,
             "errors": job.error_summary or [],
         }), 200
@@ -2208,6 +3327,7 @@ def get_import(import_id: str):
 
 
 @app.route("/api/v1/metrics/merchants", methods=["GET"])
+@require_dashboard_approval
 @require_auth(required_permission="read:analytics")
 def merchant_metrics():
     """Read precomputed merchant metrics without scanning transaction history."""
@@ -2224,9 +3344,18 @@ def merchant_metrics():
         ).order_by(MerchantMetric.bucket_start.desc()).limit(500)
         if merchant_id:
             query = query.filter(MerchantMetric.merchant_id == merchant_id)
+        currency = request.args.get("currency")
+        if currency:
+            from normalization import NormalizationError, normalize_currency
+
+            try:
+                query = query.filter(MerchantMetric.currency == normalize_currency(currency))
+            except NormalizationError:
+                return jsonify({"error": "invalid_currency"}), 400
         rows = query.all()
         return jsonify({"tenant_id": tenant_id, "granularity": granularity, "items": [{
             "merchant_id": row.merchant_id,
+            "currency": row.currency,
             "bucket_start": row.bucket_start.isoformat(),
             "transaction_count": row.transaction_count,
             "total_volume": str(row.total_volume),
@@ -2285,11 +3414,335 @@ def catalog_dataset(dataset_name: str):
         return jsonify({"error": "not_found", "message": "Dataset is not registered."}), 404
 
 
+def _resolve_operations_tenant_id() -> Optional[str]:
+    user = get_current_user()
+    if user is not None:
+        return user.tenant_id
+    if not _api_auth_required():
+        return request.headers.get("X-Tenant-ID", "").strip() or None
+    return None
+
+
+@app.route("/api/v1/dashboard/setup-status", methods=["GET"])
+@require_auth(required_permission="read:analytics")
+def dashboard_setup_status():
+    """Return persisted, tenant-scoped evidence for the optional setup checklist."""
+    current_user = get_current_user()
+    tenant_id = current_user.tenant_id if current_user is not None else _resolve_operations_tenant_id()
+    if tenant_id is None:
+        return jsonify({"error": "tenant_context_required"}), 401
+
+    session = _open_session(read_only=True)
+    try:
+        providers = session.query(PaymentProvider).filter(
+            PaymentProvider.tenant_id == tenant_id,
+            or_(
+                func.lower(PaymentProvider.name).like("%m-pesa%"),
+                func.lower(PaymentProvider.name).like("%mpesa%"),
+                func.lower(PaymentProvider.provider_type).like("%mpesa%"),
+            ),
+        ).all()
+        if any(
+            provider.status.lower() == "active"
+            and provider.connection_status.lower() == "connected"
+            and provider.health_status.lower() in {"healthy", "operational"}
+            and (provider.health_details or {}).get("callback_status") == "received"
+            for provider in providers
+        ):
+            mpesa_status = "complete"
+        elif any(
+            provider.status.lower() == "active"
+            and provider.connection_status.lower() == "connected"
+            and (provider.health_details or {}).get("callback_status") == "registered"
+            for provider in providers
+        ):
+            mpesa_status = "in_progress"
+        elif not providers:
+            mpesa_status = "not_started"
+        elif any(
+            provider.status.lower() == "active"
+            and (
+                provider.connection_status.lower() in {"failed", "disconnected"}
+                or provider.health_status.lower() in {"failed", "unhealthy", "degraded"}
+            )
+            for provider in providers
+        ) or all(provider.status.lower() != "active" for provider in providers):
+            mpesa_status = "needs_attention"
+        else:
+            mpesa_status = "in_progress"
+
+        import_rows = session.query(
+            ImportJob.status,
+            ImportJob.records_received,
+            ImportJob.records_valid,
+        ).filter(
+            ImportJob.tenant_id == tenant_id
+        ).all()
+        if any(
+            status == "completed" and records_received > 0 and records_valid > 0
+            for status, records_received, records_valid in import_rows
+        ):
+            import_setup_status = "complete"
+        elif any(status in {"queued", "running"} for status, _, _ in import_rows):
+            import_setup_status = "in_progress"
+        elif any(status in {"failed", "completed"} for status, _, _ in import_rows):
+            import_setup_status = "needs_attention"
+        else:
+            import_setup_status = "not_started"
+
+        has_reconciliation = session.query(ReconciliationMatch.id).filter(
+            ReconciliationMatch.tenant_id == tenant_id,
+            ReconciliationMatch.status != "PENDING",
+        ).first() is not None
+        active_members_query = session.query(
+            func.count(func.distinct(OrganizationMembership.user_id))
+        ).filter(
+            OrganizationMembership.tenant_id == tenant_id,
+            OrganizationMembership.active.is_(True),
+        )
+        if current_user is not None:
+            active_members_query = active_members_query.filter(
+                OrganizationMembership.user_id != current_user.user_id
+            )
+        additional_active_members = active_members_query.scalar() or 0
+        return jsonify({
+            "steps": [
+                {"id": "mpesa_connection", "status": mpesa_status},
+                {"id": "transaction_import", "status": import_setup_status},
+                {"id": "reconciliation_rules", "status": "not_tracked"},
+                {"id": "first_reconciliation", "status": "complete" if has_reconciliation else "not_started"},
+                {"id": "team_members", "status": "complete" if additional_active_members > 0 else "not_tracked"},
+            ]
+        }), 200
+    finally:
+        session.close()
+
+
+@app.route("/api/v1/auth/onboarding/verification-documents", methods=["GET"])
+@require_auth()
+def list_verification_documents():
+    """List tenant-scoped verification document metadata."""
+    current_user = get_current_user()
+    tenant_id = getattr(current_user, "tenant_id", None) if current_user else None
+    organization_id = (
+        getattr(current_user, "organization_id", None) if current_user else None
+    )
+    if not tenant_id or not organization_id:
+        return jsonify({"error": "tenant_context_required"}), 401
+
+    session = _open_session(read_only=True)
+    try:
+        case = (
+            session.query(OrganizationVerificationCase)
+            .filter_by(tenant_id=tenant_id, organization_id=organization_id)
+            .first()
+        )
+        if case is None:
+            return jsonify({"documents": []}), 200
+
+        checks = (
+            session.query(OrganizationVerificationCheck)
+            .filter_by(tenant_id=tenant_id, case_id=case.id)
+            .all()
+        )
+
+        documents = []
+        for check in checks:
+            if check.check_type.startswith("document:"):
+                documents.append(
+                    {
+                        "id": check.id,
+                        "documentType": check.check_type[len("document:") :],
+                        "contentType": check.provider or "application/octet-stream",
+                        "uploadedAt": check.checked_at.isoformat()
+                        if check.checked_at
+                        else None,
+                        "evidenceReference": check.evidence_reference,
+                        "evidenceHash": check.evidence_hash,
+                    }
+                )
+
+        return jsonify({"documents": documents}), 200
+    finally:
+        session.close()
+
+
+@app.route("/api/v1/auth/onboarding/verification-documents", methods=["POST"])
+@require_auth()
+def upload_verification_document():
+    """Upload a verification document with MIME type and size validation."""
+    current_user = get_current_user()
+    tenant_id = getattr(current_user, "tenant_id", None) if current_user else None
+    organization_id = (
+        getattr(current_user, "organization_id", None) if current_user else None
+    )
+    submitted_by = getattr(current_user, "user_id", None) if current_user else None
+    if not tenant_id or not organization_id or not submitted_by:
+        return jsonify({"error": "tenant_context_required"}), 401
+
+    uploaded = request.files.get("file")
+    document_type = (request.form.get("document_type") or "").strip()
+    if uploaded is None or not uploaded.filename:
+        return jsonify(
+            {"error": "file_required", "message": "Multipart field 'file' is required."}
+        ), 400
+    if not document_type:
+        return jsonify(
+            {
+                "error": "document_type_required",
+                "message": "Form field 'document_type' is required.",
+            }
+        ), 400
+
+    content = uploaded.read()
+    if len(content) > MAX_VERIFICATION_DOCUMENT_BYTES:
+        return jsonify(
+            {"error": "request_too_large", "message": "Document exceeds 5 MB."}
+        ), 413
+
+    content_type = (
+        (uploaded.content_type or "application/octet-stream").strip().lower()
+    )
+    if content_type not in ALLOWED_VERIFICATION_DOCUMENT_MIME_TYPES:
+        return jsonify(
+            {
+                "error": "invalid_document_type",
+                "message": "Only PDF, JPG, and PNG documents are allowed.",
+            }
+        ), 415
+
+    file_hash = hashlib.sha256(content).hexdigest()
+
+    tenant_dir = VERIFICATION_DOCUMENT_UPLOAD_DIR / tenant_id
+    tenant_dir.mkdir(parents=True, exist_ok=True)
+
+    document_id = f"orgvd_{uuid.uuid4().hex}"
+    stored_path = tenant_dir / f"{document_id}_{uploaded.filename}"
+    stored_path.write_bytes(content)
+
+    session = _open_session()
+    try:
+        case = (
+            session.query(OrganizationVerificationCase)
+            .filter_by(tenant_id=tenant_id, organization_id=organization_id)
+            .with_for_update()
+            .first()
+        )
+        if case is None:
+            organization = (
+                session.query(Organization)
+                .filter_by(id=organization_id, tenant_id=tenant_id)
+                .first()
+            )
+            if organization is None:
+                return jsonify(
+                    {"error": "not_found", "message": "Organization not found."}
+                ), 404
+            case = create_case(session, organization, submitted_by)
+
+        check_type = f"document:{document_type}"
+        check = (
+            session.query(OrganizationVerificationCheck)
+            .filter_by(
+                tenant_id=tenant_id,
+                case_id=case.id,
+                check_type=check_type,
+            )
+            .first()
+        )
+
+        if check is None:
+            check = OrganizationVerificationCheck(
+                tenant_id=tenant_id,
+                case_id=case.id,
+                check_type=check_type,
+                status="passed",
+                required=True,
+                provider=content_type,
+                evidence_reference=str(stored_path),
+                evidence_hash=file_hash,
+                authoritative=False,
+                failure_confirmed=False,
+                checked_at=datetime.now(timezone.utc),
+            )
+            session.add(check)
+        else:
+            check.status = "passed"
+            check.provider = content_type
+            check.evidence_reference = str(stored_path)
+            check.evidence_hash = file_hash
+            check.checked_at = datetime.now(timezone.utc)
+            check.updated_at = datetime.now(timezone.utc)
+
+        session.commit()
+
+        return jsonify(
+            {
+                "id": check.id,
+                "documentType": document_type,
+                "contentType": content_type,
+                "uploadedAt": check.checked_at.isoformat(),
+                "evidenceReference": check.evidence_reference,
+                "evidenceHash": check.evidence_hash,
+            }
+        ), 201
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+
+
+@app.route(
+    "/api/v1/auth/onboarding/verification-documents/<document_id>",
+    methods=["DELETE"],
+)
+@require_auth()
+def delete_verification_document(document_id: str):
+    """Delete a verification document and its check record."""
+    current_user = get_current_user()
+    tenant_id = getattr(current_user, "tenant_id", None) if current_user else None
+    if not tenant_id:
+        return jsonify({"error": "tenant_context_required"}), 401
+
+    session = _open_session()
+    try:
+        check = (
+            session.query(OrganizationVerificationCheck)
+            .filter_by(id=document_id, tenant_id=tenant_id)
+            .first()
+        )
+        if check is None:
+            return jsonify({"error": "not_found", "message": "Document not found."}), 404
+
+        if not check.check_type.startswith("document:"):
+            return jsonify(
+                {"error": "invalid_request", "message": "Not a document record."}
+            ), 400
+
+        try:
+            Path(check.evidence_reference).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+        session.delete(check)
+        session.commit()
+
+        return jsonify({"message": "Document deleted."}), 200
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+
+
 @app.route("/api/v1/operations/outbox", methods=["GET"])
 @require_auth(required_permission="read:analytics")
 def operations_outbox():
     """Return tenant-scoped outbox lag, retry, and dead-letter counts."""
-    tenant_id = get_current_user().tenant_id
+    tenant_id = _resolve_operations_tenant_id()
+    if tenant_id is None:
+        return jsonify({"error": "tenant_context_required"}), 401
     session = _open_session(read_only=True)
     try:
         rows = (
@@ -2320,13 +3773,439 @@ def operations_outbox():
         session.close()
 
 
+@app.route("/api/v1/operations/scheduled-jobs", methods=["GET"])
+@require_auth(required_permission="read:analytics")
+def list_scheduled_jobs():
+    """List tenant-owned scheduled jobs without exposing task payloads."""
+    from models import ScheduledJob, ScheduledJobBackfill, ScheduledJobRun
+    from scheduler import Scheduler
+
+    tenant_id = _resolve_operations_tenant_id()
+    if tenant_id is None:
+        return jsonify({"error": "tenant_context_required"}), 401
+    limit, error = _query_int("limit", 50, 1, 100)
+    if error:
+        return error
+
+    session = _open_session(read_only=True)
+    try:
+        jobs = (
+            session.query(ScheduledJob)
+            .filter(ScheduledJob.tenant_id == tenant_id)
+            .order_by(ScheduledJob.job_key.asc())
+            .limit(limit)
+            .all()
+        )
+        scheduler = Scheduler(session)
+        items = []
+        for job in jobs:
+            latest = (
+                session.query(ScheduledJobRun)
+                .filter(
+                    ScheduledJobRun.tenant_id == tenant_id,
+                    ScheduledJobRun.job_id == job.id,
+                )
+                .order_by(ScheduledJobRun.started_at.desc())
+                .first()
+            )
+            backfill_counts = dict(
+                session.query(
+                    ScheduledJobBackfill.status,
+                    func.count(ScheduledJobBackfill.id),
+                )
+                .filter(
+                    ScheduledJobBackfill.tenant_id == tenant_id,
+                    ScheduledJobBackfill.job_id == job.id,
+                )
+                .group_by(ScheduledJobBackfill.status)
+                .all()
+            )
+            items.append({
+                "job_key": job.job_key,
+                "task_name": job.task_name,
+                "enabled": bool(job.enabled),
+                "interval_seconds": job.interval_seconds,
+                "timeout_seconds": job.timeout_seconds,
+                "max_attempts": job.max_attempts,
+                "retry_backoff_seconds": job.retry_backoff_seconds,
+                "next_run_at": job.next_run_at.isoformat() if job.next_run_at else None,
+                "retry_at": job.retry_at.isoformat() if job.retry_at else None,
+                "last_run_at": job.last_run_at.isoformat() if job.last_run_at else None,
+                "run_count": job.run_count,
+                "failure_count": job.failure_count,
+                "latest_run_status": latest.status if latest else None,
+                "dependency_job_keys": scheduler.dependencies(tenant_id, job.job_key),
+                "backfills": backfill_counts,
+            })
+        return jsonify({"tenant_id": tenant_id, "items": items, "limit": limit}), 200
+    finally:
+        session.close()
+
+
+@app.route("/api/v1/operations/scheduled-jobs/<job_key>/history", methods=["GET"])
+@require_auth(required_permission="read:analytics")
+def scheduled_job_history(job_key: str):
+    """Return bounded, tenant-scoped run and recovery history."""
+    from scheduler import Scheduler, SchedulerError
+
+    tenant_id = _resolve_operations_tenant_id()
+    if tenant_id is None:
+        return jsonify({"error": "tenant_context_required"}), 401
+    limit, error = _query_int("limit", 100, 1, 500)
+    if error:
+        return error
+    session = _open_session(read_only=True)
+    try:
+        scheduler = Scheduler(session)
+        try:
+            runs = scheduler.run_history(tenant_id, job_key, limit=limit)
+        except SchedulerError:
+            return jsonify({"error": "invalid_history_limit"}), 400
+        return jsonify({
+            "tenant_id": tenant_id,
+            "job_key": job_key,
+            "items": [
+                {
+                    "run_id": run.id,
+                    "scheduled_for": run.scheduled_for.isoformat(),
+                    "started_at": run.started_at.isoformat(),
+                    "finished_at": run.finished_at.isoformat() if run.finished_at else None,
+                    "attempt": run.attempt_number,
+                    "trigger_type": run.trigger_type,
+                    "backfill_id": run.backfill_id,
+                    "status": run.status,
+                    "error_type": run.error_type,
+                    "resolution_by": run.resolution_by,
+                    "resolution_reason": run.resolution_reason,
+                    "worker_id": run.worker_id,
+                }
+                for run in runs
+            ],
+        }), 200
+    finally:
+        session.close()
+
+
+@app.route("/api/v1/operations/scheduled-jobs", methods=["POST"])
+@require_auth(required_permission="manage:settings")
+def create_scheduled_reconciliation_job():
+    """Register a tenant schedule for an explicitly allow-listed task."""
+    from scheduler import Scheduler, SchedulerError
+    from scheduled_tasks import TASK_HANDLERS
+
+    tenant_id = _resolve_operations_tenant_id()
+    if tenant_id is None:
+        return jsonify({"error": "tenant_context_required"}), 401
+    payload, error = _json_object()
+    if error:
+        return error
+    job_key = payload.get("job_key")
+    interval = payload.get("interval_seconds")
+    timeout = payload.get("timeout_seconds")
+    attempts = payload.get("max_attempts", 3)
+    backoff = payload.get("retry_backoff_seconds", 30)
+    batch_size = payload.get("batch_size", 100)
+    task_name = payload.get("task_name", "reconciliation.pending_transactions")
+    dependencies = payload.get("depends_on", [])
+    if (
+        not isinstance(job_key, str)
+        or not job_key.strip()
+        or len(job_key) > 255
+        or type(interval) is not int
+        or type(timeout) is not int
+        or type(attempts) is not int
+        or type(backoff) is not int
+        or type(batch_size) is not int
+        or not isinstance(task_name, str)
+        or task_name not in TASK_HANDLERS
+        or not isinstance(dependencies, list)
+        or any(not isinstance(item, str) for item in dependencies)
+    ):
+        return jsonify({"error": "invalid_request"}), 400
+    if not 1 <= batch_size <= 500:
+        return jsonify({"error": "invalid_batch_size"}), 400
+    first_run_at = None
+    if payload.get("first_run_at") is not None:
+        first_run_at = _normalize_datetime(payload["first_run_at"])
+        if first_run_at is None:
+            return jsonify({"error": "invalid_first_run_at"}), 400
+
+    user = get_current_user()
+    actor_id = str(getattr(user, "user_id", "local-operator"))
+    session = _open_session()
+    try:
+        if task_name.startswith("reconciliation."):
+            verification_status = tenant_verification_status(session, tenant_id)
+            if verification_status is not None:
+                return jsonify({
+                    "error": "organization_verification_required",
+                    "message": "Complete organization verification before scheduling live reconciliation.",
+                    "verification_status": verification_status,
+                }), 403
+        scheduler = Scheduler(session)
+        job = scheduler.register(
+            tenant_id,
+            job_key.strip(),
+            task_name,
+            interval,
+            payload={"batch_size": batch_size},
+            first_run_at=first_run_at,
+            max_attempts=attempts,
+            retry_backoff_seconds=backoff,
+            timeout_seconds=timeout,
+        )
+        for dependency in dependencies:
+            scheduler.add_dependency(tenant_id, job.job_key, dependency)
+        persist_audit_event(session, ActionAuditRecord(
+            tenant_id=tenant_id,
+            actor=actor_id,
+            action="scheduled_job_registered",
+            category="operations",
+            outcome="success",
+            severity="warning",
+            resource_type="scheduled_job",
+            resource_id=job.id,
+            idempotency_key=f"scheduler-register:{tenant_id}:{job.job_key}",
+            details={
+                "interval_seconds": interval,
+                "timeout_seconds": timeout,
+                "depends_on": dependencies,
+                "batch_size": batch_size,
+                "task_name": task_name,
+            },
+        ))
+        session.commit()
+        return jsonify({
+            "job_key": job.job_key,
+            "task_name": job.task_name,
+            "enabled": bool(job.enabled),
+            "next_run_at": job.next_run_at.isoformat() if job.next_run_at else None,
+        }), 201
+    except SchedulerError as exc:
+        session.rollback()
+        return jsonify({"error": "invalid_schedule", "message": str(exc)}), 400
+    except Exception:
+        session.rollback()
+        logger.exception("Failed registering scheduled reconciliation tenant=%s", tenant_id)
+        return jsonify({"error": "schedule_registration_failed"}), 503
+    finally:
+        session.close()
+
+
+@app.route("/api/v1/operations/scheduled-jobs/<job_key>/backfills", methods=["POST"])
+@require_auth(required_permission="manage:settings")
+def create_scheduled_job_backfill(job_key: str):
+    """Queue an auditable historical reconciliation window."""
+    from scheduler import Scheduler, SchedulerError
+
+    tenant_id = _resolve_operations_tenant_id()
+    if tenant_id is None:
+        return jsonify({"error": "tenant_context_required"}), 401
+    payload, error = _json_object()
+    if error:
+        return error
+    start_at = _normalize_datetime(payload.get("start_at"))
+    end_at = _normalize_datetime(payload.get("end_at"))
+    idempotency_key = payload.get("idempotency_key")
+    reason = payload.get("reason")
+    if (
+        start_at is None
+        or end_at is None
+        or not isinstance(idempotency_key, str)
+        or not isinstance(reason, str)
+    ):
+        return jsonify({"error": "invalid_backfill_request"}), 400
+
+    user = get_current_user()
+    actor_id = str(getattr(user, "user_id", "local-operator"))
+    session = _open_session()
+    try:
+        verification_status = tenant_verification_status(session, tenant_id)
+        if verification_status is not None:
+            return jsonify({
+                "error": "organization_verification_required",
+                "message": "Complete organization verification before scheduling a reconciliation backfill.",
+                "verification_status": verification_status,
+            }), 403
+        scheduler = Scheduler(session)
+        backfill = scheduler.enqueue_backfill(
+            tenant_id,
+            job_key,
+            start_at,
+            end_at,
+            idempotency_key=idempotency_key,
+            requested_by=actor_id,
+            reason=reason,
+        )
+        persist_audit_event(session, ActionAuditRecord(
+            tenant_id=tenant_id,
+            actor=actor_id,
+            action="scheduled_job_backfill_requested",
+            category="operations",
+            outcome="success",
+            severity="warning",
+            resource_type="scheduled_job_backfill",
+            resource_id=backfill.id,
+            idempotency_key=f"scheduler-backfill:{tenant_id}:{job_key}:{idempotency_key}",
+            details={
+                "job_key": job_key,
+                "start_at": start_at.isoformat(),
+                "end_at": end_at.isoformat(),
+                "reason": reason,
+            },
+        ))
+        session.commit()
+        return jsonify({
+            "backfill_id": backfill.id,
+            "job_key": backfill.job_key,
+            "status": backfill.status,
+            "start_at": backfill.start_at.isoformat(),
+            "end_at": backfill.end_at.isoformat(),
+            "idempotency_key": backfill.idempotency_key,
+        }), 202
+    except SchedulerError as exc:
+        session.rollback()
+        return jsonify({"error": "invalid_backfill_request", "message": str(exc)}), 400
+    except Exception:
+        session.rollback()
+        logger.exception(
+            "Failed enqueueing scheduled backfill tenant=%s job=%s",
+            tenant_id,
+            job_key,
+        )
+        return jsonify({"error": "backfill_enqueue_failed"}), 503
+    finally:
+        session.close()
+
+
+@app.route("/api/v1/operations/scheduled-runs/<run_id>/resolve", methods=["POST"])
+@require_auth(required_permission="manage:settings")
+def resolve_scheduled_run(run_id: str):
+    """Audited operator resolution for an interrupted occurrence or backfill."""
+    from scheduler import Scheduler, SchedulerError
+
+    tenant_id = _resolve_operations_tenant_id()
+    if tenant_id is None:
+        return jsonify({"error": "tenant_context_required"}), 401
+    payload, error = _json_object()
+    if error:
+        return error
+    resolution = payload.get("resolution")
+    reason = payload.get("reason")
+    if resolution not in {"retry", "skip"} or not isinstance(reason, str):
+        return jsonify({"error": "invalid_resolution"}), 400
+    user = get_current_user()
+    actor_id = str(getattr(user, "user_id", "local-operator"))
+    session = _open_session()
+    try:
+        persist_audit_event(session, ActionAuditRecord(
+            tenant_id=tenant_id,
+            actor=actor_id,
+            action="scheduled_run_operator_resolution",
+            category="operations",
+            outcome="success",
+            severity="critical",
+            resource_type="scheduled_job_run",
+            resource_id=run_id,
+            idempotency_key=f"scheduler-run-resolution:{tenant_id}:{run_id}",
+            details={
+                "resolution": resolution,
+                "reason": reason,
+                "confirm_idempotent_replay": (
+                    payload.get("confirm_idempotent_replay") is True
+                ),
+            },
+        ))
+        result = Scheduler(session).resolve_interrupted_run(
+            tenant_id,
+            run_id,
+            resolution=resolution,
+            operator_id=actor_id,
+            reason=reason,
+            confirm_idempotent_replay=(
+                payload.get("confirm_idempotent_replay") is True
+            ),
+        )
+        return jsonify(result), 200
+    except SchedulerError as exc:
+        session.rollback()
+        return jsonify({"error": "resolution_rejected", "message": str(exc)}), 409
+    except Exception:
+        session.rollback()
+        logger.exception(
+            "Failed resolving scheduled run tenant=%s run=%s",
+            tenant_id,
+            run_id,
+        )
+        return jsonify({"error": "resolution_failed"}), 503
+    finally:
+        session.close()
+
+
+@app.route("/api/v1/operations/dead-letters", methods=["GET"])
+@require_auth(required_permission="read:analytics")
+def list_dead_letters():
+    """Return bounded, tenant-scoped ingestion and delivery failure metadata."""
+    tenant_id = _resolve_operations_tenant_id()
+    if tenant_id is None:
+        return jsonify({"error": "tenant_context_required"}), 401
+    try:
+        page = int(request.args.get("page", "1"))
+        per_page = int(request.args.get("per_page", "20"))
+    except ValueError:
+        return jsonify({"error": "invalid_pagination"}), 400
+    if page < 1 or per_page < 1 or per_page > 100:
+        return jsonify({"error": "invalid_pagination"}), 400
+
+    session = _open_session(read_only=True)
+    try:
+        query = session.query(DeadLetter).filter(DeadLetter.tenant_id == tenant_id)
+        total = query.count()
+        entries = (
+            query.order_by(DeadLetter.created_at.desc(), DeadLetter.id.desc())
+            .offset((page - 1) * per_page)
+            .limit(per_page)
+            .all()
+        )
+        return jsonify({
+            "items": [
+                {
+                    "id": entry.id,
+                    "reason": entry.reason,
+                    "status": entry.replay_status,
+                    "replay_attempts": entry.attempts or 0,
+                    "processed": bool(entry.processed),
+                    "has_error_details": bool(entry.error_detail),
+                    "created_at": entry.created_at.isoformat() if entry.created_at else None,
+                    "replayed_at": entry.replayed_at.isoformat() if entry.replayed_at else None,
+                }
+                for entry in entries
+            ],
+            "page": page,
+            "per_page": per_page,
+            "total": total,
+        }), 200
+    finally:
+        session.close()
+
+
 @app.route("/api/v1/operations/dead-letters/<dead_letter_id>/replay", methods=["POST"])
 @require_auth(required_permission="resolve:discrepancies")
 def replay_dead_letter(dead_letter_id: str):
     """Queue one tenant dead-letter entry for bounded, auditable replay."""
-    tenant_id = get_current_user().tenant_id
-    actor_id = str(getattr(get_current_user(), "user_id", "operator"))
-    replay_reason = str((request.get_json(silent=True) or {}).get("reason", "operator replay"))[:4096]
+    user = get_current_user()
+    tenant_id = _resolve_operations_tenant_id()
+    if tenant_id is None:
+        return jsonify({"error": "tenant_context_required"}), 401
+    actor_id = str(getattr(user, "user_id", "operator"))
+    payload, error = _json_object()
+    if error:
+        return error
+    replay_reason = payload.get("reason")
+    if not isinstance(replay_reason, str) or not replay_reason.strip() or len(replay_reason) > 2000:
+        return jsonify({"error": "replay_reason_required"}), 400
+    from background_tasks import DEAD_LETTER_REPLAY_LEASE_SECONDS
+
     session = _open_session()
     try:
         entry = session.query(DeadLetter).filter(
@@ -2335,7 +4214,25 @@ def replay_dead_letter(dead_letter_id: str):
         ).with_for_update().first()
         if entry is None:
             return jsonify({"error": "not_found", "message": "Dead-letter entry not found."}), 404
-        if (entry.attempts or 0) >= 3 or entry.replay_status in {"queued", "replaying"}:
+        if entry.replay_status == "replaying":
+            replay_started_at = entry.replayed_at
+            if replay_started_at is not None and replay_started_at.tzinfo is None:
+                replay_started_at = replay_started_at.replace(tzinfo=timezone.utc)
+            stale = (
+                replay_started_at is None
+                or (datetime.now(timezone.utc) - replay_started_at).total_seconds()
+                >= DEAD_LETTER_REPLAY_LEASE_SECONDS
+            )
+            if not stale:
+                return jsonify({
+                    "error": "replay_in_progress",
+                    "message": "The replay worker still owns this attempt.",
+                }), 409
+            entry.replay_status = "failed"
+            entry.error_detail = (
+                "replay lease expired; operator review required before retry"
+            )
+        if (entry.attempts or 0) >= 3 or entry.replay_status == "queued":
             return jsonify({"error": "replay_limit", "message": "Dead-letter replay is already queued or has reached its limit."}), 409
         entry.processed = False
         entry.processed_at = None
@@ -2343,7 +4240,7 @@ def replay_dead_letter(dead_letter_id: str):
         entry.replay_status = "queued"
         entry.replayed_by = actor_id
         entry.replayed_at = datetime.now(timezone.utc)
-        entry.replay_reason = replay_reason
+        entry.replay_reason = replay_reason.strip()
         persist_audit_event(session, ActionAuditRecord(
             tenant_id=tenant_id,
             actor=actor_id,
@@ -2354,7 +4251,7 @@ def replay_dead_letter(dead_letter_id: str):
             resource_type="dead_letter",
             resource_id=entry.id,
             idempotency_key=f"dead-letter-replay:{entry.id}:{entry.attempts}",
-            details={"reason": replay_reason, "attempt": entry.attempts},
+            details={"reason": replay_reason.strip(), "attempt": entry.attempts},
         ))
         session.commit()
         try:
@@ -2459,11 +4356,7 @@ def discrepancies():
     session = _open_session()
     try:
         rows = session.query(Discrepancy)
-        if status == "assigned":
-            # Assignment is represented by the assignee column, not by the
-            # persisted discrepancy status value.
-            rows = rows.filter(Discrepancy.assignee.isnot(None), Discrepancy.assignee != "")
-        elif status:
+        if status:
             rows = rows.filter((Discrepancy.anomaly_type == status) | (Discrepancy.status == status))
         if severity:
             rows = rows.filter(Discrepancy.severity == severity)
@@ -2669,12 +4562,9 @@ def bulk_resolve_discrepancies():
             return error
         ids = payload.get("ids", [])
         note = payload.get("note", "Bulk resolved")
-        current_user = get_current_user()
-        actor = getattr(current_user, "user_id", None) or getattr(current_user, "username", None) or "system"
 
         updated = 0
         skipped_ids = []
-        resolved_ids = []
         for discrepancy_id in ids:
             discrepancy = _tenant_scoped_get(session, Discrepancy, discrepancy_id, tenant_id)
             if not discrepancy:
@@ -2690,18 +4580,7 @@ def bulk_resolve_discrepancies():
                 "message": note,
             })
             updated += 1
-            resolved_ids.append(discrepancy.id)
 
-        if resolved_ids:
-            # One audit record for the whole batch (not per row): resolve_discrepancy
-            # already covers the single-item case, and a bulk action is one operator
-            # decision, so it should read back as one event with every id it touched.
-            persist_audit_event(session, ActionAuditRecord(
-                tenant_id=tenant_id or "default",
-                actor=actor,
-                action="bulk_resolve_discrepancies",
-                details={"discrepancy_ids": resolved_ids, "note": note, "skipped_ids": skipped_ids},
-            ))
         session.commit()
         logger.info("Bulk resolved %s discrepancies successfully", updated)
         return jsonify({"status": "resolved", "updated": updated, "skipped_ids": skipped_ids}), 200
@@ -3040,137 +4919,83 @@ def auto_escalate_incidents():
         session.close()
 
 
-@app.route("/incidents/filters/presets", methods=["GET", "POST"])
+@app.route("/incidents/filters/presets", methods=["GET"])
 @require_auth("read:discrepancies")
 def incident_filter_presets():
-    """Return the tenant's discrepancy/incident search filter presets.
-
-    Three presets (critical_open, needs_review, all) always exist. POST adds
-    or replaces one more, scoped to the caller's tenant, persisted in
-    discrepancy_filter_presets -- it used to return 201 without saving
-    anything at all.
-    """
-    default_presets = {
-        "critical_open": {"severity": "critical", "resolved": "open"},
-        "needs_review": {"status": "needs_review"},
-        "all": {},
-    }
-    tenant_id = _current_tenant_id() or "default"
-    session = _open_session()
+    """Return built-in and persisted filter presets for the active tenant."""
+    tenant_id = _current_tenant_id()
+    if not tenant_id:
+        return jsonify({"error": "tenant_context_required", "message": "Tenant context is required."}), 403
+    session = _open_session(read_only=True)
     try:
-        if request.method == "POST":
-            current_user = get_current_user()
-            if _api_auth_required() and (current_user is None or not AuthRBAC.check_permission(current_user, "write:discrepancies")):
-                return jsonify({"error": "insufficient_permissions", "message": "Write permission required."}), 403
-            payload, error = _json_object()
-            if error:
-                return error
-            error = _validate_fields(payload, {"name": (str, False), "filters": (dict, False)})
-            if error:
-                return error
-            name = str(payload.get("name") or "custom_preset").strip()
-            if not name:
-                return jsonify({"error": "missing_name", "message": "Preset name is required."}), 400
-            filters = payload.get("filters") or {}
-            actor = getattr(current_user, "user_id", None) or getattr(current_user, "username", None)
-            existing = (
-                session.query(DiscrepancyFilterPreset)
-                .filter(DiscrepancyFilterPreset.tenant_id == tenant_id, DiscrepancyFilterPreset.name == name)
-                .one_or_none()
-            )
-            if existing:
-                existing.filters = filters
-                existing.owner_user_id = actor
-            else:
-                session.add(DiscrepancyFilterPreset(
-                    id=str(uuid.uuid4()),
-                    tenant_id=tenant_id,
-                    owner_user_id=actor,
-                    name=name,
-                    filters=filters,
-                ))
-            session.commit()
-            saved = dict(default_presets)
-            for preset in session.query(DiscrepancyFilterPreset).filter(DiscrepancyFilterPreset.tenant_id == tenant_id):
-                saved[preset.name] = preset.filters
-            return jsonify({"status": "saved", "presets": saved}), 201
-
-        presets = dict(default_presets)
-        for preset in session.query(DiscrepancyFilterPreset).filter(DiscrepancyFilterPreset.tenant_id == tenant_id):
-            presets[preset.name] = preset.filters
-        return jsonify({"presets": presets}), 200
+        return jsonify({"presets": _incident_filter_presets(session, tenant_id)}), 200
     finally:
         session.close()
 
 
-@app.route("/api/v1/dashboard/overview", methods=["GET"])
-@require_auth("read:analytics")
-def tenant_dashboard_overview():
-    """Return persisted, tenant-scoped transaction and discrepancy KPIs."""
+def _default_incident_filter_presets() -> Dict[str, Dict[str, str]]:
+    return {
+        "critical_open": {"severity": "critical", "resolved": "open"},
+        "needs_review": {"status": "needs_review"},
+        "all": {},
+    }
+
+
+def _incident_filter_presets(session: Session, tenant_id: str) -> Dict[str, Dict[str, Any]]:
+    presets: Dict[str, Dict[str, Any]] = _default_incident_filter_presets()
+    rows = (
+        session.query(DiscrepancyFilterPreset)
+        .filter_by(tenant_id=tenant_id)
+        .order_by(DiscrepancyFilterPreset.name.asc())
+        .all()
+    )
+    presets.update({row.name: row.filters for row in rows})
+    return presets
+
+
+@app.route("/incidents/filters/presets", methods=["POST"])
+@require_auth("write:discrepancies")
+def create_incident_filter_preset():
+    """Create or replace a filter preset for the active tenant."""
+    payload, error = _json_object()
+    if error:
+        return error
+    error = _validate_fields(payload, {"name": (str, False), "filters": (dict, False)})
+    if error:
+        return error
+    name = str(payload.get("name") or "custom_preset").strip()
+    if not name:
+        return jsonify({"error": "missing_name", "message": "Preset name is required."}), 400
+    if len(name) > 128:
+        return jsonify({"error": "invalid_request", "message": "Preset name must be 128 characters or fewer."}), 400
     tenant_id = _current_tenant_id()
     if not tenant_id:
-        return jsonify({
-            "error": "tenant_context_required",
-            "message": "Authenticated tenant context is required.",
-        }), 403
+        return jsonify({"error": "tenant_context_required", "message": "Tenant context is required."}), 403
 
-    session = _open_session(read_only=True)
+    filters = payload.get("filters") or {}
+    user = get_current_user()
+    owner_user_id = str(getattr(user, "user_id", "") or "") or None
+    session = _open_session(read_only=False)
     try:
-        transaction_scope = session.query(Transaction).filter(Transaction.tenant_id == tenant_id)
-        transaction_count = transaction_scope.count()
-        transaction_amount_rows = (
-            transaction_scope.with_entities(
-                Transaction.currency,
-                func.coalesce(func.sum(Transaction.trans_amount), 0),
+        preset = (
+            session.query(DiscrepancyFilterPreset)
+            .filter_by(tenant_id=tenant_id, name=name)
+            .one_or_none()
+        )
+        if preset is None:
+            preset = DiscrepancyFilterPreset(
+                id=f"filterpreset_{uuid.uuid4().hex}",
+                tenant_id=tenant_id,
+                owner_user_id=owner_user_id,
+                name=name,
+                filters=filters,
             )
-            .group_by(Transaction.currency)
-            .all()
-        )
-        transaction_status_rows = (
-            transaction_scope.with_entities(Transaction.status, func.count(Transaction.id))
-            .group_by(Transaction.status)
-            .all()
-        )
+            session.add(preset)
+        else:
+            preset.filters = filters
 
-        discrepancy_scope = session.query(Discrepancy).filter(Discrepancy.tenant_id == tenant_id)
-        discrepancy_count = discrepancy_scope.count()
-        open_discrepancies = discrepancy_scope.filter(Discrepancy.resolved.is_(False)).count()
-        resolved_discrepancies = discrepancy_scope.filter(Discrepancy.resolved.is_(True)).count()
-        severity_rows = (
-            discrepancy_scope.with_entities(Discrepancy.severity, func.count(Discrepancy.id))
-            .group_by(Discrepancy.severity)
-            .all()
-        )
-
-        now = datetime.now(timezone.utc)
-        recent_cutoff = now - timedelta(days=30)
-        recent_transactions = transaction_scope.filter(Transaction.created_at >= recent_cutoff).count()
-        recent_discrepancies = discrepancy_scope.filter(Discrepancy.detected_at >= recent_cutoff).count()
-
-        return jsonify({
-            "tenant_id": tenant_id,
-            "generated_at": now.isoformat(),
-            "transactions": {
-                "total": transaction_count,
-                "recent_30_days": recent_transactions,
-                "amount_by_currency": {str(currency): str(amount or 0) for currency, amount in transaction_amount_rows},
-                "by_status": {str(status): count for status, count in transaction_status_rows},
-            },
-            "discrepancies": {
-                "total": discrepancy_count,
-                "open": open_discrepancies,
-                "resolved": resolved_discrepancies,
-                "recent_30_days": recent_discrepancies,
-                "by_severity": {str(severity): count for severity, count in severity_rows},
-            },
-            "data_source": "persisted_tenant_records",
-        }), 200
-    except SQLAlchemyError:
-        logger.exception("Tenant dashboard overview query failed")
-        return jsonify({
-            "error": "dashboard_overview_unavailable",
-            "message": "Dashboard metrics are temporarily unavailable.",
-        }), 503
+        session.commit()
+        return jsonify({"status": "saved", "presets": _incident_filter_presets(session, tenant_id)}), 201
     finally:
         session.close()
 
@@ -3240,12 +5065,9 @@ def bulk_assign_incidents():
         ids = payload.get("ids", [])
         assignee = payload.get("assignee", "").strip()
         note = payload.get("note", "Bulk assigned")
-        current_user = get_current_user()
-        actor = getattr(current_user, "user_id", None) or getattr(current_user, "username", None) or "system"
 
         updated = 0
         skipped_ids = []
-        assigned_ids = []
         for incident_id in ids:
             incident = _tenant_scoped_get(session, Discrepancy, incident_id, tenant_id)
             if not incident:
@@ -3259,18 +5081,7 @@ def bulk_assign_incidents():
                 "message": f"Bulk assigned to {assignee}: {note}",
             })
             updated += 1
-            assigned_ids.append(incident.id)
 
-        if assigned_ids:
-            # One audit record for the whole batch, same convention as
-            # bulk_resolve_discrepancies: a bulk action is one operator
-            # decision, so it reads back as one event listing every id it touched.
-            persist_audit_event(session, ActionAuditRecord(
-                tenant_id=tenant_id or "default",
-                actor=actor,
-                action="bulk_assign_incidents",
-                details={"discrepancy_ids": assigned_ids, "assignee": assignee, "note": note, "skipped_ids": skipped_ids},
-            ))
         session.commit()
         return jsonify({"status": "assigned", "updated": updated, "skipped_ids": skipped_ids}), 200
     finally:

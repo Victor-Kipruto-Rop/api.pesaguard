@@ -3,25 +3,28 @@
 from __future__ import annotations
 
 import csv
-import hashlib
 import io
 import json
+import logging
 import os
+import tempfile
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, Mapping, Optional
 
-from action_audit import ActionAuditRecord, persist_audit_event
 from ingestion import IngestionError, IngestionService
 from models import ImportJob
-from workflow_models import TenantWorkflowRecord
 from partitioning import raw_object_partition
+from sqlalchemy import and_, or_
+from sqlalchemy.exc import SQLAlchemyError
 
 
 SUPPORTED_FORMATS = {"csv", "json", "xlsx", "parquet"}
 MAX_IMPORT_BYTES = int(os.getenv("PESAGUARD_IMPORT_MAX_BYTES", str(50 * 1024 * 1024)))
 MAX_IMPORT_RECORDS = int(os.getenv("PESAGUARD_IMPORT_MAX_RECORDS", "250000"))
+IMPORT_JOB_LEASE_SECONDS = max(60, int(os.getenv("PESAGUARD_IMPORT_JOB_LEASE_SECONDS", "600")))
+logger = logging.getLogger("pesaguard.batch_ingestion")
 
 
 class BatchImportError(ValueError):
@@ -38,18 +41,59 @@ class ObjectStorage:
     def __init__(self, root: Optional[str] = None):
         self.root = Path(root or os.getenv("PESAGUARD_IMPORT_OBJECT_STORAGE", "var/imports"))
 
+    def _path_for(self, object_key: str) -> Path:
+        root = self.root.resolve()
+        destination = (root / object_key).resolve()
+        try:
+            if os.path.commonpath((str(root), str(destination))) != str(root):
+                raise BatchImportError("import object path is outside storage root")
+        except ValueError as exc:
+            raise BatchImportError("import object path is outside storage root") from exc
+        return destination
+
     def put(self, tenant_id: str, job_id: str, filename: str, content: bytes, *, source: str = "unknown", observed_at: Any = None) -> str:
         object_key = f"{raw_object_partition(tenant_id, source, observed_at)}/{job_id}/{filename}"
-        destination = self.root / object_key
+        destination = self._path_for(object_key)
         destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_bytes(content)
+        temporary_path = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".upload-", delete=False) as temporary:
+                temporary_path = Path(temporary.name)
+                temporary.write(content)
+                temporary.flush()
+                os.fsync(temporary.fileno())
+            os.replace(temporary_path, destination)
+        except OSError as exc:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
+            raise BatchImportError("import object could not be stored") from exc
         return object_key
 
     def get(self, object_key: str) -> bytes:
-        path = self.root / object_key
+        path = self._path_for(object_key)
         if not path.is_file():
             raise BatchImportError("import object is not available")
-        return path.read_bytes()
+        try:
+            return path.read_bytes()
+        except OSError as exc:
+            raise BatchImportError("import object could not be read") from exc
+
+    def open(self, object_key: str):
+        """Open one stored object for incremental worker parsing."""
+        path = self._path_for(object_key)
+        if not path.is_file():
+            raise BatchImportError("import object is not available")
+        try:
+            return path.open("rb")
+        except OSError as exc:
+            raise BatchImportError("import object could not be read") from exc
+
+    def delete(self, object_key: str) -> None:
+        path = self._path_for(object_key)
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            logger.exception("Failed to clean up uncommitted import object")
 
 
 def _format_for(filename: str) -> str:
@@ -66,19 +110,35 @@ def _safe_filename(filename: str) -> str:
     return name
 
 
-def _records_from_bytes(filename: str, content: bytes) -> Iterator[Mapping[str, Any]]:
+def _preview_value(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False, default=str)[:200]
+    return str(value)[:200]
+
+
+def _records_from_stream(filename: str, stream) -> Iterator[Mapping[str, Any]]:
     file_format = _format_for(filename)
     if file_format == "csv":
-        reader = csv.DictReader(io.StringIO(content.decode("utf-8-sig")))
-        if not reader.fieldnames:
-            raise BatchImportError("CSV file must contain a header row")
-        yield from reader
+        text_stream = io.TextIOWrapper(stream, encoding="utf-8-sig", newline="")
+        try:
+            reader = csv.DictReader(text_stream)
+            if not reader.fieldnames:
+                raise BatchImportError("CSV file must contain a header row")
+            yield from reader
+        except UnicodeDecodeError as exc:
+            raise BatchImportError("CSV file must be UTF-8 encoded") from exc
+        finally:
+            text_stream.detach()
         return
     if file_format == "json":
         try:
-            document = json.loads(content.decode("utf-8"))
+            document = json.loads(stream.read(MAX_IMPORT_BYTES + 1).decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise BatchImportError("JSON file is invalid") from exc
+        if stream.tell() > MAX_IMPORT_BYTES:
+            raise BatchImportError("JSON file exceeds the size limit")
         records = document.get("records") if isinstance(document, dict) else document
         if not isinstance(records, list):
             raise BatchImportError("JSON file must contain an array or a records array")
@@ -92,7 +152,7 @@ def _records_from_bytes(filename: str, content: bytes) -> Iterator[Mapping[str, 
             from openpyxl import load_workbook
         except ImportError as exc:
             raise BatchImportError("XLSX imports require the openpyxl package") from exc
-        workbook = load_workbook(io.BytesIO(content), read_only=True, data_only=True)
+        workbook = load_workbook(stream, read_only=True, data_only=True)
         try:
             sheet = workbook.active
             rows = sheet.iter_rows(values_only=True)
@@ -108,78 +168,15 @@ def _records_from_bytes(filename: str, content: bytes) -> Iterator[Mapping[str, 
         import pyarrow.parquet as parquet
     except ImportError as exc:
         raise BatchImportError("Parquet imports require the pyarrow package") from exc
-    table = parquet.read_table(io.BytesIO(content))
-    yield from table.to_pylist()
+    parquet_file = parquet.ParquetFile(stream)
+    for batch in parquet_file.iter_batches(batch_size=1000):
+        yield from batch.to_pylist()
 
 
-
-def _persist_import_quality_findings(
-    session: Any,
-    job: ImportJob,
-    failure_counts: Mapping[str, int],
-    sample_records: Mapping[str, list[int]],
-) -> None:
-    """Persist aggregated, retry-safe import validation findings without row payloads."""
-    for code, count in failure_counts.items():
-        if count <= 0:
-            continue
-        digest = hashlib.sha256(f"{job.tenant_id}:{job.id}:{code}".encode("utf-8")).hexdigest()[:32]
-        finding_id = f"dq_{digest}"
-        record = session.get(TenantWorkflowRecord, finding_id)
-        now = datetime.now(timezone.utc)
-        previous_payload = dict(record.payload or {}) if record is not None else {}
-        previous_samples = previous_payload.get("sample_record_numbers", [])
-        payload = {
-            "source": "batch_import",
-            "finding_code": code,
-            "import_id": job.id,
-            "source_name": job.source,
-            "failed_record_count": max(int(previous_payload.get("failed_record_count", 0)), int(count)),
-            "sample_record_numbers": sorted(set(
-                [int(value) for value in previous_samples if isinstance(value, int)]
-                + [int(value) for value in sample_records.get(code, []) if isinstance(value, int)]
-            ))[:10],
-            "severity": "warning" if code != "IMPORT_FILE_PROCESSING_FAILED" else "high",
-        }
-        is_new = record is None
-        if is_new:
-            record = TenantWorkflowRecord(
-                id=finding_id,
-                tenant_id=job.tenant_id,
-                domain="data_quality_finding",
-                status="open",
-                title=("Import quality: " + code.replace("_", " ").lower())[:200],
-                description="Aggregated import validation finding. Inspect the import job's bounded error summary for operator context.",
-                payload=payload,
-                created_by="batch_import_worker",
-                updated_by="batch_import_worker",
-            )
-            session.add(record)
-            session.flush()
-        else:
-            record.payload = payload
-            record.updated_by = "batch_import_worker"
-            record.updated_at = now
-            record.version += 1
-        audit = ActionAuditRecord(
-            tenant_id=job.tenant_id,
-            actor="batch_import_worker",
-            actor_id="batch_import_worker",
-            actor_type="system",
-            action="configuration.created" if is_new else "configuration.updated",
-            category="operations",
-            outcome="success",
-            resource_type="data_quality_finding",
-            resource_id=finding_id,
-            idempotency_key=f"import-quality:{finding_id}:{record.version}",
-            details={
-                "source": "batch_import",
-                "import_id": job.id,
-                "finding_code": code,
-                "failed_record_count": int(count),
-            },
-        )
-        persist_audit_event(session, audit, event_type="workflow.data_quality_finding")
+def _records_from_bytes(filename: str, content: bytes) -> Iterator[Mapping[str, Any]]:
+    if len(content) > MAX_IMPORT_BYTES:
+        raise BatchImportError("import file exceeds the size limit")
+    yield from _records_from_stream(filename, io.BytesIO(content))
 
 
 class BatchImportService:
@@ -188,6 +185,45 @@ class BatchImportService:
     def __init__(self, ingestion_service: IngestionService, storage: Optional[ObjectStorage] = None):
         self.ingestion_service = ingestion_service
         self.storage = storage or ObjectStorage()
+
+    def preview(self, *, source: str, filename: str, content: bytes) -> Dict[str, Any]:
+        safe_name = _safe_filename(filename)
+        _format_for(safe_name)
+        if not content or len(content) > MAX_IMPORT_BYTES:
+            raise BatchImportError("import file is empty or exceeds the size limit")
+        provider = str(source or "").strip().lower()
+        if provider not in self.ingestion_service.adapters:
+            raise BatchImportError(f"unsupported import source: {source}")
+
+        records = _records_from_bytes(safe_name, content)
+        sample: list[Mapping[str, Any]] = []
+        try:
+            for _ in range(5):
+                record = next(records, None)
+                if record is None:
+                    break
+                sample.append(record)
+        finally:
+            close_records = getattr(records, "close", None)
+            if callable(close_records):
+                close_records()
+        if not sample:
+            raise BatchImportError("import file must contain at least one data record")
+
+        source_headers = list(sample[0])[:50]
+        headers = [str(header)[:128] for header in source_headers]
+        if not headers:
+            raise BatchImportError("import preview requires at least one field")
+        return {
+            "headers": headers,
+            "rows": [
+                {
+                    header: _preview_value(record.get(source_header))
+                    for source_header, header in zip(source_headers, headers)
+                }
+                for record in sample
+            ],
+        }
 
     def submit(
         self,
@@ -220,7 +256,13 @@ class BatchImportService:
             status="queued",
         )
         session.add(job)
-        session.commit()
+        try:
+            session.commit()
+        except SQLAlchemyError:
+            session.rollback()
+            self.storage.delete(object_key)
+            logger.exception("Failed to persist import job metadata")
+            raise
         return job
 
     def process(self, session: Any, import_id: str, *, tenant_id: Optional[str] = None) -> ImportJob:
@@ -232,50 +274,88 @@ class BatchImportService:
             raise BatchImportError("import job not found")
         if job.status == "completed":
             return job
-        job.status = "running"
-        job.started_at = datetime.now(timezone.utc)
+
+        now = datetime.now(timezone.utc)
+        claim_filter = query.filter(
+            or_(
+                ImportJob.status.in_(("queued", "failed")),
+                and_(
+                    ImportJob.status == "running",
+                    or_(ImportJob.lease_expires_at.is_(None), ImportJob.lease_expires_at <= now),
+                ),
+            )
+        )
+        claimed = claim_filter.update(
+            {
+                ImportJob.status: "running",
+                ImportJob.attempts: ImportJob.attempts + 1,
+                ImportJob.records_received: 0,
+                ImportJob.records_valid: 0,
+                ImportJob.records_failed: 0,
+                ImportJob.error_summary: [],
+                ImportJob.started_at: now,
+                ImportJob.completed_at: None,
+                ImportJob.lease_expires_at: now + timedelta(seconds=IMPORT_JOB_LEASE_SECONDS),
+            },
+            synchronize_session=False,
+        )
         session.commit()
-        errors = list(job.error_summary or [])
-        failure_counts: Dict[str, int] = {}
-        sample_records: Dict[str, list[int]] = {}
-
-        def record_failure(code: str) -> None:
-            failure_counts[code] = failure_counts.get(code, 0) + 1
-            samples = sample_records.setdefault(code, [])
-            if len(samples) < 10:
-                samples.append(max(1, int(job.records_received)))
-
+        if claimed != 1:
+            current = query.first()
+            if current is None:
+                raise BatchImportError("import job not found")
+            if current.status == "completed":
+                return current
+            if current.status == "running":
+                raise BatchImportError("import job is already running")
+            raise BatchImportError(f"import job cannot be processed from status {current.status}")
+        session.expire_all()
+        job = query.first()
+        if job is None:
+            raise BatchImportError("import job not found")
+        errors = []
         try:
-            records = _records_from_bytes(job.filename, self.storage.get(job.object_key))
-            for record in records:
-                if job.records_received >= MAX_IMPORT_RECORDS:
-                    raise BatchImportError("import exceeds the maximum record limit")
-                job.records_received += 1
-                try:
-                    result = self.ingestion_service.ingest(job.source, record, tenant_id=job.tenant_id)
-                    if result.result.value in {"stored", "duplicate"}:
-                        job.records_valid += 1
-                    else:
+            with self.storage.open(job.object_key) as object_stream:
+                records = _records_from_stream(job.filename, object_stream)
+                for record in records:
+                    if job.records_received >= MAX_IMPORT_RECORDS:
+                        raise BatchImportError("import exceeds the maximum record limit")
+                    job.records_received += 1
+                    try:
+                        result = self.ingestion_service.ingest(job.source, record, tenant_id=job.tenant_id)
+                        if result.result.value in {"stored", "duplicate"}:
+                            job.records_valid += 1
+                        else:
+                            job.records_failed += 1
+                            if len(errors) < 20:
+                                error = (
+                                    "record quarantined by data-quality gate"
+                                    if result.result.value == "quarantined"
+                                    else "transaction persistence failed"
+                                )
+                                errors.append({"record": job.records_received, "error": error})
+                    except (IngestionError, ValueError, TypeError) as exc:
                         job.records_failed += 1
-                        record_failure("IMPORT_PERSISTENCE_FAILED")
                         if len(errors) < 20:
-                            errors.append({"record": job.records_received, "error": "transaction persistence failed"})
-                except (IngestionError, ValueError, TypeError) as exc:
-                    job.records_failed += 1
-                    record_failure("IMPORT_RECORD_INVALID")
-                    if len(errors) < 20:
-                        errors.append({"record": job.records_received, "error": str(exc)[:500]})
-                if job.records_received % 100 == 0:
-                    session.commit()
+                            errors.append({"record": job.records_received, "error": str(exc)[:500]})
+                    if job.records_received % 100 == 0:
+                        job.lease_expires_at = datetime.now(timezone.utc) + timedelta(seconds=IMPORT_JOB_LEASE_SECONDS)
+                        session.commit()
             job.status = "completed" if job.records_failed == 0 else "failed"
+            job.lease_expires_at = None
         except Exception as exc:
+            logger.exception("Import job %s failed", import_id)
+            session.rollback()
+            job = query.first()
+            if job is None:
+                raise BatchImportError("import job disappeared while processing") from exc
             job.status = "failed"
-            record_failure("IMPORT_FILE_PROCESSING_FAILED")
+            job.lease_expires_at = None
+            errors = list(job.error_summary or [])
             if len(errors) < 20:
                 errors.append({"record": job.records_received, "error": str(exc)[:500]})
         job.error_summary = errors
         job.completed_at = datetime.now(timezone.utc)
-        _persist_import_quality_findings(session, job, failure_counts, sample_records)
         session.commit()
         return job
 

@@ -13,9 +13,11 @@ def smtp_setup(monkeypatch):
         "EMAIL_HOST", "EMAIL_PORT", "EMAIL_USERNAME", "EMAIL_PASSWORD", "EMAIL_FROM",
         "EMAIL_USE_TLS", "EMAIL_USE_SSL", "SMTP_SERVER", "SMTP_PORT", "SMTP_FROM_EMAIL",
         "SMTP_HOST", "SMTP_USERNAME", "SMTP_PASSWORD", "SMTP_USE_TLS", "SMTP_USE_SSL", "SMTP_FROM_NAME",
+        "PESAGUARD_ALLOW_LOCAL_MAILPIT", "PESAGUARD_ENVIRONMENT", "PESAGUARD_ENV", "ENVIRONMENT", "FLASK_ENV",
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+    monkeypatch.setenv("PESAGUARD_EMAIL_PROVIDER", "smtp")
     monkeypatch.setenv("EMAIL_HOST", "smtp.example.test")
     monkeypatch.setenv("EMAIL_FROM", "sender@example.test")
     smtp = MagicMock()
@@ -105,6 +107,116 @@ def test_invalid_delivery_configuration_does_not_connect(monkeypatch, smtp_setup
     secure.assert_not_called()
 
 
+def test_explicit_development_mailpit_uses_plaintext_only_on_loopback(monkeypatch, smtp_setup):
+    create, smtp, secure = smtp_setup
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "development")
+    monkeypatch.setenv("PESAGUARD_ALLOW_LOCAL_MAILPIT", "true")
+    monkeypatch.setenv("SMTP_HOST", "127.0.0.1")
+    monkeypatch.setenv("SMTP_PORT", "1025")
+    monkeypatch.setenv("SMTP_FROM_EMAIL", "developer@example.test")
+    monkeypatch.setenv("SMTP_USE_TLS", "false")
+    monkeypatch.setenv("SMTP_USE_SSL", "false")
+
+    service = create()
+
+    assert service.configuration_error() is None
+    assert send(service) == (True, None)
+    smtp.assert_called_once_with("127.0.0.1", 1025, timeout=10)
+    smtp.return_value.starttls.assert_not_called()
+    smtp.return_value.login.assert_not_called()
+    secure.assert_not_called()
+
+
+def test_explicit_development_mailpit_allows_the_host_published_compose_port(monkeypatch, smtp_setup):
+    create, smtp, secure = smtp_setup
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "development")
+    monkeypatch.setenv("PESAGUARD_ALLOW_LOCAL_MAILPIT", "true")
+    monkeypatch.setenv("SMTP_HOST", "127.0.0.1")
+    monkeypatch.setenv("SMTP_PORT", "11025")
+    monkeypatch.setenv("SMTP_FROM_EMAIL", "developer@example.test")
+    monkeypatch.setenv("SMTP_USE_TLS", "false")
+    monkeypatch.setenv("SMTP_USE_SSL", "false")
+
+    service = create()
+
+    assert service.configuration_error() is None
+    assert send(service) == (True, None)
+    smtp.assert_called_once_with("127.0.0.1", 11025, timeout=10)
+    smtp.return_value.starttls.assert_not_called()
+    smtp.return_value.login.assert_not_called()
+    secure.assert_not_called()
+
+
+def test_explicit_development_mailpit_allows_compose_service_name(monkeypatch, smtp_setup):
+    create, smtp, secure = smtp_setup
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "development")
+    monkeypatch.setenv("PESAGUARD_ALLOW_LOCAL_MAILPIT", "true")
+    monkeypatch.setenv("SMTP_HOST", "mailpit")
+    monkeypatch.setenv("SMTP_PORT", "1025")
+    monkeypatch.setenv("SMTP_FROM_EMAIL", "developer@example.test")
+    monkeypatch.setenv("SMTP_USE_TLS", "false")
+    monkeypatch.setenv("SMTP_USE_SSL", "false")
+
+    service = create()
+
+    assert service.configuration_error() is None
+    assert send(service) == (True, None)
+    smtp.assert_called_once_with("mailpit", 1025, timeout=10)
+    smtp.return_value.starttls.assert_not_called()
+    smtp.return_value.login.assert_not_called()
+    secure.assert_not_called()
+
+
+def test_compose_mailpit_plaintext_requires_explicit_opt_in(monkeypatch, smtp_setup):
+    create, smtp, secure = smtp_setup
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "development")
+    monkeypatch.setenv("SMTP_HOST", "mailpit")
+    monkeypatch.setenv("SMTP_PORT", "1025")
+    monkeypatch.setenv("SMTP_FROM_EMAIL", "developer@example.test")
+    monkeypatch.setenv("SMTP_USE_TLS", "false")
+    monkeypatch.setenv("SMTP_USE_SSL", "false")
+
+    service = create()
+
+    assert service.configuration_error() == "SMTP delivery requires TLS"
+    assert send(service) == (False, "SMTP delivery requires TLS")
+    smtp.assert_not_called()
+    secure.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("environment", "host", "port", "username", "password"),
+    [
+        ("production", "127.0.0.1", "1025", "", ""),
+        ("production", "127.0.0.1", "11025", "", ""),
+        ("production", "mailpit", "1025", "", ""),
+        ("development", "smtp.example.test", "1025", "", ""),
+        ("development", "127.0.0.1", "2525", "", ""),
+        ("development", "mailpit", "11025", "", ""),
+        ("development", "127.0.0.1", "1025", "user", "password"),
+    ],
+)
+def test_local_mailpit_opt_in_never_allows_untrusted_plaintext_smtp(
+    monkeypatch, smtp_setup, environment, host, port, username, password,
+):
+    create, smtp, secure = smtp_setup
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", environment)
+    monkeypatch.setenv("PESAGUARD_ALLOW_LOCAL_MAILPIT", "true")
+    monkeypatch.setenv("SMTP_HOST", host)
+    monkeypatch.setenv("SMTP_PORT", port)
+    monkeypatch.setenv("SMTP_USERNAME", username)
+    monkeypatch.setenv("SMTP_PASSWORD", password)
+    monkeypatch.setenv("SMTP_USE_TLS", "false")
+    monkeypatch.setenv("SMTP_USE_SSL", "false")
+
+    service = create()
+
+    assert service.configuration_error() == "SMTP delivery requires TLS"
+    assert send(service) == (False, "SMTP delivery requires TLS")
+    smtp.assert_not_called()
+    secure.assert_not_called()
+
+
 @pytest.mark.parametrize("settings", [
     {"EMAIL_PORT": "invalid"}, {"EMAIL_PORT": "0"}, {"EMAIL_PORT": "65536"},
     {"EMAIL_USE_TLS": "maybe"}, {"EMAIL_USE_TLS": "true", "EMAIL_USE_SSL": "true"},
@@ -176,4 +288,3 @@ def test_connection_failure_diagnostics_are_safe(smtp_setup, caplog):
     assert "phase=connection" in caplog.text
     assert "error_type=TimeoutError" in caplog.text
     assert "private-provider-detail" not in caplog.text
-

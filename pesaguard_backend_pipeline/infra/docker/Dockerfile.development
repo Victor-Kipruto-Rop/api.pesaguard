@@ -1,0 +1,28 @@
+FROM python:3.12-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONPATH=/app:/app/pesaguard_backend_pipeline
+
+WORKDIR /app
+
+COPY requirements_3.txt ./requirements_3.txt
+RUN pip install --no-cache-dir -r requirements_3.txt
+RUN pip install --no-cache-dir alembic==1.14.1
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends tesseract-ocr \
+    && rm -rf /var/lib/apt/lists/*
+COPY . /app/pesaguard_backend_pipeline
+
+RUN python -c "from pathlib import Path; p=Path('/app/pesaguard_backend_pipeline/worker_entrypoint.sh'); p.write_bytes(p.read_bytes().replace(bytes([13, 10]), bytes([10])))" \
+    && sh -n /app/pesaguard_backend_pipeline/worker_entrypoint.sh \
+    && mkdir -p /tmp/pesaguard-prometheus \
+    && chmod 1777 /tmp/pesaguard-prometheus \
+    && useradd --create-home --shell /usr/sbin/nologin appuser \
+    && chown -R appuser:appuser /app /tmp/pesaguard-prometheus
+
+USER appuser
+EXPOSE 5000 5001
+
+CMD ["uvicorn", "pesaguard_backend_pipeline.fastapi_app:app", "--host", "0.0.0.0", "--port", "5001"]

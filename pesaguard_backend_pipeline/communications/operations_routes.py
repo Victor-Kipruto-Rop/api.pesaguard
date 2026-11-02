@@ -12,8 +12,8 @@ from datetime import datetime, timedelta, timezone
 from flask import Blueprint, jsonify, request
 
 from .cost import cost_by_channel, cost_summary, wallet_health
-from .core.state_machine import InvalidNotificationTransition
 from .flags import snapshot as flags_snapshot
+from .core.state_machine import InvalidNotificationTransition
 from .incidents import InvalidIncidentTransition, incident_payload, transition_incident
 from .models import (
     CommunicationAttempt,
@@ -108,7 +108,7 @@ def create_operations_blueprint(session_factory, require_auth_fn, current_user_f
             session.close()
 
     @blueprint.post("/saved-filters")
-    @require_auth_fn("read:communications")
+    @require_auth_fn("manage:communications")
     def create_saved_filter_route():
         payload = request.get_json(silent=True) or {}
         name = str(payload.get("name") or "").strip()
@@ -130,7 +130,7 @@ def create_operations_blueprint(session_factory, require_auth_fn, current_user_f
             session.close()
 
     @blueprint.delete("/saved-filters/<filter_id>")
-    @require_auth_fn("read:communications")
+    @require_auth_fn("manage:communications")
     def delete_saved_filter_route(filter_id: str):
         session = session_factory()
         try:

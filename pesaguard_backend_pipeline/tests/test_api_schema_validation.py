@@ -17,9 +17,35 @@ def test_transaction_request_schema_accepts_valid_payload():
     validate_transaction_create(_request())
 
 
+def test_transaction_request_accepts_every_supported_provider_identifier():
+    for provider in (
+        "mpesa",
+        "safaricom",
+        "safaricom-api",
+        "airtel-money",
+        "bank",
+        "pos",
+        "visa",
+        "mastercard",
+        "equity",
+        "kcb",
+        "absa",
+    ):
+        payload = _request()
+        payload["provider"] = provider
+        validate_transaction_create(payload)
+
+
+def test_supported_transaction_providers_have_registered_connectors():
+    from connectors.registry import connector_factories
+    from financial_sources import SUPPORTED_TRANSACTION_PROVIDER_IDS
+
+    assert set(SUPPORTED_TRANSACTION_PROVIDER_IDS).issubset(connector_factories(object()))
+
+
 def test_transaction_request_schema_rejects_bad_currency_and_body():
     invalid = _request()
-    invalid["Currency"] = "kes"
+    invalid["Currency"] = "XYZ"
     try:
         validate_transaction_create(invalid)
     except ApiContractError as exc:
@@ -37,6 +63,7 @@ def test_transaction_request_schema_rejects_bad_currency_and_body():
 
 def test_transaction_response_schema_is_checked():
     validate_transaction_response({"status": "accepted", "duplicate": False, "idempotency_key": "key-1"})
+    validate_transaction_response({"status": "quarantined", "idempotency_key": "key-2"})
 
 
 def test_transaction_request_rejects_nonpositive_and_subcent_amounts():

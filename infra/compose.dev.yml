@@ -1,0 +1,147 @@
+name: pesaguard-api-dev
+
+x-backend-environment: &backend-environment
+  PESAGUARD_ENVIRONMENT: development
+  ENVIRONMENT: development
+  DATABASE_URL: ${DATABASE_URL_APP_DOCKER:?Set DATABASE_URL_APP_DOCKER in .env}
+  PESAGUARD_TENANT_REGISTRY_DATABASE_URL: ${PESAGUARD_TENANT_REGISTRY_DATABASE_URL_DOCKER:?Set the tenant registry URL in .env}
+  PESAGUARD_APPLICATION_DB_ROLE: pesaguard_app
+  PESAGUARD_TENANT_REGISTRY_DB_ROLE: pesaguard_registry
+  PESAGUARD_API_KEY_LOOKUP_DB_ROLE: pesaguard_api_key_lookup
+  REDIS_URL: redis://redis:6379/0
+  KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+  JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Set JWT_SECRET_KEY in .env}
+  PESAGUARD_API_AUTH_REQUIRED: "1"
+  PESAGUARD_BASE_URL: ${PESAGUARD_BASE_URL:-http://127.0.0.1:5001}
+  PESAGUARD_APP_BASE_URL: ${PESAGUARD_APP_BASE_URL:-http://127.0.0.1:5174}
+  PESAGUARD_ALLOWED_ORIGINS: ${PESAGUARD_ALLOWED_ORIGINS:-http://localhost:5174,http://127.0.0.1:5174}
+  PESAGUARD_CORS_ALLOWED_ORIGINS: ${PESAGUARD_CORS_ALLOWED_ORIGINS:-http://localhost:5174,http://127.0.0.1:5174}
+  SENTRY_DSN: ""
+  SENTRY_ENVIRONMENT: development
+
+x-r2-environment: &r2-environment
+  R2_ACCOUNT_ID: ${R2_ACCOUNT_ID:-}
+  R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID:-}
+  R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY:-}
+  R2_BUCKET_NAME: ${R2_BUCKET_NAME:-}
+  R2_OBJECT_PREFIX: ${R2_OBJECT_PREFIX:-}
+  R2_ENDPOINT: ${R2_ENDPOINT:-}
+  R2_BUCKET_LOCK_CONFIGURED: ${R2_BUCKET_LOCK_CONFIGURED:-false}
+
+services:
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB in .env}
+      PESAGUARD_LOCAL_APP_PASSWORD: ${PESAGUARD_LOCAL_APP_PASSWORD:?Set PESAGUARD_LOCAL_APP_PASSWORD in .env}
+      PESAGUARD_LOCAL_REGISTRY_PASSWORD: ${PESAGUARD_LOCAL_REGISTRY_PASSWORD:?Set PESAGUARD_LOCAL_REGISTRY_PASSWORD in .env}
+    ports:
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-15435}:5432"
+    volumes:
+      - pesaguard_api_postgres_data:/var/lib/postgresql/data
+      - ./postgres/init/01-development-roles.sh:/docker-entrypoint-initdb.d/01-development-roles.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  redis:
+    image: redis:7
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "127.0.0.1:${REDIS_HOST_PORT:-16380}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redpanda:
+    image: docker.redpanda.com/redpandadata/redpanda:v25.2.2
+    restart: unless-stopped
+    command:
+      - redpanda
+      - start
+      - --overprovisioned
+      - --smp=1
+      - --memory=1G
+      - --reserve-memory=0M
+      - --node-id=0
+      - --check=false
+      - --kafka-addr=PLAINTEXT://0.0.0.0:9092
+      - --advertise-kafka-addr=PLAINTEXT://redpanda:9092
+    ports:
+      - "127.0.0.1:${REDPANDA_HOST_PORT:-19092}:9092"
+    healthcheck:
+      test: ["CMD", "rpk", "cluster", "health", "--exit-when-healthy"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  dashboard_api:
+    image: pesaguard-api-backend:dev
+    build:
+      context: ../pesaguard_backend_pipeline
+      dockerfile: infra/docker/Dockerfile.development
+    command: ["uvicorn", "pesaguard_backend_pipeline.fastapi_app:app", "--host", "0.0.0.0", "--port", "5001"]
+    restart: unless-stopped
+    environment:
+      <<: [*backend-environment, *r2-environment]
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      MICROSOFT_CLIENT_ID: ${MICROSOFT_CLIENT_ID:-}
+      MICROSOFT_CLIENT_SECRET: ${MICROSOFT_CLIENT_SECRET:-}
+    ports:
+      - "127.0.0.1:${PESAGUARD_API_HOST_PORT:-5001}:5001"
+    depends_on:
+      db_migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5001/live', timeout=4).read()"]
+      interval: 10s
+      timeout: 5s
+      start_period: 45s
+      retries: 6
+
+  rq_worker:
+    image: pesaguard-api-backend:dev
+    command: ["/bin/sh", "pesaguard_backend_pipeline/worker_entrypoint.sh"]
+    restart: unless-stopped
+    environment:
+      <<: [*backend-environment, *r2-environment]
+      RQ_QUEUE_NAME: ${RQ_QUEUE_NAME:-transaction_events}
+    depends_on:
+      db_migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+
+  db_migrate:
+    image: pesaguard-api-backend:dev
+    command:
+      - alembic
+      - -c
+      - /app/pesaguard_backend_pipeline/alembic.ini
+      - upgrade
+      - head
+    restart: "no"
+    environment:
+      <<: *backend-environment
+      DATABASE_URL: ${DATABASE_URL_DOCKER:?Set DATABASE_URL_DOCKER in .env}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  pesaguard_api_postgres_data:

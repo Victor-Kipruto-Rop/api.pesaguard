@@ -73,7 +73,7 @@ def test_account_notice_and_generic_email_use_branded_shell(monkeypatch):
     service = _service()
     sent = {}
 
-    def capture(recipient, subject, html_content, text_content=None):
+    def capture(recipient, subject, html_content, text_content=None, **_kwargs):
         sent.update(
             recipient=recipient,
             subject=subject,

@@ -12,7 +12,8 @@ from environment import required_env
 
 import json
 import hashlib
-from decimal import Decimal, InvalidOperation
+import base64
+from decimal import Decimal
 import logging
 import os
 import signal
@@ -20,7 +21,7 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional, Set
 
 from sqlalchemy import create_engine
@@ -38,32 +39,94 @@ from action_audit import ActionAuditRecord, persist_audit_event
 from anomaly_rules import check_for_anomalies
 from base_connector import ConnectorRegistry
 from event_store import EventStore, ProcessResult, provider_account_id
-from fraud_risk_engine import assess_transaction, persist_assessment
+from fraud_risk_engine import persist_assessment
+from fraud_velocity import assess_transaction_with_distributed_velocity
 from logging_utils import configure_logging
-from models import Base, Discrepancy, ProcessedTransaction, ReconciliationMatch, ReconciliationOutbox, Transaction
-from workflow_models import TenantWorkflowRecord
-from reconciliation_engine import ReconciliationEngine, evaluate_smart_reconciliation_shadow
+from reconciliation_configuration import (
+    fetch_source_transactions,
+    filter_transactions_by_stream,
+    transaction_record,
+    transaction_stream,
+    unprotect_reconciliation_configuration,
+)
+from models import (
+    Base,
+    Discrepancy,
+    ProcessedTransaction,
+    Organization,
+    ReconciliationConfiguration,
+    ReconciliationMatch,
+    ReconciliationOutbox,
+    Transaction,
+    TransactionEvent,
+)
+from reconciliation_engine import ReconciliationEngine
+from redis_service import RedisService
 from tenant_settings import TenantSettingsStore
 from communications.events import discrepancy_notification_event
 from background_tasks import enqueue_notification_event
-from lifecycle import transition_reconciliation
-try:
-    from .reversal_lifecycle_integration import assess_persisted_reversal, is_reversal_event
-except ImportError:  # pragma: no cover - top-level service execution
-    from reversal_lifecycle_integration import assess_persisted_reversal, is_reversal_event
+from lifecycle import (
+    reconciliation_decision_for_status,
+    transition_reconciliation,
+    transition_reconciliation_decision,
+)
+from service_registry import SERVICE_IDS
+from topics import (
+    TOPIC_RECONCILIATION_DEAD_LETTER,
+    TOPIC_RECONCILIATION_SUSPENSE,
+)
 
 configure_logging()
 logger = logging.getLogger("pesaguard.reconciliation")
+
+from tenant_context import tenant_scope, tenant_scoped_argument
 
 # Kafka & Service Settings
 KAFKA_BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
 TOPIC_RAW = os.getenv("KAFKA_TOPIC_TRANSACTIONS", "pesaguard.transactions.raw")
 TOPIC_MATCHED = os.getenv("KAFKA_TOPIC_MATCHED", "pesaguard.reconciliation.completed")
 TOPIC_DISCREPANCIES = os.getenv("KAFKA_TOPIC_DISCREPANCIES", "pesaguard.reconciliation.exceptions")
-DEFAULT_TENANT_ID = os.getenv("TENANT_ID", "default")
+UNATTRIBUTED_TENANT_ID = os.getenv("PESAGUARD_UNATTRIBUTED_TENANT_ID", "pesaguard-unattributed")
 WINDOW_MINUTES = int(os.getenv("RECONCILIATION_WINDOW_MINUTES", "15"))
 BATCH_SIZE = max(1, int(os.getenv("PESAGUARD_RECONCILIATION_BATCH_SIZE", "100")))
 MAX_TENANT_IN_FLIGHT = max(1, int(os.getenv("PESAGUARD_MAX_TENANT_IN_FLIGHT", "4")))
+DEAD_LETTER_RETRY_SECONDS = 5.0
+
+# Liveness heartbeat for the Docker healthcheck (PesaGuard Rule #40). The
+# reconciler is a Kafka consumer with no HTTP port, so the loop touches this
+# file each iteration and Compose fails the container when it goes stale (e.g.
+# broker wedge, deadlock). Path is env-overridable for tests; heartbeat I/O
+# failures are swallowed so monitoring can never break reconciliation (Rule #57).
+HEARTBEAT_FILE = os.getenv(
+    "PESAGUARD_RECONCILIATION_HEARTBEAT_FILE",
+    "/tmp/pesaguard-reconciliation.heartbeat",
+)
+HEARTBEAT_STALE_SECONDS = max(1, int(os.getenv("PESAGUARD_RECONCILIATION_HEARTBEAT_STALE_SECONDS", "120")))
+HEARTBEAT_REDIS_KEY = "pesaguard:health:reconciliation"
+_heartbeat_redis_service: RedisService | None = None
+
+
+def _touch_heartbeat() -> None:
+    """Record loop liveness; never raise (observability must not break work)."""
+    global _heartbeat_redis_service
+    try:
+        with open(HEARTBEAT_FILE, "a", encoding="utf-8"):
+            os.utime(HEARTBEAT_FILE, None)
+    except OSError:
+        logger.debug("Reconciliation heartbeat touch failed", exc_info=True)
+    try:
+        if _heartbeat_redis_service is None:
+            _heartbeat_redis_service = RedisService(
+                socket_connect_timeout=2,
+                socket_timeout=2,
+            )
+        _heartbeat_redis_service.client().set(
+            HEARTBEAT_REDIS_KEY,
+            str(time.time()),
+            ex=HEARTBEAT_STALE_SECONDS,
+        )
+    except Exception:
+        logger.warning("Reconciliation Redis heartbeat update failed", exc_info=True)
 
 DB_URL = required_env("DATABASE_URL")
 
@@ -81,6 +144,11 @@ settings_store = TenantSettingsStore()
 reconciliation_engine = ReconciliationEngine(window_seconds=WINDOW_MINUTES * 60)
 
 _RUNNING = True
+_PAUSED_PARTITIONS: Dict[Any, float] = {}
+
+
+class _MessageRetryRequired(RuntimeError):
+    """A durable outcome or Kafka offset commit must be retried before progress."""
 
 
 class TenantConcurrencyLimiter:
@@ -121,67 +189,96 @@ def dispatch_discrepancy_alert(evaluation: Dict[str, Any], tenant_id: Optional[s
     if evaluation.get("status") not in {"needs_review", "missing_payment"} and not evaluation.get("anomalies"):
         return {"status": "skipped", "trans_id": evaluation.get("trans_id")}
 
-    tid = tenant_id or evaluation.get("tenant_id") or DEFAULT_TENANT_ID
-    return enqueue_notification_event(discrepancy_notification_event(evaluation, str(tid)))
+    tenant_id = tenant_id or evaluation.get("tenant_id")
+    if not isinstance(tenant_id, str) or not tenant_id.strip():
+        raise ValueError("discrepancy notification requires a tenant_id")
+    with tenant_scope(tenant_id.strip()):
+        return enqueue_notification_event(
+            discrepancy_notification_event(evaluation, tenant_id.strip())
+        )
 
 
-def _persist_transaction_quality_findings(session, evaluation: Dict[str, Any], tenant_id: str, trans_id: str, provider_id: str) -> int:
-    """Persist deterministic, tenant-scoped quality review findings in the reconciliation transaction.
+def _selected_services_from_session(session: Any, tenant_id: str) -> Set[str]:
+    organizations = session.query(Organization.settings).filter_by(
+        tenant_id=tenant_id,
+        status="active",
+    ).limit(2).all()
+    if len(organizations) != 1:
+        if len(organizations) > 1:
+            logger.error(
+                "Automated transaction services are disabled because tenant configuration is ambiguous",
+                extra={"tenant_id": tenant_id},
+            )
+        return set()
 
-    Only finding codes and bounded classification metadata are stored here; raw callback
-    payloads, phone numbers, and arbitrary validator messages are deliberately excluded.
-    A deterministic ID makes retries idempotent for a tenant/transaction/finding code.
-    """
-    evidence = evaluation.get("evidence") if isinstance(evaluation.get("evidence"), dict) else {}
-    findings = evidence.get("transaction_quality_findings") or evaluation.get("transaction_quality_findings") or []
-    if not isinstance(findings, list):
-        return 0
-
-    created = 0
-    seen_ids = set()
-    for finding in findings:
-        if not isinstance(finding, dict):
-            continue
-        code_value = finding.get("code") or finding.get("finding_code") or finding.get("reason_code")
-        code = str(code_value or "").strip()[:100]
-        if not code:
-            continue
-        digest = hashlib.sha256(f"{tenant_id}:{provider_id}:{trans_id}:{code}".encode("utf-8")).hexdigest()[:32]
-        finding_id = f"dq_{digest}"
-        if finding_id in seen_ids or session.get(TenantWorkflowRecord, finding_id) is not None:
-            continue
-        seen_ids.add(finding_id)
-        severity_value = str(finding.get("severity") or "warning").strip().lower()
-        severity = severity_value if severity_value in {"low", "medium", "high", "critical"} else "warning"
-        session.add(TenantWorkflowRecord(
-            id=finding_id,
-            tenant_id=tenant_id,
-            domain="data_quality_finding",
-            status="open",
-            title=("Transaction quality: " + code.replace("_", " ").replace("-", " "))[:200],
-            description="Persisted automatically by the reconciliation quality gate; review the finding before taking corrective action.",
-            payload={
-                "source": "reconciliation_engine",
-                "finding_code": code,
-                "transaction_id": str(trans_id)[:255],
-                "provider_account_id": str(provider_id)[:128],
-                "severity": severity,
-                "engine_version": str(evidence.get("engine_version") or "unknown")[:64],
-            },
-            created_by="reconciliation_job",
-            updated_by="reconciliation_job",
-        ))
-        created += 1
-    return created
+    settings = organizations[0][0]
+    selected_ids = settings.get("selected_service_ids") if isinstance(settings, dict) else None
+    if not isinstance(selected_ids, list):
+        return set()
+    return {
+        service_id
+        for service_id in selected_ids
+        if isinstance(service_id, str) and service_id in SERVICE_IDS
+    }
 
 
-def _persist_atomically(event: Dict[str, Any], evaluation: Dict[str, Any], trans_id: str, tenant_id: str) -> ProcessResult:
+def _active_tenant_selected_services(tenant_id: str) -> Set[str]:
+    with tenant_scope(tenant_id):
+        session = AuditSession()
+        try:
+            return _selected_services_from_session(session, tenant_id)
+        finally:
+            session.close()
+
+
+@tenant_scoped_argument()
+def _persist_atomically(
+    event: Dict[str, Any],
+    evaluation: Dict[str, Any],
+    trans_id: str,
+    tenant_id: str,
+    selected_service_ids: Optional[Set[str]] = None,
+) -> ProcessResult:
     """
     Atomically commit the idempotency ledger entry and audit log record
     within a SINGLE database transaction.
     """
+    phase3_status = evaluation.get("phase3_status")
+    evidence = evaluation.get("evidence")
+    required_evidence = {
+        "matching_rules",
+        "match_score",
+        "match_timestamp",
+        "engine_version",
+        "rule_version",
+    }
+    valid_statuses = {"MATCHED", "UNMATCHED", "PARTIAL", "MISMATCH", "DUPLICATE", "PENDING", "EXCEPTION"}
+    if (
+        phase3_status not in valid_statuses
+        or not isinstance(evidence, dict)
+        or not required_evidence.issubset(evidence)
+        or not isinstance(evidence.get("matching_rules"), list)
+        or not evidence.get("engine_version")
+        or not evidence.get("rule_version")
+    ):
+        logger.error("Refusing to persist a reconciliation without a complete, versioned decision for trans_id=%s", trans_id)
+        return ProcessResult.ERROR
+    try:
+        match_timestamp = datetime.fromisoformat(evidence["match_timestamp"])
+        match_score = float(evidence["match_score"])
+        if not 0 <= match_score <= 1:
+            raise ValueError("match score must be between 0 and 1")
+    except (TypeError, ValueError) as exc:
+        logger.error("Refusing to persist invalid reconciliation evidence for trans_id=%s: %s", trans_id, exc)
+        return ProcessResult.ERROR
+
     session = AuditSession()
     try:
+        selected_services = (
+            selected_service_ids
+            if selected_service_ids is not None
+            else _selected_services_from_session(session, tenant_id)
+        )
         provider_id = provider_account_id(event)
         event_key = hashlib.sha256(f"{tenant_id}:{provider_id}:{trans_id}".encode("utf-8")).hexdigest()
         processed = session.query(ProcessedTransaction).filter(
@@ -208,35 +305,62 @@ def _persist_atomically(event: Dict[str, Any], evaluation: Dict[str, Any], trans
         processed.reconciliation_attempts = (processed.reconciliation_attempts or 0) + 1
         processed.reconciliation_started_at = datetime.now(timezone.utc)
         processed.reconciliation_error = None
+        session.flush()
         result_payload = json.loads(json.dumps(evaluation, ensure_ascii=False, default=str))
-        _persist_transaction_quality_findings(session, evaluation, tenant_id, trans_id, provider_id)
+        evidence = result_payload["evidence"]
 
-        recent_transactions = session.query(Transaction).filter(
-            Transaction.tenant_id == tenant_id,
-            Transaction.provider_account_id == provider_id,
-            Transaction.trans_id != trans_id,
-        ).order_by(Transaction.created_at.desc()).limit(100).all()
-        risk_history = [
-            {
-                "TransID": item.trans_id,
-                "TransAmount": item.trans_amount,
-                "MSISDN": item.msisdn,
-                "BusinessShortCode": item.business_short_code,
-                "TransTime": item.trans_time,
-            }
-            for item in recent_transactions
-        ]
-        risk_decision = assess_transaction(event, risk_history)
-        persist_assessment(session, tenant_id, trans_id, risk_decision)
-        result_payload["fraud_risk"] = risk_decision.as_dict()
+        risk_decision = None
+        configured_velocity_limit = evaluation.get("_fraud_velocity_limit_per_minute")
+        if (
+            "fraud_anomaly_detection" in selected_services
+            or configured_velocity_limit is not None
+        ):
+            recent_transactions = session.query(Transaction).filter(
+                Transaction.tenant_id == tenant_id,
+                Transaction.provider_account_id == provider_id,
+                Transaction.trans_id != trans_id,
+            ).order_by(Transaction.created_at.desc()).limit(100).all()
+            risk_history = [
+                {
+                    "TransID": item.trans_id,
+                    "TransAmount": item.trans_amount,
+                    "Currency": item.currency,
+                    "MSISDN": item.msisdn,
+                    "BusinessShortCode": item.business_short_code,
+                    "TransTime": item.trans_time,
+                }
+                for item in recent_transactions
+            ]
+            risk_decision = assess_transaction_with_distributed_velocity(
+                event,
+                risk_history,
+                tenant_id=tenant_id,
+                provider_account_id=provider_id or "",
+                velocity_limit_per_minute=configured_velocity_limit,
+            )
+            persist_assessment(session, tenant_id, trans_id, risk_decision)
+            result_payload["fraud_risk"] = risk_decision.as_dict()
 
         phase3_status = evaluation.get("phase3_status")
-        is_discrepancy = (
-            phase3_status not in {None, "MATCHED", "DUPLICATE"}
-            if phase3_status
-            else evaluation.get("status") in {"needs_review", "missing_payment"} or bool(evaluation.get("anomalies"))
+        if phase3_status:
+            is_discrepancy = (
+                phase3_status not in {"MATCHED", "PENDING"}
+                or bool(evaluation.get("anomalies"))
+            )
+        else:
+            is_discrepancy = (
+                evaluation.get("status") in {"needs_review", "missing_payment"}
+                or bool(evaluation.get("anomalies"))
+            )
+        configured_velocity_breach = bool(
+            configured_velocity_limit is not None
+            and risk_decision is not None
+            and "velocity" in risk_decision.rules_triggered
         )
-        if risk_decision.risk_level in {"HIGH", "CRITICAL"}:
+        if configured_velocity_breach:
+            is_discrepancy = True
+            result_payload["severity"] = "warning"
+        if risk_decision and risk_decision.risk_level in {"HIGH", "CRITICAL"}:
             is_discrepancy = True
             result_payload["anomalies"] = list(result_payload.get("anomalies") or []) + list(risk_decision.reason_codes)
             result_payload["severity"] = (
@@ -244,6 +368,9 @@ def _persist_atomically(event: Dict[str, Any], evaluation: Dict[str, Any], trans
                 if risk_decision.risk_level == "CRITICAL" or result_payload.get("severity") == "critical"
                 else "warning"
             )
+        exception_routing = evaluation.get("_exception_routing", "manual_review")
+        if is_discrepancy:
+            result_payload["exception_routing"] = exception_routing
         if is_discrepancy:
             discrepancy_id = f"{tenant_id}:{trans_id}:reconciliation"
             discrepancy = session.get(Discrepancy, discrepancy_id)
@@ -257,7 +384,8 @@ def _persist_atomically(event: Dict[str, Any], evaluation: Dict[str, Any], trans
                     tenant_id=tenant_id,
                     anomaly_type=(
                         "fraud_risk"
-                        if risk_decision.risk_level in {"HIGH", "CRITICAL"}
+                        if risk_decision is not None
+                        and risk_decision.risk_level in {"HIGH", "CRITICAL"}
                         and phase3_status in {"MATCHED", "DUPLICATE"}
                         else evaluation.get("status", "reconciliation_anomaly")
                     ),
@@ -268,26 +396,15 @@ def _persist_atomically(event: Dict[str, Any], evaluation: Dict[str, Any], trans
                 )
                 session.add(discrepancy)
 
-        shadow = evaluation.get("smart_analysis") or {}
-        shadow_ranking = shadow.get("candidate_ranking") or {}
-        shadow_risk = shadow.get("risk") or {}
         audit_details = {
             "trans_id": trans_id,
             "status": evaluation.get("status"),
-            "match": evaluation.get("match"),
-            "anomalies": evaluation.get("anomalies", []),
-            **({
-                "smart_analysis": {
-                    "mode": shadow.get("mode"),
-                    "algorithm_version": shadow.get("algorithm_version"),
-                    "available": shadow.get("available", True),
-                    "candidate_decision": shadow_ranking.get("decision"),
-                    "ambiguous": shadow_ranking.get("ambiguous"),
-                    "risk_level": shadow_risk.get("level"),
-                    "risk_score": shadow_risk.get("score"),
-                    "legacy_decision_unchanged": shadow.get("legacy_decision_unchanged") is True,
-                }
-            } if shadow else {}),
+            "phase3_status": phase3_status,
+            "rule_version": evidence["rule_version"],
+            "evidence": evidence,
+            "match": result_payload.get("match"),
+            "anomalies": result_payload.get("anomalies", []),
+            "exception_routing": exception_routing if is_discrepancy else None,
         }
         trace_context = {}
         try:
@@ -310,23 +427,76 @@ def _persist_atomically(event: Dict[str, Any], evaluation: Dict[str, Any], trans
             correlation_id=trace_context.get("correlation_id") or None,
             request_id=trace_context.get("request_id") or None,
         ))
-        evidence = evaluation.get("evidence") or {}
-        match_timestamp = evidence.get("match_timestamp")
-        if match_timestamp:
-            session.add(ReconciliationMatch(
-                id=f"recon_match_{event_key[:24]}",
+        matched_record = evidence.get("matched_record")
+        if evidence.get("matched_records"):
+            matched_record = {
+                "match_type": "one_to_many",
+                "records": evidence["matched_records"],
+                "internal_refs": evidence.get("matched_internal_refs", []),
+            }
+        session.add(ReconciliationMatch(
+            id=f"recon_match_{event_key[:24]}",
+            tenant_id=tenant_id,
+            transaction_id=trans_id,
+            matched_record=matched_record,
+            matching_rules=evidence["matching_rules"],
+            match_score=match_score,
+            match_timestamp=match_timestamp,
+            engine_version=evidence["engine_version"],
+            status=phase3_status,
+            processing_latency_ms=evaluation.get("processing_latency_ms", 0),
+            created_at=datetime.now(timezone.utc),
+        ))
+        target_decision_state = reconciliation_decision_for_status(phase3_status)
+        transition_reconciliation_decision("PENDING", target_decision_state)
+        transaction_row = session.query(Transaction).filter(
+            Transaction.tenant_id == tenant_id,
+            Transaction.provider_account_id == provider_id,
+            Transaction.trans_id == trans_id,
+        ).one_or_none()
+        decision_payload_hash = hashlib.sha256(
+            json.dumps(evidence, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+        ).hexdigest()
+        decision_event_id = f"recon_state_{event_key[:24]}"
+        session.add(TransactionEvent(
+            id=f"{decision_event_id}_pending",
+            tenant_id=tenant_id,
+            transaction_id=transaction_row.id if transaction_row else None,
+            trans_id=trans_id,
+            event_key=f"{event_key}:reconciliation:pending",
+            event_type="reconciliation.state_changed",
+            to_state="PENDING",
+            actor="reconciliation_job",
+            reason="Reconciliation decision initiated.",
+            payload_hash=decision_payload_hash,
+            details={"engine_version": evidence["engine_version"]},
+            created_at=match_timestamp,
+        ))
+        if target_decision_state != "PENDING":
+            session.add(TransactionEvent(
+                id=f"{decision_event_id}_decision",
                 tenant_id=tenant_id,
-                transaction_id=trans_id,
-                matched_record=evidence.get("matched_record"),
-                matching_rules=evidence.get("matching_rules", []),
-                match_score=evidence.get("match_score", 0),
-                match_timestamp=datetime.fromisoformat(match_timestamp),
-                engine_version=evidence.get("engine_version", "unknown"),
-                status=phase3_status or "EXCEPTION",
-                processing_latency_ms=evaluation.get("processing_latency_ms", 0),
-                created_at=datetime.now(timezone.utc),
+                transaction_id=transaction_row.id if transaction_row else None,
+                trans_id=trans_id,
+                event_key=f"{event_key}:reconciliation:decision",
+                event_type="reconciliation.state_changed",
+                from_state="PENDING",
+                to_state=target_decision_state,
+                actor="reconciliation_job",
+                reason=f"Reconciliation concluded with {phase3_status}.",
+                payload_hash=decision_payload_hash,
+                details={
+                    "engine_version": evidence["engine_version"],
+                    "rule_version": evidence["rule_version"],
+                    "workflow_results": evidence.get("workflow_results", []),
+                },
+                created_at=match_timestamp + timedelta(microseconds=1),
             ))
-        result_topic = TOPIC_DISCREPANCIES if is_discrepancy else TOPIC_MATCHED
+        result_topic = (
+            _reconciliation_exception_topic(exception_routing)
+            if is_discrepancy
+            else TOPIC_MATCHED
+        )
         session.add(ReconciliationOutbox(
             id=f"recon_outbox_{event_key[:12]}",
             tenant_id=tenant_id,
@@ -337,6 +507,7 @@ def _persist_atomically(event: Dict[str, Any], evaluation: Dict[str, Any], trans
             created_at=datetime.now(timezone.utc),
             available_at=datetime.now(timezone.utc),
         ))
+        session.flush()
         transition_reconciliation(processed.reconciliation_status, "completed")
         processed.reconciliation_status = "completed"
         processed.reconciliation_completed_at = datetime.now(timezone.utc)
@@ -384,7 +555,13 @@ def _publish_downstream(evaluation: Dict[str, Any], trans_id: str, producer: Any
 
         if is_discrepancy:
             logger.warning("Discrepancy event published for trans_id=%s to topic=%s", trans_id, topic)
-            dispatch_discrepancy_alert({**evaluation, **outbox.payload}, tenant_id=tenant_id)
+            dispatch_result = dispatch_discrepancy_alert(
+                {**evaluation, **outbox.payload, "event_id": event_key},
+                tenant_id=tenant_id,
+            )
+            if not isinstance(dispatch_result, dict) or dispatch_result.get("status") not in {"queued", "skipped"}:
+                status = dispatch_result.get("status") if isinstance(dispatch_result, dict) else "invalid_result"
+                raise RuntimeError(f"notification event enqueue did not succeed: {status}")
         else:
             logger.info("Transaction %s cleanly reconciled and published to %s", trans_id, topic)
         outbox.status = "published"
@@ -415,254 +592,330 @@ def publish_reconciliation_outbox_batch(producer: Any, limit: int = 100) -> Dict
     """Publish leased reconciliation outbox rows and persist retryable outcomes."""
     published = 0
     failed = 0
-    for row in event_store.claim_reconciliation_outbox_batch(limit=limit):
-        try:
+    remaining = max(1, limit)
+    event_store._ensure_ready()
+    tenant_ids = (
+        event_store.list_active_tenants()
+        if event_store.engine.dialect.name == "postgresql"
+        else [None]
+    )
+    for tenant_id in tenant_ids:
+        kwargs = {"tenant_id": tenant_id} if tenant_id is not None else {}
+        rows = event_store.claim_reconciliation_outbox_batch(limit=remaining, **kwargs)
+        for row in rows:
             try:
-                future = producer.send(row["topic"], key=row["event_key"].encode("utf-8"),
-                                       value=json.dumps(row["payload"], ensure_ascii=False).encode("utf-8"))
-            except TypeError:
-                future = producer.send(row["topic"], json.dumps(row["payload"], ensure_ascii=False).encode("utf-8"))
-            if hasattr(producer, "flush"):
-                producer.flush(timeout=5)
-            if hasattr(future, "get"):
-                future.get(timeout=5)
-            event_store.mark_reconciliation_outbox_published(row["id"])
-            published += 1
-        except Exception as exc:
-            event_store.mark_reconciliation_outbox_failed(row["id"], str(exc))
-            failed += 1
-            logger.exception("Failed publishing reconciliation outbox id=%s", row["id"])
+                try:
+                    future = producer.send(row["topic"], key=row["event_key"].encode("utf-8"),
+                                           value=json.dumps(row["payload"], ensure_ascii=False).encode("utf-8"))
+                except TypeError:
+                    future = producer.send(row["topic"], json.dumps(row["payload"], ensure_ascii=False).encode("utf-8"))
+                if hasattr(producer, "flush"):
+                    producer.flush(timeout=5)
+                if hasattr(future, "get"):
+                    future.get(timeout=5)
+                event_store.mark_reconciliation_outbox_published(row["id"], tenant_id=row["tenant_id"])
+                published += 1
+            except Exception as exc:
+                event_store.mark_reconciliation_outbox_failed(row["id"], str(exc), tenant_id=row["tenant_id"])
+                failed += 1
+                logger.exception("Failed publishing reconciliation outbox id=%s", row["id"])
+        remaining -= len(rows)
+        if remaining <= 0:
+            break
     return {"published": published, "failed": failed}
 
 
-def _load_active_matching_policy(tenant_id: str, event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """Load the single applicable, enabled tenant matching rule; ambiguity fails closed."""
-    session = AuditSession()
-    try:
-        event_currency = str(event.get("currency") or event.get("Currency") or "").strip().upper()
-        event_account = str(
-            event.get("provider_account_id") or event.get("account_id")
-            or event.get("BusinessShortCode") or event.get("business_short_code") or ""
-        ).strip()
-        records = session.query(TenantWorkflowRecord).filter_by(
-            tenant_id=tenant_id, domain="matching_rule", status="open"
-        ).order_by(TenantWorkflowRecord.updated_at.desc(), TenantWorkflowRecord.id.asc()).limit(100).all()
-        applicable = []
-        for record in records:
-            payload = record.payload if isinstance(record.payload, dict) else {}
-            currency = str(payload.get("currency") or "").strip().upper()
-            account = str(payload.get("provider_account_id") or "").strip()
-            if currency and currency != event_currency:
-                continue
-            if account and account != event_account:
-                continue
-            try:
-                tolerance_percent = Decimal(str(payload.get("amount_tolerance", "0.5")))
-                window_minutes = int(payload.get("time_window_minutes", WINDOW_MINUTES))
-            except (InvalidOperation, TypeError, ValueError):
-                return {"error": "invalid_active_matching_rule", "rule_id": record.id}
-            if (
-                not tolerance_percent.is_finite()
-                or tolerance_percent < Decimal("0")
-                or tolerance_percent > Decimal("5")
-                or window_minutes < 0
-                or window_minutes > 1440
-            ):
-                return {"error": "invalid_active_matching_rule", "rule_id": record.id}
-            applicable.append({
-                "rule_id": record.id,
-                "version": int(record.version),
-                "title": record.title,
-                "amount_tolerance_percent": tolerance_percent,
-                "time_window_minutes": window_minutes,
-                "currency": currency or None,
-                "provider_account_id": account or None,
-            })
-        if len(applicable) > 1:
-            return {"error": "ambiguous_active_matching_rules", "rule_ids": [item["rule_id"] for item in applicable]}
-        return applicable[0] if applicable else None
-    except Exception:
-        logger.exception("Tenant matching-rule configuration could not be loaded; reconciliation will fail closed.")
-        return {"error": "matching_rule_store_unavailable"}
-    finally:
-        session.close()
-
-
 def _process_message(event: Dict[str, Any], consumer: Any, producer: Any, connector_registry: Any) -> bool:
-    tenant_id = str(event.get("tenant_id") or event.get("TenantID") or DEFAULT_TENANT_ID)
+    tenant_id = _trusted_message_tenant(event)
     with tenant_limiter.acquire(tenant_id):
         return _process_message_unbounded(event, consumer, producer, connector_registry)
 
 
-def _process_message_unbounded(event: Dict[str, Any], consumer: Any, producer: Any, connector_registry: Any, reconciliation_run_id: Optional[str] = None) -> bool:
+def _trusted_message_tenant(event: Dict[str, Any]) -> str:
+    tenant_id = event.get("tenant_id") or event.get("TenantID")
+    if not isinstance(tenant_id, str) or not tenant_id.strip():
+        raise ValueError("Kafka transaction message is missing a tenant_id")
+    tenant_id = tenant_id.strip()
+    with tenant_scope(tenant_id):
+        return tenant_id
+
+
+def _active_tenant_reconciliation_configuration(tenant_id: str) -> Optional[ReconciliationConfiguration]:
+        with tenant_scope(tenant_id):
+            session = AuditSession()
+            try:
+                return session.query(ReconciliationConfiguration).filter_by(
+                    tenant_id=tenant_id,
+                    is_active=True,
+                ).one_or_none()
+            finally:
+                session.close()
+
+
+def _reconciliation_exception_topic(routing: str) -> str:
+    return {
+        "manual_review": TOPIC_DISCREPANCIES,
+        "suspense_ledger": TOPIC_RECONCILIATION_SUSPENSE,
+        "dead_letter_queue": TOPIC_RECONCILIATION_DEAD_LETTER,
+    }.get(routing, TOPIC_DISCREPANCIES)
+
+
+def _workflow_matching_passes(
+    matching_passes: Optional[list[Dict[str, Any]]],
+    workflow: Dict[str, Any],
+    event_provider: str,
+) -> Optional[list[Dict[str, Any]]]:
+    if matching_passes is None or event_provider == workflow.get("primary_source_id"):
+        return matching_passes
+    if event_provider != workflow.get("comparison_source_id"):
+        return matching_passes
+    reversed_passes = []
+    for matching_pass in matching_passes:
+        reversed_pass = dict(matching_pass)
+        if matching_pass.get("id") in {"exact", "fuzzy"}:
+            reversed_pass["primary_field"] = matching_pass["comparison_field"]
+            reversed_pass["comparison_field"] = matching_pass["primary_field"]
+        reversed_passes.append(reversed_pass)
+    return reversed_passes
+
+
+def _combine_workflow_results(workflow_results: list[Dict[str, Any]]) -> Dict[str, Any]:
+    statuses = [result["result"]["status"] for result in workflow_results]
+    if statuses and all(status == "MATCHED" for status in statuses):
+        status = "MATCHED"
+    elif statuses and all(candidate == "PENDING" for candidate in statuses):
+        status = "PENDING"
+    elif any(candidate in {"MATCHED", "PENDING", "PARTIAL"} for candidate in statuses):
+        status = "PARTIAL"
+    elif "EXCEPTION" in statuses:
+        status = "EXCEPTION"
+    elif "MISMATCH" in statuses:
+        status = "MISMATCH"
+    elif "DUPLICATE" in statuses:
+        status = "DUPLICATE"
+    else:
+        status = "UNMATCHED"
+
+    results = [item["result"] for item in workflow_results]
+    evidence_items = [result.get("evidence", {}) for result in results]
+    matching_rules = sorted({
+        rule
+        for evidence in evidence_items
+        for rule in evidence.get("matching_rules", [])
+    })
+    matching_rules.append("multi_workflow_evaluation")
+    scores = [float(evidence.get("match_score", 0)) for evidence in evidence_items]
+    evidence = {
+        "matched_record": {
+            "match_type": "multi_workflow",
+            "workflows": [
+                {
+                    **{
+                        key: item[key]
+                        for key in ("method", "primary_source_id", "comparison_source_id")
+                    },
+                    "status": item["result"]["status"],
+                    "matched_record": item["result"].get("evidence", {}).get("matched_record"),
+                    "matching_rules": item["result"].get("evidence", {}).get("matching_rules", []),
+                }
+                for item in workflow_results
+            ],
+        },
+        "matching_rules": matching_rules,
+        "match_score": min(scores, default=0.0),
+        "match_timestamp": datetime.now(timezone.utc).isoformat(),
+        "engine_version": evidence_items[0].get("engine_version", "unknown"),
+        "rule_version": evidence_items[0].get("rule_version", "unknown"),
+        "workflow_results": [
+            {
+                "method": item["method"],
+                "primary_source_id": item["primary_source_id"],
+                "comparison_source_id": item["comparison_source_id"],
+                "status": item["result"]["status"],
+                "matching_rules": item["result"].get("evidence", {}).get("matching_rules", []),
+                "match_score": item["result"].get("evidence", {}).get("match_score", 0.0),
+            }
+            for item in workflow_results
+        ],
+    }
+    return {
+        "status": status,
+        "evidence": evidence,
+        "processing_latency_ms": sum(
+            float(result.get("processing_latency_ms", 0)) for result in results
+        ),
+    }
+
+
+def _out_of_scope_workflow_result(
+    engine: ReconciliationEngine,
+    event: Dict[str, Any],
+    reason: str,
+) -> Dict[str, Any]:
+    result = engine.reconcile(event, [], seen_transaction_ids=set())
+    result["status"] = "PENDING"
+    result.setdefault("evidence", {}).setdefault("matching_rules", []).append(reason)
+    return result
+
+
+def _process_message_unbounded(event: Dict[str, Any], consumer: Any, producer: Any, connector_registry: Any) -> bool:
     """Process a single reconciliation event for a transaction payload."""
     trans_id = str(event.get("TransID") or event.get("trans_id") or "unknown").strip()
-    tenant_id = str(event.get("tenant_id") or event.get("TenantID") or DEFAULT_TENANT_ID)
+    tenant_id = _trusted_message_tenant(event)
 
     try:
         seen_trans_ids: Set[str] = set()
-        tenant_settings = settings_store.get(tenant_id)
-        anomalies = check_for_anomalies(event, seen_trans_ids, tenant_settings)
-
-        matching_policy = _load_active_matching_policy(tenant_id, event)
-        connector = connector_registry.get_connector(tenant_id)
-        if matching_policy and matching_policy.get("error"):
-            internal_records = []
-            phase3_result = {
-                "status": "EXCEPTION",
-                "evidence": {
-                    "matching_rules": [matching_policy["error"]],
-                    "matching_rule_configuration": {
-                        "status": "unavailable_or_ambiguous",
-                        "rule_ids": matching_policy.get("rule_ids") or ([matching_policy["rule_id"]] if matching_policy.get("rule_id") else []),
-                    },
-                    "automatic_match_blocked": True,
-                },
-                "processing_latency_ms": 0,
-            }
+        event_provider = str(event.get("provider") or event.get("provider_type") or "").strip().lower()
+        if event_provider == "safaricom":
+            event_provider = "safaricom-api"
+        selected_service_ids = (
+            _active_tenant_selected_services(tenant_id)
+            if event_provider
+            else set()
+        )
+        saved_configuration = (
+            _active_tenant_reconciliation_configuration(tenant_id)
+            if event_provider
+            else None
+        )
+        configuration = (
+            unprotect_reconciliation_configuration(saved_configuration.configuration)
+            if saved_configuration is not None
+            else {}
+        )
+        fraud_guardrails = configuration.get("fraud_guardrails", {})
+        if selected_service_ids.intersection({
+            "transaction_monitoring",
+            "fraud_anomaly_detection",
+        }) or fraud_guardrails.get("anomaly_detection_enabled"):
+            anomalies = check_for_anomalies(
+                event,
+                seen_trans_ids,
+                settings_store.get(tenant_id),
+            )
         else:
-            tolerance_percent = (
-                matching_policy["amount_tolerance_percent"]
-                if matching_policy else Decimal("0.5")
+            anomalies = []
+        configured_workflows = configuration.get("workflows") or ([{
+            "method": configuration.get("method"),
+            "primary_source_id": configuration.get("primary_source_id"),
+            "comparison_source_id": configuration.get("comparison_source_id"),
+        }] if configuration else [])
+        provider_workflows = [
+            workflow for workflow in configured_workflows
+            if event_provider in {
+                workflow.get("primary_source_id"),
+                workflow.get("comparison_source_id"),
+            }
+        ]
+        configured_streams = configuration.get("source_streams", {})
+        event_stream = transaction_stream(event)
+        applicable_workflows = [
+            workflow for workflow in provider_workflows
+            if not configured_streams.get(event_provider)
+            or event_stream in configured_streams[event_provider]
+        ]
+        effective_window_minutes = (
+            int(configuration["time_window_minutes"])
+            if saved_configuration is not None
+            else WINDOW_MINUTES
+        )
+        engine = reconciliation_engine
+        configured_amount_tolerance = None
+        if saved_configuration is not None:
+            configured_amount_tolerance = Decimal(
+                str(configuration["amount_tolerance"])
             )
-            window_minutes = (
-                matching_policy["time_window_minutes"]
-                if matching_policy else WINDOW_MINUTES
+            engine = ReconciliationEngine(
+                tolerance_percent=Decimal("0"),
+                amount_tolerance=configured_amount_tolerance,
+                window_seconds=effective_window_minutes * 60,
+                time_zone=str(configuration["time_zone"]),
+                matching_passes=configuration.get("matching_passes"),
             )
-            if connector and hasattr(connector, "fetch_candidate_records"):
-                raw_amount = event.get("TransAmount") or event.get("amount")
-                try:
-                    amount = Decimal(str(raw_amount)) if raw_amount is not None else None
-                except Exception:
-                    amount = None
-                tolerance = (amount * tolerance_percent / Decimal("100")) if amount is not None else None
-                internal_records = connector.fetch_candidate_records(
-                    since_minutes=window_minutes,
-                    amount=amount,
-                    phone_number=str(event.get("MSISDN") or event.get("phone_number") or "").strip() or None,
-                    tolerance=tolerance,
-                    limit=500,
+
+        if saved_configuration is not None:
+            workflow_results = []
+            if applicable_workflows:
+                source_rows_by_id = {}
+                for workflow in applicable_workflows:
+                    primary_source_id = workflow["primary_source_id"]
+                    comparison_source_id = workflow["comparison_source_id"]
+                    counterpart_source_id = (
+                        comparison_source_id
+                        if event_provider == primary_source_id
+                        else primary_source_id
+                    )
+                    if counterpart_source_id not in source_rows_by_id:
+                        source_session = AuditSession()
+                        try:
+                            source_rows_by_id[counterpart_source_id] = fetch_source_transactions(
+                                source_session,
+                                tenant_id,
+                                counterpart_source_id,
+                            )
+                        finally:
+                            source_session.close()
+
+                    candidate_rows = filter_transactions_by_stream(
+                        source_rows_by_id[counterpart_source_id],
+                        configured_streams.get(counterpart_source_id),
+                    )
+                    workflow_engine = engine
+                    workflow_passes = _workflow_matching_passes(
+                        configuration.get("matching_passes"),
+                        workflow,
+                        event_provider,
+                    )
+                    if (
+                        saved_configuration is not None
+                        and workflow_passes != configuration.get("matching_passes")
+                    ):
+                        workflow_engine = ReconciliationEngine(
+                            tolerance_percent=Decimal("0"),
+                            amount_tolerance=configured_amount_tolerance,
+                            window_seconds=effective_window_minutes * 60,
+                            time_zone=str(configuration["time_zone"]),
+                            matching_passes=workflow_passes,
+                        )
+                    workflow_result = workflow_engine.reconcile(
+                        event,
+                        [transaction_record(row) for row in candidate_rows],
+                        seen_transaction_ids=seen_trans_ids,
+                    )
+                    workflow_results.append({
+                        **workflow,
+                        "result": workflow_result,
+                    })
+
+                phase3_result = (
+                    _combine_workflow_results(workflow_results)
+                    if len(workflow_results) > 1
+                    else workflow_results[0]["result"]
                 )
             else:
-                internal_records = connector.fetch_recent_records(since_minutes=window_minutes) if connector else []
-
-            active_engine = (
-                ReconciliationEngine(
-                    tolerance_percent=tolerance_percent,
-                    window_seconds=window_minutes * 60,
+                out_of_scope_reason = (
+                    "source_stream_not_selected"
+                    if provider_workflows
+                    else "source_not_selected"
                 )
-                if matching_policy else reconciliation_engine
-            )
-            phase3_result = active_engine.reconcile(
-                event,
-                internal_records,
-                seen_transaction_ids=seen_trans_ids,
-            )
-
-        phase3_evidence = dict(phase3_result.get("evidence") or {})
-        if matching_policy and not matching_policy.get("error"):
-            phase3_evidence["matching_rule_snapshot"] = {
-                "mode": "tenant_rule",
-                "rule_id": matching_policy["rule_id"],
-                "version": matching_policy["version"],
-                "amount_tolerance_percent": str(matching_policy["amount_tolerance_percent"]),
-                "time_window_minutes": matching_policy["time_window_minutes"],
-                "currency": matching_policy["currency"],
-                "provider_account_id": matching_policy["provider_account_id"],
-            }
-        elif matching_policy is None:
-            phase3_evidence["matching_rule_snapshot"] = {
-                "mode": "default",
-                "amount_tolerance_percent": "0.5",
-                "time_window_minutes": WINDOW_MINUTES,
-            }
-        else:
-            phase3_evidence["matching_rule_snapshot"] = {
-                "mode": "blocked",
-                "reason": matching_policy.get("error"),
-            }
-        if reconciliation_run_id:
-            phase3_evidence["reconciliation_run_id"] = str(reconciliation_run_id)[:64]
-        phase3_result["evidence"] = phase3_evidence
-
-        # Reversal lifecycle validation is a review-only gate. It reads only
-        # tenant/provider-account scoped persisted evidence and never authorizes
-        # a refund, ledger mutation, or automatic posting.
-        lifecycle_assessment = None
-        if is_reversal_event(event):
-            lifecycle_session = AuditSession()
-            try:
-                lifecycle_assessment = assess_persisted_reversal(
-                    lifecycle_session,
+                phase3_result = _out_of_scope_workflow_result(
+                    engine,
                     event,
-                    tenant_id=tenant_id,
-                    transaction_id=trans_id,
+                    out_of_scope_reason,
                 )
-            except Exception as exc:
-                logger.exception(
-                    "Reversal lifecycle evidence unavailable tenant_id=%s trans_id=%s error_type=%s",
-                    tenant_id, trans_id, type(exc).__name__,
+
+            if isinstance(phase3_result.get("evidence"), dict):
+                phase3_result["evidence"]["rule_version"] = (
+                    f"tenant-configuration-v{saved_configuration.version}"
                 )
-                lifecycle_assessment = {
-                    "algorithm_version": "transaction-lifecycle-v1",
-                    "status": "REVIEW_REQUIRED",
-                    "review_required": True,
-                    "can_auto_post": False,
-                    "reason_codes": ["reversal_lifecycle_assessment_unavailable"],
-                }
-            finally:
-                lifecycle_session.close()
-
-            if lifecycle_assessment and lifecycle_assessment.get("review_required") is True:
-                phase3_result["status"] = "EXCEPTION"
-                evidence = dict(phase3_result.get("evidence") or {})
-                rules = list(evidence.get("matching_rules") or [])
-                evidence["matching_rules"] = list(dict.fromkeys(
-                    [*rules, "reversal_lifecycle_review_required"]
-                ))
-                evidence["reversal_lifecycle"] = lifecycle_assessment
-                phase3_result["evidence"] = evidence
-
-        # Optional algorithm intelligence runs in shadow mode only. Its output is
-        # persisted with the transaction for evaluation, but never changes phase3_status.
-        smart_analysis = None
-        try:
-            smart_analysis = evaluate_smart_reconciliation_shadow(
+                phase3_result["evidence"]["matching_rules"].append(
+                    "tenant_configuration_applied"
+                )
+        else:
+            phase3_result = _out_of_scope_workflow_result(
+                engine,
                 event,
-                internal_records,
-                tenant_settings=tenant_settings,
-                tenant_id=tenant_id,
-                anomalies=anomalies,
-                duplicate="duplicate_transaction_id" in anomalies,
-            )
-        except Exception as exc:
-            # Shadow analytics are advisory: an unexpected failure must not change
-            # or block the established reconciliation result.
-            tenant_reconciliation_settings = (
-                tenant_settings.get("reconciliation")
-                if isinstance(tenant_settings, dict) else None
-            )
-            if isinstance(tenant_reconciliation_settings, dict) and tenant_reconciliation_settings.get("smart_algorithms_shadow_enabled") is True:
-                logger.warning(
-                    "Smart reconciliation shadow unavailable tenant_id=%s trans_id=%s error_type=%s",
-                    tenant_id, trans_id, type(exc).__name__,
-                )
-                smart_analysis = {
-                    "enabled": True,
-                    "mode": "shadow",
-                    "available": False,
-                    "reason": "shadow_analysis_unavailable",
-                    "legacy_decision_unchanged": True,
-                }
-        if smart_analysis is not None:
-            phase3_result["smart_analysis"] = smart_analysis
-            ranking = smart_analysis.get("candidate_ranking") or {}
-            risk = smart_analysis.get("risk") or {}
-            logger.info(
-                "Smart reconciliation shadow tenant_id=%s trans_id=%s version=%s decision=%s ambiguous=%s risk_level=%s",
-                tenant_id, trans_id, smart_analysis.get("algorithm_version"),
-                ranking.get("decision", "UNAVAILABLE"), ranking.get("ambiguous", False),
-                risk.get("level", "UNAVAILABLE"),
+                "reconciliation_configuration_required",
             )
         phase3_status = phase3_result["status"]
         compatibility = {
@@ -670,7 +923,7 @@ def _process_message_unbounded(event: Dict[str, Any], consumer: Any, producer: A
             "UNMATCHED": ("missing_payment", "critical"),
             "PARTIAL": ("needs_review", "warning"),
             "MISMATCH": ("needs_review", "warning"),
-            "DUPLICATE": ("duplicate_ignored", "info"),
+            "DUPLICATE": ("needs_review", "warning"),
             "PENDING": ("pending", "warning"),
             "EXCEPTION": ("needs_review", "critical"),
         }
@@ -686,31 +939,39 @@ def _process_message_unbounded(event: Dict[str, Any], consumer: Any, producer: A
             "anomalies": list(phase3_result["evidence"].get("matching_rules", [])) if phase3_status != "MATCHED" else [],
         }
 
-        if lifecycle_assessment is not None:
-            evaluation["reversal_lifecycle"] = lifecycle_assessment
-
-        if smart_analysis is not None:
-            # Durable output is attached to the existing transaction/outbox payload.
-            # No additional PII (e.g. raw phone numbers) is added to telemetry.
-            evaluation["smart_analysis"] = smart_analysis
-
         evaluation["tenant_id"] = tenant_id
         evaluation["event"] = event
         evaluation["checked_at"] = datetime.now(timezone.utc).isoformat()
         evaluation["anomalies"] = list(set(anomalies + evaluation.get("anomalies", [])))
+        if fraud_guardrails.get("velocity_enabled"):
+            evaluation["_fraud_velocity_limit_per_minute"] = fraud_guardrails[
+                "velocity_limit_per_minute"
+            ]
+        evaluation["_exception_routing"] = configuration.get(
+            "exception_routing",
+            "manual_review",
+        )
 
         logger.info(
             "Reconciled trans_id=%s tenant_id=%s status=%s severity=%s",
             trans_id, tenant_id, evaluation["status"], evaluation["severity"]
         )
 
-        persist_result = _persist_atomically(event, evaluation, trans_id, tenant_id)
+        persist_result = _persist_atomically(
+            event,
+            evaluation,
+            trans_id,
+            tenant_id,
+            selected_service_ids,
+        )
+        evaluation.pop("_fraud_velocity_limit_per_minute", None)
+        evaluation.pop("_exception_routing", None)
 
         if persist_result == ProcessResult.DUPLICATE:
             logger.info("Duplicate trans_id=%s caught during flush, advancing offset.", trans_id)
             return True
 
-        if persist_result == ProcessResult.ERROR:
+        if persist_result in {ProcessResult.ERROR, ProcessResult.CONFLICT}:
             logger.error("Persistence failed for trans_id=%s. Offset NOT committed for retry.", trans_id)
             return False
 
@@ -726,13 +987,16 @@ def _process_message_unbounded(event: Dict[str, Any], consumer: Any, producer: A
 def _commit_message(consumer: Any, message: Any) -> None:
     """Commit exactly this message, including its partition and next offset."""
     if not hasattr(consumer, "commit"):
-        return
+        raise RuntimeError("Kafka consumer does not support explicit offset commits")
     try:
         from kafka import TopicPartition
         from kafka.structs import OffsetAndMetadata
-        consumer.commit({TopicPartition(message.topic, message.partition): OffsetAndMetadata(message.offset + 1, None)})
-    except (ImportError, AttributeError):
-        consumer.commit()
+    except ImportError as exc:
+        raise RuntimeError("Kafka offset commit support is unavailable") from exc
+    consumer.commit({
+        TopicPartition(message.topic, message.partition):
+        OffsetAndMetadata(message.offset + 1, None)
+    })
 
 
 def _message_traceparent(message: Any) -> Optional[str]:
@@ -747,11 +1011,126 @@ def _message_traceparent(message: Any) -> Optional[str]:
     return None
 
 
+def _decode_message(value: Any) -> Dict[str, Any]:
+    """Decode a Kafka value without letting malformed JSON escape the disposition path."""
+    if isinstance(value, dict):
+        event = value
+    else:
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            value = bytes(value).decode("utf-8")
+        if not isinstance(value, str):
+            raise ValueError("Kafka message must contain a JSON object")
+        event = json.loads(value)
+    if not isinstance(event, dict):
+        raise ValueError("Kafka message must contain a JSON object")
+    return event
+
+
+def _handle_message(
+    consumer: Any,
+    message: Any,
+    producer: Any,
+    connector_registry: Any,
+) -> bool:
+    """Persist a processing or quarantine disposition before committing its offset.
+
+    A successful return means the DB outcome is durable and Kafka acknowledged
+    the next offset. False means the payload was durably quarantined and acked.
+    Failures in either persistence or offset commit raise so the caller can pause
+    and seek this partition for retry rather than advance past the message.
+    """
+    try:
+        event = _decode_message(message.value)
+    except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
+        if not _dead_letter_message(message, reason="invalid_reconciliation_message"):
+            raise _MessageRetryRequired("Could not durably quarantine malformed Kafka message")
+        _commit_or_retry(consumer, message)
+        return False
+
+    try:
+        tenant_id = _trusted_message_tenant(event)
+        with tenant_scope(tenant_id):
+            outcome = _process_message(event, consumer, producer, connector_registry)
+    except Exception:
+        logger.exception(
+            "Reconciliation processing raised for topic=%s partition=%s offset=%s",
+            getattr(message, "topic", None),
+            getattr(message, "partition", None),
+            getattr(message, "offset", None),
+        )
+        outcome = False
+
+    if outcome is True:
+        _commit_or_retry(consumer, message)
+        return True
+
+    if not _dead_letter_message(message):
+        raise _MessageRetryRequired("Could not durably quarantine failed reconciliation message")
+    _commit_or_retry(consumer, message)
+    return False
+
+
+def _commit_or_retry(consumer: Any, message: Any) -> None:
+    try:
+        _commit_message(consumer, message)
+    except Exception as exc:
+        logger.exception(
+            "Kafka offset commit failed after durable disposition for topic=%s partition=%s offset=%s",
+            getattr(message, "topic", None),
+            getattr(message, "partition", None),
+            getattr(message, "offset", None),
+        )
+        raise _MessageRetryRequired("Kafka offset commit must be retried") from exc
+
+
+def _pause_partition_for_retry(consumer: Any, partition: Any, message: Any) -> None:
+    """Keep later records in a blocked partition from being committed past this offset."""
+    if partition is None:
+        try:
+            from kafka import TopicPartition
+            partition = TopicPartition(message.topic, message.partition)
+        except (ImportError, AttributeError) as exc:
+            raise RuntimeError("Cannot safely identify failed Kafka partition") from exc
+    pause = getattr(consumer, "pause", None)
+    seek = getattr(consumer, "seek", None)
+    if not callable(pause) or not callable(seek):
+        raise RuntimeError("Kafka consumer must support pause and seek for safe message retry")
+
+    try:
+        pause(partition)
+        seek(partition, message.offset)
+    except Exception:
+        logger.exception(
+            "Could not pause and seek Kafka partition=%s to offset=%s; stopping consumption",
+            partition,
+            getattr(message, "offset", None),
+        )
+        raise
+    _PAUSED_PARTITIONS[partition] = time.monotonic() + DEAD_LETTER_RETRY_SECONDS
+    logger.error(
+        "Paused Kafka partition=%s at offset=%s for %.1fs because durable message disposition failed",
+        partition,
+        message.offset,
+        DEAD_LETTER_RETRY_SECONDS,
+    )
+
+
+def _resume_due_partitions(consumer: Any, now: Optional[float] = None) -> None:
+    """Resume storage-blocked partitions after the bounded retry delay."""
+    current_time = time.monotonic() if now is None else now
+    for partition, resume_at in list(_PAUSED_PARTITIONS.items()):
+        if resume_at > current_time:
+            continue
+        consumer.resume(partition)
+        del _PAUSED_PARTITIONS[partition]
+        logger.info("Resumed Kafka partition=%s for durable message retry", partition)
+
+
 def process_polled_batch(message_batch: Dict[Any, Any], consumer: Any, producer: Any, connector_registry: Any) -> Dict[str, int]:
     """Process a bounded poll while preserving message order within each partition."""
     processed = 0
     failed = 0
-    for _partition, messages in message_batch.items():
+    for partition, messages in message_batch.items():
         for message in list(messages)[:BATCH_SIZE]:
             if not _RUNNING:
                 break
@@ -765,12 +1144,86 @@ def process_polled_batch(message_batch: Dict[Any, Any], consumer: Any, producer:
                         bind_observability_context(trace_id=parsed["trace_id"], span_id=parsed["span_id"], traceparent=traceparent)
                 except Exception:
                     logger.debug("Could not bind incoming W3C trace context from message headers", exc_info=True)
-            if _process_message(message.value, consumer, producer, connector_registry) is not False:
-                _commit_message(consumer, message)
-                processed += 1
-            else:
+            try:
+                if _handle_message(consumer, message, producer, connector_registry):
+                    processed += 1
+                else:
+                    failed += 1
+            except _MessageRetryRequired:
                 failed += 1
+                _pause_partition_for_retry(consumer, partition, message)
+                break
     return {"processed": processed, "failed": failed}
+
+
+def _dead_letter_message(
+    message: Any,
+    reason: str = "reconciliation_message_processing_failed",
+    *,
+    tenant_id: str | None = None,
+) -> bool:
+    """Persist a replayable disposition and Kafka source coordinates for a failed message."""
+    raw_value = getattr(message, "value", None)
+    if isinstance(raw_value, dict):
+        payload = raw_value
+    elif isinstance(raw_value, (bytes, bytearray, memoryview)):
+        payload = {"raw_message_base64": base64.b64encode(bytes(raw_value)).decode("ascii")}
+    else:
+        payload = {"raw_message": str(raw_value)}
+    if tenant_id is None and isinstance(raw_value, dict):
+        candidate_tenant_id = raw_value.get("tenant_id") or raw_value.get("TenantID")
+        if isinstance(candidate_tenant_id, str) and candidate_tenant_id.strip():
+            try:
+                with tenant_scope(candidate_tenant_id.strip()):
+                    tenant_id = candidate_tenant_id.strip()
+            except ValueError:
+                tenant_id = None
+    tenant_id = tenant_id or UNATTRIBUTED_TENANT_ID
+    source = {
+        "topic": getattr(message, "topic", None),
+        "partition": getattr(message, "partition", None),
+        "offset": getattr(message, "offset", None),
+        "disposition": "quarantined",
+    }
+    try:
+        persisted = event_store.write_dead_letter(
+            payload,
+            reason=reason,
+            error_detail=json.dumps(source, sort_keys=True, separators=(",", ":")),
+            tenant_id=tenant_id,
+        )
+        if not persisted:
+            logger.error(
+                "Dead-letter store did not persist topic=%s partition=%s offset=%s",
+                source["topic"],
+                source["partition"],
+                source["offset"],
+            )
+            return False
+        return True
+    except Exception:
+        logger.exception(
+            "Dead-letter persistence failed for topic=%s partition=%s offset=%s",
+            source["topic"],
+            source["partition"],
+            source["offset"],
+        )
+        return False
+
+
+def _close_worker_resources(consumer: Any, producer: Any) -> None:
+    """Close each Kafka resource during shutdown so one failure cannot leak the other."""
+    for name, resource, kwargs in (
+        ("consumer", consumer, {}),
+        ("producer", producer, {"timeout": 5}),
+    ):
+        close = getattr(resource, "close", None)
+        if not callable(close):
+            continue
+        try:
+            close(**kwargs)
+        except Exception:
+            logger.exception("Failed to close Kafka %s during reconciliation shutdown", name)
 
 
 def run():
@@ -784,7 +1237,6 @@ def run():
     consumer = KafkaConsumer(
         TOPIC_RAW,
         bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS,
-        value_deserializer=lambda v: json.loads(v.decode("utf-8")),
         group_id="pesaguard-reconciliation-v2",
         auto_offset_reset="earliest",
         enable_auto_commit=False,
@@ -801,8 +1253,11 @@ def run():
     connector_registry = ConnectorRegistry.from_env()
     logger.info("Reconciliation worker active and listening for M-Pesa callbacks...")
     last_outbox_publish = 0.0
+    _touch_heartbeat()
 
     while _RUNNING:
+        _resume_due_partitions(consumer)
+        _touch_heartbeat()
         now = time.monotonic()
         if now - last_outbox_publish >= 5:
             try:
@@ -819,17 +1274,14 @@ def run():
             for message in consumer:
                 if not _RUNNING:
                     break
-                if _process_message(message.value, consumer, producer, connector_registry) is not False:
-                    _commit_message(consumer, message)
+                try:
+                    _handle_message(consumer, message, producer, connector_registry)
+                except _MessageRetryRequired:
+                    _pause_partition_for_retry(consumer, None, message)
+                    break
 
     logger.info("Cleaning up Kafka consumer resources...")
-    try:
-        if hasattr(consumer, "close"):
-            consumer.close()
-        if hasattr(producer, "close"):
-            producer.close(timeout=5)
-    except Exception as exc:
-        logger.debug("Error during consumer shutdown: %s", exc)
+    _close_worker_resources(consumer, producer)
     logger.info("Reconciliation Job stopped cleanly.")
 
 

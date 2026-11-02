@@ -127,7 +127,7 @@ services:
       PESAGUARD_BIND_HOST: ${PESAGUARD_BIND_HOST_DOCKER:?PESAGUARD_BIND_HOST_DOCKER must be set}
       JWT_SECRET_KEY: ${JWT_SECRET_KEY:?JWT_SECRET_KEY must be set}
       PESAGUARD_PROMETHEUS_TOKEN_FILE: /run/secrets/dashboard_metrics_token
-      PESAGUARD_ALERTMANAGER_WEBHOOK_SECRET: ${PESAGUARD_ALERTMANAGER_WEBHOOK_SECRET:-}
+      PESAGUARD_ALERTMANAGER_WEBHOOK_SECRET_FILE: /run/secrets/alertmanager_webhook_secret
       SENTRY_DSN: ${SENTRY_DSN:-}
       SENTRY_ENVIRONMENT: ${SENTRY_ENVIRONMENT:-production}
       SENTRY_RELEASE: ${SENTRY_RELEASE:-}
@@ -136,6 +136,7 @@ services:
       SENTRY_SEND_DEFAULT_PII: ${SENTRY_SEND_DEFAULT_PII:-false}
     secrets:
       - dashboard_metrics_token
+      - alertmanager_webhook_secret
     depends_on:
       - redpanda
 
@@ -260,4 +261,4 @@ secrets:
   dashboard_metrics_token:
     file: ${PESAGUARD_PROMETHEUS_TOKEN_FILE:?PESAGUARD_PROMETHEUS_TOKEN_FILE must point to a protected token file}
   alertmanager_webhook_secret:
-    environment: PESAGUARD_ALERTMANAGER_WEBHOOK_SECRET
+    file: ${PESAGUARD_ALERTMANAGER_WEBHOOK_SECRET_FILE:?PESAGUARD_ALERTMANAGER_WEBHOOK_SECRET_FILE must point to a protected secret file}

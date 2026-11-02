@@ -1,8 +1,14 @@
+import uuid
+from unittest.mock import patch
+
 import pytest
 from datetime import datetime, timedelta, timezone
-from uuid import uuid4
 
-from test_config import configure_test_database
+from test_config import (
+    configure_test_database,
+    patch_distributed_auth_rate_limiter,
+    post_public_registration,
+)
 
 configure_test_database()
 
@@ -22,6 +28,11 @@ def client():
         yield test_client
 
 
+@pytest.fixture(autouse=True)
+def distributed_auth_rate_limiter(monkeypatch):
+    patch_distributed_auth_rate_limiter(monkeypatch)
+
+
 def _clean(email: str, tenant_id: str = "login-protect-tenant"):
     with SessionLocal() as session:
         account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).first()
@@ -32,22 +43,48 @@ def _clean(email: str, tenant_id: str = "login-protect-tenant"):
         session.commit()
 
 
+def _login_and_verify_email_otp(client, payload):
+    login = client.post("/auth/login", json=payload)
+    if login.status_code != 401:
+        return login
+    challenge = login.get_json().get("error", {})
+    if challenge.get("code") != "LOGIN_EMAIL_MFA_REQUIRED":
+        return login
+    code = challenge.get("verification_code")
+    assert code, "Test login must expose the email OTP"
+    return client.post(
+        "/auth/login/email-otp/verify",
+        json={
+            "challenge_id": challenge["loginChallengeId"],
+            "code": code,
+            "tenant_id": payload.get("tenant_id") or challenge["loginChallengeTenantId"],
+        },
+    )
+
+
 def test_per_account_lockout_and_admin_unlock(client, monkeypatch):
     monkeypatch.setenv("PESAGUARD_AUTH_RISK_POLICY", '{"privileged_operation_requires_mfa": false}')
+    monkeypatch.setenv("PESAGUARD_LOGIN_ACCOUNT_RATE_LIMIT", "100")
+    monkeypatch.setenv("PESAGUARD_LOGIN_IP_RATE_LIMIT", "100")
+    monkeypatch.setenv("PESAGUARD_LOGIN_DEVICE_RATE_LIMIT", "100")
     email = "login-protect-user@example.com"
     admin_email = "login-protect-admin@example.com"
     tenant_id = "login-protect-tenant"
     _clean(email, tenant_id)
     _clean(admin_email, tenant_id)
-    registration = client.post(
-        "/auth/register",
-        json={"username": "login-protect-user", "email": email, "password": "StrongPass123!", "tenant_id": tenant_id},
-    )
+    with patch.object(advanced_features, "_registration_tenant_id", return_value=tenant_id):
+        registration = post_public_registration(
+            client,
+            app,
+            {"username": "login-protect-user", "email": email, "password": "StrongPass123!", "tenant_id": tenant_id},
+        )
     assert registration.status_code == 201
-    admin_registration = client.post(
-        "/auth/register",
-        json={"username": "login-protect-admin", "email": admin_email, "password": "StrongPass123!", "tenant_id": tenant_id, "roles": ["admin"]},
-    )
+    with patch.object(advanced_features, "_registration_tenant_id", return_value=tenant_id):
+        admin_registration = post_public_registration(
+            client,
+            app,
+            {"username": "login-protect-admin", "email": admin_email, "password": "StrongPass123!", "tenant_id": tenant_id, "roles": ["admin"]},
+        )
     assert admin_registration.status_code == 201
     verify = client.post(
         "/auth/verify-email",
@@ -66,29 +103,20 @@ def test_per_account_lockout_and_admin_unlock(client, monkeypatch):
 
     clock = [datetime.now(timezone.utc)]
     monkeypatch.setattr(advanced_features, "_now_utc", lambda: clock[0])
-    failed_attempts = 0
-    while failed_attempts < 5:
+    for _ in range(20):
         resp = client.post(
             "/auth/login",
             json={"username": "login-protect-user", "password": "wrong-password", "tenant_id": tenant_id},
         )
-        assert resp.status_code in {401, 423, 429}
-        if resp.status_code == 423:
-            break
-        if resp.status_code == 429:
-            clock[0] += timedelta(seconds=int(resp.get_json()["retry_after"]) + 1)
-            continue
-        failed_attempts += 1
-        if resp.status_code == 401:
-            clock[0] += timedelta(seconds=int(resp.headers.get("Retry-After", "1")))
+        assert resp.status_code == 401
+        assert resp.get_json()["error"] == "invalid_credentials"
+        clock[0] += timedelta(seconds=60)
+        with SessionLocal() as session:
+            account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
+            if account.status == "locked":
+                break
 
-    locked = resp if resp.status_code == 423 else client.post(
-        "/auth/login",
-        json={"username": "login-protect-user", "password": "wrong-password", "tenant_id": tenant_id},
-    )
-    assert locked.status_code == 423
-    payload = locked.get_json()
-    assert "locked_until" in payload or "retry_after" in payload
+    assert resp.get_json()["message"] == "Invalid email or password. Please try again or reset your password."
     with SessionLocal() as session:
         account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
         assert account.status == "locked"
@@ -124,9 +152,9 @@ def test_per_account_lockout_and_admin_unlock(client, monkeypatch):
             resource_id=user.id,
         ).first() is not None
 
-    ok = client.post(
-        "/auth/login",
-        json={"username": "login-protect-user", "password": "StrongPass123!", "tenant_id": tenant_id},
+    ok = _login_and_verify_email_otp(
+        client,
+        {"username": "login-protect-user", "password": "StrongPass123!", "tenant_id": tenant_id},
     )
     assert ok.status_code == 200
 
@@ -144,11 +172,13 @@ def test_account_lockout_progresses_and_automatically_unlocks(client, monkeypatc
     monkeypatch.setenv("PESAGUARD_LOGIN_IP_RATE_LIMIT", "100")
     monkeypatch.setenv("PESAGUARD_LOGIN_DEVICE_RATE_LIMIT", "100")
     _clean(email, tenant_id)
-    registration = client.post(
-        "/auth/register",
-        json={"username": "progressive-lockout", "email": email, "password": "StrongPass123!", "tenant_id": tenant_id},
+    registration = post_public_registration(
+        client,
+        app,
+        {"username": "progressive-lockout", "email": email, "password": "StrongPass123!", "tenant_id": tenant_id},
     )
     assert registration.status_code == 201
+    tenant_id = registration.get_json()["user"]["tenant_id"]
     assert client.post(
         "/auth/verify-email",
         json={"email": email, "token": registration.get_json()["verification_token"], "tenant_id": tenant_id},
@@ -158,11 +188,12 @@ def test_account_lockout_progresses_and_automatically_unlocks(client, monkeypatc
         "/auth/login",
         json={"username": email, "password": "incorrect", "tenant_id": tenant_id},
     )
-    assert first_failure.status_code == 423
-    first_deadline = datetime.fromisoformat(first_failure.get_json()["locked_until"])
+    assert first_failure.status_code == 401
+    assert first_failure.get_json()["message"] == "Invalid email or password. Please try again or reset your password."
     with SessionLocal() as session:
         account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
         attrs = dict(account.attributes or {})
+        first_deadline = datetime.fromisoformat(attrs["locked_until"])
         attrs["locked_until"] = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
         account.attributes = attrs
         session.commit()
@@ -171,8 +202,11 @@ def test_account_lockout_progresses_and_automatically_unlocks(client, monkeypatc
         "/auth/login",
         json={"username": email, "password": "incorrect", "tenant_id": tenant_id},
     )
-    assert second_failure.status_code == 423
-    second_deadline = datetime.fromisoformat(second_failure.get_json()["locked_until"])
+    assert second_failure.status_code == 401
+    assert second_failure.get_json()["message"] == "Invalid email or password. Please try again or reset your password."
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
+        second_deadline = datetime.fromisoformat(account.attributes["locked_until"])
     assert (second_deadline - datetime.now(timezone.utc)).total_seconds() > (
         first_deadline - datetime.now(timezone.utc)
     ).total_seconds()
@@ -183,9 +217,9 @@ def test_account_lockout_progresses_and_automatically_unlocks(client, monkeypatc
         attrs["locked_until"] = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
         account.attributes = attrs
         session.commit()
-    success = client.post(
-        "/auth/login",
-        json={"username": email, "password": "StrongPass123!", "tenant_id": tenant_id},
+    success = _login_and_verify_email_otp(
+        client,
+        {"username": email, "password": "StrongPass123!", "tenant_id": tenant_id},
     )
     assert success.status_code == 200
     with SessionLocal() as session:
@@ -207,10 +241,12 @@ def test_per_ip_and_device_throttling(client, monkeypatch):
     _clean(email_b, tenant_id)
 
     for email in (email_a, email_b):
-        registration = client.post(
-            "/auth/register",
-            json={"username": email.split("@")[0], "email": email, "password": "StrongPass123!", "tenant_id": tenant_id},
-        )
+        with patch.object(advanced_features, "_registration_tenant_id", return_value=tenant_id):
+            registration = post_public_registration(
+                client,
+                app,
+                {"username": email.split("@")[0], "email": email, "password": "StrongPass123!", "tenant_id": tenant_id},
+            )
         assert registration.status_code == 201
         verify = client.post(
             "/auth/verify-email",
@@ -227,8 +263,13 @@ def test_per_ip_and_device_throttling(client, monkeypatch):
     ]
 
     throttled = [resp for resp in attempts if resp.status_code == 429]
-    assert throttled
-    assert throttled[0].get_json()["throttle_reason"] == "device"
+    assert not throttled
+    with SessionLocal() as session:
+        reasons = [
+            entry.details.get("reason")
+            for entry in session.query(ActionAuditEntry).filter_by(tenant_id=tenant_id, action="login.failed")
+        ]
+    assert "rate_limited:device" in reasons
 
     _clean(email_a, tenant_id)
     _clean(email_b, tenant_id)
@@ -251,8 +292,14 @@ def test_unknown_account_attempts_are_limited_across_changing_ips_and_devices(cl
             },
             environ_base={"REMOTE_ADDR": f"192.0.2.{index + 1}"},
         ))
-    assert [response.status_code for response in attempts] == [401, 401, 429]
-    assert attempts[-1].get_json()["throttle_reason"] == "account"
+    assert [response.status_code for response in attempts] == [401, 401, 401]
+    assert attempts[-1].get_json()["message"] == "Invalid email or password. Please try again or reset your password."
+    with SessionLocal() as session:
+        reasons = [
+            entry.details.get("reason")
+            for entry in session.query(ActionAuditEntry).filter_by(tenant_id=tenant_id, action="login.failed")
+        ]
+    assert "rate_limited:account" in reasons
 
 
 def test_ip_throttle_limits_attempts_spread_across_unknown_accounts(client, monkeypatch):
@@ -272,17 +319,24 @@ def test_ip_throttle_limits_attempts_spread_across_unknown_accounts(client, monk
             },
             environ_base={"REMOTE_ADDR": "192.0.2.210"},
         ))
-    assert [response.status_code for response in attempts] == [401, 401, 429]
-    assert attempts[-1].get_json()["throttle_reason"] == "ip"
+    assert [response.status_code for response in attempts] == [401, 401, 401]
+    assert attempts[-1].get_json()["message"] == "Invalid email or password. Please try again or reset your password."
+    with SessionLocal() as session:
+        reasons = [
+            entry.details.get("reason")
+            for entry in session.query(ActionAuditEntry).filter_by(tenant_id=tenant_id, action="login.failed")
+        ]
+    assert "rate_limited:ip" in reasons
 
 
 def test_credential_stuffing_attempts_are_audited_and_rate_limited(client, monkeypatch):
-    tenant_id = f"credential-stuffing-{uuid4().hex}"
+    tenant_id = f"credential-stuffing-tenant-{uuid.uuid4().hex[:8]}"
     monkeypatch.setenv("PESAGUARD_LOGIN_ACCOUNT_RATE_LIMIT", "100")
     monkeypatch.setenv("PESAGUARD_LOGIN_IP_RATE_LIMIT", "100")
     monkeypatch.setenv("PESAGUARD_LOGIN_DEVICE_RATE_LIMIT", "100")
     monkeypatch.delenv("PESAGUARD_LOGIN_STUFFING_ACCOUNT_THRESHOLD", raising=False)
     monkeypatch.setenv("PESAGUARD_LOGIN_DETECTION_WINDOW_SECONDS", "600")
+
     for index in range(5):
         response = client.post(
             "/auth/login",
@@ -306,6 +360,9 @@ def test_credential_stuffing_attempts_are_audited_and_rate_limited(client, monke
 
 
 def test_rate_limiter_distinct_tracking_expires_and_can_reset(monkeypatch):
+    import rate_limiter
+
+    monkeypatch.setattr(rate_limiter, "ENABLE_REDIS_RATE_LIMITING", False)
     now = [100.0]
     monkeypatch.setattr("rate_limiter.time.time", lambda: now[0])
     limiter = RateLimiter(default_max_per_minute=2)

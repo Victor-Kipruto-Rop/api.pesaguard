@@ -35,7 +35,7 @@ def test_reconciliation_refuses_tied_non_reference_candidates():
 
     assert result["status"] == "EXCEPTION"
     assert result["evidence"]["matched_record"] is None
-    assert "ambiguous_candidate_match" in result["evidence"]["matching_rules"]
+    assert "ambiguous_top_scoring_candidates" in result["evidence"]["matching_rules"]
 
 
 def test_reconciliation_still_selects_a_single_clear_candidate():

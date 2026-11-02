@@ -32,6 +32,8 @@ def upgrade() -> None:
     if context.is_offline_mode():
         return
     bind = op.get_bind()
+    if not sa.inspect(bind).has_table("oidc_providers"):
+        return
     providers = sa.table(
         "oidc_providers",
         sa.column("id", sa.String()),

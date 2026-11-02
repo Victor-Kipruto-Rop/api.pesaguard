@@ -21,6 +21,9 @@ DASHBOARD = "pesaguard_backend_pipeline.api.dashboard_app"
 
 @pytest.fixture()
 def control_plane(monkeypatch):
+    package = importlib.import_module("pesaguard_backend_pipeline")
+    previous_fastapi_app = package.__dict__.get("fastapi_app")
+    had_fastapi_app = "fastapi_app" in package.__dict__
     stub_flask = Flask("stub-dashboard")
 
     @stub_flask.route("/discrepancies")
@@ -35,6 +38,10 @@ def control_plane(monkeypatch):
     module = importlib.import_module(MODULE)
     yield module
     sys.modules.pop(MODULE, None)
+    if had_fastapi_app:
+        package.fastapi_app = previous_fastapi_app
+    else:
+        package.__dict__.pop("fastapi_app", None)
 
 
 def _payload(status):

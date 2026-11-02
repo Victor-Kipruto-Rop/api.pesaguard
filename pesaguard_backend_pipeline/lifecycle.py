@@ -31,6 +31,23 @@ RECONCILIATION_TRANSITIONS: Final[dict[str, frozenset[str]]] = {
     "completed": frozenset(),
 }
 
+RECONCILIATION_DECISION_TRANSITIONS: Final[dict[str, frozenset[str]]] = {
+    "PENDING": frozenset({"MATCHED", "UNMATCHED_SUSPENSE", "FLAGGED_ANOMALY"}),
+    "MATCHED": frozenset(),
+    "UNMATCHED_SUSPENSE": frozenset(),
+    "FLAGGED_ANOMALY": frozenset(),
+}
+
+RECONCILIATION_STATUS_DECISIONS: Final[dict[str, str]] = {
+    "MATCHED": "MATCHED",
+    "PENDING": "PENDING",
+    "UNMATCHED": "UNMATCHED_SUSPENSE",
+    "DUPLICATE": "FLAGGED_ANOMALY",
+    "PARTIAL": "FLAGGED_ANOMALY",
+    "MISMATCH": "FLAGGED_ANOMALY",
+    "EXCEPTION": "FLAGGED_ANOMALY",
+}
+
 DATA_LIFECYCLE_STAGES: Final[tuple[str, ...]] = (
     "CREATED", "INGESTED", "VALIDATED", "PROCESSED", "STORED", "CONSUMED", "ARCHIVED", "DELETED", "QUARANTINED",
 )
@@ -65,6 +82,22 @@ def transition(current: str, target: str, transitions: dict[str, frozenset[str]]
 
 def transition_reconciliation(current: str, target: str) -> str:
     return transition(current, target, RECONCILIATION_TRANSITIONS)
+
+
+def transition_reconciliation_decision(current: str, target: str) -> str:
+    """Validate an immutable reconciliation decision-state transition."""
+    return transition(current, target, RECONCILIATION_DECISION_TRANSITIONS)
+
+
+def reconciliation_decision_for_status(status: str) -> str:
+    """Map an engine outcome to its canonical immutable decision state."""
+    normalized_status = str(status).strip().upper()
+    try:
+        return RECONCILIATION_STATUS_DECISIONS[normalized_status]
+    except KeyError as exc:
+        raise InvalidLifecycleTransition(
+            f"unsupported reconciliation status: {normalized_status or '<empty>'}"
+        ) from exc
 
 
 def transition_data_lifecycle(current: str, target: str) -> str:

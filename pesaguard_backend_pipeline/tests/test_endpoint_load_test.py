@@ -4,8 +4,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 
 import pytest
+
 from operations import run_endpoint_load_test
 from shared.daraja.validator import validate_daraja_callback
+
 
 TEST_SIGNING_SECRET = "load-test-signing-secret-not-for-deployment"
 

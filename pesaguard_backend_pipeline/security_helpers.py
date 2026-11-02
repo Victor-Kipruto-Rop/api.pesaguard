@@ -73,18 +73,35 @@ def is_payload_within_limit(request: Request, max_body_bytes: int | None = None)
         max_body_bytes = int(os.getenv("PESAGUARD_API_MAX_BODY_BYTES", "1048576"))
     content_length = request.content_length
     if content_length is not None:
-        return content_length <= max_body_bytes
+        return is_body_size_within_limit(content_length, max_body_bytes)
 
-    body = request.get_data(cache=False, as_text=False)
-    return len(body or b"") <= max_body_bytes
+    body = request.get_data(cache=True, as_text=False)
+    return is_body_size_within_limit(len(body or b""), max_body_bytes)
+
+
+def is_body_size_within_limit(body_size_bytes: int, max_body_bytes: int) -> bool:
+    """Check a measured body size against a positive byte limit."""
+    if (
+        isinstance(body_size_bytes, bool)
+        or not isinstance(body_size_bytes, int)
+        or body_size_bytes < 0
+    ):
+        raise ValueError("body size must be a non-negative integer")
+    if isinstance(max_body_bytes, bool) or not isinstance(max_body_bytes, int) or max_body_bytes <= 0:
+        raise ValueError("body size limit must be a positive integer")
+    return body_size_bytes <= max_body_bytes
 
 
 def is_allowed_source(client_ip: str, request: Request) -> bool:
     """Validate incoming Daraja webhook origin via constant-time HMAC secret or IP allowlist.
 
     Fails CLOSED (rejects requests) if neither `DARAJA_SHARED_SECRET` nor
-    `DARAJA_ALLOWED_IPS` is configured, unless explicitly overridden for local
-    development via `PESAGUARD_ALLOW_UNRESTRICTED_WEBHOOK_SOURCE=1`.
+    `DARAJA_ALLOWED_IPS` is configured. There is intentionally NO environment
+    override that relaxes this gate: any such "unrestricted webhook source"
+    switch would be a fail-open backdoor (Rules #55/#57/#65), so an override is
+    deliberately not implemented. Configure the shared secret and/or the IP
+    allowlist for the environment instead. `tests/test_webhook_source_gate.py`
+    pins this fail-closed contract.
 
     Args:
         client_ip: Resolved client IP address string

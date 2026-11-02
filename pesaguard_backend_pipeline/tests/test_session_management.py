@@ -1,6 +1,11 @@
 import pytest
 
-from test_config import configure_test_database
+from test_config import (
+    configure_test_database,
+    patch_distributed_auth_rate_limiter,
+    post_login_and_verify_email_otp,
+    post_public_registration,
+)
 
 configure_test_database()
 
@@ -13,6 +18,11 @@ def client():
     app.config["TESTING"] = True
     with app.test_client() as test_client:
         yield test_client
+
+
+@pytest.fixture(autouse=True)
+def distributed_auth_rate_limiter(monkeypatch):
+    patch_distributed_auth_rate_limiter(monkeypatch)
 
 
 def _clean(email: str, tenant_id: str = "session-tenant"):
@@ -29,10 +39,12 @@ def test_session_creation_renewal_device_logout_and_global_logout(client):
     email = "session-user@example.com"
     tenant_id = "session-tenant"
     _clean(email, tenant_id)
-    registration = client.post(
-        "/auth/register",
-        json={"username": "session-user", "email": email, "password": "StrongPass123!", "tenant_id": tenant_id},
+    registration = post_public_registration(
+        client,
+        app,
+        {"username": "session-user", "email": email, "password": "StrongPass123!", "tenant_id": tenant_id},
     ).get_json()
+    tenant_id = registration["user"]["tenant_id"]
     verified = client.post(
         "/auth/verify-email",
         json={"email": email, "token": registration["verification_token"], "tenant_id": tenant_id, "device_id": "device-a"},
@@ -55,19 +67,23 @@ def test_session_creation_renewal_device_logout_and_global_logout(client):
     assert listed.status_code == 200
     assert listed.get_json()["sessions"][0]["state"] == "ACTIVE"
 
-    second = client.post(
-        "/auth/login",
-        json={"username": email, "password": "StrongPass123!", "tenant_id": tenant_id, "device_id": "device-b"},
-    ).get_json()
+    second_login = post_login_and_verify_email_otp(
+        client,
+        {"username": email, "password": "StrongPass123!", "tenant_id": tenant_id, "device_id": "device-b"},
+    )
+    assert second_login.status_code == 200
+    second = second_login.get_json()
     second_headers = {"Authorization": f"Bearer {second['access_token']}"}
     assert client.post(f"/auth/sessions/{second['session_id']}/revoke", headers=second_headers, json={}).status_code == 200
     assert client.get("/auth/verify", headers=second_headers).status_code == 401
     assert client.get("/auth/verify", headers=first_headers).status_code == 200
 
-    third = client.post(
-        "/auth/login",
-        json={"username": email, "password": "StrongPass123!", "tenant_id": tenant_id, "device_id": "device-c"},
-    ).get_json()
+    third_login = post_login_and_verify_email_otp(
+        client,
+        {"username": email, "password": "StrongPass123!", "tenant_id": tenant_id, "device_id": "device-c"},
+    )
+    assert third_login.status_code == 200
+    third = third_login.get_json()
     third_headers = {"Authorization": f"Bearer {third['access_token']}"}
     assert client.post("/auth/logout-all", headers=first_headers, json={}).status_code == 200
     assert client.get("/auth/verify", headers=first_headers).status_code == 401

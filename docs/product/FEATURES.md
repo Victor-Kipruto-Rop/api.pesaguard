@@ -43,8 +43,9 @@
   - POST: Save new preset
 - **Default Presets**:
   - `critical_open`: Critical unresolved incidents
-  - `warning_assigned`: Warning incidents assigned to operators
   - `needs_review`: Incidents needing immediate review
+  - `all`: No additional filters
+- **Custom Presets**: Persisted per tenant; saving an existing name replaces its filters.
 - **Use Case**: Quick access to frequently used filters
 
 **Example Usage**:

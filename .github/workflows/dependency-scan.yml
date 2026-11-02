@@ -74,6 +74,7 @@ jobs:
         run: safety check --json
 
       - name: Upload Bandit Security Report
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: bandit-security-report

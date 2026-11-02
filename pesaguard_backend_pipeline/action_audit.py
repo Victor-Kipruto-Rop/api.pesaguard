@@ -114,6 +114,7 @@ ACTION_AUDIT_LOG_REPLAYED = "audit.log.replayed"
 ACTION_AUDIT_RETENTION_CHANGED = "audit.retention.changed"
 ACTION_AUDIT_LEGAL_HOLD_CREATED = "audit.legal_hold.created"
 ACTION_AUDIT_LEGAL_HOLD_RELEASED = "audit.legal_hold.released"
+ACTION_RECONCILIATION_CONFIG_UPDATED = "RECONCILIATION_CONFIG_UPDATED"
 
 AUDIT_CATEGORIES = frozenset({
     "access",
@@ -141,6 +142,7 @@ CANONICAL_ACTIONS = frozenset({
     ACTION_AUDIT_RETENTION_CHANGED,
     ACTION_AUDIT_LEGAL_HOLD_CREATED,
     ACTION_AUDIT_LEGAL_HOLD_RELEASED,
+    ACTION_RECONCILIATION_CONFIG_UPDATED,
     "authentication.login",
     "authentication.logout",
     "configuration.created",

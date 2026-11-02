@@ -1,0 +1,3 @@
+GET /api/v1/settings/ -> INACTIVE:unregistered_blueprint
+PATCH /api/v1/settings/ -> INACTIVE:unregistered_blueprint
+POST /api/v1/settings/test-alert -> INACTIVE:unregistered_blueprint

@@ -59,6 +59,8 @@ def test_organization_service_supports_tenant_scoped_orgs_and_teams():
     assert membership["role"] == "manager"
     assert service.get_organization_by_slug("tenant-a", "acme-finance") is not None
     assert service.get_organization_by_slug("tenant-b", "acme-finance") is None
+    assert service.get_organization("tenant-a", org["id"])["id"] == org["id"]
+    assert service.get_organization("tenant-b", org["id"]) is None
 
 
 def test_organization_service_tracks_configuration_limits_and_usage():

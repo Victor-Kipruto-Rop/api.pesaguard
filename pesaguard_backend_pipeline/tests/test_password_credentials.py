@@ -1,5 +1,10 @@
 import pytest
 
+from test_config import (
+    patch_distributed_auth_rate_limiter,
+    post_login_and_verify_email_otp,
+    post_public_registration,
+)
 from app_4_advanced_features import SessionLocal, app
 from models import PasswordCredential, PasswordHistory, PasswordResetState, UserAccount, UserIdentity
 
@@ -9,6 +14,11 @@ def client():
     app.config["TESTING"] = True
     with app.test_client() as test_client:
         yield test_client
+
+
+@pytest.fixture(autouse=True)
+def distributed_auth_rate_limiter(monkeypatch):
+    patch_distributed_auth_rate_limiter(monkeypatch)
 
 
 def _clean(email: str, tenant_id: str = "credential-tenant"):
@@ -29,11 +39,13 @@ def test_argon2id_credential_rotation_history_and_single_use_reset(client):
     tenant_id = "credential-tenant"
     _clean(email, tenant_id)
 
-    registration = client.post(
-        "/auth/register",
-        json={"username": "credential-user", "email": email, "password": "OriginalPass123!", "tenant_id": tenant_id},
+    registration = post_public_registration(
+        client,
+        app,
+        {"username": "credential-user", "email": email, "password": "OriginalPass123!", "tenant_id": tenant_id},
     )
     assert registration.status_code == 201, registration.get_data(as_text=True)
+    tenant_id = registration.get_json()["user"]["tenant_id"]
     verification_token = registration.get_json()["verification_token"]
     assert client.post(
         "/auth/verify-email",
@@ -51,7 +63,11 @@ def test_argon2id_credential_rotation_history_and_single_use_reset(client):
         assert account.password_hash is None
         assert account.password_salt is None
 
-    reset_request = client.post("/auth/password-reset/request", json={"email": email, "tenant_id": tenant_id})
+    account_lookup = client.post("/auth/check-email", json={"email": email})
+    assert account_lookup.status_code == 200
+    assert account_lookup.get_json() == {"exists": True}
+
+    reset_request = client.post("/auth/password-reset/request", json={"email": email})
     assert reset_request.status_code == 200
     reset_token = reset_request.get_json()["reset_token"]
     reset_confirm = client.post(
@@ -77,9 +93,9 @@ def test_argon2id_credential_rotation_history_and_single_use_reset(client):
         assert history
         assert reset_state.status == "USED"
 
-    assert client.post(
-        "/auth/login",
-        json={"username": email, "password": "RotatedPass45678!", "tenant_id": tenant_id},
+    assert post_login_and_verify_email_otp(
+        client,
+        {"username": email, "password": "RotatedPass45678!", "tenant_id": tenant_id},
     ).status_code == 200
     assert client.post(
         "/auth/login",

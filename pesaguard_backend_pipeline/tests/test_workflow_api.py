@@ -236,7 +236,15 @@ def test_workflow_creation_cannot_bypass_review_or_execution_transitions(workflo
         ),
         (
             "/api/v1/privacy-requests",
-            {"title": "Bypass privacy review", "status": "completed", "payload": {"request_type": "deletion"}},
+            {
+                "title": "Bypass privacy review",
+                "status": "completed",
+                "payload": {
+                    "request_type": "deletion",
+                    "transaction_id": "txn-123",
+                    "reason": "Customer data removal request",
+                },
+            },
         ),
         (
             "/api/v1/report-runs",

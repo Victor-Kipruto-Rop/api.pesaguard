@@ -5,6 +5,25 @@ copy it into images or commit it. Start from the root `.env.example` for new
 installations; merge new keys into existing deployments without replacing secrets.
 The launcher uses the project's existing `python-dotenv` dependency.
 
+## Backend development stack
+
+The backend-only development stack is defined in `infra/compose.dev.yml`. It
+starts PostgreSQL, Redis, Redpanda, the API, and the RQ worker without relying on
+sibling frontend repositories:
+
+```powershell
+docker compose --env-file .env -f infra/compose.dev.yml config --quiet
+docker compose --env-file .env -f infra/compose.dev.yml up -d --build
+```
+
+Start from `.env.example` and set its database, application-role, registry-role,
+and JWT values to local development credentials. The migration service uses
+`DATABASE_URL_DOCKER`; runtime services use the least-privilege app and registry
+URLs. PostgreSQL creates the local roles only when initializing an empty data
+volume, and the migration service applies the schema before the API and worker
+start. OAuth and R2 credentials are optional and are passed only to the API and
+RQ worker that need them. Published ports bind to loopback.
+
 ## Docker Compose
 
 Compose has **no top-level `env_file`**. `--env-file` supplies YAML interpolation;

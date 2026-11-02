@@ -7,9 +7,17 @@ on-call schedules, advanced search, rate limiting, and audit logging.
 from __future__ import annotations
 
 from environment import required_env, runtime_environment
+from financial_sources import (
+    FINANCIAL_SOURCE_ROLES,
+    RECONCILIATION_METHOD_SOURCE_ROLES,
+    SUPPORTED_FINANCIAL_SOURCE_IDS,
+)
+from service_registry import SERVICE_IDS
+from pesaguard_backend_pipeline.reconciliation_configuration import validate_matching_policy
 
 import hashlib
 import hmac
+import binascii
 import ipaddress
 import json
 import logging
@@ -19,12 +27,19 @@ import re
 import secrets
 import base64
 import struct
+import sys
+import tempfile
 import time
 import uuid
+import xml.etree.ElementTree as ElementTree
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, ROUND_HALF_UP
 from functools import wraps
+from html import escape
 from io import BytesIO
 from typing import Any, Dict, Iterable, List, Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from urllib.parse import quote, urlencode, urlparse
 
 import qrcode
@@ -43,18 +58,32 @@ from webauthn.helpers.structs import (
     ResidentKeyRequirement,
     UserVerificationRequirement,
 )
-from argon2 import PasswordHasher
-from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
-from flask import Flask, Response, jsonify, request, g
-from sqlalchemy import create_engine
+from pesaguard_backend_pipeline.password_hashing import (
+    ARGON2_PARAMETERS as _ARGON2_PARAMETERS,
+    hash_password as _argon2_hash_password,
+    verify_password as _argon2_verify_password,
+)
+from flask import Flask, Response, jsonify, request, g, send_file
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
 from werkzeug.exceptions import HTTPException
+from werkzeug.utils import secure_filename
 
+from pesaguard_backend_pipeline.api_governance import (
+    ApiDeprecationService,
+    ApiVersioningService,
+    standardize_error_response,
+)
+from pesaguard_backend_pipeline.logging_utils import get_observability_context
+from pesaguard_backend_pipeline.onboarding_verification_jobs import OnboardingVerificationError
 from pesaguard_backend_pipeline.webhook_manager import WebhookManager
+from pesaguard_backend_pipeline.database_service import create_database_engine
+from pesaguard_backend_pipeline.registry_datasource import (
+    RegistryDatasourceError,
+    lookup_registration as lookup_registry_registration,
+)
 from pesaguard_backend_pipeline.auth_rbac import AuthenticationUnavailable, AuthRBAC, IdentityAccessService, configure_revocation_store, require_auth, require_tenant_access, require_resource_access, get_current_user
-from pesaguard_backend_pipeline.rate_limiter import ENABLE_REDIS_RATE_LIMITING, RateLimiter, rate_limit, get_rate_limit_status
+from pesaguard_backend_pipeline.rate_limiter import RateLimiter, rate_limit, get_rate_limit_status, redis_rate_limiting_enabled
 from pesaguard_backend_pipeline.email_service import EmailService
 from pesaguard_backend_pipeline.escalation_engine import EscalationEngine
 from pesaguard_backend_pipeline.on_call_service import OnCallService
@@ -74,7 +103,12 @@ from pesaguard_backend_pipeline.models import (
     PasswordPolicy,
     EmailNotification,
     Organization,
+    OrganizationVerificationCase,
     OrganizationMembership,
+    OnboardingEvidenceDocument,
+    OnboardingVerificationJob,
+    OnboardingVerificationReview,
+    PaymentProvider,
     Team,
     UserSession,
     ApiKeyRecord,
@@ -97,11 +131,48 @@ from pesaguard_backend_pipeline.models import (
 )
 from pesaguard_backend_pipeline.tenant_settings import TenantSettingsStore
 from pesaguard_backend_pipeline.data_protection import encrypt_value, decrypt_value
+from pesaguard_backend_pipeline.onboarding_evidence import (
+    MAX_ONBOARDING_EVIDENCE_BYTES,
+    OnboardingEvidenceError,
+    normalize_authorized_representatives,
+    normalize_ownership_records,
+    normalize_verification_people,
+    required_evidence_types,
+    validate_evidence_file,
+)
+from pesaguard_backend_pipeline.onboarding_verification_jobs import (
+    build_verification_manifest,
+    validate_stored_evidence,
+)
+from pesaguard_backend_pipeline.organization_verification_service import (
+    POLICY_VERSION,
+    create_case as create_organization_verification_case,
+    customer_status as organization_verification_customer_status,
+    get_case as get_organization_verification_case,
+    get_case_checks as get_organization_verification_checks,
+    list_review_cases as list_organization_verification_review_cases,
+    record_review as record_organization_verification_review,
+)
+from integrations.kra.service import KraVerificationService
 
 configure_logging = lambda: None  # Import from logging_utils if available
 logger = logging.getLogger("pesaguard.advanced_features")
+ENABLE_REDIS_RATE_LIMITING = redis_rate_limiting_enabled()
+EMAIL_VERIFICATION_TTL_MINUTES = 15
+
+
+def _login_rate_limit_enabled() -> bool:
+    """Resolve production Redis protection while allowing explicit module overrides in tests."""
+    override = globals().get("ENABLE_REDIS_RATE_LIMITING")
+    if isinstance(override, bool):
+        return override
+    return redis_rate_limiting_enabled()
+
 
 from pesaguard_backend_pipeline.app import app
+
+api_versioning_service = ApiVersioningService()
+api_deprecation_service = ApiDeprecationService()
 
 if getattr(app, "_got_first_request", False):
     app._got_first_request = False
@@ -144,35 +215,42 @@ def _idempotent_route(rule, **options):
     return decorator
 
 
+def _tenant_scoped_request(view_func):
+    """Scope public authentication lookups to their requested tenant."""
+    @wraps(view_func)
+    def wrapped(*args, **kwargs):
+        payload = request.get_json(silent=True) or {}
+        if not isinstance(payload, dict):
+            return jsonify({
+                "error": "invalid_request",
+                "message": "A JSON object is required.",
+            }), 400
+        tenant_id = payload.get("tenant_id") or request.args.get("tenant_id")
+        if not tenant_id:
+            identifier = payload.get("email") or payload.get("username")
+            tenant_id = _tenant_for_auth_identifier(identifier)
+        from tenant_context import is_valid_tenant_id, tenant_scope
+
+        if not is_valid_tenant_id(tenant_id):
+            return jsonify({
+                "error": "invalid_tenant_id",
+                "message": "tenant_id has an invalid format.",
+            }), 400
+        with tenant_scope(tenant_id):
+            return view_func(*args, **kwargs)
+
+    return wrapped
+
+
 DATABASE_URL = required_env("DATABASE_URL")
 
 
 def create_db_engine(url: str):
     """Create a robust database engine with appropriate pooling and timeout settings."""
-    if url.startswith("sqlite"):
-        engine = create_engine(
-            url,
-            connect_args={"check_same_thread": False},
-            poolclass=StaticPool,
-        )
-    else:
-        engine = create_engine(
-            url,
-            pool_pre_ping=True,
-            pool_size=int(os.getenv("DB_POOL_SIZE", "10")),
-            max_overflow=int(os.getenv("DB_MAX_OVERFLOW", "20")),
-            connect_args={"connect_timeout": 5} if "postgresql" in url else {},
-        )
-    _instrument_engine_query_timing(engine)
-    return engine
-
-
-def _instrument_engine_query_timing(engine) -> None:
-    try:
-        from metrics import instrument_engine_query_timing
-        instrument_engine_query_timing(engine)
-    except Exception:
-        logger.debug("Engine query timing instrumentation skipped.", exc_info=True)
+    return create_database_engine(
+        url,
+        connect_args={"connect_timeout": 5} if "postgresql" in url else {},
+    )
 
 
 engine = create_db_engine(DATABASE_URL)
@@ -196,7 +274,14 @@ ERROR_CODE_TAXONOMY = {
 
 
 def _request_id_value() -> str:
-    return request.headers.get("X-Request-ID") or request.headers.get("X-Correlation-ID") or str(uuid.uuid4())
+    if not hasattr(g, "request_id"):
+        g.request_id = (
+            get_observability_context().get("request_id")
+            or request.headers.get("X-Request-ID")
+            or request.headers.get("X-Correlation-ID")
+            or str(uuid.uuid4())
+        )
+    return g.request_id
 
 
 def _provider_trust_policy_for_tenant(tenant_id: Optional[str] = None) -> Dict[str, Any]:
@@ -790,14 +875,67 @@ def _incident_belongs_to_tenant(session, incident_id: str, tenant_id: str) -> Op
 @app.after_request
 def _inject_security_headers(response: Response) -> Response:
     """Inject robust security and CORS headers into all API responses."""
-    response.headers["Access-Control-Allow-Origin"] = os.getenv("PESAGUARD_ALLOWED_ORIGIN", "")
+    allowed_origins = {
+        origin.strip()
+        for origin in os.getenv("PESAGUARD_ALLOWED_ORIGINS", "").split(",")
+        if origin.strip()
+    }
+    configured_origin = os.getenv("PESAGUARD_ALLOWED_ORIGIN", "").strip()
+    if configured_origin:
+        allowed_origins.add(configured_origin)
+    if not allowed_origins:
+        allowed_origins.add("https://app.pesaguard.co.ke")
+    request_origin = request.headers.get("Origin")
+    if request_origin in allowed_origins:
+        response.headers["Access-Control-Allow-Origin"] = request_origin
+        response.headers["Access-Control-Allow-Credentials"] = "true"
+        response.headers.add("Vary", "Origin")
     response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
-    response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+    response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Request-ID"
+    response.headers["Access-Control-Expose-Headers"] = "Deprecation, Sunset, X-API-Version, X-Request-ID"
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["X-XSS-Protection"] = "1; mode=block"
     response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    request_id = _request_id_value()
+    response.headers["X-Request-ID"] = request_id
+    response = standardize_error_response(
+        response,
+        instance=request.path,
+        request_id=request_id,
+    )
+    api_versioning_service.apply_response_headers(response.headers, request.path)
+    api_deprecation_service.apply_response_headers(
+        response.headers,
+        api_versioning_service.version_for_path(request.path),
+    )
     return response
+
+
+def _register_social_auth_routes() -> None:
+    import api_routes
+
+    routes = (
+        ("/auth/google", "social_google_oauth_init", api_routes.google_oauth_init, ["GET"]),
+        ("/auth/google/callback", "social_google_oauth_callback", api_routes.google_oauth_callback, ["GET"]),
+        ("/auth/microsoft", "social_microsoft_oauth_init", api_routes.microsoft_oauth_init, ["GET"]),
+        ("/auth/microsoft/callback", "social_microsoft_oauth_callback", api_routes.microsoft_oauth_callback, ["GET"]),
+        ("/auth/sso/exchange", "social_sso_handoff_exchange", api_routes.exchange_sso_handoff, ["POST"]),
+    )
+    for rule, endpoint, view_func, methods in routes:
+        if endpoint not in app.view_functions:
+            app.add_url_rule(rule, endpoint=endpoint, view_func=view_func, methods=methods)
+
+
+_register_social_auth_routes()
+
+
+@app.before_request
+def enforce_supported_api_version():
+    try:
+        api_versioning_service.validate_path(request.path)
+    except ValueError as exc:
+        return jsonify({"error": "unsupported_api_version", "message": str(exc)}), 400
 
 
 @app.errorhandler(HTTPException)
@@ -823,41 +961,10 @@ def handle_internal_error(error: Exception) -> Response:
 # ============================================================================
 
 _PBKDF2_ITERATIONS = 200_000
-_ARGON2_TIME_COST = 3
-_ARGON2_MEMORY_COST_KIB = 65_536
-_ARGON2_PARALLELISM = 2
-_ARGON2_HASH_LENGTH = 32
-_ARGON2_SALT_LENGTH = 16
-_ARGON2_PARAMETERS = {
-    "time_cost": _ARGON2_TIME_COST,
-    "memory_cost_kib": _ARGON2_MEMORY_COST_KIB,
-    "parallelism": _ARGON2_PARALLELISM,
-    "hash_length": _ARGON2_HASH_LENGTH,
-    "salt_length": _ARGON2_SALT_LENGTH,
-    "version": 19,
-}
-_ARGON2 = PasswordHasher(
-    time_cost=_ARGON2_TIME_COST,
-    memory_cost=_ARGON2_MEMORY_COST_KIB,
-    parallelism=_ARGON2_PARALLELISM,
-    hash_len=_ARGON2_HASH_LENGTH,
-    salt_len=_ARGON2_SALT_LENGTH,
-)
 _COMMON_PASSWORDS = frozenset({
     "password", "password123", "1234567890", "qwerty", "qwerty123", "letmein",
     "welcome", "admin", "admin123", "iloveyou", "monkey", "dragon", "changeme",
 })
-
-
-def _argon2_hash_password(password: str) -> str:
-    return _ARGON2.hash(password)
-
-
-def _argon2_verify_password(password_hash: str, password: str) -> bool:
-    try:
-        return bool(_ARGON2.verify(password_hash, password))
-    except (VerifyMismatchError, VerificationError, InvalidHashError, TypeError, ValueError):
-        return False
 
 
 def _password_reset_token_hash(token: str) -> str:
@@ -918,7 +1025,6 @@ def _rotate_password_credential(session, account: UserAccount, password: str, re
         user_id=account.id,
         tenant_id=account.tenant_id,
         password_hash=encoded,
-        # nosec B106: this is the Argon2id algorithm identifier, not a secret.
         algorithm="argon2id",
         parameters=_ARGON2_PARAMETERS,
         version=1,
@@ -955,6 +1061,7 @@ def _password_policy_error(password: Any) -> Optional[str]:
     if password.casefold() in _COMMON_PASSWORDS:
         return "Password is too common."
     if os.getenv("PESAGUARD_HIBP_ENABLED", "0").strip().lower() in {"1", "true", "yes"}:
+        # HIBP's range API requires SHA-1 and receives only the digest prefix.
         digest = hashlib.sha1(password.encode("utf-8"), usedforsecurity=False).hexdigest().upper()
         try:
             response = requests.get(
@@ -1105,10 +1212,11 @@ def _build_local_jwt_user(user_record: UserAccount):
 
 def _persist_email_verification(user_record: UserAccount, token: Optional[str] = None) -> str:
     generated = token or secrets.token_urlsafe(24)
+    expires_at = _now_utc() + timedelta(minutes=EMAIL_VERIFICATION_TTL_MINUTES)
     attrs = dict(user_record.attributes or {})
     attrs["email_verification"] = {
         "token": generated,
-        "expires_at": (_now_utc() + timedelta(minutes=30)).isoformat(),
+        "expires_at": expires_at.isoformat(),
     }
     attrs["email_verified"] = False
     user_record.attributes = attrs
@@ -1132,46 +1240,96 @@ def _is_production_environment() -> bool:
 
 
 def _deliver_verification_email(tenant_id: str, user_id: str, email: Optional[str], token: str) -> bool:
-    """Deliver verification through the configured notification service in production."""
-    subject = "Verify your PesaGuard account"
-    body = f"Use this verification token to activate your account: {token}"
+    """Deliver verification through the configured email provider outside tests."""
+    subject = "Your PesaGuard Verification Code"
+    identity_session = SessionLocal()
+    try:
+        identity = identity_session.query(UserIdentity).filter_by(
+            user_id=user_id,
+            tenant_id=tenant_id,
+        ).first()
+        display_name = (
+            identity.display_name
+            or " ".join(part for part in (identity.first_name, identity.last_name) if part)
+            if identity
+            else None
+        ) or "there"
+    finally:
+        identity_session.close()
+
+    body = (
+        f"Hello, {display_name}\n\n"
+        "Please use the following 6-digit code to complete your registration for "
+        "PesaGuard, the enterprise financial platform.\n\n"
+        f"Your PesaGuard verification code is: {token}\n\n"
+        f"This code is valid for the next {EMAIL_VERIFICATION_TTL_MINUTES} minutes. "
+        "If you did not request this, please ignore this email.\n\n"
+        "Thank you,\nThe PesaGuard Team"
+    )
+    html_body = (
+        '<h1 style="margin:0 0 18px;color:#FFFFFF;font-size:24px;line-height:1.3;">'
+        "Verify your account</h1>"
+        f'<p style="margin:0 0 18px;color:#FFFFFF;">Hello, {escape(display_name)}</p>'
+        '<p style="margin:0 0 18px;color:#FFFFFF;">'
+        "Please use the following 6-digit code to complete your registration for "
+        "PesaGuard, the enterprise financial platform.</p>"
+        '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" '
+        'style="width:100%;margin:0 0 18px;border-collapse:separate;">'
+        '<tr><td align="center" style="padding:10px 12px;border-radius:9px;'
+        'background-color:#2F9F6A;color:#FFFFFF;font-size:38px;font-weight:700;'
+        'letter-spacing:8px;line-height:1.25;">'
+        f'{escape(token)}</td></tr></table>'
+        f'<p style="margin:0 0 18px;color:#FFFFFF;">This code is valid for the next '
+        f'{EMAIL_VERIFICATION_TTL_MINUTES} minutes. If you did not request this, '
+        "please ignore this email.</p>"
+        '<p style="margin:0;color:#FFFFFF;">Thank you,<br>The PesaGuard Team</p>'
+    )
     delivered = False
     error = None
-    if not _is_production_environment():
+    if runtime_environment() == "test":
         status = "skipped"
-        error = "development delivery disabled"
-    elif not email or not email_service.smtp_server:
+        error = "test email delivery disabled"
+    elif not email or not email_service.is_configured:
         status = "failed"
         error = "verification email delivery is not configured"
     else:
-        delivered, error = email_service._send_email(
-            email, subject, email_service.build_notice_html(subject, body), body
+        delivered, error = email_service.send_email(
+            email,
+            subject,
+            html_body,
+            body,
+            preheader=f"Your PesaGuard verification code expires in {EMAIL_VERIFICATION_TTL_MINUTES} minutes.",
+            theme="verification",
         )
         status = "sent" if delivered else "failed"
 
-    session = SessionLocal()
     try:
-        session.add(EmailNotification(
-            id=f"email_{uuid.uuid4().hex[:12]}",
-            tenant_id=tenant_id,
-            recipient_email=email or "unknown",
-            report_type="email_verification",
-            subject=subject,
-            status=status,
-            content_hash=hashlib.sha256(f"verification:{email or ''}".encode("utf-8")).hexdigest(),
-            error_message=error,
-            sent_at=_now_utc() if delivered else None,
-            created_at=_now_utc(),
-        ))
-        if not delivered and status == "failed":
-            session.query(PasswordlessChallenge).filter_by(
-                user_id=user_id,
+        with SessionLocal() as session:
+            session.add(EmailNotification(
+                id=f"email_{uuid.uuid4().hex[:12]}",
                 tenant_id=tenant_id,
-                status="pending",
-            ).update({PasswordlessChallenge.status: "delivery_failed"}, synchronize_session=False)
-        session.commit()
-    finally:
-        session.close()
+                recipient_email=email or "unknown",
+                report_type="email_verification",
+                subject=subject,
+                status=status,
+                content_hash=hashlib.sha256(f"verification:{email or ''}".encode("utf-8")).hexdigest(),
+                error_message=error,
+                sent_at=_now_utc() if delivered else None,
+                created_at=_now_utc(),
+            ))
+            if not delivered and status == "failed":
+                session.query(PasswordlessChallenge).filter_by(
+                    user_id=user_id,
+                    tenant_id=tenant_id,
+                    status="pending",
+                ).update({PasswordlessChallenge.status: "delivery_failed"}, synchronize_session=False)
+            session.commit()
+    except Exception:
+        if not delivered:
+            raise
+        logger.exception(
+            "Verification email was delivered but its notification record could not be saved"
+        )
     if error and status == "failed":
         logger.error("Verification email delivery failed: %s", error)
     return delivered or status == "skipped"
@@ -1179,20 +1337,34 @@ def _deliver_verification_email(tenant_id: str, user_id: str, email: Optional[st
 
 def _deliver_password_reset_email(tenant_id: str, user_id: str, email: Optional[str], token: str) -> bool:
     """Persist reset-email delivery and revoke the reset state when delivery fails."""
+    from html import escape
+
+    from pesaguard_email.urls import urls_from_env
+
     subject = "Reset your PesaGuard password"
-    body = f"Use this password-reset token within 20 minutes: {token}"
+    reset_url = urls_from_env().reset_password(token)
+    html_body = (
+        "<p>A password reset was requested for your PesaGuard account.</p>"
+        f'<p><a href="{escape(reset_url, quote=True)}">Reset your password</a></p>'
+        "<p>This single-use link expires in 20 minutes. If you did not request it, "
+        "you can ignore this message.</p>"
+    )
+    text_body = (
+        "A password reset was requested for your PesaGuard account.\n\n"
+        f"Reset your password: {reset_url}\n\n"
+        "This single-use link expires in 20 minutes. If you did not request it, "
+        "you can ignore this message."
+    )
     delivered = False
     error = None
-    if not _is_production_environment():
+    if runtime_environment() == "test":
         status = "skipped"
-        error = "development delivery disabled"
-    elif not email or not email_service.smtp_server:
+        error = "test email delivery disabled"
+    elif not email or not email_service.is_configured:
         status = "failed"
         error = "password reset email delivery is not configured"
     else:
-        delivered, error = email_service._send_email(
-            email, subject, email_service.build_notice_html(subject, body), body
-        )
+        delivered, error = email_service.send_email(email, subject, html_body, text_body)
         status = "sent" if delivered else "failed"
     session = SessionLocal()
     try:
@@ -1224,7 +1396,9 @@ def _deliver_password_reset_email(tenant_id: str, user_id: str, email: Optional[
 
 def _create_email_verification_state(session, account: UserAccount) -> str:
     """Issue a hashed, expiring, single-active email verification challenge."""
-    token = secrets.token_urlsafe(32)
+    token = f"{secrets.randbelow(1_000_000):06d}"
+    created_at = _now_utc()
+    expires_at = created_at + timedelta(minutes=EMAIL_VERIFICATION_TTL_MINUTES)
     session.query(PasswordlessChallenge).filter_by(
         user_id=account.id,
         tenant_id=account.tenant_id,
@@ -1236,13 +1410,13 @@ def _create_email_verification_state(session, account: UserAccount) -> str:
         tenant_id=account.tenant_id,
         token_hash=_password_reset_token_hash(token),
         status="pending",
-        created_at=_now_utc(),
-        expires_at=_now_utc() + timedelta(minutes=30),
+        created_at=created_at,
+        expires_at=expires_at,
         attempts=0,
     ))
     attrs = dict(account.attributes or {})
     attrs["email_verified"] = False
-    attrs["email_verification_expires_at"] = (_now_utc() + timedelta(minutes=30)).isoformat()
+    attrs["email_verification_expires_at"] = expires_at.isoformat()
     attrs.pop("email_verification", None)
     account.attributes = attrs
     return token
@@ -1263,18 +1437,96 @@ def _registration_audit(session, account: UserAccount, action: str, outcome: str
     ))
 
 
+def _public_registration_tenant_id() -> str | None:
+    configured_tenant = (
+        app.config.get("PUBLIC_REGISTRATION_TENANT_ID")
+        or os.getenv("PESAGUARD_PUBLIC_REGISTRATION_TENANT_ID")
+        or os.getenv("TENANT_ID")
+    )
+    if configured_tenant:
+        return str(configured_tenant).strip()
+    if _is_production_environment():
+        return None
+    return "default"
+
+
+def _registration_tenant_id(email: str) -> str:
+    normalized = (email or "").strip().lower()
+    digest = hashlib.sha256(f"pesaguard-public-tenant-v1:{normalized}".encode("utf-8")).hexdigest()
+    return f"tenant_{digest}"
+
+
+def _scoped_auth_tenant_id(payload: Dict[str, Any]) -> str:
+    from tenant_context import current_tenant_id
+
+    return str(payload.get("tenant_id") or current_tenant_id() or "default").strip() or "default"
+
+
+def _tenant_for_auth_identifier(identifier: object) -> str:
+    normalized = identifier.strip().lower() if isinstance(identifier, str) else ""
+    if not normalized:
+        return _public_registration_tenant_id() or "default"
+
+    candidate_tenants = [_registration_tenant_id(normalized)]
+    legacy_tenant = _public_registration_tenant_id()
+    if legacy_tenant and legacy_tenant not in candidate_tenants:
+        candidate_tenants.append(legacy_tenant)
+
+    from tenant_context import tenant_scope
+
+    for candidate in candidate_tenants:
+        with tenant_scope(candidate):
+            session = SessionLocal()
+            try:
+                account = session.query(UserAccount).filter(
+                    UserAccount.tenant_id == candidate,
+                    (
+                    (UserAccount.email == normalized)
+                    | (UserAccount.username == identifier.strip())
+                    ),
+                ).first()
+                if account is not None:
+                    return candidate
+            finally:
+                session.close()
+    return candidate_tenants[0]
+
+
 def _register_local_user(data: Dict[str, Any]) -> Dict[str, Any]:
+    if data.get("website") or data.get("company_website"):
+        return {"status": "accepted"}
+
+    tenant_id = _public_registration_tenant_id()
+    from tenant_context import is_valid_tenant_id, tenant_scope
+
+    if not is_valid_tenant_id(tenant_id):
+        return {
+            "error": "registration_unavailable",
+            "message": "Public registration is not configured.",
+        }
+    requested_tenant = data.get("tenant_id")
+    if requested_tenant is not None and str(requested_tenant).strip() != tenant_id:
+        return {
+            "error": "tenant_selection_not_allowed",
+            "message": "Public registration cannot select a tenant.",
+        }
+
+    account_tenant_id = _registration_tenant_id(_normalize_registration_email(data.get("email")))
+    with tenant_scope(account_tenant_id):
+        return _register_local_user_for_tenant(data, account_tenant_id)
+
+
+def _register_local_user_for_tenant(
+    data: Dict[str, Any], tenant_id: str
+) -> Dict[str, Any]:
     username = str(data.get("username") or "").strip()
     email = _normalize_registration_email(data.get("email"))
     password = data.get("password")
-    tenant_id = str(data.get("tenant_id") or "default").strip() or "default"
     first_name = str(data.get("first_name") or "").strip() or None
     last_name = str(data.get("last_name") or "").strip() or None
     display_name = str(data.get("display_name") or "").strip() or None
     phone = str(data.get("phone") or "").strip() or None
 
-    if data.get("website") or data.get("company_website"):
-        return {"status": "accepted"}
     if not username or not email or not isinstance(password, str):
         return {"error": "invalid_request", "message": "username, email, and password are required."}
     policy_error = _password_policy_error(password)
@@ -1290,47 +1542,51 @@ def _register_local_user(data: Dict[str, Any]) -> Dict[str, Any]:
             (UserAccount.username == username) | (UserAccount.email == email),
         ).first()
         if existing is not None:
-            if existing.status not in {"pending_verification", "locked"}:
-                _registration_audit(session, existing, "registration.duplicate", "denied")
-                session.commit()
-                return {"status": "accepted"}
-
-            verification_token = _create_email_verification_state(session, existing)
-            existing.status = "pending_verification"
-            _upsert_user_identity(session, existing, email_verified=False, first_name=first_name, last_name=last_name, display_name=display_name, phone=phone)
-            _registration_audit(session, existing, "registration.verification_resent")
+            _registration_audit(session, existing, "registration.duplicate", "denied")
             session.commit()
-            _deliver_verification_email(existing.tenant_id, existing.id, existing.email, verification_token)
-            result = {
-                "status": "verification_resent",
-                "user": {
-                    "id": existing.id,
-                    "username": existing.username,
-                    "email": existing.email,
-                    "tenant_id": existing.tenant_id,
-                    "roles": existing.roles,
-                    "status": existing.status,
-                },
-            }
-            if not _is_production_environment():
-                result["verification_token"] = verification_token
-            return result
+            return {"status": "accepted"}
 
         user_id = f"user_{uuid.uuid4().hex[:12]}"
+        tenant = session.get(TenantRecord, tenant_id)
+        is_tenant_owner = tenant is None
+        if tenant is None:
+            tenant = TenantRecord(
+                tenant_id=tenant_id,
+                platform_id="default",
+                name="New PesaGuard workspace",
+                slug=f"account-{tenant_id.removeprefix('tenant_')[:24]}",
+                owner_user_id=user_id,
+                status="active",
+                attributes={"onboarding_completed": False, "provisioned_by": "password_registration"},
+            )
+            session.add(tenant)
+        roles = ["org-admin"] if is_tenant_owner else ["operator"]
         account = UserAccount(
             id=user_id,
             tenant_id=tenant_id,
             username=username,
             email=email,
             password_hash=None,
-            # nosec B106: this is a placeholder algorithm label for non-password identity data, not a credential secret.
             password_salt="argon2id",
-            roles=["operator"],
-            permissions=AuthRBAC._get_permissions_for_roles(["operator"]),
+            roles=roles,
+            permissions=AuthRBAC._get_permissions_for_roles(roles),
             attributes={
                 "email_verified": False,
                 "failed_login_count": 0,
                 "password_expires_at": (_now_utc() + timedelta(days=int(os.getenv("PESAGUARD_PASSWORD_EXPIRY_DAYS", "90")))).isoformat(),
+                "onboarding": {
+                    "required": True,
+                    "current_step": "organization",
+                    "workspace_saved": False,
+                    "data": {
+                        "organization_name": "",
+                        "organization_type": "",
+                        "contact_phone": "",
+                        "payment_source": "M-Pesa",
+                        "record_source": "Spreadsheet / CSV",
+                        "terms_accepted": data.get("terms_accepted") is True,
+                    },
+                },
             },
             mfa_enabled=False,
             status="pending_verification",
@@ -1350,7 +1606,11 @@ def _register_local_user(data: Dict[str, Any]) -> Dict[str, Any]:
         )
         _registration_audit(session, account, "registration.created")
         session.commit()
-        _deliver_verification_email(account.tenant_id, account.id, account.email, verification_token)
+        if not _deliver_verification_email(account.tenant_id, account.id, account.email, verification_token):
+            return {
+                "error": "email_delivery_failed",
+                "message": "Unable to send the verification email. Please try again later.",
+            }
         result = {
             "user": {
                 "id": account.id,
@@ -1361,7 +1621,7 @@ def _register_local_user(data: Dict[str, Any]) -> Dict[str, Any]:
                 "status": account.status,
             },
         }
-        if not _is_production_environment():
+        if runtime_environment() == "test":
             result["verification_token"] = verification_token
         return result
     except Exception:
@@ -1372,38 +1632,72 @@ def _register_local_user(data: Dict[str, Any]) -> Dict[str, Any]:
         session.close()
 
 
-def _verify_local_email(user_record: UserAccount, token: str) -> bool:
-    attrs = dict(user_record.attributes or {})
+def _verify_local_email(user_record: UserAccount, token: str) -> tuple[str, int]:
+    lockout_key = "email_verification_locked_until"
     with SessionLocal() as session:
+        stored = session.query(UserAccount).filter_by(
+            id=user_record.id,
+            tenant_id=user_record.tenant_id,
+        ).with_for_update().first()
+        if stored is None:
+            return "invalid", 0
+
+        attrs = dict(stored.attributes or {})
+        now = _now_utc()
+        locked_until = _parse_lockout_deadline(attrs.get(lockout_key))
+        if locked_until is not None and locked_until > now:
+            retry_after = max(1, int((locked_until - now).total_seconds()) + 1)
+            return "locked", retry_after
+        if locked_until is not None or attrs.get(lockout_key):
+            attrs.pop(lockout_key, None)
+            stored.attributes = attrs
+
         challenge = session.query(PasswordlessChallenge).filter_by(
             user_id=user_record.id,
             tenant_id=user_record.tenant_id,
             status="pending",
-        ).order_by(PasswordlessChallenge.created_at.desc()).first()
+        ).order_by(PasswordlessChallenge.created_at.desc()).with_for_update().first()
         if challenge is None:
-            return False
+            session.commit()
+            return "invalid", 0
         if _is_expired(challenge.expires_at):
             challenge.status = "expired"
             session.commit()
-            return False
+            return "expired", 0
         if challenge.attempts >= 5:
+            locked_until = now + timedelta(minutes=15)
+            attrs[lockout_key] = locked_until.isoformat()
+            stored.attributes = attrs
             challenge.status = "failed"
             session.commit()
-            return False
+            user_record.attributes = attrs
+            return "locked", 900
+
         challenge.attempts += 1
         if not hmac.compare_digest(challenge.token_hash, _password_reset_token_hash(token)):
-            challenge.status = "failed" if challenge.attempts >= 5 else "pending"
+            if challenge.attempts >= 5:
+                locked_until = now + timedelta(minutes=15)
+                attrs[lockout_key] = locked_until.isoformat()
+                stored.attributes = attrs
+                challenge.status = "failed"
+                session.commit()
+                user_record.attributes = attrs
+                return "locked", 900
             session.commit()
-            return False
+            return "invalid", 0
+
         challenge.status = "verified"
+        attrs["email_verified"] = True
+        attrs.pop("email_verification", None)
+        attrs.pop("email_verification_expires_at", None)
+        attrs.pop(lockout_key, None)
+        stored.attributes = attrs
+        if stored.status == "pending_verification":
+            stored.status = "active"
         session.commit()
-    attrs["email_verified"] = True
-    attrs.pop("email_verification", None)
-    attrs.pop("email_verification_expires_at", None)
-    user_record.attributes = attrs
-    if user_record.status == "pending_verification":
-        user_record.status = "active"
-    return True
+        user_record.attributes = attrs
+        user_record.status = stored.status
+        return "verified", 0
 
 
 def _login_protection_int(name: str, default: int, *, maximum: int = 1_000_000) -> int:
@@ -1519,6 +1813,7 @@ def _record_login_failure(
     ip_address: Optional[str] = None,
     device_id: Optional[str] = None,
     persist_account: bool = True,
+    session: Any = None,
 ) -> Dict[str, Any]:
     """Apply distributed account/IP/device throttles and persist progressive lockout state."""
     tenant_key = str(tenant_id or user_record.tenant_id or "default").strip() or "default"
@@ -1590,9 +1885,10 @@ def _record_login_failure(
     base_delay = _login_protection_int("PESAGUARD_LOGIN_PROGRESSIVE_DELAY_BASE_SECONDS", 1, maximum=60)
     max_delay = _login_protection_int("PESAGUARD_LOGIN_PROGRESSIVE_DELAY_MAX_SECONDS", 30, maximum=600)
     escalation_reset_hours = _login_protection_int("PESAGUARD_ACCOUNT_LOCKOUT_ESCALATION_RESET_HOURS", 24, maximum=8760)
-    session = SessionLocal()
+    db_session = session if session is not None else SessionLocal()
+    owns_session = session is None
     try:
-        stored = session.query(UserAccount).filter_by(
+        stored = db_session.query(UserAccount).filter_by(
             id=user_record.id,
             tenant_id=user_record.tenant_id,
         ).with_for_update().first() if persist_account else None
@@ -1624,17 +1920,22 @@ def _record_login_failure(
                 account_locked = True
             stored.attributes = attrs
             if account_locked:
-                _upsert_user_identity(session, stored)
-            session.commit()
+                _upsert_user_identity(db_session, stored)
+            if owns_session:
+                db_session.commit()
+            else:
+                db_session.flush()
             user_record.attributes = attrs
             user_record.status = stored.status
         else:
             count = 1
     except Exception:
-        session.rollback()
+        if owns_session:
+            db_session.rollback()
         raise
     finally:
-        session.close()
+        if owns_session:
+            db_session.close()
 
     throttle_reason = throttled_scopes[0] if throttled_scopes else None
     retry_after = max(
@@ -1700,7 +2001,15 @@ def _password_policy_for_account(user_record: UserAccount) -> Dict[str, Any]:
         tenant = session.get(TenantRecord, user_record.tenant_id)
         if tenant is not None:
             scopes.append(("platform", tenant.platform_id))
-        records = session.query(PasswordPolicy).filter(
+        records = session.query(
+            PasswordPolicy.scope_type,
+            PasswordPolicy.scope_id,
+            PasswordPolicy.enabled,
+            PasswordPolicy.max_age_days,
+            PasswordPolicy.privileged_max_age_days,
+            PasswordPolicy.notify_before_days,
+            PasswordPolicy.force_change,
+        ).filter(
             PasswordPolicy.scope_type.in_([scope_type for scope_type, _ in scopes]),
             PasswordPolicy.scope_id.in_([scope_id for _, scope_id in scopes]),
         ).all()
@@ -1762,14 +2071,11 @@ def _notify_password_expiration(user_record: UserAccount, expires_at: datetime) 
             return
         delivered = False
         error = None
-        if email_service.smtp_server:
+        if email_service.is_configured:
             body = f"Your PesaGuard password expires on {expires_at.isoformat()}. Change it before expiration."
-            subject = "PesaGuard password expiration notice"
-            delivered, error = email_service._send_email(
-                user_record.email, subject, email_service.build_notice_html(subject, body), body
-            )
+            delivered, error = email_service.send_email(user_record.email, "PesaGuard password expiration notice", body, body)
         else:
-            error = "email delivery is not configured"
+            error = email_service.configuration_error() or "email delivery is not configured"
         session.add(EmailNotification(
             id=f"email_{uuid.uuid4().hex[:12]}",
             tenant_id=user_record.tenant_id,
@@ -1792,7 +2098,7 @@ def _notify_password_expiration(user_record: UserAccount, expires_at: datetime) 
 _DEFAULT_MFA_POLICY = {
     "allowed_factors": ["totp", "webauthn"],
     "required_for_roles": ["admin", "owner", "platform-admin", "org-admin", "org-manager", "department-admin"],
-    "email_otp_for_login": False,
+    "email_otp_for_login": True,
     "require_user_verification": True,
     "totp_clock_skew_steps": 1,
     "attempt_limit": 5,
@@ -1853,19 +2159,20 @@ def _normalize_mfa_policy(
             invalid = True
             policy[key] = default
 
-    for key, default in (("require_user_verification", True), ("email_otp_for_login", False)):
+    for key, default in (("require_user_verification", True),):
         if not isinstance(policy.get(key), bool):
             logger.warning("Invalid MFA policy value %s; using default", key)
             invalid = True
             policy[key] = default
-    if policy["email_otp_for_login"] and policy["required_for_roles"]:
-        logger.error("Email OTP cannot satisfy privileged MFA; disabling it for tenant %s", tenant_id)
-        policy["email_otp_for_login"] = False
-        invalid = True
+    policy["email_otp_for_login"] = True
     return None if strict and invalid else policy
 
 
-def _mfa_policy_for_tenant(tenant_id: Optional[str]) -> Dict[str, Any]:
+def _mfa_policy_for_tenant(
+    tenant_id: Optional[str],
+    *,
+    session=None,
+) -> Dict[str, Any]:
     """Resolve and bound environment-backed defaults and persisted tenant MFA policy."""
     policy = dict(_DEFAULT_MFA_POLICY)
     raw = os.getenv("PESAGUARD_MFA_POLICY", "")
@@ -1878,10 +2185,15 @@ def _mfa_policy_for_tenant(tenant_id: Optional[str]) -> Dict[str, Any]:
             logger.error("PESAGUARD_MFA_POLICY is invalid JSON; using defaults")
 
     if tenant_id:
-        with SessionLocal() as session:
+        if session is not None:
             stored = session.query(MFAPolicy).filter_by(tenant_id=tenant_id).first()
             if stored is not None and isinstance(stored.policy, dict):
                 policy.update(stored.policy)
+        else:
+            with SessionLocal() as policy_session:
+                stored = policy_session.query(MFAPolicy).filter_by(tenant_id=tenant_id).first()
+                if stored is not None and isinstance(stored.policy, dict):
+                    policy.update(stored.policy)
 
     normalized = _normalize_mfa_policy(policy, tenant_id)
     if normalized is None:
@@ -2119,6 +2431,49 @@ def _issue_refresh_and_access_tokens(user_record: UserAccount, device_id: Option
         ip_address=ip_address,
     )
     return access_token, refresh_token, session_id
+
+
+_AUTH_REFRESH_COOKIE_NAME = "pesaguard_auth_refresh"
+_AUTH_REFRESH_COOKIE_PATH = "/api/v1/auth/refresh"
+_AUTH_REFRESH_COOKIE_MAX_AGE = 30 * 24 * 60 * 60
+
+
+def _auth_refresh_cookie_is_secure() -> bool:
+    hostname = urlparse(request.host_url).hostname
+    is_loopback = hostname == "localhost"
+    if hostname:
+        try:
+            is_loopback = is_loopback or ipaddress.ip_address(hostname).is_loopback
+        except ValueError:
+            pass
+    return request.is_secure or not (
+        runtime_environment() in {"development", "test"} and is_loopback
+    )
+
+
+def _set_auth_refresh_cookie(response: Response, refresh_token: str) -> Response:
+    response.set_cookie(
+        _AUTH_REFRESH_COOKIE_NAME,
+        refresh_token,
+        max_age=_AUTH_REFRESH_COOKIE_MAX_AGE,
+        path=_AUTH_REFRESH_COOKIE_PATH,
+        secure=_auth_refresh_cookie_is_secure(),
+        httponly=True,
+        samesite="Lax",
+    )
+    return response
+
+
+def _clear_auth_refresh_cookie(response):
+    target = response[0] if isinstance(response, tuple) else response
+    target.delete_cookie(
+        _AUTH_REFRESH_COOKIE_NAME,
+        path=_AUTH_REFRESH_COOKIE_PATH,
+        secure=_auth_refresh_cookie_is_secure(),
+        httponly=True,
+        samesite="Lax",
+    )
+    return response
 
 
 def _create_session_record(
@@ -2589,14 +2944,160 @@ def _verify_credentials(username: str, password: str) -> Optional[Dict[str, Any]
     return user
 
 
+def _invalid_login_response():
+    return jsonify({
+        "error": "invalid_credentials",
+        "message": "Invalid email or password. Please try again or reset your password.",
+    }), 401
+
+
+def _masked_login_email(email: str) -> str:
+    local_part, separator, domain = email.partition("@")
+    if not separator:
+        return ""
+    return f"{local_part[:1]}{'•' * min(max(len(local_part) - 1, 3), 12)}@{domain}"
+
+
+def _login_email_otp_response(challenge: MFAChallenge, email: str, code: Optional[str] = None):
+    created_at = challenge.created_at or _now_utc()
+    expires_at = challenge.expires_at
+    if created_at.tzinfo is None:
+        created_at = created_at.replace(tzinfo=timezone.utc)
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    error = {
+        "code": "LOGIN_EMAIL_MFA_REQUIRED",
+        "message": "Enter the verification code sent to your email to finish signing in.",
+        "loginChallengeId": challenge.id,
+        "loginChallengeTenantId": challenge.tenant_id,
+        "loginChallengeExpiresAt": expires_at.isoformat(),
+        "loginChallengeResendAvailableAt": (created_at + timedelta(seconds=30)).isoformat(),
+        "maskedLoginEmail": _masked_login_email(email),
+    }
+    if code and runtime_environment() == "test":
+        error["verification_code"] = code
+    return jsonify({"status": "error", "error": error}), 401
+
+
+def _start_login_email_otp(user_record: UserAccount, device_id: str, risk_result: Dict[str, Any]):
+    if not user_record.email:
+        return _api_error("email_unavailable", "A verified email address is required to complete sign-in.", 503)
+
+    now = _now_utc()
+    code: Optional[str] = None
+    should_send = False
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(
+            id=user_record.id,
+            tenant_id=user_record.tenant_id,
+        ).with_for_update().first()
+        if account is None or not account.email or not bool((account.attributes or {}).get("email_verified", False)):
+            return _api_error("email_unavailable", "A verified email address is required to complete sign-in.", 403)
+
+        challenge = session.query(MFAChallenge).filter_by(
+            user_id=account.id,
+            tenant_id=account.tenant_id,
+            challenge_type="email_otp_login",
+        ).filter(
+            MFAChallenge.status.in_(["pending", "exhausted"]),
+        ).order_by(MFAChallenge.created_at.desc()).with_for_update().first()
+        if challenge is not None and _is_expired(challenge.expires_at):
+            challenge.status = "expired"
+            challenge = None
+        if challenge is not None and challenge.status == "exhausted":
+            expires_at = challenge.expires_at
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=timezone.utc)
+            retry_after = max(1, int((expires_at - now).total_seconds()))
+            return _api_error(
+                "login_email_otp_locked",
+                f"Too many incorrect codes. Request a new code in {retry_after} seconds.",
+                429,
+                {"retry_after": retry_after},
+            )
+        if challenge is not None:
+            created_at = challenge.created_at or now
+            if created_at.tzinfo is None:
+                created_at = created_at.replace(tzinfo=timezone.utc)
+            if now < created_at + timedelta(seconds=30):
+                session.commit()
+                return _login_email_otp_response(challenge, account.email)
+            code = f"{secrets.randbelow(1_000_000):06d}"
+            challenge_data = dict(challenge.challenge_data or {})
+            challenge_data.update({
+                "device_id": device_id,
+                "risk_result": risk_result,
+                "authorization_version": int(account.authorization_version or 0),
+            })
+            challenge.challenge_data = challenge_data
+            challenge.code_hash = _hash_recovery_code(code)
+            challenge.created_at = now
+            challenge.expires_at = now + timedelta(minutes=5)
+            should_send = True
+        else:
+            code = f"{secrets.randbelow(1_000_000):06d}"
+            challenge_data = {
+                "device_id": device_id,
+                "risk_result": risk_result,
+                "authorization_version": int(account.authorization_version or 0),
+            }
+            challenge = MFAChallenge(
+                id=f"login_email_{uuid.uuid4().hex}",
+                user_id=account.id,
+                tenant_id=account.tenant_id,
+                code_hash=_hash_recovery_code(code),
+                challenge_type="email_otp_login",
+                challenge_data=challenge_data,
+                status="pending",
+                created_at=now,
+                expires_at=now + timedelta(minutes=5),
+                attempts=0,
+            )
+            session.add(challenge)
+            should_send = True
+        session.commit()
+        challenge_id = challenge.id
+        challenge_snapshot = challenge
+        recipient = account.email
+
+    if should_send and runtime_environment() != "test":
+        if not email_service.is_configured:
+            with SessionLocal() as session:
+                session.query(MFAChallenge).filter_by(id=challenge_id).update(
+                    {MFAChallenge.status: "delivery_failed"},
+                    synchronize_session=False,
+                )
+                session.commit()
+            logger.error("Login email OTP delivery unavailable for challenge %s", challenge_id)
+            return _api_error("email_unavailable", "Email delivery is not configured.", 503)
+        delivered, delivery_error = email_service.send_email(
+            recipient,
+            "PesaGuard sign-in verification code",
+            f"Your PesaGuard sign-in verification code is {code}. It expires in 5 minutes.",
+            f"Your PesaGuard sign-in verification code is {code}. It expires in 5 minutes.",
+        )
+        if not delivered:
+            with SessionLocal() as session:
+                session.query(MFAChallenge).filter_by(id=challenge_id).update(
+                    {MFAChallenge.status: "delivery_failed"},
+                    synchronize_session=False,
+                )
+                session.commit()
+            logger.error("Login email OTP delivery failed for challenge %s: %s", challenge_id, delivery_error)
+            return _api_error("email_delivery_failed", "Unable to deliver the sign-in verification email.", 503)
+
+    return _login_email_otp_response(challenge_snapshot, recipient, code)
+
+
 @_idempotent_route("/auth/login", methods=["POST"])
+@_tenant_scoped_request
 @rate_limit(max_requests_per_minute=30, tokens_per_request=1, endpoint_name="auth_login", fail_closed=True)
 def login():
     """Authenticate operational users and issue secure signed session tokens."""
     data = request.json or {}
     username = data.get("username")
     password = data.get("password")
-    tenant_id = str(data.get("tenant_id") or "default").strip() or "default"
+    tenant_id = _scoped_auth_tenant_id(data)
     supplied_device_id = data.get("device_id")
     device_id = str(supplied_device_id or uuid.uuid4().hex).strip()
     if len(device_id) > 255 or not re.fullmatch(r"[A-Za-z0-9._:-]+", device_id):
@@ -2608,7 +3109,7 @@ def login():
         ).hexdigest()
     location_info = _trusted_location_from_request()
 
-    if _is_production_environment() and not ENABLE_REDIS_RATE_LIMITING:
+    if _is_production_environment() and not _login_rate_limit_enabled():
         _authentication_audit(tenant_id, "login.failed", "unavailable", identifier=str(username or ""), reason="distributed_rate_limiter_not_configured")
         return jsonify({
             "error": "rate_limiter_unavailable",
@@ -2616,26 +3117,26 @@ def login():
             "retry_after": 1,
         }), 503
 
+    # In development/test environments the login flow must still behave like a
+    # normal authentication attempt, even when the distributed redis backend is
+    # not configured. Production remains fail-closed while local and test runs
+    # remain safe and observable.
+
     if not username or not password:
         _authentication_audit(tenant_id, "login.failed", "failure", identifier=str(username or ""), reason="missing_credentials")
-        return jsonify({"error": "invalid_credentials", "message": "Invalid email or password."}), 401
+        return _invalid_login_response()
 
     user_record = _resolve_local_user(str(username), tenant_id)
 
     if user_record is not None:
         if user_record.status in {"suspended", "deactivated", "deleted"}:
             _authentication_audit(tenant_id, "login.failed", "denied", user_id=user_record.id, identifier=str(username), reason="account_unavailable")
-            return jsonify({"error": "invalid_credentials", "message": "Invalid email or password."}), 401
-        if user_record.status == "pending_verification":
-            _authentication_audit(tenant_id, "login.failed", "denied", user_id=user_record.id, identifier=str(username), reason="email_not_verified")
-            return jsonify({"error": "invalid_credentials", "message": "Invalid email or password."}), 401
+            return _invalid_login_response()
 
         lock_deadline = _check_account_lockout(user_record)
         if lock_deadline is not None:
             _authentication_audit(tenant_id, "login.failed", "denied", user_id=user_record.id, identifier=str(username), reason="account_locked")
-            response = jsonify({"error": "account_locked", "message": "Invalid username or password.", "locked_until": lock_deadline.isoformat()})
-            response.headers["Retry-After"] = str(max(1, math.ceil((lock_deadline - _now_utc()).total_seconds())))
-            return response, 423
+            return _invalid_login_response()
 
         progressive_retry = _account_login_retry_after(user_record)
         if progressive_retry:
@@ -2647,14 +3148,7 @@ def login():
                 identifier=str(username),
                 reason="progressive_backoff",
             )
-            response = jsonify({
-                "error": "rate_limit_exceeded",
-                "message": "Too many failed attempts. Please retry after the stated delay.",
-                "retry_after": progressive_retry,
-                "throttle_reason": "account",
-            })
-            response.headers["Retry-After"] = str(progressive_retry)
-            return response, 429
+            return _invalid_login_response()
 
         password_expired, password_needs_notice, password_expires_at, force_password_change = _password_expiration_state(user_record)
         if password_needs_notice and password_expires_at is not None:
@@ -2703,28 +3197,12 @@ def login():
                     identifier=str(username),
                     reason="progressive_lockout_threshold",
                 )
-                response = jsonify({
-                    "error": "account_locked",
-                    "message": "Too many failed login attempts. Account locked temporarily.",
-                    "retry_after": failure_state.get("retry_after", 0),
-                    "locked_until": user_record.attributes.get("locked_until"),
-                })
-                response.headers["Retry-After"] = str(max(1, int(failure_state.get("retry_after", 1) or 1)))
-                return response, 423
+                return _invalid_login_response()
             if failure_state.get("rate_limited"):
                 _authentication_audit(tenant_id, "login.failed", "denied", user_id=user_record.id, identifier=str(username), reason=f"rate_limited:{failure_state.get('throttle_reason')}")
-                response = jsonify({
-                    "error": "rate_limit_exceeded",
-                    "message": "Too many login attempts from this account, device, or IP. Please retry later.",
-                    "retry_after": failure_state.get("retry_after", 0),
-                    "throttle_reason": failure_state.get("throttle_reason"),
-                })
-                response.headers["Retry-After"] = str(max(1, int(failure_state.get("retry_after", 1) or 1)))
-                return response, 429
+                return _invalid_login_response()
             _authentication_audit(tenant_id, "login.failed", "failure", user_id=user_record.id, identifier=str(username), reason="invalid_password")
-            response = jsonify({"error": "invalid_credentials", "message": "Invalid username or password."})
-            response.headers["Retry-After"] = str(max(1, int(failure_state.get("progressive_delay_seconds", 1) or 1)))
-            return response, 401
+            return _invalid_login_response()
 
         risk_result, revoked_device = _assess_login_risk(
             user_record,
@@ -2748,76 +3226,46 @@ def login():
                 "risk_level": "high",
             }), 403
 
-        risk_requires_mfa = risk_result.get("action") == "require_mfa"
-        if risk_requires_mfa and not user_record.mfa_enabled:
-            _authentication_audit(tenant_id, "login.risk_step_up_required", "denied", user_id=user_record.id, identifier=str(username), reason="mfa_enrollment_required")
+        if _login_requires_verified_email(user_record):
+            _authentication_audit(
+                tenant_id,
+                "login.email_verification_required",
+                "denied",
+                user_id=user_record.id,
+                identifier=str(username),
+                reason="email_not_verified",
+            )
             return jsonify({
-                "error": "risk_mfa_enrollment_required",
-                "message": "This sign-in requires multi-factor authentication enrollment.",
-                "risk_level": risk_result["risk_level"],
-                "risk_score": risk_result["risk_score"],
-                "signals": risk_result["signals"],
+                "error": "email_verification_required",
+                "message": "Verify your email address to continue.",
             }), 403
 
-        if _mfa_is_required(user_record) and not user_record.mfa_enabled:
-            _authentication_audit(tenant_id, "login.failed", "denied", user_id=user_record.id, identifier=str(username), reason="mfa_enrollment_required")
-            return jsonify({"error": "mfa_enrollment_required", "message": "Administrator MFA enrollment is required before login."}), 403
+        risk_requires_mfa = risk_result.get("action") == "require_mfa"
+        login_requires_mfa = (
+            user_record.mfa_enabled
+            or risk_requires_mfa
+            or _mfa_is_required(user_record)
+        )
         mfa_verified = False
-        if user_record.mfa_enabled or risk_requires_mfa:
-            mfa_code = data.get("mfa_code") or data.get("totp_code") or data.get("recovery_code")
-            if not mfa_code:
-                mfa_policy = _mfa_policy_for_tenant(user_record.tenant_id)
-                if "webauthn" in mfa_policy["allowed_factors"]:
-                    session = SessionLocal()
-                    try:
-                        webauthn_factors = session.query(MFAFactor).filter_by(
-                            tenant_id=user_record.tenant_id,
-                            user_id=user_record.id,
-                            factor_type="webauthn",
-                            status="active",
-                        ).all()
-                        if webauthn_factors:
-                            try:
-                                challenge, options = _start_webauthn_assertion(
-                                    session,
-                                    tenant_id=user_record.tenant_id,
-                                    user_id=user_record.id,
-                                    factors=webauthn_factors,
-                                    challenge_type="webauthn_login",
-                                    challenge_data={
-                                        "device_id": device_id,
-                                        "risk": risk_result,
-                                        "authorization_version": int(user_record.authorization_version or 0),
-                                    },
-                                    policy=mfa_policy,
-                                )
-                            except (ValueError, RuntimeError) as exc:
-                                logger.warning("WebAuthn login configuration rejected: %s", exc)
-                                return jsonify({
-                                    "error": "webauthn_unavailable",
-                                    "message": "WebAuthn authentication is not configured for this origin.",
-                                }), 503
-                            session.commit()
-                            return jsonify({
-                                "status": "mfa_challenge_required",
-                                "challenge_id": challenge.id,
-                                "challenge_type": "webauthn",
-                                "options": options,
-                                "expires_in": mfa_policy["challenge_ttl_seconds"],
-                            }), 202
-                    finally:
-                        session.close()
-                _authentication_audit(tenant_id, "login.failed", "denied", user_id=user_record.id, identifier=str(username), reason="mfa_required")
-                return jsonify({
-                    "error": "mfa_required",
-                    "message": "An enrolled TOTP/recovery code or WebAuthn factor is required.",
-                    "risk_level": risk_result["risk_level"],
-                    "risk_score": risk_result["risk_score"],
-                }), 401
-            if not _verify_mfa_code(user_record, str(mfa_code)):
-                _authentication_audit(tenant_id, "login.failed", "failure", user_id=user_record.id, identifier=str(username), reason="invalid_mfa")
-                return jsonify({"error": "invalid_mfa", "message": "The MFA code is invalid."}), 401
-            mfa_verified = True
+        if login_requires_mfa:
+            _authentication_audit(
+                tenant_id,
+                "login.email_mfa_challenge_issued",
+                "denied",
+                user_id=user_record.id,
+                identifier=str(username),
+                reason="email_otp_required",
+            )
+            if risk_requires_mfa:
+                _authentication_audit(
+                    tenant_id,
+                    "login.risk_step_up_required",
+                    "denied",
+                    user_id=user_record.id,
+                    identifier=str(username),
+                    reason="email_otp_required",
+                )
+            return _start_login_email_otp(user_record, device_id, risk_result)
 
         attrs = dict(user_record.attributes or {})
         _clear_login_failures(user_record)
@@ -2854,7 +3302,7 @@ def login():
         )
         _authentication_audit(tenant_id, "login.succeeded", "success", user_id=user_record.id, identifier=str(username), reason="password_verified")
         principal = _build_local_jwt_user(user_record)
-        return jsonify({
+        response = jsonify({
             "token": access_token,
             "access_token": access_token,
             "refresh_token": refresh_token,
@@ -2879,7 +3327,8 @@ def login():
                 "level": risk_result["risk_level"],
                 "signals": risk_result["signals"],
             },
-        }), 200
+        })
+        return _set_auth_refresh_cookie(response, refresh_token), 200
 
     user = _verify_credentials(username, password)
     if not user:
@@ -2929,14 +3378,9 @@ def login():
                     identifier=str(username),
                     reason=f"rate_limited:{failure_state.get('throttle_reason')}",
                 )
-                return jsonify({
-                    "error": "rate_limit_exceeded",
-                    "message": "Too many login attempts for this IP or device.",
-                    "retry_after": failure_state.get("retry_after", 0),
-                    "throttle_reason": failure_state.get("throttle_reason"),
-                }), 429
+                return _invalid_login_response()
         _authentication_audit(tenant_id, "login.failed", "failure", identifier=str(username), reason="invalid_credentials")
-        return jsonify({"error": "invalid_credentials", "message": "Invalid username or password."}), 401
+        return _invalid_login_response()
 
     user_id = f"user_{username}"
     roles = user.get("roles", ["operator"])
@@ -2961,7 +3405,7 @@ def login():
 
     logger.info("Successful login for username=%s tenant_id=%s", username, user["tenant_id"])
     _authentication_audit(user["tenant_id"], "login.succeeded", "success", user_id=f"user_{username}", identifier=str(username), reason="password_verified")
-    return jsonify({
+    response = jsonify({
         "token": token,
         "access_token": token,
         "refresh_token": refresh_token,
@@ -2973,7 +3417,87 @@ def login():
         "roles": user.get("roles", ["operator"]),
         "permissions": AuthRBAC._get_permissions_for_roles(user.get("roles", ["operator"])),
         "expires_in": AuthRBAC.ACCESS_TOKEN_TTL_MINUTES * 60,
-    }), 200
+    })
+    return _set_auth_refresh_cookie(response, refresh_token), 200
+
+
+@_idempotent_route("/auth/login/email-otp/verify", methods=["POST"])
+@_tenant_scoped_request
+@rate_limit(max_requests_per_minute=10, endpoint_name="login_email_otp_verify", fail_closed=True)
+def verify_login_email_otp_route():
+    payload = request.get_json(silent=True) or {}
+    challenge_id = str(payload.get("challenge_id") or "").strip()
+    code = str(payload.get("code") or "").strip()
+    if not challenge_id or not re.fullmatch(r"\d{6}", code):
+        return _api_error("invalid_login_challenge", "The sign-in verification code is invalid or expired.", 401)
+
+    account = None
+    challenge_data: Dict[str, Any] = {}
+    with SessionLocal() as session:
+        challenge = session.query(MFAChallenge).filter_by(
+            id=challenge_id,
+            tenant_id=str(payload.get("tenant_id") or "").strip(),
+            challenge_type="email_otp_login",
+        ).with_for_update().first()
+        if challenge is None:
+            return _api_error("invalid_login_challenge", "The sign-in verification code is invalid or expired.", 401)
+        policy = _mfa_policy_for_tenant(challenge.tenant_id)
+        if (
+            challenge.status != "pending"
+            or _is_expired(challenge.expires_at)
+            or challenge.attempts >= policy["attempt_limit"]
+        ):
+            if challenge.status == "pending":
+                challenge.status = "expired" if _is_expired(challenge.expires_at) else "exhausted"
+                session.commit()
+            return _api_error("invalid_login_challenge", "The sign-in verification code is invalid or expired.", 401)
+
+        account = session.query(UserAccount).filter_by(
+            id=challenge.user_id,
+            tenant_id=challenge.tenant_id,
+        ).with_for_update().first()
+        challenge_data = dict(challenge.challenge_data or {})
+        if (
+            account is None
+            or account.status != "active"
+            or not bool((account.attributes or {}).get("email_verified", False))
+            or int(account.authorization_version or 0) != int(challenge_data.get("authorization_version", -1))
+        ):
+            challenge.status = "failed"
+            session.commit()
+            return _api_error("invalid_login_challenge", "The account changed after this sign-in challenge was issued.", 401)
+
+        challenge.attempts += 1
+        expected_hash = _hash_recovery_code(code)
+        if not hmac.compare_digest(challenge.code_hash, expected_hash):
+            if challenge.attempts >= policy["attempt_limit"]:
+                challenge.status = "exhausted"
+            session.commit()
+            _authentication_audit(
+                challenge.tenant_id,
+                "login.email_mfa_failed",
+                "failure",
+                user_id=challenge.user_id,
+                reason="invalid_email_otp",
+            )
+            return _api_error("invalid_login_challenge", "The sign-in verification code is invalid or expired.", 401)
+
+        challenge.status = "verified"
+        session.commit()
+
+    if account is None:
+        return _api_error("invalid_login_challenge", "The account is no longer available.", 401)
+    risk_result = challenge_data.get("risk_result")
+    if not isinstance(risk_result, dict):
+        return _api_error("invalid_login_challenge", "The sign-in challenge is invalid.", 401)
+    return _complete_webauthn_login_session(
+        account,
+        device_id=str(challenge_data.get("device_id") or ""),
+        location_info=_trusted_location_from_request(),
+        risk_result=risk_result,
+        authentication_method="password+email_otp",
+        audit_reason="email_otp_verified",
+    )
 
 
 @_idempotent_route("/auth/refresh", methods=["POST"])
@@ -2981,11 +3505,13 @@ def login():
 def refresh_auth_tokens():
     """Rotate a single-use refresh token and return its replacement token pair."""
     payload = request.get_json(silent=True)
+    if payload is None:
+        payload = {}
     if not isinstance(payload, dict):
-        return _api_error("invalid_request", "A JSON object is required.", 400)
-    token = payload.get("refresh_token")
+        return _clear_auth_refresh_cookie(_api_error("invalid_request", "A JSON object is required.", 400))
+    token = payload.get("refresh_token") or request.cookies.get(_AUTH_REFRESH_COOKIE_NAME)
     if not isinstance(token, str) or not token.strip():
-        return _api_error("invalid_request", "refresh_token is required.", 400)
+        return _clear_auth_refresh_cookie(_api_error("invalid_request", "refresh_token is required.", 400))
 
     rotated = AuthRBAC.rotate_refresh_token(
         token.strip(),
@@ -2994,7 +3520,9 @@ def refresh_auth_tokens():
         ip_address=request.remote_addr,
     )
     if rotated is None:
-        return _api_error("invalid_grant", "Refresh token is invalid, expired, revoked, or already used.", 401)
+        return _clear_auth_refresh_cookie(
+            _api_error("invalid_grant", "Refresh token is invalid, expired, revoked, or already used.", 401)
+        )
 
     user, replacement_refresh_token = rotated
     access_token = AuthRBAC.generate_token(
@@ -3002,35 +3530,2500 @@ def refresh_auth_tokens():
         username=user.username,
         tenant_id=user.tenant_id,
         roles=user.roles,
+        session_id=user.session_id,
     )
-    return jsonify({
+    response = jsonify({
         "access_token": access_token,
         "refresh_token": replacement_refresh_token,
         "token_type": "Bearer",
         "expires_in": AuthRBAC.ACCESS_TOKEN_TTL_MINUTES * 60,
-    }), 200
+        "session_id": user.session_id,
+        "user_id": user.user_id,
+        "username": user.username,
+        "tenant_id": user.tenant_id,
+    })
+    return _set_auth_refresh_cookie(response, replacement_refresh_token), 200
 
 
 @_idempotent_route("/auth/register", methods=["POST"])
 @rate_limit(max_requests_per_minute=30, tokens_per_request=1, endpoint_name="auth_register")
 def register_user():
     """Create a new local user account with password and email verification rules."""
-    data = request.json or {}
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({
+            "error": "invalid_request",
+            "message": "A JSON object is required.",
+        }), 400
     result = _register_local_user(data)
     if result.get("status") in {"accepted", "verification_resent"}:
-        return jsonify({"status": "accepted"}), 202
+        return jsonify({
+            "status": "accepted",
+            "tenant_id": _public_registration_tenant_id(),
+        }), 202
     if "error" in result:
-        return jsonify(result), 400
+        if result["error"] in {"registration_unavailable", "email_delivery_failed"}:
+            status_code = 503
+        elif result["error"] == "registration_failed":
+            status_code = 500
+        else:
+            status_code = 400
+        return jsonify(result), status_code
     return jsonify({"status": "success", **result}), 201
 
 
+_ONBOARDING_DEFAULTS = {
+    "organization_name": "",
+    "organization_logo": "",
+    "organization_description": "",
+    "legal_registered_name": "",
+    "organization_type": "",
+    "organization_type_other": "",
+    "industry": "",
+    "industry_other": "",
+    "registration_status": "In progress",
+    "registration_number": "",
+    "incorporation_date": "",
+    "registration_country": "KE",
+    "registration_authority": "",
+    "tax_identifier": "",
+    "verification_people": [],
+    "ownership_records": [],
+    "authorized_representatives": [],
+    "license_sector": "not_applicable",
+    "employee_count": "",
+    "branch_count": "",
+    "business_size": "",
+    "finance_user_count": "",
+    "country": "KE",
+    "region": "",
+    "city": "",
+    "physical_address": "",
+    "postal_address": "",
+    "postal_code": "",
+    "business_email": "",
+    "contact_phone": "",
+    "business_website": "",
+    "primary_contact_name": "",
+    "primary_contact_title": "",
+    "primary_contact_email": "",
+    "primary_contact_phone": "",
+    "preferred_display_name": "",
+    "workspace_name": "",
+    "workspace_slug": "",
+    "default_currency": "KES",
+    "time_zone": "Africa/Nairobi",
+    "use_cases": [],
+    "monthly_volume": "",
+    "reconciliation_method": "Spreadsheets",
+    "terms_accepted": False,
+    "payment_source": "M-Pesa",
+    "record_source": "Spreadsheet / CSV",
+    "selected_source_ids": [],
+    "selected_service_ids": [],
+    "financial_source_configurations": {},
+    "mpesa_configuration_draft": {
+        "shortcode": "",
+        "shortcode_type": "",
+        "business_identifier_name": "",
+        "register_callbacks": False,
+    },
+    "reconciliation_draft": {},
+}
+_ONBOARDING_MONTHLY_VOLUME_RANGES = {
+    "0-1,000",
+    "1,001-10,000",
+    "10,001-50,000",
+    "50,001+",
+}
+_ONBOARDING_MONTHLY_VOLUME_BOUNDS = {
+    "0-1,000": (0, 1000),
+    "1,001-10,000": (1001, 10000),
+    "10,001-50,000": (10001, 50000),
+    "50,001+": (50001, None),
+}
+
+
+def _onboarding_volume_recommendation(monthly_volume: str) -> Dict[str, Any]:
+    volume = monthly_volume.strip()
+    if not volume:
+        minimum = maximum = None
+    elif volume in _ONBOARDING_MONTHLY_VOLUME_BOUNDS:
+        minimum, maximum = _ONBOARDING_MONTHLY_VOLUME_BOUNDS[volume]
+    elif volume.replace(",", "").isdigit():
+        minimum = maximum = int(volume.replace(",", ""))
+    else:
+        minimum = maximum = None
+
+    def daily_average(value: Optional[int]) -> Optional[str]:
+        if value is None:
+            return None
+        average = (Decimal(value) / Decimal(30)).quantize(
+            Decimal("0.1"),
+            rounding=ROUND_HALF_UP,
+        )
+        return format(average, ".1f")
+
+    return {
+        "monthly_volume": volume,
+        "daily_average_min": daily_average(minimum),
+        "daily_average_max": daily_average(maximum),
+        "basis_days": 30,
+        "capacity_status": "not_benchmarked",
+        "recommendation": (
+            "Add a monthly transaction estimate to see its 30-day daily average. "
+            "PesaGuard has no validated capacity benchmark for this volume; "
+            "run a representative controlled test before activation."
+            if minimum is None
+            else
+            "Planning estimate only. PesaGuard has no validated capacity benchmark for this volume; "
+            "run a representative controlled test before activation."
+        ),
+    }
+_ONBOARDING_FIELD_ALIASES = {
+    "organization_name": "organization_name",
+    "organizationName": "organization_name",
+    "organization_logo": "organization_logo",
+    "organizationLogo": "organization_logo",
+    "organization_description": "organization_description",
+    "organizationDescription": "organization_description",
+    "legal_registered_name": "legal_registered_name",
+    "legalRegisteredName": "legal_registered_name",
+    "organization_type": "organization_type",
+    "organizationType": "organization_type",
+    "organization_type_other": "organization_type_other",
+    "organizationTypeOther": "organization_type_other",
+    "industry": "industry",
+    "industry_other": "industry_other",
+    "industryOther": "industry_other",
+    "registration_status": "registration_status",
+    "registrationStatus": "registration_status",
+    "registration_number": "registration_number",
+    "registrationNumber": "registration_number",
+    "incorporation_date": "incorporation_date",
+    "incorporationDate": "incorporation_date",
+    "registration_country": "registration_country",
+    "registrationCountry": "registration_country",
+    "registration_authority": "registration_authority",
+    "registrationAuthority": "registration_authority",
+    "tax_identifier": "tax_identifier",
+    "taxIdentifier": "tax_identifier",
+    "verification_people": "verification_people",
+    "ownership_records": "ownership_records",
+    "ownershipRecords": "ownership_records",
+    "authorized_representatives": "authorized_representatives",
+    "authorizedRepresentatives": "authorized_representatives",
+    "license_sector": "license_sector",
+    "licenseSector": "license_sector",
+    "employee_count": "employee_count",
+    "employeeCount": "employee_count",
+    "branch_count": "branch_count",
+    "branchCount": "branch_count",
+    "business_size": "business_size",
+    "businessSize": "business_size",
+    "finance_user_count": "finance_user_count",
+    "financeUserCount": "finance_user_count",
+    "country": "country",
+    "region": "region",
+    "city": "city",
+    "physical_address": "physical_address",
+    "physicalAddress": "physical_address",
+    "postal_address": "postal_address",
+    "postalAddress": "postal_address",
+    "postal_code": "postal_code",
+    "postalCode": "postal_code",
+    "business_email": "business_email",
+    "businessEmail": "business_email",
+    "contact_phone": "contact_phone",
+    "contactPhone": "contact_phone",
+    "business_website": "business_website",
+    "businessWebsite": "business_website",
+    "primary_contact_name": "primary_contact_name",
+    "primaryContactName": "primary_contact_name",
+    "primary_contact_title": "primary_contact_title",
+    "primaryContactTitle": "primary_contact_title",
+    "primary_contact_email": "primary_contact_email",
+    "primaryContactEmail": "primary_contact_email",
+    "primary_contact_phone": "primary_contact_phone",
+    "primaryContactPhone": "primary_contact_phone",
+    "preferred_display_name": "preferred_display_name",
+    "preferredDisplayName": "preferred_display_name",
+    "workspace_name": "workspace_name",
+    "workspaceName": "workspace_name",
+    "workspace_slug": "workspace_slug",
+    "workspaceSlug": "workspace_slug",
+    "default_currency": "default_currency",
+    "defaultCurrency": "default_currency",
+    "time_zone": "time_zone",
+    "timeZone": "time_zone",
+    "use_cases": "use_cases",
+    "useCases": "use_cases",
+    "monthly_volume": "monthly_volume",
+    "monthlyVolume": "monthly_volume",
+    "reconciliation_method": "reconciliation_method",
+    "reconciliationMethod": "reconciliation_method",
+    "terms_accepted": "terms_accepted",
+    "termsAccepted": "terms_accepted",
+    "payment_source": "payment_source",
+    "paymentSource": "payment_source",
+    "record_source": "record_source",
+    "recordSource": "record_source",
+    "selected_source_ids": "selected_source_ids",
+    "selectedSourceIds": "selected_source_ids",
+    "selected_service_ids": "selected_service_ids",
+    "selectedServiceIds": "selected_service_ids",
+    "financial_source_configurations": "financial_source_configurations",
+    "financialSourceConfigurations": "financial_source_configurations",
+    "mpesa_configuration_draft": "mpesa_configuration_draft",
+    "mpesaConfigurationDraft": "mpesa_configuration_draft",
+    "reconciliation_draft": "reconciliation_draft",
+    "reconciliationDraft": "reconciliation_draft",
+}
+
+
+def _normalize_onboarding_updates(updates: Any) -> Dict[str, Any]:
+    """Normalize camelCase and legacy onboarding fields to the canonical snake_case contract."""
+    if not isinstance(updates, dict):
+        return {}
+    normalized: Dict[str, Any] = {}
+    for raw_key, value in updates.items():
+        if raw_key is None:
+            continue
+        key = str(raw_key)
+        canonical_key = _ONBOARDING_FIELD_ALIASES.get(key)
+        if canonical_key is None:
+            candidate = re.sub(r"(?<!^)(?=[A-Z])", "_", key).lower()
+            canonical_key = _ONBOARDING_FIELD_ALIASES.get(candidate)
+        if canonical_key is not None:
+            normalized[canonical_key] = value
+    return normalized
+
+
+_ONBOARDING_ORGANIZATION_TYPES = {
+    "Sole Proprietorship",
+    "Partnership",
+    "Limited Liability Partnership (LLP)",
+    "Private Limited Company",
+    "Public Limited Company",
+    "Financial Institution",
+    "Healthcare Institution",
+    "Educational Institution",
+    "Nonprofit Organization",
+    "Non-Governmental Organization (NGO)",
+    "Cooperative Society",
+    "Trust or Foundation",
+    "SACCO",
+    "Microfinance Institution",
+    "Bank or Financial Institution",
+    "Government Agency",
+    "State Corporation",
+    "Religious Organization",
+    "Association or Membership Organization",
+    "Social Enterprise",
+    "Franchise Organization",
+    "Startup",
+    "Corporation",
+    "Other",
+    "Merchant",
+    "Retail business",
+    "Financial services",
+    "Other organization",
+}
+_ONBOARDING_INDUSTRIES = {
+    "SACCOs and Credit Cooperatives",
+    "Retail and Wholesale",
+    "Fintech Companies",
+    "Payment Service Providers",
+    "E-commerce and Online Marketplaces",
+    "Supermarkets and Multi-Branch Retailers",
+    "Distribution and FMCG",
+    "Transport and Logistics",
+    "Hospitality and Tourism",
+    "Education",
+    "Healthcare",
+    "Microfinance",
+    "Schools and Educational Institutions",
+    "Healthcare Providers",
+    "Microfinance Institutions",
+    "Real Estate and Property Management",
+    "Utilities and Service Providers",
+    "NGOs and Nonprofit Organizations",
+    "Manufacturing",
+    "Restaurants and Food Services",
+    "Pharmacies",
+    "Fuel Stations and Petroleum Retailers",
+    "Insurance Companies",
+    "Banks and Financial Institutions",
+    "Digital Lending Platforms",
+    "Agricultural Cooperatives and Agribusinesses",
+    "Professional Services Firms",
+    "Franchise Businesses",
+    "Parking and Ticketing Operators",
+    "Religious Organizations",
+    "Gym and Fitness Businesses",
+    "Subscription-Based Businesses",
+    "Travel Agencies and Tour Operators",
+    "Fuel Stations",
+    "Insurance",
+    "Banking",
+    "Digital Lending",
+    "Agriculture and Agribusiness",
+    "Professional Services",
+    "Other",
+    "Financial services",
+}
+_ONBOARDING_REGISTRATION_STATUSES = {"Yes", "No", "In progress"}
+_ONBOARDING_BUSINESS_SIZES = {"Micro", "Small", "Medium", "Large"}
+_ONBOARDING_CURRENCIES = {"KES", "USD", "UGX", "TZS", "RWF", "EUR", "GBP"}
+_ONBOARDING_COUNTRIES = {
+    "KE": "Kenya",
+    "UG": "Uganda",
+    "TZ": "Tanzania",
+    "RW": "Rwanda",
+    "BI": "Burundi",
+    "ET": "Ethiopia",
+    "SO": "Somalia",
+    "SS": "South Sudan",
+    "GB": "United Kingdom",
+    "US": "United States",
+    "AE": "United Arab Emirates",
+    "IN": "India",
+    "ZA": "South Africa",
+}
+_ONBOARDING_COUNTRY_CODES_BY_NAME = {
+    name.casefold(): code for code, name in _ONBOARDING_COUNTRIES.items()
+}
+_ONBOARDING_USE_CASES = {
+    "M-Pesa transaction reconciliation",
+    "Transaction monitoring",
+    "Data quality checks",
+    "Fraud and anomaly detection",
+    "Financial reporting",
+}
+_ONBOARDING_RECONCILIATION_METHODS = {
+    "Spreadsheets",
+    "Accounting software",
+    "Manual processes",
+    "Another system",
+}
+
+
+_MAX_ONBOARDING_LOGO_BYTES = 384 * 1024
+
+
+def _validate_onboarding_logo(value: str) -> bool:
+    if value == "":
+        return True
+    match = re.fullmatch(
+        r"data:(image/(?:png|jpeg|webp|svg\+xml));base64,([A-Za-z0-9+/]*={0,2})",
+        value,
+        re.IGNORECASE,
+    )
+    if match is None or len(match.group(2)) > ((_MAX_ONBOARDING_LOGO_BYTES + 2) // 3) * 4:
+        return False
+    try:
+        image_bytes = base64.b64decode(match.group(2), validate=True)
+    except (ValueError, base64.binascii.Error):
+        return False
+    if not image_bytes or len(image_bytes) > _MAX_ONBOARDING_LOGO_BYTES:
+        return False
+
+    image_type = match.group(1).lower()
+    if image_type == "image/png":
+        return image_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+    if image_type == "image/jpeg":
+        return image_bytes.startswith(b"\xff\xd8\xff")
+    if image_type == "image/webp":
+        return image_bytes.startswith(b"RIFF") and image_bytes[8:12] == b"WEBP"
+
+    try:
+        svg_text = image_bytes.decode("utf-8-sig")
+        if re.search(r"<!DOCTYPE|<!ENTITY", svg_text, re.IGNORECASE):
+            return False
+        root = ElementTree.fromstring(svg_text)
+    except (UnicodeDecodeError, ElementTree.ParseError):
+        return False
+    if root.tag.rsplit("}", 1)[-1].lower() != "svg":
+        return False
+    for element in root.iter():
+        if element.tag.rsplit("}", 1)[-1].lower() in {"script", "foreignobject"}:
+            return False
+        for attribute, attribute_value in element.attrib.items():
+            attribute_name = attribute.rsplit("}", 1)[-1].lower()
+            value_lower = attribute_value.strip().lower()
+            if attribute_name.startswith("on"):
+                return False
+            if attribute_name in {"href", "src"} and value_lower and not value_lower.startswith("#"):
+                return False
+            if "url(" in value_lower:
+                url_references = re.findall(r"url\(\s*([^)]*?)\s*\)", value_lower)
+                if not url_references or any(not reference.startswith("#") for reference in url_references):
+                    return False
+            if "@import" in value_lower or "expression(" in value_lower:
+                return False
+    return True
+
+
+def _onboarding_organization_is_complete(data: Dict[str, Any]) -> bool:
+    return bool(
+        data["organization_name"]
+        and data["organization_logo"]
+        and data["organization_type"] in _ONBOARDING_ORGANIZATION_TYPES
+        and (data["organization_type"] != "Other" or data["organization_type_other"])
+        and data["industry"]
+        and (data["industry"] != "Other" or data["industry_other"])
+        and data["registration_number"].strip()
+        and data["tax_identifier"].strip()
+        and data["registration_country"] in _ONBOARDING_COUNTRIES
+        and data["country"] in _ONBOARDING_COUNTRIES
+        and re.fullmatch(r"\+[1-9][0-9]{6,14}", data["contact_phone"])
+        and data["region"]
+        and data["city"]
+    )
+
+
+def _is_supported_time_zone(value: str) -> bool:
+    try:
+        ZoneInfo(value)
+    except (ValueError, ZoneInfoNotFoundError):
+        return False
+    return True
+
+
+def _onboarding_registration_number_exists(session, tenant_id: str, registration_number: str) -> bool:
+    normalized_registration_number = registration_number.strip().casefold()
+    if not normalized_registration_number:
+        return False
+    organizations = session.query(Organization).filter_by(tenant_id=tenant_id).all()
+    return any(
+        str((organization.settings or {}).get("registration_number", "")).strip().casefold()
+        == normalized_registration_number
+        for organization in organizations
+    )
+
+
+def _kra_pin_fingerprint(pin: str, legal_name: str) -> str:
+    secret = os.getenv("JWT_SECRET_KEY", "").encode("utf-8")
+    normalized_pin = re.sub(r"\s+", "", pin).upper()
+    normalized_name = re.sub(r"[^a-z0-9]+", "", legal_name.casefold())
+    if not secret or not normalized_name or len(normalized_name) > 512:
+        return ""
+    attestation = f"onboarding-kra-pin:{normalized_pin}:{normalized_name}"
+    return hmac.new(secret, attestation.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _onboarding_kra_pin_is_verified(state: Dict[str, Any], pin: str, legal_name: str) -> bool:
+    validation = state.get("kra_pin_validation")
+    if not isinstance(validation, dict):
+        return False
+    fingerprint = _kra_pin_fingerprint(pin, legal_name)
+    stored_fingerprint = validation.get("fingerprint")
+    verified_at_value = validation.get("verified_at")
+    if (
+        not fingerprint
+        or validation.get("pin_active") is not True
+        or not isinstance(stored_fingerprint, str)
+        or not isinstance(verified_at_value, str)
+    ):
+        return False
+    try:
+        verified_at = datetime.fromisoformat(verified_at_value)
+    except ValueError:
+        return False
+    if verified_at.tzinfo is None:
+        verified_at = verified_at.replace(tzinfo=timezone.utc)
+    age = datetime.now(timezone.utc) - verified_at.astimezone(timezone.utc)
+    return bool(
+        timedelta(0) <= age
+        and hmac.compare_digest(stored_fingerprint, fingerprint)
+    )
+
+
+def _onboarding_state(account: UserAccount) -> Dict[str, Any]:
+    attributes = dict(account.attributes or {})
+    state = attributes.get("onboarding")
+    if not isinstance(state, dict) or not isinstance(state.get("required"), bool):
+        default_data = dict(_ONBOARDING_DEFAULTS)
+        default_data["volume_recommendation"] = _onboarding_volume_recommendation(
+            default_data["monthly_volume"]
+        )
+        return {
+            "onboarding_required": False,
+            "current_step": "complete",
+            "data": default_data,
+        }
+    saved_data = state.get("data")
+    data = dict(_ONBOARDING_DEFAULTS)
+    if isinstance(saved_data, dict):
+        for key in _ONBOARDING_DEFAULTS:
+            value = saved_data.get(key)
+            if key in {
+                "verification_people",
+                "ownership_records",
+                "authorized_representatives",
+                "mpesa_configuration_draft",
+            } and isinstance(value, str):
+                value = decrypt_value(value)
+            if type(value) is type(_ONBOARDING_DEFAULTS[key]):
+                data[key] = value
+    data["verification_people"] = normalize_verification_people(data["verification_people"])
+    data["ownership_records"] = normalize_ownership_records(data["ownership_records"])
+    data["authorized_representatives"] = normalize_authorized_representatives(
+        data["authorized_representatives"]
+    )
+    data["volume_recommendation"] = _onboarding_volume_recommendation(data["monthly_volume"])
+    for key in ("country", "registration_country"):
+        country_value = str(data[key]).strip()
+        data[key] = _ONBOARDING_COUNTRY_CODES_BY_NAME.get(country_value.casefold(), country_value.upper())
+    current_step = state.get("current_step")
+    if current_step == "ownership":
+        current_step = "sources"
+    if current_step not in {
+        "organization", "verification", "sources", "reconciliation",
+        "security", "review", "workspace", "use", "complete",
+    }:
+        current_step = "organization" if state["required"] else "complete"
+    return {
+        "onboarding_required": state["required"],
+        "current_step": current_step,
+        "data": data,
+        "kra_pin_verified": _onboarding_kra_pin_is_verified(
+            state,
+            data["tax_identifier"],
+            data["legal_registered_name"] or data["organization_name"],
+        ),
+        "kra_pin_name_match_status": (
+            "matched"
+            if isinstance(state.get("kra_pin_validation"), dict)
+            and state["kra_pin_validation"].get("name_matches") is True
+            else "review_required"
+            if isinstance(state.get("kra_pin_validation"), dict)
+            and state["kra_pin_validation"].get("pin_active") is True
+            else "unavailable"
+        ),
+        **(
+            {"organization_id": state["organization_id"]}
+            if isinstance(state.get("organization_id"), str)
+            else {}
+        ),
+    }
+
+
+def _authenticated_onboarding_account():
+    principal = get_current_user()
+    if principal is None or not principal.user_id or not principal.tenant_id:
+        return None, None
+    session = SessionLocal()
+    account = session.query(UserAccount).filter_by(
+        id=principal.user_id,
+        tenant_id=principal.tenant_id,
+    ).with_for_update().first()
+    return session, account
+
+
+def _onboarding_has_verified_financial_source(session, tenant_id: str) -> bool:
+    providers = session.query(PaymentProvider.health_details).filter_by(
+        tenant_id=tenant_id,
+        status="active",
+        connection_status="connected",
+        provider_type="mpesa",
+    ).all()
+    return any(
+        isinstance(health_details, dict)
+        and health_details.get("callback_status") in {"registered", "received"}
+        for (health_details,) in providers
+    )
+
+
+def _onboarding_has_saved_financial_source(session, tenant_id: str) -> bool:
+    return session.query(PaymentProvider.id).filter_by(
+        tenant_id=tenant_id,
+        provider_type="mpesa",
+    ).first() is not None
+
+
+@_idempotent_route("/auth/onboarding", methods=["GET"])
+@require_auth()
+@rate_limit(max_requests_per_minute=60, endpoint_name="auth_onboarding_status")
+def get_onboarding_status():
+    """Return the authenticated account's tenant-scoped onboarding state."""
+    session, account = _authenticated_onboarding_account()
+    if session is None:
+        return _api_error("not_authenticated", "Authentication is required.", 401)
+    try:
+        if account is None:
+            return _api_error("user_not_found", "The authenticated user was not found.", 404)
+        identity = session.query(UserIdentity).filter_by(
+            user_id=account.id,
+            tenant_id=account.tenant_id,
+        ).first()
+        result = _onboarding_state(account)
+        result["user"] = {
+            "display_name": (identity.display_name if identity else None)
+            or account.username,
+            "email": (identity.email if identity else None)
+            or account.email
+            or account.username,
+            "email_verified": bool(identity and identity.email_verified),
+        }
+        result["supported_time_zones"] = sorted(available_timezones())
+        result["supported_currencies"] = sorted(_ONBOARDING_CURRENCIES)
+        return jsonify(result), 200
+    finally:
+        session.close()
+
+
+@_idempotent_route("/auth/onboarding/progress", methods=["POST"])
+@require_auth()
+@rate_limit(max_requests_per_minute=30, endpoint_name="auth_onboarding_progress")
+def save_onboarding_progress():
+    """Persist allowlisted onboarding fields for the authenticated user."""
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or set(payload) != {"current_step", "data"}:
+        return _api_error("invalid_request", "current_step and data are required.", 400)
+    current_step = payload.get("current_step")
+    if current_step == "ownership":
+        current_step = "sources"
+    updates = payload.get("data")
+    if (
+        not isinstance(current_step, str)
+        or current_step not in {
+            "organization", "verification", "sources", "reconciliation",
+            "security", "review", "workspace", "use",
+        }
+        or not isinstance(updates, dict)
+    ):
+        return _api_error("invalid_request", "Onboarding step or data is invalid.", 400)
+    normalized_updates = _normalize_onboarding_updates(updates)
+    unsupported_fields = []
+    for raw_key in updates:
+        key = str(raw_key)
+        canonical_key = _ONBOARDING_FIELD_ALIASES.get(key)
+        if canonical_key is None:
+            candidate = re.sub(r"(?<!^)(?=[A-Z])", "_", key).lower()
+            canonical_key = _ONBOARDING_FIELD_ALIASES.get(candidate)
+        if canonical_key is None or canonical_key not in _ONBOARDING_DEFAULTS:
+            unsupported_fields.append(key)
+    if unsupported_fields or not normalized_updates:
+        return _api_error("invalid_request", "Onboarding data contains unsupported fields.", 400)
+
+    validated_updates: Dict[str, Any] = {}
+    selected_source_ids = _validate_onboarding_source_ids(
+        normalized_updates.get("selected_source_ids", [])
+    )
+    if selected_source_ids is None:
+        return _api_error("invalid_request", "selected_source_ids is invalid.", 400)
+    selected_service_ids = _validate_onboarding_service_ids(
+        normalized_updates.get("selected_service_ids", [])
+    )
+    if selected_service_ids is None:
+        return _api_error("invalid_request", "selected_service_ids is invalid.", 400)
+    for key, value in normalized_updates.items():
+        if key == "organization_logo":
+            if not isinstance(value, str) or not _validate_onboarding_logo(value):
+                return _api_error(
+                    "invalid_request",
+                    "organization_logo must be a supported image no larger than 384 KiB.",
+                    400,
+                )
+            validated_updates[key] = value
+            continue
+        if key == "use_cases":
+            if (
+                not isinstance(value, list)
+                or len(value) > len(_ONBOARDING_USE_CASES)
+                or any(not isinstance(item, str) or item not in _ONBOARDING_USE_CASES for item in value)
+                or len(set(value)) != len(value)
+            ):
+                return _api_error("invalid_request", "use_cases is invalid.", 400)
+            validated_updates[key] = value
+            continue
+        if key == "selected_source_ids":
+            validated_updates[key] = selected_source_ids
+            continue
+        if key == "selected_service_ids":
+            validated_updates[key] = selected_service_ids
+            continue
+        if key == "financial_source_configurations":
+            configurations = _validate_onboarding_source_configurations(value, selected_source_ids)
+            if configurations is None:
+                return _api_error("invalid_request", "financial_source_configurations is invalid.", 400)
+            validated_updates[key] = configurations
+            continue
+        if key == "mpesa_configuration_draft":
+            draft = _validate_mpesa_configuration_draft(value)
+            if draft is None:
+                return _api_error("invalid_request", "mpesa_configuration_draft is invalid.", 400)
+            validated_updates[key] = draft
+            continue
+        if key == "reconciliation_draft":
+            draft = _validate_onboarding_reconciliation_draft(value, selected_source_ids)
+            if draft is None:
+                return _api_error("invalid_request", "reconciliation_draft is invalid.", 400)
+            validated_updates[key] = draft
+            continue
+        if key == "verification_people":
+            try:
+                validated_updates[key] = normalize_verification_people(value)
+            except OnboardingEvidenceError as exc:
+                return _api_error("invalid_request", str(exc), 400)
+            continue
+        if key == "ownership_records":
+            try:
+                validated_updates[key] = normalize_ownership_records(value)
+            except OnboardingEvidenceError as exc:
+                return _api_error("invalid_request", str(exc), 400)
+            continue
+        if key == "authorized_representatives":
+            try:
+                validated_updates[key] = normalize_authorized_representatives(value)
+            except OnboardingEvidenceError as exc:
+                return _api_error("invalid_request", str(exc), 400)
+            continue
+        if key == "license_sector":
+            if value not in {
+                "not_applicable",
+                "banking",
+                "telecommunications",
+                "insurance",
+                "other_regulated",
+            }:
+                return _api_error("invalid_request", "license_sector is invalid.", 400)
+            validated_updates[key] = value
+            continue
+        if key == "terms_accepted":
+            if not isinstance(value, bool):
+                return _api_error("invalid_request", "terms_accepted must be a boolean.", 400)
+            validated_updates[key] = value
+            continue
+        if not isinstance(value, str):
+            return _api_error("invalid_request", f"{key} must be a string.", 400)
+        normalized = value.strip()
+        maximum_lengths = {
+            "organization_name": 160,
+            "organization_description": 1000,
+            "legal_registered_name": 160,
+            "organization_type": 64,
+            "organization_type_other": 100,
+            "industry": 100,
+            "industry_other": 100,
+            "registration_status": 20,
+            "registration_number": 100,
+            "incorporation_date": 10,
+            "registration_country": 80,
+            "registration_authority": 120,
+            "tax_identifier": 100,
+            "employee_count": 10,
+            "branch_count": 10,
+            "business_size": 16,
+            "finance_user_count": 10,
+            "country": 80,
+            "region": 100,
+            "city": 100,
+            "physical_address": 255,
+            "postal_address": 255,
+            "postal_code": 32,
+            "business_email": 254,
+            "contact_phone": 64,
+            "business_website": 255,
+            "primary_contact_name": 160,
+            "primary_contact_title": 100,
+            "primary_contact_email": 254,
+            "primary_contact_phone": 64,
+            "preferred_display_name": 160,
+            "workspace_name": 160,
+            "workspace_slug": 80,
+            "default_currency": 3,
+            "time_zone": 64,
+            "monthly_volume": 24,
+            "reconciliation_method": 64,
+            "payment_source": 64,
+            "record_source": 80,
+        }
+        maximum_length = maximum_lengths[key]
+        if len(normalized) > maximum_length or any(ord(character) < 32 for character in normalized):
+            return _api_error("invalid_request", f"{key} is invalid.", 400)
+        if key == "organization_type" and normalized not in _ONBOARDING_ORGANIZATION_TYPES:
+            return _api_error("invalid_request", "organization_type is invalid.", 400)
+        if key == "industry" and normalized not in _ONBOARDING_INDUSTRIES:
+            return _api_error("invalid_request", "industry is invalid.", 400)
+        if key == "registration_status" and normalized and normalized not in _ONBOARDING_REGISTRATION_STATUSES:
+            return _api_error("invalid_request", "registration_status is invalid.", 400)
+        if key == "business_size" and normalized and normalized not in _ONBOARDING_BUSINESS_SIZES:
+            return _api_error("invalid_request", "business_size is invalid.", 400)
+        if key in {"country", "registration_country"}:
+            normalized = _ONBOARDING_COUNTRY_CODES_BY_NAME.get(normalized.casefold(), normalized.upper())
+            if normalized not in _ONBOARDING_COUNTRIES:
+                return _api_error("invalid_request", f"{key} is invalid.", 400)
+        if key in {"employee_count", "branch_count", "finance_user_count"} and normalized and not re.fullmatch(r"[0-9]+", normalized):
+            return _api_error("invalid_request", f"{key} must be a non-negative whole number.", 400)
+        if key == "branch_count" and normalized and int(normalized) < 1:
+            return _api_error("invalid_request", "branch_count must be at least one.", 400)
+        if key == "incorporation_date" and normalized:
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", normalized):
+                return _api_error("invalid_request", "incorporation_date is invalid.", 400)
+            try:
+                datetime.strptime(normalized, "%Y-%m-%d")
+            except ValueError:
+                return _api_error("invalid_request", "incorporation_date is invalid.", 400)
+        if key == "business_email" and normalized and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", normalized):
+            return _api_error("invalid_request", "business_email is invalid.", 400)
+        if key == "primary_contact_email" and normalized and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", normalized):
+            return _api_error("invalid_request", "primary_contact_email is invalid.", 400)
+        if key == "business_website" and normalized:
+            parsed_website = urlparse(normalized)
+            if parsed_website.scheme not in {"http", "https"} or not parsed_website.hostname:
+                return _api_error("invalid_request", "business_website is invalid.", 400)
+        if key == "contact_phone" and normalized:
+            normalized = re.sub(r"[ \t().-]", "", normalized)
+            if not re.fullmatch(r"\+[1-9][0-9]{6,14}", normalized):
+                return _api_error("invalid_request", "contact_phone must include a valid international country code.", 400)
+        if key == "workspace_slug" and normalized and not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", normalized):
+            return _api_error("invalid_request", "workspace_slug is invalid.", 400)
+        if key == "default_currency" and normalized not in _ONBOARDING_CURRENCIES:
+            return _api_error("invalid_request", "default_currency is invalid.", 400)
+        if key == "time_zone" and normalized and not _is_supported_time_zone(normalized):
+            return _api_error("invalid_request", "time_zone is invalid.", 400)
+        if key == "monthly_volume" and normalized and not (
+            normalized.replace(",", "").isdigit()
+            or normalized in _ONBOARDING_MONTHLY_VOLUME_RANGES
+        ):
+            return _api_error("invalid_request", "monthly_volume is invalid.", 400)
+        if key == "payment_source" and normalized != "M-Pesa":
+            return _api_error("invalid_request", "payment_source is invalid.", 400)
+        if key == "reconciliation_method" and normalized and normalized not in _ONBOARDING_RECONCILIATION_METHODS:
+            return _api_error("invalid_request", "reconciliation_method is invalid.", 400)
+        if key == "record_source" and normalized not in {
+            "Spreadsheet / CSV",
+            "Accounting export",
+            "POS export",
+            "Other ledger export",
+        }:
+            return _api_error("invalid_request", "record_source is invalid.", 400)
+        validated_updates[key] = normalized
+
+    session, account = _authenticated_onboarding_account()
+    if session is None:
+        return _api_error("not_authenticated", "Authentication is required.", 401)
+    try:
+        if account is None:
+            return _api_error("user_not_found", "The authenticated user was not found.", 404)
+        state = dict((account.attributes or {}).get("onboarding") or {})
+        if state.get("required") is not True:
+            return _api_error("onboarding_complete", "Onboarding is already complete.", 409)
+        if current_step in {"reconciliation", "security", "review", "workspace", "use"} and not (
+            _onboarding_has_saved_financial_source(session, account.tenant_id)
+        ):
+            return _api_error(
+                "financial_source_configuration_required",
+                "Save an M-Pesa configuration before continuing onboarding.",
+                409,
+            )
+        previous_data = state.get("data")
+        data = dict(_ONBOARDING_DEFAULTS)
+        saved_data = state.get("data")
+        if isinstance(saved_data, dict):
+            for key in _ONBOARDING_DEFAULTS:
+                value = saved_data.get(key)
+                if key in {
+                    "verification_people",
+                    "ownership_records",
+                    "authorized_representatives",
+                    "mpesa_configuration_draft",
+                } and isinstance(value, str):
+                    value = decrypt_value(value)
+                if type(value) is type(_ONBOARDING_DEFAULTS[key]):
+                    data[key] = value
+        data["verification_people"] = normalize_verification_people(data["verification_people"])
+        data["ownership_records"] = normalize_ownership_records(data["ownership_records"])
+        data["authorized_representatives"] = normalize_authorized_representatives(
+            data["authorized_representatives"]
+        )
+        previous_verification_data = {
+            key: data[key]
+            for key in (
+                "organization_name",
+                "legal_registered_name",
+                "organization_type",
+                "organization_type_other",
+                "registration_status",
+                "registration_number",
+                "registration_country",
+                "tax_identifier",
+                "verification_people",
+                "ownership_records",
+                "authorized_representatives",
+                "license_sector",
+            )
+        }
+        data.update(validated_updates)
+        verification_fields = set(previous_verification_data)
+        if any(
+            key in verification_fields and data[key] != previous_verification_data[key]
+            for key in validated_updates
+        ):
+            _invalidate_onboarding_verification_approval(session, account.tenant_id, account.id)
+        organization_complete = _onboarding_organization_is_complete(data)
+        workspace_complete = bool(
+            data["workspace_name"]
+            and re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", data["workspace_slug"])
+            and data["default_currency"] in _ONBOARDING_CURRENCIES
+            and _is_supported_time_zone(data["time_zone"])
+        )
+        if current_step in {
+            "verification", "sources", "reconciliation", "security",
+            "review", "workspace", "use",
+        } and not organization_complete:
+            return _api_error(
+                "onboarding_incomplete",
+                "Complete the required organization details before continuing.",
+                422,
+            )
+        if current_step in {
+            "verification", "sources", "reconciliation", "security",
+            "review", "use",
+        } and not workspace_complete:
+            return _api_error(
+                "onboarding_incomplete",
+                "Complete the required workspace settings before continuing.",
+                422,
+            )
+        if current_step in {
+            "sources", "reconciliation", "security", "review", "use",
+        }:
+            required_documents = required_evidence_types(data["license_sector"])
+            uploaded_documents = {
+                document_type
+                for (document_type,) in session.query(OnboardingEvidenceDocument.document_type)
+                .filter_by(tenant_id=account.tenant_id, user_id=account.id)
+                .all()
+            }
+            if required_documents - uploaded_documents:
+                return _api_error(
+                    "onboarding_verification_incomplete",
+                    "Upload the required organization verification documents before continuing.",
+                    422,
+                )
+        if current_step in {
+            "verification", "sources", "reconciliation", "security",
+            "review", "workspace", "use",
+        } and data["registration_number"]:
+            if _onboarding_registration_number_exists(session, account.tenant_id, data["registration_number"]):
+                return _api_error(
+                    "duplicate_organization",
+                    "An organization with this registration number already exists in this workspace.",
+                    409,
+                )
+        if current_step == "workspace" and not _onboarding_has_submitted_verification(session, account):
+            return _api_error(
+                "organization_verification_required",
+                "Submit the required organization documents before continuing onboarding.",
+                409,
+            )
+        if any(
+            key in normalized_updates
+            and data[key] != previous_verification_data[key]
+            for key in ("organization_name", "legal_registered_name", "tax_identifier")
+        ):
+            state.pop("kra_pin_validation", None)
+        stored_data = dict(data)
+        stored_data["verification_people"] = encrypt_value(data["verification_people"])
+        stored_data["ownership_records"] = encrypt_value(data["ownership_records"])
+        stored_data["authorized_representatives"] = encrypt_value(data["authorized_representatives"])
+        stored_data["mpesa_configuration_draft"] = encrypt_value(data["mpesa_configuration_draft"])
+        state.update({"required": True, "current_step": current_step, "data": stored_data})
+        attributes = dict(account.attributes or {})
+        attributes["onboarding"] = state
+        account.attributes = attributes
+        session.commit()
+        response_data = dict(data)
+        response_data["volume_recommendation"] = _onboarding_volume_recommendation(
+            data["monthly_volume"]
+        )
+        return jsonify({
+            "onboarding_required": True,
+            "current_step": current_step,
+            "data": response_data,
+        }), 200
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+
+
+_ONBOARDING_EVIDENCE_TYPES = {
+    "certificate_of_incorporation",
+    "memorandum_articles",
+    "beneficial_ownership_disclosure",
+    "regulatory_license",
+}
+
+
+def _onboarding_evidence_metadata(document: OnboardingEvidenceDocument) -> Dict[str, Any]:
+    return {
+        "id": document.id,
+        "document_type": document.document_type,
+        "file_name": document.file_name,
+        "content_type": document.content_type,
+        "size_bytes": document.size_bytes,
+        "content_sha256": document.content_sha256,
+        "storage_status": document.storage_status,
+        "uploaded_at": document.updated_at.isoformat(),
+    }
+
+
+def _onboarding_r2_storage():
+    from pesaguard_backend_pipeline.r2_storage import create_r2_storage
+
+    return create_r2_storage()
+
+
+@_idempotent_route("/auth/onboarding/verification-documents", methods=["GET"])
+@require_auth()
+@rate_limit(max_requests_per_minute=30, endpoint_name="auth_onboarding_evidence_list")
+def list_onboarding_evidence_documents():
+    principal = get_current_user()
+    if principal is None or not principal.user_id or not principal.tenant_id:
+        return _api_error("not_authenticated", "Authentication is required.", 401)
+    session = SessionLocal()
+    try:
+        documents = (
+            session.query(OnboardingEvidenceDocument)
+            .filter_by(tenant_id=principal.tenant_id, user_id=principal.user_id)
+            .order_by(OnboardingEvidenceDocument.document_type.asc())
+            .all()
+        )
+        return jsonify({"documents": [_onboarding_evidence_metadata(doc) for doc in documents]}), 200
+    finally:
+        session.close()
+
+
+@_idempotent_route("/auth/onboarding/verification-documents", methods=["POST"])
+@require_auth()
+@rate_limit(max_requests_per_minute=10, endpoint_name="auth_onboarding_evidence_upload")
+def upload_onboarding_evidence_document():
+    request.max_content_length = MAX_ONBOARDING_EVIDENCE_BYTES + 64 * 1024
+    principal = get_current_user()
+    if principal is None or not principal.user_id or not principal.tenant_id:
+        return _api_error("not_authenticated", "Authentication is required.", 401)
+
+    document_type = str(request.form.get("document_type") or "").strip()
+    uploaded_file = request.files.get("file")
+    if document_type not in _ONBOARDING_EVIDENCE_TYPES or uploaded_file is None:
+        return _api_error("invalid_request", "Choose a supported document type and a file.", 400)
+
+    filename = secure_filename(uploaded_file.filename or "")
+    if not filename or len(filename) > 255:
+        return _api_error("invalid_request", "The selected file name is invalid.", 400)
+    staged_file = tempfile.SpooledTemporaryFile(max_size=1024 * 1024, mode="w+b")
+    try:
+        size_bytes = 0
+        digest = hashlib.sha256()
+        while chunk := uploaded_file.stream.read(64 * 1024):
+            size_bytes += len(chunk)
+            if size_bytes > MAX_ONBOARDING_EVIDENCE_BYTES:
+                raise OnboardingEvidenceError("Choose a file no larger than 5 MB.")
+            digest.update(chunk)
+            staged_file.write(chunk)
+        staged_file.seek(0)
+        content = staged_file.read()
+        staged_file.seek(0)
+        content_type = validate_evidence_file(
+            filename,
+            uploaded_file.mimetype or "",
+            content,
+        )
+    except OnboardingEvidenceError as exc:
+        staged_file.close()
+        return _api_error("invalid_evidence_file", str(exc), 400)
+    except Exception:
+        staged_file.close()
+        raise
+
+    content_sha256 = digest.hexdigest()
+    session = SessionLocal()
+    try:
+        account = session.query(UserAccount).filter_by(
+            id=principal.user_id,
+            tenant_id=principal.tenant_id,
+        ).with_for_update().first()
+        if account is None:
+            return _api_error("user_not_found", "The authenticated user was not found.", 404)
+        onboarding = (account.attributes or {}).get("onboarding")
+        if not isinstance(onboarding, dict) or onboarding.get("required") is not True:
+            return _api_error("onboarding_complete", "Organization onboarding is already complete.", 409)
+
+        document = session.query(OnboardingEvidenceDocument).filter_by(
+            tenant_id=principal.tenant_id,
+            user_id=principal.user_id,
+            document_type=document_type,
+        ).with_for_update().first()
+        evidence_changed = document is None or document.content_sha256 != content_sha256
+        if document is None:
+            document = OnboardingEvidenceDocument(
+                tenant_id=principal.tenant_id,
+                user_id=principal.user_id,
+                document_type=document_type,
+            )
+            session.add(document)
+        from pesaguard_backend_pipeline.r2_storage import build_document_key
+
+        storage = _onboarding_r2_storage()
+        r2_key = build_document_key(
+            principal.tenant_id,
+            filename,
+            uuid.uuid4().hex,
+        )
+        document.file_name = filename
+        document.content_type = content_type
+        document.size_bytes = size_bytes
+        document.content_sha256 = content_sha256
+        document.encrypted_content = None
+        document.r2_key = r2_key
+        document.storage_status = "processing"
+        document.uploaded_by = principal.user_id
+        if evidence_changed:
+            _invalidate_onboarding_verification_approval(session, principal.tenant_id, principal.user_id)
+        session.commit()
+        staged_file.seek(0)
+        try:
+            storage.put_object(
+                r2_key,
+                staged_file,
+                content_type,
+                content_sha256,
+                size_bytes,
+            )
+        except Exception:
+            session.rollback()
+            failed_document = session.query(OnboardingEvidenceDocument).filter_by(
+                id=document.id,
+                tenant_id=principal.tenant_id,
+                user_id=principal.user_id,
+            ).with_for_update().first()
+            if failed_document is not None:
+                failed_document.storage_status = "failed"
+                session.commit()
+            raise
+        document.storage_status = "stored"
+        session.commit()
+        return jsonify({"document": _onboarding_evidence_metadata(document)}), 201
+    except Exception as exc:
+        session.rollback()
+        from pesaguard_backend_pipeline.r2_storage import (
+            R2StorageConfigurationError,
+            R2StorageError,
+        )
+
+        if isinstance(exc, (R2StorageConfigurationError, R2StorageError)):
+            logger.warning(
+                "onboarding_evidence_r2_upload_unavailable",
+                extra={"tenant_id": principal.tenant_id, "user_id": principal.user_id},
+            )
+            return _api_error(
+                "evidence_storage_unavailable",
+                "Secure document storage is temporarily unavailable. Please retry later.",
+                503,
+            )
+        raise
+    finally:
+        staged_file.close()
+        session.close()
+
+
+@_idempotent_route(
+    "/auth/onboarding/verification-documents/<document_id>",
+    methods=["DELETE"],
+)
+@require_auth()
+@rate_limit(max_requests_per_minute=10, endpoint_name="auth_onboarding_evidence_delete")
+def delete_onboarding_evidence_document(document_id: str):
+    principal = get_current_user()
+    if principal is None or not principal.user_id or not principal.tenant_id:
+        return _api_error("not_authenticated", "Authentication is required.", 401)
+    session = SessionLocal()
+    try:
+        document = session.query(OnboardingEvidenceDocument).filter_by(
+            id=document_id,
+            tenant_id=principal.tenant_id,
+            user_id=principal.user_id,
+        ).with_for_update().first()
+        if document is None:
+            return _api_error("document_not_found", "The requested evidence file was not found.", 404)
+        session.delete(document)
+        _invalidate_onboarding_verification_approval(session, principal.tenant_id, principal.user_id)
+        session.commit()
+        return jsonify({"deleted": True}), 200
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+
+
+@_idempotent_route("/auth/onboarding/kra-pin/verify", methods=["POST"])
+@require_auth()
+@rate_limit(max_requests_per_minute=5, endpoint_name="auth_onboarding_kra_pin_verify")
+def verify_onboarding_kra_pin():
+    """Verify the saved onboarding PIN against KRA without storing the provider response."""
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or set(payload) != {"tax_identifier"}:
+        return _api_error("invalid_request", "tax_identifier is required.", 400)
+    if not isinstance(payload["tax_identifier"], str):
+        return _api_error("invalid_request", "tax_identifier must be a string.", 400)
+
+    verification_service = KraVerificationService()
+    try:
+        pin = verification_service.normalize_pin(payload["tax_identifier"])
+    except ValueError as exc:
+        return _api_error("invalid_kra_pin_format", str(exc), 400)
+    session, account = _authenticated_onboarding_account()
+    if session is None:
+        return _api_error("not_authenticated", "Authentication is required.", 401)
+    try:
+        if account is None:
+            return _api_error("user_not_found", "The authenticated user was not found.", 404)
+        onboarding = dict((account.attributes or {}).get("onboarding") or {})
+        saved_data = onboarding.get("data")
+        saved_pin = saved_data.get("tax_identifier") if isinstance(saved_data, dict) else None
+        if onboarding.get("required") is not True:
+            return _api_error("onboarding_not_required", "Workspace onboarding is not active.", 409)
+        if (
+            not isinstance(saved_pin, str)
+            or re.sub(r"\s+", "", saved_pin).upper() != pin
+        ):
+            return _api_error("onboarding_data_changed", "Save the current KRA PIN before validating it.", 409)
+        declared_name = (
+            saved_data.get("legal_registered_name")
+            or saved_data.get("organization_name")
+            or ""
+        )
+        if not _kra_pin_fingerprint(pin, declared_name):
+            return _api_error("kra_validation_unavailable", "KRA validation is not configured.", 503)
+        tenant_id = account.tenant_id
+    finally:
+        session.close()
+
+    result = verification_service.submit(
+        pin,
+        declared_name,
+        tenant_id=tenant_id,
+    )
+    status = result["status"]
+    if status == "service_unavailable":
+        return _api_error(
+            "kra_validation_unavailable",
+            "KRA validation is currently unavailable. Try again later.",
+            503,
+        )
+
+    session, account = _authenticated_onboarding_account()
+    if session is None:
+        return _api_error("not_authenticated", "Authentication is required.", 401)
+    try:
+        if account is None:
+            return _api_error("user_not_found", "The authenticated user was not found.", 404)
+        attributes = dict(account.attributes or {})
+        onboarding = dict(attributes.get("onboarding") or {})
+        current_data = onboarding.get("data")
+        current_pin = current_data.get("tax_identifier") if isinstance(current_data, dict) else None
+        current_name = (
+            current_data.get("legal_registered_name")
+            or current_data.get("organization_name")
+            or ""
+        ) if isinstance(current_data, dict) else ""
+        if (
+            onboarding.get("required") is not True
+            or not isinstance(current_pin, str)
+            or re.sub(r"\s+", "", current_pin).upper() != pin
+            or _kra_pin_fingerprint(pin, current_name)
+            != _kra_pin_fingerprint(pin, declared_name)
+        ):
+            return _api_error("onboarding_data_changed", "The organization profile changed during validation. Try again.", 409)
+        if status == "verified":
+            onboarding["kra_pin_validation"] = {
+                "fingerprint": _kra_pin_fingerprint(pin, declared_name),
+                "verified_at": datetime.now(timezone.utc).isoformat(),
+                "pin_active": result.get("pin_active") is True or status == "verified",
+                "name_matches": (
+                    result.get("name_matches")
+                    if isinstance(result.get("name_matches"), bool)
+                    else None
+                ),
+            }
+        else:
+            onboarding.pop("kra_pin_validation", None)
+        attributes["onboarding"] = onboarding
+        account.attributes = attributes
+        session.commit()
+        return jsonify({
+            "status": status,
+            "name_match_status": (
+                "matched"
+                if result.get("name_matches") is True
+                else "review_required"
+                if result.get("pin_active") is True
+                else "unavailable"
+            ),
+            "message": "KRA confirmed this PIN is active and its taxpayer name matches the organization profile."
+            if status == "verified" and result.get("name_matches") is True
+            else "KRA confirmed the PIN is active, but the organization name requires human review."
+            if status == "verified"
+            else "KRA did not confirm an active PIN. Check the PIN and try again."
+            if status == "invalid"
+            else "KRA returned a response that could not be confirmed. Try again later.",
+        }), 200
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+
+
+@_idempotent_route("/auth/onboarding/complete", methods=["POST"])
+@require_auth()
+@rate_limit(max_requests_per_minute=10, endpoint_name="auth_onboarding_complete")
+def complete_onboarding():
+    """Atomically provision the tenant organization and finish onboarding."""
+    payload = request.get_json(silent=True)
+    if payload is not None and (not isinstance(payload, dict) or payload):
+        return _api_error("invalid_request", "Completion does not accept client-supplied data.", 400)
+
+    session, account = _authenticated_onboarding_account()
+    if session is None:
+        return _api_error("not_authenticated", "Authentication is required.", 401)
+    try:
+        if account is None:
+            return _api_error("user_not_found", "The authenticated user was not found.", 404)
+        state = dict((account.attributes or {}).get("onboarding") or {})
+        if state.get("required") is not True:
+            return jsonify({
+                "onboarding_required": False,
+                "organization_id": state.get("organization_id"),
+            }), 200
+        data = dict(_ONBOARDING_DEFAULTS)
+        saved_data = state.get("data")
+        if isinstance(saved_data, dict):
+            data.update({
+                key: value for key, value in saved_data.items()
+                if key in _ONBOARDING_DEFAULTS
+                and type(value) is type(_ONBOARDING_DEFAULTS[key])
+            })
+        if (
+            not _onboarding_organization_is_complete(data)
+            or not data["workspace_name"]
+            or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", data["workspace_slug"])
+            or data["default_currency"] not in _ONBOARDING_CURRENCIES
+            or not _is_supported_time_zone(data["time_zone"])
+            or not data["terms_accepted"]
+        ):
+            return _api_error(
+                "onboarding_incomplete",
+                "Complete the required onboarding details before continuing.",
+                422,
+            )
+        if not _onboarding_has_verified_financial_source(session, account.tenant_id):
+            return _api_error(
+                "verified_financial_source_required",
+                "Verify at least one active financial source before completing workspace setup.",
+                409,
+            )
+        if not _onboarding_kra_pin_is_verified(
+            state,
+            data["tax_identifier"],
+            data["legal_registered_name"] or data["organization_name"],
+        ):
+            return _api_error(
+                "kra_pin_verification_required",
+                "Validate an active KRA PIN before completing workspace setup.",
+                422,
+            )
+        if not _onboarding_has_approved_verification(session, account):
+            return _api_error(
+                "organization_verification_required",
+                "Organization verification must be approved before completing workspace setup.",
+                409,
+            )
+        if data["registration_number"]:
+            if _onboarding_registration_number_exists(session, account.tenant_id, data["registration_number"]):
+                return _api_error(
+                    "duplicate_organization",
+                    "An organization with this registration number already exists.",
+                    409,
+                )
+        if session.query(Organization).filter_by(
+            tenant_id=account.tenant_id,
+            slug=data["workspace_slug"],
+        ).first():
+            return _api_error("workspace_slug_unavailable", "That workspace identifier is already in use.", 409)
+        tenant = session.query(TenantRecord).filter_by(tenant_id=account.tenant_id).first()
+        if tenant is None:
+            logger.error(
+                "Onboarding tenant registry entry is missing",
+                extra={"tenant_id": account.tenant_id, "user_id": account.id},
+            )
+            return _api_error("tenant_provisioning_unavailable", "Workspace provisioning is unavailable. Contact support.", 503)
+        organization = Organization(
+            id=f"org_{uuid.uuid4().hex[:12]}",
+            tenant_id=account.tenant_id,
+            name=data["workspace_name"],
+            slug=data["workspace_slug"],
+            owner_user_id=account.id,
+            status="active",
+            settings={
+                "organization_name": data["organization_name"],
+                "organization_logo": data["organization_logo"],
+                "organization_description": data["organization_description"],
+                "legal_registered_name": data["legal_registered_name"],
+                "organization_type": (
+                    data["organization_type_other"]
+                    if data["organization_type"] == "Other"
+                    else data["organization_type"]
+                ),
+                "industry": data["industry_other"] if data["industry"] == "Other" else data["industry"],
+                "country": data["country"],
+                "region": data["region"],
+                "city": data["city"],
+                "physical_address": data["physical_address"],
+                "postal_address": data["postal_address"],
+                "postal_code": data["postal_code"],
+                "registration_status": data["registration_status"],
+                "verification_status": "Pending",
+                "registration_number": data["registration_number"],
+                "registration_country": data["registration_country"],
+                "registration_authority": data["registration_authority"],
+                "tax_identifier": data["tax_identifier"],
+                "incorporation_date": data["incorporation_date"],
+                "employee_count": data["employee_count"],
+                "branch_count": data["branch_count"],
+                "business_size": data["business_size"],
+                "finance_user_count": data["finance_user_count"],
+                "business_email": data["business_email"],
+                "contact_phone": data["contact_phone"],
+                "business_website": data["business_website"],
+                "primary_contact_name": data["primary_contact_name"],
+                "primary_contact_title": data["primary_contact_title"],
+                "primary_contact_email": data["primary_contact_email"],
+                "primary_contact_phone": data["primary_contact_phone"],
+                "preferred_display_name": data["preferred_display_name"],
+                "default_currency": data["default_currency"],
+                "time_zone": data["time_zone"],
+                "use_cases": data["use_cases"],
+                "selected_source_ids": data["selected_source_ids"],
+                "selected_service_ids": data["selected_service_ids"],
+                "financial_source_configurations": data["financial_source_configurations"],
+                "monthly_volume": data["monthly_volume"],
+                "reconciliation_method": data["reconciliation_method"],
+            },
+        )
+        session.add(organization)
+        session.flush()
+        verification_case = create_organization_verification_case(
+            session,
+            organization,
+            account.id,
+        )
+        organization.settings = {
+            **(organization.settings or {}),
+            "verification_status": verification_case.status,
+        }
+        tenant.name = data["workspace_name"]
+        tenant.slug = data["workspace_slug"]
+        tenant.owner_user_id = account.id
+        tenant.attributes = {
+            **(tenant.attributes or {}),
+            "onboarding_completed": True,
+            "organization_id": organization.id,
+        }
+
+        membership = OrganizationMembership(
+            id=f"membership_{uuid.uuid4().hex[:12]}",
+            tenant_id=account.tenant_id,
+            user_id=account.id,
+            organization_id=organization.id,
+            role="owner",
+            active=True,
+        )
+        session.add(membership)
+
+        state.update({
+            "required": False,
+            "current_step": "complete",
+            "data": data,
+            "organization_id": organization.id,
+            "completed_at": _now_utc().isoformat(),
+        })
+        attributes = dict(account.attributes or {})
+        attributes["onboarding"] = state
+        account.attributes = attributes
+        try:
+            session.commit()
+        except IntegrityError:
+            session.rollback()
+            return _api_error("workspace_slug_unavailable", "That workspace identifier is already in use.", 409)
+        return jsonify({
+            "onboarding_required": False,
+            "organization_id": organization.id,
+        }), 200
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+
+
+def _onboarding_organization(session, account):
+    state = ((account.attributes or {}).get("onboarding") or {})
+    organization_id = state.get("organization_id")
+    organizations = session.query(Organization).join(
+        OrganizationMembership,
+        (OrganizationMembership.organization_id == Organization.id)
+        & (OrganizationMembership.tenant_id == Organization.tenant_id),
+    ).filter(
+        Organization.tenant_id == account.tenant_id,
+        Organization.owner_user_id == account.id,
+        OrganizationMembership.user_id == account.id,
+        OrganizationMembership.active.is_(True),
+    )
+    if isinstance(organization_id, str) and organization_id:
+        organizations = organizations.filter(Organization.id == organization_id)
+    return organizations.order_by(Organization.id.asc()).first()
+
+
+def _onboarding_verification_job_status(job: OnboardingVerificationJob) -> Dict[str, Any]:
+    status = {
+        "queued": "pending",
+        "processing": "in_progress",
+        "failed": "verification_unavailable",
+    }.get(job.status, job.status)
+    integrity_status = (
+        "passed" if job.integrity_status == "passed"
+        else "review_required" if job.integrity_status == "review_required"
+        else "pending"
+    )
+    automatic_checks = job.verification_checks if isinstance(job.verification_checks, list) else []
+    automatic_statuses = [
+        check.get("status")
+        for check in automatic_checks
+        if isinstance(check, dict)
+    ]
+    authenticity_status = (
+        "unavailable"
+        if not automatic_statuses
+        else "passed"
+        if all(value == "passed" for value in automatic_statuses)
+        else "review_required"
+    )
+    check_messages = {
+        "document_integrity": "The stored file passed its SHA-256 integrity check.",
+        "document_duplication": "The document matches previously submitted evidence and requires review.",
+        "document_metadata": "Document metadata requires review for editing or timestamp indicators.",
+        "document_entity_match": "OCR could not confirm the submitted entity name and registration details.",
+        "tax_identifier_format": "The submitted tax identifier does not match the expected KRA PIN format.",
+        "image_error_level_analysis": "ELA differences are advisory only and require human interpretation.",
+        "registry_name_match": "The KRA taxpayer name did not match or could not be compared with the organization name.",
+    }
+    public_checks = [
+        {
+            "type": check["type"],
+            "status": check["status"],
+            "required": True,
+            "message": check_messages.get(check["type"], "This document check requires human review."),
+        }
+        for check in automatic_checks
+        if isinstance(check, dict)
+        and isinstance(check.get("type"), str)
+        and isinstance(check.get("status"), str)
+    ]
+    return {
+        "status": status,
+        "reason_code": job.reason_code,
+        "policy_version": POLICY_VERSION,
+        "checks": [
+            {
+                "type": "document_integrity",
+                "status": integrity_status,
+                "required": True,
+                "message": (
+                    "Stored files passed size, signature, and SHA-256 integrity checks; authenticity is not established."
+                    if integrity_status == "passed"
+                    else "Stored evidence requires a manual integrity review."
+                    if integrity_status == "review_required"
+                    else "Stored evidence integrity checks are queued."
+                ),
+            },
+            {
+                "type": "document_authenticity",
+                "status": authenticity_status,
+                "required": True,
+                "message": (
+                    "Automated checks are still running or were not available; human review is required."
+                    if authenticity_status == "unavailable"
+                    else "Automated checks are signals only; an authorized reviewer must approve the submission."
+                ),
+            },
+            *public_checks,
+            {
+                "type": "manual_review",
+                "status": "passed" if status == "verified" else "failed" if status == "rejected" else "pending",
+                "required": True,
+                "message": (
+                    "An authorized reviewer approved this submission."
+                    if status == "verified"
+                    else "An authorized reviewer rejected this submission."
+                    if status == "rejected"
+                    else "This submission is awaiting an authorized reviewer."
+                ),
+            },
+        ],
+        "updated_at": job.updated_at.isoformat() if job.updated_at else None,
+        "job_id": job.id,
+    }
+
+
+def _onboarding_verification_profile(account: UserAccount) -> Optional[Dict[str, Any]]:
+    onboarding = ((account.attributes or {}).get("onboarding") or {})
+    if onboarding.get("required") is not True:
+        return None
+    stored_data = onboarding.get("data")
+    if not isinstance(stored_data, dict):
+        raise OnboardingEvidenceError("The saved onboarding profile is unavailable.")
+    profile = dict(_ONBOARDING_DEFAULTS)
+    for key, value in stored_data.items():
+        if key not in _ONBOARDING_DEFAULTS:
+            continue
+        if key in {
+            "verification_people",
+            "ownership_records",
+            "authorized_representatives",
+            "mpesa_configuration_draft",
+        } and isinstance(value, str):
+            value = decrypt_value(value)
+        if type(value) is type(_ONBOARDING_DEFAULTS[key]):
+            profile[key] = value
+    profile["verification_people"] = normalize_verification_people(profile["verification_people"])
+    profile["ownership_records"] = normalize_ownership_records(profile["ownership_records"])
+    profile["authorized_representatives"] = normalize_authorized_representatives(
+        profile["authorized_representatives"]
+    )
+    return profile
+
+
+def _onboarding_verification_manifest(
+    session,
+    account: UserAccount,
+    profile: Dict[str, Any],
+) -> tuple[str, list[OnboardingEvidenceDocument]]:
+    documents = session.query(OnboardingEvidenceDocument).filter_by(
+        tenant_id=account.tenant_id,
+        user_id=account.id,
+    ).order_by(OnboardingEvidenceDocument.document_type.asc()).all()
+    manifest_documents = [
+        {
+            "document_type": document.document_type,
+            "content_sha256": document.content_sha256,
+        }
+        for document in documents
+    ]
+    secret = os.getenv("JWT_SECRET_KEY", "").encode("utf-8")
+    manifest = build_verification_manifest(profile, manifest_documents, secret)
+    return manifest, documents
+
+
+def _onboarding_verification_review_item(
+    job: OnboardingVerificationJob,
+    profile: Dict[str, Any],
+    documents: list[OnboardingEvidenceDocument],
+) -> Dict[str, Any]:
+    return {
+        "job_id": job.id,
+        "status": job.status,
+        "integrity_status": job.integrity_status,
+        "reason_code": job.reason_code,
+        "verification_checks": job.verification_checks or [],
+        "created_at": job.created_at.isoformat() if job.created_at else None,
+        "updated_at": job.updated_at.isoformat() if job.updated_at else None,
+        "profile": {
+            "organization_name": profile["organization_name"],
+            "legal_registered_name": profile["legal_registered_name"],
+            "organization_type": (
+                profile["organization_type_other"]
+                if profile["organization_type"] == "Other"
+                else profile["organization_type"]
+            ),
+            "registration_status": profile["registration_status"],
+            "registration_number": profile["registration_number"],
+            "registration_country": profile["registration_country"],
+            "registration_authority": profile["registration_authority"],
+            "tax_identifier": profile["tax_identifier"],
+            "license_sector": profile["license_sector"],
+            "industry": profile["industry_other"] if profile["industry"] == "Other" else profile["industry"],
+            "verification_people": profile["verification_people"],
+            "ownership_records": profile["ownership_records"],
+            "authorized_representatives": profile["authorized_representatives"],
+        },
+        "documents": [_onboarding_evidence_metadata(document) for document in documents],
+    }
+
+
+def _onboarding_has_approved_verification(session, account: UserAccount) -> bool:
+    return session.query(OnboardingVerificationJob.id).filter_by(
+        tenant_id=account.tenant_id,
+        user_id=account.id,
+        status="verified",
+    ).first() is not None
+
+
+def _onboarding_has_submitted_verification(session, account: UserAccount) -> bool:
+    return session.query(OnboardingVerificationJob.id).filter(
+        OnboardingVerificationJob.tenant_id == account.tenant_id,
+        OnboardingVerificationJob.user_id == account.id,
+        OnboardingVerificationJob.status.in_(
+            ("queued", "processing", "review_required", "verified", "rejected")
+        ),
+    ).first() is not None
+
+
+def _invalidate_onboarding_verification_approval(session, tenant_id: str, user_id: str) -> None:
+    now = datetime.now(timezone.utc)
+    session.query(OnboardingVerificationJob).filter(
+        OnboardingVerificationJob.tenant_id == tenant_id,
+        OnboardingVerificationJob.user_id == user_id,
+        OnboardingVerificationJob.status.in_(("queued", "processing", "review_required")),
+    ).update(
+        {
+            OnboardingVerificationJob.status: "failed",
+            OnboardingVerificationJob.reason_code: "evidence_changed_after_submission",
+            OnboardingVerificationJob.updated_at: now,
+        },
+        synchronize_session="fetch",
+    )
+    session.query(OnboardingVerificationJob).filter_by(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        status="verified",
+    ).update(
+        {
+            OnboardingVerificationJob.status: "review_required",
+            OnboardingVerificationJob.integrity_status: "review_required",
+            OnboardingVerificationJob.reason_code: "submission_changed_after_approval",
+            OnboardingVerificationJob.updated_at: now,
+        },
+        synchronize_session="fetch",
+    )
+
+
+@_idempotent_route("/auth/onboarding/verification", methods=["GET"])
+@require_auth()
+@rate_limit(max_requests_per_minute=60, endpoint_name="auth_onboarding_verification_status")
+def get_onboarding_verification_status():
+    """Return only the authenticated owner's public verification progress."""
+    session, account = _authenticated_onboarding_account()
+    if session is None:
+        return _api_error("not_authenticated", "Authentication is required.", 401)
+    try:
+        if account is None:
+            return _api_error("user_not_found", "The authenticated user was not found.", 404)
+        onboarding_state = (account.attributes or {}).get("onboarding") or {}
+        if onboarding_state.get("required") is True:
+            job = session.query(OnboardingVerificationJob).filter_by(
+                tenant_id=account.tenant_id,
+                user_id=account.id,
+            ).order_by(OnboardingVerificationJob.created_at.desc()).first()
+            if job is not None:
+                return jsonify(_onboarding_verification_job_status(job)), 200
+        organization = _onboarding_organization(session, account)
+        if organization is None:
+            return jsonify({
+                "status": "not_started",
+                "policy_version": POLICY_VERSION,
+                "checks": [],
+                "updated_at": None,
+            }), 200
+        case = get_organization_verification_case(
+            session,
+            account.tenant_id,
+            organization.id,
+        )
+        if case is None:
+            return jsonify({
+                "status": "not_started",
+                "policy_version": POLICY_VERSION,
+                "checks": [],
+                "updated_at": None,
+            }), 200
+        return jsonify(organization_verification_customer_status(
+            case,
+            get_organization_verification_checks(session, case),
+        )), 200
+    finally:
+        session.close()
+
+
+@_idempotent_route("/auth/onboarding/registry-lookup", methods=["GET"])
+@require_auth()
+@rate_limit(max_requests_per_minute=10, endpoint_name="auth_onboarding_registry_lookup")
+def lookup_onboarding_registry():
+    """Return non-authoritative registry evidence for the owner's saved registration number."""
+    session, account = _authenticated_onboarding_account()
+    if session is None:
+        return _api_error("not_authenticated", "Authentication is required.", 401)
+    try:
+        if account is None:
+            return _api_error("user_not_found", "The authenticated user was not found.", 404)
+        onboarding = (account.attributes or {}).get("onboarding") or {}
+        if onboarding.get("required") is not True:
+            return _api_error(
+                "onboarding_not_active",
+                "Organization registry lookup is available during workspace onboarding.",
+                409,
+            )
+        data = onboarding.get("data")
+        registration_number = data.get("registration_number") if isinstance(data, dict) else None
+        if not isinstance(registration_number, str) or not registration_number.strip():
+            return _api_error(
+                "registration_number_required",
+                "Save a registration number in the organization profile before checking the registry.",
+                422,
+            )
+        registration_number = registration_number.strip()
+    finally:
+        session.close()
+
+    try:
+        result = lookup_registry_registration(registration_number)
+    except RegistryDatasourceError as exc:
+        logger.warning(
+            "Organization registry datasource lookup failed",
+            extra={"reason": exc.reason},
+        )
+        return _api_error(
+            "registry_datasource_unavailable",
+            "The organization registry lookup is temporarily unavailable.",
+            503,
+        )
+
+    found = result["found"]
+    return jsonify({
+        "status": "candidate_found" if found else "not_found",
+        "found": found,
+        "organization": result["organization"],
+        "last_imported_at": result["last_imported_at"],
+        "source": "registry_datasource",
+        "authoritative": False,
+        "verification_effect": "none",
+        "message": (
+            "An imported record was found. It is review evidence only and does not verify "
+            "the organization or change its verification status."
+            if found
+            else "No matching imported record was found. This does not establish that the "
+            "organization is invalid or unregistered."
+        ),
+    }), 200
+
+
+@_idempotent_route("/auth/onboarding/verification/submit", methods=["POST"])
+@require_auth()
+@rate_limit(max_requests_per_minute=10, endpoint_name="auth_onboarding_verification_submit")
+def submit_onboarding_verification():
+    """Resume or create the owner's verification case without trusting client decisions."""
+    payload = request.get_json(silent=True)
+    if payload is not None and (not isinstance(payload, dict) or payload):
+        return _api_error("invalid_request", "Verification submission does not accept client data.", 400)
+    idempotency_key = request.headers.get("Idempotency-Key", "").strip()
+    if len(idempotency_key) > 255:
+        return _api_error("invalid_idempotency_key", "Idempotency-Key exceeds 255 characters.", 400)
+
+    session, account = _authenticated_onboarding_account()
+    if session is None:
+        return _api_error("not_authenticated", "Authentication is required.", 401)
+    try:
+        if account is None:
+            return _api_error("user_not_found", "The authenticated user was not found.", 404)
+        onboarding_state = (account.attributes or {}).get("onboarding") or {}
+        if onboarding_state.get("required") is True:
+            raw_data = onboarding_state.get("data")
+            data = dict(_ONBOARDING_DEFAULTS)
+            if isinstance(raw_data, dict):
+                for key, value in raw_data.items():
+                    if key not in _ONBOARDING_DEFAULTS:
+                        continue
+                    if key in {
+                        "verification_people",
+                        "ownership_records",
+                        "authorized_representatives",
+                        "mpesa_configuration_draft",
+                    } and isinstance(value, str):
+                        value = decrypt_value(value)
+                    if type(value) is type(_ONBOARDING_DEFAULTS[key]):
+                        data[key] = value
+            data["verification_people"] = normalize_verification_people(data["verification_people"])
+            data["ownership_records"] = normalize_ownership_records(data["ownership_records"])
+            data["authorized_representatives"] = normalize_authorized_representatives(
+                data["authorized_representatives"]
+            )
+            if (
+                not _onboarding_organization_is_complete(data)
+                or not _onboarding_kra_pin_is_verified(
+                    onboarding_state,
+                    data["tax_identifier"],
+                    data["legal_registered_name"] or data["organization_name"],
+                )
+            ):
+                return _api_error(
+                    "onboarding_verification_incomplete",
+                    "Complete the organization profile and validate its KRA PIN before submitting verification.",
+                    422,
+                )
+            try:
+                people = normalize_verification_people(data["verification_people"])
+                ownership_records = normalize_ownership_records(data["ownership_records"])
+                authorized_representatives = normalize_authorized_representatives(
+                    data["authorized_representatives"]
+                )
+            except OnboardingEvidenceError as exc:
+                return _api_error("onboarding_verification_incomplete", str(exc), 422)
+            required_documents = required_evidence_types(data["license_sector"])
+            documents = session.query(OnboardingEvidenceDocument).filter_by(
+                tenant_id=account.tenant_id,
+                user_id=account.id,
+            ).order_by(OnboardingEvidenceDocument.document_type.asc()).all()
+            document_by_type = {document.document_type: document for document in documents}
+            if required_documents - set(document_by_type):
+                return _api_error(
+                    "onboarding_verification_incomplete",
+                    "Upload all required organization verification documents before submitting verification.",
+                    422,
+                )
+            if any(document.storage_status != "stored" for document in documents):
+                return _api_error(
+                    "onboarding_evidence_storage_pending",
+                    "Wait for all uploaded documents to finish secure storage before submitting verification.",
+                    409,
+                )
+            profile = dict(data)
+            profile["verification_people"] = people
+            profile["ownership_records"] = ownership_records
+            profile["authorized_representatives"] = authorized_representatives
+            manifest_documents = [
+                {
+                    "document_type": document.document_type,
+                    "content_sha256": document.content_sha256,
+                }
+                for document in documents
+            ]
+            manifest = build_verification_manifest(
+                profile,
+                manifest_documents,
+                os.getenv("JWT_SECRET_KEY", "").encode("utf-8"),
+            )
+            verification_job = session.query(OnboardingVerificationJob).filter_by(
+                tenant_id=account.tenant_id,
+                user_id=account.id,
+                manifest_sha256=manifest,
+            ).with_for_update().first()
+            if verification_job is None:
+                verification_job = OnboardingVerificationJob(
+                    tenant_id=account.tenant_id,
+                    user_id=account.id,
+                    manifest_sha256=manifest,
+                )
+                try:
+                    with session.begin_nested():
+                        session.add(verification_job)
+                        session.flush()
+                except IntegrityError:
+                    verification_job = session.query(OnboardingVerificationJob).filter_by(
+                        tenant_id=account.tenant_id,
+                        user_id=account.id,
+                        manifest_sha256=manifest,
+                    ).with_for_update().first()
+                    if verification_job is None:
+                        raise
+            elif verification_job.status == "failed":
+                verification_job.status = "queued"
+                verification_job.integrity_status = "pending"
+                verification_job.reason_code = None
+                verification_job.completed_at = None
+                verification_job.updated_at = datetime.now(timezone.utc)
+            session.commit()
+            if verification_job.status in {"queued", "processing"}:
+                from background_tasks import enqueue_onboarding_verification
+
+                queued = enqueue_onboarding_verification(
+                    account.tenant_id,
+                    account.id,
+                    verification_job.id,
+                )
+                if queued.get("status") != "queued":
+                    return _api_error(
+                        "verification_queue_unavailable",
+                        "Verification was saved but could not be queued. Retry submission safely.",
+                        503,
+                    )
+            return jsonify(_onboarding_verification_job_status(verification_job)), 202
+
+        organization = _onboarding_organization(session, account)
+        if organization is None:
+            return _api_error(
+                "verification_requires_workspace",
+                "Complete workspace setup before submitting organization verification.",
+                409,
+            )
+        case = create_organization_verification_case(
+            session,
+            organization,
+            account.id,
+            idempotency_key or None,
+        )
+        organization.settings = {
+            **(organization.settings or {}),
+            "verification_status": case.status,
+        }
+        session.commit()
+        return jsonify(organization_verification_customer_status(
+            case,
+            get_organization_verification_checks(session, case),
+        )), 200
+    except IntegrityError:
+        session.rollback()
+        logger.warning(
+            "organization_verification.submit_conflict",
+            extra={"tenant_id": getattr(account, "tenant_id", None), "user_id": getattr(account, "id", None)},
+        )
+        return _api_error("verification_submission_conflict", "Verification submission conflicted with another request. Retry safely.", 409)
+    finally:
+        session.close()
+
+
+@_idempotent_route("/auth/review/onboarding-verification", methods=["GET"])
+@require_auth("manage:security")
+@rate_limit(max_requests_per_minute=30, endpoint_name="onboarding_verification_review_queue")
+def list_onboarding_verification_reviews():
+    principal = get_current_user()
+    tenant_id = getattr(principal, "tenant_id", None)
+    if not tenant_id:
+        return _api_error("tenant_context_required", "An authenticated tenant context is required.", 403)
+    raw_limit = request.args.get("limit", "50")
+    raw_offset = request.args.get("offset", "0")
+    if not raw_limit.isdigit() or not raw_offset.isdigit():
+        return _api_error("invalid_pagination", "limit and offset must be non-negative integers.", 400)
+    limit = int(raw_limit)
+    offset = int(raw_offset)
+    if not 1 <= limit <= 100 or offset > 10_000:
+        return _api_error("invalid_pagination", "limit must be 1-100 and offset cannot exceed 10000.", 400)
+
+    session = SessionLocal()
+    try:
+        items = session.query(
+            OnboardingVerificationJob,
+            UserAccount.attributes,
+        ).join(
+            UserAccount,
+            (UserAccount.id == OnboardingVerificationJob.user_id)
+            & (UserAccount.tenant_id == OnboardingVerificationJob.tenant_id),
+        ).filter(
+            OnboardingVerificationJob.tenant_id == tenant_id,
+            OnboardingVerificationJob.status == "review_required",
+        ).order_by(
+            OnboardingVerificationJob.created_at.asc(),
+            OnboardingVerificationJob.id.asc(),
+        ).offset(offset).limit(limit).all()
+        response_items = []
+        for job, attributes in items:
+            onboarding = (attributes or {}).get("onboarding")
+            data = onboarding.get("data") if isinstance(onboarding, dict) else None
+            organization_name = data.get("organization_name", "") if isinstance(data, dict) else ""
+            response_items.append({
+                "job_id": job.id,
+                "organization_name": organization_name,
+                "status": job.status,
+                "reason_code": job.reason_code,
+                "submitted_at": job.created_at.isoformat() if job.created_at else None,
+            })
+        return jsonify({
+            "items": response_items,
+            "limit": limit,
+            "offset": offset,
+        }), 200
+    finally:
+        session.close()
+
+
+@_idempotent_route("/auth/review/onboarding-verification/<job_id>", methods=["GET"])
+@require_auth("manage:security")
+@rate_limit(max_requests_per_minute=60, endpoint_name="onboarding_verification_review_detail")
+def get_onboarding_verification_review(job_id: str):
+    principal = get_current_user()
+    tenant_id = getattr(principal, "tenant_id", None)
+    if not tenant_id:
+        return _api_error("tenant_context_required", "An authenticated tenant context is required.", 403)
+    session = SessionLocal()
+    try:
+        job = session.query(OnboardingVerificationJob).filter_by(
+            id=job_id,
+            tenant_id=tenant_id,
+            status="review_required",
+        ).first()
+        if job is None:
+            return _api_error("not_found", "Verification review was not found.", 404)
+        account = session.query(UserAccount).filter_by(
+            id=job.user_id,
+            tenant_id=tenant_id,
+        ).first()
+        if account is None:
+            return _api_error("not_found", "Verification review was not found.", 404)
+        try:
+            profile = _onboarding_verification_profile(account)
+        except OnboardingEvidenceError:
+            return _api_error("review_data_unavailable", "The saved verification profile is unavailable for review.", 409)
+        if profile is None:
+            return _api_error("not_found", "Verification review was not found.", 404)
+        _manifest, documents = _onboarding_verification_manifest(session, account, profile)
+        return jsonify(_onboarding_verification_review_item(job, profile, documents)), 200
+    finally:
+        session.close()
+
+
+@_idempotent_route(
+    "/auth/review/onboarding-verification/<job_id>/documents/<document_id>",
+    methods=["GET"],
+)
+@require_auth("manage:security")
+@rate_limit(max_requests_per_minute=30, endpoint_name="onboarding_verification_review_document")
+def get_onboarding_verification_review_document(job_id: str, document_id: str):
+    principal = get_current_user()
+    tenant_id = getattr(principal, "tenant_id", None)
+    if not tenant_id:
+        return _api_error("tenant_context_required", "An authenticated tenant context is required.", 403)
+    session = SessionLocal()
+    try:
+        job = session.query(OnboardingVerificationJob).filter_by(
+            id=job_id,
+            tenant_id=tenant_id,
+            status="review_required",
+            integrity_status="passed",
+        ).first()
+        if job is None:
+            return _api_error("not_found", "Verification document was not found or is not safe to retrieve.", 404)
+        document = session.query(OnboardingEvidenceDocument).filter_by(
+            id=document_id,
+            tenant_id=tenant_id,
+            user_id=job.user_id,
+        ).first()
+        if document is None:
+            return _api_error("not_found", "Verification document was not found.", 404)
+        try:
+            if document.r2_key:
+                body = _onboarding_r2_storage().get_object(document.r2_key)
+                try:
+                    content = body.read(MAX_ONBOARDING_EVIDENCE_BYTES + 1)
+                finally:
+                    body.close()
+            else:
+                encoded_content = decrypt_value(document.encrypted_content)
+                content = base64.b64decode(encoded_content, validate=True)
+            validate_stored_evidence(
+                document.file_name,
+                document.content_type,
+                content,
+                document.content_sha256,
+            )
+        except (OnboardingVerificationError, ValueError, TypeError, binascii.Error):
+            return _api_error("evidence_integrity_failed", "The stored evidence failed its integrity check.", 409)
+        except Exception:
+            logger.exception(
+                "onboarding_review_document_storage_read_failed",
+                extra={"tenant_id": tenant_id, "user_id": job.user_id},
+            )
+            return _api_error(
+                "evidence_storage_unavailable",
+                "The verification document is temporarily unavailable.",
+                503,
+            )
+        response = send_file(
+            BytesIO(content),
+            mimetype=document.content_type,
+            as_attachment=True,
+            download_name=document.file_name,
+            max_age=0,
+        )
+        response.headers["Cache-Control"] = "private, no-store"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        return response
+    finally:
+        session.close()
+
+
+@_idempotent_route("/auth/review/onboarding-verification/<job_id>", methods=["POST"])
+@require_auth("manage:security")
+@rate_limit(max_requests_per_minute=10, endpoint_name="onboarding_verification_review_decision")
+def decide_onboarding_verification_review(job_id: str):
+    principal = get_current_user()
+    tenant_id = getattr(principal, "tenant_id", None)
+    reviewer_user_id = getattr(principal, "user_id", None)
+    if not tenant_id or not reviewer_user_id:
+        return _api_error("tenant_context_required", "An authenticated tenant context is required.", 403)
+    idempotency_key = request.headers.get("Idempotency-Key", "").strip()
+    if not idempotency_key or len(idempotency_key) > 255:
+        return _api_error("invalid_idempotency_key", "A 1 to 255 character Idempotency-Key is required.", 400)
+    payload = request.get_json(silent=True)
+    if (
+        not isinstance(payload, dict)
+        or set(payload) != {"decision", "reason"}
+        or not isinstance(payload.get("decision"), str)
+        or payload.get("decision") not in {"approve", "reject"}
+        or not isinstance(payload.get("reason"), str)
+    ):
+        return _api_error("invalid_request", "Provide a decision of approve or reject and a reason.", 400)
+    reason = payload["reason"].strip()
+    if not reason or len(reason) > 1000 or any(ord(character) < 32 for character in reason):
+        return _api_error("invalid_request", "Review reason must contain 1 to 1000 printable characters.", 400)
+    request_sha256 = hashlib.sha256(
+        json.dumps(
+            {"decision": payload["decision"], "reason": reason},
+            ensure_ascii=True,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+
+    session = SessionLocal()
+    try:
+        job = session.query(OnboardingVerificationJob).filter_by(
+            id=job_id,
+            tenant_id=tenant_id,
+        ).with_for_update().first()
+        if job is None:
+            return _api_error("not_found", "Verification review was not found.", 404)
+        previous_review = session.query(OnboardingVerificationReview).filter_by(
+            tenant_id=tenant_id,
+            job_id=job.id,
+            idempotency_key=idempotency_key,
+        ).first()
+        if previous_review is not None:
+            if not hmac.compare_digest(previous_review.request_sha256, request_sha256):
+                return _api_error("idempotency_conflict", "Idempotency-Key was already used with different review data.", 409)
+            return jsonify({
+                "job_id": job.id,
+                "status": job.status,
+                "review_id": previous_review.id,
+                "updated_at": job.updated_at.isoformat() if job.updated_at else None,
+            }), 200
+        if job.status != "review_required":
+            return _api_error("review_not_pending", "This verification job is no longer awaiting review.", 409)
+
+        account = session.query(UserAccount).filter_by(
+            id=job.user_id,
+            tenant_id=tenant_id,
+        ).first()
+        if account is None:
+            return _api_error("not_found", "Verification review was not found.", 404)
+        try:
+            profile = _onboarding_verification_profile(account)
+        except OnboardingEvidenceError:
+            return _api_error("review_data_unavailable", "The saved verification profile is unavailable for review.", 409)
+        if profile is None:
+            return _api_error("not_found", "Verification review was not found.", 404)
+        manifest, _documents = _onboarding_verification_manifest(session, account, profile)
+        if not hmac.compare_digest(manifest, job.manifest_sha256):
+            return _api_error("verification_submission_changed", "The submitted profile or evidence changed. Submit a new verification job.", 409)
+        decision = payload["decision"]
+        if decision == "approve" and job.integrity_status != "passed":
+            return _api_error("evidence_integrity_review_required", "Evidence integrity must pass before a reviewer can approve this submission.", 409)
+
+        now = datetime.now(timezone.utc)
+        resulting_status = "verified" if decision == "approve" else "rejected"
+        review = OnboardingVerificationReview(
+            tenant_id=tenant_id,
+            job_id=job.id,
+            reviewer_user_id=reviewer_user_id,
+            decision=decision,
+            reason=reason,
+            resulting_status=resulting_status,
+            idempotency_key=idempotency_key,
+            request_sha256=request_sha256,
+            created_at=now,
+        )
+        session.add(review)
+        job.status = resulting_status
+        job.reason_code = {
+            "approve": "manual_review_approved",
+            "reject": "manual_review_rejected",
+        }[decision]
+        job.updated_at = now
+        job.completed_at = now
+        session.commit()
+        return jsonify({
+            "job_id": job.id,
+            "status": job.status,
+            "review_id": review.id,
+            "updated_at": job.updated_at.isoformat(),
+        }), 200
+    except IntegrityError:
+        session.rollback()
+        logger.warning(
+            "onboarding_verification.review_conflict",
+            extra={"tenant_id": tenant_id, "job_id": job_id},
+        )
+        return _api_error("review_conflict", "This review conflicted with another decision. Retry with the same Idempotency-Key.", 409)
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+
+
+@_idempotent_route("/auth/review/organization-verification", methods=["GET"])
+@require_auth("manage:security")
+@rate_limit(max_requests_per_minute=30, endpoint_name="organization_verification_review_queue")
+def list_organization_verification_reviews():
+    """List pending cases only within the authenticated reviewer's tenant."""
+    principal = get_current_user()
+    tenant_id = getattr(principal, "tenant_id", None)
+    if not tenant_id:
+        return _api_error("tenant_context_required", "An authenticated tenant context is required.", 403)
+    session = SessionLocal()
+    try:
+        raw_limit = request.args.get("limit", "50")
+        if not raw_limit.isdigit():
+            return _api_error("invalid_limit", "limit must be a positive integer.", 400)
+        cases = list_organization_verification_review_cases(
+            session,
+            tenant_id,
+            int(raw_limit),
+        )
+        items = []
+        for case in cases:
+            organization = session.query(Organization).filter_by(
+                id=case.organization_id,
+                tenant_id=tenant_id,
+            ).first()
+            if organization is None:
+                continue
+            settings = organization.settings or {}
+            checks = get_organization_verification_checks(session, case)
+            items.append({
+                "case_id": case.id,
+                "status": case.status,
+                "policy_version": case.policy_version,
+                "submitted_by": case.submitted_by,
+                "created_at": case.created_at.isoformat() if case.created_at else None,
+                "organization": {
+                    "id": organization.id,
+                    "name": organization.name,
+                    "legal_registered_name": settings.get("legal_registered_name"),
+                    "organization_type": settings.get("organization_type"),
+                    "registration_status": settings.get("registration_status"),
+                    "registration_number": settings.get("registration_number"),
+                    "registration_country": settings.get("registration_country"),
+                    "registration_authority": settings.get("registration_authority"),
+                    "country": settings.get("country"),
+                    "region": settings.get("region"),
+                    "city": settings.get("city"),
+                    "physical_address": settings.get("physical_address"),
+                    "business_email": settings.get("business_email"),
+                    "contact_phone": settings.get("contact_phone"),
+                },
+                "checks": [{
+                    "type": check.check_type,
+                    "status": check.status,
+                    "required": check.required,
+                    "provider": check.provider,
+                    "reason_code": check.reason_code,
+                    "evidence_reference": check.evidence_reference,
+                    "evidence_hash": check.evidence_hash,
+                } for check in checks],
+            })
+        return jsonify({"items": items}), 200
+    finally:
+        session.close()
+
+
+@_idempotent_route("/auth/review/organization-verification/<case_id>", methods=["POST"])
+@require_auth("manage:security")
+@rate_limit(max_requests_per_minute=10, endpoint_name="organization_verification_review_decision")
+def review_organization_verification(case_id: str):
+    """Record an authorized, tenant-scoped and idempotent manual decision."""
+    principal = get_current_user()
+    tenant_id = getattr(principal, "tenant_id", None)
+    reviewer_user_id = getattr(principal, "user_id", None)
+    if not tenant_id or not reviewer_user_id:
+        return _api_error("tenant_context_required", "An authenticated tenant context is required.", 403)
+    idempotency_key = request.headers.get("Idempotency-Key", "").strip()
+    if not idempotency_key or len(idempotency_key) > 255:
+        return _api_error("invalid_idempotency_key", "A 1 to 255 character Idempotency-Key is required.", 400)
+    payload = request.get_json(silent=True)
+    allowed_fields = {"decision", "reason", "evidence_source", "evidence_reference"}
+    if (
+        not isinstance(payload, dict)
+        or not {"decision", "reason"}.issubset(payload)
+        or set(payload) - allowed_fields
+        or not isinstance(payload.get("decision"), str)
+        or not isinstance(payload.get("reason"), str)
+        or any(
+            key in payload and not isinstance(payload[key], str)
+            for key in ("evidence_source", "evidence_reference")
+        )
+    ):
+        return _api_error("invalid_request", "Review decision, reason and optional evidence fields are invalid.", 400)
+
+    session = SessionLocal()
+    try:
+        case = session.query(OrganizationVerificationCase).filter_by(
+            id=case_id,
+            tenant_id=tenant_id,
+        ).with_for_update().first()
+        if case is None:
+            return _api_error("not_found", "Verification case was not found.", 404)
+        try:
+            record_organization_verification_review(
+                session,
+                case,
+                reviewer_user_id,
+                payload["decision"],
+                payload["reason"],
+                payload.get("evidence_source"),
+                payload.get("evidence_reference"),
+                idempotency_key,
+            )
+        except PermissionError as exc:
+            return _api_error("reviewer_not_permitted", str(exc), 403)
+        except ValueError as exc:
+            return _api_error("invalid_review", str(exc), 422)
+
+        organization = session.query(Organization).filter_by(
+            id=case.organization_id,
+            tenant_id=tenant_id,
+        ).first()
+        if organization is None:
+            return _api_error("not_found", "Verification case was not found.", 404)
+        organization.settings = {
+            **(organization.settings or {}),
+            "verification_status": case.status,
+        }
+        session.commit()
+        return jsonify({
+            "case_id": case.id,
+            "status": case.status,
+            "updated_at": case.updated_at.isoformat() if case.updated_at else None,
+        }), 200
+    except IntegrityError:
+        session.rollback()
+        return _api_error("review_conflict", "This review conflicted with another decision. Retry with the same Idempotency-Key.", 409)
+    finally:
+        session.close()
+
+
 @_idempotent_route("/auth/verify-email", methods=["POST"])
+@_tenant_scoped_request
 @rate_limit(max_requests_per_minute=30, tokens_per_request=1, endpoint_name="auth_verify_email")
 def verify_email():
     """Verify a local-user email using the issued token."""
     data = request.json or {}
     email = _normalize_registration_email(data.get("email"))
-    tenant_id = str(data.get("tenant_id") or "default").strip() or "default"
+    tenant_id = _scoped_auth_tenant_id(data)
     token = str(data.get("token") or "").strip()
 
     if not email or not token:
@@ -3040,7 +6033,22 @@ def verify_email():
     if user_record is None:
         return jsonify({"error": "invalid_verification_token", "message": "The verification token is invalid or expired."}), 400
 
-    if not _verify_local_email(user_record, token):
+    verification_result, retry_after = _verify_local_email(user_record, token)
+    if verification_result == "locked":
+        response = jsonify({
+            "error": "email_verification_locked",
+            "message": "Too many failed attempts. Please try again in 15 minutes.",
+            "retry_after": retry_after,
+        })
+        response.status_code = 429
+        response.headers["Retry-After"] = str(retry_after)
+        return response
+    if verification_result == "expired":
+        return jsonify({
+            "error": "verification_token_expired",
+            "message": "The verification code has expired. Request a new code to continue.",
+        }), 400
+    if verification_result != "verified":
         return jsonify({"error": "invalid_verification_token", "message": "The verification token is invalid or expired."}), 400
 
     session = SessionLocal()
@@ -3063,68 +6071,134 @@ def verify_email():
 
     if verified_account is None:
         return _api_error("user_not_found", "User account could not be activated.", 404)
-    access_token, refresh_token, session_id = _issue_refresh_and_access_tokens(
-        verified_account,
-        device_id=data.get("device_id"),
-        user_agent=request.headers.get("User-Agent"),
-        ip_address=request.remote_addr,
-    )
-    _create_session_record(
-        verified_account,
-        session_id,
-        data.get("device_id"),
-        request.headers.get("User-Agent"),
-        request.remote_addr,
-        authentication_method="email_verification",
-    )
-    return jsonify({
+    refresh_token = None
+    try:
+        access_token, refresh_token, session_id = _issue_refresh_and_access_tokens(
+            verified_account,
+            device_id=data.get("device_id"),
+            user_agent=request.headers.get("User-Agent"),
+            ip_address=request.remote_addr,
+        )
+        _create_session_record(
+            verified_account,
+            session_id,
+            data.get("device_id"),
+            request.headers.get("User-Agent"),
+            request.remote_addr,
+            authentication_method="email_verification",
+        )
+    except (AuthenticationUnavailable, SQLAlchemyError):
+        logger.exception(
+            "Email was verified but session persistence failed for user %s",
+            verified_account.id,
+        )
+        if refresh_token:
+            try:
+                AuthRBAC.revoke_refresh_token(
+                    refresh_token,
+                    reason="email verification session creation failed",
+                )
+            except (AuthenticationUnavailable, SQLAlchemyError):
+                logger.exception(
+                    "Failed to revoke an incomplete verification session for user %s",
+                    verified_account.id,
+                )
+        return _api_error(
+            "email_verified_sign_in_required",
+            "Your email is verified, but sign-in could not be completed. Please sign in to continue.",
+            503,
+        )
+    response = jsonify({
         "status": "verified",
         "user_id": user_record.id,
+        "username": user_record.username,
         "email": email,
         "tenant_id": tenant_id,
         "access_token": access_token,
         "refresh_token": refresh_token,
         "session_id": session_id,
-    }), 200
+        "expires_in": AuthRBAC.ACCESS_TOKEN_TTL_MINUTES * 60,
+    })
+    return _set_auth_refresh_cookie(response, refresh_token), 200
 
 
 @_idempotent_route("/auth/verify-email/resend", methods=["POST"])
+@_tenant_scoped_request
 @rate_limit(max_requests_per_minute=3, tokens_per_request=1, endpoint_name="auth_verify_email_resend")
 def resend_verification_email():
     """Resend verification without revealing whether an account exists."""
     data = request.json or {}
     email = _normalize_registration_email(data.get("email"))
-    tenant_id = str(data.get("tenant_id") or "default").strip() or "default"
+    tenant_id = _scoped_auth_tenant_id(data)
     response = {"status": "accepted"}
     if not email:
         return jsonify(response), 202
 
     session = SessionLocal()
     try:
-        account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).first()
+        account = session.query(UserAccount).filter_by(
+            email=email,
+            tenant_id=tenant_id,
+        ).with_for_update().first()
         if account is None or account.status not in {"pending_verification", "locked"}:
             session.commit()
             return jsonify(response), 202
+        attributes = dict(account.attributes or {})
+        locked_until = _parse_lockout_deadline(attributes.get("email_verification_locked_until"))
+        if locked_until is not None and locked_until > _now_utc():
+            session.commit()
+            return jsonify(response), 202
+        if attributes.get("email_verification_locked_until"):
+            attributes.pop("email_verification_locked_until", None)
+            account.attributes = attributes
+
+        challenge = session.query(PasswordlessChallenge).filter_by(
+            user_id=account.id,
+            tenant_id=tenant_id,
+            status="pending",
+        ).order_by(PasswordlessChallenge.created_at.desc()).with_for_update().first()
+        if challenge is not None and not _is_expired(challenge.expires_at):
+            session.commit()
+            return jsonify(response), 202
+        if challenge is not None:
+            challenge.status = "expired"
+
         token = _create_email_verification_state(session, account)
         account.status = "pending_verification"
         _upsert_user_identity(session, account, email_verified=False)
         _registration_audit(session, account, "registration.verification_resent")
         session.commit()
         _deliver_verification_email(account.tenant_id, account.id, account.email, token)
-        if not _is_production_environment():
+        if runtime_environment() == "test":
             response["verification_token"] = token
         return jsonify(response), 202
     finally:
         session.close()
 
 
+@_idempotent_route("/auth/check-email", methods=["POST"])
+@_tenant_scoped_request
+@rate_limit(max_requests_per_minute=5, tokens_per_request=1, endpoint_name="auth_check_email")
+def check_auth_email():
+    """Check whether an active account exists before starting password recovery."""
+    data = request.get_json(silent=True) or {}
+    email = _normalize_registration_email(data.get("email"))
+    tenant_id = _scoped_auth_tenant_id(data)
+    if not email:
+        return jsonify({"error": "invalid_request", "message": "A valid email address is required."}), 400
+
+    user_record = _get_user_account_by_email(email, tenant_id)
+    return jsonify({"exists": bool(user_record and user_record.status == "active")}), 200
+
+
 @_idempotent_route("/auth/password-reset/request", methods=["POST"])
+@_tenant_scoped_request
 @rate_limit(max_requests_per_minute=5, tokens_per_request=1, endpoint_name="auth_password_reset_request")
 def password_reset_request():
     """Issue a password-reset token for a known local user email."""
     data = request.json or {}
     email = _normalize_registration_email(data.get("email"))
-    tenant_id = str(data.get("tenant_id") or "default").strip() or "default"
+    tenant_id = _scoped_auth_tenant_id(data)
     if not email:
         return jsonify({"error": "invalid_request", "message": "email is required."}), 400
 
@@ -3166,18 +6240,19 @@ def password_reset_request():
         session.close()
 
     response = {"status": "accepted"}
-    if not _is_production_environment():
+    if runtime_environment() == "test":
         response["reset_token"] = token
     return jsonify(response), 200
 
 
 @_idempotent_route("/auth/password-reset/confirm", methods=["POST"])
+@_tenant_scoped_request
 @rate_limit(max_requests_per_minute=10, tokens_per_request=1, endpoint_name="auth_password_reset_confirm")
 def password_reset_confirm():
     """Use a valid reset token to rotate the user's password."""
     data = request.json or {}
     email = _normalize_registration_email(data.get("email"))
-    tenant_id = str(data.get("tenant_id") or "default").strip() or "default"
+    tenant_id = _scoped_auth_tenant_id(data)
     token = str(data.get("token") or "").strip()
     new_password = data.get("new_password")
 
@@ -3757,7 +6832,7 @@ def logout_current_session():
     session_id = str((request.get_json(silent=True) or {}).get("session_id") or "").strip()
     if not session_id:
         return _api_error("invalid_request", "session_id is required.", 400)
-    return revoke_session_route(session_id)
+    return _clear_auth_refresh_cookie(revoke_session_route(session_id))
 
 
 @_idempotent_route("/auth/logout-all", methods=["POST"])
@@ -3838,7 +6913,6 @@ def _provision_external_user_from_claims(tenant_id: str, email: Optional[str], u
                 username=username,
                 email=email,
                 password_hash="external-idp",
-                # nosec B106: this is an external IdP placeholder tag, not a user password or secret.
                 password_salt="external-idp",
                 roles=roles,
                 permissions=AuthRBAC._get_permissions_for_roles(roles),
@@ -4371,6 +7445,7 @@ def oidc_token():
             username=user.username,
             tenant_id=user.tenant_id,
             roles=user.roles,
+            session_id=user.session_id,
         )
         return _api_success({
             "access_token": access_token,
@@ -5667,11 +8742,102 @@ def _verify_webauthn_assertion(
     return factor, None
 
 
+def _complete_webauthn_login_session(
+    user_record: UserAccount,
+    *,
+    device_id: str,
+    location_info,
+    risk_result: Dict[str, Any],
+    authentication_method: str,
+    audit_reason: str,
+):
+    """Finish a verified WebAuthn login by issuing tokens and the session record.
+
+    Shared by the password-then-WebAuthn MFA path and the usernameless passkey
+    path so both apply identical identity-refresh, session-record, and audit
+    semantics. Callers must have already verified the ceremony and any risk
+    block/review decision.
+    """
+    _clear_login_failures(user_record)
+    user_record.status = "active"
+    with SessionLocal() as account_session:
+        db_user = account_session.query(UserAccount).filter_by(
+            id=user_record.id,
+            tenant_id=user_record.tenant_id,
+        ).with_for_update().first()
+        if db_user is None or db_user.status != "active":
+            return _api_error("invalid_mfa_challenge", "The account is no longer active.", 401)
+        db_user.attributes = user_record.attributes
+        db_user.status = "active"
+        identity = _upsert_user_identity(
+            account_session,
+            db_user,
+            email_verified=bool(user_record.attributes.get("email_verified", False)),
+        )
+        identity.last_login_at = _now_utc()
+        identity.last_activity_at = identity.last_login_at
+        account_session.commit()
+
+    access_token, refresh_token, session_id = _issue_refresh_and_access_tokens(
+        user_record,
+        device_id=device_id,
+        user_agent=request.headers.get("User-Agent"),
+        ip_address=request.remote_addr,
+    )
+    _create_session_record(
+        user_record,
+        session_id,
+        device_id,
+        request.headers.get("User-Agent"),
+        request.remote_addr,
+        authentication_method=authentication_method,
+        mfa_verified=True,
+        location_info=location_info,
+        risk_result=risk_result,
+    )
+    _authentication_audit(
+        user_record.tenant_id,
+        "login.succeeded",
+        "success",
+        user_id=user_record.id,
+        reason=audit_reason,
+    )
+    principal = _build_local_jwt_user(user_record)
+    response = jsonify({
+        "token": access_token,
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+        "session_id": session_id,
+        "user": {
+            "id": principal.user_id,
+            "username": principal.username,
+            "tenant_id": principal.tenant_id,
+            "roles": principal.roles,
+            "permissions": principal.permissions,
+        },
+        "user_id": principal.user_id,
+        "username": principal.username,
+        "tenant_id": principal.tenant_id,
+        "roles": principal.roles,
+        "permissions": principal.permissions,
+        "expires_in": AuthRBAC.ACCESS_TOKEN_TTL_MINUTES * 60,
+        "device_id": device_id,
+        "risk": {
+            "score": risk_result["risk_score"],
+            "level": risk_result["risk_level"],
+            "signals": risk_result["signals"],
+        },
+    })
+    return _set_auth_refresh_cookie(response, refresh_token), 200
+
+
 @_idempotent_route("/auth/mfa/webauthn/login/verify", methods=["POST"])
+@_tenant_scoped_request
 @rate_limit(max_requests_per_minute=10, endpoint_name="mfa_webauthn_login_verify", fail_closed=True)
 def verify_webauthn_login_route():
     payload = request.get_json(silent=True) or {}
     challenge_id = str(payload.get("challenge_id") or "")
+    tenant_id = payload.get("tenant_id") or "default"
     credential = payload.get("credential")
     if not challenge_id or not isinstance(credential, dict):
         return _api_error("invalid_request", "challenge_id and credential are required.", 400)
@@ -5680,6 +8846,7 @@ def verify_webauthn_login_route():
     try:
         challenge = session.query(MFAChallenge).filter_by(
             id=challenge_id,
+            tenant_id=tenant_id,
             challenge_type="webauthn_login",
         ).with_for_update().first()
         if challenge is None:
@@ -5749,76 +8916,246 @@ def verify_webauthn_login_route():
         )
         return _api_error("login_blocked_for_review", "This sign-in cannot be completed under current risk policy.", 403)
 
-    _clear_login_failures(user_record)
-    user_record.status = "active"
-    with SessionLocal() as account_session:
-        db_user = account_session.query(UserAccount).filter_by(
-            id=user_record.id,
-            tenant_id=user_record.tenant_id,
-        ).with_for_update().first()
-        if db_user is None or db_user.status != "active":
-            return _api_error("invalid_mfa_challenge", "The account is no longer active.", 401)
-        db_user.attributes = user_record.attributes
-        db_user.status = "active"
-        identity = _upsert_user_identity(
-            account_session,
-            db_user,
-            email_verified=bool(user_record.attributes.get("email_verified", False)),
-        )
-        identity.last_login_at = _now_utc()
-        identity.last_activity_at = identity.last_login_at
-        account_session.commit()
-
-    access_token, refresh_token, session_id = _issue_refresh_and_access_tokens(
+    return _complete_webauthn_login_session(
         user_record,
         device_id=device_id,
-        user_agent=request.headers.get("User-Agent"),
-        ip_address=request.remote_addr,
-    )
-    _create_session_record(
-        user_record,
-        session_id,
-        device_id,
-        request.headers.get("User-Agent"),
-        request.remote_addr,
-        authentication_method="password+webauthn",
-        mfa_verified=True,
         location_info=location_info,
         risk_result=risk_result,
+        authentication_method="password+webauthn",
+        audit_reason="password+webauthn_verified",
     )
-    _authentication_audit(
-        user_record.tenant_id,
-        "login.succeeded",
-        "success",
-        user_id=user_record.id,
-        reason="password+webauthn_verified",
+
+
+@_idempotent_route("/auth/sign-in/options", methods=["GET"])
+@_tenant_scoped_request
+@rate_limit(max_requests_per_minute=60, endpoint_name="sign_in_options", fail_closed=True)
+def sign_in_options_route():
+    """Report which authentication methods a tenant can offer before sign-in.
+
+    Public by design: the sign-in page must learn whether passkeys and SSO
+    connections exist before any credential or session is available. The
+    response carries only capability flags and provider display hints - never
+    client IDs, secrets, endpoints, or account-derived data - and reveals
+    nothing about whether any individual account exists.
+    """
+    tenant_id = (request.args.get("tenant_id") or "default").strip() or "default"
+    policy = _mfa_policy_for_tenant(tenant_id)
+    session = SessionLocal()
+    try:
+        providers = session.query(OIDCProvider).filter_by(tenant_id=tenant_id, enabled=True).all()
+        sso_providers = []
+        for row in providers:
+            issuer_host = ""
+            if row.issuer:
+                try:
+                    issuer_host = (urlparse(row.issuer).hostname or "").lower()
+                except ValueError:
+                    issuer_host = ""
+            sso_providers.append({
+                "id": row.id,
+                "name": row.provider_name,
+                "hint": "github" if issuer_host == "github.com" or issuer_host.endswith(".github.com") else "oidc",
+                "issuer_host": issuer_host,
+            })
+    finally:
+        session.close()
+    return _api_success({
+        "password_enabled": True,
+        "passkeys_enabled": "webauthn" in policy["allowed_factors"],
+        "sso_providers": sso_providers,
+        # The OIDC authorize/callback/token endpoints in this build stay
+        # deliberately gated (HTTP 501) until provider token and state
+        # validation are configured; the sign-in UI must not promise a
+        # completed SSO round trip this service cannot perform yet.
+        "sso_exchange_available": False,
+    }, 200)
+
+
+@_idempotent_route("/auth/passkey/login/options", methods=["POST"])
+@_tenant_scoped_request
+@rate_limit(max_requests_per_minute=10, endpoint_name="passkey_login_options", fail_closed=True)
+def passkey_login_options_route():
+    """Start a usernameless passkey sign-in ceremony.
+
+    The response is identical for every caller: no account identifier is
+    accepted or resolved, and the challenge carries no user binding, so
+    probing this endpoint can never reveal whether an account or passkey
+    exists. The challenge binds to an account only after an authenticator
+    returns a registered credential whose signature verifies. Enrollment
+    requires resident keys, so empty allowCredentials covers every enrolled
+    passkey.
+    """
+    payload = request.get_json(silent=True) or {}
+    tenant_id = str(payload.get("tenant_id") or request.args.get("tenant_id") or "default").strip() or "default"
+    policy = _mfa_policy_for_tenant(tenant_id)
+    if "webauthn" not in policy["allowed_factors"]:
+        return _api_error("passkeys_disabled", "Passkey sign-in is disabled for this workspace.", 403)
+    try:
+        rp_id, rp_name, _ = _webauthn_settings()
+        options = generate_authentication_options(
+            rp_id=rp_id,
+            timeout=policy["challenge_ttl_seconds"] * 1000,
+            user_verification=(
+                UserVerificationRequirement.REQUIRED
+                if policy["require_user_verification"]
+                else UserVerificationRequirement.PREFERRED
+            ),
+        )
+    except (ValueError, RuntimeError) as exc:
+        logger.warning("Passkey login configuration rejected: %s", exc)
+        return _api_error("webauthn_unavailable", "Passkey sign-in is not configured for this origin.", 503)
+    session = SessionLocal()
+    try:
+        challenge = _add_mfa_challenge(
+            session,
+            tenant_id=tenant_id,
+            user_id="",
+            challenge_type="passkey_login",
+            challenge=options.challenge,
+            challenge_data={"unbound": True},
+            expires_in=policy["challenge_ttl_seconds"],
+        )
+        session.commit()
+        challenge_id = str(challenge.id)
+    finally:
+        session.close()
+    return _api_success({
+        "challenge_id": challenge_id,
+        "options": json.loads(options_to_json(options)),
+        "expires_in": policy["challenge_ttl_seconds"],
+    }, 200)
+
+
+@_idempotent_route("/auth/passkey/login/verify", methods=["POST"])
+@_tenant_scoped_request
+@rate_limit(max_requests_per_minute=10, endpoint_name="passkey_login_verify", fail_closed=True)
+def passkey_login_verify_route():
+    """Verify a passkey assertion from a usernameless challenge and issue a session.
+
+    Every failure that precedes a valid authenticator signature returns the
+    same generic 401 with the same message, so the endpoint cannot be used to
+    probe which accounts or passkeys exist. Only a registered credential whose
+    signature verifies under the stored public key completes sign-in.
+    """
+    payload = request.get_json(silent=True) or {}
+    challenge_id = str(payload.get("challenge_id") or "")
+    tenant_id = str(payload.get("tenant_id") or "default").strip() or "default"
+    credential = payload.get("credential")
+    if not challenge_id or not isinstance(credential, dict):
+        return _api_error("invalid_request", "challenge_id and credential are required.", 400)
+    supplied_device_id = str(payload.get("device_id") or "").strip()
+    device_id = supplied_device_id or uuid.uuid4().hex
+    if len(device_id) > 255 or not re.fullmatch(r"[A-Za-z0-9._:-]+", device_id):
+        return _api_error("invalid_request", "device_id has an invalid format.", 400)
+
+    session = SessionLocal()
+    user_record = None
+    try:
+        challenge = session.query(MFAChallenge).filter_by(
+            id=challenge_id,
+            tenant_id=tenant_id,
+            challenge_type="passkey_login",
+        ).with_for_update().first()
+        if challenge is None:
+            return _api_error("invalid_mfa_challenge", "The passkey sign-in challenge is invalid or expired.", 401)
+        policy = _mfa_policy_for_tenant(challenge.tenant_id)
+        if (
+            challenge.status != "pending"
+            or _is_expired(challenge.expires_at)
+            or challenge.attempts >= policy["attempt_limit"]
+        ):
+            return _api_error("invalid_mfa_challenge", "The passkey sign-in challenge is invalid or expired.", 401)
+
+        credential_id = credential.get("id")
+        raw_id = credential.get("rawId")
+        factor = None
+        if (
+            credential.get("type") == "public-key"
+            and isinstance(credential_id, str)
+            and isinstance(raw_id, str)
+            and hmac.compare_digest(credential_id, raw_id)
+        ):
+            factor = session.query(MFAFactor).filter_by(
+                tenant_id=challenge.tenant_id,
+                factor_type="webauthn",
+                credential_id=credential_id,
+                status="active",
+            ).with_for_update().first()
+        if factor is None:
+            _record_webauthn_failure(session, challenge, policy)
+            session.commit()
+            return _api_error("invalid_webauthn_credential", "The passkey could not be verified.", 401)
+
+        account = session.query(UserAccount).filter_by(
+            id=factor.user_id,
+            tenant_id=challenge.tenant_id,
+        ).with_for_update().first()
+        if account is None or account.status != "active":
+            _record_webauthn_failure(session, challenge, policy, factor=factor)
+            session.commit()
+            return _api_error("invalid_webauthn_credential", "The passkey could not be verified.", 401)
+        try:
+            verification = _verify_webauthn_credential(
+                credential,
+                str((challenge.challenge_data or {}).get("challenge") or ""),
+                registration=False,
+                factor=factor,
+            )
+        except Exception as exc:
+            logger.info("Passkey login verification rejected (%s)", type(exc).__name__)
+            _record_webauthn_failure(session, challenge, policy, factor=factor)
+            session.commit()
+            return _api_error("invalid_webauthn_credential", "The passkey could not be verified.", 401)
+
+        challenge.status = "verified"
+        new_sign_count = int(getattr(verification, "new_sign_count", 0) or 0)
+        if new_sign_count > int(factor.sign_count or 0):
+            # Persist the authenticator counter so a cloned authenticator with
+            # a regressing counter is rejected by the next assertion.
+            factor.sign_count = new_sign_count
+        factor.failed_attempts = 0
+        _record_mfa_event(
+            session,
+            challenge.tenant_id,
+            account.id,
+            "factor.webauthn.verified",
+            "success",
+            factor_id=factor.id,
+            challenge_id=challenge.id,
+        )
+        user_record = account
+        session.commit()
+    finally:
+        session.close()
+
+    if user_record is None:
+        return _api_error("invalid_mfa_challenge", "The passkey sign-in challenge is invalid or expired.", 401)
+    location_info = _trusted_location_from_request()
+    risk_result, revoked_device = _assess_login_risk(
+        user_record,
+        device_id,
+        request.remote_addr,
+        request.headers.get("User-Agent"),
+        location_info,
     )
-    principal = _build_local_jwt_user(user_record)
-    return jsonify({
-        "token": access_token,
-        "access_token": access_token,
-        "refresh_token": refresh_token,
-        "session_id": session_id,
-        "user": {
-            "id": principal.user_id,
-            "username": principal.username,
-            "tenant_id": principal.tenant_id,
-            "roles": principal.roles,
-            "permissions": principal.permissions,
-        },
-        "user_id": principal.user_id,
-        "username": principal.username,
-        "tenant_id": principal.tenant_id,
-        "roles": principal.roles,
-        "permissions": principal.permissions,
-        "expires_in": AuthRBAC.ACCESS_TOKEN_TTL_MINUTES * 60,
-        "device_id": device_id,
-        "risk": {
-            "score": risk_result["risk_score"],
-            "level": risk_result["risk_level"],
-            "signals": risk_result["signals"],
-        },
-    }), 200
+    if revoked_device or risk_result.get("action") in {"block", "review"}:
+        _authentication_audit(
+            user_record.tenant_id,
+            "login.risk_blocked",
+            "denied",
+            user_id=user_record.id,
+            reason="revoked_device" if revoked_device else f"risk_{risk_result.get('risk_level')}",
+        )
+        return _api_error("login_blocked_for_review", "This sign-in cannot be completed under current risk policy.", 403)
+
+    return _complete_webauthn_login_session(
+        user_record,
+        device_id=device_id,
+        location_info=location_info,
+        risk_result=risk_result,
+        authentication_method="passkey",
+        audit_reason="passkey_verified",
+    )
 
 
 @_idempotent_route("/auth/mfa/webauthn/step-up/options", methods=["POST"])
@@ -6008,6 +9345,8 @@ def enroll_mfa_route():
         return _api_error("mfa_factor_not_allowed", "TOTP enrollment is disabled by tenant policy.", 403)
     payload = request.get_json(silent=True) or {}
     replace_factor_id = str(payload.get("replace_factor_id") or "").strip() or None
+    if current_user.principal_type == "mfa_enrollment" and replace_factor_id:
+        return _api_error("mfa_enrollment_token_restricted", "This credential can only enroll an initial MFA factor.", 403)
     if replace_factor_id:
         with SessionLocal() as check_session:
             old_factor = check_session.query(MFAFactor).filter_by(
@@ -6335,25 +9674,26 @@ def request_mfa_email_verification_route():
             attempts=0,
         ))
         session.commit()
-        if _is_production_environment():
-            if not email_service.smtp_server:
-                return _api_error("email_unavailable", "Email delivery is not configured.", 503)
-            delivered, delivery_error = email_service._send_email(
-                account.email,
-                "PesaGuard MFA verification code",
-                email_service.build_notice_html(
-                    "PesaGuard MFA verification code",
-                    f"Your PesaGuard verification code is {code}. It expires in 10 minutes.",
-                ),
-                f"Your PesaGuard verification code is {code}. It expires in 10 minutes.",
-            )
-            if not delivered:
-                session.query(MFAChallenge).filter_by(id=challenge_id).update({MFAChallenge.status: "delivery_failed"})
-                session.commit()
-                logger.error("MFA email delivery failed for challenge %s: %s", challenge_id, delivery_error)
-                return _api_error("email_delivery_failed", "Unable to deliver the MFA verification email.", 503)
-            return _api_success({"challenge_id": challenge_id, "status": "sent", "expires_in": 600}, 201)
-        return _api_success({"challenge_id": challenge_id, "status": "sent", "verification_code": code, "expires_in": 600}, 201)
+        if runtime_environment() == "test":
+            return _api_success({"challenge_id": challenge_id, "status": "sent", "verification_code": code, "expires_in": 600}, 201)
+        if not email_service.is_configured:
+            delivery_error = email_service.configuration_error() or "Email delivery is not configured."
+            session.query(MFAChallenge).filter_by(id=challenge_id).update({MFAChallenge.status: "delivery_failed"})
+            session.commit()
+            logger.error("MFA email delivery unavailable for challenge %s: %s", challenge_id, delivery_error)
+            return _api_error("email_unavailable", "Email delivery is not configured.", 503)
+        delivered, delivery_error = email_service.send_email(
+            account.email,
+            "PesaGuard MFA verification code",
+            f"Your PesaGuard verification code is {code}. It expires in 10 minutes.",
+            f"Your PesaGuard verification code is {code}. It expires in 10 minutes.",
+        )
+        if not delivered:
+            session.query(MFAChallenge).filter_by(id=challenge_id).update({MFAChallenge.status: "delivery_failed"})
+            session.commit()
+            logger.error("MFA email delivery failed for challenge %s: %s", challenge_id, delivery_error)
+            return _api_error("email_delivery_failed", "Unable to deliver the MFA verification email.", 503)
+        return _api_success({"challenge_id": challenge_id, "status": "sent", "expires_in": 600}, 201)
     finally:
         session.close()
 
@@ -6412,21 +9752,26 @@ def request_mfa_reset_route():
             attempts=0,
         ))
         session.commit()
-        if _is_production_environment():
-            if not email_service.smtp_server:
-                return _api_error("email_unavailable", "Email delivery is not configured.", 503)
-            subject = "PesaGuard MFA reset verification"
-            body = f"Your MFA reset code is {code}."
-            delivered, delivery_error = email_service._send_email(
-                account.email, subject, email_service.build_notice_html(subject, body), body
-            )
-            if not delivered:
-                session.query(MFAChallenge).filter_by(id=challenge_id).update({MFAChallenge.status: "delivery_failed"})
-                session.commit()
-                logger.error("MFA reset email delivery failed for challenge %s: %s", challenge_id, delivery_error)
-                return _api_error("email_delivery_failed", "Unable to deliver the MFA reset email.", 503)
-            return _api_success({"challenge_id": challenge_id, "status": "sent", "expires_in": 900}, 201)
-        return _api_success({"challenge_id": challenge_id, "status": "sent", "verification_code": code, "expires_in": 900}, 201)
+        if runtime_environment() == "test":
+            return _api_success({"challenge_id": challenge_id, "status": "sent", "verification_code": code, "expires_in": 900}, 201)
+        if not email_service.is_configured:
+            delivery_error = email_service.configuration_error() or "Email delivery is not configured."
+            session.query(MFAChallenge).filter_by(id=challenge_id).update({MFAChallenge.status: "delivery_failed"})
+            session.commit()
+            logger.error("MFA reset email unavailable for challenge %s: %s", challenge_id, delivery_error)
+            return _api_error("email_unavailable", "Email delivery is not configured.", 503)
+        delivered, delivery_error = email_service.send_email(
+            account.email,
+            "PesaGuard MFA reset verification",
+            f"Your MFA reset code is {code}.",
+            f"Your MFA reset code is {code}.",
+        )
+        if not delivered:
+            session.query(MFAChallenge).filter_by(id=challenge_id).update({MFAChallenge.status: "delivery_failed"})
+            session.commit()
+            logger.error("MFA reset email delivery failed for challenge %s: %s", challenge_id, delivery_error)
+            return _api_error("email_delivery_failed", "Unable to deliver the MFA reset email.", 503)
+        return _api_success({"challenge_id": challenge_id, "status": "sent", "expires_in": 900}, 201)
     finally:
         session.close()
 
@@ -6530,7 +9875,12 @@ def verify_mfa_route():
         if not record:
             return _api_error("resource_not_found", "MFA challenge not found.", 404)
         now = datetime.now(timezone.utc)
-        if record.status != "pending" or record.expires_at <= now or record.attempts >= 5:
+        # SQLite returns stored timestamps without tzinfo; compare like-for-like
+        # so an expired challenge is refused instead of raising a 500.
+        expires_at = record.expires_at
+        if expires_at is not None and expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        if record.status != "pending" or (expires_at is not None and expires_at <= now) or record.attempts >= 5:
             return _api_success({"verified": False, "status": record.status}, 200)
         record.attempts += 1
         verified = hmac.compare_digest(record.code_hash, hashlib.sha256(str(code).encode("utf-8")).hexdigest())
@@ -6648,7 +9998,9 @@ def create_webhook():
             action="create_webhook",
             details={"webhook_id": result.get("id"), "url": data.get("url"), "event_types": result.get("event_types")},
         )
-        return jsonify(result), 201
+        response = jsonify(result)
+        response.headers["Cache-Control"] = "no-store"
+        return response, 201
     finally:
         session.close()
 
@@ -6697,13 +10049,70 @@ def update_webhook(webhook_id: str):
         result = webhook_mgr.update_webhook(webhook_id, tenant_id=tenant_id, **data)
         if result.get("error") == "webhook_not_found":
             return jsonify(result), 404
+        if result.get("error") == "signing_secret_required":
+            return jsonify(result), 409
+        if "error" in result:
+            return jsonify(result), 400
 
         _record_action_audit(
             session,
             tenant_id=tenant_id or "default",
             actor=getattr(current_user, "user_id", "system"),
             action="update_webhook",
-            details={"webhook_id": webhook_id, **data},
+            details={
+                "webhook_id": webhook_id,
+                **{key: value for key, value in data.items() if key != "signing_secret"},
+            },
+        )
+        return jsonify(result), 200
+    finally:
+        session.close()
+
+
+@_idempotent_route("/webhooks/<webhook_id>/rotate-secret", methods=["POST"])
+@require_auth()
+@require_resource_access("manage:webhooks", "webhook_id")
+def rotate_webhook_secret(webhook_id: str):
+    """Rotate the tenant-owned signing secret; disclose it only in this no-store response."""
+    current_user = get_current_user()
+    tenant_id = getattr(current_user, "tenant_id", None)
+    session = SessionLocal()
+    try:
+        result = WebhookManager(session).rotate_signing_secret(webhook_id, tenant_id)
+        if result.get("error") == "webhook_not_found":
+            return jsonify(result), 404
+        _record_action_audit(
+            session,
+            tenant_id=tenant_id,
+            actor=getattr(current_user, "user_id", "system"),
+            action="rotate_webhook_secret",
+            details={"webhook_id": webhook_id},
+        )
+        response = jsonify(result)
+        response.headers["Cache-Control"] = "no-store"
+        return response, 200
+    finally:
+        session.close()
+
+
+@_idempotent_route("/webhooks/<webhook_id>/revoke-secret", methods=["POST"])
+@require_auth()
+@require_resource_access("manage:webhooks", "webhook_id")
+def revoke_webhook_secret(webhook_id: str):
+    """Revoke a tenant-owned signing secret and disable outbound delivery."""
+    current_user = get_current_user()
+    tenant_id = getattr(current_user, "tenant_id", None)
+    session = SessionLocal()
+    try:
+        result = WebhookManager(session).revoke_signing_secret(webhook_id, tenant_id)
+        if result.get("error") == "webhook_not_found":
+            return jsonify(result), 404
+        _record_action_audit(
+            session,
+            tenant_id=tenant_id,
+            actor=getattr(current_user, "user_id", "system"),
+            action="revoke_webhook_secret",
+            details={"webhook_id": webhook_id},
         )
         return jsonify(result), 200
     finally:
@@ -6746,18 +10155,21 @@ def create_escalation_rule():
 
     try:
         engine_instance = EscalationEngine(session)
-        result = engine_instance.create_rule(
-            tenant_id=tenant_id,
-            name=data.get("name"),
-            description=data.get("description"),
-            condition_field=data.get("condition_field"),
-            condition_operator=data.get("condition_operator"),
-            condition_value=data.get("condition_value"),
-            action=data.get("action"),
-            target=data.get("target"),
-            webhook_url=data.get("webhook_url"),
-            priority=data.get("priority", 0),
-        )
+        try:
+            result = engine_instance.create_rule(
+                tenant_id=tenant_id,
+                name=data.get("name"),
+                description=data.get("description"),
+                condition_field=data.get("condition_field"),
+                condition_operator=data.get("condition_operator"),
+                condition_value=data.get("condition_value"),
+                action=data.get("action"),
+                target=data.get("target"),
+                webhook_url=data.get("webhook_url"),
+                priority=data.get("priority", 0),
+            )
+        except ValueError as exc:
+            return jsonify({"error": "invalid_request", "message": str(exc)}), 400
         current_user = get_current_user()
         _record_action_audit(
             session,
@@ -6795,16 +10207,38 @@ def list_escalation_rules():
 @require_tenant_access()
 @require_resource_access("write:escalation_rules", "rule_id")
 def update_escalation_rule(rule_id: str):
-    """Update an existing escalation rule configuration."""
+    """Update an existing escalation rule within the caller's tenant scope."""
     data = request.json or {}
     session = SessionLocal()
 
     try:
         engine_instance = EscalationEngine(session)
-        tenant_id = data.get("tenant_id") or get_current_user().tenant_id
+        tenant_id = (
+            data.get("tenant_id")
+            or request.args.get("tenant_id")
+            or get_current_user().tenant_id
+        )
         rule_data = dict(data)
         rule_data.pop("tenant_id", None)
-        result = engine_instance.update_rule(rule_id, tenant_id=tenant_id, **rule_data)
+        try:
+            result = engine_instance.update_rule(rule_id, tenant_id=tenant_id, **rule_data)
+        except ValueError as exc:
+            return jsonify({"error": "invalid_request", "message": str(exc)}), 400
+        if result.get("error") == "rule_not_found":
+            logger.warning(
+                "Escalation rule update rejected: rule_id=%s tenant_id=%s outside tenant scope",
+                rule_id,
+                tenant_id,
+            )
+            return jsonify({"error": "rule_not_found", "message": "Escalation rule not found."}), 404
+        current_user = get_current_user()
+        _record_action_audit(
+            session,
+            tenant_id=tenant_id,
+            actor=getattr(current_user, "user_id", "system"),
+            action="update_escalation_rule",
+            details={"rule_id": rule_id, "fields": sorted(rule_data)},
+        )
         return jsonify(result), 200
     finally:
         session.close()
@@ -7247,9 +10681,355 @@ def bulk_escalate_incidents():
         session.close()
 
 
+_current_module = sys.modules[__name__]
+sys.modules.setdefault("app_4_advanced_features", _current_module)
+sys.modules.setdefault(
+    "pesaguard_backend_pipeline.app_4_advanced_features",
+    _current_module,
+)
+
+
+def _is_onboarding_source_id(value: Any, allow_empty: bool = False) -> bool:
+    if not isinstance(value, str):
+        return False
+    if allow_empty and value == "":
+        return True
+    return (
+        0 < len(value) <= 64
+        and value[0].isascii()
+        and value[0].isalnum()
+        and all(char.isascii() and (char.isalnum() or char in "_-") for char in value)
+    )
+
+
+def _validate_onboarding_source_ids(value: Any) -> Optional[List[str]]:
+    if not isinstance(value, list) or len(value) > 30:
+        return None
+    if not all(
+        _is_onboarding_source_id(source_id)
+        and source_id in SUPPORTED_FINANCIAL_SOURCE_IDS
+        for source_id in value
+    ):
+        return None
+    if len(set(value)) != len(value):
+        return None
+    return list(value)
+
+
+def _validate_onboarding_service_ids(value: Any) -> Optional[List[str]]:
+    if not isinstance(value, list) or len(value) > len(SERVICE_IDS):
+        return None
+    if any(not isinstance(service_id, str) or service_id not in SERVICE_IDS for service_id in value):
+        return None
+    if len(set(value)) != len(value):
+        return None
+    return list(value)
+
+
+def _validate_mpesa_configuration_draft(value: Any) -> Optional[Dict[str, Any]]:
+    allowed_fields = {
+        "shortcode",
+        "shortcode_type",
+        "business_identifier_name",
+        "register_callbacks",
+    }
+    if not isinstance(value, dict) or set(value) != allowed_fields:
+        return None
+
+    shortcode = value.get("shortcode")
+    shortcode_type = value.get("shortcode_type")
+    business_identifier_name = value.get("business_identifier_name")
+    register_callbacks = value.get("register_callbacks")
+    if (
+        not isinstance(shortcode, str)
+        or not re.fullmatch(r"[0-9]{0,7}", shortcode)
+        or not isinstance(shortcode_type, str)
+        or shortcode_type not in {"", "paybill", "till"}
+        or not isinstance(business_identifier_name, str)
+        or len(business_identifier_name.strip()) > 128
+        or any(ord(character) < 32 for character in business_identifier_name)
+        or type(register_callbacks) is not bool
+    ):
+        return None
+
+    return {
+        "shortcode": shortcode,
+        "shortcode_type": shortcode_type,
+        "business_identifier_name": business_identifier_name.strip(),
+        "register_callbacks": register_callbacks,
+    }
+
+
+def _validate_onboarding_source_configurations(
+    value: Any,
+    selected_source_ids: List[str],
+) -> Optional[Dict[str, Dict[str, str]]]:
+    if not isinstance(value, dict) or len(value) > 30:
+        return None
+    if not set(value).issubset(set(selected_source_ids)):
+        return None
+
+    configurations: Dict[str, Dict[str, str]] = {}
+    allowed_fields = {"display_name", "account_type", "currency"}
+    for source_id, configuration in value.items():
+        if (
+            not _is_onboarding_source_id(source_id)
+            or not isinstance(configuration, dict)
+            or set(configuration) != allowed_fields
+        ):
+            return None
+        display_name = configuration.get("display_name")
+        account_type = configuration.get("account_type")
+        currency = configuration.get("currency")
+        if (
+            not isinstance(display_name, str)
+            or not display_name.strip()
+            or len(display_name.strip()) > 80
+            or not isinstance(account_type, str)
+            or len(account_type.strip()) > 40
+            or not isinstance(currency, str)
+            or currency not in {"KES", "USD", "EUR", "GBP"}
+        ):
+            return None
+        configurations[source_id] = {
+            "display_name": display_name.strip(),
+            "account_type": account_type.strip(),
+            "currency": currency,
+        }
+    return configurations
+
+
+def _validate_onboarding_reconciliation_draft(
+    value: Any,
+    selected_source_ids: List[str],
+) -> Optional[Dict[str, Any]]:
+    if value == {}:
+        return {}
+    if not isinstance(value, dict):
+        return None
+
+    def source_is_selected(source_id: Any, source_role: Any) -> bool:
+        return source_id in selected_source_ids or (
+            source_id == "csv" and source_role == "ledger"
+        )
+
+    allowed_fields = {
+        "name",
+        "method",
+        "primary_source_id",
+        "primary_source_role",
+        "comparison_source_id",
+        "comparison_source_role",
+        "reference_field",
+        "amount_tolerance",
+        "time_window_minutes",
+        "time_zone",
+        "processing_mode",
+        "exception_severity",
+        "require_manual_review",
+        "workflows",
+        "source_streams",
+        "matching_passes",
+        "exception_routing",
+        "fraud_guardrails",
+    }
+    required_fields = allowed_fields - {
+        "workflows",
+        "source_streams",
+        "matching_passes",
+        "exception_routing",
+        "fraud_guardrails",
+    }
+    if not required_fields.issubset(value) or set(value) - allowed_fields:
+        return None
+
+    name = value.get("name")
+    method = value.get("method")
+    primary_source_id = value.get("primary_source_id")
+    primary_source_role = value.get("primary_source_role")
+    comparison_source_id = value.get("comparison_source_id")
+    comparison_source_role = value.get("comparison_source_role")
+    reference_field = value.get("reference_field")
+    amount_tolerance = value.get("amount_tolerance")
+    time_window_minutes = value.get("time_window_minutes")
+    time_zone = value.get("time_zone")
+    processing_mode = value.get("processing_mode")
+    exception_severity = value.get("exception_severity")
+    require_manual_review = value.get("require_manual_review")
+    method_roles = RECONCILIATION_METHOD_SOURCE_ROLES.get(method) if isinstance(method, str) else None
+
+    if (
+        not isinstance(name, str)
+        or not name.strip()
+        or len(name.strip()) > 100
+        or not isinstance(method, str)
+        or method not in RECONCILIATION_METHOD_SOURCE_ROLES
+        or not _is_onboarding_source_id(primary_source_id, allow_empty=True)
+        or not isinstance(primary_source_role, str)
+        or primary_source_role not in {"payment_source", "bank_settlement", "pos_sales", "ledger"}
+        or not _is_onboarding_source_id(comparison_source_id, allow_empty=True)
+        or not isinstance(comparison_source_role, str)
+        or comparison_source_role not in {"payment_source", "bank_settlement", "pos_sales", "ledger"}
+        or (primary_source_id and primary_source_id == comparison_source_id)
+        or any(
+            source_id and not source_is_selected(source_id, source_role)
+            for source_id, source_role in (
+                (primary_source_id, primary_source_role),
+                (comparison_source_id, comparison_source_role),
+            )
+        )
+        or any(
+            source_id and FINANCIAL_SOURCE_ROLES.get(source_id) != source_role
+            for source_id, source_role in (
+                (primary_source_id, primary_source_role),
+                (comparison_source_id, comparison_source_role),
+            )
+        )
+        or (
+            primary_source_id
+            and comparison_source_id
+            and method_roles != (primary_source_role, comparison_source_role)
+        )
+        or not isinstance(reference_field, str)
+        or reference_field != "provider_reference"
+        or not isinstance(amount_tolerance, str)
+        or not re.fullmatch(r"(?:0|[1-9][0-9]{0,15})(?:\.[0-9]{1,4})?", amount_tolerance)
+        or type(time_window_minutes) is not int
+        or not 0 <= time_window_minutes <= 10080
+        or not isinstance(time_zone, str)
+        or time_zone not in {"Africa/Nairobi", "UTC"}
+        or not isinstance(processing_mode, str)
+        or processing_mode != "manual"
+        or exception_severity != "medium"
+        or require_manual_review is not True
+    ):
+        return None
+
+    raw_workflows = value.get("workflows")
+    raw_source_streams = value.get("source_streams")
+    if "workflows" not in value:
+        if "source_streams" in value:
+            return None
+    else:
+        if not isinstance(raw_workflows, list) or len(raw_workflows) > 8:
+            return None
+
+        workflows = []
+        selected_methods = set()
+        for workflow in raw_workflows:
+            if not isinstance(workflow, dict) or set(workflow) != {
+                "method",
+                "primary_source_id",
+                "comparison_source_id",
+            }:
+                return None
+            workflow_method = workflow.get("method")
+            workflow_primary_id = workflow.get("primary_source_id")
+            workflow_comparison_id = workflow.get("comparison_source_id")
+            method_roles = (
+                RECONCILIATION_METHOD_SOURCE_ROLES.get(workflow_method)
+                if isinstance(workflow_method, str)
+                else None
+            )
+            if (
+                not isinstance(workflow_method, str)
+                or method_roles is None
+                or workflow_method in selected_methods
+                or not _is_onboarding_source_id(workflow_primary_id)
+                or not _is_onboarding_source_id(workflow_comparison_id)
+                or workflow_primary_id == workflow_comparison_id
+                or not source_is_selected(workflow_primary_id, method_roles[0])
+                or not source_is_selected(workflow_comparison_id, method_roles[1])
+                or FINANCIAL_SOURCE_ROLES.get(workflow_primary_id) != method_roles[0]
+                or FINANCIAL_SOURCE_ROLES.get(workflow_comparison_id) != method_roles[1]
+            ):
+                return None
+            selected_methods.add(workflow_method)
+            workflows.append(workflow)
+
+        if workflows:
+            first_workflow = workflows[0]
+            if (
+                first_workflow["method"] != method
+                or first_workflow["primary_source_id"] != primary_source_id
+                or first_workflow["comparison_source_id"] != comparison_source_id
+            ):
+                return None
+            used_sources = {
+                source_id
+                for workflow in workflows
+                for source_id in (
+                    workflow["primary_source_id"],
+                    workflow["comparison_source_id"],
+                )
+            }
+            connected_sources = {
+                first_workflow["primary_source_id"],
+                first_workflow["comparison_source_id"],
+            }
+            while True:
+                newly_connected = {
+                    source_id
+                    for workflow in workflows
+                    if (
+                        workflow["primary_source_id"] in connected_sources
+                        or workflow["comparison_source_id"] in connected_sources
+                    )
+                    for source_id in (
+                        workflow["primary_source_id"],
+                        workflow["comparison_source_id"],
+                    )
+                } - connected_sources
+                if not newly_connected:
+                    break
+                connected_sources.update(newly_connected)
+            if used_sources != connected_sources:
+                return None
+        elif primary_source_id or comparison_source_id:
+            return None
+
+        if not isinstance(raw_source_streams, dict):
+            return None
+        used_sources = {
+            source_id
+            for workflow in workflows
+            for source_id in (
+                workflow["primary_source_id"],
+                workflow["comparison_source_id"],
+            )
+        }
+        if set(raw_source_streams) != used_sources:
+            return None
+        allowed_streams = {"payments", "refunds", "settlements", "adjustments"}
+        for streams in raw_source_streams.values():
+            if (
+                not isinstance(streams, list)
+                or not 1 <= len(streams) <= len(allowed_streams)
+                or any(
+                    not isinstance(stream, str) or stream not in allowed_streams
+                    for stream in streams
+                )
+                or len(set(streams)) != len(streams)
+            ):
+                return None
+
+    normalized = {**value, "name": name.strip()}
+    if {"matching_passes", "exception_routing", "fraud_guardrails"}.intersection(value):
+        policy = validate_matching_policy(
+            value.get("matching_passes"),
+            value.get("exception_routing"),
+            value.get("fraud_guardrails"),
+            time_window_minutes=time_window_minutes,
+        )
+        if policy is None:
+            return None
+        normalized.update(policy)
+    return normalized
+
+
 if __name__ == "__main__":
     debug_mode = os.getenv("FLASK_DEBUG", "0") == "1"
     if debug_mode:
-        logger.warning("Running with debug=True â€” never do this in production.")
+        logger.warning("Running with debug=True - never do this in production.")
     port = int(os.getenv("PORT", 5002))
     app.run(debug=debug_mode, host=os.getenv("PESAGUARD_BIND_HOST", "127.0.0.1"), port=port)

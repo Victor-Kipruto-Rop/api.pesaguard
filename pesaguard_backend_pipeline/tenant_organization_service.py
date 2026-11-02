@@ -99,6 +99,17 @@ class TenantOrganizationService:
         finally:
             session.close()
 
+    def get_organization(self, tenant_id: str, organization_id: str) -> Optional[Dict[str, Any]]:
+        session = self._session()
+        try:
+            record = session.query(Organization).filter_by(
+                id=str(organization_id),
+                tenant_id=str(tenant_id or "default"),
+            ).first()
+            return None if record is None else self._serialize(record)
+        finally:
+            session.close()
+
     def get_organization_by_slug(self, tenant_id: str, slug: str) -> Optional[Dict[str, Any]]:
         session = self._session()
         try:

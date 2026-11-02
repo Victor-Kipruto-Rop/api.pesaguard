@@ -11,6 +11,7 @@ import reconciliation_job
 from models import Base
 from alerting_consumer import AlertingConsumer
 from alerting_service import AlertingService
+from background_tasks import _notification_alert_context
 from metrics import build_metrics_payload
 
 
@@ -59,6 +60,24 @@ def test_alerting_service_routes_info_to_digest():
     assert result["deliveries"] == []
 
 
+def test_typed_security_and_fraud_events_become_categorized_critical_alerts():
+    alert = _notification_alert_context({
+        "event": "fraud.confirmed",
+        "event_id": "fraud-event-1",
+        "tenant_id": "tenant-a",
+        "correlation_id": "TX-FRAUD-1",
+        "context": {"details": "Confirmed fraud finding."},
+    })
+
+    assert alert["tenant_id"] == "tenant-a"
+    assert alert["event_id"] == "fraud-event-1"
+    assert alert["event"] == "fraud.confirmed"
+    assert alert["alert_type"] == "fraud_confirmed"
+    assert alert["severity"] == "critical"
+    assert alert["source"] == "fraud"
+    assert alert["deduplication_key"] == "fraud-event-1"
+
+
 def test_metrics_payload_exposes_prometheus_text():
     payload = build_metrics_payload()
 
@@ -103,8 +122,26 @@ def test_alerting_consumer_processes_discrepancy_messages():
     assert results[0]["status"] == "queued"
 
 
+def test_alerting_consumer_rejects_messages_without_tenant_scope():
+    calls = []
+
+    class DummyService:
+        def handle_discrepancy(self, discrepancy):
+            calls.append(discrepancy)
+            return {"status": "queued"}
+
+    consumer = AlertingConsumer(alert_service=DummyService())
+    result = consumer.process_messages([{"trans_id": "TX-NO-TENANT"}])
+
+    assert result == [
+        {"status": "failed", "trans_id": "TX-NO-TENANT", "reason": "missing_tenant_id"}
+    ]
+    assert calls == []
+
+
 def test_reconciliation_job_publishes_discrepancies_to_topic(monkeypatch):
     published = []
+    closed = []
 
     class DummyProducer:
         def send(self, topic, key=None, value=None):
@@ -120,7 +157,7 @@ def test_reconciliation_job_publishes_discrepancies_to_topic(monkeypatch):
             return None
 
         def close(self, timeout=None):
-            return None
+            closed.append("producer")
 
     class DummyConsumer:
         """Poll-shaped consumer (kafka-python-ng contract) that yields one batch."""
@@ -132,7 +169,13 @@ def test_reconciliation_job_publishes_discrepancies_to_topic(monkeypatch):
             self._polls += 1
             if self._polls == 1:
                 message = SimpleNamespace(
-                    value={"TransID": "TX-100", "TransAmount": "100.00", "MSISDN": "254700000000", "TransTime": "20260704120000"},
+                    value={
+                        "tenant_id": "tenant-a",
+                        "TransID": "TX-100",
+                        "TransAmount": "100.00",
+                        "MSISDN": "254700000000",
+                        "TransTime": "20260704120000",
+                    },
                     topic="mpesa.transactions.raw",
                     partition=0,
                     offset=0,
@@ -140,17 +183,19 @@ def test_reconciliation_job_publishes_discrepancies_to_topic(monkeypatch):
                 )
                 return {("mpesa.transactions.raw", 0): [message]}
             # Stop the run loop on the second poll, after the batch was processed.
-            reconciliation_job._RUNNING = False
+            reconciliation_job._signal_handler(reconciliation_job.signal.SIGTERM, None)
             return {}
 
         def commit(self, offsets=None):
             return None
 
         def close(self):
-            return None
+            closed.append("consumer")
 
-    monkeypatch.setattr(reconciliation_job, "KafkaConsumer", lambda *args, **kwargs: DummyConsumer())
-    monkeypatch.setattr(reconciliation_job, "KafkaProducer", lambda *args, **kwargs: DummyProducer())
+    consumer = DummyConsumer()
+    producer = DummyProducer()
+    monkeypatch.setattr(reconciliation_job, "KafkaConsumer", lambda *args, **kwargs: consumer)
+    monkeypatch.setattr(reconciliation_job, "KafkaProducer", lambda *args, **kwargs: producer)
     monkeypatch.setattr(reconciliation_job, "ConnectorRegistry", type("DummyRegistry", (), {"from_env": staticmethod(lambda: type("Dummy", (), {"get_connector": lambda self, tenant_id: None})())}))
     monkeypatch.setattr(reconciliation_job, "check_for_anomalies", lambda event, seen, tenant_settings=None: ["missing_payment"])
     monkeypatch.setattr(reconciliation_job, "_RUNNING", True)
@@ -175,4 +220,24 @@ def test_reconciliation_job_publishes_discrepancies_to_topic(monkeypatch):
     reconciliation_job.run()
 
     assert any(topic == reconciliation_job.TOPIC_DISCREPANCIES for topic, _ in published)
+    assert closed == ["consumer", "producer"]
+    assert reconciliation_job._RUNNING is False
     engine.dispose()
+
+
+def test_reconciliation_shutdown_closes_producer_when_consumer_close_fails(caplog):
+    closed = []
+
+    class Consumer:
+        def close(self):
+            closed.append("consumer")
+            raise OSError("consumer close failed")
+
+    class Producer:
+        def close(self, timeout=None):
+            closed.append(("producer", timeout))
+
+    reconciliation_job._close_worker_resources(Consumer(), Producer())
+
+    assert closed == ["consumer", ("producer", 5)]
+    assert "consumer close failed" in caplog.text

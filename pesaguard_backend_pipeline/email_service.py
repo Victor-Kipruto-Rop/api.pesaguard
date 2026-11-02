@@ -7,23 +7,35 @@ and delivery audit logging.
 from __future__ import annotations
 
 import logging
+import ipaddress
 import os
-import smtplib
 import ssl
+import smtplib
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-from typing import Any, Dict, List, Optional
+from html import escape
+from typing import Any, Dict, List, Literal, Optional
 
-from email_branding import escape_email_value, render_branded_email
-from environment import load_backend_env
-from localization_utils import format_ke_currency, format_ke_datetime, normalise_locale
-from models import EmailNotification
+from environment import load_backend_env, runtime_environment
+from email_addresses import EMAIL_ADDRESSES, addresses_for_purpose, is_pesaguard_email_address
+from email_branding import render_branded_email_html
+from resend_email import ResendAPIError, ResendEmailClient
 from sqlalchemy.orm import Session
 
+from localization_utils import format_ke_currency, format_ke_datetime, normalise_locale
+from models import EmailNotification
+
 logger = logging.getLogger("pesaguard.email")
+
+
+def _is_loopback_host(host: str) -> bool:
+    try:
+        return ipaddress.ip_address(host.strip()).is_loopback
+    except ValueError:
+        return False
 
 
 class EmailService:
@@ -41,6 +53,7 @@ class EmailService:
         use_ssl: Optional[bool] = None,
         timeout: int = 10,
         max_workers: int = 5,
+        provider: Optional[str] = None,
     ):
         load_backend_env()
 
@@ -71,6 +84,38 @@ class EmailService:
         self.from_name = from_name if from_name is not None else env_value("SMTP_FROM_NAME", default="PesaGuard")
         self.username = username if username is not None else env_value("SMTP_USERNAME", "EMAIL_USERNAME")
         self.password = password if password is not None else env_value("SMTP_PASSWORD", "EMAIL_PASSWORD")
+        allow_local_mailpit = env_bool(
+            "PESAGUARD_ALLOW_LOCAL_MAILPIT",
+            "PESAGUARD_ALLOW_LOCAL_MAILPIT",
+            False,
+        )
+        mailpit_host = self.smtp_server.strip().lower()
+        local_mailpit_endpoint = (
+            self.smtp_port == 1025
+            and (_is_loopback_host(mailpit_host) or mailpit_host == "mailpit")
+        ) or (
+            self.smtp_port == 11025
+            and _is_loopback_host(mailpit_host)
+        )
+        self.allow_local_plaintext_smtp = (
+            allow_local_mailpit
+            and runtime_environment() in {"development", "test"}
+            and local_mailpit_endpoint
+            and not self.username
+            and not self.password
+        )
+        self.email_provider = (
+            provider if provider is not None else env_value("PESAGUARD_EMAIL_PROVIDER", default="resend")
+        ).strip().lower()
+        if self.email_provider not in {"smtp", "resend"}:
+            raise ValueError("PESAGUARD_EMAIL_PROVIDER must be either resend or smtp")
+        self.resend_client = ResendEmailClient() if self.email_provider == "resend" else None
+        if self.email_provider == "resend":
+            self.from_email = (
+                from_email
+                if from_email is not None
+                else env_value("PESAGUARD_EMAIL_FROM", default=EMAIL_ADDRESSES.no_reply)
+            )
         self.timeout = timeout
         self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="pesaguard_email_worker")
 
@@ -88,8 +133,10 @@ class EmailService:
 
         if locale_code == "sw":
             subject = f"Ripoti ya Upatanishi ya PesaGuard - {date_str}"
+            preheader = "Kagua matokeo ya upatanishi na tofauti zinazosubiri."
         else:
             subject = f"PesaGuard Reconciliation Report - {date_str}"
+            preheader = "Review the reconciliation results and outstanding discrepancies."
 
         html_content = self._build_reconciliation_html(report_data, locale=locale_code)
         text_content = self._build_reconciliation_text(report_data, locale=locale_code)
@@ -109,16 +156,19 @@ class EmailService:
             subject,
             html_content,
             text_content,
+            purpose="reconciliation",
+            idempotency_key=email_record.id,
+            preheader=preheader,
         )
 
         if success:
             email_record.status = "sent"
             email_record.sent_at = datetime.now(timezone.utc)
-            logger.info("Sent reconciliation report to recipient=%s tenant_id=%s", recipient_email, tenant_id)
+            logger.info("Reconciliation email accepted tenant_id=%s", tenant_id)
         else:
             email_record.status = "failed"
             email_record.error_message = error_msg or "SMTP delivery failed"
-            logger.error("Failed sending reconciliation report to recipient=%s: %s", recipient_email, error_msg)
+            logger.error("Reconciliation email submission failed tenant_id=%s", tenant_id)
 
         session.add(email_record)
         session.commit()
@@ -146,8 +196,10 @@ class EmailService:
 
         if locale_code == "sw":
             subject = f"Tahadhari ya PesaGuard: Kipindi Kilichopandishwa - {anomaly}"
+            preheader = "Kagua maelezo ya tukio na hali ya sasa ya tahadhari."
         else:
             subject = f"PesaGuard Alert: Incident Escalated - {anomaly}"
+            preheader = "Review the incident details and current escalation status."
 
         html_content = self._build_escalation_html(incident_data, locale=locale_code)
         text_content = self._build_escalation_text(incident_data, locale=locale_code)
@@ -167,16 +219,19 @@ class EmailService:
             subject,
             html_content,
             text_content,
+            purpose="escalation",
+            idempotency_key=email_record.id,
+            preheader=preheader,
         )
 
         if success:
             email_record.status = "sent"
             email_record.sent_at = datetime.now(timezone.utc)
-            logger.info("Sent escalation alert to recipient=%s tenant_id=%s", recipient_email, tenant_id)
+            logger.info("Escalation email accepted tenant_id=%s", tenant_id)
         else:
             email_record.status = "failed"
             email_record.error_message = error_msg or "SMTP delivery failed"
-            logger.error("Failed sending escalation alert to recipient=%s: %s", recipient_email, error_msg)
+            logger.error("Escalation email submission failed tenant_id=%s", tenant_id)
 
         session.add(email_record)
         session.commit()
@@ -202,8 +257,10 @@ class EmailService:
 
         if locale_code == "sw":
             subject = f"Muhtasari wa Kila Siku wa PesaGuard - {date_str}"
+            preheader = "Kagua muhtasari wa shughuli za PesaGuard wa kila siku."
         else:
             subject = f"PesaGuard Daily Summary - {date_str}"
+            preheader = "Review the daily PesaGuard activity summary."
 
         html_content = self._build_summary_html(summary_data, locale=locale_code)
         text_content = self._build_summary_text(summary_data, locale=locale_code)
@@ -223,6 +280,9 @@ class EmailService:
             subject,
             html_content,
             text_content,
+            purpose="transactional",
+            idempotency_key=email_record.id,
+            preheader=preheader,
         )
 
         if success:
@@ -244,13 +304,34 @@ class EmailService:
 
     def configuration_error(self) -> Optional[str]:
         """Validate delivery configuration without opening a connection."""
+        if self.email_provider == "resend":
+            if self.resend_client is None or not self.resend_client.api_key:
+                return "Resend configuration missing: RESEND_API_KEY is required"
+            if not is_pesaguard_email_address(self.from_email):
+                return "Resend sender must use the verified pesaguard.co.ke domain"
+            return None
+
+        if self.email_provider != "smtp":
+            return "PESAGUARD_EMAIL_PROVIDER must be either resend or smtp"
         if not self.smtp_server.strip() or not self.from_email.strip():
             return "SMTP configuration missing: SMTP_HOST and SMTP_FROM_EMAIL are required"
         if bool(self.username) != bool(self.password):
             return "SMTP credentials must include both username and password"
-        if not (self.use_tls or self.use_ssl):
+        if not (self.use_tls or self.use_ssl or self.allow_local_plaintext_smtp):
             return "SMTP delivery requires TLS"
         return None
+
+    def build_notice_html(self, subject: str, message: str) -> str:
+        """Render a plain-text account notice inside the branded email shell."""
+        return render_branded_email_html(
+            subject,
+            text_body=message,
+            preheader=subject,
+        )
+
+    @property
+    def is_configured(self) -> bool:
+        return self.configuration_error() is None
 
     def send_email(
         self,
@@ -258,36 +339,30 @@ class EmailService:
         subject: str,
         html_content: str,
         text_content: Optional[str] = None,
+        *,
+        purpose: str = "transactional",
+        idempotency_key: str | None = None,
+        preheader: str | None = None,
+        theme: Literal["standard", "verification"] = "standard",
     ) -> tuple[bool, Optional[str]]:
-        """Send a general transactional email through the configured SMTP transport."""
-        if 'data-pesaguard-email-shell="1"' not in html_content:
-            html_content = self._branded_email(
-                subject,
-                "A PesaGuard account update.",
-                html_content,
-                "en",
-            )
-        return self._send_email(recipient_email, subject, html_content, text_content)
-
-    @staticmethod
-    def _email_text(value: Any) -> str:
-        return escape_email_value(value)
-
-    def build_notice_html(self, title: str, message: str) -> str:
-        """Render a short account notice in the shared email design."""
-        content = (
-            '<p style="margin:0;color:#44534a;font-size:15px;line-height:1.7;">'
-            f"{self._email_text(message)}</p>"
+        """Send a general transactional email through the configured provider."""
+        html_content = render_branded_email_html(
+            subject,
+            html_body=html_content,
+            text_body=text_content,
+            preheader=preheader,
+            theme=theme,
         )
-        return self._branded_email(
-            title,
-            "A secure update for your PesaGuard account.",
-            content,
-            "en",
+        return self._send_email(
+            recipient_email,
+            subject,
+            html_content,
+            text_content,
+            purpose=purpose,
+            idempotency_key=idempotency_key,
+            preheader=preheader,
+            theme=theme,
         )
-
-    def _branded_email(self, title: str, preheader: str, content: str, locale: str) -> str:
-        return render_branded_email(title, preheader, content, locale)
 
     def _send_email(
         self,
@@ -295,22 +370,59 @@ class EmailService:
         subject: str,
         html_content: str,
         text_content: Optional[str] = None,
+        *,
+        purpose: str = "transactional",
+        idempotency_key: str | None = None,
+        preheader: str | None = None,
+        theme: Literal["standard", "verification"] = "standard",
     ) -> tuple[bool, Optional[str]]:
-        """Synchronous SMTP transport helper; never expose provider responses."""
+        """Submit email through the configured provider without exposing responses."""
         error = self.configuration_error()
         if error:
             logger.error("%s", error)
             return False, error
+        branded_html = render_branded_email_html(
+            subject,
+            html_body=html_content,
+            text_body=text_content,
+            preheader=preheader,
+            theme=theme,
+        )
+        sender, reply_to = addresses_for_purpose(purpose)
+        if purpose == "transactional" and self.email_provider == "resend":
+            sender = self.from_email
+        if self.email_provider == "resend":
+            try:
+                if self.resend_client is None:
+                    raise ResendAPIError("Resend is not configured", code="RESEND_NOT_CONFIGURED", retryable=False)
+                self.resend_client.send_message({
+                    "to": recipient_email,
+                    "from_email": f"{self.from_name} <{sender}>",
+                    "reply_to": reply_to,
+                    "subject": subject,
+                    "html": branded_html,
+                    "text": text_content or "",
+                    "preheader": preheader,
+                    "idempotency_key": idempotency_key,
+                })
+                return True, None
+            except ResendAPIError as exc:
+                logger.error("Resend delivery failed code=%s retryable=%s", exc.code, exc.retryable)
+                return False, "Email delivery failed"
+            except Exception as exc:
+                logger.error("Resend delivery failed error_type=%s", type(exc).__name__)
+                return False, "Email delivery failed"
         phase = "message_build"
         try:
             msg = MIMEMultipart("alternative")
             msg["Subject"] = subject
             msg["From"] = f"{self.from_name} <{self.from_email}>"
             msg["To"] = recipient_email
+            msg["Reply-To"] = reply_to
 
             if text_content:
                 msg.attach(MIMEText(text_content, "plain", "utf-8"))
-            msg.attach(MIMEText(html_content, "html", "utf-8"))
+            msg.attach(MIMEText(branded_html, "html", "utf-8"))
 
             phase = "connection"
             if self.use_ssl:
@@ -345,63 +457,54 @@ class EmailService:
     def _build_reconciliation_html(self, data: Dict[str, Any], locale: str) -> str:
         if locale == "sw":
             title = "Ripoti ya Upatanishi"
-            total_label = "Tofauti zote"
+            total_label = "Idadi ya Tofauti"
             resolved_label = "Zilizotatuliwa"
             pending_label = "Zinazosubiri"
             sla_label = "Utekelezaji wa SLA"
             avg_label = "Wakati wa Wastani wa Utatuzi"
-            preheader = "Muhtasari wa upatanishi na hatua zinazohitaji uangalizi."
-            minutes_suffix = "dakika"
+            generated_label = "Ilichapishwa na PesaGuard"
         else:
             title = "Reconciliation Report"
             total_label = "Total discrepancies"
             resolved_label = "Resolved"
             pending_label = "Pending"
-            sla_label = "SLA performance"
-            avg_label = "Average resolution time"
-            preheader = "A concise view of reconciliation progress and outstanding work."
-            minutes_suffix = "minutes"
+            sla_label = "SLA Compliance"
+            avg_label = "Avg Resolution Time"
+            generated_label = "Generated by PesaGuard"
 
-        total = self._email_text(data.get("total_discrepancies", 0))
-        resolved = self._email_text(data.get("resolved", 0))
-        pending = self._email_text(data.get("pending", 0))
-        sla = self._email_text(data.get("sla_compliance", "N/A"))
-        average = self._email_text(data.get("avg_resolution_time", "N/A"))
-        content = f"""
-            <p style="margin:0 0 20px;color:#58675e;font-size:15px;line-height:1.65;">{"Huu hapa muhtasari wa hivi karibuni wa upatanishi wako." if locale == "sw" else "Here is your latest reconciliation overview."}</p>
-            <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="width:100%;border-collapse:separate;border-spacing:0;">
-                <tr>
-                    <td width="50%" style="padding:16px;background-color:#f5f8f6;border:1px solid #e4ebe6;border-radius:12px;">
-                        <p style="margin:0;color:#69776e;font-size:12px;">{total_label}</p>
-                        <p style="margin:8px 0 0;color:#17231d;font-size:26px;font-weight:700;line-height:1.1;">{total}</p>
-                    </td>
-                    <td width="12"></td>
-                    <td width="50%" style="padding:16px;background-color:#f1f7f3;border:1px solid #dce9e0;border-radius:12px;">
-                        <p style="margin:0;color:#4f705c;font-size:12px;">{resolved_label}</p>
-                        <p style="margin:8px 0 0;color:#23623f;font-size:26px;font-weight:700;line-height:1.1;">{resolved}</p>
-                    </td>
-                </tr>
-                <tr><td colspan="3" height="12" style="height:12px;"></td></tr>
-                <tr>
-                    <td width="50%" style="padding:16px;background-color:#fff8ee;border:1px solid #f1e5d2;border-radius:12px;">
-                        <p style="margin:0;color:#836b4c;font-size:12px;">{pending_label}</p>
-                        <p style="margin:8px 0 0;color:#80561c;font-size:26px;font-weight:700;line-height:1.1;">{pending}</p>
-                    </td>
-                    <td width="12"></td>
-                    <td width="50%" style="padding:16px;background-color:#f5f8f6;border:1px solid #e4ebe6;border-radius:12px;">
-                        <p style="margin:0;color:#69776e;font-size:12px;">{sla_label}</p>
-                        <p style="margin:8px 0 0;color:#17231d;font-size:26px;font-weight:700;line-height:1.1;">{sla}<span style="font-size:15px;font-weight:400;">%</span></p>
-                    </td>
-                </tr>
-            </table>
-            <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="width:100%;margin-top:22px;border-top:1px solid #e8ede9;">
-                <tr>
-                    <td style="padding:16px 0;color:#65736a;font-size:13px;">{avg_label}</td>
-                    <td align="right" style="padding:16px 0;color:#26352c;font-size:13px;font-weight:700;">{average} {minutes_suffix}</td>
-                </tr>
-            </table>
-            <p style="margin:12px 0 0;color:#849087;font-size:11px;line-height:1.5;">{"Imetayarishwa" if locale == "sw" else "Prepared"} {datetime.now(timezone.utc).strftime("%d %b %Y, %H:%M UTC")}</p>"""
-        return self._branded_email(title, preheader, content, locale)
+        html = f"""<!DOCTYPE html>
+<html>
+    <head><meta charset="utf-8"></head>
+    <body style="font-family: Arial, sans-serif; color: #333; line-height: 1.5; padding: 20px;">
+        <h2 style="color: #0b3d91;">{title}</h2>
+        <table style="border-collapse: collapse; width: 100%; max-width: 600px; margin: 20px 0;">
+            <tr style="background: #f8f9fa;">
+                <td style="padding: 12px; border: 1px solid #dee2e6;"><strong>{total_label}</strong></td>
+                <td style="padding: 12px; border: 1px solid #dee2e6;">{escape(str(data.get('total_discrepancies', 0)))}</td>
+            </tr>
+            <tr>
+                <td style="padding: 12px; border: 1px solid #dee2e6;"><strong>{resolved_label}</strong></td>
+                <td style="padding: 12px; border: 1px solid #dee2e6; color: #28a745;">{escape(str(data.get('resolved', 0)))}</td>
+            </tr>
+            <tr style="background: #f8f9fa;">
+                <td style="padding: 12px; border: 1px solid #dee2e6;"><strong>{pending_label}</strong></td>
+                <td style="padding: 12px; border: 1px solid #dee2e6; color: #dc3545;">{escape(str(data.get('pending', 0)))}</td>
+            </tr>
+            <tr>
+                <td style="padding: 12px; border: 1px solid #dee2e6;"><strong>{sla_label}</strong></td>
+                <td style="padding: 12px; border: 1px solid #dee2e6;">{escape(str(data.get('sla_compliance', 'N/A')))}<span>%</span></td>
+            </tr>
+            <tr style="background: #f8f9fa;">
+                <td style="padding: 12px; border: 1px solid #dee2e6;"><strong>{avg_label}</strong></td>
+                <td style="padding: 12px; border: 1px solid #dee2e6;">{escape(str(data.get('avg_resolution_time', 'N/A')))} minutes</td>
+            </tr>
+        </table>
+        <p style="margin-top: 30px; color: #6c757d; font-size: 12px;">
+            {generated_label} • {datetime.now(timezone.utc).isoformat()}
+        </p>
+    </body>
+</html>"""
+        return render_branded_email_html(title, html_body=html, locale=locale)
 
     def _build_reconciliation_text(self, data: Dict[str, Any], locale: str) -> str:
         if locale == "sw":
@@ -416,55 +519,41 @@ class EmailService:
             amount_label = "Kiasi"
             trans_label = "Kitambulisho cha Muamala"
             detected_label = "Iligunduliwa Saa"
-            action_text = "Msaada wa utendaji: Tafadhali kagua tukio hili na uchukue hatua inayofaa."
-            preheader = "Tukio limeongezwa kipaumbele na linahitaji ukaguzi wako."
+            action_text = "Msaada wa utendaji: Tafadhali kagua na uchukue hatua inayofaa."
         else:
             title = "Incident Escalated"
             anomaly_label = "Anomaly Type"
             severity_label = "Severity"
             amount_label = "Amount"
-            trans_label = "Transaction reference"
+            trans_label = "Transaction ID"
             detected_label = "Detected At"
             action_text = "Please review and take appropriate action immediately."
-            preheader = "An escalated incident needs your attention."
 
         raw_amount = incident_data.get("amount")
-        amount_value = format_ke_currency(raw_amount) if raw_amount is not None else "N/A"
+        try:
+            amount_value = format_ke_currency(raw_amount) if raw_amount is not None else "N/A"
+        except (ValueError, TypeError):
+            amount_value = str(raw_amount or "N/A")
 
         detected_raw = incident_data.get("detected_at", "N/A")
         detected_value = format_ke_datetime(detected_raw) if detected_raw != "N/A" else "N/A"
-        raw_severity = str(incident_data.get("severity", "Unknown"))
-        severity = self._email_text(raw_severity.upper())
-        severity_key = raw_severity.strip().lower()
-        severity_color, severity_background = {
-            "critical": ("#a72d2d", "#fff0ef"),
-            "high": ("#a72d2d", "#fff0ef"),
-            "medium": ("#80561c", "#fff7e9"),
-            "low": ("#23623f", "#eff7f1"),
-        }.get(severity_key, ("#526158", "#f2f5f3"))
-        details = (
-            (anomaly_label, incident_data.get("anomaly_type", "Unknown")),
-            (amount_label, amount_value),
-            (trans_label, incident_data.get("trans_id", "N/A")),
-            (detected_label, detected_value or "N/A"),
-        )
-        detail_rows = "".join(
-            f"""<tr>
-                <td style="padding:13px 0;color:#65736a;font-size:13px;border-bottom:1px solid #e8ede9;">{self._email_text(label)}</td>
-                <td align="right" style="padding:13px 0;color:#26352c;font-size:13px;font-weight:700;border-bottom:1px solid #e8ede9;">{self._email_text(value)}</td>
-            </tr>"""
-            for label, value in details
-        )
-        content = f"""
-            <p style="margin:0 0 18px;color:#58675e;font-size:15px;line-height:1.65;">{self._email_text(action_text)}</p>
-            <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="width:100%;padding:18px 20px;background-color:#fbfcfb;border:1px solid #e4ebe6;border-radius:12px;">
-                <tr>
-                    <td style="padding:0 0 13px;color:#65736a;font-size:13px;">{severity_label}</td>
-                    <td align="right" style="padding:0 0 13px;"><span style="display:inline-block;padding:6px 10px;background-color:{severity_background};border-radius:20px;color:{severity_color};font-size:11px;font-weight:700;letter-spacing:.6px;">{severity}</span></td>
-                </tr>
-                {detail_rows}
-            </table>"""
-        return self._branded_email(title, preheader, content, locale)
+
+        html = f"""<!DOCTYPE html>
+<html>
+    <head><meta charset="utf-8"></head>
+    <body style="font-family: Arial, sans-serif; color: #333; line-height: 1.5; padding: 20px;">
+        <h2 style="color: #d32f2f;">{title}</h2>
+        <div style="background-color:#fff0ef; padding: 15px; border-left: 4px solid #ffc107; margin: 20px 0;">
+            <p><strong>{anomaly_label}:</strong> {escape(str(incident_data.get('anomaly_type', 'Unknown')))}</p>
+            <p><strong>{severity_label}:</strong> {escape(str(incident_data.get('severity', 'Unknown')).upper())}</p>
+            <p><strong>{amount_label}:</strong> {escape(str(amount_value))}</p>
+            <p><strong>{trans_label}:</strong> {escape(str(incident_data.get('trans_id', 'N/A')))}</p>
+            <p><strong>{detected_label}:</strong> {escape(str(detected_value))}</p>
+        </div>
+        <p><strong>{action_text}</strong></p>
+    </body>
+</html>"""
+        return render_branded_email_html(title, html_body=html, locale=locale)
 
     def _build_escalation_text(self, incident_data: Dict[str, Any], locale: str) -> str:
         return f"INCIDENT ESCALATED\nType: {incident_data.get('anomaly_type')}\nSeverity: {incident_data.get('severity')}\nTransID: {incident_data.get('trans_id')}"
@@ -481,30 +570,17 @@ class EmailService:
             resolved_label = "Resolved Today"
             pending_label = "Pending"
 
-        preheader = (
-            "Muhtasari wa shughuli za leo na matukio yanayosubiri."
-            if locale == "sw"
-            else "A clear daily snapshot of activity and outstanding incidents."
-        )
-        metrics = (
-            (total_label, self._email_text(summary_data.get("total_incidents", 0)), "#17231d", "#f5f8f6"),
-            (resolved_label, self._email_text(summary_data.get("resolved_today", 0)), "#23623f", "#f1f7f3"),
-            (pending_label, self._email_text(summary_data.get("pending", 0)), "#80561c", "#fff8ee"),
-        )
-        metric_cards = "".join(
-            f"""<td width="33.33%" valign="top" style="padding:16px 12px;background-color:{background};border:1px solid #e4ebe6;border-radius:12px;">
-                <p style="margin:0;color:#69776e;font-size:12px;line-height:1.45;">{self._email_text(label)}</p>
-                <p style="margin:10px 0 0;color:{color};font-size:26px;font-weight:700;line-height:1;">{value}</p>
-            </td>"""
-            for label, value, color, background in metrics
-        )
-        content = f"""
-            <p style="margin:0 0 20px;color:#58675e;font-size:15px;line-height:1.65;">{"Huu hapa muhtasari wa shughuli zako za kila siku." if locale == "sw" else "Here is your daily operations snapshot."}</p>
-            <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="width:100%;border-collapse:separate;border-spacing:8px 0;">
-                <tr>{metric_cards}</tr>
-            </table>
-            <p style="margin:22px 0 0;color:#849087;font-size:11px;line-height:1.5;">{"Tarehe" if locale == "sw" else "Report date"}: {datetime.now(timezone.utc).strftime("%d %b %Y, %H:%M UTC")}</p>"""
-        return self._branded_email(title, preheader, content, locale)
+        html = f"""<!DOCTYPE html>
+<html>
+    <head><meta charset="utf-8"></head>
+    <body style="font-family: Arial, sans-serif; color: #333; padding: 20px;">
+        <h2 style="color: #0b3d91;">{title}</h2>
+        <p>{total_label}: <strong>{escape(str(summary_data.get('total_incidents', 0)))}</strong></p>
+        <p>{resolved_label}: <strong>{escape(str(summary_data.get('resolved_today', 0)))}</strong></p>
+        <p>{pending_label}: <strong>{escape(str(summary_data.get('pending', 0)))}</strong></p>
+    </body>
+</html>"""
+        return render_branded_email_html(title, html_body=html, locale=locale)
 
     def _build_summary_text(self, summary_data: Dict[str, Any], locale: str) -> str:
         return f"DAILY SUMMARY\nTotal: {summary_data.get('total_incidents', 0)}\nResolved Today: {summary_data.get('resolved_today', 0)}\nPending: {summary_data.get('pending', 0)}"

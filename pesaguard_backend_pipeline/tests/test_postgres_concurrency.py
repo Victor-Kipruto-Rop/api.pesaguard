@@ -9,8 +9,10 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy import create_engine, text
 
 psycopg2 = pytest.importorskip("psycopg2")
+from tenant_context import tenant_scope
 
 
 @pytest.mark.skipif(
@@ -32,11 +34,18 @@ def test_concurrent_same_transaction_has_one_winner():
                 with connection.cursor() as cursor:
                     barrier.wait(timeout=10)
                     cursor.execute(
+                        "SELECT set_config('app.tenant_id', %s, true)",
+                        ("tenant-race",),
+                    )
+                    cursor.execute(
                         "INSERT INTO transactions "
-                        "(id, trans_id, tenant_id, provider_account_id, trans_amount, msisdn, "
-                        "business_short_code, trans_time, raw_payload) "
-                        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
-                        (f"txn_{uuid.uuid4().hex}", trans_id, "tenant-race", "provider-race", "10.00", "tok:v1:test", "600000", "20260913120000", "{}"),
+                        "(id, trans_id, tenant_id, provider_account_id, provider, "
+                        "idempotency_key, provider_transaction_id, trans_amount, msisdn, "
+                        "business_short_code, trans_time, raw_payload, created_at) "
+                        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                        (f"txn_{uuid.uuid4().hex}", trans_id, "tenant-race", "provider-race", "mpesa",
+                         f"idem-{trans_id}", f"ptx-{trans_id}", "10.00", "tok:v1:test", "600000",
+                         "20260913120000", "{}", "2026-09-13 12:00:00+00"),
                     )
                     with lock:
                         outcomes.append("stored")
@@ -53,10 +62,19 @@ def test_concurrent_same_transaction_has_one_winner():
     for worker in workers:
         worker.join(timeout=20)
 
-    cleanup = psycopg2.connect(database_url)
+    cleanup_url = (
+        os.getenv("PYTEST_TEST_DB_URL")
+        or os.getenv("DATABASE_URL")
+        or database_url
+    )
+    cleanup = psycopg2.connect(cleanup_url)
     try:
         with cleanup:
             with cleanup.cursor() as cursor:
+                cursor.execute(
+                    "SELECT set_config('app.tenant_id', %s, true)",
+                    ("tenant-race",),
+                )
                 cursor.execute("DELETE FROM transactions WHERE trans_id = %s", (trans_id,))
     finally:
         cleanup.close()
@@ -70,7 +88,7 @@ def test_concurrent_same_transaction_has_one_winner():
     reason="set PESAGUARD_RUN_POSTGRES_INTEGRATION=1 and PESAGUARD_POSTGRES_TEST_URL",
 )
 def test_concurrent_first_device_sessions_upsert_once_and_count_both():
-    from sqlalchemy import create_engine, inspect
+    from sqlalchemy import inspect
     from sqlalchemy.orm import sessionmaker
 
     database_url = os.environ["PESAGUARD_POSTGRES_TEST_URL"]
@@ -100,15 +118,16 @@ def test_concurrent_first_device_sessions_upsert_once_and_count_both():
         session = sessions()
         try:
             barrier.wait(timeout=10)
-            _upsert_device_identity(
-                session,
-                user,
-                device_id,
-                "Mozilla/5.0 Chrome/130.0 Windows",
-                "192.0.2.25",
-                datetime.now(timezone.utc),
-                {"risk_level": "low", "risk_score": 0.2, "signals": {}},
-            )
+            with tenant_scope(tenant_id):
+                _upsert_device_identity(
+                    session,
+                    user,
+                    device_id,
+                    "Mozilla/5.0 Chrome/130.0 Windows",
+                    "192.0.2.25",
+                    datetime.now(timezone.utc),
+                    {"risk_level": "low", "risk_score": 0.2, "signals": {}},
+                )
             session.commit()
         except Exception as exc:
             session.rollback()
@@ -125,7 +144,7 @@ def test_concurrent_first_device_sessions_upsert_once_and_count_both():
             worker.join(timeout=20)
         assert all(not worker.is_alive() for worker in workers), "device upsert race timed out"
         assert not errors
-        with sessions() as session:
+        with tenant_scope(tenant_id), sessions() as session:
             rows = session.query(DeviceIdentity).filter_by(
                 tenant_id=tenant_id,
                 user_id=user_id,
@@ -134,11 +153,20 @@ def test_concurrent_first_device_sessions_upsert_once_and_count_both():
             assert len(rows) == 1
             assert rows[0].session_count == 2
     finally:
-        with sessions() as session:
-            session.query(DeviceIdentity).filter_by(
-                tenant_id=tenant_id,
-                user_id=user_id,
-                device_id=device_id,
-            ).delete(synchronize_session=False)
-            session.commit()
+        cleanup_url = (
+            os.getenv("PYTEST_TEST_DB_URL")
+            or os.getenv("DATABASE_URL")
+            or database_url
+        )
+        cleanup_engine = create_engine(cleanup_url, pool_pre_ping=True)
+        with cleanup_engine.begin() as connection:
+            connection.execute(
+                text(
+                    "DELETE FROM user_devices "
+                    "WHERE tenant_id = :tenant_id AND user_id = :user_id "
+                    "AND device_id = :device_id"
+                ),
+                {"tenant_id": tenant_id, "user_id": user_id, "device_id": device_id},
+            )
+        cleanup_engine.dispose()
         engine.dispose()

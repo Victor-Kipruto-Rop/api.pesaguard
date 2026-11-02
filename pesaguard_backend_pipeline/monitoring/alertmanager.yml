@@ -1,9 +1,9 @@
 global:
   resolve_timeout: 5m
 
-# The webhook receivers below authenticate using a Docker Compose secret
-# mounted at /run/secrets/alertmanager_webhook_secret. Set
-# PESAGUARD_ALERTMANAGER_WEBHOOK_SECRET in the protected host environment.
+# The secret is mounted into Alertmanager and webhook_receiver as a Docker
+# secret. Alertmanager sends it as a bearer token; the receiver fails closed
+# when the secret is missing, unreadable, too short, or incorrect.
 
 route:
   receiver: pesaguard-default
@@ -36,33 +36,25 @@ receivers:
       - url: http://webhook_receiver:5000/ops/alerts
         send_resolved: true
         http_config:
-          authorization:
-            type: Bearer
-            credentials_file: /run/secrets/alertmanager_webhook_secret
+          bearer_token_file: /run/secrets/alertmanager_webhook_secret
   - name: pesaguard-critical
     webhook_configs:
       - url: http://webhook_receiver:5000/ops/alerts
         send_resolved: true
         http_config:
-          authorization:
-            type: Bearer
-            credentials_file: /run/secrets/alertmanager_webhook_secret
+          bearer_token_file: /run/secrets/alertmanager_webhook_secret
   - name: pesaguard-warning
     webhook_configs:
       - url: http://webhook_receiver:5000/ops/alerts
         send_resolved: true
         http_config:
-          authorization:
-            type: Bearer
-            credentials_file: /run/secrets/alertmanager_webhook_secret
+          bearer_token_file: /run/secrets/alertmanager_webhook_secret
   - name: pesaguard-security
     webhook_configs:
       - url: http://webhook_receiver:5000/ops/alerts
         send_resolved: true
         http_config:
-          authorization:
-            type: Bearer
-            credentials_file: /run/secrets/alertmanager_webhook_secret
+          bearer_token_file: /run/secrets/alertmanager_webhook_secret
 
 inhibit_rules:
   # A dead cluster suppresses its dependent service alerts.

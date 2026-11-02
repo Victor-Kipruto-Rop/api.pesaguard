@@ -30,6 +30,14 @@ TOPIC_TRANSACTIONS_REJECTED = os.getenv("PESAGUARD_TOPIC_TRANSACTIONS_REJECTED",
 TOPIC_TRANSACTIONS_MATCHED = os.getenv("PESAGUARD_TOPIC_TRANSACTIONS_MATCHED", "pesaguard.reconciliation.completed")
 TOPIC_DISCREPANCIES = os.getenv("PESAGUARD_TOPIC_DISCREPANCIES", "pesaguard.reconciliation.exceptions")
 TOPIC_RECONCILIATION_REQUESTED = os.getenv("PESAGUARD_TOPIC_RECONCILIATION_REQUESTED", "pesaguard.reconciliation.requested")
+TOPIC_RECONCILIATION_SUSPENSE = os.getenv(
+    "PESAGUARD_TOPIC_RECONCILIATION_SUSPENSE",
+    "pesaguard.reconciliation.suspense",
+)
+TOPIC_RECONCILIATION_DEAD_LETTER = os.getenv(
+    "PESAGUARD_TOPIC_RECONCILIATION_DEAD_LETTER",
+    "pesaguard.reconciliation.dead-letter",
+)
 TOPIC_DEAD_LETTERS = os.getenv("PESAGUARD_TOPIC_DEAD_LETTERS", "pesaguard.dlq")
 TOPIC_AUDIT_EVENTS = os.getenv("PESAGUARD_TOPIC_AUDIT_EVENTS", "pesaguard.audit.events")
 TOPIC_NOTIFICATION_EVENTS = os.getenv("PESAGUARD_TOPIC_NOTIFICATION_EVENTS", "pesaguard.notifications.requested")
@@ -71,6 +79,8 @@ ALL_TOPICS: List[str] = [
     TOPIC_TRANSACTIONS_MATCHED,
     TOPIC_DISCREPANCIES,
     TOPIC_RECONCILIATION_REQUESTED,
+    TOPIC_RECONCILIATION_SUSPENSE,
+    TOPIC_RECONCILIATION_DEAD_LETTER,
     TOPIC_DEAD_LETTERS,
     TOPIC_AUDIT_EVENTS,
     TOPIC_NOTIFICATION_EVENTS,
@@ -217,6 +227,22 @@ TOPIC_SPECIFICATIONS: Dict[str, Dict[str, Any]] = {
         "replication_factor": KAFKA_REPLICATION_FACTOR,
         "configs": {
             "retention.ms": "7776000000",  # 90 Days retention
+            "cleanup.policy": "delete",
+        },
+    },
+    TOPIC_RECONCILIATION_SUSPENSE: {
+        "num_partitions": 3,
+        "replication_factor": KAFKA_REPLICATION_FACTOR,
+        "configs": {
+            "retention.ms": "7776000000",
+            "cleanup.policy": "delete",
+        },
+    },
+    TOPIC_RECONCILIATION_DEAD_LETTER: {
+        "num_partitions": 3,
+        "replication_factor": KAFKA_REPLICATION_FACTOR,
+        "configs": {
+            "retention.ms": "7776000000",
             "cleanup.policy": "delete",
         },
     },

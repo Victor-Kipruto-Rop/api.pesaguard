@@ -7,21 +7,17 @@ engine query timing, and scrape-window request/sec.
 
 from __future__ import annotations
 
-import json
+from environment import required_env
+
 import logging
+import json
 import os
-import threading
 import time
+import threading
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from environment import required_env
-
 logger = logging.getLogger("pesaguard.metrics")
-_prometheus_multiproc_dir = os.getenv("PROMETHEUS_MULTIPROC_DIR")
-if _prometheus_multiproc_dir:
-    Path(_prometheus_multiproc_dir).mkdir(parents=True, exist_ok=True)
-
 _metrics_engine = None
 _telemetry_lock = threading.Lock()
 _last_scrape_at: Optional[float] = None
@@ -58,7 +54,7 @@ _SHARED_METRICS_PREFIX = "pesaguard:metrics"
 _shared_redis_client = None
 _shared_redis_degraded = False
 _shared_redis_retry_after = 0.0
-_SHARED_METRICS_RETRY_SECONDS = 30.0
+_SHARED_REDIS_RETRY_SECONDS = 30.0
 # -----------------------------------------------------------------------------
 # Runtime telemetry scope
 #
@@ -78,36 +74,46 @@ _SHARED_METRICS_RETRY_SECONDS = 30.0
 
 
 def _get_shared_redis():
-    """Lazily connect to shared Redis and retry after transient startup/network failures."""
+    """Lazily connect to the shared Redis metrics backend, degrading gracefully."""
     global _shared_redis_client, _shared_redis_degraded, _shared_redis_retry_after
     if os.getenv(_SHARED_METRICS_FLAG, "0") != "1":
         return None
-    now = time.monotonic()
-    if _shared_redis_degraded and now < _shared_redis_retry_after:
+    if _shared_redis_degraded and time.monotonic() < _shared_redis_retry_after:
         return None
+    if _shared_redis_degraded:
+        _shared_redis_degraded = False
+        _shared_redis_retry_after = 0.0
     if _shared_redis_client is None:
         try:
             import redis as redis_lib
-            client = redis_lib.from_url(
+            _shared_redis_client = redis_lib.from_url(
                 os.getenv("REDIS_URL", "redis://localhost:6379/0"),
                 socket_connect_timeout=1,
                 socket_timeout=3,
                 decode_responses=True,
             )
-            client.ping()
-            _shared_redis_client = client
-            _shared_redis_degraded = False
-            _shared_redis_retry_after = 0.0
+            _shared_redis_client.ping()
             logger.info("Shared multi-worker metrics backend enabled via Redis.")
         except Exception:
-            _shared_redis_client = None
-            _shared_redis_degraded = True
-            _shared_redis_retry_after = now + _SHARED_METRICS_RETRY_SECONDS
-            logger.warning(
-                "Shared metrics Redis backend unavailable; using process-local telemetry and retrying in %.0f seconds.",
-                _SHARED_METRICS_RETRY_SECONDS,
-            )
+            _invalidate_shared_redis()
+            logger.warning("Shared metrics Redis backend unavailable; using process-local telemetry.", exc_info=True)
     return _shared_redis_client
+
+
+def _invalidate_shared_redis() -> None:
+    """Discard a failed shared metrics connection and defer its next retry."""
+    global _shared_redis_client, _shared_redis_degraded, _shared_redis_retry_after
+    client = _shared_redis_client
+    _shared_redis_client = None
+    _shared_redis_degraded = True
+    _shared_redis_retry_after = time.monotonic() + _SHARED_REDIS_RETRY_SECONDS
+    if client is not None:
+        close = getattr(client, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                logger.warning("Unable to close stale shared metrics Redis client.", exc_info=True)
 
 
 def shared_metrics_enabled() -> bool:
@@ -152,18 +158,8 @@ def _shared_totals() -> Dict[str, Any]:
             "alert_deliveries": alert_deliveries,
         }
     except Exception:
-        # A previously healthy Redis pool can become stale after an idle timeout,
-        # failover, or network interruption. Invalidate it and schedule a bounded
-        # retry so recovery does not require restarting every API worker.
-        global _shared_redis_client, _shared_redis_degraded, _shared_redis_retry_after
-        _shared_redis_client = None
-        _shared_redis_degraded = True
-        _shared_redis_retry_after = time.monotonic() + _SHARED_METRICS_RETRY_SECONDS
-        try:
-            client.close()
-        except Exception:
-            logger.debug("Unable to close stale shared metrics Redis client", exc_info=True)
-        logger.warning("Shared metrics read failed; using process-local telemetry and retrying Redis connection.", exc_info=True)
+        _invalidate_shared_redis()
+        logger.warning("Shared metrics read failed; using process-local telemetry.", exc_info=True)
         return {
             "requests": 0,
             "errors": 0,
@@ -309,6 +305,8 @@ def record_data_quality(result: Any) -> None:
     for dimension, score in scores.items():
         _dq_checks.labels(dimension=dimension, status=status, tenant_id=tenant).inc()
         _dq_scores.labels(dimension=dimension, tenant_id=tenant).set(float(score))
+    if hasattr(result, "overall_score"):
+        _dq_overall_scores.labels(tenant_id=tenant).set(float(result.overall_score))
 
 
 def record_security_event(amount: int = 1) -> None:
@@ -497,6 +495,29 @@ def telemetry_snapshot() -> Dict[str, Any]:
         }
 
 
+def health_telemetry_snapshot() -> dict[str, float]:
+    """Return measured process-local metrics without triggering external scrapes."""
+    with _telemetry_lock:
+        requests = int(_telemetry["requests"])
+        errors = int(_telemetry["errors"])
+        timeouts = int(_telemetry["timeouts"])
+        request_latencies = sorted(_telemetry["request_latencies_ms"])
+        db_queries = int(_telemetry["db_queries"])
+        query_latencies = sorted(_telemetry["db_query_latencies_ms"])
+
+    def percentile(values: list[float], ratio: float) -> float:
+        return values[min(len(values) - 1, int(len(values) * ratio))]
+
+    metrics: dict[str, float] = {}
+    if requests and request_latencies:
+        metrics["request_p95_ms"] = percentile(request_latencies, 0.95)
+        metrics["error_rate"] = errors / requests
+        metrics["timeouts"] = float(timeouts)
+    if db_queries and query_latencies:
+        metrics["db_query_p95_ms"] = percentile(query_latencies, 0.95)
+    return metrics
+
+
 def _shared_scrape_window_summary() -> Optional[Dict[str, Any]]:
     """Return the shared scrape-window rate summary without mutating the mark.
 
@@ -570,6 +591,11 @@ if HAS_PROMETHEUS_CLIENT:
         "pesaguard_data_quality_score",
         "Latest data quality score by dimension",
         ["dimension", "tenant_id"],
+    )
+    _dq_overall_scores = Gauge(
+        "pesaguard_data_quality_overall_score",
+        "Latest overall data quality score",
+        ["tenant_id"],
     )
 
     def _alert_counter() -> Counter:
@@ -699,9 +725,14 @@ def _query_live_metrics() -> Dict[str, Any]:
         "transaction_outbox_pending": 0,
         "reconciliation_outbox_pending": 0,
         "reconciliation_processing": 0,
+        "notification_queue_depth": 0,
+        "notification_deliveries_total": 0,
+        "notification_deliveries_failed": 0,
+        "notification_deliveries_pending": 0,
         "kafka_consumer_lag": 0,
         "kafka_consumer_lag_max": 0,
         "reconciliation_latency_p95_seconds": 0.0,
+        "mpesa_ingestion_latency_p95_seconds": 0.0,
         "reconciliation_matches": {},
         "reconciliation_match_latency_ms": 0.0,
         "certification_cases": 0,
@@ -729,6 +760,14 @@ def _query_live_metrics() -> Dict[str, Any]:
             Transaction,
             TransactionOutbox,
         )
+        try:
+            from communications.models import (
+                CommunicationNotification,
+                CommunicationOutboxEntry,
+            )
+        except Exception:
+            CommunicationNotification = None
+            CommunicationOutboxEntry = None
 
         global _metrics_engine
         if _metrics_engine is None:
@@ -751,6 +790,18 @@ def _query_live_metrics() -> Dict[str, Any]:
             metrics_data["transaction_outbox_pending"] = session.query(func.count(TransactionOutbox.id)).filter(TransactionOutbox.status.in_(["pending", "failed", "processing"])).scalar() or 0
             metrics_data["reconciliation_outbox_pending"] = session.query(func.count(ReconciliationOutbox.id)).filter(ReconciliationOutbox.status.in_(["pending", "failed", "processing"])).scalar() or 0
             metrics_data["reconciliation_processing"] = session.query(func.count(ProcessedTransaction.id)).filter(ProcessedTransaction.reconciliation_status == "processing").scalar() or 0
+            metrics_data["notification_queue_depth"] = (
+                session.query(func.count(CommunicationOutboxEntry.id)).filter(CommunicationOutboxEntry.status.in_(["pending", "retrying", "leased"])).scalar() or 0
+            ) if CommunicationOutboxEntry is not None else 0
+            metrics_data["notification_deliveries_total"] = (
+                session.query(func.count(CommunicationNotification.id)).filter(CommunicationNotification.status == "delivered").scalar() or 0
+            ) if CommunicationNotification is not None else 0
+            metrics_data["notification_deliveries_failed"] = (
+                session.query(func.count(CommunicationNotification.id)).filter(CommunicationNotification.status.in_(["failed", "dead_letter", "bounced", "complained"])).scalar() or 0
+            ) if CommunicationNotification is not None else 0
+            metrics_data["notification_deliveries_pending"] = (
+                session.query(func.count(CommunicationNotification.id)).filter(CommunicationNotification.status.in_(["created", "queued", "processing", "accepted", "submitted", "sent"])).scalar() or 0
+            ) if CommunicationNotification is not None else 0
             if session.bind.dialect.name == "postgresql":
                 metrics_data["db_connections"] = int(session.execute(text("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()")).scalar() or 0)
                 metrics_data["db_locks"] = int(session.execute(text("SELECT count(*) FROM pg_locks WHERE NOT granted")).scalar() or 0)
@@ -779,6 +830,14 @@ def _query_live_metrics() -> Dict[str, Any]:
                 "WHERE processing_time_ms IS NOT NULL"
             )).scalar() or 0
             metrics_data["reconciliation_latency_p95_seconds"] = float(latency_ms) / 1000
+            mpesa_latency_ms = session.execute(text(
+                "SELECT COALESCE(percentile_cont(0.95) WITHIN GROUP "
+                "(ORDER BY processing_time_ms), 0) "
+                "FROM processed_transactions "
+                "WHERE processing_time_ms IS NOT NULL "
+                "AND provider_account_id ILIKE '%mpesa%'"
+            )).scalar() or 0
+            metrics_data["mpesa_ingestion_latency_p95_seconds"] = float(mpesa_latency_ms) / 1000
             status_rows = (
                 session.query(ReconciliationMatch.status, func.count(ReconciliationMatch.id))
                 .group_by(ReconciliationMatch.status)
@@ -982,12 +1041,47 @@ def build_metrics_payload() -> str:
         )
         reconciliation_processing.set(live_data["reconciliation_processing"])
 
+        notification_queue_depth = Gauge(
+            "pesaguard_notification_queue_depth",
+            "Notification outbox entries pending, retrying, or leased",
+            registry=registry,
+        )
+        notification_queue_depth.set(live_data["notification_queue_depth"])
+
+        notification_deliveries_total = Gauge(
+            "pesaguard_notification_deliveries_total",
+            "Total notification deliveries that reached delivered state",
+            registry=registry,
+        )
+        notification_deliveries_total.set(live_data["notification_deliveries_total"])
+
+        notification_deliveries_failed = Gauge(
+            "pesaguard_notification_deliveries_failed",
+            "Total notification deliveries that failed, dead-lettered, bounced, or were complained",
+            registry=registry,
+        )
+        notification_deliveries_failed.set(live_data["notification_deliveries_failed"])
+
+        notification_deliveries_pending = Gauge(
+            "pesaguard_notification_deliveries_pending",
+            "Total notification deliveries pending acceptance or submission",
+            registry=registry,
+        )
+        notification_deliveries_pending.set(live_data["notification_deliveries_pending"])
+
         reconciliation_latency = Gauge(
             "pesaguard_reconciliation_latency_p95_seconds",
             "95th percentile reconciliation processing time in seconds",
             registry=registry,
         )
         reconciliation_latency.set(live_data["reconciliation_latency_p95_seconds"])
+
+        mpesa_ingestion_latency = Gauge(
+            "pesaguard_mpesa_ingestion_latency_p95_seconds",
+            "95th percentile M-Pesa callback ingestion latency in seconds",
+            registry=registry,
+        )
+        mpesa_ingestion_latency.set(live_data["mpesa_ingestion_latency_p95_seconds"])
         reconciliation_matches = Gauge(
             "pesaguard_reconciliation_matches_total",
             "Reconciliation decisions by canonical status",
@@ -1078,6 +1172,9 @@ def build_metrics_payload() -> str:
         "# HELP pesaguard_reconciliation_latency_p95_seconds 95th percentile reconciliation processing time in seconds",
         "# TYPE pesaguard_reconciliation_latency_p95_seconds gauge",
         f"pesaguard_reconciliation_latency_p95_seconds {live_data['reconciliation_latency_p95_seconds']}",
+        "# HELP pesaguard_mpesa_ingestion_latency_p95_seconds 95th percentile M-Pesa callback ingestion latency in seconds",
+        "# TYPE pesaguard_mpesa_ingestion_latency_p95_seconds gauge",
+        f"pesaguard_mpesa_ingestion_latency_p95_seconds {live_data['mpesa_ingestion_latency_p95_seconds']}",
         "# TYPE pesaguard_reconciliation_certification_cases gauge",
         f"pesaguard_reconciliation_certification_cases {live_data['certification_cases']}",
         "# TYPE pesaguard_reconciliation_certification_ready gauge",
@@ -1093,5 +1190,17 @@ def build_metrics_payload() -> str:
         "# HELP pesaguard_backup_age_seconds Age of the newest local database backup in seconds",
         "# TYPE pesaguard_backup_age_seconds gauge",
         f"pesaguard_backup_age_seconds {live_data['backup_age_seconds']}",
+        "# HELP pesaguard_notification_queue_depth Notification outbox entries pending, retrying, or leased",
+        "# TYPE pesaguard_notification_queue_depth gauge",
+        f"pesaguard_notification_queue_depth {live_data['notification_queue_depth']}",
+        "# HELP pesaguard_notification_deliveries_total Total notification deliveries that reached delivered state",
+        "# TYPE pesaguard_notification_deliveries_total gauge",
+        f"pesaguard_notification_deliveries_total {live_data['notification_deliveries_total']}",
+        "# HELP pesaguard_notification_deliveries_failed Total notification deliveries that failed, dead-lettered, bounced, or were complained",
+        "# TYPE pesaguard_notification_deliveries_failed gauge",
+        f"pesaguard_notification_deliveries_failed {live_data['notification_deliveries_failed']}",
+        "# HELP pesaguard_notification_deliveries_pending Total notification deliveries pending acceptance or submission",
+        "# TYPE pesaguard_notification_deliveries_pending gauge",
+        f"pesaguard_notification_deliveries_pending {live_data['notification_deliveries_pending']}",
     ]
     return "\n".join(lines) + "\n"
