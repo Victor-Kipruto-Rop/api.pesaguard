@@ -413,7 +413,7 @@ def mpesa_confirmation():
         return jsonify({"ResultCode": 0, "ResultDesc": "Received and quarantined for data-quality review"}), 200
 
     if ingestion.result == ProcessResult.CONFLICT:
-        record_pipeline_event("conflicting_replay", tenant_id=tenant_id, duration_ms=(time.perf_counter() - started) * 1000)
+        record_pipeline_event("dead_lettered", tenant_id=tenant_id, duration_ms=(time.perf_counter() - started) * 1000)
         logger.error(
             "Conflicting M-Pesa replay quarantined; acknowledging callback to prevent retry storm",
             extra={"tenant_id": tenant_id, "trans_id": trans_id, "idempotency_key": idempotency_key},
