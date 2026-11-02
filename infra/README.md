@@ -106,3 +106,11 @@ Validate units on Linux with `systemd-analyze verify` before enabling timers.
 No production services, payments, backups or database changes are needed for
 configuration validation. Protect `.env` with filesystem ACLs; Git ignore rules
 are not an access-control mechanism.
+
+## Render staging deployment
+
+The Docker-first Render Blueprint is at the repository root in `render.yaml`. It is intentionally staging-only and defines the API, reconciliation worker, RQ worker, communications worker, scheduler, private Redpanda broker, managed PostgreSQL, and managed Key Value. It does not modify the current production Render service or its data.
+
+Follow [docs/operations/RENDER_DEPLOYMENT.md](../docs/operations/RENDER_DEPLOYMENT.md) for registry credentials, Blueprint sync, generated secrets, GitHub Actions environment secrets/variables, immutable image rollout, and readiness verification. Check Render pricing before syncing because the worker services, managed database, Key Value, Redpanda compute, and persistent disk are billable.
+
+The Redpanda Render container uses `infra/docker/Dockerfile.redpanda` and a persistent disk. Local Windows Docker Desktop continues using `infra/docker/docker-compose.yml`; the local broker is never exposed to Render. Render services use private-network service references instead of `localhost` or Compose-only DNS names.
