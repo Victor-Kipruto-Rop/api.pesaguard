@@ -2,7 +2,7 @@ import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from models import PaymentProvider, TenantRecord
+from models import PaymentProvider, PlatformIdentity, TenantRecord
 from daraja_tenant_routing import (
     AmbiguousDarajaShortcode,
     UnknownDarajaShortcode,
@@ -13,6 +13,7 @@ from daraja_tenant_routing import (
 @pytest.fixture
 def session_factory():
     engine = create_engine("sqlite://")
+    PlatformIdentity.__table__.create(engine)
     TenantRecord.__table__.create(engine)
     PaymentProvider.__table__.create(engine)
     yield sessionmaker(bind=engine)
@@ -28,9 +29,17 @@ def _provider(
     provider_type="payment",
     status="active",
     tenant_status="active",
+    platform_status="active",
     register_tenant=True,
 ):
     with session_factory() as session:
+        if session.get(PlatformIdentity, "platform-main") is None:
+            session.add(PlatformIdentity(
+                id="platform-main",
+                name="PesaGuard",
+                slug="pesaguard",
+                status=platform_status,
+            ))
         if register_tenant and session.get(TenantRecord, tenant) is None:
             session.add(TenantRecord(
                 tenant_id=tenant,
@@ -104,3 +113,15 @@ def test_shortcode_rejects_suspended_or_unprovisioned_tenant(session_factory):
     _provider(session_factory, "tenant-suspended", "600003", tenant_status="suspended")
     with pytest.raises(UnknownDarajaShortcode):
         resolve_daraja_tenant(session_factory, "600003")
+
+
+
+def test_shortcode_rejects_tenant_on_suspended_platform(session_factory):
+    _provider(
+        session_factory,
+        "tenant-platform-suspended",
+        "600004",
+        platform_status="suspended",
+    )
+    with pytest.raises(UnknownDarajaShortcode):
+        resolve_daraja_tenant(session_factory, "600004")
