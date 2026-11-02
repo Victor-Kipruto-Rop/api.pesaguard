@@ -28,7 +28,15 @@ $contents = [regex]::Replace($contents, '(?m)^POSTGRES_PASSWORD=.*$', "POSTGRES_
 $contents = [regex]::Replace($contents, '(?m)^DATABASE_URL_DOCKER=.*$', "DATABASE_URL_DOCKER=postgresql://pesaguard:$postgresPassword@postgres:5432/pesaguard")
 $contents = [regex]::Replace($contents, '(?m)^JWT_SECRET_KEY=.*$', "JWT_SECRET_KEY=$jwtSecret")
 $contents = [regex]::Replace($contents, '(?m)^PESAGUARD_PAYLOAD_ENCRYPTION_KEY=.*$', "PESAGUARD_PAYLOAD_ENCRYPTION_KEY=$($fernetKey.Trim())")
-$contents = [regex]::Replace($contents, '(?m)^PESAGUARD_ALERTMANAGER_WEBHOOK_SECRET=.*$', "PESAGUARD_ALERTMANAGER_WEBHOOK_SECRET=$alertSecret")
+$contents = [regex]::Replace($contents, '(?m)^PESAGUARD_ALERTMANAGER_WEBHOOK_SECRET=.*
+Set-Content -Path $target -Value $contents -Encoding utf8
+Write-Host "Created $target with generated local-only secrets. Secret values were not displayed."
+Write-Host "Next: add your Safaricom Daraja SANDBOX consumer key and secret to .env."
+Write-Host "No production credentials or data should be used."
+, "PESAGUARD_ALERTMANAGER_WEBHOOK_SECRET=$alertSecret")
+$secretDirectory = Join-Path $root ".local-secrets"
+New-Item -ItemType Directory -Path $secretDirectory -Force | Out-Null
+Set-Content -Path (Join-Path $secretDirectory "alertmanager_webhook_secret") -Value $alertSecret -NoNewline -Encoding ascii
 Set-Content -Path $target -Value $contents -Encoding utf8
 Write-Host "Created $target with generated local-only secrets. Secret values were not displayed."
 Write-Host "Next: add your Safaricom Daraja SANDBOX consumer key and secret to .env."
