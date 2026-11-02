@@ -99,6 +99,27 @@ def _tenant_id_from_payload(raw: Dict[str, Any]) -> Optional[str]:
     return _pick(raw, "TenantID", "tenant_id", "tenantId", "Tenant-Id")
 
 
+def _require_trusted_tenant_id(raw: Dict[str, Any], trusted_tenant_id: Optional[str]) -> str:
+    """Resolve tenant scope exclusively from trusted server-side context.
+
+    Callback payload tenant fields are untrusted. They may be checked for
+    consistency, but can never establish tenant ownership.
+    """
+    tenant_id = str(trusted_tenant_id or "").strip()
+    if not tenant_id or tenant_id.lower() in {"unknown", "default", "null", "none"}:
+        raise ProvenanceError("trusted tenant context is required for provenance processing")
+
+    declared_values = []
+    for key in ("TenantID", "tenant_id", "tenantId", "Tenant-Id"):
+        value = raw.get(key)
+        if value is not None and str(value).strip():
+            declared_values.append(str(value).strip())
+
+    if any(value != tenant_id for value in declared_values):
+        raise ProvenanceError("payload tenant identifier conflicts with trusted integration tenant")
+    return tenant_id
+
+
 def _transaction_id_from_payload(raw: Dict[str, Any]) -> Optional[str]:
     return _pick(raw, "TransID", "TransactionID", "transaction_id")
 
@@ -126,7 +147,7 @@ def _provenance_row_from_quality(
 ) -> Dict[str, Any]:
     provider_id = result.provider_id or _provider_from_payload(raw) or "unknown"
     tx_id = result.transaction_id or _transaction_id_from_payload(raw) or "unknown"
-    tenant_id = result.tenant_id or _tenant_id_from_payload(raw) or "unknown"
+    tenant_id = _require_trusted_tenant_id(raw, result.tenant_id)
     schema_version = schema_version or schema_version_from_payload(raw) or DEFAULT_SCHEMA_VERSION
     pipeline_version = pipeline_version or DEFAULT_PIPELINE_VERSION
     normalized_snapshot = _safe_json(_normalize_payload(raw))
@@ -264,14 +285,22 @@ class DataProvenance:
         self.lineage_builder = lineage_builder or build_lineage
         self.now_fn = now_fn or _iso_now
 
-    def evaluate(self, raw: Dict[str, Any]) -> DataQualityResult:
+    def evaluate(
+        self,
+        raw: Dict[str, Any],
+        *,
+        trusted_tenant_id: Optional[str] = None,
+    ) -> DataQualityResult:
+        tenant_id = _require_trusted_tenant_id(raw, trusted_tenant_id)
+        effective_raw = dict(raw)
+        effective_raw["tenant_id"] = tenant_id
         lineage = self.lineage_builder(
             event_id=str(raw.get("event_id") or _transaction_id_from_payload(raw) or "unknown"),
             transaction_id=_transaction_id_from_payload(raw) or "unknown",
-            tenant_id=_tenant_id_from_payload(raw) or "unknown",
-            provider_id=_provider_from_payload(raw),
+            tenant_id=tenant_id,
+            provider_id=_provider_from_payload(raw) or "mpesa",
         )
-        return run_data_quality(raw, lineage=lineage)
+        return run_data_quality(effective_raw, lineage=lineage)
 
     def process(
         self,
@@ -279,8 +308,11 @@ class DataProvenance:
         session,
         *,
         quarantine_on_failure: bool = True,
+        trusted_tenant_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        quality = self.evaluate(raw)
+        quality = self.evaluate(raw, trusted_tenant_id=trusted_tenant_id)
+        effective_raw = dict(raw)
+        effective_raw["tenant_id"] = quality.tenant_id
         from metrics import record_data_quality
         record_data_quality(quality)
         if quality.status == DataQualityStatus.FAIL:
@@ -288,7 +320,7 @@ class DataProvenance:
                 quarantine_record(
                     session,
                     quality,
-                    raw,
+                    effective_raw,
                     schema_version=self.schema_version,
                     pipeline_version=self.pipeline_version,
                 )
@@ -304,7 +336,7 @@ class DataProvenance:
             quarantine_record(
                 session,
                 quality,
-                raw,
+                effective_raw,
                 schema_version=self.schema_version,
                 pipeline_version=self.pipeline_version,
                 quarantine_reason="schema_incompatible",
@@ -319,7 +351,7 @@ class DataProvenance:
         persist_provenance(
             session,
             quality,
-            raw,
+            effective_raw,
             schema_version=self.schema_version,
             pipeline_version=self.pipeline_version,
         )
@@ -338,6 +370,7 @@ def record_webhook_provenance(
     *,
     schema_version: Optional[str] = None,
     pipeline_version: Optional[str] = None,
+    trusted_tenant_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Convenience wrapper used by the webhook ingestion path.
 
@@ -348,4 +381,9 @@ def record_webhook_provenance(
         schema_version=schema_version,
         pipeline_version=pipeline_version,
     )
-    return orchestrator.process(raw, session, quarantine_on_failure=True)
+    return orchestrator.process(
+        raw,
+        session,
+        quarantine_on_failure=True,
+        trusted_tenant_id=trusted_tenant_id,
+    )
