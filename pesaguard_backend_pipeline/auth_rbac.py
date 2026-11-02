@@ -1702,6 +1702,22 @@ class AuthRBAC:
             if record is None or (record.expires_at is not None and record.expires_at <= now):
                 return None
 
+            if runtime_environment() in {"production", "staging"}:
+                tenant_state = session.execute(
+                    text(
+                        """
+                        SELECT tenant.status, platform.status
+                        FROM iam_tenants AS tenant
+                        JOIN iam_platforms AS platform
+                          ON platform.id = tenant.platform_id
+                        WHERE tenant.tenant_id = :tenant_id
+                        """
+                    ),
+                    {"tenant_id": record.tenant_id},
+                ).first()
+                if tenant_state is None or tenant_state[0] != "active" or tenant_state[1] != "active":
+                    return None
+
             scopes = record.scopes or []
             if not isinstance(scopes, list) or not all(isinstance(scope, str) for scope in scopes):
                 return None
