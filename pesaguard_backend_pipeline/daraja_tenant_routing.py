@@ -11,7 +11,7 @@ from typing import Optional
 
 from sqlalchemy.orm import sessionmaker
 
-from models import PaymentProvider, TenantRecord
+from models import PaymentProvider, PlatformIdentity, TenantRecord
 
 
 class DarajaTenantResolutionError(Exception):
@@ -83,10 +83,14 @@ def resolve_daraja_tenant(
         if owners:
             active_tenants = {
                 tenant.tenant_id
-                for tenant in session.query(TenantRecord).filter(
+                for tenant in session.query(TenantRecord)
+                .join(PlatformIdentity, TenantRecord.platform_id == PlatformIdentity.id)
+                .filter(
                     TenantRecord.tenant_id.in_(owners),
                     TenantRecord.status == "active",
-                ).all()
+                    PlatformIdentity.status == "active",
+                )
+                .all()
             }
             owners.intersection_update(active_tenants)
     finally:
