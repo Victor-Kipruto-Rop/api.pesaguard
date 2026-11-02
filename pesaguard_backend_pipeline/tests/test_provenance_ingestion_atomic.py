@@ -53,6 +53,10 @@ def test_m_pesa_ingestion_persists_transaction_and_provenance_together(tmp_path)
         assert provenance.transaction_id == "QWERTY12345"
         assert provenance.raw_payload_sha256
         assert provenance.normalized_payload_sha256
+        assert provenance.dq_uniqueness is None
+        assert provenance.dq_accuracy is None
+        assert provenance.dq_timeliness is None
+        assert provenance.dq_dimension_status["uniqueness"] == "not_measured"
 
 
 def test_quality_failure_commits_quarantine_without_accepting_transaction(tmp_path):
