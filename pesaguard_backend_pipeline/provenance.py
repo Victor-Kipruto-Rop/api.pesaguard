@@ -29,6 +29,7 @@ from data_profiling import profile_payload
 from data_quality import (
     DataQualityFailure,
     DataQualityResult,
+    DataQualityRule,
     DataQualityStatus,
     run_data_quality,
 )
@@ -369,7 +370,7 @@ class DataProvenance:
         if schema_compat != "compatible":
             quality.failures.append(
                 DataQualityFailure(
-                    rule=__import__("data_quality").DataQualityRule(
+                    rule=DataQualityRule(
                         "schema_compatibility",
                         "consistency",
                         "Incoming schema version must be explicitly supported",
