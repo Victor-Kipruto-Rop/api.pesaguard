@@ -21,11 +21,6 @@ scrape_configs:
     static_configs:
       - targets: ['dashboard_api:5001']
 
-  - job_name: 'pesaguard-rq-worker'
-    metrics_path: /metrics
-    static_configs:
-      - targets: ['rq_worker:5000']
-
   - job_name: 'pesaguard-otel-exported-metrics'
     metrics_path: /metrics
     static_configs:
