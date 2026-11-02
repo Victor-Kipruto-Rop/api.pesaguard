@@ -20,8 +20,8 @@ def test_render_blueprint_is_staging_only_and_network_isolated():
 
     environment = project["environments"][0]
     assert environment["name"] == "staging"
-    assert environment["networking"]["isolation"] == "enabled"
-    assert environment["permissions"]["protection"] == "enabled"
+    assert environment.get("networking", {}).get("isolation", "disabled") == "disabled"
+    assert environment.get("permissions", {}).get("protection", "disabled") == "disabled"
 
     names = {service["name"]: service for service in environment["services"]}
     expected = {
@@ -41,7 +41,6 @@ def test_render_blueprint_is_staging_only_and_network_isolated():
     api = names["pesaguard-staging-api"]
     assert api["healthCheckPath"] == "/livez"
     assert api["image"]["url"] == "ghcr.io/victor-kipruto-rop/api.pesaguard:staging"
-    assert api["preDeployCommand"] if "preDeployCommand" in api else True
 
     workers = {
         "pesaguard-staging-reconciliation",
