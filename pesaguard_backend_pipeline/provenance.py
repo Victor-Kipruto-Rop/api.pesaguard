@@ -345,7 +345,6 @@ class DataProvenance:
         effective_raw = dict(raw)
         effective_raw["tenant_id"] = quality.tenant_id
         from metrics import record_data_quality
-        record_data_quality(quality)
         if quality.status == DataQualityStatus.FAIL:
             if quarantine_on_failure:
                 quarantine_record(
@@ -368,6 +367,20 @@ class DataProvenance:
             incoming_schema_version,
         )
         if schema_compat != "compatible":
+            quality.failures.append(
+                DataQualityFailure(
+                    rule=__import__("data_quality").DataQualityRule(
+                        "schema_compatibility",
+                        "consistency",
+                        "Incoming schema version must be explicitly supported",
+                        "schema_version IN configured_supported_versions",
+                    ),
+                    value=incoming_schema_version,
+                    reason=schema_note,
+                )
+            )
+            quality.status = DataQualityStatus.FAIL
+            record_data_quality(quality)
             quarantine_record(
                 session,
                 quality,
@@ -383,6 +396,7 @@ class DataProvenance:
                 "provider_id": quality.provider_id,
                 "quality": quality.to_dict(),
             }
+        record_data_quality(quality)
         persist_provenance(
             session,
             quality,
