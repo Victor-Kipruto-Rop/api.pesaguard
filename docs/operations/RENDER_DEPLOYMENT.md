@@ -107,7 +107,7 @@ The release workflow's migration step uses the external staging database URL fro
 ## Release and verification sequence
 
 1. CI verifies Python modules, migrations, tests, PostgreSQL concurrency, Redis shared state, and live Kafka lag behavior.
-2. The release job builds the Docker image for Linux/amd64, tags it with the commit SHA and branch, and scans the immutable digest.
+2. The release job builds the Docker image for Linux/amd64, tags it with the commit SHA and the staging tag, and scans the immutable digest.
 3. The staging job applies Alembic migrations to the staging database.
 4. The same scanned image digest is sent to the five Render application service deploy hooks.
 5. The workflow polls every Render deploy until all five report `live`.
