@@ -17,6 +17,7 @@ from models import (
     OIDCProvider,
     PlatformIdentity,
     ServiceIdentity,
+    TenantRecord,
     UserAccount,
 )
 
@@ -437,4 +438,4 @@ def test_tenant_cannot_be_created_under_suspended_platform(client, iam_token):
     assert response.status_code == 409, response.get_data(as_text=True)
     assert response.get_json()["error"]["code"] == "platform_inactive"
     with SessionLocal() as session:
-        assert session.get(__import__("models").TenantRecord, "blocked-tenant-test") is None
+        assert session.get(TenantRecord, "blocked-tenant-test") is None
