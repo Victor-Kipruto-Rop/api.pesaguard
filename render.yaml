@@ -169,7 +169,10 @@ projects:
                   name: pesaguard-staging-redpanda
                   property: hostport
               - key: PESAGUARD_API_URL
-                sync: false
+                fromService:
+                  type: web
+                  name: pesaguard-staging-api
+                  envVarKey: RENDER_EXTERNAL_URL
               - key: PESAGUARD_CORS_ALLOWED_ORIGINS
                 sync: false
               - key: DARAJA_BASE_URL
