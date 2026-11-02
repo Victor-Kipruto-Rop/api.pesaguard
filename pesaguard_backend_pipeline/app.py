@@ -404,6 +404,14 @@ def mpesa_confirmation():
     trans_id = ingestion.envelope.external_reference
     idempotency_key = ingestion.envelope.idempotency_key
 
+    if ingestion.result == ProcessResult.QUARANTINED:
+        record_pipeline_event("dead_lettered", tenant_id=tenant_id, duration_ms=(time.perf_counter() - started) * 1000)
+        logger.warning(
+            "M-Pesa transaction durably quarantined by the provenance quality gate",
+            extra={"tenant_id": tenant_id, "trans_id": trans_id, "idempotency_key": idempotency_key},
+        )
+        return jsonify({"ResultCode": 0, "ResultDesc": "Received and quarantined for data-quality review"}), 200
+
     if ingestion.result == ProcessResult.CONFLICT:
         record_pipeline_event("conflicting_replay", tenant_id=tenant_id, duration_ms=(time.perf_counter() - started) * 1000)
         logger.error(
