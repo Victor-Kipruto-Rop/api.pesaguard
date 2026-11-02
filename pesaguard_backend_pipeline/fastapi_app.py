@@ -102,5 +102,16 @@ app.mount(
     "/api/v1/auth",
     _RestoreMountPrefix(WSGIMiddleware(_advanced_features.app), "/auth"),
 )
+# The canonical webhook gateway owns Daraja C2B validation and confirmation
+# routes. Mount it explicitly: the dashboard Flask application does not define
+# the C2B callback handlers, and an unmounted gateway would silently make the
+# documented webhook URL unavailable in the canonical container.
+from . import app as _webhook_gateway  # noqa: E402
+
+app.mount(
+    "/webhook",
+    _RestoreMountPrefix(WSGIMiddleware(_webhook_gateway.app), "/webhook"),
+)
+
 # The dashboard Flask application owns the remaining dashboard API routes.
 app.mount("/", WSGIMiddleware(create_dashboard_app()))
