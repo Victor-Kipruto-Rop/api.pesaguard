@@ -1,4 +1,4 @@
-# Single-node Redpanda broker for the isolated PesaGuard Render staging
+# Single-node Redpanda broker for the PesaGuard Render staging project
 # environment. Production should use a separately reviewed broker topology.
 FROM --platform=linux/amd64 docker.redpanda.com/redpandadata/redpanda:v25.2.2
 
