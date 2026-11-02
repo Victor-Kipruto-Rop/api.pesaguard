@@ -8,7 +8,7 @@ Do not sync a production Blueprint or point this staging environment at producti
 
 The Blueprint currently uses Render's Oregon region to keep the new services in the same region as the existing PesaGuard Render API and allow private-network communication. Oregon is not Kenya. The staging deployment must not be used for real customer/payment data. Confirm the legally approved production region and data-transfer basis before provisioning production resources.
 
-The Blueprint provisions billable Render resources: a 1 CPU/2 GB API, a 1 CPU/2 GB Redpanda broker, four 0.5 CPU/512 MB workers, a 0.5 CPU/1 GB PostgreSQL instance with 15 GB storage, and 256 MB Key Value. Check current pricing and the workspace's plan before syncing it. No resources are created by committing this file.
+The Blueprint provisions billable Render resources: a 0.5 CPU/512 MB API, a 1 CPU/2 GB Redpanda broker, four 0.5 CPU/512 MB workers, a 0.5 CPU/1 GB PostgreSQL instance with 15 GB storage, and 256 MB Key Value. Check current pricing and the workspace's plan before syncing it. No resources are created by committing this file. At currently published Render rates, this layout is roughly $98/month before taxes, bandwidth, optional observability, and other add-ons; check the live pricing page before syncing.
 
 ## What the Blueprint deploys
 
@@ -25,7 +25,7 @@ The Blueprint provisions billable Render resources: a 1 CPU/2 GB API, a 1 CPU/2 
 
 The API's FastAPI application mounts the Flask dashboard and webhook gateway. Therefore, the Compose-only `dashboard_api` and `webhook_receiver` processes are represented by the single Render API service in this deployment shape; do not deploy duplicate public APIs unless a later scaling/isolation decision requires it.
 
-The Redpanda service uses a 1 CPU/2 GB plan and a 20 GB persistent disk mounted at the broker data directory. Only data written under this mount persists; the disk is not shared with other services and cannot be accessed by build/pre-deploy commands or one-off jobs. Its automatic deploy is disabled after initial creation to avoid restarting the stateful broker on every application release; manually deploy it when its Dockerfile or entrypoint changes. The API uses 1 CPU/2 GB; each background worker uses 0.5 CPU/512 MB. These are explicit staging starting sizes, not production capacity recommendations. Adjust them after measuring real staging load.
+The Redpanda service uses a 1 CPU/2 GB plan and a 20 GB persistent disk mounted at the broker data directory. Only data written under this mount persists; the disk is not shared with other services and cannot be accessed by build/pre-deploy commands or one-off jobs. Its automatic deploy is disabled after initial creation to avoid restarting the stateful broker on every application release; manually deploy it when its Dockerfile or entrypoint changes. The API and each background worker use 0.5 CPU/512 MB; the API is explicitly limited to one Uvicorn process. These are explicit staging starting sizes, not production capacity recommendations. Adjust them after measuring real staging load.
 
 The following Compose services are deliberately not part of the initial Render application stack: Prometheus, Grafana, Alertmanager, Jaeger, and the OpenTelemetry Collector. Use managed observability (for example, Sentry and a hosted OTLP/Grafana backend) initially. The application already supports optional Sentry and OTLP configuration. Deploying the complete self-managed monitoring stack is a separate, costed operations change.
 
