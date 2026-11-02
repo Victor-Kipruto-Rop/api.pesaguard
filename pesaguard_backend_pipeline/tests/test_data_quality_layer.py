@@ -26,11 +26,19 @@ def test_data_quality_report_scores_all_dimensions():
     assert result.status == DataQualityStatus.PASS
     assert result.dimension_scores == {
         "completeness": 1.0,
-        "uniqueness": 1.0,
+        "uniqueness": None,
         "validity": 1.0,
         "consistency": 1.0,
-        "accuracy": 1.0,
-        "timeliness": 1.0,
+        "accuracy": None,
+        "timeliness": None,
+    }
+    assert result.dimension_status == {
+        "completeness": "measured",
+        "uniqueness": "not_measured",
+        "validity": "measured",
+        "consistency": "measured",
+        "accuracy": "not_measured",
+        "timeliness": "not_measured",
     }
     assert dq_report(result)["dimension_scores"] == result.dimension_scores
 
