@@ -1,0 +1,133 @@
+# PesaGuard Docker-first Render deployment
+
+## Scope and safety
+
+The root `render.yaml` defines a **staging-only** Render project. It creates new, distinctly named staging resources and does not modify the existing production API service, production database, production domains, or production credentials.
+
+Do not sync a production Blueprint or point this staging environment at production data. Use synthetic/test tenant records and Safaricom Daraja sandbox credentials.
+
+The Blueprint currently uses Render's Oregon region to keep the new services in the same region as the existing PesaGuard Render API and allow private-network communication. Oregon is not Kenya. The staging deployment must not be used for real customer/payment data. Confirm the legally approved production region and data-transfer basis before provisioning production resources.
+
+The Blueprint provisions billable Render resources. Check current pricing and the workspace's plan before syncing it. No resources are created by committing this file.
+
+## What the Blueprint deploys
+
+| Render resource | Type | Container/image |
+|---|---|---|
+| `pesaguard-staging-api` | Web service | GHCR PesaGuard API image; FastAPI control plane |
+| `pesaguard-staging-reconciliation` | Background worker | Same PesaGuard image; reconciliation job |
+| `pesaguard-staging-rq` | Background worker | Same PesaGuard image; RQ worker entrypoint |
+| `pesaguard-staging-communications` | Background worker | Same PesaGuard image; communications worker |
+| `pesaguard-staging-scheduler` | Background worker | Same PesaGuard image; workflow scheduler |
+| `pesaguard-staging-redpanda` | Private service | Redpanda container with persistent disk |
+| `pesaguard-staging-postgres` | Managed PostgreSQL | PostgreSQL 16 |
+| `pesaguard-staging-redis` | Managed Key Value | Redis-compatible queue/cache |
+
+The API's FastAPI application mounts the Flask dashboard and webhook gateway. Therefore, the Compose-only `dashboard_api` and `webhook_receiver` processes are represented by the single Render API service in this deployment shape; do not deploy duplicate public APIs unless a later scaling/isolation decision requires it.
+
+The following Compose services are deliberately not part of the initial Render application stack: Prometheus, Grafana, Alertmanager, Jaeger, and the OpenTelemetry Collector. Use managed observability (for example, Sentry and a hosted OTLP/Grafana backend) initially. The application already supports optional Sentry and OTLP configuration. Deploying the complete self-managed monitoring stack is a separate, costed operations change.
+
+## Network design
+
+- All staging resources belong to the same Render project environment and region.
+- The environment enables network isolation.
+- PostgreSQL and Key Value are connected using Blueprint-generated internal connection strings.
+- Redpanda is a private service with no public listener; application services receive its internal host and port through `fromService`.
+- The local Windows Docker Desktop broker is not used by Render. Local addresses such as `localhost:19092` and Compose DNS names such as `redpanda:9092` must never be configured in Render.
+- The Redpanda disk is mounted at `/var/lib/redpanda/data`. Do not remove or replace it without a planned broker backup/recovery operation.
+- Redpanda is a single-node staging broker. It is not a high-availability production Kafka design.
+
+## One-time Render setup
+
+1. In Render Workspace Settings, add a Container Registry Credential:
+   - Name: `pesaguard-ghcr`
+   - Registry: GitHub Container Registry (`ghcr.io`)
+   - Username: the GitHub account that owns the package
+   - Personal access token: a GitHub token with `read:packages` access
+2. Do not put the token in the repository, Dockerfile, Blueprint, or GitHub Actions logs.
+3. Connect the GitHub repository to Render Blueprints and select the `staging` branch with Blueprint path `render.yaml`.
+4. Review the resources and pricing before confirming the Blueprint sync. The Blueprint creates a new staging PostgreSQL database, Key Value instance, Redpanda private service/disk, API service, and four workers.
+5. During initial Blueprint creation, provide:
+   - `PESAGUARD_API_URL`: the actual HTTPS URL of `pesaguard-staging-api`, followed by no path.
+   - `PESAGUARD_CORS_ALLOWED_ORIGINS`: the comma-separated staging frontend origins. Do not use production origins unless intentionally shared.
+   - `DARAJA_CONSUMER_KEY` and `DARAJA_CONSUMER_SECRET`: Safaricom sandbox credentials only.
+   - `DARAJA_SHARED_SECRET`: the staging-only callback verification secret used by this deployment.
+6. Render generates the JWT, payload-encryption, admin API, and status-monitor secrets. Keep the generated values private. Blueprint `sync: false` values are prompted only on initial creation; later additions/rotations must be made in the Render Dashboard.
+
+The managed PostgreSQL resource is intentionally externally reachable for the current GitHub-hosted migration job. Its external URL must use TLS (`sslmode=require`) and a strong staging-only password. This is staging-only access. After moving migrations to a Render in-network one-off/pre-deploy workflow, restrict external database access. Key Value is private-only.
+
+## GitHub Actions configuration
+
+The `PesaGuard Release` workflow builds and scans one immutable GHCR image digest. The staging job deploys that exact digest to the API and all four worker services, then polls Render deploy status and checks API readiness.
+
+Configure the GitHub Actions **staging environment**:
+
+### Secrets
+
+- `STAGING_DATABASE_URL`: Render PostgreSQL **external** URL, including `?sslmode=require`.
+- `STAGING_JWT_SECRET_KEY`: exactly the same value as the Render staging `JWT_SECRET_KEY`.
+- `PROVIDER_ENCRYPTION_KEY`: exactly the same value as the Render staging `PESAGUARD_PAYLOAD_ENCRYPTION_KEY`.
+- `PESAGUARD_PAYLOAD_ENCRYPTION_KEY`: exactly the same value as the Render staging payload-encryption key.
+- `RENDER_API_KEY`: Render API key with permission to read deployment status for the staging services.
+- `RENDER_STAGING_API_DEPLOY_HOOK`
+- `RENDER_STAGING_RECONCILIATION_DEPLOY_HOOK`
+- `RENDER_STAGING_RQ_DEPLOY_HOOK`
+- `RENDER_STAGING_COMMUNICATIONS_DEPLOY_HOOK`
+- `RENDER_STAGING_SCHEDULER_DEPLOY_HOOK`
+- `STAGING_HEALTH_URL`: `https://<staging-api-host>/health`.
+
+The deployment hook URLs are found in each service's Render Dashboard Settings page. Keep them in GitHub environment secrets.
+
+### Variables
+
+Set these GitHub environment variables to the exact Render service IDs shown in the dashboard:
+
+- `RENDER_STAGING_API_SERVICE_ID`
+- `RENDER_STAGING_RECONCILIATION_SERVICE_ID`
+- `RENDER_STAGING_RQ_SERVICE_ID`
+- `RENDER_STAGING_COMMUNICATIONS_SERVICE_ID`
+- `RENDER_STAGING_SCHEDULER_SERVICE_ID`
+
+The Render API key is used only to poll the deployment IDs returned by the deploy hooks. The workflow fails if any hook is missing, any deployment reaches a failed state, or the API does not report `status=ok` and the expected Git commit SHA.
+
+The release workflow's migration step uses the external staging database URL from GitHub Actions. It runs before deploying the application image. The app services themselves use the internal Render database URL. Do not omit `sslmode=require` from the GitHub Actions external URL.
+
+## Release and verification sequence
+
+1. CI verifies Python modules, migrations, tests, PostgreSQL concurrency, Redis shared state, and live Kafka lag behavior.
+2. The release job builds the Docker image for Linux/amd64, tags it with the commit SHA and branch, and scans the immutable digest.
+3. The staging job applies Alembic migrations to the staging database.
+4. The same scanned image digest is sent to the five Render application service deploy hooks.
+5. The workflow polls every Render deploy until all five report `live`.
+6. The workflow checks `/health` until the API reports `status: ok` and the expected release SHA.
+7. Test Daraja callbacks, reconciliation, queue processing, communications, scheduler behavior, and database restore before approving any production design.
+
+Render's `/livez` check is process liveness only. The release workflow's `/health` request is the dependency-readiness gate. A live container alone is not evidence that Kafka, Redis, PostgreSQL, or Daraja is ready.
+
+## Optional integrations after the base stack is healthy
+
+Add these only when the provider accounts and staging credentials are ready:
+
+- `SENTRY_DSN` for error reporting.
+- `OTEL_EXPORTER_OTLP_ENDPOINT` and the provider's required auth headers for traces.
+- SMTP settings for email.
+- Africa's Talking sandbox username/API key/sender configuration for SMS.
+- Slack webhook for operational notifications.
+- `PESAGUARD_DATASOURCE_BASE_URL` and `PESAGUARD_DATASOURCE_API_KEY` for the separate datasource service.
+- Customer-specific ledger connector URLs and credentials.
+
+Never expose these secrets through frontend/Vite variables. Use separate staging and production credentials.
+
+## Production is a separate change
+
+This Blueprint intentionally does not define production resources or attach to the existing production API. Before creating a production Blueprint:
+
+- Confirm the approved hosting jurisdiction and cross-border data-transfer basis.
+- Confirm the production PostgreSQL, Redis, Kafka, backup and log residency design.
+- Define the production Kafka topology and broker authentication/network policy.
+- Complete staging restore tests and customer-ledger/Daraja verification.
+- Plan migration of any existing production database without changing or overwriting its data.
+- Decide how the existing Render API service will be cut over, including DNS, callback URLs, health checks and rollback.
+- Obtain explicit approval for any billable resources and production deployment.
+
+Do not merge this deployment change into `main` until the existing Render production service's automatic deployment behavior has been reviewed. The current production service must remain protected during staging validation.
