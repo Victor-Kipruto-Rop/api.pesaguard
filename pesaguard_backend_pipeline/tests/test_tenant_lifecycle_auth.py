@@ -1,11 +1,13 @@
 """Production authentication must honor tenant and platform lifecycle state."""
 
+import hashlib
+
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 import auth_rbac
-from models import Base, PlatformIdentity, ServiceIdentity, TenantRecord, UserAccount
+from models import ApiKeyRecord, Base, PlatformIdentity, ServiceIdentity, TenantRecord, UserAccount
 
 
 @pytest.fixture
@@ -156,4 +158,40 @@ def test_production_machine_principal_requires_active_tenant_and_platform(
         5,
         ["transactions:read"],
     )
+    assert (principal is not None) is expected
+
+
+@pytest.mark.parametrize(
+    ("tenant_status", "platform_status", "expected"),
+    [("active", "active", True), ("suspended", "active", False), ("active", "suspended", False)],
+)
+def test_production_api_key_requires_active_tenant_and_platform(
+    registry_session, tenant_status, platform_status, expected
+):
+    key = "pk_lifecycle-test-secret"
+    with registry_session() as session:
+        session.add(PlatformIdentity(
+            id="platform-api-key",
+            name="API Key Platform",
+            slug="api-key-platform",
+            status=platform_status,
+        ))
+        session.add(TenantRecord(
+            tenant_id="tenant-api-key",
+            platform_id="platform-api-key",
+            name="API Key Tenant",
+            slug="api-key-tenant",
+            status=tenant_status,
+        ))
+        session.add(ApiKeyRecord(
+            id="api-key-record",
+            tenant_id="tenant-api-key",
+            key_hash=hashlib.sha256(key.encode("utf-8")).hexdigest(),
+            key_prefix="pk_lifecycle",
+            scopes=["transactions:read"],
+            active=True,
+        ))
+        session.commit()
+
+    principal = auth_rbac.AuthRBAC.verify_api_key(key)
     assert (principal is not None) is expected
