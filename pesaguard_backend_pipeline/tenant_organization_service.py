@@ -183,10 +183,11 @@ class TenantOrganizationService:
     ) -> Dict[str, Any]:
         session = self._session()
         try:
-            requested_tenant_id = str(tenant_id or "")
-            org_query = session.query(Organization).filter_by(id=organization_id)
-            if requested_tenant_id:
-                org_query = org_query.filter_by(tenant_id=requested_tenant_id)
+            requested_tenant_id = self._require_active_tenant(session, tenant_id)
+            org_query = session.query(Organization).filter_by(
+                id=organization_id,
+                tenant_id=requested_tenant_id,
+            )
             org = org_query.first()
             if org is None:
                 raise ValueError(f"Organization {organization_id} not found")
@@ -230,17 +231,17 @@ class TenantOrganizationService:
             if user is None:
                 raise ValueError(f"User {user_id} not found for tenant {tenant_id}")
             if team_id:
-                team = session.query(Team).filter_by(id=team_id, organization_id=organization_id, tenant_id=str(tenant_id or "default")).first()
+                team = session.query(Team).filter_by(id=team_id, organization_id=organization_id, tenant_id=tenant_id).first()
                 if team is None:
                     raise ValueError(f"Team {team_id} not found for organization {organization_id}")
             if department_id:
-                department = session.query(Department).filter_by(id=department_id, organization_id=organization_id, tenant_id=str(tenant_id or "default")).first()
+                department = session.query(Department).filter_by(id=department_id, organization_id=organization_id, tenant_id=tenant_id).first()
                 if department is None:
                     raise ValueError(f"Department {department_id} not found for organization {organization_id}")
 
             membership = OrganizationMembership(
                 id=f"member_{uuid.uuid4().hex[:12]}",
-                tenant_id=str(tenant_id or "default"),
+                tenant_id=tenant_id,
                 user_id=str(user_id),
                 organization_id=organization_id,
                 team_id=team_id,
@@ -288,7 +289,7 @@ class TenantOrganizationService:
             tenant_id = self._require_active_tenant(session, tenant_id)
             self._require_organization(session, tenant_id, organization_id)
             row = session.query(TenantLimit).filter_by(
-                tenant_id=str(tenant_id or "default"),
+                tenant_id=tenant_id,
                 organization_id=str(organization_id),
                 metric_name=str(metric_name),
                 period=str(period),
@@ -296,7 +297,7 @@ class TenantOrganizationService:
             if row is None:
                 row = TenantLimit(
                     id=f"limit_{uuid.uuid4().hex[:12]}",
-                    tenant_id=str(tenant_id or "default"),
+                    tenant_id=tenant_id,
                     organization_id=str(organization_id),
                     metric_name=str(metric_name),
                     limit_value=float(limit_value),
@@ -318,7 +319,7 @@ class TenantOrganizationService:
             tenant_id = self._require_active_tenant(session, tenant_id)
             self._require_organization(session, tenant_id, organization_id)
             row = session.query(TenantUsage).filter_by(
-                tenant_id=str(tenant_id or "default"),
+                tenant_id=tenant_id,
                 organization_id=str(organization_id),
                 metric_name=str(metric_name),
                 period=str(period),
@@ -326,7 +327,7 @@ class TenantOrganizationService:
             if row is None:
                 row = TenantUsage(
                     id=f"usage_{uuid.uuid4().hex[:12]}",
-                    tenant_id=str(tenant_id or "default"),
+                    tenant_id=tenant_id,
                     organization_id=str(organization_id),
                     metric_name=str(metric_name),
                     period=str(period),
@@ -349,7 +350,7 @@ class TenantOrganizationService:
             tenant_id = self._require_active_tenant(session, tenant_id)
             self._require_organization(session, tenant_id, organization_id)
             limit_row = session.query(TenantLimit).filter_by(
-                tenant_id=str(tenant_id or "default"),
+                tenant_id=tenant_id,
                 organization_id=str(organization_id),
                 metric_name=str(metric_name),
                 period=str(period),
@@ -358,7 +359,7 @@ class TenantOrganizationService:
                 return True
 
             usage_row = session.query(TenantUsage).filter_by(
-                tenant_id=str(tenant_id or "default"),
+                tenant_id=tenant_id,
                 organization_id=str(organization_id),
                 metric_name=str(metric_name),
                 period=str(period),
@@ -373,13 +374,13 @@ class TenantOrganizationService:
         try:
             tenant_id = self._require_active_tenant(session, tenant_id)
             self._require_organization(session, tenant_id, organization_id)
-            config_row = session.query(TenantConfiguration).filter_by(tenant_id=str(tenant_id or "default")).first()
+            config_row = session.query(TenantConfiguration).filter_by(tenant_id=tenant_id).first()
             usage_rows = session.query(TenantUsage).filter_by(
-                tenant_id=str(tenant_id or "default"),
+                tenant_id=tenant_id,
                 organization_id=str(organization_id),
             ).all()
             limit_rows = session.query(TenantLimit).filter_by(
-                tenant_id=str(tenant_id or "default"),
+                tenant_id=tenant_id,
                 organization_id=str(organization_id),
             ).all()
 
@@ -401,7 +402,7 @@ class TenantOrganizationService:
                 for row in limit_rows
             }
             return {
-                "tenant_id": str(tenant_id or "default"),
+                "tenant_id": tenant_id,
                 "organization_id": str(organization_id),
                 "config": (config_row.config if config_row else {}),
                 "limits": limits_payload,
