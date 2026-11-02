@@ -44,6 +44,8 @@ jobs:
           Path(".env").write_text(data)
           Path(".local-secrets").mkdir(exist_ok=True)
           Path(".local-secrets/alertmanager_webhook_secret").write_text(values["PESAGUARD_ALERTMANAGER_WEBHOOK_SECRET"])
+          Path(".local-secrets").mkdir(exist_ok=True)
+          Path(".local-secrets/alertmanager_webhook_secret").write_text(values["PESAGUARD_ALERTMANAGER_WEBHOOK_SECRET"])
           PY
       - name: Validate Compose configuration without exposing secrets
         run: python infra/configure.py --env-file .env compose -- -f infra/docker/docker-compose.yml config --quiet
@@ -66,6 +68,8 @@ jobs:
           values={"POSTGRES_PASSWORD":password,"DATABASE_URL_DOCKER":f"postgresql://pesaguard:{password}@postgres:5432/pesaguard","JWT_SECRET_KEY":token_urlsafe(48),"PESAGUARD_PAYLOAD_ENCRYPTION_KEY":Fernet.generate_key().decode(),"PESAGUARD_ALERTMANAGER_WEBHOOK_SECRET":token_urlsafe(32)}
           for key,value in values.items(): data=re.sub(rf"(?m)^{re.escape(key)}=.*$",f"{key}={value}",data)
           Path(".env").write_text(data)
+          Path(".local-secrets").mkdir(exist_ok=True)
+          Path(".local-secrets/alertmanager_webhook_secret").write_text(values["PESAGUARD_ALERTMANAGER_WEBHOOK_SECRET"])
           PY
       - name: Build and start local services
         run: docker compose --env-file .env -f infra/docker/docker-compose.yml up -d --build
