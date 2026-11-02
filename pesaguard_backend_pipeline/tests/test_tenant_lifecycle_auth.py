@@ -5,7 +5,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 import auth_rbac
-from models import Base, PlatformIdentity, TenantRecord, UserAccount
+from models import Base, PlatformIdentity, ServiceIdentity, TenantRecord, UserAccount
 
 
 @pytest.fixture
@@ -116,3 +116,44 @@ def test_production_auth_still_checks_account_authorization_version(registry_ses
         session.commit()
 
     assert auth_rbac._account_is_active_and_current("user-a", "tenant-a", 3) is False
+
+
+@pytest.mark.parametrize(
+    ("tenant_status", "platform_status", "expected"),
+    [("active", "active", True), ("suspended", "active", False), ("active", "suspended", False)],
+)
+def test_production_machine_principal_requires_active_tenant_and_platform(
+    registry_session, tenant_status, platform_status, expected
+):
+    with registry_session() as session:
+        session.add(PlatformIdentity(
+            id="platform-machine",
+            name="Machine Platform",
+            slug="machine-platform",
+            status=platform_status,
+        ))
+        session.add(TenantRecord(
+            tenant_id="tenant-machine",
+            platform_id="platform-machine",
+            name="Machine Tenant",
+            slug="machine-tenant",
+            status=tenant_status,
+        ))
+        session.add(ServiceIdentity(
+            id="service-machine",
+            tenant_id="tenant-machine",
+            name="machine-worker",
+            status="active",
+            scopes=["transactions:read"],
+            authorization_version=5,
+        ))
+        session.commit()
+
+    principal = auth_rbac.AuthRBAC._verify_machine_principal(
+        "service",
+        "service-machine",
+        "tenant-machine",
+        5,
+        ["transactions:read"],
+    )
+    assert (principal is not None) is expected
