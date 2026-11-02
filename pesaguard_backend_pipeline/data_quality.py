@@ -207,7 +207,7 @@ def run_data_quality(
         _rule_currency_valid,
         _rule_provider_valid,
         _rule_reference_valid,
-        _rule_tenant_exists,
+        _rule_tenant_context_present,
         _rule_schema_version_present,
     ]
 
