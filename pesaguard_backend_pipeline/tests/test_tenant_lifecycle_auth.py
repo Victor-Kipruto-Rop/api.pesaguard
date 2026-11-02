@@ -1,0 +1,118 @@
+"""Production authentication must honor tenant and platform lifecycle state."""
+
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+import auth_rbac
+from models import Base, PlatformIdentity, TenantRecord, UserAccount
+
+
+@pytest.fixture
+def registry_session(monkeypatch):
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    auth_rbac._RevocationBase.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    monkeypatch.setattr(auth_rbac, "_RevocationSession", factory)
+    monkeypatch.setattr(auth_rbac, "_ensure_revocation_store_ready", lambda: None)
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "production")
+    monkeypatch.delenv("PESAGUARD_ENV", raising=False)
+    monkeypatch.delenv("ENVIRONMENT", raising=False)
+    monkeypatch.delenv("FLASK_ENV", raising=False)
+    try:
+        yield factory
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("tenant_status", "platform_status", "expected"),
+    [
+        ("active", "active", True),
+        ("suspended", "active", False),
+        ("provisioning", "active", False),
+        ("active", "suspended", False),
+        ("active", "decommissioned", False),
+    ],
+)
+def test_production_auth_requires_active_tenant_and_platform(
+    registry_session, tenant_status, platform_status, expected
+):
+    with registry_session() as session:
+        session.add(PlatformIdentity(
+            id="platform-a",
+            name="PesaGuard",
+            slug="pesaguard",
+            status=platform_status,
+        ))
+        session.add(TenantRecord(
+            tenant_id="tenant-a",
+            platform_id="platform-a",
+            name="Tenant A",
+            slug="tenant-a",
+            status=tenant_status,
+        ))
+        session.add(UserAccount(
+            id="user-a",
+            username="user-a",
+            tenant_id="tenant-a",
+            roles=["admin"],
+            permissions=[],
+            status="active",
+            authorization_version=3,
+        ))
+        session.commit()
+
+    assert auth_rbac._account_is_active_and_current("user-a", "tenant-a", 3) is expected
+
+
+def test_production_auth_fails_closed_when_tenant_registry_entry_is_missing(registry_session):
+    with registry_session() as session:
+        session.add(PlatformIdentity(
+            id="platform-a",
+            name="PesaGuard",
+            slug="pesaguard",
+            status="active",
+        ))
+        session.add(UserAccount(
+            id="user-a",
+            username="user-a",
+            tenant_id="tenant-a",
+            roles=["admin"],
+            permissions=[],
+            status="active",
+            authorization_version=1,
+        ))
+        session.commit()
+
+    assert auth_rbac._account_is_active_and_current("user-a", "tenant-a", 1) is False
+
+
+def test_production_auth_still_checks_account_authorization_version(registry_session):
+    with registry_session() as session:
+        session.add(PlatformIdentity(
+            id="platform-a",
+            name="PesaGuard",
+            slug="pesaguard",
+            status="active",
+        ))
+        session.add(TenantRecord(
+            tenant_id="tenant-a",
+            platform_id="platform-a",
+            name="Tenant A",
+            slug="tenant-a",
+            status="active",
+        ))
+        session.add(UserAccount(
+            id="user-a",
+            username="user-a",
+            tenant_id="tenant-a",
+            roles=["admin"],
+            permissions=[],
+            status="active",
+            authorization_version=4,
+        ))
+        session.commit()
+
+    assert auth_rbac._account_is_active_and_current("user-a", "tenant-a", 3) is False
