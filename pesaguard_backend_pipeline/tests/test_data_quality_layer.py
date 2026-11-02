@@ -128,3 +128,27 @@ def test_dq_report_exposes_unmeasured_dimensions_without_fake_scores():
     assert report["dimension_scores"]["accuracy"] is None
     assert report["dimension_scores"]["timeliness"] is None
     assert report["dimension_status"]["uniqueness"] == "not_measured"
+
+
+def test_unsupported_schema_version_is_quarantined_as_quality_failure(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'schema.db'}")
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(bind=engine)
+
+    with session_factory() as session:
+        decision = DataProvenance().process(
+            _payload(schema_version="99.0"),
+            session,
+            trusted_tenant_id="tenant-a",
+        )
+        session.commit()
+        quarantine = session.query(QuarantineRecord).one()
+
+    assert decision["decision"] == "quarantined"
+    assert decision["quality"]["status"] == DataQualityStatus.FAIL
+    assert any(
+        failure["rule"] == "schema_compatibility"
+        for failure in decision["quality"]["failures"]
+    )
+    assert quarantine.rejection_context["dq_status"] == DataQualityStatus.FAIL
+    assert quarantine.failure_rule == "schema_compatibility"
