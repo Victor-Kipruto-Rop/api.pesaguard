@@ -130,7 +130,7 @@ projects:
                 fromService:
                   type: pserv
                   name: pesaguard-staging-redpanda
-                  envVarKey: RENDER_DISCOVERY_SERVICE
+                  property: host
 
           # One FastAPI service mounts the Flask dashboard and webhook gateway.
           # Separate Compose dashboard_api/webhook_receiver processes are not
