@@ -48,6 +48,14 @@ Start and verify the complete stack:
 
 That script validates Compose, builds the API/worker images, starts all services, waits for PostgreSQL/Redis/Redpanda, waits for the one-shot migration to exit successfully, checks the API and webhook liveness endpoints, checks monitoring endpoints, and verifies the database, Redis and Kafka dependency status.
 
+Run the host-side application test suite against the local PostgreSQL, Redis and Redpanda ports:
+
+```powershell
+.\\scripts\\test-local-python.ps1
+```
+
+This creates a local Python virtual environment, installs the development requirements, compiles modules, runs fatal Ruff checks, applies idempotent migrations and executes pytest against the local Docker dependencies.
+
 Once valid sandbox credentials are present, require Daraja OAuth readiness too:
 
 ```powershell
