@@ -20,6 +20,7 @@ x-observability-env: &observability-env
   PESAGUARD_SHARED_METRICS: ${PESAGUARD_SHARED_METRICS:-1}
   PROMETHEUS_MULTIPROC_DIR: /tmp/pesaguard-prometheus
   KAFKA_LAG_TOPICS: ${KAFKA_LAG_TOPICS:-pesaguard.transactions.raw,pesaguard.reconciliation.exceptions,pesaguard.notifications.requested}
+  PESAGUARD_EVENT_STATE_REDIS_URL: ${PESAGUARD_EVENT_STATE_REDIS_URL_DOCKER:-redis://redis:6379/1}
   KAFKA_LAG_GROUPS: ${KAFKA_LAG_GROUPS:-reconciliation,communications}
   PYTHONPATH: /app:/app/pesaguard_backend_pipeline
 
