@@ -89,7 +89,7 @@ projects:
             databaseName: pesaguard_staging
             user: pesaguard_staging
             region: oregon
-            plan: 0.5c-1g
+            plan: basic-1gb
             diskSizeGB: 15
             postgresMajorVersion: "16"
             connectionPool: none
@@ -103,7 +103,7 @@ projects:
           - type: keyvalue
             name: pesaguard-staging-redis
             region: oregon
-            plan: 256mb
+            plan: starter
             ipAllowList: []
             persistenceMode: journal-snapshot
             maxmemoryPolicy: noeviction
@@ -119,7 +119,7 @@ projects:
             dockerfilePath: infra/docker/Dockerfile.redpanda
             dockerContext: .
             region: oregon
-            plan: 1c-2g
+            plan: standard
             autoDeployTrigger: "off"
             disk:
               name: pesaguard-staging-redpanda-data
@@ -144,7 +144,7 @@ projects:
                 fromRegistryCreds:
                   name: pesaguard-ghcr
             region: oregon
-            plan: 0.5c-512mb
+            plan: starter
             healthCheckPath: /livez
             maxShutdownDelaySeconds: 120
             envVars:
