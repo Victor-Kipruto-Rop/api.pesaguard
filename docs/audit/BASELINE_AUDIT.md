@@ -23,13 +23,15 @@ This is a source-level inspection using GitHub repository contents. No local che
 - `pesaguard_backend_pipeline/app.py` obtains the C2B confirmation tenant from process-wide `TENANT_ID`.
 - Request observability context also reads caller-supplied `X-Tenant-ID` or a process-wide tenant variable in the inspected main revision.
 - `provenance.py` previously accepted tenant identifiers from payload data and used an `unknown` fallback.
-- The first implementation increment now requires explicit trusted tenant context inside `DataProvenance.evaluate/process`, rejects conflicting payload tenant aliases and adds tests. This is **not yet wired into the Daraja webhook entry point**, so shared webhook tenant resolution remains open.
+- The implementation branch now resolves the C2B tenant from an active, tenant-scoped `PaymentProvider` registration matching the callback's `BusinessShortCode`/`business_short_code`. Unknown, inactive, malformed and multiply-owned shortcodes fail closed. The callback route no longer uses process-wide `TENANT_ID` or caller-supplied `X-Tenant-ID` to establish webhook ownership.
+- A regression test suite covers valid ownership, inactive/unknown registrations, generic-provider exclusion, ambiguous ownership and malformed shortcode values. Tests have been added but not executed.
+- `DataProvenance.evaluate/process` now requires trusted tenant context and rejects conflicting payload tenant aliases. It is **still not wired atomically into the durable Daraja ingestion transaction**; that remains open under PG-009.
 
 ### PG-004: finite money parsing
 
-- `dq_rules.py` previously converted amounts to Python `float`.
-- Positive infinity could pass the positive-amount check.
-- The implementation branch now uses `Decimal`, rejects non-finite values, booleans and malformed values, and adds regression tests. Tests have not yet been executed.
+- `dq_rules.py` previously converted amounts to Python `float`; positive infinity could pass the positive-amount check.
+- The implementation branch now uses finite positive `Decimal` validation in DQ and `reconciliation_scoring.py`. The scorer no longer uses binary floating-point for amount comparison; invalid/missing amounts contribute no amount evidence and are surfaced in the explanation. The score is explicitly identified as a ranking signal, not a probability.
+- Regression tests have been added for both paths but have not yet been executed.
 
 ### PG-007: data-quality dimensions
 
