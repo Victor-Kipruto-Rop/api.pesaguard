@@ -42,6 +42,8 @@ jobs:
           for key,value in replacements.items():
             data=re.sub(rf"(?m)^{re.escape(key)}=.*$",f"{key}={value}",data)
           Path(".env").write_text(data)
+          Path(".local-secrets").mkdir(exist_ok=True)
+          Path(".local-secrets/alertmanager_webhook_secret").write_text(values["PESAGUARD_ALERTMANAGER_WEBHOOK_SECRET"])
           PY
       - name: Validate Compose configuration without exposing secrets
         run: python infra/configure.py --env-file .env compose -- -f infra/docker/docker-compose.yml config --quiet
