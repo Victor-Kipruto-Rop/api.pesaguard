@@ -1,8 +1,8 @@
 #!/bin/sh
 set -eu
 
-# Render injects the service discovery hostname. Advertise it so Kafka clients
-# receive a hostname that resolves over the same private network.
+# Render Blueprint supplies the broker's stable private hostname. Advertise it
+# so Kafka clients receive the same private-network address they can resolve.
 ADVERTISED_HOST="${KAFKA_ADVERTISED_HOST:-${RENDER_DISCOVERY_SERVICE:-pesaguard-staging-redpanda}}"
 
 exec redpanda start \
