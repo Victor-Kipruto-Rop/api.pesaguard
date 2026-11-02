@@ -1,0 +1,352 @@
+# PesaGuard Render staging stack.
+# This Blueprint intentionally defines staging only. Production services and data
+# remain untouched until staging, residency, backup, and migration gates are approved.
+version: "1"
+
+previews:
+  generation: off
+
+projects:
+  - name: PesaGuard
+    environments:
+      - name: staging
+        networking:
+          isolation: enabled
+        permissions:
+          protection: enabled
+
+        envVarGroups:
+          - name: pesaguard-staging-runtime
+            envVars:
+              - key: PESAGUARD_ENVIRONMENT
+                value: staging
+              - key: PYTHON_DOTENV_DISABLED
+                value: "1"
+              - key: PESAGUARD_API_AUTH_REQUIRED
+                value: "1"
+              - key: PESAGUARD_SHARED_METRICS
+                value: "1"
+              - key: PESAGUARD_HEALTH_REQUIRE_KAFKA
+                value: "1"
+              - key: PESAGUARD_HEALTH_REQUIRE_REDIS
+                value: "1"
+              - key: PESAGUARD_API_MAX_BODY_BYTES
+                value: "1048576"
+              - key: PESAGUARD_WEBHOOK_MAX_BODY_BYTES
+                value: "1048576"
+              - key: PESAGUARD_API_RATE_LIMIT_PER_MINUTE
+                value: "60"
+              - key: PESAGUARD_WEBHOOK_RATE_LIMIT_PER_MINUTE
+                value: "30"
+              - key: JWT_SECRET_KEY
+                generateValue: true
+              - key: PESAGUARD_PAYLOAD_ENCRYPTION_KEY
+                generateValue: true
+              - key: PESAGUARD_ADMIN_API_TOKEN
+                generateValue: true
+              - key: PESAGUARD_STATUS_MONITOR_TOKEN
+                generateValue: true
+              - key: PESAGUARD_EVENT_STATE_PREFIX
+                value: pesaguard:event-delivery
+              - key: PESAGUARD_NOTIFICATION_TOPIC
+                value: pesaguard.notifications.requested
+              - key: RQ_QUEUE_NAME
+                value: transaction_events
+              - key: PESAGUARD_WORKFLOW_SCHEDULER_INTERVAL_SECONDS
+                value: "30"
+              - key: PESAGUARD_WORKFLOW_SCHEDULER_BATCH
+                value: "100"
+              - key: KAFKA_LAG_TOPICS
+                value: pesaguard.transactions.raw,pesaguard.reconciliation.exceptions,pesaguard.notifications.requested
+              - key: KAFKA_LAG_GROUPS
+                value: reconciliation,communications
+              - key: OTEL_SERVICE_VERSION
+                value: "1.0.0"
+              - key: OTEL_DEPLOYMENT_ENVIRONMENT
+                value: staging
+              - key: OTEL_EXPORTER_OTLP_PROTOCOL
+                value: grpc
+              - key: OTEL_EXPORTER_OTLP_TIMEOUT
+                value: "5"
+              - key: OTEL_TRACES_SAMPLER
+                value: parentbased_traceidratio
+              - key: OTEL_TRACES_SAMPLER_ARG
+                value: "0.10"
+              - key: OTEL_PYTHON_FASTAPI_EXCLUDED_URLS
+                value: /health,/livez,/metrics
+              - key: SENTRY_ENVIRONMENT
+                value: staging
+              - key: SENTRY_SEND_DEFAULT_PII
+                value: "false"
+              - key: AFRICASTALKING_ENVIRONMENT
+                value: sandbox
+              # These are Render's actual staging region labels, not a claim of
+              # in-country Kenyan residency. Staging must use synthetic data.
+              - key: DEPLOYMENT_REGION
+                value: oregon
+              - key: BACKUP_REGION
+                value: oregon
+              - key: LOG_REGION
+                value: oregon
+
+        databases:
+          - name: pesaguard-staging-postgres
+            databaseName: pesaguard_staging
+            user: pesaguard_staging
+            region: oregon
+            plan: basic-1gb
+            diskSizeGB: 15
+            postgresMajorVersion: "16"
+            connectionPool: none
+            # External access is required by the current GitHub Actions migration
+            # job. It must use the external URL with sslmode=require and strong
+            # credentials. Lock down external access after migration moves in-network.
+
+        services:
+          # Managed Redis-compatible queue/cache. Empty allowlist means private
+          # network only; all PesaGuard services are in this same environment.
+          - type: keyvalue
+            name: pesaguard-staging-redis
+            region: oregon
+            ipAllowList: []
+            persistenceMode: journal-snapshot
+            maxmemoryPolicy: noeviction
+
+          # Single-node Redpanda for staging. Its disk is persistent and the
+          # broker has no public listener. The app receives its private host:port
+          # through a Blueprint service reference below.
+          - type: pserv
+            name: pesaguard-staging-redpanda
+            runtime: docker
+            repo: https://github.com/Victor-Kipruto-Rop/api.pesaguard
+            branch: staging
+            dockerfilePath: infra/docker/Dockerfile.redpanda
+            dockerContext: .
+            region: oregon
+            plan: standard
+            autoDeployTrigger: commit
+            disk:
+              name: pesaguard-staging-redpanda-data
+              mountPath: /var/lib/redpanda/data
+              sizeGB: 20
+            envVars:
+              - key: KAFKA_ADVERTISED_HOST
+                fromService:
+                  type: pserv
+                  name: pesaguard-staging-redpanda
+                  envVarKey: RENDER_DISCOVERY_SERVICE
+
+          # One FastAPI service mounts the Flask dashboard and webhook gateway.
+          # Separate Compose dashboard_api/webhook_receiver processes are not
+          # needed for this Render deployment shape.
+          - type: web
+            name: pesaguard-staging-api
+            runtime: image
+            image:
+              url: ghcr.io/victor-kipruto-rop/api.pesaguard:staging
+              creds:
+                fromRegistryCreds:
+                  name: pesaguard-ghcr
+            region: oregon
+            plan: starter
+            healthCheckPath: /livez
+            maxShutdownDelaySeconds: 120
+            envVars:
+              - fromGroup: pesaguard-staging-runtime
+              - key: DATABASE_URL
+                fromDatabase:
+                  name: pesaguard-staging-postgres
+                  property: connectionString
+              - key: REDIS_URL
+                fromService:
+                  type: keyvalue
+                  name: pesaguard-staging-redis
+                  property: connectionString
+              - key: PESAGUARD_EVENT_STATE_REDIS_URL
+                fromService:
+                  type: keyvalue
+                  name: pesaguard-staging-redis
+                  property: connectionString
+              - key: KAFKA_BOOTSTRAP_SERVERS
+                fromService:
+                  type: pserv
+                  name: pesaguard-staging-redpanda
+                  property: hostport
+              - key: PESAGUARD_API_URL
+                sync: false
+              - key: PESAGUARD_CORS_ALLOWED_ORIGINS
+                sync: false
+              - key: DARAJA_BASE_URL
+                value: https://sandbox.safaricom.co.ke
+              - key: DARAJA_CONSUMER_KEY
+                sync: false
+              - key: DARAJA_CONSUMER_SECRET
+                sync: false
+              - key: DARAJA_SHARED_SECRET
+                sync: false
+              - key: OTEL_SERVICE_NAME
+                value: pesaguard-api
+
+          - type: worker
+            name: pesaguard-staging-reconciliation
+            runtime: image
+            image:
+              url: ghcr.io/victor-kipruto-rop/api.pesaguard:staging
+              creds:
+                fromRegistryCreds:
+                  name: pesaguard-ghcr
+            region: oregon
+            plan: starter
+            maxShutdownDelaySeconds: 120
+            dockerCommand: python pesaguard_backend_pipeline/reconciliation_job.py
+            envVars:
+              - fromGroup: pesaguard-staging-runtime
+              - key: DATABASE_URL
+                fromDatabase:
+                  name: pesaguard-staging-postgres
+                  property: connectionString
+              - key: REDIS_URL
+                fromService:
+                  type: keyvalue
+                  name: pesaguard-staging-redis
+                  property: connectionString
+              - key: PESAGUARD_EVENT_STATE_REDIS_URL
+                fromService:
+                  type: keyvalue
+                  name: pesaguard-staging-redis
+                  property: connectionString
+              - key: KAFKA_BOOTSTRAP_SERVERS
+                fromService:
+                  type: pserv
+                  name: pesaguard-staging-redpanda
+                  property: hostport
+              - key: PESAGUARD_API_URL
+                fromService:
+                  type: web
+                  name: pesaguard-staging-api
+                  envVarKey: PESAGUARD_API_URL
+              - key: OTEL_SERVICE_NAME
+                value: pesaguard-reconciliation
+
+          - type: worker
+            name: pesaguard-staging-rq
+            runtime: image
+            image:
+              url: ghcr.io/victor-kipruto-rop/api.pesaguard:staging
+              creds:
+                fromRegistryCreds:
+                  name: pesaguard-ghcr
+            region: oregon
+            plan: starter
+            maxShutdownDelaySeconds: 120
+            dockerCommand: /bin/sh pesaguard_backend_pipeline/worker_entrypoint.sh
+            envVars:
+              - fromGroup: pesaguard-staging-runtime
+              - key: DATABASE_URL
+                fromDatabase:
+                  name: pesaguard-staging-postgres
+                  property: connectionString
+              - key: REDIS_URL
+                fromService:
+                  type: keyvalue
+                  name: pesaguard-staging-redis
+                  property: connectionString
+              - key: PESAGUARD_EVENT_STATE_REDIS_URL
+                fromService:
+                  type: keyvalue
+                  name: pesaguard-staging-redis
+                  property: connectionString
+              - key: KAFKA_BOOTSTRAP_SERVERS
+                fromService:
+                  type: pserv
+                  name: pesaguard-staging-redpanda
+                  property: hostport
+              - key: PESAGUARD_API_URL
+                fromService:
+                  type: web
+                  name: pesaguard-staging-api
+                  envVarKey: PESAGUARD_API_URL
+              - key: OTEL_SERVICE_NAME
+                value: pesaguard-rq-worker
+
+          - type: worker
+            name: pesaguard-staging-communications
+            runtime: image
+            image:
+              url: ghcr.io/victor-kipruto-rop/api.pesaguard:staging
+              creds:
+                fromRegistryCreds:
+                  name: pesaguard-ghcr
+            region: oregon
+            plan: starter
+            maxShutdownDelaySeconds: 120
+            dockerCommand: python -m pesaguard_backend_pipeline.communications.worker
+            envVars:
+              - fromGroup: pesaguard-staging-runtime
+              - key: DATABASE_URL
+                fromDatabase:
+                  name: pesaguard-staging-postgres
+                  property: connectionString
+              - key: REDIS_URL
+                fromService:
+                  type: keyvalue
+                  name: pesaguard-staging-redis
+                  property: connectionString
+              - key: PESAGUARD_EVENT_STATE_REDIS_URL
+                fromService:
+                  type: keyvalue
+                  name: pesaguard-staging-redis
+                  property: connectionString
+              - key: KAFKA_BOOTSTRAP_SERVERS
+                fromService:
+                  type: pserv
+                  name: pesaguard-staging-redpanda
+                  property: hostport
+              - key: PESAGUARD_API_URL
+                fromService:
+                  type: web
+                  name: pesaguard-staging-api
+                  envVarKey: PESAGUARD_API_URL
+              - key: OTEL_SERVICE_NAME
+                value: pesaguard-communications-worker
+
+          - type: worker
+            name: pesaguard-staging-scheduler
+            runtime: image
+            image:
+              url: ghcr.io/victor-kipruto-rop/api.pesaguard:staging
+              creds:
+                fromRegistryCreds:
+                  name: pesaguard-ghcr
+            region: oregon
+            plan: starter
+            maxShutdownDelaySeconds: 120
+            dockerCommand: python pesaguard_backend_pipeline/workflow_scheduler.py
+            envVars:
+              - fromGroup: pesaguard-staging-runtime
+              - key: DATABASE_URL
+                fromDatabase:
+                  name: pesaguard-staging-postgres
+                  property: connectionString
+              - key: REDIS_URL
+                fromService:
+                  type: keyvalue
+                  name: pesaguard-staging-redis
+                  property: connectionString
+              - key: PESAGUARD_EVENT_STATE_REDIS_URL
+                fromService:
+                  type: keyvalue
+                  name: pesaguard-staging-redis
+                  property: connectionString
+              - key: KAFKA_BOOTSTRAP_SERVERS
+                fromService:
+                  type: pserv
+                  name: pesaguard-staging-redpanda
+                  property: hostport
+              - key: PESAGUARD_API_URL
+                fromService:
+                  type: web
+                  name: pesaguard-staging-api
+                  envVarKey: PESAGUARD_API_URL
+              - key: OTEL_SERVICE_NAME
+                value: pesaguard-workflow-scheduler
