@@ -1,0 +1,126 @@
+stages:
+  - quality
+  - test
+  - integration
+  - security
+  - container
+
+default:
+  interruptible: true
+  retry:
+    max: 1
+    when:
+      - runner_system_failure
+      - stuck_or_timeout_failure
+
+variables:
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+  PYTHONDONTWRITEBYTECODE: "1"
+  PYTHONUNBUFFERED: "1"
+  PYTHONPATH: "$CI_PROJECT_DIR"
+  DATABASE_URL: "postgresql://pesaguard:pesaguard@postgres:5432/pesaguard_test"
+  REDIS_URL: "redis://redis:6379/0"
+  JWT_SECRET_KEY: "ci-only-jwt-secret-with-at-least-32-bytes"
+  DARAJA_SHARED_SECRET: "ci-only-daraja-shared-secret"
+  PYTHON_DOTENV_DISABLED: "1"
+
+cache:
+  key:
+    files:
+      - pesaguard_backend_pipeline/requirements-dev.txt
+  paths:
+    - .cache/pip/
+
+.python:
+  image: python:3.12-slim
+  before_script:
+    - python -m pip install --upgrade pip
+    - pip install -r pesaguard_backend_pipeline/requirements-dev.txt
+
+quality:
+  extends: .python
+  stage: quality
+  script:
+    - python -m compileall -q pesaguard_backend_pipeline
+    - ruff check --select E9,F821 .
+
+unit-tests:
+  extends: .python
+  stage: test
+  services:
+    - name: postgres:16-alpine
+      alias: postgres
+    - name: redis:7-alpine
+      alias: redis
+  script:
+    - pytest -v --tb=short --durations=10 --junitxml=reports/junit.xml
+  artifacts:
+    when: always
+    reports:
+      junit: reports/junit.xml
+    expire_in: 14 days
+
+integration-services:
+  extends: .python
+  stage: integration
+  services:
+    - name: postgres:16-alpine
+      alias: postgres
+    - name: redis:7-alpine
+      alias: redis
+    - name: docker.redpanda.com/redpandadata/redpanda:v25.2.2
+      alias: redpanda
+      command:
+        - redpanda
+        - start
+        - --overprovisioned
+        - --smp=1
+        - --memory=1G
+        - --reserve-memory=0M
+        - --node-id=0
+        - --check=false
+        - --kafka-addr=PLAINTEXT://0.0.0.0:9092
+        - --advertise-kafka-addr=PLAINTEXT://redpanda:9092
+  variables:
+    PESAGUARD_RUN_POSTGRES_INTEGRATION: "1"
+    PESAGUARD_POSTGRES_TEST_URL: "postgresql://pesaguard:pesaguard@postgres:5432/pesaguard_test"
+    PESAGUARD_RUN_REDIS_INTEGRATION: "1"
+    PESAGUARD_RUN_KAFKA_INTEGRATION: "1"
+    PESAGUARD_LIVE_KAFKA_BOOTSTRAP: "redpanda:9092"
+  script:
+    - pip install alembic
+    - alembic upgrade head
+    - pytest -q pesaguard_backend_pipeline/tests/test_postgres_concurrency.py
+    - pytest -q pesaguard_backend_pipeline/tests/test_security_event_instrumentation.py -k redis_rate_limit_state_is_shared_across_instances
+    - pytest -q pesaguard_backend_pipeline/tests/test_kafka_lag_live.py
+
+dependency-audit:
+  extends: .python
+  stage: security
+  script:
+    - pip install pip-audit
+    - pip-audit -r pesaguard_backend_pipeline/requirements-dev.txt
+
+python-security:
+  extends: .python
+  stage: security
+  script:
+    - pip install bandit
+    - bandit -r pesaguard_backend_pipeline -ll -ii
+
+docker-build:
+  stage: container
+  image: docker:27-cli
+  services:
+    - name: docker:27-dind
+      alias: docker
+      command: ["--tls=false"]
+  variables:
+    DOCKER_HOST: "tcp://docker:2375"
+    DOCKER_TLS_CERTDIR: ""
+  script:
+    - docker info
+    - docker build --pull --file infra/docker/Dockerfile --tag pesaguard-backend:$CI_COMMIT_SHA .
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH'
