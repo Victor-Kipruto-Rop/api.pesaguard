@@ -391,4 +391,4 @@ volumes:
 # Alertmanager; do not put the value in the YAML file or repository.
 secrets:
   alertmanager_webhook_secret:
-    environment: PESAGUARD_ALERTMANAGER_WEBHOOK_SECRET
+    file: ../../.local-secrets/alertmanager_webhook_secret
