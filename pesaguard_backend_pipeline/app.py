@@ -35,6 +35,7 @@ from shared.daraja.validator import validate_daraja_callback
 from tenant_settings import TenantSettingsStore
 from validators import validate_daraja_payload
 from ingestion import IngestionError, IngestionService
+from daraja_tenant_routing import DarajaTenantResolutionError, resolve_daraja_tenant
 from auth_rbac import AuthRBAC, get_current_user, require_auth
 from transaction_routes import create_transaction_blueprint
 
@@ -227,7 +228,12 @@ def setup_request_context():
         trace_id=trace_id,
         span_id=span_id,
         traceparent=traceparent,
-        tenant_id=request.headers.get("X-Tenant-ID") or os.getenv("TENANT_ID", ""),
+        # A caller-controlled tenant header must never establish webhook ownership.
+        tenant_id=(
+            ""
+            if request.path == "/webhook/mpesa/confirmation"
+            else request.headers.get("X-Tenant-ID") or os.getenv("TENANT_ID", "")
+        ),
     )
     g.request_started = __import__("time").perf_counter()
 
@@ -362,24 +368,25 @@ def mpesa_confirmation():
     """Handles C2B confirmation callbacks from Daraja with strict idempotency and atomicity safeguards."""
     started = time.perf_counter()
     payload = request.get_json(silent=True)
-    tenant_id = os.getenv("TENANT_ID", "").strip()
-
-    if not tenant_id:
-        logger.error("Webhook rejected because TENANT_ID is not configured")
-        return jsonify({"ResultCode": 1, "ResultDesc": "Tenant context is required"}), 400
-
-    if not payload:
-        record_pipeline_event("entered", tenant_id=tenant_id or "default")
-        record_pipeline_event("dead_lettered", tenant_id=tenant_id or "default", duration_ms=(time.perf_counter() - started) * 1000)
-        logger.warning("Empty or invalid JSON payload received")
-        try:
-            event_store.write_dead_letter(None, reason="invalid_json", error_detail="empty_or_invalid_json", tenant_id=tenant_id)
-        except Exception:
-            logger.debug("Failed to persist dead-letter for invalid JSON payload", exc_info=True)
+    if not isinstance(payload, dict) or not payload:
+        record_pipeline_event("entered", tenant_id="unresolved")
+        record_pipeline_event("dead_lettered", tenant_id="unresolved", duration_ms=(time.perf_counter() - started) * 1000)
+        logger.warning("Empty or invalid JSON object received")
         return jsonify({"ResultCode": 1, "ResultDesc": "Invalid payload"}), 400
 
     if not is_payload_within_limit(request):
         return jsonify({"ResultCode": 1, "ResultDesc": "Request body too large"}), 413
+
+    shortcode = payload.get("BusinessShortCode") or payload.get("business_short_code")
+    try:
+        tenant_id = resolve_daraja_tenant(event_store.Session, shortcode)
+    except DarajaTenantResolutionError as error:
+        record_security_event()
+        logger.warning(
+            "Daraja callback rejected because shortcode routing failed",
+            extra={"shortcode": str(shortcode or "")[:32], "routing_error": type(error).__name__},
+        )
+        return jsonify({"ResultCode": 1, "ResultDesc": "Unregistered or ambiguous M-Pesa shortcode"}), 403
 
     try:
         record_pipeline_event("entered", tenant_id=tenant_id)
