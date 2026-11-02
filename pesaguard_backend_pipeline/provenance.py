@@ -347,6 +347,7 @@ class DataProvenance:
         effective_raw["tenant_id"] = quality.tenant_id
         from metrics import record_data_quality
         if quality.status == DataQualityStatus.FAIL:
+            record_data_quality(quality)
             if quarantine_on_failure:
                 quarantine_record(
                     session,
