@@ -25,7 +25,7 @@ The Blueprint provisions billable Render resources: a 1 CPU/2 GB API, a 1 CPU/2 
 
 The API's FastAPI application mounts the Flask dashboard and webhook gateway. Therefore, the Compose-only `dashboard_api` and `webhook_receiver` processes are represented by the single Render API service in this deployment shape; do not deploy duplicate public APIs unless a later scaling/isolation decision requires it.
 
-The Redpanda service uses a 1 CPU/2 GB plan and a 20 GB persistent disk. The API uses 1 CPU/2 GB; each background worker uses 0.5 CPU/512 MB. These are explicit staging starting sizes, not production capacity recommendations. Adjust them after measuring real staging load.
+The Redpanda service uses a 1 CPU/2 GB plan and a 20 GB persistent disk. Its automatic deploy is disabled after initial creation to avoid restarting the stateful broker on every application release; manually deploy it when its Dockerfile or entrypoint changes. The API uses 1 CPU/2 GB; each background worker uses 0.5 CPU/512 MB. These are explicit staging starting sizes, not production capacity recommendations. Adjust them after measuring real staging load.
 
 The following Compose services are deliberately not part of the initial Render application stack: Prometheus, Grafana, Alertmanager, Jaeger, and the OpenTelemetry Collector. Use managed observability (for example, Sentry and a hosted OTLP/Grafana backend) initially. The application already supports optional Sentry and OTLP configuration. Deploying the complete self-managed monitoring stack is a separate, costed operations change.
 
@@ -57,7 +57,7 @@ The following Compose services are deliberately not part of the initial Render a
 4. Connect the GitHub repository to Render Blueprints and select the `staging` branch with Blueprint path `render.yaml`.
 5. Review the resources and pricing before confirming the Blueprint sync. The Blueprint creates a new staging PostgreSQL database, Key Value instance, Redpanda private service/disk, API service, and four workers.
 6. During initial Blueprint creation, provide:
-   - The API URL is automatically populated from Render's `RENDER_EXTERNAL_URL`; no manual API URL is required.
+   - No manual API URL is required; `PESAGUARD_API_URL` is wired from Render's `RENDER_EXTERNAL_URL`.
    - `PESAGUARD_CORS_ALLOWED_ORIGINS`: the comma-separated staging frontend origins. Do not use production origins unless intentionally shared.
    - `DARAJA_CONSUMER_KEY` and `DARAJA_CONSUMER_SECRET`: Safaricom sandbox credentials only.
    - `DARAJA_SHARED_SECRET`: the staging-only callback verification secret used by this deployment.
@@ -100,9 +100,9 @@ Set these GitHub environment variables to the exact Render service IDs shown in 
 
 The Render API key is used only to poll the deployment IDs returned by the deploy hooks. The workflow fails if any hook is missing, any deployment reaches a failed state, or the API does not report `status=ok` and the expected Git commit SHA.
 
-If GitHub Actions billing is unavailable, the local image-publish script can still build and push the container; deploy the `staging` tag manually from each Render service's Manual Deploy page. The automated release workflow remains the preferred route because it deploys one immutable digest and verifies every service.
+If GitHub Actions billing is unavailable, run `.\scripts\deploy-render-staging.ps1` from a clean, pushed `staging` branch. It prompts for the staging-only database URL, signing/encryption keys, Render API key, deploy hooks, and service IDs; builds and pushes the image; applies migrations in a disposable Docker container; deploys the same immutable digest to all five application services; polls their Render deployment states; and checks `/health`. It does not touch production. The shorter `.\scripts\publish-render-image.ps1 -Tag staging` command only builds and pushes the image.
 
-The release workflow's migration step uses the external staging database URL from GitHub Actions. It runs before deploying the application image. The app services themselves use the internal Render database URL. Do not omit `sslmode=require` from the GitHub Actions external URL.
+The release workflow's migration step uses the external staging database URL from GitHub Actions. It runs before deploying the application image. The local PowerShell deployment script performs the same migration step inside a disposable container using the same image digest. The app services themselves use the internal Render database URL. Do not omit `sslmode=require` from the GitHub Actions external URL.
 
 ## Release and verification sequence
 
