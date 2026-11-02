@@ -18,7 +18,7 @@ def _to_decimal(value: Any) -> Optional[Decimal]:
         amount = Decimal(str(value).strip())
     except (InvalidOperation, TypeError, ValueError):
         return None
-    return amount if amount.is_finite() else None
+    return amount if amount.is_finite() and amount > 0 else None
 
 
 def _norm_text(value: Any) -> str:
