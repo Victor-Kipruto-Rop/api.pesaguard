@@ -4,7 +4,7 @@
 version: "1"
 
 previews:
-  generation: off
+  generation: "off"
 
 projects:
   - name: PesaGuard
@@ -120,7 +120,7 @@ projects:
             dockerContext: .
             region: oregon
             plan: 1c-2g
-            autoDeployTrigger: off
+            autoDeployTrigger: "off"
             disk:
               name: pesaguard-staging-redpanda-data
               mountPath: /var/lib/redpanda/data
