@@ -75,6 +75,12 @@ The API exposes liveness at /livez and dependency readiness at /health. In produ
 
 OpenTelemetry tracing setup, collector configuration, Jaeger UI, and production verification are documented in [docs/operations/OPENTELEMETRY.md](docs/operations/OPENTELEMETRY.md).
 
+## Render staging deployment
+
+The Docker-first Render staging stack is defined in [render.yaml](render.yaml). It deploys the API and four background workers from the same immutable GHCR image, with managed PostgreSQL and Key Value plus a private, disk-backed Redpanda broker. It is staging-only and does not modify the existing production service or production data. See [Render deployment operations](docs/operations/RENDER_DEPLOYMENT.md) for the Blueprint sync, secrets, GitHub environment variables, and rollout checks.
+
+The staging release workflow applies migrations, deploys the same scanned image digest to every application service, polls each Render deployment, and verifies dependency readiness at `/health`. Do not sync billable Render resources until pricing and the staging-only data scope are approved.
+
 ## Production release gates
 
 A release must satisfy all of the following:
