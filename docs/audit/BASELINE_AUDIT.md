@@ -119,3 +119,6 @@ The implementation branch has since addressed the baseline DQ and lineage defect
 - Tests and migration have not been executed. Downstream readers, reporting APIs and analytics that consume DQ numeric fields still require compatibility review for nullable values.
 
 The baseline observations above remain a description of `main` `@4a9037f` and are not rewritten as if those fixes were present on the baseline revision.
+
+
+A subsequent implementation review corrected two semantic issues on the remediation branch: unsupported schema versions are now represented as explicit failed DQ consistency decisions before quarantine, and the tenant rule is named `tenant_context_present` rather than claiming to verify a tenant against a global registry. The trusted shortcode-to-provider mapping establishes tenant scope only for that callback route. A system-wide tenant registry validation remains outstanding. Regression tests were added but not executed.
