@@ -106,3 +106,18 @@ This is a starting point, not proof of success. Confirm the repository working d
 ## Production boundary
 
 No production deployment, production database mutation, DNS update, credential rotation, payment movement, settlement, refund, or live Daraja callback test was performed as part of this remediation. Keep the branch isolated and the PR draft until all mandatory blockers are closed with evidence.
+
+
+## Latest verification after handoff commit
+
+The handoff documentation commits moved the PR head to 1054b66ce9c284e0b827e4c59ab4e5c194748f49 and triggered another Actions run. All five workflows have now completed with failure on that head:
+
+| Workflow | Run ID | Result |
+|---|---:|---|
+| PesaGuard CI | 41450613063 | FAILED |
+| Docker Image CI | 41450613146 | FAILED |
+| Security dependency audit | 41450612927 | FAILED |
+| Dependency and Security Scan | 41450613184 | FAILED |
+| Sourcery AI Review | 41450612980 | FAILED |
+
+The connected GitHub interface again did not provide job step summaries or retrievable logs/annotations. This confirms the checks are red, but not why. The repository owner must open the workflow run links in GitHub or use an authenticated local GitHub CLI session to inspect the failed steps. No attempt was made to bypass or disable these gates.
