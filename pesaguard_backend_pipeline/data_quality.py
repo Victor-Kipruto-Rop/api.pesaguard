@@ -50,6 +50,7 @@ class DataQualityResult:
     raw_payload_hash: Optional[str] = None
     profile: Optional[Dict[str, Any]] = None
     lineage_snapshot: Optional[Dict[str, Any]] = None
+    measured_dimensions: frozenset[str] = field(default_factory=frozenset)
 
     @property
     def is_ok(self) -> bool:
@@ -58,8 +59,8 @@ class DataQualityResult:
     @property
     def dimension_status(self) -> Dict[str, str]:
         """Only claim measurement for dimensions with executable rules."""
-        measured = {failure.rule.dimension for failure in self.failures}
-        measured.update({"completeness", "validity", "consistency"})
+        measured = set(self.measured_dimensions)
+        measured.update(failure.rule.dimension for failure in self.failures)
         return {
             dimension: "measured" if dimension in measured else "not_measured"
             for dimension in DQ_DIMENSIONS
@@ -202,17 +203,17 @@ def run_data_quality(
 
     normalized = _normalize_payload(raw)
     rules = [
-        _rule_transaction_id_not_null,
-        _rule_amount_positive,
-        _rule_currency_valid,
-        _rule_provider_valid,
-        _rule_reference_valid,
-        _rule_tenant_context_present,
-        _rule_schema_version_present,
+        (_rule_transaction_id_not_null, "completeness"),
+        (_rule_amount_positive, "validity"),
+        (_rule_currency_valid, "validity"),
+        (_rule_provider_valid, "validity"),
+        (_rule_reference_valid, "consistency"),
+        (_rule_tenant_context_present, "consistency"),
+        (_rule_schema_version_present, "consistency"),
     ]
 
     failures: List[DataQualityFailure] = []
-    for rule_fn in rules:
+    for rule_fn, _dimension in rules:
         passed, failure = rule_fn(raw, normalized)
         if not passed and failure is not None:
             failures.append(failure)
@@ -234,6 +235,7 @@ def run_data_quality(
         raw_payload_hash=raw_payload_hash,
         profile=profile,
         lineage_snapshot=lineage_snapshot,
+        measured_dimensions=frozenset(dimension for _, dimension in rules),
     )
 
 
