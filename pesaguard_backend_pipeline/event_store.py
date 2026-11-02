@@ -480,7 +480,8 @@ class EventStore:
                         if isinstance(original_payload, dict):
                             for tenant_key in ("TenantID", "tenant_id", "tenantId", "Tenant-Id"):
                                 if tenant_key in original_payload:
-                                    provenance_payload[tenant_key] = original_payload[tenant_key]
+                                    evidence_key = "TenantID" if tenant_key == "tenant_id" else tenant_key
+                                    provenance_payload[evidence_key] = original_payload[tenant_key]
                         provenance_payload["tenant_id"] = tenant_id
                         provenance_payload["provider"] = provider
                         provenance_payload["schema_version"] = str(
