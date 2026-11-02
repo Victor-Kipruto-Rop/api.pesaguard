@@ -24,9 +24,31 @@ def dashboard_app(monkeypatch):
         _RevocationBase.metadata.create_all(app_2.primary_engine)
         app_2.app.config.update(TESTING=True)
 
+        from models import PlatformIdentity, TenantRecord
+
         session = app_2.SessionLocal()
         try:
             session.add_all([
+                PlatformIdentity(
+                    id="platform-test",
+                    name="Test Platform",
+                    slug="test-platform",
+                    status="active",
+                ),
+                TenantRecord(
+                    tenant_id="tenant-a",
+                    platform_id="platform-test",
+                    name="Tenant A",
+                    slug="tenant-a",
+                    status="active",
+                ),
+                TenantRecord(
+                    tenant_id="tenant-suspended",
+                    platform_id="platform-test",
+                    name="Suspended Tenant",
+                    slug="tenant-suspended",
+                    status="suspended",
+                ),
                 app_2.UserAccount(
                     id="test-admin",
                     tenant_id="tenant-a",
@@ -565,3 +587,16 @@ def test_dashboard_returns_503_not_429_when_distributed_limiter_is_unavailable(
     assert response.status_code == 503
     assert response.get_json()["error"] == "rate_limiter_unavailable"
     assert response.headers["Retry-After"] == "1"
+
+
+
+def test_provider_registration_requires_active_tenant_registry(dashboard_app, monkeypatch):
+    _, app_module = dashboard_app
+    monkeypatch.setenv("PROVIDER_ENCRYPTION_KEY", "test-provider-encryption-key")
+    service = app_module.provider_management
+
+    with pytest.raises(ValueError, match="active tenant"):
+        service.register("tenant-missing", "Unregistered", credentials={"api_key": "secret"})
+
+    with pytest.raises(ValueError, match="active tenant"):
+        service.register("tenant-suspended", "Suspended", credentials={"api_key": "secret"})
