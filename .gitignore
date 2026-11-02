@@ -26,3 +26,6 @@ pesaguard_backend_pipeline/__meta__.py
 
 # macOS/Linux
 .DS_Store
+
+# Generated local Docker secrets
+.local-secrets/
