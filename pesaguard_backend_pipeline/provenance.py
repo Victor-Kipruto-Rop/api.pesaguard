@@ -235,7 +235,25 @@ def quarantine_record(
     failure_reasons = "; ".join(sorted({f.reason for f in result.failures}))
     if quarantine_reason:
         failure_reasons = f"{quarantine_reason}; {failure_reasons}".strip("; ")
+
+    # Daraja retries of the same rejected callback must not create an unbounded
+    # number of identical quarantine rows. The deterministic primary key also
+    # makes concurrent duplicate quarantine attempts converge safely.
+    quarantine_identity = _sha256_json({
+        "tenant_id": row["tenant_id"],
+        "transaction_id": row["transaction_id"],
+        "payload_sha256": row["raw_hash"],
+        "reason": failure_reasons or "quality_gate_failure",
+    })
+    quarantine_id = f"q_{quarantine_identity[:24]}"
+    existing = session.query(QuarantineRecord).filter(
+        QuarantineRecord.id == quarantine_id
+    ).one_or_none()
+    if existing is not None:
+        return existing
+
     record = QuarantineRecord(
+        id=quarantine_id,
         transaction_id=row["transaction_id"],
         tenant_id=row["tenant_id"],
         provider_id=row["provider_id"],
