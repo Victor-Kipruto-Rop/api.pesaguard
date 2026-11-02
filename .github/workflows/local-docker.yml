@@ -1,0 +1,108 @@
+name: Local Docker Stack
+
+on:
+  push:
+    branches: [main, staging]
+  pull_request:
+    branches: [main, staging]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compose-validation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install project dependencies for local configuration tests
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r pesaguard_backend_pipeline/requirements-dev.txt
+      - name: Generate isolated local-only environment
+        run: |
+          python - <<'PY'
+          from cryptography.fernet import Fernet
+          from secrets import token_urlsafe
+          from pathlib import Path
+          p=Path(".env.example")
+          data=p.read_text()
+          password=token_urlsafe(32)
+          replacements={
+            "POSTGRES_PASSWORD":password,
+            "DATABASE_URL_DOCKER":f"postgresql://pesaguard:{password}@postgres:5432/pesaguard",
+            "JWT_SECRET_KEY":token_urlsafe(48),
+            "PESAGUARD_PAYLOAD_ENCRYPTION_KEY":Fernet.generate_key().decode(),
+            "PESAGUARD_ALERTMANAGER_WEBHOOK_SECRET":token_urlsafe(32),
+          }
+          import re
+          for key,value in replacements.items():
+            data=re.sub(rf"(?m)^{re.escape(key)}=.*$",f"{key}={value}",data)
+          Path(".env").write_text(data)
+          PY
+      - name: Validate Compose configuration without exposing secrets
+        run: python infra/configure.py --env-file .env compose -- -f infra/docker/docker-compose.yml config --quiet
+      - name: Run infrastructure configuration tests
+        run: pytest -q infra/tests/test_configuration.py
+  local-stack-smoke:
+    runs-on: ubuntu-latest
+    needs: compose-validation
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate isolated local-only environment
+        run: |
+          python - <<'PY'
+          from cryptography.fernet import Fernet
+          from secrets import token_urlsafe
+          from pathlib import Path
+          import re
+          data=Path(".env.example").read_text()
+          password=token_urlsafe(32)
+          values={"POSTGRES_PASSWORD":password,"DATABASE_URL_DOCKER":f"postgresql://pesaguard:{password}@postgres:5432/pesaguard","JWT_SECRET_KEY":token_urlsafe(48),"PESAGUARD_PAYLOAD_ENCRYPTION_KEY":Fernet.generate_key().decode(),"PESAGUARD_ALERTMANAGER_WEBHOOK_SECRET":token_urlsafe(32)}
+          for key,value in values.items(): data=re.sub(rf"(?m)^{re.escape(key)}=.*$",f"{key}={value}",data)
+          Path(".env").write_text(data)
+          PY
+      - name: Build and start local services
+        run: docker compose --env-file .env -f infra/docker/docker-compose.yml up -d --build
+      - name: Wait for migrations and required containers
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 60); do
+            docker compose --env-file .env -f infra/docker/docker-compose.yml ps --all
+            migration="$(docker compose --env-file .env -f infra/docker/docker-compose.yml ps --all --format json | jq -r 'select(.Service=="migrate") | .State + ":" + (.ExitCode|tostring)' | tail -1)"
+            if [[ "$migration" == "exited:0" ]]; then break; fi
+            if [[ "$attempt" -eq 60 ]]; then docker compose --env-file .env -f infra/docker/docker-compose.yml logs --tail=100; exit 1; fi
+            sleep 5
+          done
+          for service in postgres redis redpanda webhook_receiver dashboard_api reconciliation_job workflow_scheduler rq_worker communications_worker; do
+            docker compose --env-file .env -f infra/docker/docker-compose.yml ps --all --format json | jq -e --arg s "$service" 'select(.Service==$s and .State=="running" and (.Health=="healthy" or .Health==""))' >/dev/null
+          done
+      - name: Verify API and webhook liveness
+        run: |
+          curl --fail --retry 20 --retry-delay 3 http://127.0.0.1:5001/livez
+          curl --fail --retry 20 --retry-delay 3 http://127.0.0.1:5000/livez
+      - name: Verify core dependency readiness and expected Daraja degradation without sandbox credentials
+        run: |
+          python - <<'PY'
+          import json,urllib.request,urllib.error
+          req=urllib.request.Request("http://127.0.0.1:5001/health")
+          try:
+            with urllib.request.urlopen(req,timeout=15) as response:
+              payload=json.load(response)
+          except urllib.error.HTTPError as exc:
+            payload=json.loads(exc.read())
+          checks=payload["checks"]
+          for name in ("database","redis","kafka"):
+            assert checks[name]["status"]=="ok", (name,checks[name])
+          assert checks["daraja"]["status"]=="degraded", checks["daraja"]
+          print("Core dependencies healthy; Daraja correctly reports credentials_not_configured in CI.")
+          PY
+      - name: Collect service logs on failure
+        if: failure()
+        run: docker compose --env-file .env -f infra/docker/docker-compose.yml logs --no-color --tail=200
+      - name: Stop containers without deleting named volumes
+        if: always()
+        run: docker compose --env-file .env -f infra/docker/docker-compose.yml down
