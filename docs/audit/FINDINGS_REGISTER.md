@@ -7,10 +7,10 @@ Statuses: `OPEN`, `IN_PROGRESS`, `FIXED_UNVERIFIED`, `VERIFIED`, `BLOCKED`, `ACC
 
 | ID | Severity | Finding | Planned phase | Initial status |
 |---|---|---|---:|---|
-| PG-001 | Critical | Shared webhook tenant attribution must come from trusted integration configuration, not a global tenant setting or callback payload. | 1, 3 | IN_PROGRESS |
+| PG-001 | Critical | Shared webhook tenant attribution must come from trusted integration configuration, not a global tenant setting or callback payload. | 1, 3 | FIXED_UNVERIFIED |
 | PG-002 | Critical | Tenant boundaries require systematic enforcement and negative tests across all data and processing surfaces. | 1 | IN_PROGRESS |
 | PG-003 | Critical | Provider callback authentication contract must be accurate, fail closed where required, and persist evidence consistently. | 1, 3 | OPEN |
-| PG-004 | Critical | Money validation must reject non-finite values and avoid binary floating-point conversion. | 2 | FIXED_UNVERIFIED |
+| PG-004 | Critical | Money validation must reject non-finite values and avoid binary floating-point conversion across validation and reconciliation scoring. | 2, 4 | FIXED_UNVERIFIED |
 | PG-005 | Critical | Idempotency and transaction uniqueness must remain correct under concurrent callbacks and retries. | 2 | OPEN |
 | PG-006 | High | Reconciliation fuzzy scores must not be represented as probabilities without calibration and ground-truth evidence. | 4 | OPEN |
 | PG-007 | High | Data-quality dimensions not measured by actual rules must not receive a passing score by default. | 5 | OPEN |
@@ -32,6 +32,8 @@ Statuses: `OPEN`, `IN_PROGRESS`, `FIXED_UNVERIFIED`, `VERIFIED`, `BLOCKED`, `ACC
 |---|---|---|
 | 2026-11-02 | Created isolated implementation branch from baseline main. | Branch `fix/comprehensive-production-readiness` |
 | 2026-11-02 | Hardened DQ amount parsing with finite Decimal validation; added regression tests for NaN, infinities, booleans, malformed and high-precision values. | Commits `8460dab` and `6d37f3f`; tests not yet executed. |
+| 2026-11-02 | Added exact active M-Pesa shortcode-to-tenant resolution from the tenant-scoped `PaymentProvider` registry; missing, disabled, invalid and ambiguous mappings fail closed. Removed caller-supplied `X-Tenant-ID` as webhook observability authority. | Commits `da05270`, `3c4e9d2`, `408a924`, `d3eda1b`, `6af2721`; tests added, not yet executed. |
+| 2026-11-02 | Replaced reconciliation scorer monetary float conversion with finite positive `Decimal` parsing; invalid amounts provide zero amount evidence and explicit review metadata. Score is explicitly marked as a ranking signal, not a probability. | Commits `764f9eeb`, `174c993e`, `27b8ec7`; tests added, not yet executed. |
 
 Do not mark a finding VERIFIED based on code inspection alone. Record the exact automated test, integration environment or independent evidence that proves it.
 
