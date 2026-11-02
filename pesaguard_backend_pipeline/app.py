@@ -379,6 +379,7 @@ def mpesa_confirmation():
 
     shortcode = payload.get("BusinessShortCode") or payload.get("business_short_code")
     try:
+        event_store._ensure_ready()
         tenant_id = resolve_daraja_tenant(event_store.Session, shortcode)
     except DarajaTenantResolutionError as error:
         record_security_event()
