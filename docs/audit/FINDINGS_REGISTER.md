@@ -1,0 +1,36 @@
+# PesaGuard remediation findings register
+
+**Baseline:** `main@4a9037f7ee805f1a6e7413f5728eb2f7f056f984`  
+**Implementation branch:** `fix/comprehensive-production-readiness`
+
+Statuses: `OPEN`, `IN_PROGRESS`, `FIXED_UNVERIFIED`, `VERIFIED`, `BLOCKED`, `ACCEPTED_RISK`.
+
+| ID | Severity | Finding | Planned phase | Initial status |
+|---|---|---|---:|---|
+| PG-001 | Critical | Shared webhook tenant attribution must come from trusted integration configuration, not a global tenant setting or callback payload. | 1, 3 | OPEN |
+| PG-002 | Critical | Tenant boundaries require systematic enforcement and negative tests across all data and processing surfaces. | 1 | OPEN |
+| PG-003 | Critical | Provider callback authentication contract must be accurate, fail closed where required, and persist evidence consistently. | 1, 3 | OPEN |
+| PG-004 | Critical | Money validation must reject non-finite values and avoid binary floating-point conversion. | 2 | IN_PROGRESS |
+| PG-005 | Critical | Idempotency and transaction uniqueness must remain correct under concurrent callbacks and retries. | 2 | OPEN |
+| PG-006 | High | Reconciliation fuzzy scores must not be represented as probabilities without calibration and ground-truth evidence. | 4 | OPEN |
+| PG-007 | High | Data-quality dimensions not measured by actual rules must not receive a passing score by default. | 5 | OPEN |
+| PG-008 | High | Tenant and schema validation must check authoritative registries/contracts, not merely field presence. | 1, 5 | OPEN |
+| PG-009 | High | Provenance and lineage must be connected to the production ingestion path and verified after persistence. | 5 | OPEN |
+| PG-010 | High | Frozen lineage dataclasses contain mutable nested collections and need deep immutability. | 5 | OPEN |
+| PG-011 | High | Application entry points and middleware ownership need a canonical architecture decision. | 6 | OPEN |
+| PG-012 | High | PostgreSQL, Redis, Kafka/Redpanda and worker behavior require real integration evidence. | 7, 8 | OPEN |
+| PG-013 | High | CI must not mask missing test targets or integration checks with conditional no-op steps or continue-on-error. | 8 | OPEN |
+| PG-014 | Medium | Infrastructure image tags, duplicate configuration and documentation paths need consolidation. | 6, 7 | OPEN |
+| PG-015 | Medium | Active product documentation and adapter scope must consistently describe M-Pesa Daraja only. | 6 | OPEN |
+| PG-016 | High | Reconciliation certification requires an approved ground-truth dataset and recorded finance sign-off. | 4, 9 | OPEN |
+| PG-017 | High | Backup restoration, disaster recovery, stress, spike and soak claims need executable evidence. | 8, 9 | OPEN |
+| PG-018 | High | Secrets lifecycle, scanning and rotation procedures require documented ownership and verifiable controls. | 1, 8 | OPEN |
+
+## Change log
+
+| Date | Change | Evidence |
+|---|---|---|
+| 2026-11-02 | Created isolated implementation branch from baseline main. | Branch `fix/comprehensive-production-readiness` |
+| 2026-11-02 | Hardened DQ amount parsing with finite Decimal validation; added regression tests for NaN, infinities, booleans, malformed and high-precision values. | Commits `8460dab` and `6d37f3f`; tests not yet executed. |
+
+Do not mark a finding VERIFIED based on code inspection alone. Record the exact automated test, integration environment or independent evidence that proves it.
