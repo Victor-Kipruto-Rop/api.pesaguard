@@ -17,7 +17,7 @@ Statuses: `OPEN`, `IN_PROGRESS`, `FIXED_UNVERIFIED`, `VERIFIED`, `BLOCKED`, `ACC
 | PG-008 | High | Tenant and schema validation must check authoritative registries/contracts, not merely field presence. | 1, 5 | IN_PROGRESS |
 | PG-009 | High | Provenance and lineage must be connected to the production ingestion path and verified after persistence. | 5 | FIXED_UNVERIFIED |
 | PG-010 | High | Frozen lineage dataclasses contain mutable nested collections and need deep immutability. | 5 | FIXED_UNVERIFIED |
-| PG-011 | High | Application entry points and middleware ownership need a canonical architecture decision. | 6 | OPEN |
+| PG-011 | High | Application entry points and middleware ownership need a canonical architecture decision. | 6 | IN_PROGRESS |
 | PG-012 | High | PostgreSQL, Redis, Kafka/Redpanda and worker behavior require real integration evidence. | 7, 8 | OPEN |
 | PG-013 | High | CI must not mask missing test targets or integration checks with conditional no-op steps or continue-on-error. | 8 | OPEN |
 | PG-014 | Medium | Infrastructure image tags, duplicate configuration and documentation paths need consolidation. | 6, 7 | OPEN |
@@ -41,3 +41,5 @@ Do not mark a finding VERIFIED based on code inspection alone. Record the exact 
 | 2026-11-02 | Added mandatory trusted server-side tenant context to provenance evaluation, reject conflicting payload tenant aliases, and added regression tests. | Commits `482eab2`, `9080938`, `0429119`; tests not yet executed. |
 
 | 2026-11-02 | Changed DQ dimensions without executable rules to `NULL`/`not_measured`, persisted explicit dimension status, added Alembic migration, and narrowed provider DQ allowlist to M-Pesa Daraja only. Added regression coverage. | Commits `b00b13c`, `64e9f50`, `e9c1ca5`, `fc87a0b`, `ca448cb`, `13c621f`, `91f452d`; migration and tests NOT RUN. |
+
+| 2026-11-02 | Identified that the canonical FastAPI container entry point mounted auth and dashboard Flask apps but not the dedicated Daraja webhook gateway. Mounted the gateway under `/webhook`, added an ASGI mount regression test and documented the intended canonical topology. | Commits `89cc326`, `5102879`, `a165f4a`, `fc54045`; tests NOT RUN. |
