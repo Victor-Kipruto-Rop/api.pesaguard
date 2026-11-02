@@ -89,7 +89,7 @@ projects:
             databaseName: pesaguard_staging
             user: pesaguard_staging
             region: oregon
-            plan: basic-1gb
+            plan: 0.5c-1g
             diskSizeGB: 15
             postgresMajorVersion: "16"
             connectionPool: none
@@ -103,6 +103,7 @@ projects:
           - type: keyvalue
             name: pesaguard-staging-redis
             region: oregon
+            plan: 256mb
             ipAllowList: []
             persistenceMode: journal-snapshot
             maxmemoryPolicy: noeviction
@@ -118,8 +119,8 @@ projects:
             dockerfilePath: infra/docker/Dockerfile.redpanda
             dockerContext: .
             region: oregon
-            plan: standard
-            autoDeployTrigger: commit
+            plan: 1c-2g
+            autoDeployTrigger: off
             disk:
               name: pesaguard-staging-redpanda-data
               mountPath: /var/lib/redpanda/data
@@ -143,7 +144,7 @@ projects:
                 fromRegistryCreds:
                   name: pesaguard-ghcr
             region: oregon
-            plan: starter
+            plan: 1c-2g
             healthCheckPath: /livez
             maxShutdownDelaySeconds: 120
             envVars:
@@ -191,7 +192,7 @@ projects:
                 fromRegistryCreds:
                   name: pesaguard-ghcr
             region: oregon
-            plan: starter
+            plan: 0.5c-512mb
             maxShutdownDelaySeconds: 120
             dockerCommand: python pesaguard_backend_pipeline/reconciliation_job.py
             envVars:
@@ -232,7 +233,7 @@ projects:
                 fromRegistryCreds:
                   name: pesaguard-ghcr
             region: oregon
-            plan: starter
+            plan: 0.5c-512mb
             maxShutdownDelaySeconds: 120
             dockerCommand: /bin/sh pesaguard_backend_pipeline/worker_entrypoint.sh
             envVars:
@@ -273,7 +274,7 @@ projects:
                 fromRegistryCreds:
                   name: pesaguard-ghcr
             region: oregon
-            plan: starter
+            plan: 0.5c-512mb
             maxShutdownDelaySeconds: 120
             dockerCommand: python -m pesaguard_backend_pipeline.communications.worker
             envVars:
@@ -314,7 +315,7 @@ projects:
                 fromRegistryCreds:
                   name: pesaguard-ghcr
             region: oregon
-            plan: starter
+            plan: 0.5c-512mb
             maxShutdownDelaySeconds: 120
             dockerCommand: python pesaguard_backend_pipeline/workflow_scheduler.py
             envVars:
