@@ -196,7 +196,7 @@ def run_data_quality(
         _rule_provider_valid,
         _rule_reference_valid,
         _rule_schema_version_present,
-        _rule_tenant_exists,
+        _rule_tenant_context_present,
         _rule_transaction_id_not_null,
     )
 
