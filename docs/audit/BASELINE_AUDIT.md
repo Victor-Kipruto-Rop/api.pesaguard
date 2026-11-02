@@ -25,7 +25,10 @@ This is a source-level inspection using GitHub repository contents. No local che
 - `provenance.py` previously accepted tenant identifiers from payload data and used an `unknown` fallback.
 - The implementation branch now resolves the C2B tenant from an active, tenant-scoped `PaymentProvider` registration matching the callback's `BusinessShortCode`/`business_short_code`. Unknown, inactive, malformed and multiply-owned shortcodes fail closed. The callback route no longer uses process-wide `TENANT_ID` or caller-supplied `X-Tenant-ID` to establish webhook ownership.
 - A regression test suite covers valid ownership, inactive/unknown registrations, generic-provider exclusion, ambiguous ownership and malformed shortcode values. Tests have been added but not executed.
-- `DataProvenance.evaluate/process` now requires trusted tenant context and rejects conflicting payload tenant aliases. It is **still not wired atomically into the durable Daraja ingestion transaction**; that remains open under PG-009.
+- `DataProvenance.evaluate/process` now requires trusted tenant context and rejects conflicting payload tenant aliases.
+- The canonical `IngestionService` enables the provenance gate for M-Pesa envelopes. `EventStore.mark_processed` evaluates the original callback payload with trusted tenant context inside the same database session used for transaction acceptance.
+- A passing event writes its provenance record in the same commit as the transaction, processed/idempotency record, transformation/lineage evidence and outbox intent. A DQ failure commits a quarantine record without a transaction or processed record and returns a distinct `QUARANTINED` result. A provenance exception rolls back the acceptance transaction and returns `ERROR`, allowing the webhook handler to request a retry.
+- Tests were added for accepted atomic persistence, DQ quarantine, provenance failure rollback and tenant spoof rejection. Tests have not been executed; PG-009 is therefore `FIXED_UNVERIFIED`, not verified.
 
 ### PG-004: finite money parsing
 
