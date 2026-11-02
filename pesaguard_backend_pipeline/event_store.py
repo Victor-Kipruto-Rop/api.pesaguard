@@ -124,8 +124,8 @@ class ProcessResult(str, Enum):
     """Outcome of attempting to record a provider transaction.
 
     STORED is a new durable transaction; DUPLICATE is an identical replay;
-    CONFLICT is the same scoped provider identity with conflicting facts and a
-    durable quarantine event; ERROR is a persistence/validation failure.
+    QUARANTINED is a durable data-quality rejection without transaction acceptance;
+    CONFLICT is a replay with conflicting canonical facts; ERROR is a persistence failure.
     Webhook handlers acknowledge durable conflicts to avoid retry storms, while
     authenticated API callers receive a conflict response.
     """
