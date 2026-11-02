@@ -13,10 +13,10 @@ Statuses: `OPEN`, `IN_PROGRESS`, `FIXED_UNVERIFIED`, `VERIFIED`, `BLOCKED`, `ACC
 | PG-004 | Critical | Money validation must reject non-finite values and avoid binary floating-point conversion across validation and reconciliation scoring. | 2, 4 | FIXED_UNVERIFIED |
 | PG-005 | Critical | Idempotency and transaction uniqueness must remain correct under concurrent callbacks and retries. | 2 | OPEN |
 | PG-006 | High | Reconciliation fuzzy scores must not be represented as probabilities without calibration and ground-truth evidence. | 4 | OPEN |
-| PG-007 | High | Data-quality dimensions not measured by actual rules must not receive a passing score by default. | 5 | OPEN |
-| PG-008 | High | Tenant and schema validation must check authoritative registries/contracts, not merely field presence. | 1, 5 | OPEN |
+| PG-007 | High | Data-quality dimensions not measured by actual rules must not receive a passing score by default. | 5 | FIXED_UNVERIFIED |
+| PG-008 | High | Tenant and schema validation must check authoritative registries/contracts, not merely field presence. | 1, 5 | IN_PROGRESS |
 | PG-009 | High | Provenance and lineage must be connected to the production ingestion path and verified after persistence. | 5 | FIXED_UNVERIFIED |
-| PG-010 | High | Frozen lineage dataclasses contain mutable nested collections and need deep immutability. | 5 | OPEN |
+| PG-010 | High | Frozen lineage dataclasses contain mutable nested collections and need deep immutability. | 5 | FIXED_UNVERIFIED |
 | PG-011 | High | Application entry points and middleware ownership need a canonical architecture decision. | 6 | OPEN |
 | PG-012 | High | PostgreSQL, Redis, Kafka/Redpanda and worker behavior require real integration evidence. | 7, 8 | OPEN |
 | PG-013 | High | CI must not mask missing test targets or integration checks with conditional no-op steps or continue-on-error. | 8 | OPEN |
@@ -39,3 +39,5 @@ Statuses: `OPEN`, `IN_PROGRESS`, `FIXED_UNVERIFIED`, `VERIFIED`, `BLOCKED`, `ACC
 Do not mark a finding VERIFIED based on code inspection alone. Record the exact automated test, integration environment or independent evidence that proves it.
 
 | 2026-11-02 | Added mandatory trusted server-side tenant context to provenance evaluation, reject conflicting payload tenant aliases, and added regression tests. | Commits `482eab2`, `9080938`, `0429119`; tests not yet executed. |
+
+| 2026-11-02 | Changed DQ dimensions without executable rules to `NULL`/`not_measured`, persisted explicit dimension status, added Alembic migration, and narrowed provider DQ allowlist to M-Pesa Daraja only. Added regression coverage. | Commits `b00b13c`, `64e9f50`, `e9c1ca5`, `fc87a0b`, `ca448cb`, `13c621f`, `91f452d`; migration and tests NOT RUN. |
