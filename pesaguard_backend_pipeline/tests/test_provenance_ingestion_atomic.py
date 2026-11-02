@@ -114,3 +114,17 @@ def test_callback_tenant_spoofing_fails_before_transaction_acceptance(tmp_path):
     with store.Session() as session:
         assert session.query(Transaction).count() == 0
         assert session.query(ProcessedTransaction).count() == 0
+
+
+def test_retried_quality_failure_reuses_existing_quarantine_record(tmp_path):
+    store = _store(tmp_path)
+    payload = _payload(include_reference=False)
+
+    first = store.mark_processed(payload, tenant_id="tenant-a", provenance_required=True)
+    second = store.mark_processed(payload, tenant_id="tenant-a", provenance_required=True)
+
+    assert first == ProcessResult.QUARANTINED
+    assert second == ProcessResult.QUARANTINED
+    with store.Session() as session:
+        assert session.query(QuarantineRecord).count() == 1
+        assert session.query(Transaction).count() == 0
