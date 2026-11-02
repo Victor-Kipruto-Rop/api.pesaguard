@@ -8,7 +8,7 @@ Do not sync a production Blueprint or point this staging environment at producti
 
 The Blueprint currently uses Render's Oregon region to keep the new services in the same region as the existing PesaGuard Render API and allow private-network communication. Oregon is not Kenya. The staging deployment must not be used for real customer/payment data. Confirm the legally approved production region and data-transfer basis before provisioning production resources.
 
-The Blueprint provisions billable Render resources: a 0.5 CPU/512 MB API, a 1 CPU/2 GB Redpanda broker, four 0.5 CPU/512 MB workers, a 0.5 CPU/1 GB PostgreSQL instance with 15 GB storage, and 256 MB Key Value. Check current pricing and the workspace's plan before syncing it. No resources are created by committing this file. At currently published Render rates, this layout is roughly $98/month before taxes, bandwidth, optional observability, and other add-ons; check the live pricing page before syncing.
+The Blueprint provisions billable Render resources: a Starter API (0.5 CPU/512 MB), a Standard Redpanda broker (1 CPU/2 GB), four Starter workers (0.5 CPU/512 MB each), a Basic-1GB PostgreSQL instance with 15 GB storage, and Starter Key Value (256 MB). The Blueprint uses legacy plan aliases because the current Render JSON Schema still lists those aliases; Render confirms they map to the same current compute sizes and prices. Check current pricing and the workspace's plan before syncing it. No resources are created by committing this file. At currently published Render rates, this layout is roughly $98/month before taxes, bandwidth, optional observability, and other add-ons; check the live pricing page before syncing.
 
 ## What the Blueprint deploys
 
