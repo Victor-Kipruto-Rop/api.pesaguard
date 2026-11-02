@@ -26,6 +26,7 @@ foreach ($entry in $values.PSObject.Properties) {
 $env:DATABASE_URL = ([string]$values.DATABASE_URL_DOCKER) -replace "@postgres:5432/", "@127.0.0.1:5433/"
 $env:REDIS_URL = [string]$values.REDIS_URL
 $env:KAFKA_BOOTSTRAP_SERVERS = "127.0.0.1:19092"
+$env:PESAGUARD_API_URL = "http://127.0.0.1:5001"
 $env:PESAGUARD_ENVIRONMENT = "test"
 $env:PYTHONPATH = $root
 
