@@ -102,28 +102,28 @@ try {
     $services = @(
         @{
             Name = "API"
-            Hook = Get-RequiredSecret -Name "RENDER_STAGING_API_DEPLOY_HOOK" -Prompt "Render staging API deploy hook URL"
-            Id = Get-RequiredTextValue -Name "RENDER_STAGING_API_SERVICE_ID" -Prompt "Render staging API service ID"
+            Hook = (Get-RequiredSecret -Name "RENDER_STAGING_API_DEPLOY_HOOK" -Prompt "Render staging API deploy hook URL")
+            Id = (Get-RequiredTextValue -Name "RENDER_STAGING_API_SERVICE_ID" -Prompt "Render staging API service ID")
         },
         @{
             Name = "Reconciliation worker"
-            Hook = Get-RequiredSecret -Name "RENDER_STAGING_RECONCILIATION_DEPLOY_HOOK" -Prompt "Render staging reconciliation deploy hook URL"
-            Id = Get-RequiredTextValue -Name "RENDER_STAGING_RECONCILIATION_SERVICE_ID" -Prompt "Render staging reconciliation service ID"
+            Hook = (Get-RequiredSecret -Name "RENDER_STAGING_RECONCILIATION_DEPLOY_HOOK" -Prompt "Render staging reconciliation deploy hook URL")
+            Id = (Get-RequiredTextValue -Name "RENDER_STAGING_RECONCILIATION_SERVICE_ID" -Prompt "Render staging reconciliation service ID")
         },
         @{
             Name = "RQ worker"
-            Hook = Get-RequiredSecret -Name "RENDER_STAGING_RQ_DEPLOY_HOOK" -Prompt "Render staging RQ worker deploy hook URL"
-            Id = Get-RequiredTextValue -Name "RENDER_STAGING_RQ_SERVICE_ID" -Prompt "Render staging RQ worker service ID"
+            Hook = (Get-RequiredSecret -Name "RENDER_STAGING_RQ_DEPLOY_HOOK" -Prompt "Render staging RQ worker deploy hook URL")
+            Id = (Get-RequiredTextValue -Name "RENDER_STAGING_RQ_SERVICE_ID" -Prompt "Render staging RQ worker service ID")
         },
         @{
             Name = "Communications worker"
-            Hook = Get-RequiredSecret -Name "RENDER_STAGING_COMMUNICATIONS_DEPLOY_HOOK" -Prompt "Render staging communications deploy hook URL"
-            Id = Get-RequiredTextValue -Name "RENDER_STAGING_COMMUNICATIONS_SERVICE_ID" -Prompt "Render staging communications service ID"
+            Hook = (Get-RequiredSecret -Name "RENDER_STAGING_COMMUNICATIONS_DEPLOY_HOOK" -Prompt "Render staging communications deploy hook URL")
+            Id = (Get-RequiredTextValue -Name "RENDER_STAGING_COMMUNICATIONS_SERVICE_ID" -Prompt "Render staging communications service ID")
         },
         @{
             Name = "Workflow scheduler"
-            Hook = Get-RequiredSecret -Name "RENDER_STAGING_SCHEDULER_DEPLOY_HOOK" -Prompt "Render staging scheduler deploy hook URL"
-            Id = Get-RequiredTextValue -Name "RENDER_STAGING_SCHEDULER_SERVICE_ID" -Prompt "Render staging scheduler service ID"
+            Hook = (Get-RequiredSecret -Name "RENDER_STAGING_SCHEDULER_DEPLOY_HOOK" -Prompt "Render staging scheduler deploy hook URL")
+            Id = (Get-RequiredTextValue -Name "RENDER_STAGING_SCHEDULER_SERVICE_ID" -Prompt "Render staging scheduler service ID")
         }
     )
 
