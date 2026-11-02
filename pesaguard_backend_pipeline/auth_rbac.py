@@ -821,6 +821,21 @@ class AuthRBAC:
         _ensure_revocation_store_ready()
         session = _RevocationSession()
         try:
+            if runtime_environment() in {"production", "staging"}:
+                tenant_state = session.execute(
+                    text(
+                        """
+                        SELECT tenant.status, platform.status
+                        FROM iam_tenants AS tenant
+                        JOIN iam_platforms AS platform
+                          ON platform.id = tenant.platform_id
+                        WHERE tenant.tenant_id = :tenant_id
+                        """
+                    ),
+                    {"tenant_id": tenant_id},
+                ).first()
+                if tenant_state is None or tenant_state[0] != "active" or tenant_state[1] != "active":
+                    return None
             try:
                 from pesaguard_backend_pipeline.models import ApiClientIdentity, ServiceIdentity
             except ImportError:
