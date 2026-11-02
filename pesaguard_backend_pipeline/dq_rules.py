@@ -121,14 +121,14 @@ def _rule_reference_valid(raw: Dict[str, Any], normalized: Optional[Dict[str, An
     )
 
 
-def _rule_tenant_exists(raw: Dict[str, Any], normalized: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[DataQualityFailure]]:
+def _rule_tenant_context_present(raw: Dict[str, Any], normalized: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[DataQualityFailure]]:
     value = _pick_string(raw, "tenant_id", "TenantID", "ClientID", "client_id")
     if value and value.strip():
         return True, None
     return False, DataQualityFailure(
-        rule=DataQualityRule("tenant_exists", "consistency", "Tenant must exist in the system", "tenant exists"),
+        rule=DataQualityRule("tenant_context_present", "consistency", "Trusted tenant context must be supplied by server-side integration routing", "trusted tenant context present"),
         value=value,
-        reason="tenant identifier is missing or empty",
+        reason="trusted tenant context is missing or empty",
     )
 
 
