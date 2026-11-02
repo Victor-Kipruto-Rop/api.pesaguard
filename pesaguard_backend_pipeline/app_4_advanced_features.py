@@ -4725,8 +4725,11 @@ def create_iam_tenant():
         return _api_error("invalid_request", "platform_id, name, and slug are required.", 400)
     session = SessionLocal()
     try:
-        if session.get(PlatformIdentity, platform_id) is None:
+        platform = session.get(PlatformIdentity, platform_id)
+        if platform is None:
             return _api_error("resource_not_found", "Platform not found.", 404)
+        if platform.status != "active":
+            return _api_error("platform_inactive", "Tenants cannot be created under an inactive platform.", 409)
         if session.get(TenantRecord, tenant_id) is not None:
             return _api_error("already_exists", "Tenant already exists.", 409)
         record = TenantRecord(
