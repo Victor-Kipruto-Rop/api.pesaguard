@@ -30,17 +30,8 @@ from data_quality import (
     DataQualityFailure,
     DataQualityRule,
     DataQualityResult,
-    DataQualityRule,
     DataQualityStatus,
     run_data_quality,
-)
-from dq_rules import (
-    _rule_amount_positive,
-    _rule_currency_valid,
-    _rule_provider_valid,
-    _rule_reference_valid,
-    _rule_schema_version_present,
-    _rule_transaction_id_not_null,
 )
 from models import QuarantineRecord, TransactionProvenance
 from schema_evolution import (
