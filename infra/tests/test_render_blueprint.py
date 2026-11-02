@@ -73,7 +73,9 @@ def test_render_blueprint_is_staging_only_and_has_explicit_resource_plans():
     assert databases[0]["databaseName"] == "pesaguard_staging"
     assert databases[0]["plan"] == "0.5c-1g"
     assert "ipAllowList" not in databases[0]
-    assert names["pesaguard-staging-api"]["plan"] == "1c-2g"
+    assert names["pesaguard-staging-api"]["plan"] == "0.5c-512mb"
+    api_env = {item.get("key"): item for item in names["pesaguard-staging-api"]["envVars"]}
+    assert api_env["WEB_CONCURRENCY"]["value"] == "1"
     assert names["pesaguard-staging-redpanda"]["plan"] == "1c-2g"
     assert names["pesaguard-staging-redis"]["plan"] == "256mb"
     assert names["pesaguard-staging-redpanda"]["autoDeployTrigger"] == "off"
