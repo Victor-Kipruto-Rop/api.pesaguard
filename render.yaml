@@ -93,9 +93,9 @@ projects:
             diskSizeGB: 15
             postgresMajorVersion: "16"
             connectionPool: none
-            # External access is required by the current GitHub Actions migration
-            # job. It must use the external URL with sslmode=require and strong
-            # credentials. Lock down external access after migration moves in-network.
+            # External access is required by the GitHub Actions and local PowerShell
+            # staging migration jobs. Use sslmode=require and strong staging-only
+            # credentials. Restrict external access after migrations move in-network.
 
         services:
           # Managed Redis-compatible queue/cache. Empty allowlist means private
