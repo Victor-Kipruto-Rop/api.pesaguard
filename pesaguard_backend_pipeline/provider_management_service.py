@@ -12,7 +12,7 @@ from typing import Any, Callable, Dict, Optional
 from sqlalchemy.orm import Session, sessionmaker
 from cryptography.fernet import Fernet, InvalidToken
 
-from models import PaymentProvider
+from models import PaymentProvider, PlatformIdentity, TenantRecord
 
 
 class ProviderManagementService:
@@ -118,6 +118,16 @@ class ProviderManagementService:
             raise ValueError("Provider name is required")
         session: Session = self.session_factory()
         try:
+            tenant_is_active = session.query(TenantRecord).join(
+                PlatformIdentity,
+                TenantRecord.platform_id == PlatformIdentity.id,
+            ).filter(
+                TenantRecord.tenant_id == str(tenant_id).strip(),
+                TenantRecord.status == "active",
+                PlatformIdentity.status == "active",
+            ).first()
+            if tenant_is_active is None:
+                raise ValueError("An active tenant on an active platform is required to register a payment provider")
             provider = PaymentProvider(
                 id=f"provider_{uuid.uuid4().hex[:12]}",
                 tenant_id=str(tenant_id),
