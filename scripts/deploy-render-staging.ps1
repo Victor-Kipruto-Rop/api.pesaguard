@@ -64,7 +64,11 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "Could not determine the current Git commit."
     }
-    if ((git status --porcelain).Trim()) {
+    $workingTree = git status --porcelain
+    if ($LASTEXITCODE -ne 0) {
+        throw "Could not inspect the Git working tree."
+    }
+    if ($workingTree) {
         throw "The working tree is not clean. Commit or stash changes before deploying."
     }
     if ([string]::IsNullOrWhiteSpace($Revision)) {
