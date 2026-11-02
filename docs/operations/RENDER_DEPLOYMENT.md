@@ -54,7 +54,7 @@ The following Compose services are deliberately not part of the initial Render a
    - Username: the GitHub account that owns the package
    - Personal access token: a GitHub token with `read:packages` access
 3. Do not put the token in the repository, Dockerfile, Blueprint, or GitHub Actions logs.
-4. Connect the GitHub repository to Render Blueprints and select the `staging` branch with Blueprint path `render.yaml`.
+4. Validate the Blueprint with Render CLI (`render blueprints validate render.yaml`) and connect the GitHub repository to Render Blueprints. Select the `staging` branch with Blueprint path `render.yaml`. Validation is static; it does not create resources.
 5. Review the resources and pricing before confirming the Blueprint sync. The Blueprint creates a new staging PostgreSQL database, Key Value instance, Redpanda private service/disk, API service, and four workers.
 6. During initial Blueprint creation, provide:
    - No manual API URL is required; `PESAGUARD_API_URL` is wired from Render's `RENDER_EXTERNAL_URL`.
@@ -117,6 +117,8 @@ The release workflow's migration step uses the external staging database URL fro
 Render's `/livez` check is process liveness only. The release workflow's `/health` request is the dependency-readiness gate. A live container alone is not evidence that Kafka, Redis, PostgreSQL, or Daraja is ready.
 
 ## Optional integrations after the base stack is healthy
+
+The datasource integration is intentionally unset in this Blueprint. The existing `pesaguard-datasource` Render backend tracks `main`, so do not point this staging API at that service. The existing `pesaguard-datasource-staging-frontend` is a static frontend, not a datasource API. Provision a separate staging datasource backend with synthetic registry data before configuring `PESAGUARD_DATASOURCE_BASE_URL`.
 
 Add these only when the provider accounts and staging credentials are ready:
 
