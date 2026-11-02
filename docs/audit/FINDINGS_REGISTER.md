@@ -15,7 +15,7 @@ Statuses: `OPEN`, `IN_PROGRESS`, `FIXED_UNVERIFIED`, `VERIFIED`, `BLOCKED`, `ACC
 | PG-006 | High | Reconciliation fuzzy scores must not be represented as probabilities without calibration and ground-truth evidence. | 4 | OPEN |
 | PG-007 | High | Data-quality dimensions not measured by actual rules must not receive a passing score by default. | 5 | OPEN |
 | PG-008 | High | Tenant and schema validation must check authoritative registries/contracts, not merely field presence. | 1, 5 | OPEN |
-| PG-009 | High | Provenance and lineage must be connected to the production ingestion path and verified after persistence. | 5 | OPEN |
+| PG-009 | High | Provenance and lineage must be connected to the production ingestion path and verified after persistence. | 5 | FIXED_UNVERIFIED |
 | PG-010 | High | Frozen lineage dataclasses contain mutable nested collections and need deep immutability. | 5 | OPEN |
 | PG-011 | High | Application entry points and middleware ownership need a canonical architecture decision. | 6 | OPEN |
 | PG-012 | High | PostgreSQL, Redis, Kafka/Redpanda and worker behavior require real integration evidence. | 7, 8 | OPEN |
@@ -34,6 +34,7 @@ Statuses: `OPEN`, `IN_PROGRESS`, `FIXED_UNVERIFIED`, `VERIFIED`, `BLOCKED`, `ACC
 | 2026-11-02 | Hardened DQ amount parsing with finite Decimal validation; added regression tests for NaN, infinities, booleans, malformed and high-precision values. | Commits `8460dab` and `6d37f3f`; tests not yet executed. |
 | 2026-11-02 | Added exact active M-Pesa shortcode-to-tenant resolution from the tenant-scoped `PaymentProvider` registry; missing, disabled, invalid and ambiguous mappings fail closed. Removed caller-supplied `X-Tenant-ID` as webhook observability authority. | Commits `da05270`, `3c4e9d2`, `408a924`, `d3eda1b`, `6af2721`; tests added, not yet executed. |
 | 2026-11-02 | Replaced reconciliation scorer monetary float conversion with finite positive `Decimal` parsing; invalid amounts provide zero amount evidence and explicit review metadata. Score is explicitly marked as a ranking signal, not a probability. | Commits `764f9eeb`, `174c993e`, `27b8ec7`; tests added, not yet executed. |
+| 2026-11-02 | Integrated M-Pesa provenance/DQ evaluation into the same SQLAlchemy transaction as acceptance. Accepted events persist transaction, processed/idempotency rows, provenance, transformation/lineage and outbox intent together; DQ failures commit quarantine only; provenance exceptions roll back acceptance and request retry. | Commits `6d275151`, `4bc6d274`, `40bcc83`, `3c93127`, `5aeacc4`, `7fa0639`, `cc4c6f6`; regression tests added, not yet executed. |
 
 Do not mark a finding VERIFIED based on code inspection alone. Record the exact automated test, integration environment or independent evidence that proves it.
 
