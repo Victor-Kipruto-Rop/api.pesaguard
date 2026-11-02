@@ -11,7 +11,7 @@ from typing import Optional
 
 from sqlalchemy.orm import sessionmaker
 
-from models import PaymentProvider
+from models import PaymentProvider, TenantRecord
 
 
 class DarajaTenantResolutionError(Exception):
@@ -76,11 +76,26 @@ def resolve_daraja_tenant(
             and normalized in _configured_shortcodes(provider.account_configuration)
             and str(provider.tenant_id or "").strip()
         }
+        # A payment-provider row is not itself proof that the tenant is
+        # provisioned or active. Resolve every candidate through the durable
+        # tenant registry and fail closed for unknown/provisioning/suspended
+        # tenants before assigning callback ownership.
+        if owners:
+            active_tenants = {
+                tenant.tenant_id
+                for tenant in session.query(TenantRecord).filter(
+                    TenantRecord.tenant_id.in_(owners),
+                    TenantRecord.status == "active",
+                ).all()
+            }
+            owners.intersection_update(active_tenants)
     finally:
         session.close()
 
     if not owners:
-        raise UnknownDarajaShortcode("No active M-Pesa integration is registered for this shortcode")
+        raise UnknownDarajaShortcode(
+            "No active M-Pesa integration is registered to an active tenant for this shortcode"
+        )
     if len(owners) != 1:
         raise AmbiguousDarajaShortcode("The M-Pesa shortcode is registered to multiple tenants")
     return next(iter(owners))
