@@ -102,12 +102,12 @@ The Render API key is used only to poll the deployment IDs returned by the deplo
 
 If GitHub Actions billing is unavailable, run `.\scripts\deploy-render-staging.ps1` from a clean, pushed `staging` branch. It prompts for the staging-only database URL, signing/encryption keys, Render API key, deploy hooks, and service IDs; builds and pushes the image; applies migrations in a disposable Docker container; deploys the same immutable digest to all five application services; polls their Render deployment states; and checks `/health`. It does not touch production. The shorter `.\scripts\publish-render-image.ps1 -Tag staging` command only builds and pushes the image.
 
-The release workflow's migration step uses the external staging database URL from GitHub Actions. It runs before deploying the application image. The local PowerShell deployment script performs the same migration step inside a disposable container using the same image digest. The app services themselves use the internal Render database URL. Do not omit `sslmode=require` from the GitHub Actions external URL.
+The release workflow's migration step uses the external staging database URL from GitHub Actions. It runs before deploying the application image. The local PowerShell deployment script performs the same migration step inside a disposable container using the same image digest. The staging branch must be pushed to GitHub before running the local script because Render builds the Redpanda container from that branch. The app services themselves use the internal Render database URL. Do not omit `sslmode=require` from the GitHub Actions external URL.
 
 ## Release and verification sequence
 
 1. CI verifies Python modules, migrations, tests, PostgreSQL concurrency, Redis shared state, and live Kafka lag behavior.
-2. The release job builds the Docker image for Linux/amd64, tags it with the commit SHA and the staging tag, and scans the immutable digest.
+2. The release job builds the Docker image for Linux/amd64, tags it with the commit SHA and the stable `staging` tag, and scans the immutable digest.
 3. The staging job applies Alembic migrations to the staging database.
 4. The same scanned image digest is sent to the five Render application service deploy hooks.
 5. The workflow polls every Render deploy until all five report `live`.
