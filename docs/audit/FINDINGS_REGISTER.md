@@ -7,10 +7,10 @@ Statuses: `OPEN`, `IN_PROGRESS`, `FIXED_UNVERIFIED`, `VERIFIED`, `BLOCKED`, `ACC
 
 | ID | Severity | Finding | Planned phase | Initial status |
 |---|---|---|---:|---|
-| PG-001 | Critical | Shared webhook tenant attribution must come from trusted integration configuration, not a global tenant setting or callback payload. | 1, 3 | OPEN |
-| PG-002 | Critical | Tenant boundaries require systematic enforcement and negative tests across all data and processing surfaces. | 1 | OPEN |
+| PG-001 | Critical | Shared webhook tenant attribution must come from trusted integration configuration, not a global tenant setting or callback payload. | 1, 3 | IN_PROGRESS |
+| PG-002 | Critical | Tenant boundaries require systematic enforcement and negative tests across all data and processing surfaces. | 1 | IN_PROGRESS |
 | PG-003 | Critical | Provider callback authentication contract must be accurate, fail closed where required, and persist evidence consistently. | 1, 3 | OPEN |
-| PG-004 | Critical | Money validation must reject non-finite values and avoid binary floating-point conversion. | 2 | IN_PROGRESS |
+| PG-004 | Critical | Money validation must reject non-finite values and avoid binary floating-point conversion. | 2 | FIXED_UNVERIFIED |
 | PG-005 | Critical | Idempotency and transaction uniqueness must remain correct under concurrent callbacks and retries. | 2 | OPEN |
 | PG-006 | High | Reconciliation fuzzy scores must not be represented as probabilities without calibration and ground-truth evidence. | 4 | OPEN |
 | PG-007 | High | Data-quality dimensions not measured by actual rules must not receive a passing score by default. | 5 | OPEN |
@@ -34,3 +34,5 @@ Statuses: `OPEN`, `IN_PROGRESS`, `FIXED_UNVERIFIED`, `VERIFIED`, `BLOCKED`, `ACC
 | 2026-11-02 | Hardened DQ amount parsing with finite Decimal validation; added regression tests for NaN, infinities, booleans, malformed and high-precision values. | Commits `8460dab` and `6d37f3f`; tests not yet executed. |
 
 Do not mark a finding VERIFIED based on code inspection alone. Record the exact automated test, integration environment or independent evidence that proves it.
+
+| 2026-11-02 | Added mandatory trusted server-side tenant context to provenance evaluation, reject conflicting payload tenant aliases, and added regression tests. | Commits `482eab2`, `9080938`, `0429119`; tests not yet executed. |
