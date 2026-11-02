@@ -29,14 +29,18 @@ class AmbiguousDarajaShortcode(DarajaTenantResolutionError):
 def _configured_shortcodes(account_configuration: object) -> set[str]:
     if not isinstance(account_configuration, dict):
         return set()
-    values = {
+    values = (
         account_configuration.get("shortcode"),
         account_configuration.get("paybill"),
         account_configuration.get("till_number"),
         account_configuration.get("business_short_code"),
         account_configuration.get("BusinessShortCode"),
+    )
+    return {
+        str(value).strip()
+        for value in values
+        if isinstance(value, (str, int)) and not isinstance(value, bool) and str(value).strip()
     }
-    return {str(value).strip() for value in values if value is not None and str(value).strip()}
 
 
 def _is_mpesa_provider(provider: PaymentProvider) -> bool:
