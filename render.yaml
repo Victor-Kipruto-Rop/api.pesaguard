@@ -144,7 +144,7 @@ projects:
                 fromRegistryCreds:
                   name: pesaguard-ghcr
             region: oregon
-            plan: 1c-2g
+            plan: 0.5c-512mb
             healthCheckPath: /livez
             maxShutdownDelaySeconds: 120
             envVars:
@@ -185,6 +185,8 @@ projects:
                 sync: false
               - key: OTEL_SERVICE_NAME
                 value: pesaguard-api
+              - key: WEB_CONCURRENCY
+                value: "1"
 
           - type: worker
             name: pesaguard-staging-reconciliation
