@@ -1,6 +1,6 @@
 """Canonical ASGI routing contract tests."""
 
-from fastapi_app import app
+from pesaguard_backend_pipeline.fastapi_app import app
 
 
 def test_canonical_asgi_app_mounts_daraja_webhook_gateway():
