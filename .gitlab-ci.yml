@@ -1,0 +1,185 @@
+stages:
+  - quality
+  - compose-validation
+  - compose-smoke
+
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "staging"'
+    - if: '$CI_PIPELINE_SOURCE == "web"'
+
+variables:
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+  PYTHONPATH: "$CI_PROJECT_DIR"
+  PYTHONDONTWRITEBYTECODE: "1"
+  PYTHONUNBUFFERED: "1"
+  POSTGRES_DB: "pesaguard_test"
+  POSTGRES_USER: "pesaguard"
+  POSTGRES_PASSWORD: "pesaguard-ci-only"
+  DATABASE_URL: "postgresql://pesaguard:pesaguard-ci-only@postgres:5432/pesaguard_test"
+  REDIS_URL: "redis://redis:6379/0"
+  KAFKA_BOOTSTRAP_SERVERS: "redpanda:9092"
+  JWT_SECRET_KEY: "gitlab-ci-only-jwt-secret-key-at-least-32-bytes"
+  PESAGUARD_ENVIRONMENT: "test"
+  PESAGUARD_HEALTH_REQUIRE_KAFKA: "1"
+  PESAGUARD_HEALTH_REQUIRE_REDIS: "1"
+  DARAJA_SHARED_SECRET: "gitlab-ci-only-daraja-secret"
+
+.python-job:
+  image: python:3.12-slim
+  services:
+    - name: postgres:16-alpine
+      alias: postgres
+    - name: redis:7-alpine
+      alias: redis
+    - name: docker.redpanda.com/redpandadata/redpanda:v25.2.2
+      alias: redpanda
+      command:
+        - redpanda
+        - start
+        - --overprovisioned
+        - --smp=1
+        - --memory=1G
+        - --reserve-memory=0M
+        - --node-id=0
+        - --check=false
+        - --kafka-addr=internal://0.0.0.0:9092
+        - --advertise-kafka-addr=internal://redpanda:9092
+  before_script:
+    - apt-get update && apt-get install -y --no-install-recommends gcc libpq-dev
+    - python -m pip install --upgrade pip
+    - pip install -r pesaguard_backend_pipeline/requirements-dev.txt
+    - |
+      python - <<'PY'
+      import time
+      from sqlalchemy import create_engine, text
+      import redis
+      from kafka import KafkaProducer
+      deadline=time.time()+120
+      while time.time()<deadline:
+          try:
+              with create_engine(__import__("os").environ["DATABASE_URL"]).connect() as c: c.execute(text("SELECT 1"))
+              redis.from_url(__import__("os").environ["REDIS_URL"]).ping()
+              p=KafkaProducer(bootstrap_servers=__import__("os").environ["KAFKA_BOOTSTRAP_SERVERS"],api_version_auto_timeout_ms=5000)
+              p.bootstrap_connected()
+              p.close()
+              break
+          except Exception:
+              time.sleep(3)
+      else:
+          raise SystemExit("PostgreSQL, Redis or Redpanda did not become ready")
+      PY
+
+python-quality:
+  extends: .python-job
+  stage: quality
+  script:
+    - python -m compileall -q pesaguard_backend_pipeline
+    - ruff check --select E9,F821 .
+    - python -m alembic upgrade head
+    - pytest -v --tb=short --durations=10
+
+compose-validation:
+  stage: compose-validation
+  image: docker:27-cli
+  services:
+    - name: docker:27-dind
+      alias: docker
+  variables:
+    DOCKER_HOST: "tcp://docker:2376"
+    DOCKER_TLS_CERTDIR: "/certs"
+    DOCKER_TLS_VERIFY: "1"
+    DOCKER_CERT_PATH: "$DOCKER_TLS_CERTDIR/client"
+  before_script:
+    - apk add --no-cache python3 py3-pip py3-virtualenv
+    - python3 -m venv /tmp/ci-venv
+    - /tmp/ci-venv/bin/pip install python-dotenv pytest
+    - until docker info >/dev/null 2>&1; do sleep 2; done
+  script:
+    - docker version
+    - mkdir -p .local-secrets
+    - printf "ci-only-secret" > .local-secrets/alertmanager_webhook_secret
+    - /tmp/ci-venv/bin/python infra/configure.py --env-file .env.example compose -- -f infra/docker/docker-compose.yml config --quiet
+    - PESAGUARD_COMPOSE_ENV_FILE="$CI_PROJECT_DIR/.env.example" docker compose --env-file .env.example -f infra/docker/docker-compose.full.yml config --quiet
+    - PESAGUARD_COMPOSE_ENV_FILE="$CI_PROJECT_DIR/.env.staging.example" docker compose --env-file .env.staging.example -f infra/docker/docker-compose.staging.yml config --quiet
+    - PESAGUARD_COMPOSE_ENV_FILE="$CI_PROJECT_DIR/.env.example" API_SERVER_NAME=api.example.invalid docker compose --env-file .env.example -f infra/docker/docker-compose.yml -f infra/docker/docker-compose.aws.yml config --quiet
+    - PESAGUARD_COMPOSE_ENV_FILE="$CI_PROJECT_DIR/.env.example" API_SERVER_NAME=api.example.invalid CLOUDFLARE_TUNNEL_TOKEN=ci-only docker compose --env-file .env.example -f infra/docker/docker-compose.yml -f infra/docker/docker-compose.tunnel.yml config --quiet
+    - /tmp/ci-venv/bin/python -m pytest -q infra/tests/test_configuration.py
+
+compose-smoke:
+  stage: compose-smoke
+  image: docker:27-cli
+  services:
+    - name: docker:27-dind
+      alias: docker
+  variables:
+    DOCKER_HOST: "tcp://docker:2376"
+    DOCKER_TLS_CERTDIR: "/certs"
+    DOCKER_TLS_VERIFY: "1"
+    DOCKER_CERT_PATH: "$DOCKER_TLS_CERTDIR/client"
+  before_script:
+    - apk add --no-cache bash curl jq python3 py3-pip py3-virtualenv
+    - python3 -m venv /tmp/ci-venv
+    - /tmp/ci-venv/bin/pip install cryptography
+    - until docker info >/dev/null 2>&1; do sleep 2; done
+    - |
+      /tmp/ci-venv/bin/python - <<'PY'
+      from cryptography.fernet import Fernet
+      from secrets import token_urlsafe
+      from pathlib import Path
+      import re
+      data=Path(".env.example").read_text()
+      password=token_urlsafe(32)
+      values={
+        "POSTGRES_PASSWORD":password,
+        "DATABASE_URL_DOCKER":f"postgresql://pesaguard:{password}@postgres:5432/pesaguard",
+        "JWT_SECRET_KEY":token_urlsafe(48),
+        "PESAGUARD_PAYLOAD_ENCRYPTION_KEY":Fernet.generate_key().decode(),
+        "PESAGUARD_ALERTMANAGER_WEBHOOK_SECRET":token_urlsafe(32),
+      }
+      for key,value in values.items():
+        data=re.sub(rf"(?m)^{re.escape(key)}=.*$",f"{key}={value}",data)
+      Path(".env").write_text(data)
+      Path(".local-secrets").mkdir(exist_ok=True)
+      Path(".local-secrets/alertmanager_webhook_secret").write_text(values["PESAGUARD_ALERTMANAGER_WEBHOOK_SECRET"])
+      PY
+  script:
+    - docker compose --env-file .env -f infra/docker/docker-compose.yml up -d --build
+    - |
+      set -euo pipefail
+      compose=(docker compose --env-file .env -f infra/docker/docker-compose.yml)
+      migration_ok=false
+      for attempt in $(seq 1 60); do
+        migration="$("${compose[@]}" ps --all --format json | jq -r 'select(.Service=="migrate") | .State + ":" + (.ExitCode|tostring)' | tail -1)"
+        if [[ "$migration" == "exited:0" ]]; then migration_ok=true; break; fi
+        if [[ "$attempt" -eq 60 ]]; then "${compose[@]}" logs --tail=100; exit 1; fi
+        sleep 5
+      done
+      test "$migration_ok" = true
+      for service in postgres redis redpanda webhook_receiver dashboard_api reconciliation_job workflow_scheduler rq_worker communications_worker prometheus grafana alertmanager jaeger otel_collector; do
+        "${compose[@]}" ps --all --format json | jq -e --arg s "$service" 'select(.Service==$s and .State=="running" and (.Health=="healthy" or .Health==""))' >/dev/null
+      done
+    - curl --fail --retry 20 --retry-delay 3 http://127.0.0.1:5001/livez
+    - curl --fail --retry 20 --retry-delay 3 http://127.0.0.1:5000/livez
+    - curl --fail --retry 20 --retry-delay 3 http://127.0.0.1:9090/-/healthy
+    - curl --fail --retry 20 --retry-delay 3 http://127.0.0.1:3000/api/health
+    - curl --fail --retry 20 --retry-delay 3 http://127.0.0.1:9093/-/healthy
+    - curl --fail --retry 20 --retry-delay 3 http://127.0.0.1:16686/
+    - curl --fail --retry 20 --retry-delay 3 http://127.0.0.1:8888/metrics
+    - |
+      /tmp/ci-venv/bin/python - <<'PY'
+      import json,urllib.request,urllib.error
+      req=urllib.request.Request("http://127.0.0.1:5001/health")
+      try:
+        with urllib.request.urlopen(req,timeout=15) as response: payload=json.load(response)
+      except urllib.error.HTTPError as exc: payload=json.loads(exc.read())
+      checks=payload["checks"]
+      for name in ("database","redis","kafka"):
+        assert checks[name]["status"]=="ok", (name,checks[name])
+      assert checks["daraja"]["status"]=="degraded", checks["daraja"]
+      print("Core dependencies healthy; Daraja correctly reports credentials_not_configured in CI.")
+      PY
+  after_script:
+    - docker compose --env-file .env -f infra/docker/docker-compose.yml logs --no-color --tail=200 || true
+    - docker compose --env-file .env -f infra/docker/docker-compose.yml down || true

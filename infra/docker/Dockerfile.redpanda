@@ -1,0 +1,8 @@
+# Single-node Redpanda broker for the PesaGuard Render staging project
+# environment. Production should use a separately reviewed broker topology.
+FROM --platform=linux/amd64 docker.redpanda.com/redpandadata/redpanda:v25.2.2
+
+COPY --chmod=0755 infra/docker/redpanda-entrypoint.sh /usr/local/bin/pesaguard-redpanda-entrypoint
+
+EXPOSE 9092
+ENTRYPOINT ["/usr/local/bin/pesaguard-redpanda-entrypoint"]

@@ -62,18 +62,33 @@ python -m compileall -q pesaguard_backend_pipeline
 
 After creating or identifying a local test organization and obtaining a local PesaGuard bearer token with `read:settings`, call `POST /api/v1/organizations/{organization_id}/registry-lookup` with exactly one `registration_number` or `tax_pin`. Do not use production credentials/data. Keep the PR in draft until CI, the datasource smoke test, and a full local request through the backend all pass.
 
-## Local services
+## Local services (Windows Docker Desktop)
 
-Use Docker Compose after setting real local values in .env:
+Create an isolated local environment and start the complete API stack:
 
-```bash
-python infra/configure.py compose -- -f infra/docker/docker-compose.yml config --quiet
-python infra/configure.py compose -- -f infra/docker/docker-compose.yml up -d --build
+```powershell
+.\\scripts\\setup-local-docker.ps1
+# Edit .env and add Safaricom Daraja SANDBOX credentials.
+.\\scripts\\test-local-docker.ps1
+# Strict integration check after adding valid sandbox credentials:
+.\\scripts\\test-local-docker.ps1 -RequireDaraja
 ```
 
-The API exposes liveness at /livez and dependency readiness at /health. In production, PostgreSQL, Redis, Kafka/Redpanda, and configured Daraja credentials are required for a ready instance.
+The default Compose project starts PostgreSQL, Redis, Redpanda, Alembic migrations, the Flask webhook gateway, FastAPI dashboard/API, reconciliation consumer, workflow scheduler, RQ worker, communications worker, Prometheus, Grafana, Alertmanager, OpenTelemetry Collector and Jaeger. It binds published ports to loopback only. Use `docker compose --env-file .env -f infra/docker/docker-compose.yml ps` and `logs` to inspect service state. Stop without deleting data using `docker compose --env-file .env -f infra/docker/docker-compose.yml down`. Never use `down -v` unless you deliberately intend to delete all local databases and broker data.
+
+The root `.gitlab-ci.yml` defines the GitLab test, Compose validation and full Docker smoke-test pipeline. Import or mirror this repository into GitLab and enable a Docker-in-Docker-capable runner to execute it. See [Local Docker testing](docs/operations/LOCAL_DOCKER_TESTING.md) for the complete service list, commands, integration boundaries and pass criteria.
+
+The Docker container health checks are process-liveness checks. The API's `/health` endpoint separately reports PostgreSQL, Redis, Kafka/Redpanda and Daraja dependency readiness. CI uses synthetic local secrets and expects Daraja to report `degraded` because it has no Safaricom credentials. A real local end-to-end Daraja test requires your own sandbox consumer key and secret. No production credentials or real payments should be used.
+
+The KRA/BRS registry path is separate: the API repository currently supports a read-only lookup against imported records in the PesaGuard datasource service. It does not directly call KRA or validate a PIN against KRA. Run the separate `pesaguard-datasource` repository locally and configure `PESAGUARD_DATASOURCE_BASE_URL=http://host.docker.internal:8000` plus its local API key in this repository's ignored `.env` if you want to test that registry lookup. Do not describe that as a live KRA integration.
 
 OpenTelemetry tracing setup, collector configuration, Jaeger UI, and production verification are documented in [docs/operations/OPENTELEMETRY.md](docs/operations/OPENTELEMETRY.md).
+
+## Render staging deployment
+
+The Docker-first Render staging stack is defined in [render.yaml](render.yaml). It deploys the API and four background workers from the same immutable GHCR image, with managed PostgreSQL and Key Value plus a private, disk-backed Redpanda broker. It is staging-only and does not modify the existing production service or production data. See [Render deployment operations](docs/operations/RENDER_DEPLOYMENT.md) for the Blueprint sync, secrets, GitHub environment variables, and rollout checks.
+
+The staging release workflow applies migrations, deploys the same scanned image digest to every application service, polls each Render deployment, and verifies dependency readiness at `/health`. Do not sync billable Render resources until pricing and the staging-only data scope are approved.
 
 ## Production release gates
 

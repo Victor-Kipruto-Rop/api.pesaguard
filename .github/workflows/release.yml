@@ -49,7 +49,6 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r pesaguard_backend_pipeline/requirements-dev.txt
-          pip install alembic
       - name: Compile Python modules
         run: python -m compileall -q pesaguard_backend_pipeline
       - name: Check fatal lint errors and undefined names
@@ -59,7 +58,7 @@ jobs:
           DATABASE_URL: postgresql://pesaguard:pesaguard@localhost:5432/pesaguard_ci
           PYTHONPATH: .
           JWT_SECRET_KEY: ci-jwt-secret-key-with-at-least-32-bytes
-        run: alembic upgrade head
+        run: python -m alembic upgrade head
       - name: Run tests
         env:
           DATABASE_URL: postgresql://pesaguard:pesaguard@localhost:5432/pesaguard_ci
@@ -97,9 +96,10 @@ jobs:
           context: .
           file: infra/docker/Dockerfile
           push: true
+          platforms: linux/amd64
           tags: |
             ${{ steps.image.outputs.image }}:${{ github.sha }}
-            ${{ steps.image.outputs.image }}:${{ github.ref_name }}
+            ${{ steps.image.outputs.image }}:staging
           build-args: |
             PESAGUARD_BUILD_REVISION=${{ github.sha }}
           labels: |
@@ -121,33 +121,64 @@ jobs:
           sarif_file: trivy-results.sarif
 
   staging:
-    name: Deploy staging and smoke test
+    name: Deploy the immutable image to the complete staging stack
     if: >-
       (github.event_name == 'push' && (github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main')) ||
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+      (github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main'))
     needs: publish
     runs-on: ubuntu-latest
     environment: staging
     steps:
-      - name: Check staging deployment and migration secrets
+      - name: Check staging deployment, migration, and Render API configuration
         env:
           DATABASE_URL: ${{ secrets.STAGING_DATABASE_URL }}
           JWT_SECRET_KEY: ${{ secrets.STAGING_JWT_SECRET_KEY }}
           PROVIDER_ENCRYPTION_KEY: ${{ secrets.PROVIDER_ENCRYPTION_KEY }}
           PESAGUARD_PAYLOAD_ENCRYPTION_KEY: ${{ secrets.PESAGUARD_PAYLOAD_ENCRYPTION_KEY }}
-          DEPLOY_HOOK_URL: ${{ secrets.RENDER_STAGING_DEPLOY_HOOK }}
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          API_DEPLOY_HOOK: ${{ secrets.RENDER_STAGING_API_DEPLOY_HOOK }}
+          RECONCILIATION_DEPLOY_HOOK: ${{ secrets.RENDER_STAGING_RECONCILIATION_DEPLOY_HOOK }}
+          RQ_DEPLOY_HOOK: ${{ secrets.RENDER_STAGING_RQ_DEPLOY_HOOK }}
+          COMMUNICATIONS_DEPLOY_HOOK: ${{ secrets.RENDER_STAGING_COMMUNICATIONS_DEPLOY_HOOK }}
+          SCHEDULER_DEPLOY_HOOK: ${{ secrets.RENDER_STAGING_SCHEDULER_DEPLOY_HOOK }}
           HEALTH_URL: ${{ secrets.STAGING_HEALTH_URL }}
+          API_SERVICE_ID: ${{ vars.RENDER_STAGING_API_SERVICE_ID }}
+          RECONCILIATION_SERVICE_ID: ${{ vars.RENDER_STAGING_RECONCILIATION_SERVICE_ID }}
+          RQ_SERVICE_ID: ${{ vars.RENDER_STAGING_RQ_SERVICE_ID }}
+          COMMUNICATIONS_SERVICE_ID: ${{ vars.RENDER_STAGING_COMMUNICATIONS_SERVICE_ID }}
+          SCHEDULER_SERVICE_ID: ${{ vars.RENDER_STAGING_SCHEDULER_SERVICE_ID }}
         shell: bash
         run: |
+          set -euo pipefail
           missing=0
           for name in DATABASE_URL JWT_SECRET_KEY PROVIDER_ENCRYPTION_KEY \
-            PESAGUARD_PAYLOAD_ENCRYPTION_KEY DEPLOY_HOOK_URL HEALTH_URL; do
+            PESAGUARD_PAYLOAD_ENCRYPTION_KEY RENDER_API_KEY API_DEPLOY_HOOK \
+            RECONCILIATION_DEPLOY_HOOK RQ_DEPLOY_HOOK COMMUNICATIONS_DEPLOY_HOOK \
+            SCHEDULER_DEPLOY_HOOK HEALTH_URL API_SERVICE_ID \
+            RECONCILIATION_SERVICE_ID RQ_SERVICE_ID COMMUNICATIONS_SERVICE_ID \
+            SCHEDULER_SERVICE_ID; do
             if [[ -z "${!name}" ]]; then
               echo "::error title=Missing staging configuration::$name is required in the staging GitHub environment"
               missing=1
             fi
           done
-          exit "$missing"
+          if [[ "$missing" -ne 0 ]]; then exit "$missing"; fi
+          if [[ "$DATABASE_URL" != *"/pesaguard_staging"* ]]; then
+            echo "::error title=Unsafe staging database::STAGING_DATABASE_URL must target the pesaguard_staging database"
+            exit 1
+          fi
+          if [[ "$DATABASE_URL" != *"sslmode=require"* ]]; then
+            echo "::error title=Unsafe staging database::STAGING_DATABASE_URL must require TLS with sslmode=require"
+            exit 1
+          fi
+          if [[ "$PROVIDER_ENCRYPTION_KEY" != "$PESAGUARD_PAYLOAD_ENCRYPTION_KEY" ]]; then
+            echo "::error title=Encryption key mismatch::PROVIDER_ENCRYPTION_KEY and PESAGUARD_PAYLOAD_ENCRYPTION_KEY must match"
+            exit 1
+          fi
+          if [[ "$HEALTH_URL" != https://*staging*"/health" ]]; then
+            echo "::error title=Unsafe staging health URL::STAGING_HEALTH_URL must be an HTTPS staging /health endpoint"
+            exit 1
+          fi
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
@@ -158,7 +189,6 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r pesaguard_backend_pipeline/requirements.txt
-          pip install alembic
       - name: Apply reviewed Alembic migrations to staging
         env:
           DATABASE_URL: ${{ secrets.STAGING_DATABASE_URL }}
@@ -167,19 +197,90 @@ jobs:
           PESAGUARD_PAYLOAD_ENCRYPTION_KEY: ${{ secrets.PESAGUARD_PAYLOAD_ENCRYPTION_KEY }}
           PESAGUARD_ENVIRONMENT: staging
           PYTHONPATH: .
-        run: alembic upgrade head
-      - name: Deploy the scanned image digest to staging
+        run: python -m alembic upgrade head
+      - name: Deploy the same scanned image digest to all staging application services
+        id: deploy
         env:
-          DEPLOY_HOOK_URL: ${{ secrets.RENDER_STAGING_DEPLOY_HOOK }}
           IMAGE_REF: ${{ needs.publish.outputs.image }}@${{ needs.publish.outputs.digest }}
+          API_DEPLOY_HOOK: ${{ secrets.RENDER_STAGING_API_DEPLOY_HOOK }}
+          RECONCILIATION_DEPLOY_HOOK: ${{ secrets.RENDER_STAGING_RECONCILIATION_DEPLOY_HOOK }}
+          RQ_DEPLOY_HOOK: ${{ secrets.RENDER_STAGING_RQ_DEPLOY_HOOK }}
+          COMMUNICATIONS_DEPLOY_HOOK: ${{ secrets.RENDER_STAGING_COMMUNICATIONS_DEPLOY_HOOK }}
+          SCHEDULER_DEPLOY_HOOK: ${{ secrets.RENDER_STAGING_SCHEDULER_DEPLOY_HOOK }}
+        shell: bash
         run: |
-          test -n "$DEPLOY_HOOK_URL" || { echo "RENDER_STAGING_DEPLOY_HOOK is required"; exit 1; }
-          response="$(curl --fail --silent --show-error --connect-timeout 10 --max-time 30 \
-            --get --data-urlencode "imgURL=$IMAGE_REF" "$DEPLOY_HOOK_URL")"
-          deploy_id="$(jq -r '.deploy.id // empty' <<< "$response")"
-          test -n "$deploy_id" || { echo "Render did not return a staging deployment ID"; exit 1; }
-          echo "Started staging deployment $deploy_id for the scanned image digest"
-      - name: Wait for staging readiness at this revision
+          set -euo pipefail
+          deploy_one() {
+            local name="$1"
+            local hook="$2"
+            local response
+            local deploy_id
+            response="$(curl --fail --silent --show-error --connect-timeout 10 --max-time 30 \
+              --get --data-urlencode "imgURL=$IMAGE_REF" "$hook")"
+            deploy_id="$(jq -r '.deploy.id // empty' <<< "$response")"
+            if [[ -z "$deploy_id" ]]; then
+              echo "::error title=Render deploy not started::$name hook returned no deployment ID: $response"
+              exit 1
+            fi
+            echo "${name}_deploy_id=$deploy_id" >> "$GITHUB_OUTPUT"
+            echo "Started $name deployment: $deploy_id"
+          }
+          deploy_one api "$API_DEPLOY_HOOK"
+          deploy_one reconciliation "$RECONCILIATION_DEPLOY_HOOK"
+          deploy_one rq "$RQ_DEPLOY_HOOK"
+          deploy_one communications "$COMMUNICATIONS_DEPLOY_HOOK"
+          deploy_one scheduler "$SCHEDULER_DEPLOY_HOOK"
+      - name: Wait for every Render service deployment to become live
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          API_SERVICE_ID: ${{ vars.RENDER_STAGING_API_SERVICE_ID }}
+          RECONCILIATION_SERVICE_ID: ${{ vars.RENDER_STAGING_RECONCILIATION_SERVICE_ID }}
+          RQ_SERVICE_ID: ${{ vars.RENDER_STAGING_RQ_SERVICE_ID }}
+          COMMUNICATIONS_SERVICE_ID: ${{ vars.RENDER_STAGING_COMMUNICATIONS_SERVICE_ID }}
+          SCHEDULER_SERVICE_ID: ${{ vars.RENDER_STAGING_SCHEDULER_SERVICE_ID }}
+          API_DEPLOY_ID: ${{ steps.deploy.outputs.api_deploy_id }}
+          RECONCILIATION_DEPLOY_ID: ${{ steps.deploy.outputs.reconciliation_deploy_id }}
+          RQ_DEPLOY_ID: ${{ steps.deploy.outputs.rq_deploy_id }}
+          COMMUNICATIONS_DEPLOY_ID: ${{ steps.deploy.outputs.communications_deploy_id }}
+          SCHEDULER_DEPLOY_ID: ${{ steps.deploy.outputs.scheduler_deploy_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          wait_for_deploy() {
+            local name="$1"
+            local service_id="$2"
+            local deploy_id="$3"
+            local status="unknown"
+            for attempt in $(seq 1 90); do
+              response="$(curl --fail --silent --show-error --connect-timeout 10 --max-time 20 \
+                -H "Authorization: Bearer $RENDER_API_KEY" \
+                -H "Accept: application/json" \
+                "https://api.render.com/v1/services/$service_id/deploys/$deploy_id")"
+              status="$(jq -r '.status // "unknown"' <<< "$response")"
+              case "$status" in
+                live)
+                  echo "$name is live ($deploy_id)"
+                  return 0
+                  ;;
+                build_failed|update_failed|pre_deploy_failed|canceled|deactivated)
+                  echo "::error title=Render deployment failed::$name deployment $deploy_id ended with status $status"
+                  return 1
+                  ;;
+                *)
+                  echo "$name deployment status: $status (attempt $attempt/90)"
+                  sleep 10
+                  ;;
+              esac
+            done
+            echo "::error title=Render deployment timeout::$name deployment $deploy_id did not become live; last status: $status"
+            return 1
+          }
+          wait_for_deploy api "$API_SERVICE_ID" "$API_DEPLOY_ID"
+          wait_for_deploy reconciliation "$RECONCILIATION_SERVICE_ID" "$RECONCILIATION_DEPLOY_ID"
+          wait_for_deploy rq "$RQ_SERVICE_ID" "$RQ_DEPLOY_ID"
+          wait_for_deploy communications "$COMMUNICATIONS_SERVICE_ID" "$COMMUNICATIONS_DEPLOY_ID"
+          wait_for_deploy scheduler "$SCHEDULER_SERVICE_ID" "$SCHEDULER_DEPLOY_ID"
+      - name: Wait for API dependency readiness at this revision
         env:
           HEALTH_URL: ${{ secrets.STAGING_HEALTH_URL }}
           EXPECTED_REVISION: ${{ github.sha }}
@@ -188,16 +289,16 @@ jobs:
           for attempt in $(seq 1 30); do
             if response="$(curl --fail --silent --show-error --connect-timeout 5 --max-time 10 "$HEALTH_URL" 2>&1)"; then
               if python -c 'import json,os,sys; payload=json.load(sys.stdin); sys.exit(0 if payload.get("status") == "ok" and payload.get("release") == os.environ["EXPECTED_REVISION"] else 1)' <<< "$response"; then
-                echo "Staging is ready at revision $EXPECTED_REVISION"
+                echo "Staging API is ready at revision $EXPECTED_REVISION"
                 exit 0
               fi
-              echo "Staging is responding but has not reported the expected healthy revision"
+              echo "Staging API is responding but has not reported healthy dependencies and the expected revision"
             else
-              echo "Staging health request failed"
+              echo "Staging API readiness request failed"
             fi
             sleep 10
           done
-          echo "Staging did not become healthy"; exit 1
+          echo "Staging API did not become healthy"; exit 1
 
   production:
     name: Promote the staging-verified image to production
