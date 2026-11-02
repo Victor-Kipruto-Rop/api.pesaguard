@@ -2,7 +2,7 @@ import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from models import PaymentProvider
+from models import PaymentProvider, TenantRecord
 from daraja_tenant_routing import (
     AmbiguousDarajaShortcode,
     UnknownDarajaShortcode,
@@ -13,13 +13,32 @@ from daraja_tenant_routing import (
 @pytest.fixture
 def session_factory():
     engine = create_engine("sqlite://")
+    TenantRecord.__table__.create(engine)
     PaymentProvider.__table__.create(engine)
     yield sessionmaker(bind=engine)
     engine.dispose()
 
 
-def _provider(session_factory, tenant, shortcode, *, name="M-Pesa", provider_type="payment", status="active"):
+def _provider(
+    session_factory,
+    tenant,
+    shortcode,
+    *,
+    name="M-Pesa",
+    provider_type="payment",
+    status="active",
+    tenant_status="active",
+    register_tenant=True,
+):
     with session_factory() as session:
+        if register_tenant and session.get(TenantRecord, tenant) is None:
+            session.add(TenantRecord(
+                tenant_id=tenant,
+                platform_id="platform-main",
+                name=tenant,
+                slug=tenant,
+                status=tenant_status,
+            ))
         session.add(PaymentProvider(
             id=f"provider-{tenant}-{shortcode}",
             tenant_id=tenant,
@@ -72,3 +91,16 @@ def test_malformed_account_configuration_does_not_crash_or_claim_shortcode(sessi
     _provider(session_factory, "tenant-a", ["600001"])
     with pytest.raises(UnknownDarajaShortcode):
         resolve_daraja_tenant(session_factory, "600001")
+
+
+
+def test_shortcode_rejects_unknown_tenant_registry_entry(session_factory):
+    _provider(session_factory, "tenant-unknown", "600002", register_tenant=False)
+    with pytest.raises(UnknownDarajaShortcode):
+        resolve_daraja_tenant(session_factory, "600002")
+
+
+def test_shortcode_rejects_suspended_or_unprovisioned_tenant(session_factory):
+    _provider(session_factory, "tenant-suspended", "600003", tenant_status="suspended")
+    with pytest.raises(UnknownDarajaShortcode):
+        resolve_daraja_tenant(session_factory, "600003")
