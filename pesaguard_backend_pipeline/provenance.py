@@ -331,7 +331,7 @@ class DataProvenance:
                 "provider_id": quality.provider_id,
                 "quality": quality.to_dict(),
             }
-        schema_compat = assess_schema_compatibility(raw, self.schema_version)
+        schema_compat = assess_schema_compatibility(effective_raw, self.schema_version)
         if schema_compat == "incompatible":
             quarantine_record(
                 session,
