@@ -130,6 +130,14 @@ Add these only when the provider accounts and staging credentials are ready:
 
 Never expose these secrets through frontend/Vite variables. Use separate staging and production credentials.
 
+## Rollback
+
+For an application rollback, select the last known-good GHCR image digest and deploy that exact digest to all five application services using their staging deploy hooks. Do not roll back only the API while leaving workers on a different release unless the release is explicitly backward-compatible. Re-run the /health check and a small reconciliation smoke test after rollback.
+
+Database migrations are not automatically reversed by an application rollback. Require backward-compatible expand/contract migrations, retain a pre-migration backup, and restore a database snapshot only after confirming the impact on staging data. Do not run destructive downgrade or restore commands against production as part of this staging procedure.
+
+The Redpanda disk is persistent and single-instance. Do not delete or replace it as part of an application rollback.
+
 ## Production is a separate change
 
 This Blueprint intentionally does not define production resources or attach to the existing production API. Before creating a production Blueprint:
