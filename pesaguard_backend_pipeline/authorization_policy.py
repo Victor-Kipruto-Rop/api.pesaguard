@@ -365,6 +365,7 @@ ENDPOINT_PERMISSIONS: Dict[str, str] = {
     "POST /api/v1/iam/service-identities": "manage:users",
     "POST /api/v1/iam/service-identities/<identity_id>/rotate-secret": "manage:users",
     "POST /api/v1/iam/tenants": "manage:all_tenants",
+    "PATCH /api/v1/iam/tenants/<tenant_id>": "manage:all_tenants",
     "POST /api/v1/imports": "write:transactions",
     "POST /api/v1/operations/dead-letters/<dead_letter_id>/replay": "resolve:discrepancies",
     "POST /api/v1/organizations": "manage:organizations",
