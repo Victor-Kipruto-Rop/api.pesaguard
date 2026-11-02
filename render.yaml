@@ -10,11 +10,6 @@ projects:
   - name: PesaGuard
     environments:
       - name: staging
-        networking:
-          isolation: enabled
-        permissions:
-          protection: enabled
-
         envVarGroups:
           - name: pesaguard-staging-runtime
             envVars:
