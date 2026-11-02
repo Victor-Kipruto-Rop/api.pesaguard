@@ -55,6 +55,8 @@ def test_render_blueprint_is_staging_only_and_has_explicit_resource_plans():
 
     redpanda = names["pesaguard-staging-redpanda"]
     assert redpanda["type"] == "pserv"
+    redpanda_env = {item.get("key"): item for item in redpanda["envVars"]}
+    assert redpanda_env["KAFKA_ADVERTISED_HOST"]["fromService"]["property"] == "host"
     assert redpanda["disk"]["mountPath"] == "/var/lib/redpanda/data"
     assert redpanda["disk"]["sizeGB"] >= 20
     assert redpanda["branch"] == "staging"
