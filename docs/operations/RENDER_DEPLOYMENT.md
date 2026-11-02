@@ -143,3 +143,9 @@ This Blueprint intentionally does not define production resources or attach to t
 - Obtain explicit approval for any billable resources and production deployment.
 
 Do not merge this deployment change into `main` until the existing Render production service's automatic deployment behavior has been reviewed. The current production service must remain protected during staging validation.
+
+## Existing production service protection
+
+The existing Render service `api.pesaguard.victorkipruto.com` (service ID `srv-danb7bbtqb8s73ba9bcg`) was inspected on 2026-11-02. It currently tracks the `main` branch with automatic deploys enabled and uses the Free plan. Its HTTP health-check path is not configured. This implementation does not modify that service.
+
+**Do not merge this pull request into `main` until the staging stack has been validated and the production auto-deploy behavior has been deliberately reviewed.** A merge to `main` will trigger the existing production service's automatic deploy. The new Render Blueprint is staging-only and must be synced from the `staging` branch.
