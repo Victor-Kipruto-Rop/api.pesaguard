@@ -8,7 +8,7 @@ Do not sync a production Blueprint or point this staging environment at producti
 
 The Blueprint currently uses Render's Oregon region to keep the new services in the same region as the existing PesaGuard Render API and allow private-network communication. Oregon is not Kenya. The staging deployment must not be used for real customer/payment data. Confirm the legally approved production region and data-transfer basis before provisioning production resources.
 
-The Blueprint provisions billable Render resources. Check current pricing and the workspace's plan before syncing it. No resources are created by committing this file.
+The Blueprint provisions billable Render resources: a 1 CPU/2 GB API, a 1 CPU/2 GB Redpanda broker, four 0.5 CPU/512 MB workers, a 0.5 CPU/1 GB PostgreSQL instance with 15 GB storage, and 256 MB Key Value. Check current pricing and the workspace's plan before syncing it. No resources are created by committing this file.
 
 ## What the Blueprint deploys
 
@@ -25,6 +25,8 @@ The Blueprint provisions billable Render resources. Check current pricing and th
 
 The API's FastAPI application mounts the Flask dashboard and webhook gateway. Therefore, the Compose-only `dashboard_api` and `webhook_receiver` processes are represented by the single Render API service in this deployment shape; do not deploy duplicate public APIs unless a later scaling/isolation decision requires it.
 
+The Redpanda service uses a 1 CPU/2 GB plan and a 20 GB persistent disk. The API uses 1 CPU/2 GB; each background worker uses 0.5 CPU/512 MB. These are explicit staging starting sizes, not production capacity recommendations. Adjust them after measuring real staging load.
+
 The following Compose services are deliberately not part of the initial Render application stack: Prometheus, Grafana, Alertmanager, Jaeger, and the OpenTelemetry Collector. Use managed observability (for example, Sentry and a hosted OTLP/Grafana backend) initially. The application already supports optional Sentry and OTLP configuration. Deploying the complete self-managed monitoring stack is a separate, costed operations change.
 
 ## Network design
@@ -39,22 +41,29 @@ The following Compose services are deliberately not part of the initial Render a
 
 ## One-time Render setup
 
-1. In Render Workspace Settings, add a Container Registry Credential:
+1. Build and publish the staging image before the first Blueprint sync. If GitHub Actions billing prevents the image workflow from running, use the local Windows script from the repository root:
+
+   ```powershell
+   .\scripts\publish-render-image.ps1 -Tag staging
+   ```
+
+   It builds for `linux/amd64`, prompts for a GitHub Container Registry token with `write:packages`, and pushes both the `staging` and commit-SHA tags. It does not write the token to the repository. The GHCR package must exist before Render can pull the initial image.
+2. In Render Workspace Settings, add a Container Registry Credential:
    - Name: `pesaguard-ghcr`
    - Registry: GitHub Container Registry (`ghcr.io`)
    - Username: the GitHub account that owns the package
    - Personal access token: a GitHub token with `read:packages` access
-2. Do not put the token in the repository, Dockerfile, Blueprint, or GitHub Actions logs.
-3. Connect the GitHub repository to Render Blueprints and select the `staging` branch with Blueprint path `render.yaml`.
-4. Review the resources and pricing before confirming the Blueprint sync. The Blueprint creates a new staging PostgreSQL database, Key Value instance, Redpanda private service/disk, API service, and four workers.
-5. During initial Blueprint creation, provide:
+3. Do not put the token in the repository, Dockerfile, Blueprint, or GitHub Actions logs.
+4. Connect the GitHub repository to Render Blueprints and select the `staging` branch with Blueprint path `render.yaml`.
+5. Review the resources and pricing before confirming the Blueprint sync. The Blueprint creates a new staging PostgreSQL database, Key Value instance, Redpanda private service/disk, API service, and four workers.
+6. During initial Blueprint creation, provide:
    - `PESAGUARD_API_URL`: the actual HTTPS URL of `pesaguard-staging-api`, followed by no path.
    - `PESAGUARD_CORS_ALLOWED_ORIGINS`: the comma-separated staging frontend origins. Do not use production origins unless intentionally shared.
    - `DARAJA_CONSUMER_KEY` and `DARAJA_CONSUMER_SECRET`: Safaricom sandbox credentials only.
    - `DARAJA_SHARED_SECRET`: the staging-only callback verification secret used by this deployment.
-6. Render generates the JWT, payload-encryption, admin API, and status-monitor secrets. Keep the generated values private. Blueprint `sync: false` values are prompted only on initial creation; later additions/rotations must be made in the Render Dashboard.
+7. Render generates the JWT, payload-encryption, admin API, and status-monitor secrets. Keep the generated values private. Blueprint `sync: false` values are prompted only on initial creation; later additions/rotations must be made in the Render Dashboard.
 
-The managed PostgreSQL resource is intentionally externally reachable for the current GitHub-hosted migration job. Its external URL must use TLS (`sslmode=require`) and a strong staging-only password. This is staging-only access. After moving migrations to a Render in-network one-off/pre-deploy workflow, restrict external database access. Key Value is private-only.
+The managed PostgreSQL resource is intentionally externally reachable for the current GitHub-hosted migration job. Its external URL must use TLS (`sslmode=require`) and a strong staging-only password. This is staging-only access. The external endpoint is needed because the current migration job runs on GitHub-hosted runners outside Render. After moving migrations to an in-network Render job, restrict external database access. Key Value is private-only.
 
 ## GitHub Actions configuration
 
@@ -90,6 +99,8 @@ Set these GitHub environment variables to the exact Render service IDs shown in 
 - `RENDER_STAGING_SCHEDULER_SERVICE_ID`
 
 The Render API key is used only to poll the deployment IDs returned by the deploy hooks. The workflow fails if any hook is missing, any deployment reaches a failed state, or the API does not report `status=ok` and the expected Git commit SHA.
+
+If GitHub Actions billing is unavailable, the local image-publish script can still build and push the container; deploy the `staging` tag manually from each Render service's Manual Deploy page. The automated release workflow remains the preferred route because it deploys one immutable digest and verifies every service.
 
 The release workflow's migration step uses the external staging database URL from GitHub Actions. It runs before deploying the application image. The app services themselves use the internal Render database URL. Do not omit `sslmode=require` from the GitHub Actions external URL.
 
