@@ -99,7 +99,7 @@ jobs:
           platforms: linux/amd64
           tags: |
             ${{ steps.image.outputs.image }}:${{ github.sha }}
-            ${{ steps.image.outputs.image }}:${{ github.ref_name }}
+            ${{ steps.image.outputs.image }}:staging
           build-args: |
             PESAGUARD_BUILD_REVISION=${{ github.sha }}
           labels: |
