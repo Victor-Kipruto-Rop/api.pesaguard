@@ -161,3 +161,38 @@ def test_measured_dimensions_come_from_the_executed_rule_set():
     assert result.dimension_status["accuracy"] == "not_measured"
     assert result.dimension_status["timeliness"] == "not_measured"
     assert result.dimension_status["uniqueness"] == "not_measured"
+
+
+
+def test_dq_metrics_record_unmeasured_dimensions_without_float_conversion(monkeypatch):
+    import metrics
+
+    class Metric:
+        def __init__(self):
+            self.calls = []
+
+        def labels(self, **labels):
+            self.current_labels = labels
+            return self
+
+        def inc(self):
+            self.calls.append(("inc", self.current_labels))
+
+        def set(self, value):
+            self.calls.append(("set", self.current_labels, value))
+
+    checks = Metric()
+    scores = Metric()
+    measurement = Metric()
+    monkeypatch.setattr(metrics, "HAS_PROMETHEUS_CLIENT", True)
+    monkeypatch.setattr(metrics, "_dq_checks", checks)
+    monkeypatch.setattr(metrics, "_dq_scores", scores)
+    monkeypatch.setattr(metrics, "_dq_measurement_status", measurement)
+
+    result = run_data_quality(_payload())
+    metrics.record_data_quality(result)
+
+    assert len([call for call in checks.calls if call[0] == "inc"]) == 6
+    assert len([call for call in scores.calls if call[0] == "set"]) == 3
+    assert len([call for call in measurement.calls if call[0] == "set" and call[2] == 1]) == 3
+    assert len([call for call in measurement.calls if call[0] == "set" and call[2] == 0]) == 3
