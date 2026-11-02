@@ -197,7 +197,7 @@ projects:
                 fromRegistryCreds:
                   name: pesaguard-ghcr
             region: oregon
-            plan: 0.5c-512mb
+            plan: starter
             maxShutdownDelaySeconds: 120
             dockerCommand: python pesaguard_backend_pipeline/reconciliation_job.py
             envVars:
@@ -238,7 +238,7 @@ projects:
                 fromRegistryCreds:
                   name: pesaguard-ghcr
             region: oregon
-            plan: 0.5c-512mb
+            plan: starter
             maxShutdownDelaySeconds: 120
             dockerCommand: /bin/sh pesaguard_backend_pipeline/worker_entrypoint.sh
             envVars:
@@ -279,7 +279,7 @@ projects:
                 fromRegistryCreds:
                   name: pesaguard-ghcr
             region: oregon
-            plan: 0.5c-512mb
+            plan: starter
             maxShutdownDelaySeconds: 120
             dockerCommand: python -m pesaguard_backend_pipeline.communications.worker
             envVars:
@@ -320,7 +320,7 @@ projects:
                 fromRegistryCreds:
                   name: pesaguard-ghcr
             region: oregon
-            plan: 0.5c-512mb
+            plan: starter
             maxShutdownDelaySeconds: 120
             dockerCommand: python pesaguard_backend_pipeline/workflow_scheduler.py
             envVars:
