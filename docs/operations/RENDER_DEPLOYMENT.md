@@ -30,7 +30,7 @@ The following Compose services are deliberately not part of the initial Render a
 ## Network design
 
 - All staging resources belong to the same Render project environment and region.
-- The environment enables network isolation.
+- Services communicate over Render's private network. Project-level network isolation is not enabled, so treat other services in the same workspace as potential network peers and keep application-level authentication enabled.
 - PostgreSQL and Key Value are connected using Blueprint-generated internal connection strings.
 - Redpanda is a private service with no public listener; application services receive its internal host and port through `fromService`.
 - The local Windows Docker Desktop broker is not used by Render. Local addresses such as `localhost:19092` and Compose DNS names such as `redpanda:9092` must never be configured in Render.
@@ -68,6 +68,7 @@ Configure the GitHub Actions **staging environment**:
 - `STAGING_JWT_SECRET_KEY`: exactly the same value as the Render staging `JWT_SECRET_KEY`.
 - `PROVIDER_ENCRYPTION_KEY`: exactly the same value as the Render staging `PESAGUARD_PAYLOAD_ENCRYPTION_KEY`.
 - `PESAGUARD_PAYLOAD_ENCRYPTION_KEY`: exactly the same value as the Render staging payload-encryption key.
+- `PESAGUARD_STATUS_MONITOR_TOKEN`: same value as the generated Render staging status-monitor token, for the public-status monitor workflow.
 - `RENDER_API_KEY`: Render API key with permission to read deployment status for the staging services.
 - `RENDER_STAGING_API_DEPLOY_HOOK`
 - `RENDER_STAGING_RECONCILIATION_DEPLOY_HOOK`
