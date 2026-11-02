@@ -3,7 +3,7 @@ from sqlalchemy.orm import sessionmaker
 
 from data_quality import DataQualityStatus, dq_report, run_data_quality
 from models import Base, QuarantineRecord
-from provenance import DataProvenance
+from provenance import DataProvenance, ProvenanceError
 
 
 def _payload(**overrides):
@@ -44,6 +44,7 @@ def test_invalid_data_is_quarantined_with_dimension_scores(tmp_path):
         decision = DataProvenance().process(
             _payload(TransAmount="-1", Currency="GBP"),
             session,
+            trusted_tenant_id="tenant-a",
         )
         session.commit()
         quarantine = session.query(QuarantineRecord).one()
@@ -72,3 +73,32 @@ def test_data_quality_rejects_boolean_and_malformed_monetary_values():
 def test_data_quality_accepts_exact_decimal_string():
     result = run_data_quality(_payload(TransAmount="90071992547409.93"))
     assert result.status == DataQualityStatus.PASS
+
+
+
+def test_provenance_requires_trusted_tenant_context():
+    orchestrator = DataProvenance()
+    try:
+        orchestrator.evaluate(_payload())
+    except ProvenanceError as error:
+        assert "trusted tenant context" in str(error)
+    else:
+        raise AssertionError("payload tenant fields must not establish trusted tenant scope")
+
+
+def test_provenance_rejects_payload_tenant_spoofing():
+    orchestrator = DataProvenance()
+    try:
+        orchestrator.evaluate(_payload(TenantID="tenant-b"), trusted_tenant_id="tenant-a")
+    except ProvenanceError as error:
+        assert "conflicts with trusted integration tenant" in str(error)
+    else:
+        raise AssertionError("a callback must not override the integration's trusted tenant")
+
+
+def test_provenance_uses_trusted_tenant_when_payload_omits_tenant():
+    result = DataProvenance().evaluate(
+        _payload(TenantID=None),
+        trusted_tenant_id="tenant-a",
+    )
+    assert result.tenant_id == "tenant-a"
