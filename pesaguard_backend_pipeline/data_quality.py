@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional
 # Currencies and providers recognised by the DQ rule set. Shared by the rule
 # implementations (dq_rules) and the orchestrator so there is one allowlist.
 DQ_CURRENCY_CODES = frozenset({"KES", "USD"})
-DQ_PROVIDER_ALLOWLIST = frozenset({"mpesa", "safaricom", "daraja", "africas_talking"})
+DQ_PROVIDER_ALLOWLIST = frozenset({"mpesa", "safaricom", "daraja"})
 
 LINEAGE_KEYS = ("lineage_id", "tenant_id", "event_id", "transaction_id", "provider_id")
 
