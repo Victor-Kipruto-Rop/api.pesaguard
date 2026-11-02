@@ -105,3 +105,17 @@ Reference: https://developer.safaricom.co.ke/apis/CustomerToBusiness
 3. Extend finite Decimal validation through every monetary parsing/scoring path and database boundary.
 4. Correct DQ measured/not-measured semantics with a migration and consumer compatibility.
 5. Add PostgreSQL concurrency and tenant-isolation tests, then run them in CI.
+
+
+## Implementation-branch follow-up (2026-11-02)
+
+The implementation branch has since addressed the baseline DQ and lineage defects in code, with verification still pending:
+
+- `DataQualityResult` now returns `null` and `not_measured` for uniqueness, accuracy and timeliness because no executable rules measure them. Completeness, validity and consistency remain measured by the current rule set.
+- `TransactionProvenance` stores nullable score columns plus `dq_dimension_status`. Alembic revision `20261102_dq_measurement_semantics` makes existing score columns nullable, adds the status JSON column, and labels historical score dimensions `legacy_unverified` rather than treating old default values as evidence.
+- M-Pesa callback tenant resolution remains based on an active tenant-scoped `PaymentProvider` registration that owns the exact shortcode. This is authoritative for that configured integration, not proof of a global tenant-master registry.
+- Schema compatibility is checked against the explicit `DATA_SUPPORTED_SCHEMA_VERSIONS` allowlist. Provider validation is narrowed to the M-Pesa/Safaricom/Daraja integration family.
+- Lineage metadata is deeply frozen and lineage entries are tuple-backed.
+- Tests and migration have not been executed. Downstream readers, reporting APIs and analytics that consume DQ numeric fields still require compatibility review for nullable values.
+
+The baseline observations above remain a description of `main` `@4a9037f` and are not rewritten as if those fixes were present on the baseline revision.
