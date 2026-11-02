@@ -36,6 +36,18 @@ class ProviderManagementService:
         self._previous_fernet = self._build_fernet(previous_key) if previous_key else None
 
     @staticmethod
+    def _tenant_is_active(session: Session, tenant_id: str) -> bool:
+        """Require an active IAM tenant on an active platform for provider access."""
+        return session.query(TenantRecord.tenant_id).join(
+            PlatformIdentity,
+            TenantRecord.platform_id == PlatformIdentity.id,
+        ).filter(
+            TenantRecord.tenant_id == str(tenant_id or "").strip(),
+            TenantRecord.status == "active",
+            PlatformIdentity.status == "active",
+        ).first() is not None
+
+    @staticmethod
     def _build_fernet(configured_key: str) -> Fernet:
         key = base64.urlsafe_b64encode(hashlib.sha256(configured_key.encode("utf-8")).digest())
         return Fernet(key)
@@ -118,15 +130,7 @@ class ProviderManagementService:
             raise ValueError("Provider name is required")
         session: Session = self.session_factory()
         try:
-            tenant_is_active = session.query(TenantRecord).join(
-                PlatformIdentity,
-                TenantRecord.platform_id == PlatformIdentity.id,
-            ).filter(
-                TenantRecord.tenant_id == str(tenant_id).strip(),
-                TenantRecord.status == "active",
-                PlatformIdentity.status == "active",
-            ).first()
-            if tenant_is_active is None:
+            if not self._tenant_is_active(session, tenant_id):
                 raise ValueError("An active tenant on an active platform is required to register a payment provider")
             provider = PaymentProvider(
                 id=f"provider_{uuid.uuid4().hex[:12]}",
@@ -159,6 +163,8 @@ class ProviderManagementService:
             return []
         session: Session = self.session_factory()
         try:
+            if not self._tenant_is_active(session, tenant_id):
+                return []
             providers = session.query(PaymentProvider).filter_by(tenant_id=str(tenant_id)).order_by(PaymentProvider.name).all()
             return [self._serialize(provider) for provider in providers]
         finally:
@@ -169,6 +175,8 @@ class ProviderManagementService:
             return None
         session: Session = self.session_factory()
         try:
+            if not self._tenant_is_active(session, tenant_id):
+                return None
             provider = session.query(PaymentProvider).filter_by(id=provider_id, tenant_id=str(tenant_id)).first()
             return self._serialize(provider) if provider else None
         finally:
@@ -180,6 +188,8 @@ class ProviderManagementService:
         allowed = {"name", "provider_type", "status", "credentials", "api_configuration", "account_configuration", "metadata", "supported_currencies", "capabilities", "webhook_configuration"}
         session: Session = self.session_factory()
         try:
+            if not self._tenant_is_active(session, tenant_id):
+                return None
             provider = session.query(PaymentProvider).filter_by(id=provider_id, tenant_id=str(tenant_id)).first()
             if provider is None:
                 return None
@@ -213,6 +223,8 @@ class ProviderManagementService:
             return None
         session: Session = self.session_factory()
         try:
+            if not self._tenant_is_active(session, tenant_id):
+                return None
             provider = session.query(PaymentProvider).filter_by(id=provider_id, tenant_id=str(tenant_id)).first()
             if provider is None:
                 return None
@@ -247,6 +259,8 @@ class ProviderManagementService:
             return False
         session: Session = self.session_factory()
         try:
+            if not self._tenant_is_active(session, tenant_id):
+                return False
             provider = session.query(PaymentProvider).filter_by(id=provider_id, tenant_id=str(tenant_id)).first()
             if provider is None:
                 return False
@@ -278,6 +292,8 @@ class ProviderManagementService:
             return None
         session: Session = self.session_factory()
         try:
+            if not self._tenant_is_active(session, tenant_id):
+                return None
             provider = session.query(PaymentProvider).filter_by(id=provider_id, tenant_id=str(tenant_id)).first()
             if provider is None:
                 return None
