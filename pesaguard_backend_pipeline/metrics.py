@@ -308,7 +308,10 @@ def record_data_quality(result: Any) -> None:
         return
     for dimension, score in scores.items():
         _dq_checks.labels(dimension=dimension, status=status, tenant_id=tenant).inc()
-        _dq_scores.labels(dimension=dimension, tenant_id=tenant).set(float(score))
+        measured = score is not None
+        _dq_measurement_status.labels(dimension=dimension, tenant_id=tenant).set(1 if measured else 0)
+        if measured:
+            _dq_scores.labels(dimension=dimension, tenant_id=tenant).set(float(score))
 
 
 def record_security_event(amount: int = 1) -> None:
@@ -568,7 +571,12 @@ if HAS_PROMETHEUS_CLIENT:
     )
     _dq_scores = Gauge(
         "pesaguard_data_quality_score",
-        "Latest data quality score by dimension",
+        "Latest data quality score by measured dimension",
+        ["dimension", "tenant_id"],
+    )
+    _dq_measurement_status = Gauge(
+        "pesaguard_data_quality_measurement_status",
+        "Whether a data quality dimension was measured (1) or not measured (0)",
         ["dimension", "tenant_id"],
     )
 
@@ -594,7 +602,7 @@ if HAS_PROMETHEUS_CLIENT:
 else:
     _runtime_requests = _runtime_errors = _runtime_timeouts = _runtime_db_queries = _runtime_retries = None
     _pipeline_events = _pipeline_duration = None
-    _dq_checks = _dq_scores = None
+    _dq_checks = _dq_scores = _dq_measurement_status = None
     _alert_delivery_counter = None
     _alert_delivery_failures = None
     _auth_risk_decisions = None
