@@ -66,3 +66,9 @@ def test_duplicate_shortcode_ownership_is_rejected_as_ambiguous(session_factory)
 def test_invalid_shortcode_is_rejected(session_factory, shortcode):
     with pytest.raises(UnknownDarajaShortcode):
         resolve_daraja_tenant(session_factory, shortcode)
+
+
+def test_malformed_account_configuration_does_not_crash_or_claim_shortcode(session_factory):
+    _provider(session_factory, "tenant-a", ["600001"])
+    with pytest.raises(UnknownDarajaShortcode):
+        resolve_daraja_tenant(session_factory, "600001")
