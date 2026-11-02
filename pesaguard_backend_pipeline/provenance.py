@@ -28,6 +28,7 @@ from data_lineage import (
 from data_profiling import profile_payload
 from data_quality import (
     DataQualityFailure,
+    DataQualityRule,
     DataQualityResult,
     DataQualityRule,
     DataQualityStatus,
