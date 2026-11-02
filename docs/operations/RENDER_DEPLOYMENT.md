@@ -57,7 +57,7 @@ The following Compose services are deliberately not part of the initial Render a
 4. Connect the GitHub repository to Render Blueprints and select the `staging` branch with Blueprint path `render.yaml`.
 5. Review the resources and pricing before confirming the Blueprint sync. The Blueprint creates a new staging PostgreSQL database, Key Value instance, Redpanda private service/disk, API service, and four workers.
 6. During initial Blueprint creation, provide:
-   - `PESAGUARD_API_URL`: the actual HTTPS URL of `pesaguard-staging-api`, followed by no path.
+   - The API URL is automatically populated from Render's `RENDER_EXTERNAL_URL`; no manual API URL is required.
    - `PESAGUARD_CORS_ALLOWED_ORIGINS`: the comma-separated staging frontend origins. Do not use production origins unless intentionally shared.
    - `DARAJA_CONSUMER_KEY` and `DARAJA_CONSUMER_SECRET`: Safaricom sandbox credentials only.
    - `DARAJA_SHARED_SECRET`: the staging-only callback verification secret used by this deployment.
