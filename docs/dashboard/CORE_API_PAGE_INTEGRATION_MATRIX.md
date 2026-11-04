@@ -63,7 +63,7 @@ The Core API now mounts a shared tenant-scoped workflow API for the following pe
 | Settlement reviews | `/api/v1/settlement-reviews` | GET/PATCH `/{record_id}` | Review records only; no settlement initiation, confirmation, or movement of funds. |
 | Refund/reversal review | `/api/v1/refund-reversal-requests` | GET/PATCH `/{record_id}` | Review requests only; no provider refund/reversal command or ledger posting. |
 | Report definitions | `/api/v1/report-definitions` | GET/PATCH `/{record_id}` | Supports transactions, discrepancies, and reconciliation summaries; scheduling metadata requires a worker for recurring delivery. |
-| Report runs | `/api/v1/report-runs` | POST and GET/PATCH `/{record_id}` | Generates bounded persisted-data JSON summaries synchronously; not asynchronous job execution or CSV/PDF artifact generation. |
+| Report runs | `/api/v1/report-runs` | POST and GET/PATCH `/{record_id}`; GET `/{record_id}/download` | Generates bounded persisted-data summaries and tenant-scoped, audited CSV downloads for transactions, discrepancies and reconciliation summaries. Downloads are generated on demand, capped at 5,000 source rows and are not retained as object-storage artifacts. |
 | Fraud investigations | `/api/v1/fraud-investigations` | GET/PATCH `/{record_id}`; POST `/{record_id}/evidence` | Append-only evidence metadata; sensitive payment payloads and credentials are rejected. |
 | Privacy requests | `/api/v1/privacy-requests` | GET/PATCH `/{record_id}` | Registers access/export/correction/deletion requests; does not execute data deletion or claim an export exists. |
 | Support cases | `/api/v1/support-cases` | GET/PATCH `/{record_id}`; GET/POST `/{record_id}/messages` | Tenant-scoped support case tracking with version-checked append-only customer conversation messages. Staff response tooling, attachment storage and support SLA automation remain separate integrations. |
@@ -85,7 +85,7 @@ The persisted workflow APIs close the initial CRUD/API gap, but they do not by t
 - A separate privileged, auditable execution workflow for approved privacy export/deletion requests.
 - Staff-side support response tooling, secure attachment/evidence storage, case assignment, SLA timers and customer notification of case updates.
 - Apply notification preferences consistently in event policy and delivery dispatch, including quiet-hours deferral and critical-event override; the customer preference API is now present.
-- Report artifact generation, secure object storage, expiring download authorization and cleanup; the current report-run API still returns bounded JSON summaries.
+- Durable object-storage report artifacts, expiring download links, scheduled report delivery and retention cleanup; CSV downloads are currently generated on demand from tenant-scoped records.
 - Complete explicit recipient-addressed producers for M-Pesa, reconciliation, report and security events; do not broadcast by tenant.
 - Production schema migration, permissions/role review, full CI, PostgreSQL tenant-isolation/concurrency testing, and staging smoke tests.
 
