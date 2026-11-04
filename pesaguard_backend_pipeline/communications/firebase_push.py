@@ -18,13 +18,31 @@ from pesaguard_backend_pipeline.models import DeviceIdentity
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED_EVENT_TYPES = {
-    "transaction_received",
-    "reconciliation_completed",
-    "reconciliation_exception",
-    "integration_unavailable",
-    "security_alert",
-    "report_ready",
+SUPPORTED_EVENTS = {
+    "transaction_received": (
+        "M-Pesa activity received",
+        "A new M-Pesa transaction callback was received. Open PesaGuard to review.",
+    ),
+    "reconciliation_completed": (
+        "Reconciliation completed",
+        "A reconciliation run has completed. Open PesaGuard to review the results.",
+    ),
+    "reconciliation_exception": (
+        "Reconciliation needs attention",
+        "A reconciliation exception requires review. Open PesaGuard to investigate.",
+    ),
+    "integration_unavailable": (
+        "M-Pesa connection issue",
+        "The M-Pesa integration is unavailable. Check PesaGuard for status.",
+    ),
+    "security_alert": (
+        "Security alert",
+        "A security event requires your attention. Open PesaGuard to review.",
+    ),
+    "report_ready": (
+        "Report is ready",
+        "A requested report is ready to view in PesaGuard.",
+    ),
 }
 
 
@@ -55,8 +73,6 @@ def send_user_push(
     tenant_id: str,
     user_id: str,
     event_type: str,
-    title: str,
-    body: str,
     event_id: str,
 ) -> dict[str, int]:
     """Send one data-only, tenant-scoped event to all active devices for one user.
@@ -65,13 +81,12 @@ def send_user_push(
     business event has committed. Payloads must not contain transaction values,
     account identifiers, customer PII, credentials, or Daraja callback content.
     """
-    if event_type not in SUPPORTED_EVENT_TYPES:
+    if event_type not in SUPPORTED_EVENTS:
         raise ValueError("Unsupported push event type")
     if not all(isinstance(value, str) and value.strip() for value in
-               (tenant_id, user_id, title, body, event_id)):
-        raise ValueError("tenant, user, title, body and event_id are required")
-    title = title.strip()[:90]
-    body = body.strip()[:240]
+               (tenant_id, user_id, event_id)):
+        raise ValueError("tenant, user and event_id are required")
+    title, body = SUPPORTED_EVENTS[event_type]
     event_id = event_id.strip()[:100]
 
     devices = session.query(DeviceIdentity).filter(
