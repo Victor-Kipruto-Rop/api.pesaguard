@@ -27,7 +27,7 @@ class FirebaseMessagingProvider:
         event_type = str(request.variables.get("event_type") or "")
         event_id = str(request.variables.get("event_id") or request.idempotency_key or "").strip()
         try:
-            from pesaguard_backend_pipeline.communications.firebase_push import send_user_push
+            from pesaguard_backend_pipeline.communications.firebase_push import FirebaseDeliveryError, send_user_push
             from pesaguard_backend_pipeline.app_4_advanced_features import SessionLocal
             session = SessionLocal()
             try:
@@ -40,6 +40,8 @@ class FirebaseMessagingProvider:
                 )
             finally:
                 session.close()
+        except FirebaseDeliveryError as exc:
+            raise CommunicationError("Firebase delivery failed", code="FCM_DELIVERY_FAILED", retryable=True) from exc
         except ValueError as exc:
             raise CommunicationError(str(exc), code="INVALID_PUSH_EVENT", retryable=False) from exc
         except RuntimeError as exc:
@@ -52,5 +54,5 @@ class FirebaseMessagingProvider:
             provider_message_id=f"fcm:{event_id}:{uuid.uuid4().hex[:12]}",
             status="accepted",
             raw_response={"attempted": int(result.get("attempted", 0)), "sent": int(result.get("sent", 0)),
-                          "invalid": int(result.get("invalid", 0))},
+                          "invalid": int(result.get("invalid", 0)), "failed": int(result.get("failed", 0))},
         )
