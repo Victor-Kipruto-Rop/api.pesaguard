@@ -23,6 +23,7 @@ from models import DeletionRequest, Discrepancy, Transaction
 from deletion_workflow import DeletionWorkflow, DeletionWorkflowError
 from workflow_models import TenantWorkflowRecord
 from communications.models import CommunicationPreference
+from communications.fcm_outbox import enqueue_fcm_push
 
 DOMAIN_PATHS = {
     "reconciliation-runs": "reconciliation_run",
@@ -441,6 +442,13 @@ def create_workflow_blueprint(session_factory):
             )
             session.add(record)
             session.flush()
+            # Report runs are generated synchronously here. Queue a push only for
+            # the authenticated requesting user, in the same transaction.
+            if domain == "report_run" and status == "completed":
+                enqueue_fcm_push(
+                    session, tenant_id=tenant_id, user_id=user_id,
+                    event_type="report_ready", event_id=record.id,
+                )
             _record_workflow_audit(
                 session, tenant_id=tenant_id, user_id=user_id,
                 action="configuration.created", domain=domain, record_id=record.id,
