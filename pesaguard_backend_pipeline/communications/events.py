@@ -21,6 +21,8 @@ SUPPORTED_NOTIFICATION_EVENTS = frozenset({
     "transaction.mismatch",
     "reconciliation.exception_created",
     "reconciliation.exception_resolved",
+    "reconciliation.completed",
+    "report.ready",
     "fraud.suspected",
     "fraud.confirmed",
     "fraud.blocked",
