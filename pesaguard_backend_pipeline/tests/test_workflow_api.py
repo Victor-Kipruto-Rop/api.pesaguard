@@ -362,7 +362,7 @@ def test_notification_preferences_are_user_and_tenant_scoped(workflow_client):
     assert invalid.status_code == 400
 
     with app_module.SessionLocal() as session:
-        from pesaguard_backend_pipeline.communications.models import CommunicationPreference
+        from communications.models import CommunicationPreference
         rows = session.query(CommunicationPreference).all()
         assert len(rows) == 1
         assert rows[0].tenant_id == "tenant-a"
