@@ -498,13 +498,16 @@ def create_workflow_blueprint(session_factory):
                 record.description = valid["description"]
             if "payload" in body:
                 next_payload = dict(valid["payload"])
+                previous_payload = dict(record.payload or {})
                 if domain == "reconciliation_run":
                     worker_fields = {"execution_status", "progress", "started_at", "completed_at", "lease_expires_at", "failure_reason"}
-                    previous_payload = dict(record.payload or {})
                     for field_name in worker_fields:
                         next_payload.pop(field_name, None)
                         if field_name in previous_payload:
                             next_payload[field_name] = previous_payload[field_name]
+                if domain == "support_case" and "messages" in previous_payload:
+                    # Conversation history is append-only and cannot be removed by a case metadata update.
+                    next_payload["messages"] = previous_payload["messages"]
                 record.payload = next_payload
             if valid["status"] is not None and valid["status"] != record.status:
                 allowed = ALLOWED_TRANSITIONS[domain].get(record.status, set())
