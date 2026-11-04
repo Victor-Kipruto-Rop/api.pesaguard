@@ -101,6 +101,7 @@ def send_user_push(
     app, messaging = _firebase_messaging()
     sent = 0
     invalid = 0
+    failed = 0
     for device in devices:
         try:
             token = decrypt_value(device.fcm_token_encrypted)
@@ -129,10 +130,15 @@ def send_user_push(
             device.fcm_token_updated_at = None
             invalid += 1
         except Exception:
+            failed += 1
             logger.exception(
                 "FCM delivery failed for device identity %s (tenant-scoped)",
                 device.id,
             )
     if invalid:
         session.commit()
+    if failed:
+        # Retry the outbox entry. Android deduplicates by stable event_id, so
+        # devices that already received this event safely ignore a retry.
+        raise RuntimeError("One or more FCM device deliveries failed")
     return {"attempted": len(devices), "sent": sent, "invalid": invalid}
