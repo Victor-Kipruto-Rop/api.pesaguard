@@ -151,6 +151,14 @@ def test_schedule_validation_and_report_summary_execution(workflow_client):
     assert item["payload"]["result"]["report_type"] == "reconciliation_summary"
     assert item["payload"]["execution_mode"] == "synchronous_summary"
 
+    with app_module.SessionLocal() as session:
+        from communications.fcm_outbox import FcmPushOutboxEntry
+        push = session.query(FcmPushOutboxEntry).filter_by(
+            tenant_id="tenant-a", user_id="workflow-admin",
+            event_type="report_ready", event_id=item["id"],
+        ).one()
+        assert push.status == "pending"
+
     download = client.get(f"/api/v1/report-runs/{item['id']}/download", headers=headers)
     assert download.status_code == 200
     assert download.mimetype == "text/csv"
