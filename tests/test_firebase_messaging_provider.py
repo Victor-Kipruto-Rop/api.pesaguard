@@ -101,3 +101,28 @@ def test_notification_event_requires_explicit_user_recipient_for_publication(cap
 
     tenant_only = build_notification_event("transaction.received", tenant_id="tenant_a")
     assert publish_notification_event(tenant_only) is False
+
+
+
+def test_publish_notification_event_marks_push_and_preserves_idempotency_key(monkeypatch):
+    from pesaguard_backend_pipeline.communications.events import (
+        build_notification_event,
+        publish_notification_event,
+    )
+
+    sent = {}
+    producer = SimpleNamespace(send=lambda topic, **kwargs: sent.update(topic=topic, **kwargs))
+    producer_module = ModuleType("pesaguard_backend_pipeline.producer")
+    producer_module._producer_manager = SimpleNamespace(get_producer=lambda: producer)
+    monkeypatch.setitem(sys.modules, producer_module.__name__, producer_module)
+
+    event = build_notification_event(
+        "reconciliation.exception_created",
+        tenant_id="tenant_a",
+        recipient="user_a",
+        event_id="recon_evt_123",
+    )
+    assert publish_notification_event(event) is True
+    assert sent["value"]["delivery_channel"] == "push"
+    assert sent["value"]["event_id"] == "recon_evt_123"
+    assert sent["key"] == b"recon_evt_123"
