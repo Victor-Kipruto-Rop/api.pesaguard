@@ -66,7 +66,8 @@ The Core API now mounts a shared tenant-scoped workflow API for the following pe
 | Report runs | `/api/v1/report-runs` | POST and GET/PATCH `/{record_id}` | Generates bounded persisted-data JSON summaries synchronously; not asynchronous job execution or CSV/PDF artifact generation. |
 | Fraud investigations | `/api/v1/fraud-investigations` | GET/PATCH `/{record_id}`; POST `/{record_id}/evidence` | Append-only evidence metadata; sensitive payment payloads and credentials are rejected. |
 | Privacy requests | `/api/v1/privacy-requests` | GET/PATCH `/{record_id}` | Registers access/export/correction/deletion requests; does not execute data deletion or claim an export exists. |
-| Support cases | `/api/v1/support-cases` | GET/PATCH `/{record_id}` | Persisted case tracking; customer support delivery/notifications are separate integrations. |
+| Support cases | `/api/v1/support-cases` | GET/PATCH `/{record_id}`; GET/POST `/{record_id}/messages` | Tenant-scoped support case tracking with version-checked append-only customer conversation messages. Staff response tooling, attachment storage and support SLA automation remain separate integrations. |
+| Notification preferences | `/api/v1/notifications/preferences` | GET/PATCH | Authenticated-user scoped push/email channel selection and quiet-hours preferences using the Africa/Nairobi default timezone. Push delivery still requires configured Firebase and recipient-addressed event publication. |
 
 Collection GET responses use `items`, `page`, `per_page`, and `total`. Supported filters are `status` and title search `q`. Creation uses a JSON object with `title`, optional `description`, and a validated domain-specific `payload`. Status changes are constrained by a domain transition map. Settlement/refund/privacy review transitions have an additional privileged-role gate.
 
@@ -82,7 +83,10 @@ The persisted workflow APIs close the initial CRUD/API gap, but they do not by t
 - Reconciliation quality-gate findings and aggregated batch-import row validation/persistence failures are persisted atomically as tenant-scoped data-quality review records with deterministic IDs and no raw callback/phone/row payloads. Dataset profiling, schema-drift, and freshness producers still need separate integration.
 - An approved, idempotent artifact pipeline for report exports and delivery; current report runs return bounded JSON summaries only.
 - A separate privileged, auditable execution workflow for approved privacy export/deletion requests.
-- Support notification/delivery integration and service-level monitoring.
+- Staff-side support response tooling, secure attachment/evidence storage, case assignment, SLA timers and customer notification of case updates.
+- Apply notification preferences consistently in event policy and delivery dispatch, including quiet-hours deferral and critical-event override; the customer preference API is now present.
+- Report artifact generation, secure object storage, expiring download authorization and cleanup; the current report-run API still returns bounded JSON summaries.
+- Complete explicit recipient-addressed producers for M-Pesa, reconciliation, report and security events; do not broadcast by tenant.
 - Production schema migration, permissions/role review, full CI, PostgreSQL tenant-isolation/concurrency testing, and staging smoke tests.
 
 The workflow API deliberately does not claim that scheduled jobs ran, report files exist, data was deleted, fraud was proven, or funds moved. The scheduler's reconciliation records remain queued until a separately deployed reconciliation-run executor processes them.
