@@ -73,13 +73,37 @@ At minimum, validate syntax and imports, focused unit behavior, cross-tenant iso
 
 ## Firebase Cloud Messaging implementation (Android push)
 
-The backend now has an Android device-token registration contract:
-- `POST /auth/devices/{device_id}/push-token` accepts an FCM token for the authenticated user's active device.
-- `DELETE /auth/devices/{device_id}/push-token` revokes the current user's device token.
-- Tokens are encrypted at rest in `user_devices.fcm_token_encrypted` using the existing payload-encryption key. Tokens are never returned by the device-list API.
+### Implemented delivery path
+
+- Authenticated device registration uses `POST /auth/devices/{device_id}/push-token`; revocation uses `DELETE /auth/devices/{device_id}/push-token`.
+- FCM tokens are encrypted at rest in `user_devices.fcm_token_encrypted`; they are never returned by device-list APIs. Device revocation clears the token.
 - Alembic revision `20261104_add_device_fcm_tokens` adds the encrypted token and update timestamp columns.
-- `PESAGUARD_FIREBASE_SERVICE_ACCOUNT_JSON` is a server-only secret. It must be configured in the runtime secret manager; do not commit service-account files.
-- `pesaguard_backend_pipeline.communications.firebase_push.send_user_push` sends tenant- and user-scoped data-only FCM messages. It accepts a strict allowlist of event types and clears unregistered tokens.
+- `push` is a first-class communications channel backed by `FirebaseMessagingProvider`.
+- Push notifications are persisted as `CommunicationNotification` records and queued through the existing `CommunicationOutboxEntry` lease/retry/dead-letter mechanism. Firebase is called by the communications worker, never by an M-Pesa callback handler.
+- Kafka notification events are eligible for FCM only when they include an explicit `recipient` user ID. There is no implicit tenant-wide broadcast.
+- Supported domain-event mappings are transaction received/pending/failed, reconciliation exception/mismatch, suspected/confirmed/blocked fraud, MFA-required security events, and provider degraded/failed. Provider messages are fixed templates, not caller-supplied text.
+- FCM payloads are data-only and contain only `event_type`, stable `event_id`, generic `title`, and generic `body`. No transaction amount, customer details, phone number, account reference, Daraja payload, or other financial PII is sent.
+- The Android app persists accepted events in its local notification center and displays system notifications subject to Android notification permission.
 
-The Android app stores its current FCM token in encrypted preferences, registers it after authentication and on token rotation, and accepts only the supported event types. The server sender is a delivery primitive; domain-event/outbox producers must call it after the corresponding business event commits. The sender chooses fixed, privacy-safe title/body templates by event type rather than accepting caller-provided message text. Wiring each reconciliation, M-Pesa, report and security event to this sender, deploying the migration and Firebase service-account secret, and completing real-device delivery tests remain required before production push delivery is considered active.
+### Required runtime configuration
 
+- `PESAGUARD_FIREBASE_SERVICE_ACCOUNT_JSON` must be configured as a Render backend secret containing the Firebase Admin service-account JSON. Never commit this JSON, add it to Android resources, or print it in logs.
+- `PESAGUARD_PAYLOAD_ENCRYPTION_KEY` must be configured and stable across deployments so stored device tokens remain decryptable.
+- Apply Alembic revision `20261104_add_device_fcm_tokens` before enabling token registration in the deployed backend.
+- The Android Firebase project must register every application ID used by the Gradle build variants and the matching `google-services.json` must be supplied to the Android build. The config file is intentionally absent from source control until the real project config is supplied.
+- Enable Firebase Cloud Messaging in the same Firebase project, verify Android app signing fingerprints for the distribution build, and use a physical device or emulator with Google Play services.
+- Run the communications worker continuously with access to the same database and the FCM service-account secret.
+
+### Operations and acceptance
+
+1. Register a device after authenticated login; verify only the caller's active device row receives the encrypted token.
+2. Rotate the FCM token; verify the stored ciphertext changes and no plaintext token is returned.
+3. Enqueue a push notification with an explicit tenant and user recipient; verify the outbox lease is claimed and the FCM provider is invoked by the worker.
+4. Verify transient send failures retry with bounded backoff and exhausted entries dead-letter; verify replay is possible through the existing outbox replay operation.
+5. Revoke the device or log out; verify its FCM token is cleared and it receives no future notifications.
+6. Test foreground, background, and process-killed delivery, notification permission denied/granted, token rotation, invalid token cleanup, duplicate Kafka delivery, and cross-tenant/user isolation.
+7. Monitor queued, retrying, completed, and dead-letter outbox counts plus FCM provider errors. Never log token values or service-account JSON.
+
+### Remaining production gates
+
+The implementation is not production-active until the migration is applied, the real Firebase project configuration and server secret are supplied, the worker is deployed, the event producers publish recipient-addressed notification events, and end-to-end delivery passes on a real Android device. The current Kafka consumer supports recipient-addressed notification events; source workflows that publish these events must set the authenticated recipient explicitly. Do not infer recipients by broadcasting to every member of a tenant.
