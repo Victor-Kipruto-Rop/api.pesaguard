@@ -3517,6 +3517,8 @@ def revoke_device_access_route():
             return _api_error("resource_not_found", "Device not found for this user and tenant.", 404)
         device.trusted = False
         device.revoked_at = _now_utc()
+        device.fcm_token_encrypted = None
+        device.fcm_token_updated_at = None
         session.query(UserSession).filter_by(
             tenant_id=device.tenant_id,
             user_id=device.user_id,
