@@ -241,6 +241,8 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
                     title_body = {
                         "transaction_received": ("M-Pesa activity received", "A new M-Pesa transaction callback was received. Open PesaGuard to review."),
                         "reconciliation_exception": ("Reconciliation needs attention", "A reconciliation exception requires review. Open PesaGuard to investigate."),
+                        "reconciliation_completed": ("Reconciliation completed", "A reconciliation run has completed. Open PesaGuard to review the results."),
+                        "report_ready": ("Report is ready", "A requested report is ready to view in PesaGuard."),
                         "security_alert": ("Security alert", "A security event requires your attention. Open PesaGuard to review."),
                         "integration_unavailable": ("M-Pesa connection issue", "The M-Pesa integration is unavailable. Check PesaGuard for status."),
                     }[push_event_type]
