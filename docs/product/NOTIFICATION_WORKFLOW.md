@@ -70,3 +70,16 @@ At minimum, validate syntax and imports, focused unit behavior, cross-tenant iso
 - Replace this design baseline with implementation-specific diagrams, schemas, examples, and measured SLOs as the capability matures.
 - Link the final implementation, migration revision, tests, dashboards, and runbook from this document.
 - Review this document whenever the public contract, ownership boundary, or recovery behavior changes.
+
+## Firebase Cloud Messaging implementation (Android push)
+
+The backend now has an Android device-token registration contract:
+- `POST /auth/devices/{device_id}/push-token` accepts an FCM token for the authenticated user's active device.
+- `DELETE /auth/devices/{device_id}/push-token` revokes the current user's device token.
+- Tokens are encrypted at rest in `user_devices.fcm_token_encrypted` using the existing payload-encryption key. Tokens are never returned by the device-list API.
+- Alembic revision `20261104_add_device_fcm_tokens` adds the encrypted token and update timestamp columns.
+- `PESAGUARD_FIREBASE_SERVICE_ACCOUNT_JSON` is a server-only secret. It must be configured in the runtime secret manager; do not commit service-account files.
+- `pesaguard_backend_pipeline.communications.firebase_push.send_user_push` sends tenant- and user-scoped data-only FCM messages. It accepts a strict allowlist of event types and clears unregistered tokens.
+
+The Android app stores its current FCM token in encrypted preferences, registers it after authentication and on token rotation, and accepts only the supported event types. The server sender is a delivery primitive; domain-event/outbox producers must call it after the corresponding business event commits. Wiring each reconciliation, M-Pesa, report and security event to this sender, deploying the migration and Firebase service-account secret, and completing real-device delivery tests remain required before production push delivery is considered active.
+
