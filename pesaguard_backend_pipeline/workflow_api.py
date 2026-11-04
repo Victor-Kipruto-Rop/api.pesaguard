@@ -136,7 +136,7 @@ def _contains_sensitive_evidence(value):
 def _csv_safe(value: Any) -> str:
     """Prevent spreadsheet formula execution in user-controlled report cells."""
     text = "" if value is None else str(value)
-    return "'" + text if text.lstrip(" \\t\\r\\n")[:1] in {"=", "+", "-", "@"} else text
+    return "'" + text if text.lstrip(" \t\r\n")[:1] in {"=", "+", "-", "@"} else text
 
 
 def create_workflow_blueprint(session_factory):
