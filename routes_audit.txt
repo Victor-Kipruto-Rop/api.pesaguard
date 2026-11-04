@@ -44,6 +44,7 @@ GET /api/v1/organizations/<organization_id>/departments -> manage:departments
 GET /api/v1/organizations/<organization_id>/teams -> manage:teams
 GET /api/v1/organizations/<organization_id>/usage -> read:usage
 GET /api/v1/reconciliation/results -> read:transactions
+GET /api/v1/report-runs/<record_id>/download -> read:analytics
 GET /api/v1/support-cases/<record_id>/messages -> read:settings
 GET /assignment-queue -> read:discrepancies
 GET /auth/account/lockouts -> manage:users
