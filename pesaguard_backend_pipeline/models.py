@@ -1364,6 +1364,8 @@ class DeviceIdentity(Base):
     trusted = Column(Boolean, nullable=False, default=False, server_default="false")
     revoked_at = Column(DateTime(timezone=True), nullable=True)
     risk_metadata = Column(JSON, nullable=False, default=dict, server_default="{}")
+    fcm_token_encrypted = Column(Text, nullable=True)
+    fcm_token_updated_at = Column(DateTime(timezone=True), nullable=True)
 
 
 class OIDCProvider(Base):
