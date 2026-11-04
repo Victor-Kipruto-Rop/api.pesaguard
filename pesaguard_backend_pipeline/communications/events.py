@@ -112,7 +112,7 @@ def publish_notification_event(payload: Mapping[str, Any], topic: str = NOTIFICA
         producer.send(
             topic,
             key=event_id.encode("utf-8"),
-            value=dict(payload),
+            value={**dict(payload), "delivery_channel": "push"},
             headers=[("tenant_id", tenant_id.encode("utf-8"))],
         )
         return True
