@@ -223,6 +223,8 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
                     "transaction.failed": "transaction_received",
                     "transaction.mismatch": "reconciliation_exception",
                     "reconciliation.exception_created": "reconciliation_exception",
+                    "reconciliation.completed": "reconciliation_completed",
+                    "report.ready": "report_ready",
                     "fraud.suspected": "security_alert",
                     "fraud.confirmed": "security_alert",
                     "fraud.blocked": "security_alert",
