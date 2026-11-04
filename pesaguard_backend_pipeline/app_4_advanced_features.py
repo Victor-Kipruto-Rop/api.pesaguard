@@ -4246,6 +4246,8 @@ def logout_device(device_id: str):
         device = query.first()
         if device is None:
             return _api_error("resource_not_found", "Device not found for this user and tenant.", 404)
+        device.fcm_token_encrypted = None
+        device.fcm_token_updated_at = None
         session_ids = [row.id for row in session.query(UserSession.id).filter_by(
             tenant_id=device.tenant_id,
             user_id=device.user_id,
@@ -4280,6 +4282,8 @@ def revoke_managed_device(device_id: str):
             return _api_error("resource_not_found", "Device not found for this user and tenant.", 404)
         device.trusted = False
         device.revoked_at = device.revoked_at or _now_utc()
+        device.fcm_token_encrypted = None
+        device.fcm_token_updated_at = None
         session_ids = [row.id for row in session.query(UserSession.id).filter_by(
             tenant_id=device.tenant_id,
             user_id=device.user_id,
