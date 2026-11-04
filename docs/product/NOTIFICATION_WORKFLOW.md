@@ -82,6 +82,22 @@ At minimum, validate syntax and imports, focused unit behavior, cross-tenant iso
 - Push notifications are persisted as `CommunicationNotification` records and queued through the existing `CommunicationOutboxEntry` lease/retry/dead-letter mechanism. Firebase is called by the communications worker, never by an M-Pesa callback handler.
 - Kafka notification events are eligible for FCM only when they include an explicit `recipient` user ID. There is no implicit tenant-wide broadcast.
 - `build_notification_event` now assigns a stable event ID and accepts an explicit recipient; `publish_notification_event` refuses to publish without tenant, recipient and event ID. Transaction, reconciliation and fraud event builders accept a recipient argument. Source workflows must publish only after the business transaction commits and should retain/retry failed publication through their durable source outbox.
+
+Example source-workflow contract (the user ID must come from the authenticated tenant membership/recipient policy, never from untrusted callback data):
+
+```python
+event = transaction_notification_event(
+    transaction_summary,
+    tenant_id=authorized_tenant_id,
+    recipient=authorized_user_id,
+)
+session.commit()  # commit the business event first
+if not publish_notification_event(event):
+    # Persist/retry this event through the source workflow's durable outbox.
+    record_notification_publish_retry(event)
+```
+
+The sample's `record_notification_publish_retry` represents the source workflow's existing durable retry mechanism; it must be implemented by that workflow before treating event publication as lossless.
 - Supported domain-event mappings are transaction received/pending/failed, reconciliation exception/mismatch/completed, report ready, suspected/confirmed/blocked fraud, MFA-required security events, and provider degraded/failed. Provider messages are fixed templates, not caller-supplied text.
 - FCM payloads are data-only and contain only `event_type`, stable `event_id`, generic `title`, and generic `body`. No transaction amount, customer details, phone number, account reference, Daraja payload, or other financial PII is sent.
 - The Android app persists accepted events in its local notification center and displays system notifications subject to Android notification permission.
