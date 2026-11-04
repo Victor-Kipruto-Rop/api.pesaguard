@@ -107,3 +107,29 @@ At minimum, validate syntax and imports, focused unit behavior, cross-tenant iso
 ### Remaining production gates
 
 The implementation is not production-active until the migration is applied, the real Firebase project configuration and server secret are supplied, the worker is deployed, the event producers publish recipient-addressed notification events, and end-to-end delivery passes on a real Android device. The current Kafka consumer supports recipient-addressed notification events; source workflows that publish these events must set the authenticated recipient explicitly. Do not infer recipients by broadcasting to every member of a tenant.
+
+### Durable FCM delivery worker
+
+The FCM transport now has a dedicated PostgreSQL outbox:
+- Migration: `20261104_add_fcm_push_outbox` (after `20261104_add_device_fcm_tokens`).
+- Enqueue from the same SQLAlchemy transaction as the originating business event using `communications.fcm_outbox.enqueue_fcm_push(session, tenant_id=..., user_id=..., event_type=..., event_id=...)`.
+- The caller must supply an explicit, authorized user recipient. Do not infer recipients from a tenant ID or broadcast sensitive operational events to every tenant member.
+- Idempotency is enforced by `(tenant_id, user_id, event_id)`; reusing an event ID with a different event type is rejected.
+- Worker command: `python -m pesaguard_backend_pipeline.communications.fcm_worker`.
+- The worker claims rows with database row locks, uses expiring leases, retries with bounded exponential backoff, and dead-letters exhausted entries. A worker crash leaves a lease that becomes reclaimable after expiry.
+- The sender emits fixed, data-only templates. Transaction amounts, customer identifiers, phone numbers, callback payloads, and credentials are not included in push data.
+- FCM delivery is best-effort transport, not a financial state transition. The database remains authoritative.
+
+### Deployment checklist
+
+1. Apply Alembic migrations through the new FCM outbox revision.
+2. Set `PESAGUARD_FIREBASE_SERVICE_ACCOUNT_JSON` as a secret on the backend and FCM worker. The value is the Firebase service-account JSON string. Never add it to Git, Android resources, build logs, or the APK.
+3. Deploy a separate Render Background Worker from the same backend image/repository with command `python -m pesaguard_backend_pipeline.communications.fcm_worker`. Give it the same database connectivity and Firebase secret as the API. Set `PESAGUARD_FCM_POLL_SECONDS` and `PESAGUARD_FCM_BATCH_SIZE` only if defaults need adjustment.
+4. Configure each Android application ID in Firebase and supply the matching `app/google-services.json` to the Android build. The app currently supports the package variants documented in its README.
+5. Wire each business event producer to enqueue for the exact user IDs authorized to receive that event in the same database transaction. Do not call the FCM sender directly from a Daraja callback or reconciliation request.
+6. Verify token rotation, explicit token revocation, tenant/user isolation, duplicate event suppression, retry/dead-letter recovery, Android 13+ notification permission, and foreground/background/killed-app delivery on physical devices.
+
+### Current integration boundary
+
+The durable outbox, worker, authenticated token endpoints, encrypted token storage, and fixed-template sender are implemented. The outbox deliberately exposes an explicit-recipient enqueue API; individual transaction, reconciliation, report, and security event producers still need to pass their authorized recipient user IDs at their own commit boundary. FCM is not production-active until those producer hooks, the migration, Firebase secrets/configuration, worker deployment, and real-device checks are complete.
+
