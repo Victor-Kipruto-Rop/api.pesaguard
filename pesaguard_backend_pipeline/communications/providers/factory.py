@@ -27,6 +27,10 @@ def build_default_provider_for_channel(
     """
     if channel is CommunicationChannel.SMS:
         return build_africas_talking_provider(client)
+    if channel is CommunicationChannel.PUSH:
+        from .firebase_messaging import FirebaseMessagingProvider
+
+        return FirebaseMessagingProvider()
     if channel is CommunicationChannel.EMAIL:
         from .smtp import SmtpEmailProvider
 
