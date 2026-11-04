@@ -235,7 +235,7 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
                 push_event_type = push_event_types.get(event_name)
                 event_id = str(event.get("event_id") or event.get("id") or
                                 f"{message.topic}:{message.partition}:{message.offset}")
-                if push_event_type:
+                if event.get("delivery_channel") == "push" and push_event_type:
                     from .core.enums import CommunicationChannel
                     from .providers.factory import build_default_provider_for_channel
                     title_body = {
@@ -255,7 +255,7 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
                         correlation_id=event.get("correlation_id"),
                         trace_id=event.get("trace_id"),
                     ))
-                else:
+                elif event.get("delivery_channel") != "push":
                     NotificationService(session, provider_factory()).enqueue(NotificationRequest(
                         tenant_id=event["tenant_id"],
                         recipient=event["recipient"],
