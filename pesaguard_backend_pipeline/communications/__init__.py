@@ -9,6 +9,7 @@ from .events import (
     reconciliation_notification_event,
     security_notification_event,
     transaction_notification_event,
+    publish_notification_event,
 )
 from .providers.email import (
     EmailProviderAnalytics,
@@ -48,4 +49,5 @@ __all__ = [
     "reconciliation_notification_event",
     "security_notification_event",
     "transaction_notification_event",
+    "publish_notification_event",
 ]
