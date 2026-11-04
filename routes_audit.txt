@@ -27,6 +27,7 @@ GET /api/v1/customers/<tenant_id>/reports -> read:analytics
 GET /api/v1/customers/<tenant_id>/transactions -> read:discrepancies
 GET /api/v1/customers/<tenant_id>/transactions/<trans_id> -> read:discrepancies
 GET /api/v1/export/csv -> read:discrepancies
+GET /api/v1/fraud/assessments -> read:transactions
 GET /api/v1/iam/api-clients -> manage:api_keys
 GET /api/v1/iam/external-identities -> manage:users
 GET /api/v1/iam/identity -> UNMAPPED
@@ -35,12 +36,15 @@ GET /api/v1/iam/service-identities -> manage:users
 GET /api/v1/imports/<import_id> -> read:transactions
 GET /api/v1/lineage/transactions/<transaction_id> -> read:analytics
 GET /api/v1/metrics/merchants -> read:analytics
+GET /api/v1/notifications/preferences -> read:settings
 GET /api/v1/operations/outbox -> read:analytics
 GET /api/v1/organizations -> read:settings
 GET /api/v1/organizations/<organization_id> -> read:settings
 GET /api/v1/organizations/<organization_id>/departments -> manage:departments
 GET /api/v1/organizations/<organization_id>/teams -> manage:teams
 GET /api/v1/organizations/<organization_id>/usage -> read:usage
+GET /api/v1/reconciliation/results -> read:transactions
+GET /api/v1/support-cases/<record_id>/messages -> read:settings
 GET /assignment-queue -> read:discrepancies
 GET /auth/account/lockouts -> manage:users
 GET /auth/devices -> UNMAPPED
@@ -88,6 +92,7 @@ GET /webhooks -> manage:webhooks
 GET /webhooks/<webhook_id>/deliveries -> manage:webhooks
 PATCH /api/v1/iam/api-clients/<client_id> -> manage:api_keys
 PATCH /api/v1/iam/service-identities/<identity_id> -> manage:users
+PATCH /api/v1/notifications/preferences -> write:settings
 PATCH /api/v1/organizations/<organization_id> -> read:settings
 PATCH /providers/<provider_id> -> manage:providers
 POST /api/v1/communications/campaigns -> send:communications
@@ -124,6 +129,7 @@ POST /api/v1/organizations/<organization_id>/approvals/<approval_id>/review -> m
 POST /api/v1/organizations/<organization_id>/departments -> manage:departments
 POST /api/v1/organizations/<organization_id>/members -> manage:organizations
 POST /api/v1/organizations/<organization_id>/teams -> manage:teams
+POST /api/v1/support-cases/<record_id>/messages -> write:settings
 POST /api/v1/webhooks/africastalking/delivery -> UNMAPPED
 POST /auth/account/unlock -> manage:users
 POST /auth/admin/users/<user_id>/emergency-credential-rotation -> manage:security
@@ -206,5 +212,3 @@ PUT /api/v1/iam/password-policy -> manage:settings
 PUT /auth/mfa/policy -> manage:mfa
 PUT /escalation-rules/<rule_id> -> write:escalation_rules
 PUT /webhooks/<webhook_id> -> manage:webhooks
-GET /api/v1/reconciliation/results -> read:transactions
-GET /api/v1/fraud/assessments -> read:transactions
