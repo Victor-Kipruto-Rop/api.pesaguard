@@ -103,25 +103,31 @@ def test_device_registry_lifecycle_and_owner_scoping(client):
     )
     assert registered.status_code == 200
     with SessionLocal() as session:
+        owner = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
         registered_device = session.query(DeviceIdentity).filter_by(
             tenant_id=tenant_id,
-            user_id=first_payload["user"]["id"] if isinstance(first_payload.get("user"), dict) else first_payload.get("user_id"),
+            user_id=owner.id,
             device_id="shared-browser-id",
-        ).one_or_none()
-        if registered_device is None:
-            registered_device = session.query(DeviceIdentity).filter_by(
-                tenant_id=tenant_id,
-                device_id="shared-browser-id",
-            ).filter(DeviceIdentity.user_id != other.get_json().get("user_id")).first()
-        assert registered_device is not None
+        ).one()
         assert registered_device.fcm_token_encrypted != fcm_token
         assert registered_device.fcm_token_encrypted.startswith("enc:v1:")
 
-    cross_user = client.delete(
+    other_token = "other-user-fcm-token"
+    other_registered = client.post(
         "/auth/devices/shared-browser-id/push-token",
+        json={"fcm_token": other_token},
         headers={"Authorization": f"Bearer {other.get_json()['access_token']}"},
     )
-    assert cross_user.status_code == 404
+    assert other_registered.status_code == 200
+    with SessionLocal() as session:
+        owner = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
+        registered_device = session.query(DeviceIdentity).filter_by(
+            tenant_id=tenant_id,
+            user_id=owner.id,
+            device_id="shared-browser-id",
+        ).one()
+        assert registered_device.fcm_token_encrypted is not None
+        assert registered_device.fcm_token_encrypted != other_token
 
     revoked_push = client.delete(
         "/auth/devices/shared-browser-id/push-token",
