@@ -58,7 +58,12 @@ def process_outbox_once(
         )
         session.add(attempt)
         try:
-            provider = provider_factory()
+            channel = CommunicationChannel(notification.channel)
+            if channel is CommunicationChannel.PUSH:
+                from .providers.factory import build_default_provider_for_channel
+                provider = build_default_provider_for_channel(channel)
+            else:
+                provider = provider_factory()
             request = NotificationRequest(
                 tenant_id=notification.tenant_id,
                 recipient=notification.recipient,
@@ -211,14 +216,52 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
             event = message.value
             if event.get("recipient"):
                 from .application.notification_service import NotificationService
-                NotificationService(session, provider_factory()).enqueue(NotificationRequest(
-                    tenant_id=event["tenant_id"],
-                    recipient=event["recipient"],
-                    message=str(event.get("context", {}).get("message", event["event"])),
-                    idempotency_key=str(event.get("event_id") or f"{message.topic}:{message.partition}:{message.offset}"),
-                    correlation_id=event.get("correlation_id"),
-                    trace_id=event.get("trace_id"),
-                ))
+                event_name = str(event.get("event") or "")
+                push_event_types = {
+                    "transaction.received": "transaction_received",
+                    "transaction.pending": "transaction_received",
+                    "transaction.failed": "transaction_received",
+                    "transaction.mismatch": "reconciliation_exception",
+                    "reconciliation.exception_created": "reconciliation_exception",
+                    "fraud.suspected": "security_alert",
+                    "fraud.confirmed": "security_alert",
+                    "fraud.blocked": "security_alert",
+                    "security.mfa_required": "security_alert",
+                    "provider.degraded": "integration_unavailable",
+                    "provider.failed": "integration_unavailable",
+                }
+                push_event_type = push_event_types.get(event_name)
+                event_id = str(event.get("event_id") or event.get("id") or
+                                f"{message.topic}:{message.partition}:{message.offset}")
+                if push_event_type:
+                    from .core.enums import CommunicationChannel
+                    from .providers.factory import build_default_provider_for_channel
+                    title_body = {
+                        "transaction_received": ("M-Pesa activity received", "A new M-Pesa transaction callback was received. Open PesaGuard to review."),
+                        "reconciliation_exception": ("Reconciliation needs attention", "A reconciliation exception requires review. Open PesaGuard to investigate."),
+                        "security_alert": ("Security alert", "A security event requires your attention. Open PesaGuard to review."),
+                        "integration_unavailable": ("M-Pesa connection issue", "The M-Pesa integration is unavailable. Check PesaGuard for status."),
+                    }[push_event_type]
+                    NotificationService(session, build_default_provider_for_channel(CommunicationChannel.PUSH)).enqueue(NotificationRequest(
+                        tenant_id=event["tenant_id"],
+                        recipient=str(event["recipient"]),
+                        message=title_body[1],
+                        channel=CommunicationChannel.PUSH,
+                        priority=CommunicationPriority.HIGH if push_event_type in {"security_alert", "integration_unavailable", "reconciliation_exception"} else CommunicationPriority.NORMAL,
+                        idempotency_key=f"fcm:{event_id}:{event['recipient']}",
+                        variables={"event_type": push_event_type, "event_id": event_id},
+                        correlation_id=event.get("correlation_id"),
+                        trace_id=event.get("trace_id"),
+                    ))
+                else:
+                    NotificationService(session, provider_factory()).enqueue(NotificationRequest(
+                        tenant_id=event["tenant_id"],
+                        recipient=event["recipient"],
+                        message=str(event.get("context", {}).get("message", event_name)),
+                        idempotency_key=event_id,
+                        correlation_id=event.get("correlation_id"),
+                        trace_id=event.get("trace_id"),
+                    ))
             session.commit()
             consumer.commit()
         except Exception:
