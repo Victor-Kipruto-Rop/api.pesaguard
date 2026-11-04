@@ -333,6 +333,16 @@ def test_support_case_conversation_is_append_only_versioned_and_tenant_scoped(wo
     )
     assert injected.status_code == 400
 
+    metadata_update = client.patch(
+        f"/api/v1/support-cases/{case_id}",
+        headers=headers,
+        json={"payload": {"category": "integration", "priority": "high"}, "version": added.get_json()["version"]},
+    )
+    assert metadata_update.status_code == 200
+    preserved = client.get(f"/api/v1/support-cases/{case_id}/messages", headers=headers)
+    assert preserved.get_json()["total"] == 1
+    assert preserved.get_json()["items"][0]["id"] == added.get_json()["item"]["id"]
+
 
 def test_notification_preferences_are_user_and_tenant_scoped(workflow_client):
     client, app_module, headers = workflow_client
