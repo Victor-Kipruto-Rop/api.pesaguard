@@ -94,6 +94,41 @@ def test_device_registry_lifecycle_and_owner_scoping(client):
     first_payload = first.get_json()
     first_headers = {"Authorization": f"Bearer {first_payload['access_token']}"}
 
+    # FCM tokens are bound to the authenticated user/device and encrypted at rest.
+    fcm_token = "test-fcm-registration-token-value"
+    registered = client.post(
+        "/auth/devices/shared-browser-id/push-token",
+        json={"fcm_token": fcm_token},
+        headers=first_headers,
+    )
+    assert registered.status_code == 200
+    with SessionLocal() as session:
+        registered_device = session.query(DeviceIdentity).filter_by(
+            tenant_id=tenant_id,
+            user_id=first_payload["user"]["id"] if isinstance(first_payload.get("user"), dict) else first_payload.get("user_id"),
+            device_id="shared-browser-id",
+        ).one_or_none()
+        if registered_device is None:
+            registered_device = session.query(DeviceIdentity).filter_by(
+                tenant_id=tenant_id,
+                device_id="shared-browser-id",
+            ).filter(DeviceIdentity.user_id != other.get_json().get("user_id")).first()
+        assert registered_device is not None
+        assert registered_device.fcm_token_encrypted != fcm_token
+        assert registered_device.fcm_token_encrypted.startswith("enc:v1:")
+
+    cross_user = client.delete(
+        "/auth/devices/shared-browser-id/push-token",
+        headers={"Authorization": f"Bearer {other.get_json()['access_token']}"},
+    )
+    assert cross_user.status_code == 404
+
+    revoked_push = client.delete(
+        "/auth/devices/shared-browser-id/push-token",
+        headers=first_headers,
+    )
+    assert revoked_push.status_code == 200
+
     listed = client.get("/auth/devices", headers=first_headers)
     assert listed.status_code == 200
     devices = listed.get_json()["devices"]
