@@ -81,3 +81,23 @@ def test_push_provider_rejects_unknown_event_without_retry(monkeypatch):
         FirebaseMessagingProvider().send(request)
     assert error.value.code == "INVALID_PUSH_EVENT"
     assert error.value.retryable is False
+
+
+
+def test_notification_event_requires_explicit_user_recipient_for_publication(caplog):
+    from pesaguard_backend_pipeline.communications.events import (
+        build_notification_event,
+        publish_notification_event,
+    )
+
+    event = build_notification_event(
+        "transaction.received",
+        tenant_id="tenant_a",
+        recipient="user_a",
+        context={"trans_id": "redacted-reference"},
+    )
+    assert event["event_id"].startswith("evt_")
+    assert event["recipient"] == "user_a"
+
+    tenant_only = build_notification_event("transaction.received", tenant_id="tenant_a")
+    assert publish_notification_event(tenant_only) is False
