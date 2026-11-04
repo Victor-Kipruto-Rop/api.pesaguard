@@ -151,6 +151,12 @@ def test_schedule_validation_and_report_summary_execution(workflow_client):
     assert item["payload"]["result"]["report_type"] == "reconciliation_summary"
     assert item["payload"]["execution_mode"] == "synchronous_summary"
 
+    download = client.get(f"/api/v1/report-runs/{item['id']}/download", headers=headers)
+    assert download.status_code == 200
+    assert download.mimetype == "text/csv"
+    assert "attachment;" in download.headers["Content-Disposition"]
+    assert "transaction_count" in download.get_data(as_text=True)
+
 
 def test_workflow_update_uses_version_conflict_guard(workflow_client):
     client, _, headers = workflow_client
