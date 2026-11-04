@@ -292,3 +292,78 @@ def test_schedules_cannot_enter_scheduled_state_without_valid_config(workflow_cl
     )
     assert scheduled_reconciliation.status_code == 400
     assert scheduled_reconciliation.get_json()["error"] == "schedule_required"
+
+
+def test_support_case_conversation_is_append_only_versioned_and_tenant_scoped(workflow_client):
+    client, _, headers = workflow_client
+    created = client.post(
+        "/api/v1/support-cases",
+        headers=headers,
+        json={"title": "M-Pesa callback delay", "payload": {"category": "integration"}},
+    )
+    assert created.status_code == 201
+    item = created.get_json()["item"]
+    case_id = item["id"]
+
+    added = client.post(
+        f"/api/v1/support-cases/{case_id}/messages",
+        headers=headers,
+        json={"message": "Our M-Pesa callback appears delayed.", "version": item["version"]},
+    )
+    assert added.status_code == 201
+    assert added.get_json()["item"]["author_type"] == "customer"
+    assert added.get_json()["version"] == item["version"] + 1
+
+    history = client.get(f"/api/v1/support-cases/{case_id}/messages", headers=headers)
+    assert history.status_code == 200
+    assert history.get_json()["total"] == 1
+    assert history.get_json()["items"][0]["message"] == "Our M-Pesa callback appears delayed."
+
+    stale = client.post(
+        f"/api/v1/support-cases/{case_id}/messages",
+        headers=headers,
+        json={"message": "This should not overwrite history.", "version": item["version"]},
+    )
+    assert stale.status_code == 409
+
+    injected = client.patch(
+        f"/api/v1/support-cases/{case_id}",
+        headers=headers,
+        json={"payload": {"messages": [{"message": "overwrite"}]}, "version": added.get_json()["version"]},
+    )
+    assert injected.status_code == 400
+
+
+def test_notification_preferences_are_user_and_tenant_scoped(workflow_client):
+    client, app_module, headers = workflow_client
+    initial = client.get("/api/v1/notifications/preferences", headers=headers)
+    assert initial.status_code == 200
+    assert initial.get_json()["item"]["channels"] == ["push"]
+
+    saved = client.patch(
+        "/api/v1/notifications/preferences",
+        headers=headers,
+        json={
+            "channels": ["push", "email"],
+            "quiet_hours_start": "21:00",
+            "quiet_hours_end": "07:00",
+            "timezone": "Africa/Nairobi",
+        },
+    )
+    assert saved.status_code == 200
+    assert saved.get_json()["item"]["channels"] == ["email", "push"]
+    assert saved.get_json()["item"]["quiet_hours_start"] == "21:00"
+
+    invalid = client.patch(
+        "/api/v1/notifications/preferences",
+        headers=headers,
+        json={"channels": ["sms"], "quiet_hours_start": "25:00", "quiet_hours_end": "07:00"},
+    )
+    assert invalid.status_code == 400
+
+    with app_module.SessionLocal() as session:
+        from pesaguard_backend_pipeline.communications.models import CommunicationPreference
+        rows = session.query(CommunicationPreference).all()
+        assert len(rows) == 1
+        assert rows[0].tenant_id == "tenant-a"
+        assert rows[0].recipient == "workflow-admin"
