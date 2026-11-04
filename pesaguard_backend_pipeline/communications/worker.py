@@ -238,6 +238,18 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
                 if event.get("delivery_channel") == "push" and push_event_type:
                     from .core.enums import CommunicationChannel
                     from .providers.factory import build_default_provider_for_channel
+                    from .models import CommunicationPreference, CommunicationOutboxEntry
+                    from .policy import NotificationPolicyEngine, PolicyDecision
+                    tenant_id = str(event["tenant_id"])
+                    recipient = str(event["recipient"])
+                    preference = session.query(CommunicationPreference).filter_by(
+                        tenant_id=tenant_id, recipient=recipient
+                    ).one_or_none()
+                    enabled_channels = set(preference.channels or []) if preference is not None else {"push"}
+                    if "push" not in enabled_channels:
+                        session.commit()
+                        consumer.commit()
+                        continue
                     title_body = {
                         "transaction_received": ("M-Pesa activity received", "A new M-Pesa transaction callback was received. Open PesaGuard to review."),
                         "reconciliation_exception": ("Reconciliation needs attention", "A reconciliation exception requires review. Open PesaGuard to investigate."),
@@ -246,17 +258,37 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
                         "security_alert": ("Security alert", "A security event requires your attention. Open PesaGuard to review."),
                         "integration_unavailable": ("M-Pesa connection issue", "The M-Pesa integration is unavailable. Check PesaGuard for status."),
                     }[push_event_type]
-                    NotificationService(session, build_default_provider_for_channel(CommunicationChannel.PUSH)).enqueue(NotificationRequest(
-                        tenant_id=event["tenant_id"],
-                        recipient=str(event["recipient"]),
+                    priority = (
+                        CommunicationPriority.CRITICAL if push_event_type == "security_alert"
+                        else CommunicationPriority.HIGH if push_event_type in {"integration_unavailable", "reconciliation_exception"}
+                        else CommunicationPriority.NORMAL
+                    )
+                    notification = NotificationService(
+                        session, build_default_provider_for_channel(CommunicationChannel.PUSH)
+                    ).enqueue(NotificationRequest(
+                        tenant_id=tenant_id,
+                        recipient=recipient,
                         message=title_body[1],
                         channel=CommunicationChannel.PUSH,
-                        priority=CommunicationPriority.HIGH if push_event_type in {"security_alert", "integration_unavailable", "reconciliation_exception"} else CommunicationPriority.NORMAL,
-                        idempotency_key=f"fcm:{event_id}:{event['recipient']}",
+                        priority=priority,
+                        idempotency_key=f"fcm:{event_id}:{recipient}",
                         variables={"event_type": push_event_type, "event_id": event_id},
                         correlation_id=event.get("correlation_id"),
                         trace_id=event.get("trace_id"),
                     ))
+                    if preference is not None and preference.quiet_hours_start and preference.quiet_hours_end:
+                        engine = NotificationPolicyEngine()
+                        decision = engine._apply_quiet_hours(
+                            PolicyDecision(channels=(CommunicationChannel.PUSH,), priority=priority),
+                            {"critical_override_quiet_hours": True},
+                            preference,
+                        )
+                        if decision.delay_until is not None:
+                            outbox_entry = session.query(CommunicationOutboxEntry).filter_by(
+                                notification_id=notification.id
+                            ).one_or_none()
+                            if outbox_entry is not None:
+                                outbox_entry.available_at = decision.delay_until
                 elif event.get("delivery_channel") != "push":
                     NotificationService(session, provider_factory()).enqueue(NotificationRequest(
                         tenant_id=event["tenant_id"],
