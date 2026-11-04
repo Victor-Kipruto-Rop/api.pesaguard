@@ -20,6 +20,7 @@ from action_audit import ActionAuditRecord, persist_audit_event
 from models import DeletionRequest, Discrepancy, Transaction
 from deletion_workflow import DeletionWorkflow, DeletionWorkflowError
 from workflow_models import TenantWorkflowRecord
+from communications.models import CommunicationPreference
 
 DOMAIN_PATHS = {
     "reconciliation-runs": "reconciliation_run",
@@ -758,6 +759,195 @@ def create_workflow_blueprint(session_factory):
         except Exception:
             session.rollback()
             return jsonify({"error": "evidence_persistence_failed", "message": "Evidence could not be attached."}), 500
+        finally:
+            session.close()
+
+
+    @bp.get("/api/v1/notifications/preferences")
+    @require_auth("read:settings")
+    def get_notification_preferences():
+        tenant_id, user_id = _tenant_user()
+        if not tenant_id:
+            return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+        session = session_factory()
+        try:
+            preference = session.query(CommunicationPreference).filter_by(
+                tenant_id=tenant_id, recipient=user_id
+            ).one_or_none()
+            if preference is None:
+                return jsonify({"item": {
+                    "channels": ["push"],
+                    "quiet_hours_start": None,
+                    "quiet_hours_end": None,
+                    "timezone": "Africa/Nairobi",
+                    "marketing_opt_in": False,
+                }})
+            return jsonify({"item": {
+                "channels": list(preference.channels or []),
+                "quiet_hours_start": preference.quiet_hours_start,
+                "quiet_hours_end": preference.quiet_hours_end,
+                "timezone": preference.timezone,
+                "marketing_opt_in": False,
+                "updated_at": preference.updated_at.isoformat() if preference.updated_at else None,
+            }})
+        finally:
+            session.close()
+
+    @bp.patch("/api/v1/notifications/preferences")
+    @require_auth("write:settings")
+    def update_notification_preferences():
+        tenant_id, user_id = _tenant_user()
+        if not tenant_id:
+            return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+        body, error = _json_object()
+        if error:
+            return error
+        allowed = {"channels", "quiet_hours_start", "quiet_hours_end", "timezone"}
+        if set(body) - allowed:
+            return jsonify({"error": "unsupported_preference_field", "message": "Only channels, quiet hours and timezone can be changed."}), 400
+        channels = body.get("channels", ["push"])
+        if not isinstance(channels, list) or any(not isinstance(item, str) for item in channels):
+            return jsonify({"error": "invalid_channels", "message": "channels must be a list of supported channel names."}), 400
+        normalized_channels = sorted(set(item.strip().lower() for item in channels))
+        if any(item not in {"push", "email"} for item in normalized_channels):
+            return jsonify({"error": "invalid_channels", "message": "Supported notification channels are push and email."}), 400
+        start = body.get("quiet_hours_start")
+        end = body.get("quiet_hours_end")
+        if (start is None) != (end is None):
+            return jsonify({"error": "invalid_quiet_hours", "message": "Set both quiet-hours boundaries or set both to null."}), 400
+        import re
+        if start is not None and (
+            not isinstance(start, str) or not re.fullmatch(r"(?:[01]\\d|2[0-3]):[0-5]\\d", start)
+            or not isinstance(end, str) or not re.fullmatch(r"(?:[01]\\d|2[0-3]):[0-5]\\d", end)
+            or start == end
+        ):
+            return jsonify({"error": "invalid_quiet_hours", "message": "Quiet hours must use distinct 24-hour HH:MM boundaries."}), 400
+        timezone_name = body.get("timezone", "Africa/Nairobi")
+        if not isinstance(timezone_name, str) or len(timezone_name) > 64:
+            return jsonify({"error": "invalid_timezone", "message": "timezone must be a valid IANA timezone."}), 400
+        try:
+            ZoneInfo(timezone_name)
+        except (ZoneInfoNotFoundError, ValueError):
+            return jsonify({"error": "invalid_timezone", "message": "timezone must be a valid IANA timezone."}), 400
+        session = session_factory()
+        try:
+            preference = session.query(CommunicationPreference).filter_by(
+                tenant_id=tenant_id, recipient=user_id
+            ).with_for_update().one_or_none()
+            if preference is None:
+                preference = CommunicationPreference(
+                    id="pref_" + uuid.uuid4().hex,
+                    tenant_id=tenant_id,
+                    recipient=user_id,
+                    channels=normalized_channels,
+                    quiet_hours_start=start,
+                    quiet_hours_end=end,
+                    timezone=timezone_name,
+                    marketing_opt_in=0,
+                    updated_at=datetime.now(timezone.utc),
+                )
+                session.add(preference)
+            else:
+                preference.channels = normalized_channels
+                preference.quiet_hours_start = start
+                preference.quiet_hours_end = end
+                preference.timezone = timezone_name
+                preference.marketing_opt_in = 0
+                preference.updated_at = datetime.now(timezone.utc)
+            _record_workflow_audit(
+                session, tenant_id=tenant_id, user_id=user_id,
+                action="configuration.updated", domain="notification_preferences",
+                record_id=preference.id, operation="preferences_updated", version=1,
+            )
+            session.commit()
+            return jsonify({"item": {
+                "channels": list(preference.channels or []),
+                "quiet_hours_start": preference.quiet_hours_start,
+                "quiet_hours_end": preference.quiet_hours_end,
+                "timezone": preference.timezone,
+                "marketing_opt_in": False,
+                "updated_at": preference.updated_at.isoformat() if preference.updated_at else None,
+            }})
+        except Exception:
+            session.rollback()
+            return jsonify({"error": "notification_preferences_update_failed", "message": "Notification preferences could not be saved."}), 500
+        finally:
+            session.close()
+
+    @bp.get("/api/v1/support-cases/<record_id>/messages")
+    @require_auth("read:settings")
+    def list_support_case_messages(record_id):
+        result, error = _get_domain_record("support_case", record_id)
+        if error:
+            return error
+        session, record = result
+        try:
+            messages = list((record.payload or {}).get("messages") or [])
+            return jsonify({"items": messages[-100:], "total": len(messages), "version": record.version})
+        finally:
+            session.close()
+
+    @bp.post("/api/v1/support-cases/<record_id>/messages")
+    @require_auth("write:settings")
+    def add_support_case_message(record_id):
+        tenant_id, user_id = _tenant_user()
+        if not tenant_id:
+            return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+        body, error = _json_object()
+        if error:
+            return error
+        message_text = body.get("message")
+        version = body.get("version")
+        if not isinstance(message_text, str) or not message_text.strip() or len(message_text.strip()) > 4000:
+            return jsonify({"error": "validation_error", "message": "message must contain 1 to 4000 characters."}), 400
+        if not isinstance(version, int) or isinstance(version, bool) or version < 1:
+            return jsonify({"error": "version_required", "message": "The current support-case version is required."}), 400
+        # Never accept raw callback payloads, credentials, or authentication material in support messages.
+        lowered = message_text.lower()
+        forbidden_markers = ("-----begin private key-----", "authorization: bearer", "access_token=", "client_secret=", "consumer_secret=")
+        if any(marker in lowered for marker in forbidden_markers):
+            return jsonify({"error": "sensitive_content_rejected", "message": "Do not include credentials or private keys in support messages."}), 400
+        result, error = _get_domain_record("support_case", record_id)
+        if error:
+            return error
+        session, record = result
+        try:
+            record = session.query(TenantWorkflowRecord).filter_by(
+                id=record_id, tenant_id=tenant_id, domain="support_case"
+            ).with_for_update().one_or_none()
+            if record is None:
+                return jsonify({"error": "not_found", "message": "Support case was not found."}), 404
+            if record.version != version:
+                return jsonify({"error": "version_conflict", "message": "The support case changed; reload before sending.", "current_version": record.version}), 409
+            if record.status == "closed":
+                return jsonify({"error": "case_closed", "message": "A closed support case cannot receive new messages."}), 409
+            payload = dict(record.payload or {})
+            messages = list(payload.get("messages") or [])
+            if len(messages) >= 500:
+                return jsonify({"error": "message_limit_reached", "message": "This case has reached its message history limit."}), 409
+            item = {
+                "id": "msg_" + uuid.uuid4().hex,
+                "author_id": user_id,
+                "author_type": "customer",
+                "message": message_text.strip(),
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+            messages.append(item)
+            payload["messages"] = messages
+            record.payload = payload
+            record.updated_by = user_id
+            record.updated_at = datetime.now(timezone.utc)
+            record.version += 1
+            _record_workflow_audit(
+                session, tenant_id=tenant_id, user_id=user_id,
+                action="configuration.updated", domain="support_case",
+                record_id=record.id, operation="message_added", version=record.version,
+            )
+            session.commit()
+            return jsonify({"item": item, "version": record.version}), 201
+        except Exception:
+            session.rollback()
+            return jsonify({"error": "support_message_failed", "message": "The support message could not be saved."}), 500
         finally:
             session.close()
 
