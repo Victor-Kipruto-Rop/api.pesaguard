@@ -8,11 +8,13 @@ at the configured time. Report runs execute a bounded persisted-data summary.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import csv
+import io
 import uuid
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from typing import Any
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, Response, jsonify, request
 from sqlalchemy import func
 
 from auth_rbac import get_current_user, require_auth
@@ -128,6 +130,13 @@ def _contains_sensitive_evidence(value):
     elif isinstance(value, list):
         return any(_contains_sensitive_evidence(item) for item in value)
     return False
+
+
+
+def _csv_safe(value: Any) -> str:
+    """Prevent spreadsheet formula execution in user-controlled report cells."""
+    text = "" if value is None else str(value)
+    return "'" + text if text.lstrip(" \\t\\r\\n")[:1] in {"=", "+", "-", "@"} else text
 
 
 def create_workflow_blueprint(session_factory):
@@ -954,6 +963,88 @@ def create_workflow_blueprint(session_factory):
         except Exception:
             session.rollback()
             return jsonify({"error": "support_message_failed", "message": "The support message could not be saved."}), 500
+        finally:
+            session.close()
+
+
+    @bp.get("/api/v1/report-runs/<record_id>/download")
+    @require_auth("read:analytics")
+    def download_report_csv(record_id):
+        tenant_id, user_id = _tenant_user()
+        if not tenant_id:
+            return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+        result, error = _get_domain_record("report_run", record_id)
+        if error:
+            return error
+        session, record = result
+        try:
+            if record.status != "completed":
+                return jsonify({"error": "report_not_ready", "message": "Only completed report runs can be downloaded."}), 409
+            report_type = (record.payload or {}).get("report_type")
+            if report_type not in {"transactions", "discrepancies", "reconciliation_summary"}:
+                return jsonify({"error": "unsupported_report_type", "message": "This report type cannot be exported."}), 409
+            output = io.StringIO(newline="")
+            if report_type == "transactions":
+                fields = ["transaction_reference", "amount", "currency", "status", "transaction_time", "received_at"]
+                writer = csv.DictWriter(output, fieldnames=fields)
+                writer.writeheader()
+                rows = session.query(Transaction).filter(
+                    Transaction.tenant_id == tenant_id
+                ).order_by(Transaction.created_at.desc(), Transaction.id.desc()).limit(5000).all()
+                for row in rows:
+                    values = {
+                        "transaction_reference": row.trans_id,
+                        "amount": str(row.trans_amount),
+                        "currency": row.currency,
+                        "status": row.status,
+                        "transaction_time": row.trans_time,
+                        "received_at": row.created_at.isoformat() if row.created_at else "",
+                    }
+                    writer.writerow({key: _csv_safe(value) for key, value in values.items()})
+            elif report_type == "discrepancies":
+                fields = ["transaction_reference", "anomaly_type", "status", "severity", "resolved", "detected_at"]
+                writer = csv.DictWriter(output, fieldnames=fields)
+                writer.writeheader()
+                rows = session.query(Discrepancy).filter(
+                    Discrepancy.tenant_id == tenant_id
+                ).order_by(Discrepancy.detected_at.desc(), Discrepancy.id.desc()).limit(5000).all()
+                for row in rows:
+                    values = {
+                        "transaction_reference": row.trans_id,
+                        "anomaly_type": row.anomaly_type,
+                        "status": row.status,
+                        "severity": row.severity,
+                        "resolved": "true" if row.resolved else "false",
+                        "detected_at": row.detected_at.isoformat() if row.detected_at else "",
+                    }
+                    writer.writerow({key: _csv_safe(value) for key, value in values.items()})
+            else:
+                fields = ["metric", "value"]
+                writer = csv.DictWriter(output, fieldnames=fields)
+                writer.writeheader()
+                summary = dict((record.payload or {}).get("result") or {})
+                for key, value in sorted(summary.items()):
+                    writer.writerow({"metric": _csv_safe(key), "value": _csv_safe(value)})
+            _record_workflow_audit(
+                session, tenant_id=tenant_id, user_id=user_id,
+                action="export.created", domain="report_run", record_id=record.id,
+                operation="report_csv_downloaded", version=record.version,
+            )
+            session.commit()
+            output.seek(0)
+            filename = f"pesaguard-report-{record.id}.csv"
+            return Response(
+                output.getvalue(),
+                mimetype="text/csv; charset=utf-8",
+                headers={
+                    "Content-Disposition": f'attachment; filename="{filename}"',
+                    "Cache-Control": "no-store",
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
+        except Exception:
+            session.rollback()
+            return jsonify({"error": "report_download_failed", "message": "The report could not be generated."}), 500
         finally:
             session.close()
 
