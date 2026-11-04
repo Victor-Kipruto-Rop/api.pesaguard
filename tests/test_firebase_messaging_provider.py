@@ -31,6 +31,7 @@ def test_push_provider_uses_explicit_tenant_user_and_event(monkeypatch):
         return {"attempted": 1, "sent": 1, "invalid": 0}
 
     push_module.send_user_push = send_user_push
+    push_module.FirebaseDeliveryError = RuntimeError
     app_module = ModuleType("pesaguard_backend_pipeline.app_4_advanced_features")
     app_module.SessionLocal = lambda: session
     monkeypatch.setitem(sys.modules, push_module.__name__, push_module)
@@ -62,6 +63,7 @@ def test_push_provider_rejects_unknown_event_without_retry(monkeypatch):
         raise ValueError("Unsupported push event type")
 
     push_module.send_user_push = send_user_push
+    push_module.FirebaseDeliveryError = RuntimeError
     app_module = ModuleType("pesaguard_backend_pipeline.app_4_advanced_features")
     app_module.SessionLocal = lambda: SimpleNamespace(close=lambda: None)
     monkeypatch.setitem(sys.modules, push_module.__name__, push_module)
