@@ -18,6 +18,11 @@ from pesaguard_backend_pipeline.models import DeviceIdentity
 
 logger = logging.getLogger(__name__)
 
+
+class FirebaseDeliveryError(RuntimeError):
+    """Transient provider delivery failure; safe for bounded outbox retry."""
+
+
 SUPPORTED_EVENTS = {
     "transaction_received": (
         "M-Pesa activity received",
@@ -140,5 +145,5 @@ def send_user_push(
     if failed:
         # Retry the outbox entry. Android deduplicates by stable event_id, so
         # devices that already received this event safely ignore a retry.
-        raise RuntimeError("One or more FCM device deliveries failed")
+        raise FirebaseDeliveryError("One or more FCM device deliveries failed")
     return {"attempted": len(devices), "sent": sent, "invalid": invalid}
