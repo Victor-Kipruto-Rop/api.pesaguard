@@ -9,6 +9,7 @@ class CommunicationChannel(StrEnum):
     VOICE = "voice"
     USSD = "ussd"
     WHATSAPP = "whatsapp"
+    PUSH = "push"
 
 
 class CommunicationPriority(StrEnum):
