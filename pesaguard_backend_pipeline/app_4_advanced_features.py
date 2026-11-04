@@ -4127,6 +4127,59 @@ def list_devices():
         session.close()
 
 
+@_idempotent_route("/auth/devices/<device_id>/push-token", methods=["POST"])
+@require_auth()
+def register_device_push_token(device_id: str):
+    """Register or rotate the caller-owned device's FCM token."""
+    user = get_current_user()
+    payload = request.get_json(silent=True) or {}
+    token = payload.get("fcm_token")
+    if not isinstance(token, str) or not token.strip() or len(token) > 4096:
+        return _api_error("invalid_request", "fcm_token must contain 1 to 4096 characters.", 400)
+    session = SessionLocal()
+    try:
+        device = session.query(DeviceIdentity).filter_by(
+            tenant_id=user.tenant_id,
+            user_id=user.user_id,
+            device_id=device_id,
+            revoked_at=None,
+        ).first()
+        if device is None:
+            return _api_error("resource_not_found", "Active device not found for this user and tenant.", 404)
+        device.fcm_token_encrypted = encrypt_value(token.strip())
+        device.fcm_token_updated_at = _now_utc()
+        session.commit()
+        return _api_success({
+            "device_id": device.device_id,
+            "push_registration": "registered",
+            "updated_at": device.fcm_token_updated_at.isoformat(),
+        }, 200)
+    finally:
+        session.close()
+
+
+@_idempotent_route("/auth/devices/<device_id>/push-token", methods=["DELETE"])
+@require_auth()
+def revoke_device_push_token(device_id: str):
+    """Remove push delivery for the caller-owned device."""
+    user = get_current_user()
+    session = SessionLocal()
+    try:
+        device = session.query(DeviceIdentity).filter_by(
+            tenant_id=user.tenant_id,
+            user_id=user.user_id,
+            device_id=device_id,
+        ).first()
+        if device is None:
+            return _api_error("resource_not_found", "Device not found for this user and tenant.", 404)
+        device.fcm_token_encrypted = None
+        device.fcm_token_updated_at = None
+        session.commit()
+        return _api_success({"device_id": device.device_id, "push_registration": "revoked"}, 200)
+    finally:
+        session.close()
+
+
 @_idempotent_route("/auth/devices/<device_id>/rename", methods=["POST"])
 @require_auth()
 def rename_device(device_id: str):
