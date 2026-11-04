@@ -314,6 +314,9 @@ def create_workflow_blueprint(session_factory):
                 return None, "evidence must be a list with at most 100 items"
             if any(not isinstance(item, dict) for item in evidence):
                 return None, "each evidence item must be an object"
+        elif domain == "support_case":
+            if "messages" in payload:
+                return None, "support messages must use the append-only messages endpoint"
         return {"title": title.strip() if isinstance(title, str) else None,
                 "description": description,
                 "payload": payload,
@@ -817,8 +820,8 @@ def create_workflow_blueprint(session_factory):
             return jsonify({"error": "invalid_quiet_hours", "message": "Set both quiet-hours boundaries or set both to null."}), 400
         import re
         if start is not None and (
-            not isinstance(start, str) or not re.fullmatch(r"(?:[01]\\d|2[0-3]):[0-5]\\d", start)
-            or not isinstance(end, str) or not re.fullmatch(r"(?:[01]\\d|2[0-3]):[0-5]\\d", end)
+            not isinstance(start, str) or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", start)
+            or not isinstance(end, str) or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", end)
             or start == end
         ):
             return jsonify({"error": "invalid_quiet_hours", "message": "Quiet hours must use distinct 24-hour HH:MM boundaries."}), 400
