@@ -62,3 +62,6 @@ opentelemetry-instrumentation-redis==0.57b0
 opentelemetry-instrumentation-kafka-python==0.57b0
 opentelemetry-instrumentation-requests==0.57b0
 opentelemetry-instrumentation-httpx==0.57b0
+
+# Firebase Cloud Messaging delivery (server-side only; service account via secret env).
+firebase-admin==7.7.0
