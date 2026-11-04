@@ -258,6 +258,7 @@ def safe_public_error(internal_reason: str) -> str:
 
 
 ENDPOINT_PERMISSIONS: Dict[str, str] = {
+    "GET /api/v1/report-runs/<record_id>/download": "read:analytics",
     "GET /api/v1/notifications/preferences": "read:settings",
     "PATCH /api/v1/notifications/preferences": "write:settings",
     "GET /api/v1/support-cases/<record_id>/messages": "read:settings",
