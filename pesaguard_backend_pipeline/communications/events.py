@@ -46,9 +46,12 @@ def build_notification_event(
         raise ValueError(f"unsupported notification event: {event}")
     if not isinstance(tenant_id, str) or not tenant_id.strip():
         raise ValueError("tenant_id must be a non-empty string")
+    normalized_event_id = str(event_id).strip() if event_id is not None else f"evt_{uuid.uuid4().hex}"
+    if not normalized_event_id or len(normalized_event_id) > 128:
+        raise ValueError("event_id must contain 1 to 128 characters")
     payload = {
         "event": event,
-        "event_id": (event_id or f"evt_{uuid.uuid4().hex}").strip(),
+        "event_id": normalized_event_id,
         "tenant_id": tenant_id.strip(),
         "recipient": recipient.strip() if isinstance(recipient, str) and recipient.strip() else None,
         "context": dict(context or {}),
