@@ -81,7 +81,8 @@ At minimum, validate syntax and imports, focused unit behavior, cross-tenant iso
 - `push` is a first-class communications channel backed by `FirebaseMessagingProvider`.
 - Push notifications are persisted as `CommunicationNotification` records and queued through the existing `CommunicationOutboxEntry` lease/retry/dead-letter mechanism. Firebase is called by the communications worker, never by an M-Pesa callback handler.
 - Kafka notification events are eligible for FCM only when they include an explicit `recipient` user ID. There is no implicit tenant-wide broadcast.
-- Supported domain-event mappings are transaction received/pending/failed, reconciliation exception/mismatch, suspected/confirmed/blocked fraud, MFA-required security events, and provider degraded/failed. Provider messages are fixed templates, not caller-supplied text.
+- `build_notification_event` now assigns a stable event ID and accepts an explicit recipient; `publish_notification_event` refuses to publish without tenant, recipient and event ID. Transaction, reconciliation and fraud event builders accept a recipient argument. Source workflows must publish only after the business transaction commits and should retain/retry failed publication through their durable source outbox.
+- Supported domain-event mappings are transaction received/pending/failed, reconciliation exception/mismatch/completed, report ready, suspected/confirmed/blocked fraud, MFA-required security events, and provider degraded/failed. Provider messages are fixed templates, not caller-supplied text.
 - FCM payloads are data-only and contain only `event_type`, stable `event_id`, generic `title`, and generic `body`. No transaction amount, customer details, phone number, account reference, Daraja payload, or other financial PII is sent.
 - The Android app persists accepted events in its local notification center and displays system notifications subject to Android notification permission.
 
