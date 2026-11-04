@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from typing import Any, Mapping
+import uuid
 
 from topics import TOPIC_COMMUNICATION_AUDIT, TOPIC_NOTIFICATION_EVENTS, TOPIC_NOTIFICATION_STATUS
 
@@ -37,6 +38,7 @@ def build_notification_event(
     context: Mapping[str, Any] | None = None,
     correlation_id: str | None = None,
     trace_id: str | None = None,
+    event_id: str | None = None,
 ) -> dict[str, Any]:
     if event not in SUPPORTED_NOTIFICATION_EVENTS:
         raise ValueError(f"unsupported notification event: {event}")
@@ -44,6 +46,7 @@ def build_notification_event(
         raise ValueError("tenant_id must be a non-empty string")
     payload = {
         "event": event,
+        "event_id": (event_id or f"evt_{uuid.uuid4().hex}").strip(),
         "tenant_id": tenant_id.strip(),
         "recipient": recipient.strip() if isinstance(recipient, str) and recipient.strip() else None,
         "context": dict(context or {}),
@@ -55,31 +58,67 @@ def build_notification_event(
     return payload
 
 
-def discrepancy_notification_event(evaluation: Mapping[str, Any], tenant_id: str) -> dict[str, Any]:
+def discrepancy_notification_event(evaluation: Mapping[str, Any], tenant_id: str, recipient: str | None = None) -> dict[str, Any]:
     status = str(evaluation.get("status") or "needs_review")
     event = "reconciliation.exception_created" if status in {"needs_review", "missing_payment"} else "transaction.mismatch"
     return build_notification_event(
         event,
         tenant_id=tenant_id,
+        recipient=recipient,
         context=dict(evaluation),
         correlation_id=str(evaluation.get("trans_id") or ""),
     )
 
 
-def transaction_notification_event(transaction: Mapping[str, Any], tenant_id: str, event: str = "transaction.received") -> dict[str, Any]:
-    return build_notification_event(event, tenant_id=tenant_id, context=dict(transaction), correlation_id=str(transaction.get("trans_id") or ""))
+def transaction_notification_event(transaction: Mapping[str, Any], tenant_id: str, event: str = "transaction.received", recipient: str | None = None) -> dict[str, Any]:
+    return build_notification_event(event, tenant_id=tenant_id, recipient=recipient, context=dict(transaction), correlation_id=str(transaction.get("trans_id") or ""))
 
 
-def fraud_notification_event(finding: Mapping[str, Any], tenant_id: str, event: str = "fraud.suspected") -> dict[str, Any]:
-    return build_notification_event(event, tenant_id=tenant_id, context=dict(finding), correlation_id=str(finding.get("transaction_id") or finding.get("trans_id") or ""))
+def fraud_notification_event(finding: Mapping[str, Any], tenant_id: str, event: str = "fraud.suspected", recipient: str | None = None) -> dict[str, Any]:
+    return build_notification_event(event, tenant_id=tenant_id, recipient=recipient, context=dict(finding), correlation_id=str(finding.get("transaction_id") or finding.get("trans_id") or ""))
 
 
 def security_notification_event(details: Mapping[str, Any], tenant_id: str, event: str = "security.mfa_required") -> dict[str, Any]:
     return build_notification_event(event, tenant_id=tenant_id, context=dict(details), recipient=details.get("recipient"))
 
 
-def reconciliation_notification_event(evaluation: Mapping[str, Any], tenant_id: str, resolved: bool = False) -> dict[str, Any]:
-    return discrepancy_notification_event({**evaluation, "status": "resolved" if resolved else evaluation.get("status")}, tenant_id)
+def reconciliation_notification_event(evaluation: Mapping[str, Any], tenant_id: str, resolved: bool = False, recipient: str | None = None) -> dict[str, Any]:
+    return discrepancy_notification_event({**evaluation, "status": "resolved" if resolved else evaluation.get("status")}, tenant_id, recipient=recipient)
+
+
+def publish_notification_event(payload: Mapping[str, Any], topic: str = NOTIFICATION_EVENT_TOPIC) -> bool:
+    """Publish a recipient-addressed event after its source transaction commits.
+
+    The explicit recipient is a PesaGuard user ID, not a tenant ID or a device
+    token. Without it the helper refuses publication rather than broadcasting
+    operational details to every user in a tenant.
+    """
+    import logging
+
+    tenant_id = str(payload.get("tenant_id") or "").strip()
+    recipient = str(payload.get("recipient") or "").strip()
+    event_id = str(payload.get("event_id") or "").strip()
+    if not tenant_id or not recipient or not event_id:
+        logging.getLogger("pesaguard.communications").warning(
+            "recipient-addressed notification event rejected: tenant, recipient and event_id are required"
+        )
+        return False
+    try:
+        from ..producer import _producer_manager
+
+        producer = _producer_manager.get_producer()
+        producer.send(
+            topic,
+            key=event_id.encode("utf-8"),
+            value=dict(payload),
+            headers=[("tenant_id", tenant_id.encode("utf-8"))],
+        )
+        return True
+    except Exception:
+        logging.getLogger("pesaguard.communications").exception(
+            "notification event publication failed; source workflow must retain/retry its outbox event"
+        )
+        return False
 
 
 # --- notification lifecycle event sourcing -----------------------------------
