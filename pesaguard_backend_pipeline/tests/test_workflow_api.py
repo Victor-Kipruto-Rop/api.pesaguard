@@ -383,3 +383,70 @@ def test_notification_preferences_are_user_and_tenant_scoped(workflow_client):
         assert len(rows) == 1
         assert rows[0].tenant_id == "tenant-a"
         assert rows[0].recipient == "workflow-admin"
+
+
+def test_notification_preferences_are_user_scoped_and_validated(workflow_client):
+    client, app_module, headers = workflow_client
+    default = client.get("/api/v1/notifications/preferences", headers=headers)
+    assert default.status_code == 200
+    assert default.get_json()["item"]["channels"] == ["push"]
+
+    invalid = client.patch(
+        "/api/v1/notifications/preferences", headers=headers,
+        json={"channels": ["push", "sms"]},
+    )
+    assert invalid.status_code == 400
+    invalid_hours = client.patch(
+        "/api/v1/notifications/preferences", headers=headers,
+        json={"quiet_hours_start": "22:00"},
+    )
+    assert invalid_hours.status_code == 400
+
+    saved = client.patch(
+        "/api/v1/notifications/preferences", headers=headers,
+        json={"channels": ["push"], "quiet_hours_start": "21:00",
+              "quiet_hours_end": "07:00", "timezone": "Africa/Nairobi"},
+    )
+    assert saved.status_code == 200
+    assert saved.get_json()["item"]["quiet_hours_start"] == "21:00"
+    assert saved.get_json()["item"]["timezone"] == "Africa/Nairobi"
+
+    with app_module.SessionLocal() as session:
+        from communications.models import CommunicationPreference
+        row = session.query(CommunicationPreference).filter_by(
+            tenant_id="tenant-a", recipient="workflow-admin"
+        ).one()
+        assert row.marketing_opt_in == 0
+
+
+def test_support_case_messages_are_versioned_append_only(workflow_client):
+    client, _, headers = workflow_client
+    created = client.post(
+        "/api/v1/support-cases", headers=headers,
+        json={"title": "Callback delay", "payload": {"category": "integration"}},
+    )
+    assert created.status_code == 201
+    case = created.get_json()["item"]
+
+    sent = client.post(
+        f"/api/v1/support-cases/{case['id']}/messages", headers=headers,
+        json={"message": "We are seeing delayed callback processing.", "version": case["version"]},
+    )
+    assert sent.status_code == 201
+    assert sent.get_json()["item"]["author_type"] == "customer"
+
+    stale = client.post(
+        f"/api/v1/support-cases/{case['id']}/messages", headers=headers,
+        json={"message": "This should conflict.", "version": case["version"]},
+    )
+    assert stale.status_code == 409
+
+    read = client.get(f"/api/v1/support-cases/{case['id']}/messages", headers=headers)
+    assert read.status_code == 200
+    assert read.get_json()["total"] == 1
+
+    forbidden = client.post(
+        f"/api/v1/support-cases/{case['id']}/messages", headers=headers,
+        json={"message": "Authorization: Bearer secret-token", "version": sent.get_json()["version"]},
+    )
+    assert forbidden.status_code == 400
