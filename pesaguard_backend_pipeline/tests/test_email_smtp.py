@@ -177,3 +177,33 @@ def test_connection_failure_diagnostics_are_safe(smtp_setup, caplog):
     assert "error_type=TimeoutError" in caplog.text
     assert "private-provider-detail" not in caplog.text
 
+
+@pytest.mark.parametrize("environment", ["development", "test"])
+def test_plaintext_mailpit_is_allowed_only_in_local_environments(monkeypatch, smtp_setup, environment):
+    create, smtp, secure = smtp_setup
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", environment)
+    monkeypatch.setenv("SMTP_HOST", "mailpit")
+    monkeypatch.setenv("SMTP_PORT", "1025")
+    monkeypatch.setenv("SMTP_FROM_EMAIL", "noreply@local.pesaguard.test")
+    monkeypatch.setenv("SMTP_USE_TLS", "false")
+    monkeypatch.setenv("SMTP_USE_SSL", "false")
+
+    assert send(create()) == (True, None)
+    smtp.assert_called_once_with("mailpit", 1025, timeout=10)
+    smtp.return_value.starttls.assert_not_called()
+    smtp.return_value.login.assert_not_called()
+    secure.assert_not_called()
+
+
+def test_plaintext_mailpit_is_rejected_outside_local_environments(monkeypatch, smtp_setup):
+    create, smtp, secure = smtp_setup
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "production")
+    monkeypatch.setenv("SMTP_HOST", "mailpit")
+    monkeypatch.setenv("SMTP_PORT", "1025")
+    monkeypatch.setenv("SMTP_FROM_EMAIL", "noreply@local.pesaguard.test")
+    monkeypatch.setenv("SMTP_USE_TLS", "false")
+    monkeypatch.setenv("SMTP_USE_SSL", "false")
+
+    assert send(create()) == (False, "SMTP delivery requires TLS")
+    smtp.assert_not_called()
+    secure.assert_not_called()
