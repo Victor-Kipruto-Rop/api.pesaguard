@@ -249,7 +249,17 @@ class EmailService:
         if bool(self.username) != bool(self.password):
             return "SMTP credentials must include both username and password"
         if not (self.use_tls or self.use_ssl):
-            return "SMTP delivery requires TLS"
+            # Mailpit is a local-only SMTP sink. Permit plaintext only when the
+            # application is explicitly in development/test and the SMTP host
+            # is a loopback endpoint or the Compose-local Mailpit service.
+            environment = os.getenv("PESAGUARD_ENVIRONMENT", "").strip().lower()
+            local_smtp_hosts = {"mailpit", "localhost", "127.0.0.1", "::1"}
+            local_development_smtp = (
+                environment in {"development", "test"}
+                and self.smtp_server.strip().lower() in local_smtp_hosts
+            )
+            if not local_development_smtp:
+                return "SMTP delivery requires TLS"
         return None
 
     def send_email(
