@@ -281,6 +281,9 @@ def publish_transaction_event(
     
     tenant_id = str(payload.get("tenant_id") or payload.get("TenantID") or "default")
     msg_headers.append(("tenant_id", tenant_id.encode("utf-8")))
+    event_type = str(payload.get("event_type") or "").strip()
+    if event_type and not any(str(name).lower() == "event_type" for name, _ in msg_headers):
+        msg_headers.append(("event_type", event_type.encode("utf-8")))
 
     trans_id = payload.get("TransID") or payload.get("trans_id") or payload.get("aggregate_id") or payload.get("event_id")
     key = str(trans_id).encode("utf-8") if trans_id else None
@@ -350,6 +353,8 @@ def publish_transaction_batch(
             key = str(trans_id).encode("utf-8") if trans_id else None
             
             headers = [("tenant_id", str(payload.get("tenant_id", "default")).encode("utf-8"))]
+            if payload.get("event_type"):
+                headers.append(("event_type", str(payload["event_type"]).encode("utf-8")))
             if correlation_id:
                 headers.append(("correlation_id", correlation_id.encode("utf-8")))
 
@@ -398,6 +403,8 @@ def publish_transaction_batch_results(
             _validate_payload_schema(payload)
             trans_id = payload.get("TransID") or payload.get("trans_id") or payload.get("aggregate_id") or payload.get("event_id")
             headers = [("tenant_id", str(payload.get("tenant_id", "default")).encode("utf-8"))]
+            if payload.get("event_type"):
+                headers.append(("event_type", str(payload["event_type"]).encode("utf-8")))
             if correlation_id:
                 headers.append(("correlation_id", correlation_id.encode("utf-8")))
             future = producer.send(
