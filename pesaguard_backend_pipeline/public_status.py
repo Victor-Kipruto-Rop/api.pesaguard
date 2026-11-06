@@ -66,7 +66,7 @@ def _probe_site(service_id: str, name: str, url: str) -> dict[str, Any]:
         "id": service_id,
         "name": name,
         "status": status,
-        "latencyMs": latency_ms,
+        "latency": latency_ms,
         "description": (
             "External API availability and response latency."
             if service_id == "api-performance"
