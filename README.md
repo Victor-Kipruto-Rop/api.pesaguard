@@ -119,6 +119,16 @@ The status website uses these public API routes:
 - POST /public/status/subscriptions/unsubscribe removes a subscription using its signed link.
 - POST /public/status/monitor sends change notifications to confirmed subscribers. The scheduled GitHub Actions workflow calls this endpoint with a bearer token.
 
+If GitHub Actions scheduled runners are unavailable, the same monitor can be
+run by a scheduler outside GitHub using `scripts/run_public_status_monitor.sh`.
+For a Render Cron Job, use the command `bash scripts/run_public_status_monitor.sh`,
+schedule `*/5 * * * *` (Render schedules are UTC), and set
+`PESAGUARD_API_URL=https://api.pesaguard.co.ke` plus the same
+`PESAGUARD_STATUS_MONITOR_TOKEN` secret used by the backend. The command sends
+one authenticated request and exits. Render Cron Jobs are separately billable;
+review the current plan and cost before creating one. Do not run both schedulers
+unless you intentionally want duplicate polling.
+
 ### Production prerequisites
 
 1. Before merging the backend change, configure the production runtime: SMTP_HOST, SMTP_PORT, SMTP_FROM_EMAIL, TLS (SMTP_USE_TLS or SMTP_USE_SSL), and both SMTP_USERNAME/SMTP_PASSWORD when the provider requires authentication. The mail transport requires TLS.
