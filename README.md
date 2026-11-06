@@ -154,17 +154,18 @@ External HTTP probes cover:
 - `https://docs.pesaguard.co.ke/`;
 - `https://status.pesaguard.co.ke/`.
 
-The API also reports database, Redis, Kafka-compatible broker and Safaricom Daraja health. A website HTTP probe confirms reachability, not every feature inside that website. Services without a direct heartbeat or health check remain unknown.
+The API also reports database, Redis, Kafka-compatible broker and Safaricom Daraja health. A website HTTP probe confirms reachability, not every feature inside that website. Services without a direct heartbeat or health check remain unknown. When the exact developer backend origin is configured in `PESAGUARD_STATUS_DEVELOPER_API_BASE_URL`, the central API also reads the developer portal's public `/api/v1/status/incidents` and `/api/v1/platform/status` routes. This merges its public incident history and runtime maintenance mode into the central status pages and subscriber notifications; it never copies private operator notes. The optional `PESAGUARD_STATUS_DEVELOPER_API_URL` can override the inferred `/health/ready` probe path.
 
 ### Production prerequisites
 
 1. Configure SMTP host, port, sender, TLS and provider credentials as required. Keep the existing production `JWT_SECRET_KEY`; it signs status unsubscribe links.
 2. Generate and configure three independent random secrets (each at least 32 characters): `PESAGUARD_STATUS_MONITOR_TOKEN`, `PESAGUARD_STATUS_OPERATIONS_TOKEN`, and `PESAGUARD_STATUS_HEARTBEAT_TOKEN`. Configure the monitor and heartbeat tokens on the API and the existing scheduler/worker services; configure the operations token only for the trusted operator environment. Never commit or log these values.
 3. Set `PESAGUARD_STATUS_MONITOR_INTERVAL_SECONDS=60` on the workflow-scheduler worker.
-4. Set `PESAGUARD_CORS_ALLOWED_ORIGINS` to include `https://api.pesaguard.co.ke`, `https://pesaguard.co.ke`, `https://app.pesaguard.co.ke`, `https://developers.pesaguard.co.ke`, `https://docs.pesaguard.co.ke`, and `https://status.pesaguard.co.ke`. An explicit value replaces defaults, so preserve any other origins used by connected clients.
-5. Back up production PostgreSQL, then run `python -m alembic upgrade head` from the backend checkout before deploying. This includes the public status history, incident/maintenance and worker heartbeat migrations. Do not apply migrations to production until the backup and change window are approved.
-6. Update the production worker start commands to use the same monitored wrapper as staging, with their matching service IDs. Keep the API web service's own `/livez` health check.
-7. Configure the Cloudflare Pages project `status-pesaguard`, bind `status.pesaguard.co.ke`, and verify DNS, TLS, CORS and API route availability before the status-site cutover.
+4. Set `PESAGUARD_STATUS_DEVELOPER_API_BASE_URL` only after confirming the Spring Boot backend's HTTPS origin and reverse-proxy routes. Leave it unset rather than guessing the production backend hostname. Set `PESAGUARD_STATUS_DEVELOPER_API_URL` only if its readiness route differs from `/health/ready`.
+5. Set `PESAGUARD_CORS_ALLOWED_ORIGINS` to include `https://api.pesaguard.co.ke`, `https://pesaguard.co.ke`, `https://app.pesaguard.co.ke`, `https://developers.pesaguard.co.ke`, `https://docs.pesaguard.co.ke`, and `https://status.pesaguard.co.ke`. An explicit value replaces defaults, so preserve any other origins used by connected clients.
+6. Back up production PostgreSQL, then run `python -m alembic upgrade head` from the backend checkout before deploying. This includes the public status history, incident/maintenance and worker heartbeat migrations. Do not apply migrations to production until the backup and change window are approved.
+7. Update the production worker start commands to use the same monitored wrapper as staging, with their matching service IDs. Keep the API web service's own `/livez` health check.
+8. Configure the Cloudflare Pages project `status-pesaguard`, bind `status.pesaguard.co.ke`, and verify DNS, TLS, CORS and API route availability before the status-site cutover.
 
 ### Production smoke checks
 
