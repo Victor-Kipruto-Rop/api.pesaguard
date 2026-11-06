@@ -140,10 +140,11 @@ The status website uses these public API routes:
 After deployment, verify:
 
 1. GET https://api.pesaguard.co.ke/public/status returns a valid verified payload and the expected service IDs. HTTP 503 can carry a real degraded/outage payload; inspect the payload as well as the HTTP code.
-2. A browser request from the status-site origin passes CORS preflight for the status GET and subscription POST.
-3. A controlled test address receives the opt-in email, confirms successfully, and can unsubscribe. Avoid using real subscribers for the test.
-4. A manual monitor workflow run succeeds. Its first run establishes a status baseline; it does not send a change notification.
-5. Remove the test subscription and test data and review sanitized logs.
+2. GET https://api.pesaguard.co.ke/public/status/history returns the history contract. It initially reports unavailable percentages until the monitor has accumulated sufficient coverage; do not seed sample uptime values.
+3. A browser request from the status-site origin passes CORS preflight for the status and history GETs and subscription POST.
+4. A controlled test address receives the opt-in email, confirms successfully, and can unsubscribe. Avoid using real subscribers for the test.
+5. A manual monitor workflow run succeeds. Its first run establishes a status baseline and begins storing samples; it does not send a change notification.
+6. Remove the test subscription and test data and review sanitized logs.
 
 Email notifications are poll-based: a change can take up to five minutes to trigger a message, and an incident that begins and recovers between polls may not be observed. Production delivery is unverified until these checks pass against the deployed service.
 
