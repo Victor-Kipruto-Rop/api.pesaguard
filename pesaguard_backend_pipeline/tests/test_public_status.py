@@ -12,6 +12,7 @@ from sqlalchemy.pool import StaticPool
 
 from models import Base, PublicStatusHeartbeat, PublicStatusIncident, PublicStatusMaintenance, PublicStatusSnapshot, PublicStatusSubscription
 import public_status
+import public_status_operations
 
 
 @pytest.fixture()
@@ -465,5 +466,61 @@ def test_maintenance_window_auto_completes_after_scheduled_end(public_status_cli
         record = session.get(PublicStatusMaintenance, maintenance_id)
         assert record.status == "completed"
         assert record.timeline[-1]["status"] == "completed"
+
+
+
+
+def test_developer_platform_incidents_and_maintenance_merge_into_central_status(public_status_client, monkeypatch):
+    client, _, _, _ = public_status_client
+    monkeypatch.setenv("PESAGUARD_STATUS_DEVELOPER_API_BASE_URL", "https://developers.pesaguard.co.ke")
+    public_status_operations._DEVELOPER_SOURCE_CACHE.update({
+        "checked_at": 0.0, "status": "not_configured", "incidents": [], "maintenance": None,
+    })
+
+    class Response:
+        def __init__(self, payload):
+            self.payload = payload
+        def raise_for_status(self):
+            return None
+        def json(self):
+            return self.payload
+
+    def fake_get(url, **kwargs):
+        if url.endswith("/api/v1/status/incidents"):
+            return Response({"data": [{
+                "id": "dev-incident-1",
+                "title": "Developer API latency",
+                "severity": "MAJOR",
+                "status": "INVESTIGATING",
+                "affectedServices": ["API"],
+                "summary": "Developer API latency is elevated.",
+                "startedAt": "2026-11-06T10:00:00Z",
+                "resolvedAt": None,
+                "updates": [{
+                    "id": "update-1",
+                    "message": "Investigation started.",
+                    "createdAt": "2026-11-06T10:05:00Z",
+                }],
+            }]})
+        return Response({"data": {
+            "maintenanceMode": True,
+            "maintenanceMessage": "Developer platform database maintenance.",
+            "maintenanceStartsAt": "2026-11-06T10:00:00Z",
+            "estimatedRecoveryAt": "2026-11-06T11:00:00Z",
+        }})
+
+    monkeypatch.setattr(public_status_operations.requests, "get", fake_get)
+    status = client.get("/public/status").get_json()
+    assert status["externalSources"]["developerPlatform"] == "connected"
+    assert any(item["id"] == "developer-platform-dev-incident-1" for item in status["activeIncidents"])
+    assert any(item["id"] == "developer-platform-runtime-maintenance" for item in status["activeMaintenance"])
+
+    incidents = client.get("/public/status/incidents").get_json()
+    assert incidents["sourceStatus"] == "connected"
+    assert any(item["title"] == "Developer API latency" for item in incidents["incidents"])
+
+    maintenance = client.get("/public/status/maintenance").get_json()
+    assert maintenance["sourceStatus"] == "connected"
+    assert any(item["title"] == "Developer platform maintenance" for item in maintenance["maintenance"])
 
 
