@@ -7,9 +7,10 @@ import pytest
 from flask import Flask
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
+from datetime import datetime, timedelta, timezone
 from sqlalchemy.pool import StaticPool
 
-from models import Base, PublicStatusSubscription
+from models import Base, PublicStatusSnapshot, PublicStatusSubscription
 import public_status
 
 
@@ -22,7 +23,7 @@ def public_status_client(monkeypatch):
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
-    Base.metadata.create_all(engine, tables=[PublicStatusSubscription.__table__])
+    Base.metadata.create_all(engine, tables=[PublicStatusSubscription.__table__, PublicStatusSnapshot.__table__])
     session_factory = sessionmaker(bind=engine, expire_on_commit=False)
     health = {
         "status": "ok",
@@ -151,6 +152,78 @@ def test_subscription_rejects_invalid_addresses_and_monitor_requires_secret(publ
         "/public/status/monitor",
         headers={"Authorization": "Bearer incorrect"},
     ).status_code == 401
+
+
+
+def test_monitor_persists_snapshots_and_public_history_endpoint_is_read_only(public_status_client):
+    client, health, _, session_factory = public_status_client
+    headers = {"Authorization": "Bearer monitor-token-that-is-long-enough"}
+
+    monitored = client.post("/public/status/monitor", headers=headers)
+    assert monitored.status_code == 200
+    with session_factory() as session:
+        assert session.query(PublicStatusSnapshot).count() == 1
+
+    response = client.get("/public/status/history")
+    assert response.status_code == 200
+    payload = response.get_json()
+    assert payload["verified"] is True
+    assert payload["dataSource"] == "PesaGuard API public status monitor"
+    assert payload["periods"]["24h"] is None
+    assert payload["history"] == []
+    assert isinstance(payload["services"], list)
+    assert isinstance(payload["recentDowntime"], list)
+
+
+def test_history_endpoint_calculates_percentages_only_with_sufficient_coverage(public_status_client):
+    client, health, _, session_factory = public_status_client
+    current = datetime.now(timezone.utc)
+    service_payload = public_status.build_public_status_payload(health)["services"]
+    with session_factory() as session:
+        for index in range(289):
+            checked_at = current - timedelta(hours=24) + timedelta(minutes=5 * index)
+            session.add(PublicStatusSnapshot(
+                checked_at=checked_at,
+                overall_status="operational",
+                services=service_payload,
+                fingerprint="a" * 64,
+            ))
+        session.commit()
+
+    response = client.get("/public/status/history")
+    assert response.status_code == 200
+    payload = response.get_json()
+    assert payload["verified"] is True
+    assert payload["periods"]["24h"] == "100.00%"
+    assert payload["periods"]["7d"] is None
+    assert payload["services"]
+    assert payload["services"][0]["periods"]["24h"] == "100.00%"
+    assert any("serviceId" in item for item in payload["history"])
+    assert any("serviceId" not in item for item in payload["history"])
+
+
+def test_history_does_not_bridge_monitoring_gaps(public_status_client):
+    client, health, _, session_factory = public_status_client
+    current = datetime.now(timezone.utc)
+    services = public_status.build_public_status_payload(health)["services"]
+    with session_factory() as session:
+        session.add(PublicStatusSnapshot(
+            checked_at=current - timedelta(hours=2),
+            overall_status="operational",
+            services=services,
+            fingerprint="b" * 64,
+        ))
+        session.add(PublicStatusSnapshot(
+            checked_at=current,
+            overall_status="operational",
+            services=services,
+            fingerprint="b" * 64,
+        ))
+        session.commit()
+
+    payload = client.get("/public/status/history").get_json()
+    assert payload["periods"]["24h"] is None
+    assert payload["periods"]["7d"] is None
 
 
 def test_site_probe_timeout_is_reported_as_unknown_not_raised(monkeypatch):
