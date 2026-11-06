@@ -28,6 +28,7 @@ HEARTBEAT_SERVICES = {
     "reconciliation": "Reconciliation worker",
     "notification-delivery": "Notification delivery worker",
     "background-processing": "Background processing workers",
+    "workflow-scheduler": "Workflow scheduler",
     "webhook-ingestion": "Webhook ingestion workers",
 }
 HEARTBEAT_TTL_SECONDS = 120
