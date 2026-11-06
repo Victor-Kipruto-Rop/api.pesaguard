@@ -161,6 +161,20 @@ def build_public_status_payload(health: dict[str, Any]) -> dict[str, Any]:
             "description": description,
         })
     services.extend(_site_services())
+    services.extend([
+        {
+            "id": "developer-api",
+            "name": "Developer API",
+            "status": "unknown",
+            "description": "The developer portal backend has no configured production readiness probe yet.",
+        },
+        {
+            "id": "transaction-ingestion",
+            "name": "Transaction ingestion",
+            "status": "unknown",
+            "description": "A dedicated ingestion-worker readiness signal has not been configured.",
+        },
+    ])
     service_statuses = {service["status"] for service in services}
     if "outage" in service_statuses:
         overall = "outage"
