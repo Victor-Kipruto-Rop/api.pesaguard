@@ -705,6 +705,53 @@ class PublicStatusSnapshot(Base):
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
 
 
+
+class PublicStatusIncident(Base):
+    """Public incident record with an append-only operator update timeline."""
+
+    __tablename__ = "public_status_incidents"
+    __table_args__ = (
+        Index("ix_public_status_incidents_public_status", "is_public", "status", "created_at"),
+        Index("ix_public_status_incidents_source_status", "source", "status"),
+    )
+
+    id = Column(String(32), primary_key=True)
+    title = Column(String(180), nullable=False)
+    description = Column(Text, nullable=False)
+    severity = Column(String(16), nullable=False, default="major", server_default="major")
+    status = Column(String(24), nullable=False, default="investigating", server_default="investigating")
+    services = Column(JSON, nullable=False, default=list)
+    timeline = Column(JSON, nullable=False, default=list)
+    source = Column(String(32), nullable=False, default="operator", server_default="operator")
+    fingerprint = Column(String(64), nullable=True)
+    is_public = Column(Boolean, nullable=False, default=True, server_default="true")
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    resolved_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class PublicStatusMaintenance(Base):
+    """Publicly visible planned maintenance windows and their update timeline."""
+
+    __tablename__ = "public_status_maintenance"
+    __table_args__ = (
+        Index("ix_public_status_maintenance_public_status_start", "is_public", "status", "scheduled_start"),
+    )
+
+    id = Column(String(32), primary_key=True)
+    title = Column(String(180), nullable=False)
+    description = Column(Text, nullable=False)
+    status = Column(String(24), nullable=False, default="scheduled", server_default="scheduled")
+    services = Column(JSON, nullable=False, default=list)
+    timeline = Column(JSON, nullable=False, default=list)
+    scheduled_start = Column(DateTime(timezone=True), nullable=False)
+    scheduled_end = Column(DateTime(timezone=True), nullable=False)
+    expected_duration = Column(String(64), nullable=True)
+    is_public = Column(Boolean, nullable=False, default=True, server_default="true")
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+
+
 class DeadLetter(Base):
     """Failed, malformed, or unprocessable webhook payload repository."""
 
