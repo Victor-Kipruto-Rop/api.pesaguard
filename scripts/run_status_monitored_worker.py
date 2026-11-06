@@ -24,7 +24,7 @@ logger = logging.getLogger("pesaguard.status_worker")
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--service-id", required=True)
+    parser.add_argument("--service-id", action="append", required=True)
     parser.add_argument("--interval-seconds", type=int, default=30)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
@@ -46,20 +46,21 @@ def main() -> int:
         while not stop.is_set():
             started = time.monotonic()
             try:
-                response = requests.post(
-                    f"{api_url}/internal/status/heartbeat",
-                    json={
-                        "serviceId": args.service_id,
-                        "instanceId": instance_id,
-                        "status": "operational",
-                        "environment": environment,
-                    },
-                    headers={"Authorization": f"Bearer {token}"},
-                    timeout=(3, 5),
-                )
-                response.raise_for_status()
-                if response.status_code != 202:
-                    logger.warning("Status heartbeat returned HTTP %s.", response.status_code)
+                for service_id in args.service_id:
+                    response = requests.post(
+                        f"{api_url}/internal/status/heartbeat",
+                        json={
+                            "serviceId": service_id,
+                            "instanceId": instance_id,
+                            "status": "operational",
+                            "environment": environment,
+                        },
+                        headers={"Authorization": f"Bearer {token}"},
+                        timeout=(3, 5),
+                    )
+                    response.raise_for_status()
+                    if response.status_code != 202:
+                        logger.warning("Status heartbeat for %s returned HTTP %s.", service_id, response.status_code)
             except requests.RequestException as exc:
                 logger.warning("Status heartbeat could not be delivered: %s", exc)
             elapsed = time.monotonic() - started
