@@ -633,3 +633,81 @@ def test_resend_webhook_requires_signing_secret(public_status_client, monkeypatc
     monkeypatch.delenv("RESEND_WEBHOOK_SECRET", raising=False)
     assert client.post("/webhooks/resend", data=b"{}").status_code == 503
 
+
+
+def test_rfc8058_one_click_unsubscribe_uses_api_query_token(public_status_client):
+    client, _, _, session_factory = public_status_client
+    with session_factory() as session:
+        subscription = PublicStatusSubscription(
+            id="b" * 32, email="oneclick@example.com",
+            email_hash=public_status._digest("oneclick@example.com"), confirmed=True,
+        )
+        session.add(subscription)
+        session.commit()
+        token = public_status._unsubscribe_token(subscription.id)
+    response = client.post(
+        "/public/status/subscriptions/unsubscribe",
+        query_string={"token": token},
+        data="List-Unsubscribe=One-Click",
+        content_type="application/x-www-form-urlencoded",
+    )
+    assert response.status_code == 200
+    with session_factory() as session:
+        assert session.get(PublicStatusSubscription, "b" * 32) is None
+
+
+def test_status_email_uses_api_one_click_unsubscribe_header(monkeypatch):
+    captured = {}
+
+    class FakeMailer:
+        def __init__(self, max_workers=1):
+            pass
+        def configuration_error(self):
+            return None
+        def send_email(self, recipient, subject, html, text, **kwargs):
+            captured.update(kwargs)
+            return True, "provider-message-id"
+
+    monkeypatch.setattr(public_status, "EmailService", FakeMailer)
+    app = Flask(__name__)
+    with app.app_context():
+        success, provider_id = public_status._deliver_email(
+            "subscriber@example.com",
+            "PesaGuard status update",
+            "Update",
+            "<p>Update</p>",
+            idempotency_key="stable-key",
+            unsubscribe_url="https://status.pesaguard.co.ke/?unsubscribe=abc123.def456",
+            event_type="incident_update",
+        )
+    assert success is True
+    assert provider_id == "provider-message-id"
+    assert captured["headers"]["List-Unsubscribe"] == (
+        "<https://api.pesaguard.co.ke/public/status/subscriptions/unsubscribe?token=abc123.def456>"
+    )
+    assert captured["headers"]["List-Unsubscribe-Post"] == "List-Unsubscribe=One-Click"
+
+
+def test_status_event_detection_returns_all_changed_categories():
+    previous = {
+        "overall": "operational",
+        "services": {"api": "operational"},
+        "incidents": {},
+        "maintenance": {},
+    }
+    current = {
+        "overall": "degraded",
+        "services": {"api": "degraded"},
+        "incidents": {"incident-1": "investigating"},
+        "maintenance": {"maintenance-1": "scheduled"},
+    }
+    payload = {
+        "recentIncidents": [{"id": "incident-1", "title": "Callback delay", "status": "investigating"}],
+        "recentMaintenance": [{"id": "maintenance-1", "title": "Database maintenance", "status": "scheduled"}],
+    }
+    events = public_status._status_events(previous, current, payload)
+    assert {category for _, category, _ in events} == {"service_status", "incidents", "maintenance"}
+    assert {event for event, _, _ in events} == {
+        "service_status_change", "incident_opened", "maintenance_scheduled",
+    }
+
