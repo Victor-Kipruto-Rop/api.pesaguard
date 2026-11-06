@@ -10,6 +10,7 @@ import hmac
 import os
 import uuid
 import threading
+import time
 import requests
 from urllib.parse import urlparse
 from datetime import datetime, timezone
@@ -255,22 +256,39 @@ def attach_public_operations(payload: dict[str, Any], session_factory: Callable[
                 maintenance_changed = True
         if maintenance_changed:
             session.commit()
+        developer = _developer_platform_operations()
+        developer_incidents = developer.get("incidents") or []
+        developer_maintenance = developer.get("maintenance")
+        local_incidents = [_incident_json(item) for item in incidents]
+        local_maintenance = [_maintenance_json(item) for item in maintenance]
         active_incidents = [
-            _incident_json(item) for item in incidents
-            if item.status in ACTIVE_INCIDENT_STATES
+            item for item in local_incidents + developer_incidents
+            if item.get("status") in ACTIVE_INCIDENT_STATES
         ]
         active_maintenance = [
-            _maintenance_json(item) for item in maintenance
-            if item.status in ACTIVE_MAINTENANCE_STATES and item.scheduled_end >= now
+            item for item in local_maintenance
+            if item.get("status") in ACTIVE_MAINTENANCE_STATES and item.get("scheduledEnd") and item["scheduledEnd"] >= _iso(now)
         ]
-        recent_incidents = [_incident_json(item) for item in incidents[:10]]
-        recent_maintenance = [_maintenance_json(item) for item in maintenance[:10]]
+        if developer_maintenance:
+            active_maintenance.append(developer_maintenance)
+        recent_incidents = sorted(
+            local_incidents + developer_incidents,
+            key=lambda item: item.get("updated") or item.get("created") or "",
+            reverse=True,
+        )[:10]
+        recent_maintenance = sorted(
+            local_maintenance + ([developer_maintenance] if developer_maintenance else []),
+            key=lambda item: item.get("updated") or item.get("created") or "",
+            reverse=True,
+        )[:10]
         maintenance_services = {
             service_id
-            for item in maintenance
-            if item.status == "in-progress" and item.scheduled_start <= now < item.scheduled_end
-            for service_id in (item.services or [])
+            for item in local_maintenance
+            if item.get("status") == "in-progress"
+            for service_id in (item.get("services") or [])
         }
+        if developer_maintenance:
+            maintenance_services.update(developer_maintenance.get("services") or [])
         for service in payload.get("services", []):
             if service.get("id") in maintenance_services:
                 service["statusBeforeMaintenance"] = service.get("status", "unknown")
@@ -279,6 +297,7 @@ def attach_public_operations(payload: dict[str, Any], session_factory: Callable[
         payload["activeMaintenance"] = active_maintenance
         payload["recentIncidents"] = recent_incidents
         payload["recentMaintenance"] = recent_maintenance
+        payload["externalSources"] = {"developerPlatform": developer.get("status", "not_configured")}
         payload["operationsVerified"] = True
         return payload
     finally:
@@ -453,11 +472,15 @@ def create_public_status_operations_blueprint(session_factory: Callable[[], Any]
         try:
             records = session.query(PublicStatusIncident).filter(
                 PublicStatusIncident.is_public.is_(True)
-            ).order_by(PublicStatusIncident.created_at.desc()).limit(100).all()
+            ).order_by(PublicStatusIncident.updated_at.desc()).limit(100).all()
+            developer = _developer_platform_operations()
+            incidents = [_incident_json(item) for item in records] + (developer.get("incidents") or [])
+            incidents.sort(key=lambda item: item.get("updated") or item.get("created") or "", reverse=True)
             return jsonify({
                 "verified": True,
                 "generatedAt": _iso(_now()),
-                "incidents": [_incident_json(item) for item in records],
+                "sourceStatus": developer.get("status", "not_configured"),
+                "incidents": incidents[:100],
             })
         finally:
             session.close()
@@ -495,10 +518,16 @@ def create_public_status_operations_blueprint(session_factory: Callable[[], Any]
                     changed = True
             if changed:
                 session.commit()
+            developer = _developer_platform_operations()
+            maintenance = [_maintenance_json(item) for item in records]
+            if developer.get("maintenance"):
+                maintenance.append(developer["maintenance"])
+            maintenance.sort(key=lambda item: item.get("scheduledStart") or "", reverse=True)
             return jsonify({
                 "verified": True,
                 "generatedAt": _iso(_now()),
-                "maintenance": [_maintenance_json(item) for item in records],
+                "sourceStatus": developer.get("status", "not_configured"),
+                "maintenance": maintenance[:100],
             })
         finally:
             session.close()
