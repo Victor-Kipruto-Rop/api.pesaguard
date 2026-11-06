@@ -181,6 +181,7 @@ def test_monitor_persists_snapshots_and_public_history_endpoint_is_read_only(pub
     response = client.get("/public/status/history")
     assert response.status_code == 200
     payload = response.get_json()
+    assert "no-store" in response.headers.get("Cache-Control", "")
     assert payload["verified"] is True
     assert payload["dataSource"] == "PesaGuard API public status monitor"
     assert payload["periods"]["24h"] is None
