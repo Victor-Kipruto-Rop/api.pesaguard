@@ -502,7 +502,7 @@ def build_public_status_history(session_factory: Callable[[], Any]) -> dict[str,
         "dataSource": "PesaGuard API public status monitor",
         "verified": bool(records),
         "note": (
-            "Uptime is calculated from five-minute monitoring samples. Gaps longer than ten minutes and "
+            "Uptime is calculated from approximately one-minute monitoring samples. Gaps longer than ten minutes and "
             "unknown or maintenance intervals are excluded. Period percentages are published only after "
             "at least 80% of the requested period has measured coverage; daily percentages require 50% coverage. Operational and degraded intervals count as available; outages count as unavailable; unknown, maintenance, and long gaps are excluded."
         ),
