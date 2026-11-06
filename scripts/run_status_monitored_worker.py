@@ -74,9 +74,9 @@ def main() -> int:
     signal.signal(signal.SIGINT, forward_signal)
 
     heartbeat_thread = threading.Thread(target=report, name="status-heartbeat", daemon=True)
-    heartbeat_thread.start()
     try:
         child = subprocess.Popen(command)
+        heartbeat_thread.start()
         return_code = child.wait()
         return int(return_code or 0)
     finally:
