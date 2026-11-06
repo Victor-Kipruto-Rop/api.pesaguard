@@ -112,7 +112,8 @@ Operational, security, database, testing, and recovery procedures are under docs
 
 The status website uses these public API routes:
 
-- GET /public/status publishes API/dependency health and HTTP reachability for the public website, dashboard, docs, and status site.
+- GET /public/status publishes current API/dependency health and HTTP reachability for the public website, dashboard, docs, and status site.
+- GET /public/status/history publishes persisted 5-minute monitoring samples, time-weighted uptime, service-specific daily history, and observed outage intervals. Unknown periods and gaps are excluded; a percentage is returned only after at least 80% of the requested period has measured coverage (daily percentages require 50%).
 - POST /public/status/subscriptions starts a double-opt-in subscription.
 - POST /public/status/subscriptions/confirm confirms the email address.
 - POST /public/status/subscriptions/unsubscribe removes a subscription using its signed link.
@@ -124,7 +125,7 @@ The status website uses these public API routes:
 2. Keep the existing production JWT_SECRET_KEY configured; it signs unsubscribe links. Do not rotate it solely for this feature.
 3. Set PESAGUARD_STATUS_MONITOR_TOKEN to a newly generated random value of at least 32 characters in the backend runtime and set the same value as the GitHub Actions repository secret. Never commit the token or expose it in logs.
 4. Set PESAGUARD_CORS_ALLOWED_ORIGINS to include https://api.pesaguard.co.ke, https://app.pesaguard.co.ke, and https://status.pesaguard.co.ke. An explicit value replaces defaults; retain every other origin required by connected clients. The tenant dashboard calls the public status endpoint from the browser, so omitting the app origin will cause browser CORS failures.
-5. Back up the database, then run migrations from the backend checkout root with production DATABASE_URL configured, before deploying the code:
+5. Back up the database, then run migrations from the backend checkout root with production DATABASE_URL configured, before deploying the code. This includes the `20261106_public_status_history` migration that creates `public_status_snapshots`:
 
    ```powershell
    python -m alembic upgrade head
