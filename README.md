@@ -108,55 +108,73 @@ Do not commit .env or production credentials. Generate secrets outside Git and p
 
 Operational, security, database, testing, and recovery procedures are under docs/ and infra/README.md.
 
-## Public status service and email subscriptions
+## Public status, incidents, maintenance and worker monitoring
 
-The status website uses these public API routes:
+The central status API is the authoritative source for current health, persisted uptime, public incidents and planned maintenance. The static site at `https://status.pesaguard.co.ke` reads these routes directly; its local JSON files are unverified offline fallbacks only.
 
-- GET /public/status publishes current API/dependency health and HTTP reachability for the public website, dashboard, docs, and status site.
-- GET /public/status/history publishes persisted 5-minute monitoring samples, time-weighted uptime, per-period measured coverage (`periodCoverage`), service-specific daily history, and observed outage intervals. Unknown periods, maintenance, and gaps longer than ten minutes are excluded. Operational and degraded intervals count as available; outages count as unavailable. A percentage is returned only after at least 80% of the requested period has measured coverage (daily percentages require 50%).
-- POST /public/status/subscriptions starts a double-opt-in subscription.
-- POST /public/status/subscriptions/confirm confirms the email address.
-- POST /public/status/subscriptions/unsubscribe removes a subscription using its signed link.
-- POST /public/status/monitor sends change notifications to confirmed subscribers. The scheduled GitHub Actions workflow calls this endpoint with a bearer token.
+### Public read-only routes
 
-If GitHub Actions scheduled runners are unavailable, the same monitor can be
-run by a scheduler outside GitHub using `scripts/run_public_status_monitor.sh`.
-For a Render Cron Job, use the command `bash scripts/run_public_status_monitor.sh`,
-schedule `*/5 * * * *` (Render schedules are UTC), and set
-`PESAGUARD_API_URL=https://api.pesaguard.co.ke` plus the same
-`PESAGUARD_STATUS_MONITOR_TOKEN` secret used by the backend. The command sends
-one authenticated request and exits. Render Cron Jobs are separately billable;
-review the current plan and cost before creating one. Do not run both schedulers
-unless you intentionally want duplicate polling.
+- `GET /public/status` returns current API/dependency health, external HTTP reachability, worker heartbeat state, active public incidents and active/upcoming maintenance.
+- `GET /public/status/history` returns persisted monitoring samples, time-weighted uptime, per-period measured coverage (`periodCoverage`), service-specific daily history and observed outage intervals. Unknown periods, maintenance and gaps longer than ten minutes are excluded. Uptime percentages are withheld until at least 80% of the requested period has measured coverage; daily percentages require 50%.
+- `GET /public/status/incidents` returns the public incident timeline, including resolved incidents and public updates.
+- `GET /public/status/maintenance` returns public scheduled, in-progress, completed and cancelled maintenance windows.
+- `POST /public/status/subscriptions`, `/confirm`, and `/unsubscribe` implement double-opt-in status email subscriptions.
+
+### Authenticated operator and service routes
+
+These routes are not browser-public. Use a dedicated high-entropy token of at least 32 characters in the `Authorization: Bearer` header.
+
+- `POST /internal/status/incidents` creates an incident.
+- `PATCH /internal/status/incidents/{id}` edits incident title, summary, severity, state, affected services and visibility.
+- `POST /internal/status/incidents/{id}/updates` appends a timestamped incident update and can transition the lifecycle.
+- `POST /internal/status/maintenance` schedules a maintenance window with timezone-aware start/end timestamps and affected service IDs.
+- `PATCH /internal/status/maintenance/{id}` reschedules or edits a maintenance window, changes its state and visibility.
+- `POST /internal/status/maintenance/{id}/updates` appends a timestamped maintenance update.
+- `POST /internal/status/heartbeat` accepts an authenticated heartbeat for an allowlisted worker service and instance.
+
+Use separate secrets:
+- `PESAGUARD_STATUS_OPERATIONS_TOKEN` for incident and maintenance operator actions.
+- `PESAGUARD_STATUS_HEARTBEAT_TOKEN` for approved service heartbeats.
+- `PESAGUARD_STATUS_MONITOR_TOKEN` for the central monitor scheduler.
+
+The monitor automatically opens or updates an incident when the measured overall service state becomes degraded/outage, and resolves the monitor-owned incident when measured services recover. Manual incidents remain operator-owned. Incident and maintenance changes are included in the status-change fingerprint, so confirmed subscribers receive email updates for those lifecycle changes as well as service-health changes.
+
+### Continuous monitoring architecture
+
+The existing Render workflow-scheduler worker owns the central monitor loop. It calls `POST /public/status/monitor` every 60 seconds using `PESAGUARD_STATUS_MONITOR_TOKEN`; this avoids creating a separate billable Cron Job. The GitHub Actions monitor workflow is manual-only as an emergency trigger and does not poll on a schedule.
+
+The Render staging Blueprint wraps the existing reconciliation, RQ transaction, communications and workflow-scheduler workers with `scripts/run_status_monitored_worker.py`. Each wrapper sends a heartbeat every 30 seconds. A heartbeat expires after 120 seconds; missing/stale workers are never presented as operational. The worker IDs are `transaction-processing`, `reconciliation`, `notification-delivery`, `workflow-scheduler`, `background-processing` and `webhook-ingestion`. Only the IDs explicitly allowlisted by the API are accepted.
+
+External HTTP probes cover:
+- `https://api.pesaguard.co.ke/health` and the API's internal dependency readiness;
+- `https://pesaguard.co.ke/`;
+- `https://app.pesaguard.co.ke/`;
+- `https://developers.pesaguard.co.ke/`;
+- `https://docs.pesaguard.co.ke/`;
+- `https://status.pesaguard.co.ke/`.
+
+The API also reports database, Redis, Kafka-compatible broker and Safaricom Daraja health. A website HTTP probe confirms reachability, not every feature inside that website. Services without a direct heartbeat or health check remain unknown.
 
 ### Production prerequisites
 
-1. Before merging the backend change, configure the production runtime: SMTP_HOST, SMTP_PORT, SMTP_FROM_EMAIL, TLS (SMTP_USE_TLS or SMTP_USE_SSL), and both SMTP_USERNAME/SMTP_PASSWORD when the provider requires authentication. The mail transport requires TLS.
-2. Keep the existing production JWT_SECRET_KEY configured; it signs unsubscribe links. Do not rotate it solely for this feature.
-3. Set PESAGUARD_STATUS_MONITOR_TOKEN to a newly generated random value of at least 32 characters in the backend runtime and set the same value as the GitHub Actions repository secret. Never commit the token or expose it in logs.
-4. Set PESAGUARD_CORS_ALLOWED_ORIGINS to include https://api.pesaguard.co.ke, https://app.pesaguard.co.ke, and https://status.pesaguard.co.ke. An explicit value replaces defaults; retain every other origin required by connected clients. The tenant dashboard calls the public status endpoint from the browser, so omitting the app origin will cause browser CORS failures.
-5. Back up the database, then run migrations from the backend checkout root with production DATABASE_URL configured, before deploying the code. This includes the `20261106_public_status_history` migration that creates `public_status_snapshots`:
-
-   ```powershell
-   python -m alembic upgrade head
-   ```
-
-   This creates public_status_subscriptions as well as any other pending schema changes. The release workflow validates migrations against CI but does not apply them to production.
-6. Confirm the protected production GitHub environment has RENDER_PRODUCTION_DEPLOY_HOOK and PRODUCTION_HEALTH_URL configured. Merge the reviewed change to main only after these prerequisites are ready; the release workflow builds and deploys on main.
-7. The .github/workflows/public-status-monitor.yml workflow runs on the default branch every five minutes and can also be manually dispatched.
+1. Configure SMTP host, port, sender, TLS and provider credentials as required. Keep the existing production `JWT_SECRET_KEY`; it signs status unsubscribe links.
+2. Generate and configure three independent random secrets (each at least 32 characters): `PESAGUARD_STATUS_MONITOR_TOKEN`, `PESAGUARD_STATUS_OPERATIONS_TOKEN`, and `PESAGUARD_STATUS_HEARTBEAT_TOKEN`. Configure the monitor and heartbeat tokens on the API and the existing scheduler/worker services; configure the operations token only for the trusted operator environment. Never commit or log these values.
+3. Set `PESAGUARD_STATUS_MONITOR_INTERVAL_SECONDS=60` on the workflow-scheduler worker.
+4. Set `PESAGUARD_CORS_ALLOWED_ORIGINS` to include `https://api.pesaguard.co.ke`, `https://pesaguard.co.ke`, `https://app.pesaguard.co.ke`, `https://developers.pesaguard.co.ke`, `https://docs.pesaguard.co.ke`, and `https://status.pesaguard.co.ke`. An explicit value replaces defaults, so preserve any other origins used by connected clients.
+5. Back up production PostgreSQL, then run `python -m alembic upgrade head` from the backend checkout before deploying. This includes the public status history, incident/maintenance and worker heartbeat migrations. Do not apply migrations to production until the backup and change window are approved.
+6. Update the production worker start commands to use the same monitored wrapper as staging, with their matching service IDs. Keep the API web service's own `/livez` health check.
+7. Configure the Cloudflare Pages project `status-pesaguard`, bind `status.pesaguard.co.ke`, and verify DNS, TLS, CORS and API route availability before the status-site cutover.
 
 ### Production smoke checks
 
-After deployment, verify:
+1. `GET https://api.pesaguard.co.ke/public/status` returns a verified payload containing the API edge, all configured website probes, dependencies and worker services. HTTP 503 can legitimately carry an outage payload.
+2. `GET /public/status/history`, `/public/status/incidents` and `/public/status/maintenance` return their documented contracts.
+3. A worker heartbeat returns HTTP 202 and becomes stale/outage after its 120-second expiry if heartbeats stop.
+4. Create a controlled incident and maintenance window through the internal routes; confirm they appear on the public status pages and are included in subscriber change emails.
+5. Confirm the workflow-scheduler worker records a sample every 60 seconds and that historical percentages remain unavailable until coverage thresholds are reached.
+6. Test status email double opt-in and unsubscribe with a controlled address. Remove test records and review sanitized logs.
 
-1. GET https://api.pesaguard.co.ke/public/status returns a valid verified payload and the expected service IDs. HTTP 503 can carry a real degraded/outage payload; inspect the payload as well as the HTTP code.
-2. GET https://api.pesaguard.co.ke/public/status/history returns the history contract. It initially reports unavailable percentages until the monitor has accumulated sufficient coverage; do not seed sample uptime values.
-3. A browser request from the status-site origin passes CORS preflight for the status and history GETs and subscription POST.
-4. A controlled test address receives the opt-in email, confirms successfully, and can unsubscribe. Avoid using real subscribers for the test.
-5. A manual monitor workflow run succeeds. Its first run establishes a status baseline and begins storing samples; it does not send a change notification.
-6. Remove the test subscription and test data and review sanitized logs.
-
-Email notifications are poll-based: a change can take up to five minutes to trigger a message, and an incident that begins and recovers between polls may not be observed. Production delivery is unverified until these checks pass against the deployed service.
+The monitor loop, public endpoints and worker instrumentation are committed source changes; production deployment, migration application, secret configuration, domain cutover and live verification remain deployment steps.
 
 ## Conflicting provider replay protection
 
