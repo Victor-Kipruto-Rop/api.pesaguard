@@ -556,7 +556,7 @@ def test_subscription_preferences_are_saved_and_retrieved(public_status_client):
         assert subscription.notification_preferences == {
             "service_status": False, "incidents": True, "maintenance": False,
         }
-    confirmed = re.search(r"\?confirm=([A-Za-z0-9_-]+)", deliveries[0]["text"]).group(1)
+    confirmed = re.search(r"[#?]confirm=([A-Za-z0-9_-]+)", deliveries[0]["text"]).group(1)
     assert client.post("/public/status/subscriptions/confirm", json={"token": confirmed}).status_code == 200
     current = client.get("/public/status/subscriptions/preferences", query_string={"token": token})
     assert current.status_code == 200
