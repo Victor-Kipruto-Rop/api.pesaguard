@@ -685,6 +685,9 @@ class PublicStatusSubscription(Base):
     confirmation_expires_at = Column(DateTime(timezone=True), nullable=True)
     confirmed = Column(Boolean, nullable=False, default=False, server_default="false")
     last_status_fingerprint = Column(String(64), nullable=True)
+    last_status_snapshot = Column(JSON, nullable=True)
+    last_provider_message_id = Column(String(255), nullable=True)
+    notification_preferences = Column(JSON, nullable=False, default=lambda: {"service_status": True, "incidents": True, "maintenance": True}, server_default='{"service_status": true, "incidents": true, "maintenance": true}')
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
     confirmed_at = Column(DateTime(timezone=True), nullable=True)
 
