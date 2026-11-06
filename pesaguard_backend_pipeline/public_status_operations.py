@@ -14,13 +14,23 @@ from typing import Any, Callable
 
 from flask import Blueprint, jsonify, request
 
-from models import PublicStatusIncident, PublicStatusMaintenance
+from models import PublicStatusHeartbeat, PublicStatusIncident, PublicStatusMaintenance
 
 INCIDENT_STATES = {"investigating", "identified", "monitoring", "resolved"}
 INCIDENT_SEVERITIES = {"minor", "major", "critical"}
 MAINTENANCE_STATES = {"scheduled", "in-progress", "completed", "cancelled"}
 ACTIVE_INCIDENT_STATES = {"investigating", "identified", "monitoring"}
 ACTIVE_MAINTENANCE_STATES = {"scheduled", "in-progress"}
+
+
+HEARTBEAT_SERVICES = {
+    "transaction-processing": "Transaction processing worker",
+    "reconciliation": "Reconciliation worker",
+    "notification-delivery": "Notification delivery worker",
+    "background-processing": "Background processing workers",
+    "webhook-ingestion": "Webhook ingestion workers",
+}
+HEARTBEAT_TTL_SECONDS = 120
 
 
 def _now() -> datetime:
@@ -196,6 +206,56 @@ def sync_monitor_incident(session: Any, payload: dict[str, Any]) -> None:
             "Automated monitoring reports that all monitored services have recovered.",
             now,
         )
+
+
+def attach_service_heartbeats(payload: dict[str, Any], session_factory: Callable[[], Any]) -> dict[str, Any]:
+    """Merge worker heartbeats into the public service registry; stale signals fail closed."""
+    now = _now()
+    session = session_factory()
+    try:
+        records = session.query(PublicStatusHeartbeat).all()
+        by_service: dict[str, list[PublicStatusHeartbeat]] = {}
+        for record in records:
+            by_service.setdefault(record.service_id, []).append(record)
+        existing = {item.get("id"): item for item in payload.get("services", []) if isinstance(item, dict)}
+        for service_id, service_name in HEARTBEAT_SERVICES.items():
+            instances = by_service.get(service_id, [])
+            states = []
+            latencies = []
+            latest_seen = None
+            for instance in instances:
+                seen = instance.last_seen_at
+                if seen.tzinfo is None:
+                    seen = seen.replace(tzinfo=timezone.utc)
+                age = (now - seen.astimezone(timezone.utc)).total_seconds()
+                states.append("outage" if age > HEARTBEAT_TTL_SECONDS else instance.status)
+                if instance.latency_ms is not None:
+                    latencies.append(instance.latency_ms)
+                if latest_seen is None or seen > latest_seen:
+                    latest_seen = seen
+            if not states:
+                status = "unknown"
+            elif all(state == "outage" for state in states):
+                status = "outage"
+            elif "outage" in states or "degraded" in states:
+                status = "degraded" if any(state != "outage" for state in states) else "outage"
+            else:
+                status = "operational"
+            service = existing.get(service_id)
+            if service is None:
+                service = {
+                    "id": service_id,
+                    "name": service_name,
+                    "description": "Authenticated heartbeat from the PesaGuard worker runtime.",
+                }
+                payload.setdefault("services", []).append(service)
+            service["status"] = status
+            service["lastSeenAt"] = _iso(latest_seen)
+            service["latencyMs"] = min(latencies) if latencies else None
+            service["instancesReporting"] = len(instances)
+        return payload
+    finally:
+        session.close()
 
 
 def create_public_status_operations_blueprint(session_factory: Callable[[], Any]) -> Blueprint:
@@ -379,6 +439,69 @@ def create_public_status_operations_blueprint(session_factory: Callable[[], Any]
             record.timeline = list(record.timeline or []) + _timeline(record.status, message.strip(), record.updated_at)
             session.commit()
             return jsonify({"maintenance": _maintenance_json(record)}), 200
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    @bp.post("/internal/status/heartbeat")
+    def ingest_heartbeat():
+        expected = os.getenv("PESAGUARD_STATUS_HEARTBEAT_TOKEN", "")
+        supplied = request.headers.get("Authorization", "")
+        if len(expected) < 32 or not supplied.startswith("Bearer ") or not hmac.compare_digest(
+            supplied[7:].strip(), expected
+        ):
+            return _unauthorized()
+        body = request.get_json(silent=True) or {}
+        service_id = body.get("serviceId")
+        instance_id = body.get("instanceId", "default")
+        status = body.get("status", "operational")
+        latency = body.get("latencyMs")
+        environment = body.get("environment")
+        if service_id not in HEARTBEAT_SERVICES:
+            return jsonify({"error": "unknown_service", "message": "This service is not in the approved heartbeat registry."}), 400
+        if not isinstance(instance_id, str) or not instance_id.strip() or len(instance_id) > 96:
+            return jsonify({"error": "invalid_instance_id"}), 400
+        if status not in {"operational", "degraded", "outage"}:
+            return jsonify({"error": "invalid_status"}), 400
+        if latency is not None and (not isinstance(latency, int) or isinstance(latency, bool) or latency < 0 or latency > 60000):
+            return jsonify({"error": "invalid_latency"}), 400
+        if environment is not None and (not isinstance(environment, str) or len(environment) > 32):
+            return jsonify({"error": "invalid_environment"}), 400
+        now = _now()
+        session = session_factory()
+        try:
+            record = session.query(PublicStatusHeartbeat).filter_by(
+                service_id=service_id, instance_id=instance_id.strip()
+            ).one_or_none()
+            if record is None:
+                record = PublicStatusHeartbeat(
+                    id=uuid.uuid4().hex,
+                    service_id=service_id,
+                    service_name=HEARTBEAT_SERVICES[service_id],
+                    instance_id=instance_id.strip(),
+                    status=status,
+                    latency_ms=latency,
+                    environment=environment,
+                    last_seen_at=now,
+                    updated_at=now,
+                )
+                session.add(record)
+            else:
+                record.status = status
+                record.latency_ms = latency
+                record.environment = environment
+                record.last_seen_at = now
+                record.updated_at = now
+            session.commit()
+            return jsonify({
+                "accepted": True,
+                "serviceId": service_id,
+                "instanceId": instance_id.strip(),
+                "lastSeenAt": _iso(now),
+                "expiresAfterSeconds": HEARTBEAT_TTL_SECONDS,
+            }), 202
         except Exception:
             session.rollback()
             raise
