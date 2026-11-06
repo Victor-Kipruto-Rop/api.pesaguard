@@ -209,7 +209,7 @@ def _developer_platform_operations() -> dict[str, Any]:
                 "scheduledEnd": end,
                 "expectedDuration": None,
                 "created": start,
-                "updated": _iso(_now()),
+                "updated": runtime.get("maintenanceStartsAt") or start,
                 "source": "developer-platform",
             }
     except (requests.RequestException, ValueError, TypeError) as exc:
