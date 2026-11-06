@@ -752,6 +752,26 @@ class PublicStatusMaintenance(Base):
     updated_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
 
 
+class PublicStatusHeartbeat(Base):
+    """Latest authenticated heartbeat for a monitored worker/service instance."""
+
+    __tablename__ = "public_status_heartbeats"
+    __table_args__ = (
+        UniqueConstraint("service_id", "instance_id", name="uq_public_status_heartbeat_service_instance"),
+        Index("ix_public_status_heartbeat_seen", "last_seen_at"),
+    )
+
+    id = Column(String(32), primary_key=True)
+    service_id = Column(String(96), nullable=False)
+    service_name = Column(String(160), nullable=False)
+    instance_id = Column(String(96), nullable=False, default="default", server_default="default")
+    status = Column(String(24), nullable=False)
+    latency_ms = Column(Integer, nullable=True)
+    environment = Column(String(32), nullable=True)
+    last_seen_at = Column(DateTime(timezone=True), nullable=False)
+    updated_at = Column(DateTime(timezone=True), nullable=False)
+
+
 class DeadLetter(Base):
     """Failed, malformed, or unprocessable webhook payload repository."""
 
