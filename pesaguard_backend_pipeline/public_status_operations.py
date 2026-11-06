@@ -114,21 +114,24 @@ def attach_public_operations(payload: dict[str, Any], session_factory: Callable[
     try:
         incidents = session.query(PublicStatusIncident).filter(
             PublicStatusIncident.is_public.is_(True),
-            PublicStatusIncident.status.in_(ACTIVE_INCIDENT_STATES),
-        ).order_by(PublicStatusIncident.created_at.desc()).all()
+        ).order_by(PublicStatusIncident.updated_at.desc()).limit(100).all()
         maintenance = session.query(PublicStatusMaintenance).filter(
             PublicStatusMaintenance.is_public.is_(True),
-            PublicStatusMaintenance.status.in_(ACTIVE_MAINTENANCE_STATES),
-        ).order_by(PublicStatusMaintenance.scheduled_start.asc()).all()
-        active_incidents = [_incident_json(item) for item in incidents]
+        ).order_by(PublicStatusMaintenance.updated_at.desc()).limit(100).all()
+        active_incidents = [
+            _incident_json(item) for item in incidents
+            if item.status in ACTIVE_INCIDENT_STATES
+        ]
         active_maintenance = [
             _maintenance_json(item) for item in maintenance
-            if item.scheduled_end >= now
+            if item.status in ACTIVE_MAINTENANCE_STATES and item.scheduled_end >= now
         ]
+        recent_incidents = [_incident_json(item) for item in incidents[:10]]
+        recent_maintenance = [_maintenance_json(item) for item in maintenance[:10]]
         maintenance_services = {
             service_id
             for item in maintenance
-            if item.status == "in-progress" or item.scheduled_start <= now < item.scheduled_end
+            if item.status == "in-progress" and item.scheduled_start <= now < item.scheduled_end
             for service_id in (item.services or [])
         }
         for service in payload.get("services", []):
@@ -137,6 +140,8 @@ def attach_public_operations(payload: dict[str, Any], session_factory: Callable[
                 service["status"] = "maintenance"
         payload["activeIncidents"] = active_incidents
         payload["activeMaintenance"] = active_maintenance
+        payload["recentIncidents"] = recent_incidents
+        payload["recentMaintenance"] = recent_maintenance
         payload["operationsVerified"] = True
         return payload
     finally:
