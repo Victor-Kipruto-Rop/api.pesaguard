@@ -365,3 +365,85 @@ def test_authenticated_worker_heartbeat_is_published_and_expires(public_status_c
     assert service["status"] == "outage"
 
 
+
+
+def test_incident_and_maintenance_changes_notify_confirmed_status_subscribers(public_status_client, monkeypatch):
+    client, _, deliveries, _ = public_status_client
+    monkeypatch.setenv("PESAGUARD_STATUS_OPERATIONS_TOKEN", "status-operations-secret-that-is-long-enough")
+    headers = {"Authorization": "Bearer status-operations-secret-that-is-long-enough"}
+    monitor_headers = {"Authorization": "Bearer monitor-token-that-is-long-enough"}
+
+    response = client.post("/public/status/subscriptions", json={"email": "ops@example.com"})
+    assert response.status_code == 202
+    token = re.search(r"\?confirm=([A-Za-z0-9_-]+)", deliveries[-1]["text"]).group(1)
+    assert client.post("/public/status/subscriptions/confirm", json={"token": token}).status_code == 200
+
+    assert client.post("/public/status/monitor", headers=monitor_headers).status_code == 200
+    baseline_email_count = len(deliveries)
+
+    incident = client.post("/internal/status/incidents", headers=headers, json={
+        "title": "Developer portal incident",
+        "description": "Developer portal requests are degraded.",
+        "severity": "major",
+        "services": ["developer-site"],
+    })
+    assert incident.status_code == 201
+    incident_id = incident.get_json()["incident"]["id"]
+    assert client.post("/public/status/monitor", headers=monitor_headers).status_code == 200
+    assert len(deliveries) == baseline_email_count + 1
+    assert "Developer portal incident" in deliveries[-1]["text"]
+
+    resolved = client.patch(f"/internal/status/incidents/{incident_id}", headers=headers, json={
+        "status": "resolved",
+        "message": "The developer portal has recovered.",
+    })
+    assert resolved.status_code == 200
+    assert client.post("/public/status/monitor", headers=monitor_headers).status_code == 200
+    assert "resolved" in deliveries[-1]["text"]
+    assert "Developer portal incident" in deliveries[-1]["text"]
+
+    maintenance = client.post("/internal/status/maintenance", headers=headers, json={
+        "title": "API database maintenance",
+        "description": "Planned database upgrade.",
+        "services": ["database", "api"],
+        "scheduledStart": "2026-11-08T01:00:00Z",
+        "scheduledEnd": "2026-11-08T02:00:00Z",
+    })
+    assert maintenance.status_code == 201
+    maintenance_id = maintenance.get_json()["maintenance"]["id"]
+    assert client.post("/public/status/monitor", headers=monitor_headers).status_code == 200
+    assert "API database maintenance" in deliveries[-1]["text"]
+
+    cancelled = client.patch(f"/internal/status/maintenance/{maintenance_id}", headers=headers, json={
+        "status": "cancelled",
+        "message": "The window has been postponed.",
+    })
+    assert cancelled.status_code == 200
+    assert client.post("/public/status/monitor", headers=monitor_headers).status_code == 200
+    assert "cancelled" in deliveries[-1]["text"]
+
+
+def test_maintenance_window_auto_completes_after_scheduled_end(public_status_client, monkeypatch):
+    client, _, _, session_factory = public_status_client
+    monkeypatch.setenv("PESAGUARD_STATUS_OPERATIONS_TOKEN", "status-operations-secret-that-is-long-enough")
+    headers = {"Authorization": "Bearer status-operations-secret-that-is-long-enough"}
+    response = client.post("/internal/status/maintenance", headers=headers, json={
+        "title": "Past database maintenance",
+        "description": "This window is already over.",
+        "services": ["database"],
+        "scheduledStart": "2026-11-05T01:00:00Z",
+        "scheduledEnd": "2026-11-05T02:00:00Z",
+    })
+    assert response.status_code == 201
+    maintenance_id = response.get_json()["maintenance"]["id"]
+
+    response = client.get("/public/status/maintenance")
+    assert response.status_code == 200
+    item = next(value for value in response.get_json()["maintenance"] if value["id"] == maintenance_id)
+    assert item["status"] == "completed"
+    with session_factory() as session:
+        record = session.get(PublicStatusMaintenance, maintenance_id)
+        assert record.status == "completed"
+        assert record.timeline[-1]["status"] == "completed"
+
+
