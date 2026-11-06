@@ -108,13 +108,16 @@ def attach_public_operations(payload: dict[str, Any], session_factory: Callable[
         maintenance = session.query(PublicStatusMaintenance).filter(
             PublicStatusMaintenance.is_public.is_(True),
             PublicStatusMaintenance.status.in_(ACTIVE_MAINTENANCE_STATES),
-            PublicStatusMaintenance.scheduled_end >= now,
         ).order_by(PublicStatusMaintenance.scheduled_start.asc()).all()
         active_incidents = [_incident_json(item) for item in incidents]
-        active_maintenance = [_maintenance_json(item) for item in maintenance]
+        active_maintenance = [
+            _maintenance_json(item) for item in maintenance
+            if item.scheduled_end >= now
+        ]
         maintenance_services = {
             service_id
             for item in maintenance
+            if item.status == "in-progress" or item.scheduled_start <= now < item.scheduled_end
             for service_id in (item.services or [])
         }
         for service in payload.get("services", []):
@@ -232,6 +235,26 @@ def create_public_status_operations_blueprint(session_factory: Callable[[], Any]
             records = session.query(PublicStatusMaintenance).filter(
                 PublicStatusMaintenance.is_public.is_(True)
             ).order_by(PublicStatusMaintenance.scheduled_start.desc()).limit(100).all()
+            now = _now()
+            changed = False
+            for record in records:
+                next_status = record.status
+                if record.status in {"scheduled", "in-progress"}:
+                    if record.scheduled_end <= now:
+                        next_status = "completed"
+                    elif record.scheduled_start <= now:
+                        next_status = "in-progress"
+                if next_status != record.status:
+                    record.status = next_status
+                    record.updated_at = now
+                    record.timeline = list(record.timeline or []) + _timeline(
+                        next_status,
+                        "Maintenance window automatically transitioned based on its scheduled start and end times.",
+                        now,
+                    )
+                    changed = True
+            if changed:
+                session.commit()
             return jsonify({
                 "verified": True,
                 "generatedAt": _iso(_now()),
