@@ -495,12 +495,12 @@ def attach_service_heartbeats(payload: dict[str, Any], session_factory: Callable
                 service = {
                     "id": service_id,
                     "name": service_name,
-                    "description": "Authenticated heartbeat from the PesaGuard worker runtime.",
+                    "description": "Authenticated worker-process heartbeat; queue lag and downstream delivery are not measured by this signal.",
                 }
                 payload.setdefault("services", []).append(service)
             service["status"] = status
             service["lastSeenAt"] = _iso(latest_seen)
-            service["latencyMs"] = min(latencies) if latencies else None
+            service["latency"] = min(latencies) if latencies else None
             service["instancesReporting"] = len(instances)
         return payload
     finally:
