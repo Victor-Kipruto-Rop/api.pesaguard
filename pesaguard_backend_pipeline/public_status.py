@@ -891,12 +891,17 @@ def create_public_status_blueprint(
             if provider_email_id and event_type in {"email.complained", "email.bounced", "email.suppressed"}:
                 bounce = data.get("bounce") if isinstance(data.get("bounce"), dict) else {}
                 bounce_type = str(data.get("bounce_type") or bounce.get("type") or "").lower()
-                hard_bounce = event_type != "email.bounced" or "hard" in bounce_type
+                hard_bounce = event_type != "email.bounced" or "hard" in bounce_type or "permanent" in bounce_type
                 if hard_bounce:
                     subscriber = session.query(PublicStatusSubscription).filter_by(
                         last_provider_message_id=provider_email_id,
                         confirmed=True,
                     ).one_or_none()
+                    if subscriber is None and recipient:
+                        subscriber = session.query(PublicStatusSubscription).filter_by(
+                            email_hash=_digest(recipient),
+                            confirmed=True,
+                        ).one_or_none()
                     if subscriber is not None:
                         subscriber.confirmed = False
                         subscriber.confirmed_at = None
