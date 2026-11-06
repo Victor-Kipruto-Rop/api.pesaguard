@@ -182,7 +182,14 @@ External HTTP probes cover:
 - `https://docs.pesaguard.co.ke/`;
 - `https://status.pesaguard.co.ke/`.
 
-The API also reports database, Redis, Kafka-compatible broker and Safaricom Daraja health. A website HTTP probe confirms reachability, not every feature inside that website. Services without a direct heartbeat or health check remain unknown. When the exact developer backend origin is configured in `PESAGUARD_STATUS_DEVELOPER_API_BASE_URL`, the central API also reads the developer portal's public `/api/v1/status/incidents` and `/api/v1/platform/status` routes. This merges its public incident history and runtime maintenance mode into the central status pages and subscriber notifications; it never copies private operator notes. The optional `PESAGUARD_STATUS_DEVELOPER_API_URL` can override the inferred `/health/ready` probe path.
+The API also reports database, Redis, Kafka-compatible broker and Safaricom Daraja health. A website HTTP probe confirms reachability, not every feature inside that website. Services without a direct heartbeat or health check remain unknown.
+
+The 23-row public service catalog separates:
+- core API and infrastructure (core-api, database, redis, kafka, daraja);
+- API response availability/latency and public website surfaces (api-performance, public-website, tenant-dashboard, developer-platform, documentation, status-site);
+- authenticated process heartbeats (transaction-processing, reconciliation, notifications-email, background-processing, workflow-scheduler, webhooks);
+- business capabilities that remain unknown until dedicated probes are wired (developer-api, authentication-access, organization-onboarding, risk-fraud, reports-exports, transaction-ingestion).
+ When the exact developer backend origin is configured in `PESAGUARD_STATUS_DEVELOPER_API_BASE_URL`, the central API also reads the developer portal's public `/api/v1/status/incidents` and `/api/v1/platform/status` routes. This merges its public incident history and runtime maintenance mode into the central status pages and subscriber notifications; it never copies private operator notes. The optional `PESAGUARD_STATUS_DEVELOPER_API_URL` can override the inferred `/health/ready` probe path.
 
 ### Production prerequisites
 
