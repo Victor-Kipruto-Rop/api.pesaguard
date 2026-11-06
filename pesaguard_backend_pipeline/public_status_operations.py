@@ -187,7 +187,7 @@ def _developer_platform_operations() -> dict[str, Any]:
                     elif affected_service == "DASHBOARD":
                         mapped_services.append("developer-platform")
                     elif affected_service == "WEBHOOKS":
-                        mapped_services.append("webhook-ingestion")
+                        mapped_services.append("webhooks")
             mapped.append({
                 "id": "developer-platform-" + str(item["id"]),
                 "title": str(item.get("title") or "Developer platform incident")[:180],
