@@ -259,18 +259,19 @@ def _sample_intervals(
         end = min(next_start, start + MAX_SAMPLE_GAP, now)
         start = max(start, cutoff)
         status = _sample_status(record, service_id)
-        if end > start and status in TRACKED_STATUSES:
+        if end > start and status in TRACKED_STATUSES | {"unknown", "maintenance"}:
             intervals.append((start, end, status))
     return intervals
 
 
 def _percentage(intervals: list[tuple[datetime, datetime, str]], minimum_coverage: float) -> str | None:
-    measured = sum((end - start).total_seconds() for start, end, _ in intervals)
+    known = [item for item in intervals if item[2] in TRACKED_STATUSES]
+    measured = sum((end - start).total_seconds() for start, end, _ in known)
     if measured <= 0:
         return None
     available = sum(
         (end - start).total_seconds()
-        for start, end, status in intervals
+        for start, end, status in known
         if status in {"operational", "degraded"}
     )
     # Do not publish a percentage from a sparse sample set.
@@ -301,6 +302,8 @@ def _daily_history(
     cutoff = now - HISTORY_RANGES["90d"]
     buckets: dict[str, dict[str, Any]] = {}
     for start, end, status in _sample_intervals(records, now, cutoff, service_id):
+        if status not in TRACKED_STATUSES:
+            continue
         day = start.date().isoformat()
         bucket = buckets.setdefault(day, {"seconds": 0.0, "available": 0.0, "statuses": {}})
         seconds = (end - start).total_seconds()
@@ -447,6 +450,10 @@ def create_public_status_blueprint(
         code = 200 if payload["overall"]["status"] == "operational" else 503
         return jsonify(payload), code
 
+    @blueprint.get("/public/status/history")
+    def public_status_history():
+        return jsonify(build_public_status_history(session_factory))
+
     @blueprint.post("/public/status/subscriptions")
     def subscribe():
         payload = request.get_json(silent=True)
@@ -589,6 +596,25 @@ def create_public_status_blueprint(
             sent_count = 0
             failed_count = 0
             try:
+                checked_at = datetime.fromisoformat(payload["generatedAt"].replace("Z", "+00:00"))
+                safe_services = [
+                    {
+                        "id": str(service["id"]),
+                        "name": str(service.get("name") or service["id"]),
+                        "status": str(service.get("status") or "unknown"),
+                    }
+                    for service in payload.get("services", [])
+                    if isinstance(service, dict) and service.get("id")
+                ]
+                session.add(PublicStatusSnapshot(
+                    checked_at=checked_at,
+                    overall_status=str((payload.get("overall") or {}).get("status") or "unknown"),
+                    services=safe_services,
+                    fingerprint=fingerprint,
+                ))
+                session.query(PublicStatusSnapshot).filter(
+                    PublicStatusSnapshot.checked_at < datetime.now(timezone.utc) - timedelta(days=100)
+                ).delete(synchronize_session=False)
                 subscribers = session.query(PublicStatusSubscription).filter_by(confirmed=True).all()
                 for subscriber in subscribers:
                     if subscriber.last_status_fingerprint is None:
