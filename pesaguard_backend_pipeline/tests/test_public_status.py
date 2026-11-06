@@ -41,11 +41,11 @@ def public_status_client(monkeypatch):
         },
     }
     monkeypatch.setattr(public_status, "_site_services", lambda: [
-        {"id": "api-edge", "name": "Public API endpoint", "status": "operational"},
+        {"id": "api-performance", "name": "Public API endpoint", "status": "operational"},
         {"id": "public-website", "name": "Public website", "status": "operational"},
-        {"id": "dashboard-site", "name": "Dashboard", "status": "operational"},
-        {"id": "developer-site", "name": "Developer platform", "status": "operational"},
-        {"id": "documentation-site", "name": "Documentation", "status": "operational"},
+        {"id": "tenant-dashboard", "name": "Dashboard", "status": "operational"},
+        {"id": "developer-platform", "name": "Developer platform", "status": "operational"},
+        {"id": "documentation", "name": "Documentation", "status": "operational"},
         {"id": "status-site", "name": "Status website", "status": "operational"},
     ])
     deliveries = []
@@ -73,17 +73,20 @@ def test_public_status_lists_each_backend_check_and_deployed_site(public_status_
     payload = response.get_json()
     ids = {service["id"] for service in payload["services"]}
     assert ids == {
-        "api", "database", "kafka", "redis", "daraja", "api-edge",
-        "public-website", "dashboard-site", "developer-site", "documentation-site", "status-site",
+        "core-api", "database", "kafka", "redis", "daraja", "api-performance",
+        "public-website", "tenant-dashboard", "developer-platform", "documentation", "status-site",
         "developer-api", "transaction-ingestion",
-        "transaction-processing", "reconciliation", "notification-delivery",
-        "background-processing", "workflow-scheduler", "webhook-ingestion",
+        "transaction-processing", "reconciliation", "notifications-email",
+        "background-processing", "workflow-scheduler", "webhooks",
     }
     heartbeat_ids = {
-        "transaction-processing", "reconciliation", "notification-delivery",
-        "background-processing", "workflow-scheduler", "webhook-ingestion",
+        "transaction-processing", "reconciliation", "notifications-email",
+        "background-processing", "workflow-scheduler", "webhooks",
     }
-    unknown_capabilities = {"developer-api", "transaction-ingestion"}
+    unknown_capabilities = {
+        "developer-api", "authentication-access", "organization-onboarding",
+        "risk-fraud", "reports-exports", "transaction-ingestion",
+    }
     assert all(service["status"] == "operational" for service in payload["services"] if service["id"] not in heartbeat_ids | unknown_capabilities)
     assert all(service["status"] == "unknown" for service in payload["services"] if service["id"] in heartbeat_ids | unknown_capabilities)
     assert payload["verified"] is True
@@ -289,7 +292,7 @@ def test_public_incident_and_maintenance_endpoints_require_operations_token(publ
         "description": "OAuth requests are failing.",
         "severity": "major",
         "status": "investigating",
-        "services": ["daraja", "api"],
+        "services": ["daraja", "core-api"],
     })
     assert incident.status_code == 201
     incident_id = incident.get_json()["incident"]["id"]
@@ -313,7 +316,7 @@ def test_public_incident_and_maintenance_endpoints_require_operations_token(publ
     maintenance = client.post("/internal/status/maintenance", headers=headers, json={
         "title": "Database maintenance",
         "description": "PostgreSQL maintenance window.",
-        "services": ["database", "api"],
+        "services": ["database", "core-api"],
         "scheduledStart": "2026-11-08T01:00:00Z",
         "scheduledEnd": "2026-11-08T02:00:00Z",
         "expectedDuration": "1 hour",
@@ -412,7 +415,7 @@ def test_incident_and_maintenance_changes_notify_confirmed_status_subscribers(pu
         "title": "Developer portal incident",
         "description": "Developer portal requests are degraded.",
         "severity": "major",
-        "services": ["developer-site"],
+        "services": ["developer-platform"],
     })
     assert incident.status_code == 201
     incident_id = incident.get_json()["incident"]["id"]
@@ -432,7 +435,7 @@ def test_incident_and_maintenance_changes_notify_confirmed_status_subscribers(pu
     maintenance = client.post("/internal/status/maintenance", headers=headers, json={
         "title": "API database maintenance",
         "description": "Planned database upgrade.",
-        "services": ["database", "api"],
+        "services": ["database", "core-api"],
         "scheduledStart": "2026-11-08T01:00:00Z",
         "scheduledEnd": "2026-11-08T02:00:00Z",
     })
