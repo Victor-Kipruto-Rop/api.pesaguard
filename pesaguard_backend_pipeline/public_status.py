@@ -962,59 +962,86 @@ def create_public_status_blueprint(
                 ).delete(synchronize_session=False)
                 subscribers = session.query(PublicStatusSubscription).filter_by(confirmed=True).all()
                 for subscriber in subscribers:
+                    event_snapshot = _status_event_snapshot(payload)
                     if subscriber.last_status_fingerprint is None:
                         subscriber.last_status_fingerprint = fingerprint
-                        subscriber.last_status_snapshot = _status_event_snapshot(payload)
+                        subscriber.last_status_snapshot = event_snapshot
                         continue
                     if subscriber.last_status_fingerprint == fingerprint:
                         continue
 
-                    event_snapshot = _status_event_snapshot(payload)
-                    event_type, category = _classify_status_event(subscriber.last_status_snapshot, event_snapshot)
                     preferences = _notification_preferences(subscriber.notification_preferences) or {}
-                    if preferences.get(category) is not True:
-                        subscriber.last_status_fingerprint = fingerprint
-                        subscriber.last_status_snapshot = event_snapshot
-                        continue
-                    manage_url = f"{STATUS_SITE_URL}?manage={_unsubscribe_token(subscriber.id)}"
-                    subject, text, html = render_status_email(
-                        event_type,
-                        {
-                            "message": f"{event_type.replace('_', ' ').capitalize()}. {payload['overall']['label']}.",
-                            "action_url": STATUS_SITE_URL + ("incidents.html" if category == "incidents" else "maintenance.html" if category == "maintenance" else ""),
+                    subscriber_failed = False
+                    last_provider_id = None
+                    for event_type, category, record in _status_events(subscriber.last_status_snapshot, event_snapshot, payload):
+                        if preferences.get(category) is not True:
+                            continue
+                        record = record or {}
+                        affected_services = record.get("services") or []
+                        details = {
+                            "Overall status": payload["overall"]["label"],
+                            "Updated": payload["lastUpdated"],
+                        }
+                        message = f"{event_type.replace('_', ' ').capitalize()}. {payload['overall']['label']}."
+                        action_url = STATUS_SITE_URL
+                        if category == "incidents":
+                            details.update({
+                                "Incident": record.get("title") or "PesaGuard service incident",
+                                "Severity": record.get("severity") or "unknown",
+                                "Incident state": record.get("status") or "unknown",
+                                "Affected services": ", ".join(affected_services) or "See incident details",
+                            })
+                            message = str(record.get("description") or record.get("title") or message)
+                            action_url += "incidents.html"
+                        elif category == "maintenance":
+                            details.update({
+                                "Maintenance": record.get("title") or "PesaGuard maintenance",
+                                "Maintenance state": record.get("status") or "unknown",
+                                "Starts": record.get("scheduledStart") or "Not provided",
+                                "Ends": record.get("scheduledEnd") or "Not provided",
+                                "Affected services": ", ".join(affected_services) or "See maintenance details",
+                            })
+                            message = str(record.get("description") or record.get("title") or message)
+                            action_url += "maintenance.html"
+                        else:
+                            details["Affected services"] = ", ".join(
+                                f"{item.get('name', item.get('id', ''))}: {item.get('status')}"
+                                for item in payload.get("services", [])
+                                if item.get("status") in {"degraded", "outage"}
+                            ) or "No affected services reported"
+
+                        subject, text, html = render_status_email(event_type, {
+                            "message": message,
+                            "action_url": action_url,
                             "action_label": "View update",
-                            "details": {
-                                "Overall status": payload["overall"]["label"],
-                                "Updated": payload["lastUpdated"],
-                                "Affected services": ", ".join(
-                                    f"{item.get('name', item.get('id', ''))}: {item.get('status')}" for item in payload.get("services", [])
-                                    if item.get("status") in {"degraded", "outage"}
-                                ) or "No affected services reported",
-                            },
-                        },
-                    )
-                    unsubscribe_url = f"{STATUS_SITE_URL}?unsubscribe={_unsubscribe_token(subscriber.id)}"
-                    text += f"\\n\\nManage preferences: {manage_url}\\nUnsubscribe: {unsubscribe_url}"
-                    html = html.replace("</body>", f'<p style="margin-top:16px;font-size:12px;color:#69776e;"><a href="{html_lib.escape(manage_url, quote=True)}">Manage notification preferences</a> · <a href="{html_lib.escape(unsubscribe_url, quote=True)}">Unsubscribe</a></p></body>')
-                    sent, provider_id = deliver_email(
-                        subscriber.email, subject, text, html,
-                        idempotency_key=f"status-{subscriber.id}-{fingerprint}",
-                        unsubscribe_url=unsubscribe_url,
-                        event_type=event_type,
-                    )
-                    error = None if sent else provider_id
-                    if sent:
+                            "details": details,
+                        })
+                        unsubscribe_url = f"{STATUS_SITE_URL}?unsubscribe={_unsubscribe_token(subscriber.id)}"
+                        manage_url = f"{STATUS_SITE_URL}?manage={_unsubscribe_token(subscriber.id)}"
+                        text += f"\\n\\nManage preferences: {manage_url}\\nUnsubscribe: {unsubscribe_url}"
+                        html = html.replace("</body>", f'<p style="margin-top:16px;font-size:12px;color:#69776e;"><a href="{html_lib.escape(manage_url, quote=True)}">Manage notification preferences</a> · <a href="{html_lib.escape(unsubscribe_url, quote=True)}">Unsubscribe</a></p></body>')
+                        event_key = _digest(f"{fingerprint}:{event_type}:{record.get('id', '')}")
+                        sent, provider_id = deliver_email(
+                            subscriber.email, subject, text, html,
+                            idempotency_key=f"status-{subscriber.id}-{event_key}",
+                            unsubscribe_url=unsubscribe_url,
+                            event_type=event_type,
+                        )
+                        if sent:
+                            last_provider_id = provider_id
+                            sent_count += 1
+                        else:
+                            subscriber_failed = True
+                            failed_count += 1
+                            current_app.logger.error(
+                                "Public status notification delivery failed subscription_id=%s event=%s error=%s",
+                                subscriber.id, event_type, provider_id,
+                            )
+                    if not subscriber_failed:
                         subscriber.last_status_fingerprint = fingerprint
                         subscriber.last_status_snapshot = event_snapshot
-                        subscriber.last_provider_message_id = provider_id
-                        sent_count += 1
-                    else:
-                        failed_count += 1
-                        current_app.logger.error(
-                            "Public status change email delivery failed for subscription id=%s: %s",
-                            subscriber.id,
-                            error,
-                        )
+                        if last_provider_id:
+                            subscriber.last_provider_message_id = last_provider_id
                 session.commit()
             except Exception:
                 session.rollback()
