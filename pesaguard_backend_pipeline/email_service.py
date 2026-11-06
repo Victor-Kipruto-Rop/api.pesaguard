@@ -310,8 +310,12 @@ class EmailService:
         subject: str,
         html_content: str,
         text_content: Optional[str] = None,
+        *,
+        idempotency_key: Optional[str] = None,
+        headers: Optional[Dict[str, str]] = None,
+        tags: Optional[List[Dict[str, str]]] = None,
     ) -> tuple[bool, Optional[str]]:
-        """Synchronous SMTP transport helper; never expose provider responses."""
+        """Synchronous provider transport; never expose provider response bodies.""
         error = self.configuration_error()
         if error:
             logger.error("%s", error)
