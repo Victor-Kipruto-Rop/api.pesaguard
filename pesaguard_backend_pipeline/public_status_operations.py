@@ -283,6 +283,19 @@ def attach_service_heartbeats(payload: dict[str, Any], session_factory: Callable
         session.close()
 
 
+def _operator_audit(action: str) -> dict[str, str] | None:
+    reason = request.headers.get("X-Operator-Reason", "").strip()
+    actor = request.headers.get("X-Operator-Id", "status-operator").strip()
+    if not reason or len(reason) > 1000 or not actor or len(actor) > 128:
+        return None
+    return {
+        "action": action,
+        "actor": actor,
+        "reason": reason,
+        "timestamp": _iso(_now()) or "",
+    }
+
+
 def create_public_status_operations_blueprint(session_factory: Callable[[], Any]) -> Blueprint:
     bp = Blueprint("public_status_operations", __name__)
 
@@ -352,6 +365,9 @@ def create_public_status_operations_blueprint(session_factory: Callable[[], Any]
     def create_incident():
         if not _authorized():
             return _unauthorized()
+        audit_entry = _operator_audit("incident.created")
+        if audit_entry is None:
+            return jsonify({"error": "operator_reason_required", "message": "Supply X-Operator-Reason and a valid X-Operator-Id."}), 400
         body = request.get_json(silent=True) or {}
         title, description = body.get("title"), body.get("description")
         severity, status = body.get("severity", "major"), body.get("status", "investigating")
@@ -384,6 +400,9 @@ def create_public_status_operations_blueprint(session_factory: Callable[[], Any]
     def patch_incident(incident_id: str):
         if not _authorized():
             return _unauthorized()
+        audit_entry = _operator_audit("incident.updated")
+        if audit_entry is None:
+            return jsonify({"error": "operator_reason_required"}), 400
         body = request.get_json(silent=True) or {}
         session = session_factory()
         try:
@@ -420,6 +439,7 @@ def create_public_status_operations_blueprint(session_factory: Callable[[], Any]
             message = body.get("message")
             if isinstance(message, str) and message.strip():
                 record.timeline = list(record.timeline or []) + _timeline(record.status, message.strip(), record.updated_at)
+            record.audit_log = list(record.audit_log or []) + [audit_entry]
             session.commit()
             return jsonify({"incident": _incident_json(record)}), 200
         except Exception:
@@ -432,6 +452,9 @@ def create_public_status_operations_blueprint(session_factory: Callable[[], Any]
     def update_incident(incident_id: str):
         if not _authorized():
             return _unauthorized()
+        audit_entry = _operator_audit("incident.update_appended")
+        if audit_entry is None:
+            return jsonify({"error": "operator_reason_required"}), 400
         body = request.get_json(silent=True) or {}
         message = body.get("message")
         status = body.get("status")
@@ -450,6 +473,7 @@ def create_public_status_operations_blueprint(session_factory: Callable[[], Any]
             if record.status == "resolved":
                 record.resolved_at = record.updated_at
             record.timeline = list(record.timeline or []) + _timeline(record.status, message.strip(), record.updated_at)
+            record.audit_log = list(record.audit_log or []) + [audit_entry]
             session.commit()
             return jsonify({"incident": _incident_json(record)}), 200
         except Exception:
@@ -462,6 +486,9 @@ def create_public_status_operations_blueprint(session_factory: Callable[[], Any]
     def create_maintenance():
         if not _authorized():
             return _unauthorized()
+        audit_entry = _operator_audit("maintenance.created")
+        if audit_entry is None:
+            return jsonify({"error": "operator_reason_required"}), 400
         body = request.get_json(silent=True) or {}
         title, description = body.get("title"), body.get("description")
         services = _services(body.get("services"))
@@ -478,6 +505,7 @@ def create_public_status_operations_blueprint(session_factory: Callable[[], Any]
             status=status, services=services, scheduled_start=start, scheduled_end=end,
             expected_duration=body.get("expectedDuration") if isinstance(body.get("expectedDuration"), str) else None,
             timeline=_timeline(status, body.get("update", description.strip()), now),
+            audit_log=[audit_entry],
             is_public=body.get("isPublic", True) is True, created_at=now, updated_at=now,
         )
         session = session_factory()
@@ -495,6 +523,9 @@ def create_public_status_operations_blueprint(session_factory: Callable[[], Any]
     def patch_maintenance(maintenance_id: str):
         if not _authorized():
             return _unauthorized()
+        audit_entry = _operator_audit("maintenance.updated")
+        if audit_entry is None:
+            return jsonify({"error": "operator_reason_required"}), 400
         body = request.get_json(silent=True) or {}
         session = session_factory()
         try:
@@ -543,6 +574,7 @@ def create_public_status_operations_blueprint(session_factory: Callable[[], Any]
             message = body.get("message")
             if isinstance(message, str) and message.strip():
                 record.timeline = list(record.timeline or []) + _timeline(record.status, message.strip(), record.updated_at)
+            record.audit_log = list(record.audit_log or []) + [audit_entry]
             session.commit()
             return jsonify({"maintenance": _maintenance_json(record)}), 200
         except Exception:
@@ -555,6 +587,9 @@ def create_public_status_operations_blueprint(session_factory: Callable[[], Any]
     def update_maintenance(maintenance_id: str):
         if not _authorized():
             return _unauthorized()
+        audit_entry = _operator_audit("maintenance.update_appended")
+        if audit_entry is None:
+            return jsonify({"error": "operator_reason_required"}), 400
         body = request.get_json(silent=True) or {}
         message, status = body.get("message"), body.get("status")
         if not isinstance(message, str) or not message.strip() or len(message) > 5000:
@@ -570,6 +605,7 @@ def create_public_status_operations_blueprint(session_factory: Callable[[], Any]
                 record.status = status
             record.updated_at = _now()
             record.timeline = list(record.timeline or []) + _timeline(record.status, message.strip(), record.updated_at)
+            record.audit_log = list(record.audit_log or []) + [audit_entry]
             session.commit()
             return jsonify({"maintenance": _maintenance_json(record)}), 200
         except Exception:
