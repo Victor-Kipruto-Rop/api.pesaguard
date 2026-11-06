@@ -185,6 +185,16 @@ projects:
                 sync: false
               - key: PESAGUARD_STATUS_DEVELOPER_API_BASE_URL
                 sync: false
+              - key: PESAGUARD_EMAIL_PROVIDER
+                value: resend
+              - key: RESEND_API_KEY
+                sync: false
+              - key: RESEND_FROM_EMAIL
+                sync: false
+              - key: RESEND_REPLY_TO
+                sync: false
+              - key: RESEND_WEBHOOK_SECRET
+                sync: false
               - key: DARAJA_BASE_URL
                 value: https://sandbox.safaricom.co.ke
               - key: DARAJA_CONSUMER_KEY
