@@ -21,6 +21,13 @@ INCIDENT_SEVERITIES = {"minor", "major", "critical"}
 MAINTENANCE_STATES = {"scheduled", "in-progress", "completed", "cancelled"}
 ACTIVE_INCIDENT_STATES = {"investigating", "identified", "monitoring"}
 ACTIVE_MAINTENANCE_STATES = {"scheduled", "in-progress"}
+PUBLIC_SERVICE_IDS = {
+    "api", "database", "kafka", "redis", "daraja", "api-edge",
+    "public-website", "dashboard-site", "developer-site", "documentation-site", "status-site",
+    "developer-api", "transaction-ingestion", "transaction-processing", "reconciliation",
+    "notification-delivery", "background-processing", "workflow-scheduler", "webhook-ingestion",
+    "all",
+}
 
 
 HEARTBEAT_SERVICES = {
@@ -66,6 +73,8 @@ def _services(value: Any) -> list[str] | None:
         if not isinstance(item, str) or not item.strip() or len(item) > 96:
             return None
         normalized = item.strip()
+        if normalized not in PUBLIC_SERVICE_IDS:
+            return None
         if normalized not in result:
             result.append(normalized)
     return result
@@ -310,7 +319,7 @@ def attach_service_heartbeats(payload: dict[str, Any], session_factory: Callable
 def _operator_audit(action: str) -> dict[str, str] | None:
     reason = request.headers.get("X-Operator-Reason", "").strip()
     actor = request.headers.get("X-Operator-Id", "status-operator").strip()
-    if not reason or len(reason) > 1000 or not actor or len(actor) > 128:
+    if len(reason) < 8 or len(reason) > 1000 or not actor or len(actor) > 128:
         return None
     return {
         "action": action,
@@ -433,7 +442,8 @@ def create_public_status_operations_blueprint(session_factory: Callable[[], Any]
         if (not isinstance(title, str) or not title.strip() or len(title) > 180
                 or not isinstance(description, str) or not description.strip() or len(description) > 5000
                 or severity not in INCIDENT_SEVERITIES or status not in INCIDENT_STATES
-                or status == "resolved" or services is None):
+                or status == "resolved" or services is None
+                or ("isPublic" in body and not isinstance(body["isPublic"], bool))):
             return jsonify({"error": "invalid_incident", "message": "Provide a title, description, valid severity/status and affected service IDs."}), 400
         now = _now()
         record = PublicStatusIncident(
@@ -531,6 +541,8 @@ def create_public_status_operations_blueprint(session_factory: Callable[[], Any]
             record.updated_at = _now()
             if record.status == "resolved":
                 record.resolved_at = record.updated_at
+            else:
+                record.resolved_at = None
             record.timeline = list(record.timeline or []) + _timeline(record.status, message.strip(), record.updated_at)
             record.audit_log = list(record.audit_log or []) + [audit_entry]
             session.commit()
@@ -556,7 +568,10 @@ def create_public_status_operations_blueprint(session_factory: Callable[[], Any]
         if (not isinstance(title, str) or not title.strip() or len(title) > 180
                 or not isinstance(description, str) or not description.strip() or len(description) > 5000
                 or services is None or start is None or end is None or end <= start
-                or status not in MAINTENANCE_STATES):
+                or status not in MAINTENANCE_STATES
+                or ("isPublic" in body and not isinstance(body["isPublic"], bool))
+                or (isinstance(body.get("expectedDuration"), str) and len(body["expectedDuration"]) > 64)
+                or (body.get("expectedDuration") is not None and not isinstance(body.get("expectedDuration"), str))):
             return jsonify({"error": "invalid_maintenance", "message": "Provide a title, description, affected service IDs and valid timezone-aware start/end times."}), 400
         now = _now()
         record = PublicStatusMaintenance(
