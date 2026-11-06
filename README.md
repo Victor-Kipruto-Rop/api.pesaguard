@@ -186,14 +186,15 @@ The API also reports database, Redis, Kafka-compatible broker and Safaricom Dara
 
 ### Production prerequisites
 
-1. Set `PESAGUARD_EMAIL_PROVIDER=resend`, `RESEND_API_KEY`, `RESEND_FROM_EMAIL` (must be a verified sender), optional `RESEND_REPLY_TO`, and `RESEND_WEBHOOK_SECRET` on the production API service. Keep the existing production `JWT_SECRET_KEY`; it signs status unsubscribe and preference links. Never place Resend credentials on Cloudflare Pages.
+1. In Resend, verify the `pesaguard.co.ke` sending domain and publish the exact SPF/DKIM records shown for that domain. Create a server-side API key with email-send permission. On the production API service set `PESAGUARD_EMAIL_PROVIDER=resend`, `RESEND_API_KEY`, `RESEND_FROM_EMAIL` (an address under the verified domain), optional `RESEND_REPLY_TO`, and `RESEND_WEBHOOK_SECRET`. Keep the existing production `JWT_SECRET_KEY`; it signs status unsubscribe and preference links. Never place Resend credentials on Cloudflare Pages.
 2. Generate and configure three independent random secrets (each at least 32 characters): `PESAGUARD_STATUS_MONITOR_TOKEN`, `PESAGUARD_STATUS_OPERATIONS_TOKEN`, and `PESAGUARD_STATUS_HEARTBEAT_TOKEN`. Configure the monitor token on the API and workflow-scheduler worker, and the heartbeat token on the API and monitored workers. Configure the operations token on the API service and copy it into the trusted Operations CLI secret store; do not share it with worker containers. Never commit or log these values.
 3. Set `PESAGUARD_STATUS_MONITOR_INTERVAL_SECONDS=60` on the workflow-scheduler worker.
 4. Set `PESAGUARD_STATUS_DEVELOPER_API_BASE_URL` only after confirming the Spring Boot backend's HTTPS origin and reverse-proxy routes. Leave it unset rather than guessing the production backend hostname. Set `PESAGUARD_STATUS_DEVELOPER_API_URL` only if its readiness route differs from `/health/ready`.
 5. Set `PESAGUARD_CORS_ALLOWED_ORIGINS` to include `https://api.pesaguard.co.ke`, `https://pesaguard.co.ke`, `https://app.pesaguard.co.ke`, `https://developers.pesaguard.co.ke`, `https://docs.pesaguard.co.ke`, and `https://status.pesaguard.co.ke`. An explicit value replaces defaults, so preserve any other origins used by connected clients.
 6. Back up production PostgreSQL, then run `python -m alembic upgrade head` from the backend checkout before deploying. This includes public status history, incident/maintenance, worker heartbeat, subscription preferences and Resend webhook event migrations. Do not apply migrations to production until the backup and change window are approved.
 7. Update the production worker start commands to use the same monitored wrapper as staging, with their matching service IDs. Keep the API web service's own `/livez` health check.
-8. Configure the Cloudflare Pages project `status-pesaguard`, bind `status.pesaguard.co.ke`, and verify DNS, TLS, CORS and API route availability before the status-site cutover.
+8. In Resend, configure the webhook URL `https://api.pesaguard.co.ke/webhooks/resend` with `email.sent`, `email.delivered`, `email.delivery_delayed`, `email.bounced`, `email.complained`, `email.failed`, and `email.suppressed`; copy its signing secret to `RESEND_WEBHOOK_SECRET` on the API service and send a test event.
+9. Configure the Cloudflare Pages project `status-pesaguard`, bind `status.pesaguard.co.ke`, and verify DNS, TLS, CORS and API route availability before the status-site cutover.
 
 ### Production smoke checks
 
@@ -202,7 +203,8 @@ The API also reports database, Redis, Kafka-compatible broker and Safaricom Dara
 3. A worker heartbeat returns HTTP 202 and becomes stale/outage after its 120-second expiry if heartbeats stop.
 4. Create a controlled incident and maintenance window through the internal routes; confirm they appear on the public status pages and are included in subscriber change emails.
 5. Confirm the workflow-scheduler worker records a sample every 60 seconds and that historical percentages remain unavailable until coverage thresholds are reached.
-6. Test status email double opt-in and unsubscribe with a controlled address. Remove test records and review sanitized logs.
+6. Test status email double opt-in, category preferences, incident/maintenance notifications, RFC 8058 one-click unsubscribe and browser unsubscribe with a controlled address.
+7. Send a Resend test webhook and verify signature acceptance, duplicate-event idempotency, delivery-event recording and hard-bounce/complaint suppression. Review sanitized logs and remove test records.
 
 The monitor loop, public endpoints and worker instrumentation are committed source changes; production deployment, migration application, secret configuration, domain cutover and live verification remain deployment steps.
 
