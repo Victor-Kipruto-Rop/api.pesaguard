@@ -11,6 +11,7 @@ import os
 import smtplib
 import ssl
 import uuid
+import requests
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from email.mime.multipart import MIMEMultipart
@@ -54,6 +55,10 @@ class EmailService:
                 raise ValueError(f"{name} must be true or false")
             return value in {"true", "1"}
 
+        self.email_provider = env_value("PESAGUARD_EMAIL_PROVIDER", "EMAIL_PROVIDER", default="resend" if env_value("RESEND_API_KEY") else "smtp").strip().lower()
+        self.resend_api_key = env_value("RESEND_API_KEY").strip()
+        self.resend_from_email = env_value("RESEND_FROM_EMAIL").strip()
+        self.resend_reply_to = env_value("RESEND_REPLY_TO").strip()
         self.smtp_server = smtp_server if smtp_server is not None else env_value("SMTP_HOST", "EMAIL_HOST", "SMTP_SERVER")
         self.use_ssl = use_ssl if use_ssl is not None else env_bool("SMTP_USE_SSL", "EMAIL_USE_SSL", False)
         self.use_tls = use_tls if use_tls is not None else env_bool("SMTP_USE_TLS", "EMAIL_USE_TLS", not self.use_ssl)
@@ -67,7 +72,7 @@ class EmailService:
             raise ValueError("SMTP_PORT must be between 1 and 65535")
         if self.use_ssl and self.use_tls:
             raise ValueError("Select either SMTP_USE_SSL or SMTP_USE_TLS, not both")
-        self.from_email = from_email if from_email is not None else env_value("SMTP_FROM_EMAIL", "EMAIL_FROM")
+        self.from_email = from_email if from_email is not None else (self.resend_from_email or env_value("SMTP_FROM_EMAIL", "EMAIL_FROM"))
         self.from_name = from_name if from_name is not None else env_value("SMTP_FROM_NAME", default="PesaGuard")
         self.username = username if username is not None else env_value("SMTP_USERNAME", "EMAIL_USERNAME")
         self.password = password if password is not None else env_value("SMTP_PASSWORD", "EMAIL_PASSWORD")
@@ -244,6 +249,12 @@ class EmailService:
 
     def configuration_error(self) -> Optional[str]:
         """Validate delivery configuration without opening a connection."""
+        if self.email_provider == "resend":
+            if not self.resend_api_key or not self.from_email.strip():
+                return "Resend configuration missing: RESEND_API_KEY and RESEND_FROM_EMAIL are required"
+            return None
+        if self.email_provider != "smtp":
+            return "PESAGUARD_EMAIL_PROVIDER must be either resend or smtp"
         if not self.smtp_server.strip() or not self.from_email.strip():
             return "SMTP configuration missing: SMTP_HOST and SMTP_FROM_EMAIL are required"
         if bool(self.username) != bool(self.password):
@@ -258,8 +269,12 @@ class EmailService:
         subject: str,
         html_content: str,
         text_content: Optional[str] = None,
+        *,
+        idempotency_key: Optional[str] = None,
+        headers: Optional[Dict[str, str]] = None,
+        tags: Optional[List[Dict[str, str]]] = None,
     ) -> tuple[bool, Optional[str]]:
-        """Send a general transactional email through the configured SMTP transport."""
+        """Send a general transactional email through the configured provider."""
         if 'data-pesaguard-email-shell="1"' not in html_content:
             html_content = self._branded_email(
                 subject,
@@ -267,7 +282,7 @@ class EmailService:
                 html_content,
                 "en",
             )
-        return self._send_email(recipient_email, subject, html_content, text_content)
+        return self._send_email(recipient_email, subject, html_content, text_content, idempotency_key=idempotency_key, headers=headers, tags=tags)
 
     @staticmethod
     def _email_text(value: Any) -> str:
@@ -301,6 +316,47 @@ class EmailService:
         if error:
             logger.error("%s", error)
             return False, error
+        if self.email_provider == "resend":
+            try:
+                payload: Dict[str, Any] = {
+                    "from": f"{self.from_name} <{self.from_email}>",
+                    "to": [recipient_email],
+                    "subject": subject,
+                    "html": html_content,
+                }
+                if text_content:
+                    payload["text"] = text_content
+                if self.resend_reply_to:
+                    payload["reply_to"] = self.resend_reply_to
+                if headers:
+                    payload["headers"] = headers
+                if tags:
+                    payload["tags"] = tags
+                request_headers = {
+                    "Authorization": f"Bearer {self.resend_api_key}",
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                }
+                if idempotency_key:
+                    request_headers["Idempotency-Key"] = idempotency_key[:256]
+                response = requests.post(
+                    "https://api.resend.com/emails",
+                    json=payload,
+                    headers=request_headers,
+                    timeout=(3, 10),
+                )
+                if response.status_code not in (200, 201):
+                    logger.error("Resend submission failed status=%s", response.status_code)
+                    return False, "Resend email submission failed"
+                response_payload = response.json()
+                provider_id = response_payload.get("id") if isinstance(response_payload, dict) else None
+                if not isinstance(provider_id, str) or not provider_id:
+                    return False, "Resend did not return a message ID"
+                return True, provider_id
+            except Exception as exc:
+                logger.error("Resend email submission failed error_type=%s", type(exc).__name__)
+                return False, "Resend email submission failed"
+
         phase = "message_build"
         try:
             msg = MIMEMultipart("alternative")
