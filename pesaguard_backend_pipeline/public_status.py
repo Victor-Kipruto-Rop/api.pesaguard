@@ -27,7 +27,8 @@ EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 TOKEN_TTL = timedelta(hours=24)
 SITE_PROBES = (
     ("public-website", "Public website", "https://pesaguard.co.ke/"),
-    ("dashboard-site", "Dashboard", "https://app.pesaguard.co.ke/"),
+    ("dashboard-site", "Tenant dashboard", "https://app.pesaguard.co.ke/"),
+    ("developer-site", "Developer platform", "https://developers.pesaguard.co.ke/"),
     ("documentation-site", "Documentation", "https://docs.pesaguard.co.ke/"),
     ("status-site", "Status website", STATUS_SITE_URL),
 )
@@ -41,7 +42,14 @@ def _probe_site(service_id: str, name: str, url: str) -> dict[str, str]:
     try:
         response = requests.get(url, timeout=(1, 2), allow_redirects=False, stream=True)
         try:
-            status = "operational" if response.status_code < 500 else "outage"
+            if 200 <= response.status_code < 400:
+                status = "operational"
+            elif response.status_code == 429:
+                status = "degraded"
+            elif response.status_code >= 500:
+                status = "outage"
+            else:
+                status = "degraded"
         finally:
             response.close()
     except requests.RequestException:
@@ -176,10 +184,10 @@ def build_public_status_payload(health: dict[str, Any]) -> dict[str, Any]:
         "dataSource": "PesaGuard API health checks",
         "verified": overall != "unknown",
         "note": (
-            "This live feed covers the API and its reported dependencies only. "
-            "The public website, dashboard, documentation, and status site are "
-            "checked for HTTP reachability. Incident, maintenance, and historical "
-            "uptime feeds are not connected."
+            "Live health is sourced from PesaGuard API dependency checks and external HTTP probes. "
+            "Public incidents and maintenance windows are loaded from the PesaGuard operations registry. "
+            "Uptime history is based on persisted monitor samples; services without a direct health signal "
+            "remain unknown."
         ),
         "overall": {
             "status": overall,
@@ -477,6 +485,8 @@ def create_public_status_blueprint(
     def public_status():
         health = health_payload_provider()
         payload = build_public_status_payload(health)
+        from public_status_operations import attach_public_operations
+        payload = attach_public_operations(payload, session_factory)
         code = 200 if payload["overall"]["status"] == "operational" else 503
         return jsonify(payload), code
 
@@ -621,7 +631,10 @@ def create_public_status_blueprint(
 
         try:
             payload = build_public_status_payload(health_payload_provider())
+            from public_status_operations import attach_public_operations, sync_monitor_incident
+            payload = attach_public_operations(payload, session_factory)
             fingerprint = _fingerprint(payload)
+            payload["fingerprint"] = fingerprint
             session = session_factory()
             sent_count = 0
             failed_count = 0
@@ -642,6 +655,7 @@ def create_public_status_blueprint(
                     services=safe_services,
                     fingerprint=fingerprint,
                 ))
+                sync_monitor_incident(session, payload)
                 session.query(PublicStatusSnapshot).filter(
                     PublicStatusSnapshot.checked_at < datetime.now(timezone.utc) - timedelta(days=100)
                 ).delete(synchronize_session=False)
