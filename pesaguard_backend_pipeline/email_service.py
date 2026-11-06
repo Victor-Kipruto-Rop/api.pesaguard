@@ -315,7 +315,7 @@ class EmailService:
         headers: Optional[Dict[str, str]] = None,
         tags: Optional[List[Dict[str, str]]] = None,
     ) -> tuple[bool, Optional[str]]:
-        """Synchronous provider transport; never expose provider response bodies.""
+        """Synchronous provider transport; never expose provider response bodies."""
         error = self.configuration_error()
         if error:
             logger.error("%s", error)
