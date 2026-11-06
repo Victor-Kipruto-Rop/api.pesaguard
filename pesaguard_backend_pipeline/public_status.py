@@ -264,7 +264,7 @@ def _sample_intervals(
     return intervals
 
 
-def _percentage(intervals: list[tuple[datetime, datetime, str]], minimum_coverage: float) -> str | None:
+def _percentage(intervals: list[tuple[datetime, datetime, str]]) -> str | None:
     known = [item for item in intervals if item[2] in TRACKED_STATUSES]
     measured = sum((end - start).total_seconds() for start, end, _ in known)
     if measured <= 0:
@@ -287,10 +287,14 @@ def _period_percentage(
 ) -> str | None:
     cutoff = now - duration
     intervals = _sample_intervals(records, now, cutoff, service_id)
-    measured = sum((end - start).total_seconds() for start, end, _ in intervals)
+    measured = sum(
+        (end - start).total_seconds()
+        for start, end, status in intervals
+        if status in TRACKED_STATUSES
+    )
     if measured < duration.total_seconds() * MIN_PERIOD_COVERAGE:
         return None
-    return _percentage(intervals, MIN_PERIOD_COVERAGE)
+    return _percentage(intervals)
 
 
 def _daily_history(
