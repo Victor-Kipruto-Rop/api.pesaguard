@@ -757,7 +757,7 @@ def create_public_status_blueprint(
                     lines.extend(["", f"View status: {STATUS_SITE_URL}", f"Manage this subscription: {unsubscribe_url}"])
                     text = "\n".join(lines)
                     html_services = "".join(
-                        f"<li>{html_lib.escape(str(service['name']))}: {html.escape(str(service['status']))}</li>"
+                        f"<li>{html_lib.escape(str(service['name']))}: {html_lib.escape(str(service['status']))}</li>"
                         for service in payload["services"]
                     )
                     html_incidents = "".join(
