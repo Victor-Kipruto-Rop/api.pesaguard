@@ -68,17 +68,16 @@ def _probe_site(service_id: str, name: str, url: str) -> dict[str, str]:
 def _site_services() -> list[dict[str, str]]:
     probes = list(SITE_PROBES)
     developer_api_url = os.getenv("PESAGUARD_STATUS_DEVELOPER_API_URL", "").strip()
+    developer_api_base = os.getenv("PESAGUARD_STATUS_DEVELOPER_API_BASE_URL", "").strip().rstrip("/")
+    if not developer_api_url and developer_api_base:
+        developer_api_url = developer_api_base + "/health/ready"
     if developer_api_url:
         parsed = urlparse(developer_api_url)
+        local_probe = parsed.hostname in {"localhost", "127.0.0.1"} and parsed.scheme == "http"
         if (
-            parsed.scheme == "https"
-            and parsed.hostname
-            and (parsed.hostname == "pesaguard.co.ke" or parsed.hostname.endswith(".pesaguard.co.ke"))
-            and not parsed.username
-            and not parsed.password
-            and not parsed.query
-            and not parsed.fragment
-        ):
+            (parsed.scheme == "https" and parsed.hostname and (parsed.hostname == "pesaguard.co.ke" or parsed.hostname.endswith(".pesaguard.co.ke")))
+            or local_probe
+        ) and not parsed.username and not parsed.password and not parsed.query and not parsed.fragment:
             probes.append(("developer-api", "Developer API readiness", developer_api_url))
         else:
             current_app.logger.warning("Ignoring invalid PESAGUARD_STATUS_DEVELOPER_API_URL; use an HTTPS PesaGuard host without credentials or query parameters.")
