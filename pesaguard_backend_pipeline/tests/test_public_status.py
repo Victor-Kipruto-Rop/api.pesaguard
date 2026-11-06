@@ -504,6 +504,13 @@ def test_developer_platform_incidents_and_maintenance_merge_into_central_status(
                 }],
             }]})
         return Response({"data": {
+            "overallStatus": "MAINTENANCE",
+            "components": [
+                {"service": "API", "status": "OPERATIONAL"},
+                {"service": "DASHBOARD", "status": "UNKNOWN"},
+                {"service": "AUTHENTICATION", "status": "UNKNOWN"},
+                {"service": "WEBHOOKS", "status": "UNKNOWN"},
+            ],
             "maintenanceMode": True,
             "maintenanceMessage": "Developer platform database maintenance.",
             "maintenanceStartsAt": "2026-11-06T10:00:00Z",
