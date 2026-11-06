@@ -76,7 +76,11 @@ def _site_services() -> list[dict[str, str]]:
         parsed = urlparse(developer_api_url)
         local_probe = parsed.hostname in {"localhost", "127.0.0.1"} and parsed.scheme == "http"
         if (
-            (parsed.scheme == "https" and parsed.hostname and (parsed.hostname == "pesaguard.co.ke" or parsed.hostname.endswith(".pesaguard.co.ke")))
+            (parsed.scheme == "https" and parsed.hostname and (
+                parsed.hostname == "pesaguard.co.ke"
+                or parsed.hostname.endswith(".pesaguard.co.ke")
+                or parsed.hostname.endswith(".onrender.com")
+            ))
             or local_probe
         ) and not parsed.username and not parsed.password and not parsed.query and not parsed.fragment:
             probes.append(("developer-api", "Developer API readiness", developer_api_url))
