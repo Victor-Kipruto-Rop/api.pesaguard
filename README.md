@@ -122,8 +122,9 @@ The central status API is the authoritative source for current health, persisted
 
 ### Authenticated operator and service routes
 
-These routes are not browser-public. Use a dedicated high-entropy token of at least 32 characters in the `Authorization: Bearer` header.
+These routes are not browser-public. Use a dedicated high-entropy token of at least 32 characters in the `Authorization: Bearer` header. Every write must also include `X-Operator-Reason` (8-1,000 characters); `X-Operator-Id` identifies the operator. Operator identity, reason, action and timestamp are stored in a private audit log and are never returned by public routes.
 
+- `GET /internal/status/incidents` and `GET /internal/status/maintenance` return operator inventories including private audit history.
 - `POST /internal/status/incidents` creates an incident.
 - `PATCH /internal/status/incidents/{id}` edits incident title, summary, severity, state, affected services and visibility.
 - `POST /internal/status/incidents/{id}/updates` appends a timestamped incident update and can transition the lifecycle.
@@ -137,7 +138,7 @@ Use separate secrets:
 - `PESAGUARD_STATUS_HEARTBEAT_TOKEN` for approved service heartbeats.
 - `PESAGUARD_STATUS_MONITOR_TOKEN` for the central monitor scheduler.
 
-The monitor automatically opens or updates an incident when the measured overall service state becomes degraded/outage, and resolves the monitor-owned incident when measured services recover. Manual incidents remain operator-owned. Incident and maintenance changes are included in the status-change fingerprint, so confirmed subscribers receive email updates for those lifecycle changes as well as service-health changes.
+The monitor automatically opens or updates an incident when the measured overall service state becomes degraded/outage, and resolves the monitor-owned incident when measured services recover. Manual incidents remain operator-owned. Incident and maintenance changes are included in the status-change fingerprint, so confirmed subscribers receive email updates for those lifecycle changes as well as service-health changes. Automated monitor transitions are recorded in the private audit history with the `status-monitor` actor.
 
 ### Continuous monitoring architecture
 
