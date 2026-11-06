@@ -75,7 +75,8 @@ def test_public_status_lists_each_backend_check_and_deployed_site(public_status_
     assert ids == {
         "core-api", "database", "kafka", "redis", "daraja", "api-performance",
         "public-website", "tenant-dashboard", "developer-platform", "documentation", "status-site",
-        "developer-api", "transaction-ingestion",
+        "developer-api", "authentication-access", "organization-onboarding",
+        "risk-fraud", "reports-exports", "transaction-ingestion",
         "transaction-processing", "reconciliation", "notifications-email",
         "background-processing", "workflow-scheduler", "webhooks",
     }
