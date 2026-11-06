@@ -90,6 +90,7 @@ runtime_config = RuntimeConfig.from_env()
 PUBLIC_API_URL = runtime_config.public_api_url
 DEFAULT_CORS_ALLOWED_ORIGINS = ",".join((
     PUBLIC_API_URL,
+    "https://pesaguard.co.ke",
     "https://app.pesaguard.co.ke",
     "https://docs.pesaguard.co.ke",
     "https://developers.pesaguard.co.ke",
