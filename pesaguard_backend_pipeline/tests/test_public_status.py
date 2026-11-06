@@ -406,7 +406,7 @@ def test_incident_and_maintenance_changes_notify_confirmed_status_subscribers(pu
 
     response = client.post("/public/status/subscriptions", json={"email": "ops@example.com"})
     assert response.status_code == 202
-    token = re.search(r"\?confirm=([A-Za-z0-9_-]+)", deliveries[-1]["text"]).group(1)
+    token = re.search(r"[#?]confirm=([A-Za-z0-9_-]+)", deliveries[-1]["text"]).group(1)
     assert client.post("/public/status/subscriptions/confirm", json={"token": token}).status_code == 200
 
     assert client.post("/public/status/monitor", headers=monitor_headers).status_code == 200
