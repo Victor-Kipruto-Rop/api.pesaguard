@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""Run a long-lived PesaGuard worker while reporting authenticated heartbeats."""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+import requests
+
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO"),
+    format="%(asctime)s %(levelname)s %(name)s %(message)s",
+)
+logger = logging.getLogger("pesaguard.status_worker")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--service-id", required=True)
+    parser.add_argument("--interval-seconds", type=int, default=30)
+    parser.add_argument("command", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    command = args.command[1:] if args.command[:1] == ["--"] else args.command
+    if not command:
+        parser.error("A worker command must follow --.")
+
+    api_url = os.getenv("PESAGUARD_API_URL", "https://api.pesaguard.co.ke").rstrip("/")
+    token = os.getenv("PESAGUARD_STATUS_HEARTBEAT_TOKEN", "")
+    instance_id = os.getenv("RENDER_INSTANCE_ID") or socket.gethostname()
+    environment = os.getenv("PESAGUARD_ENVIRONMENT", "production")
+    stop = threading.Event()
+    child: subprocess.Popen | None = None
+
+    def report() -> None:
+        if len(token) < 32:
+            logger.warning("Status heartbeat is disabled: heartbeat token is not configured.")
+            return
+        while not stop.is_set():
+            started = time.monotonic()
+            try:
+                response = requests.post(
+                    f"{api_url}/internal/status/heartbeat",
+                    json={
+                        "serviceId": args.service_id,
+                        "instanceId": instance_id,
+                        "status": "operational",
+                        "environment": environment,
+                    },
+                    headers={"Authorization": f"Bearer {token}"},
+                    timeout=(3, 5),
+                )
+                response.raise_for_status()
+                if response.status_code != 202:
+                    logger.warning("Status heartbeat returned HTTP %s.", response.status_code)
+            except requests.RequestException as exc:
+                logger.warning("Status heartbeat could not be delivered: %s", exc)
+            elapsed = time.monotonic() - started
+            stop.wait(max(5, args.interval_seconds - elapsed))
+
+    def forward_signal(signum, _frame) -> None:
+        stop.set()
+        if child is not None and child.poll() is None:
+            child.send_signal(signum)
+
+    signal.signal(signal.SIGTERM, forward_signal)
+    signal.signal(signal.SIGINT, forward_signal)
+
+    heartbeat_thread = threading.Thread(target=report, name="status-heartbeat", daemon=True)
+    heartbeat_thread.start()
+    try:
+        child = subprocess.Popen(command)
+        return_code = child.wait()
+        return int(return_code or 0)
+    finally:
+        stop.set()
+        heartbeat_thread.join(timeout=6)
+        if child is not None and child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
