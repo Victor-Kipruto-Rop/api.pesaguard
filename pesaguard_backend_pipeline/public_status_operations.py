@@ -314,7 +314,10 @@ def sync_monitor_incident(session: Any, payload: dict[str, Any]) -> None:
     affected = [
         str(item.get("id"))
         for item in services
-        if isinstance(item, dict) and item.get("status") in {"degraded", "outage"}
+        if isinstance(item, dict) and (
+            item.get("status") in {"degraded", "outage"}
+            or item.get("statusBeforeMaintenance") in {"degraded", "outage"}
+        )
     ]
     fingerprint = str(payload.get("fingerprint") or "")
     now = _now()
