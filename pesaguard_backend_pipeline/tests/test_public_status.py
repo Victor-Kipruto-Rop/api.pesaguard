@@ -125,7 +125,7 @@ def test_email_subscribe_confirm_monitor_change_and_unsubscribe(public_status_cl
     assert response.get_json()["message"].startswith("Check your email")
     assert len(deliveries) == 1
     assert deliveries[0]["recipient"] == "updates@example.com"
-    confirmation_token = re.search(r"\?confirm=([A-Za-z0-9_-]+)", deliveries[0]["text"]).group(1)
+    confirmation_token = re.search(r"[#?]confirm=([A-Za-z0-9_-]+)", deliveries[0]["text"]).group(1)
 
     confirmed = client.post(
         "/public/status/subscriptions/confirm",
@@ -157,7 +157,7 @@ def test_email_subscribe_confirm_monitor_change_and_unsubscribe(public_status_cl
     assert unchanged.get_json()["emails_sent"] == 0
     assert len(deliveries) == 2
 
-    unsubscribe_token = re.search(r"\?unsubscribe=([A-Fa-f0-9.]+)", deliveries[-1]["text"]).group(1)
+    unsubscribe_token = re.search(r"[#?]unsubscribe=([A-Fa-f0-9.]+)", deliveries[-1]["text"]).group(1)
     removed = client.post(
         "/public/status/subscriptions/unsubscribe",
         json={"token": unsubscribe_token},
