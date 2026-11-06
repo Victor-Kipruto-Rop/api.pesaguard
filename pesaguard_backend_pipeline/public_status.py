@@ -520,6 +520,13 @@ def create_public_status_blueprint(
     email_sender: Callable[[str, str, str, str], tuple[bool, str | None]] | None = None,
 ) -> Blueprint:
     blueprint = Blueprint("public_status", __name__)
+
+    @blueprint.after_request
+    def prevent_status_cache(response):
+        response.headers["Cache-Control"] = "no-store, max-age=0, must-revalidate"
+        response.headers["Pragma"] = "no-cache"
+        return response
+
     send_email = email_sender or _deliver_email
 
     @blueprint.get("/public/status")
