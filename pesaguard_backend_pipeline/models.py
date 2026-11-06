@@ -689,6 +689,22 @@ class PublicStatusSubscription(Base):
     confirmed_at = Column(DateTime(timezone=True), nullable=True)
 
 
+class PublicStatusSnapshot(Base):
+    """Append-only health samples used for public uptime and incident evidence."""
+
+    __tablename__ = "public_status_snapshots"
+    __table_args__ = (
+        Index("ix_public_status_snapshots_checked_at", "checked_at"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    checked_at = Column(DateTime(timezone=True), nullable=False)
+    overall_status = Column(String(24), nullable=False)
+    services = Column(JSON, nullable=False)
+    fingerprint = Column(String(64), nullable=False)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+
+
 class DeadLetter(Base):
     """Failed, malformed, or unprocessable webhook payload repository."""
 
