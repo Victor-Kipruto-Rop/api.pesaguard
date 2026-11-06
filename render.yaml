@@ -250,7 +250,7 @@ projects:
             region: oregon
             plan: starter
             maxShutdownDelaySeconds: 120
-            dockerCommand: python scripts/run_status_monitored_worker.py --service-id transaction-processing -- /bin/sh pesaguard_backend_pipeline/worker_entrypoint.sh
+            dockerCommand: python scripts/run_status_monitored_worker.py --service-id transaction-processing --service-id background-processing --service-id webhook-ingestion -- /bin/sh pesaguard_backend_pipeline/worker_entrypoint.sh
             envVars:
               - fromGroup: pesaguard-staging-runtime
               - key: DATABASE_URL
