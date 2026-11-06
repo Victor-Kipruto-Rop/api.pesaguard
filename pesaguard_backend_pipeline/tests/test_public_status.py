@@ -272,7 +272,11 @@ def test_public_incident_and_maintenance_endpoints_require_operations_token(publ
     unauthorized = client.post("/internal/status/incidents", json={})
     assert unauthorized.status_code == 401
 
-    headers = {"Authorization": "Bearer status-operations-secret-that-is-long-enough"}
+    headers = {
+        "Authorization": "Bearer status-operations-secret-that-is-long-enough",
+        "X-Operator-Id": "test-operator",
+        "X-Operator-Reason": "Validate the status operations integration in automated tests.",
+    }
     incident = client.post("/internal/status/incidents", headers=headers, json={
         "title": "Daraja connectivity disruption",
         "description": "OAuth requests are failing.",
