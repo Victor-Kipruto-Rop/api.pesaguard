@@ -118,6 +118,25 @@ def attach_public_operations(payload: dict[str, Any], session_factory: Callable[
         maintenance = session.query(PublicStatusMaintenance).filter(
             PublicStatusMaintenance.is_public.is_(True),
         ).order_by(PublicStatusMaintenance.updated_at.desc()).limit(100).all()
+        maintenance_changed = False
+        for item in maintenance:
+            next_status = item.status
+            if item.status in {"scheduled", "in-progress"}:
+                if item.scheduled_end <= now:
+                    next_status = "completed"
+                elif item.scheduled_start <= now:
+                    next_status = "in-progress"
+            if next_status != item.status:
+                item.status = next_status
+                item.updated_at = now
+                item.timeline = list(item.timeline or []) + _timeline(
+                    next_status,
+                    "Maintenance window automatically transitioned based on its scheduled start and end times.",
+                    now,
+                )
+                maintenance_changed = True
+        if maintenance_changed:
+            session.commit()
         active_incidents = [
             _incident_json(item) for item in incidents
             if item.status in ACTIVE_INCIDENT_STATES
