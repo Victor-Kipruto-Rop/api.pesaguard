@@ -96,7 +96,7 @@ def test_public_status_lists_each_backend_check_and_deployed_site(public_status_
 def test_public_status_probe_urls_use_canonical_domains():
     assert public_status.STATUS_SITE_URL == "https://status.pesaguard.co.ke/"
     probe_urls = {url for _, _, url in public_status.SITE_PROBES}
-    assert "https://api.pesaguard.co.ke/health" in probe_urls
+    assert "https://api.pesaguard.co.ke/livez" in probe_urls
     assert "https://pesaguard.co.ke/" in probe_urls
     assert "https://app.pesaguard.co.ke/" in probe_urls
     assert "https://developers.pesaguard.co.ke/" in probe_urls
