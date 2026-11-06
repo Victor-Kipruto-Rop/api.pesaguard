@@ -171,13 +171,25 @@ def _developer_platform_operations() -> dict[str, Any]:
             updated = updates[-1].get("createdAt") if updates and isinstance(updates[-1], dict) else (
                 item.get("resolvedAt") or item.get("startedAt")
             )
+            affected = [str(value).upper() for value in (item.get("affectedServices") or []) if isinstance(value, str)]
+            mapped_services = []
+            if not affected or "ALL" in affected:
+                mapped_services.extend(["developer-api", "developer-site"])
+            else:
+                for affected_service in affected:
+                    if affected_service in {"API", "AUTHENTICATION"}:
+                        mapped_services.append("developer-api")
+                    elif affected_service == "DASHBOARD":
+                        mapped_services.append("developer-site")
+                    elif affected_service == "WEBHOOKS":
+                        mapped_services.append("webhook-ingestion")
             mapped.append({
                 "id": "developer-platform-" + str(item["id"]),
                 "title": str(item.get("title") or "Developer platform incident")[:180],
                 "description": str(item.get("summary") or "A public incident is recorded by the developer platform.")[:5000],
                 "severity": str(item.get("severity") or "major").lower(),
                 "status": str(item.get("status") or "unknown").lower(),
-                "services": ["developer-site", "developer-api"],
+                "services": list(dict.fromkeys(mapped_services)),
                 "timeline": timeline,
                 "created": item.get("startedAt"),
                 "updated": updated,
@@ -188,13 +200,19 @@ def _developer_platform_operations() -> dict[str, Any]:
         result["status"] = "connected"
 
         runtime_response = requests.get(
-            f"{base}/api/v1/platform/status",
+            f"{base}/api/v1/status",
             headers={"Accept": "application/json", "User-Agent": "PesaGuard-Status/1.0"},
             timeout=(2, 4),
         )
         runtime_response.raise_for_status()
         runtime_payload = runtime_response.json()
         runtime = runtime_payload.get("data") if isinstance(runtime_payload, dict) else None
+        if isinstance(runtime, dict):
+            components = runtime.get("components") if isinstance(runtime.get("components"), list) else []
+            result["componentStatuses"] = {
+                str(component.get("service", "")).upper(): str(component.get("status", "UNKNOWN")).lower()
+                for component in components if isinstance(component, dict)
+            }
         if isinstance(runtime, dict) and runtime.get("maintenanceMode") is True:
             start = runtime.get("maintenanceStartsAt") or _iso(_now())
             end = runtime.get("estimatedRecoveryAt")
