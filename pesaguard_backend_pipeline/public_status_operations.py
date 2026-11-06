@@ -148,7 +148,7 @@ def _developer_platform_operations() -> dict[str, Any]:
         incidents_response = requests.get(
             f"{base}/api/v1/status/incidents",
             headers={"Accept": "application/json", "User-Agent": "PesaGuard-Status/1.0"},
-            timeout=(2, 4),
+            timeout=(1, 2),
         )
         incidents_response.raise_for_status()
         incident_payload = incidents_response.json()
