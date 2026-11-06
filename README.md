@@ -113,7 +113,7 @@ Operational, security, database, testing, and recovery procedures are under docs
 The status website uses these public API routes:
 
 - GET /public/status publishes current API/dependency health and HTTP reachability for the public website, dashboard, docs, and status site.
-- GET /public/status/history publishes persisted 5-minute monitoring samples, time-weighted uptime, service-specific daily history, and observed outage intervals. Unknown periods, maintenance, and gaps longer than ten minutes are excluded. Operational and degraded intervals count as available; outages count as unavailable. A percentage is returned only after at least 80% of the requested period has measured coverage (daily percentages require 50%).
+- GET /public/status/history publishes persisted 5-minute monitoring samples, time-weighted uptime, per-period measured coverage (`periodCoverage`), service-specific daily history, and observed outage intervals. Unknown periods, maintenance, and gaps longer than ten minutes are excluded. Operational and degraded intervals count as available; outages count as unavailable. A percentage is returned only after at least 80% of the requested period has measured coverage (daily percentages require 50%).
 - POST /public/status/subscriptions starts a double-opt-in subscription.
 - POST /public/status/subscriptions/confirm confirms the email address.
 - POST /public/status/subscriptions/unsubscribe removes a subscription using its signed link.
