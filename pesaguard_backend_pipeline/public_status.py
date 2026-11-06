@@ -837,6 +837,8 @@ def create_public_status_blueprint(
                 },
             )
             unsubscribe_url = f"{STATUS_SITE_URL}#unsubscribe={_unsubscribe_token(subscription.id)}"
+            text += f"\\n\\nManage preferences: {manage_url}\\nUnsubscribe: {unsubscribe_url}"
+            html = html.replace("</body>", f'<p style="margin-top:16px;font-size:12px;color:#69776e;"><a href="{html_lib.escape(unsubscribe_url, quote=True)}">Unsubscribe</a></p></body>')
             try:
                 sent, provider_id = deliver_email(
                     subscription.email, subject, text, html,
