@@ -802,6 +802,35 @@ def create_public_status_blueprint(
                 return jsonify({"error": "subscription_not_found"}), 404
             subscription.notification_preferences = preferences
             session.commit()
+            manage_url = f"{STATUS_SITE_URL}#manage={_unsubscribe_token(subscription.id)}"
+            subject, text, html = render_status_email(
+                "subscription_preferences",
+                {
+                    "message": "Your PesaGuard status notification preferences have been saved.",
+                    "action_url": manage_url,
+                    "action_label": "Review preferences",
+                    "details": {
+                        "Service status": "Enabled" if preferences["service_status"] else "Disabled",
+                        "Incident updates": "Enabled" if preferences["incidents"] else "Disabled",
+                        "Maintenance updates": "Enabled" if preferences["maintenance"] else "Disabled",
+                    },
+                },
+            )
+            unsubscribe_url = f"{STATUS_SITE_URL}#unsubscribe={_unsubscribe_token(subscription.id)}"
+            try:
+                sent, provider_id = deliver_email(
+                    subscription.email, subject, text, html,
+                    idempotency_key=f"status-preferences-{subscription.id}-{_digest(json.dumps(preferences, sort_keys=True))}",
+                    unsubscribe_url=unsubscribe_url,
+                    event_type="subscription_preferences",
+                )
+                if sent:
+                    subscription.last_provider_message_id = provider_id
+                    session.commit()
+                else:
+                    current_app.logger.warning("Status preference receipt email could not be submitted for subscription id=%s.", subscription.id)
+            except Exception:
+                current_app.logger.exception("Status preference receipt email failed for subscription id=%s.", subscription.id)
             return jsonify({"message": "Your PesaGuard status notification preferences have been updated."}), 200
         except Exception:
             session.rollback()
