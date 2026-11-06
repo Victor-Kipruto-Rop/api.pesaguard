@@ -696,6 +696,8 @@ def create_public_status_blueprint(
                     },
                 },
             )
+            text += f"\\n\\nManage preferences: {unsubscribe_url}\\nUnsubscribe: {unsubscribe_url}"
+            html = html.replace("</body>", f'<p style="margin-top:16px;font-size:12px;color:#69776e;"><a href="{html_lib.escape(unsubscribe_url, quote=True)}">Manage preferences or unsubscribe</a></p></body>')
             sent, error = deliver_email(
                 address, subject, text, html,
                 idempotency_key=f"status-confirm-{subscription.id}-{_digest(token)}",
