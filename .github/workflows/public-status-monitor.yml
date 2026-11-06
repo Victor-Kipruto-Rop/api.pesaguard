@@ -16,15 +16,11 @@ jobs:
   monitor:
     runs-on: ubuntu-latest
     steps:
-      - name: Check status transitions and send subscribed updates
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Check status transitions and collect uptime samples
         env:
-          STATUS_MONITOR_TOKEN: ${{ secrets.PESAGUARD_STATUS_MONITOR_TOKEN }}
-        run: |
-          if [ -z "$STATUS_MONITOR_TOKEN" ]; then
-            echo "PESAGUARD_STATUS_MONITOR_TOKEN repository secret is not configured."
-            exit 1
-          fi
-          curl --fail --silent --show-error --max-time 30 \
-            --request POST \
-            --header "Authorization: Bearer $STATUS_MONITOR_TOKEN" \
-            https://api.pesaguard.co.ke/public/status/monitor
+          PESAGUARD_API_URL: https://api.pesaguard.co.ke
+          PESAGUARD_STATUS_MONITOR_TOKEN: ${{ secrets.PESAGUARD_STATUS_MONITOR_TOKEN }}
+        run: bash scripts/run_public_status_monitor.sh
