@@ -26,6 +26,7 @@ STATUS_SITE_URL = "https://status.pesaguard.co.ke/"
 EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 TOKEN_TTL = timedelta(hours=24)
 SITE_PROBES = (
+    ("api-edge", "Public API endpoint", "https://api.pesaguard.co.ke/health"),
     ("public-website", "Public website", "https://pesaguard.co.ke/"),
     ("dashboard-site", "Tenant dashboard", "https://app.pesaguard.co.ke/"),
     ("developer-site", "Developer platform", "https://developers.pesaguard.co.ke/"),
