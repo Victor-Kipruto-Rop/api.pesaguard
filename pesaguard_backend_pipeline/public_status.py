@@ -16,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from threading import Lock
 from time import monotonic
 from typing import Any, Callable
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 from flask import Blueprint, current_app, jsonify, request
 import requests
@@ -261,8 +261,11 @@ def _deliver_email(
             return False, configuration_error
         headers = {}
         if unsubscribe_url:
-            headers["List-Unsubscribe"] = f"<{unsubscribe_url}>"
-            headers["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click"
+            token = parse_qs(urlparse(unsubscribe_url).query).get("unsubscribe", [])
+            if token:
+                one_click_url = "https://api.pesaguard.co.ke/public/status/subscriptions/unsubscribe?token=" + quote(token[0], safe="")
+                headers["List-Unsubscribe"] = f"<{one_click_url}>"
+                headers["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click"
         return mailer.send_email(
             recipient, subject, html, text,
             idempotency_key=idempotency_key,
@@ -784,7 +787,7 @@ def create_public_status_blueprint(
     @blueprint.post("/public/status/subscriptions/preferences")
     def update_subscription_preferences():
         payload = request.get_json(silent=True)
-        token = payload.get("token") if isinstance(payload, dict) else None
+        token = payload.get("token") if isinstance(payload, dict) else request.args.get("token")
         subscription_id = _valid_unsubscribe_token(token) if isinstance(token, str) and len(token) <= 128 else None
         preferences = _notification_preferences(payload.get("preferences") if isinstance(payload, dict) else None)
         if subscription_id is None or preferences is None:
