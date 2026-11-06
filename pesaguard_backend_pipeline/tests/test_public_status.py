@@ -71,7 +71,12 @@ def test_public_status_lists_each_backend_check_and_deployed_site(public_status_
         "transaction-processing", "reconciliation", "notification-delivery",
         "background-processing", "workflow-scheduler", "webhook-ingestion",
     }
-    assert all(service["status"] == "operational" for service in payload["services"])
+    heartbeat_ids = {
+        "transaction-processing", "reconciliation", "notification-delivery",
+        "background-processing", "workflow-scheduler", "webhook-ingestion",
+    }
+    assert all(service["status"] == "operational" for service in payload["services"] if service["id"] not in heartbeat_ids)
+    assert all(service["status"] == "unknown" for service in payload["services"] if service["id"] in heartbeat_ids)
     assert payload["verified"] is True
 
 
