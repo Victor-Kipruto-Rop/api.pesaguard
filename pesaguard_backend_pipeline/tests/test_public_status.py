@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
+import json
+import time
 import re
 from concurrent.futures import TimeoutError as FutureTimeoutError
 
@@ -10,7 +15,7 @@ from sqlalchemy.orm import sessionmaker
 from datetime import datetime, timedelta, timezone
 from sqlalchemy.pool import StaticPool
 
-from models import Base, PublicStatusHeartbeat, PublicStatusIncident, PublicStatusMaintenance, PublicStatusSnapshot, PublicStatusSubscription
+from models import Base, PublicStatusEmailWebhookEvent, PublicStatusHeartbeat, PublicStatusIncident, PublicStatusMaintenance, PublicStatusSnapshot, PublicStatusSubscription
 import public_status
 import public_status_operations
 
@@ -24,7 +29,7 @@ def public_status_client(monkeypatch):
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
-    Base.metadata.create_all(engine, tables=[PublicStatusSubscription.__table__, PublicStatusSnapshot.__table__, PublicStatusIncident.__table__, PublicStatusMaintenance.__table__, PublicStatusHeartbeat.__table__])
+    Base.metadata.create_all(engine, tables=[PublicStatusSubscription.__table__, PublicStatusSnapshot.__table__, PublicStatusIncident.__table__, PublicStatusMaintenance.__table__, PublicStatusHeartbeat.__table__, PublicStatusEmailWebhookEvent.__table__])
     session_factory = sessionmaker(bind=engine, expire_on_commit=False)
     health = {
         "status": "ok",
@@ -531,4 +536,96 @@ def test_developer_platform_incidents_and_maintenance_merge_into_central_status(
     assert maintenance["sourceStatus"] == "connected"
     assert any(item["title"] == "Developer platform maintenance" for item in maintenance["maintenance"])
 
+
+
+
+def test_subscription_preferences_are_saved_and_retrieved(public_status_client):
+    client, _, deliveries, session_factory = public_status_client
+    response = client.post("/public/status/subscriptions", json={
+        "email": "prefs@example.com",
+        "preferences": {"service_status": False, "incidents": True, "maintenance": False},
+    })
+    assert response.status_code == 202
+    with session_factory() as session:
+        subscription = session.query(PublicStatusSubscription).one()
+        token = public_status._unsubscribe_token(subscription.id)
+        assert subscription.notification_preferences == {
+            "service_status": False, "incidents": True, "maintenance": False,
+        }
+    confirmed = re.search(r"\?confirm=([A-Za-z0-9_-]+)", deliveries[0]["text"]).group(1)
+    assert client.post("/public/status/subscriptions/confirm", json={"token": confirmed}).status_code == 200
+    current = client.get("/public/status/subscriptions/preferences", query_string={"token": token})
+    assert current.status_code == 200
+    assert current.get_json()["preferences"]["incidents"] is True
+    updated = client.post("/public/status/subscriptions/preferences", json={
+        "token": token,
+        "preferences": {"service_status": True, "incidents": False, "maintenance": True},
+    })
+    assert updated.status_code == 200
+    assert client.post("/public/status/subscriptions/preferences", json={
+        "token": token, "preferences": {"service_status": False, "incidents": False, "maintenance": False},
+    }).status_code == 400
+
+
+def test_resend_webhook_signature_deduplicates_and_suppresses_complaints(public_status_client, monkeypatch):
+    client, _, _, session_factory = public_status_client
+    signing_key = b"status-webhook-test-secret"
+    webhook_secret = "whsec_" + base64.b64encode(signing_key).decode("ascii")
+    monkeypatch.setenv("RESEND_WEBHOOK_SECRET", webhook_secret)
+    with session_factory() as session:
+        subscription = PublicStatusSubscription(
+            id="a" * 32, email="complaint@example.com",
+            email_hash=public_status._digest("complaint@example.com"),
+            confirmed=True, last_provider_message_id="re_test_email_123",
+        )
+        session.add(subscription)
+        session.commit()
+
+    body = json.dumps({
+        "type": "email.complained",
+        "data": {"email_id": "re_test_email_123", "to": ["complaint@example.com"]},
+    }, separators=(",", ":")).encode()
+    message_id = "msg_resend_test_1"
+    timestamp = str(int(time.time()))
+    signed = message_id.encode() + b"." + timestamp.encode() + b"." + body
+    signature = base64.b64encode(hmac.new(signing_key, signed, hashlib.sha256).digest()).decode()
+    headers = {
+        "svix-id": message_id,
+        "svix-timestamp": timestamp,
+        "svix-signature": "v1," + signature,
+        "Content-Type": "application/json",
+    }
+    response = client.post("/webhooks/resend", data=body, headers=headers)
+    assert response.status_code == 200
+    assert response.get_json()["status"] == "accepted"
+    duplicate = client.post("/webhooks/resend", data=body, headers=headers)
+    assert duplicate.status_code == 200
+    assert duplicate.get_json()["status"] == "duplicate"
+    with session_factory() as session:
+        subscription = session.get(PublicStatusSubscription, "a" * 32)
+        assert subscription.confirmed is False
+        assert session.query(PublicStatusEmailWebhookEvent).count() == 1
+
+
+def test_resend_webhook_rejects_invalid_and_stale_signatures(public_status_client, monkeypatch):
+    client, _, _, _ = public_status_client
+    signing_key = b"status-webhook-test-secret"
+    monkeypatch.setenv("RESEND_WEBHOOK_SECRET", "whsec_" + base64.b64encode(signing_key).decode("ascii"))
+    body = b'{"type":"email.delivered","data":{"email_id":"re_test"}}'
+    response = client.post("/webhooks/resend", data=body, headers={
+        "svix-id": "msg-invalid", "svix-timestamp": str(int(time.time())),
+        "svix-signature": "v1,not-a-valid-signature",
+    })
+    assert response.status_code == 400
+    stale = client.post("/webhooks/resend", data=body, headers={
+        "svix-id": "msg-stale", "svix-timestamp": str(int(time.time()) - 600),
+        "svix-signature": "v1,not-a-valid-signature",
+    })
+    assert stale.status_code == 400
+
+
+def test_resend_webhook_requires_signing_secret(public_status_client, monkeypatch):
+    client, _, _, _ = public_status_client
+    monkeypatch.delenv("RESEND_WEBHOOK_SECRET", raising=False)
+    assert client.post("/webhooks/resend", data=b"{}").status_code == 503
 
