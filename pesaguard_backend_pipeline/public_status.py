@@ -23,6 +23,7 @@ from sqlalchemy.exc import IntegrityError
 
 from email_service import EmailService
 from models import PublicStatusSnapshot, PublicStatusSubscription
+from status_email_templates import render_status_email
 
 STATUS_SITE_URL = "https://status.pesaguard.co.ke/"
 EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -229,18 +230,93 @@ def build_public_status_payload(health: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _deliver_email(recipient: str, subject: str, text: str, html: str) -> tuple[bool, str | None]:
-    """Send one email using the existing TLS-configured SMTP service."""
+def _deliver_email(
+    recipient: str,
+    subject: str,
+    text: str,
+    html: str,
+    *,
+    idempotency_key: str | None = None,
+    unsubscribe_url: str | None = None,
+    event_type: str = "status_update",
+) -> tuple[bool, str | None]:
+    """Deliver through Resend (preferred) or the explicitly selected SMTP fallback."""
     try:
         mailer = EmailService(max_workers=1)
         configuration_error = mailer.configuration_error()
         if configuration_error:
             return False, configuration_error
-        sent, error = mailer.send_email(recipient, subject, html, text)
-        return sent, error
+        headers = {}
+        if unsubscribe_url:
+            headers["List-Unsubscribe"] = f"<{unsubscribe_url}>"
+            headers["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click"
+        return mailer.send_email(
+            recipient, subject, html, text,
+            idempotency_key=idempotency_key,
+            headers=headers or None,
+            tags=[{"name": "product", "value": "status"}, {"name": "event", "value": event_type[:64]}],
+        )
     except Exception:
         current_app.logger.exception("Public status email delivery failed.")
         return False, "email delivery failed"
+
+
+STATUS_NOTIFICATION_CATEGORIES = {"service_status", "incidents", "maintenance"}
+
+
+def _notification_preferences(value: Any) -> dict[str, bool] | None:
+    if value is None:
+        return {"service_status": True, "incidents": True, "maintenance": True}
+    if not isinstance(value, dict) or set(value) - STATUS_NOTIFICATION_CATEGORIES:
+        return None
+    preferences = {key: value.get(key, False) is True for key in STATUS_NOTIFICATION_CATEGORIES}
+    return preferences if any(preferences.values()) else None
+
+
+def _status_event_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
+    incidents = payload.get("recentIncidents") or payload.get("activeIncidents") or []
+    maintenance = payload.get("recentMaintenance") or payload.get("activeMaintenance") or []
+    return {
+        "overall": (payload.get("overall") or {}).get("status"),
+        "services": {
+            str(item.get("id")): str(item.get("status") or "unknown")
+            for item in payload.get("services", []) if isinstance(item, dict) and item.get("id")
+        },
+        "incidents": {
+            str(item.get("id")): str(item.get("status") or "unknown")
+            for item in incidents if isinstance(item, dict) and item.get("id")
+        },
+        "maintenance": {
+            str(item.get("id")): str(item.get("status") or "unknown")
+            for item in maintenance if isinstance(item, dict) and item.get("id")
+        },
+    }
+
+
+def _classify_status_event(previous: dict[str, Any] | None, current: dict[str, Any]) -> tuple[str, str]:
+    previous = previous if isinstance(previous, dict) else {}
+    old_incidents = previous.get("incidents") if isinstance(previous.get("incidents"), dict) else {}
+    new_incidents = current.get("incidents") if isinstance(current.get("incidents"), dict) else {}
+    for incident_id, status in new_incidents.items():
+        if incident_id not in old_incidents and status != "resolved":
+            return "incident_opened", "incidents"
+        if old_incidents.get(incident_id) != status:
+            return ("incident_resolved" if status == "resolved" else "incident_update"), "incidents"
+    old_maintenance = previous.get("maintenance") if isinstance(previous.get("maintenance"), dict) else {}
+    new_maintenance = current.get("maintenance") if isinstance(current.get("maintenance"), dict) else {}
+    for maintenance_id, status in new_maintenance.items():
+        if maintenance_id not in old_maintenance:
+            return ("maintenance_started" if status == "in-progress" else "maintenance_scheduled"), "maintenance"
+        if old_maintenance.get(maintenance_id) != status:
+            mapped = {
+                "in-progress": "maintenance_started",
+                "completed": "maintenance_completed",
+                "cancelled": "maintenance_cancelled",
+            }.get(status, "maintenance_scheduled")
+            return mapped, "maintenance"
+    if previous.get("overall") != current.get("overall") or previous.get("services") != current.get("services"):
+        return "service_status_change", "service_status"
+    return "service_status_change", "service_status"
 
 
 def _fingerprint(payload: dict[str, Any]) -> str:
@@ -527,7 +603,15 @@ def create_public_status_blueprint(
         response.headers["Pragma"] = "no-cache"
         return response
 
-    send_email = email_sender or _deliver_email
+    def deliver_email(recipient, subject, text, html, *, idempotency_key=None, unsubscribe_url=None, event_type="status_update"):
+        if email_sender is not None:
+            return email_sender(recipient, subject, text, html)
+        return _deliver_email(
+            recipient, subject, text, html,
+            idempotency_key=idempotency_key,
+            unsubscribe_url=unsubscribe_url,
+            event_type=event_type,
+        )
 
     @blueprint.get("/public/status")
     def public_status():
@@ -553,7 +637,7 @@ def create_public_status_blueprint(
 
         mailer = EmailService(max_workers=1) if email_sender is None else None
         if mailer is not None and mailer.configuration_error():
-            current_app.logger.error("Status subscriptions are disabled because SMTP is not configured.")
+            current_app.logger.error("Status subscriptions are disabled because email delivery is not configured.")
             return jsonify({
                 "error": "email_delivery_unavailable",
                 "message": "Email updates are temporarily unavailable. Please try again later.",
@@ -568,13 +652,18 @@ def create_public_status_blueprint(
                 return jsonify({
                     "message": "If this address can receive status updates, a confirmation email has been sent.",
                 }), 202
+            preferences = _notification_preferences(payload.get("preferences") if isinstance(payload, dict) else None)
+            if preferences is None:
+                return jsonify({"error": "invalid_preferences", "message": "Select at least one notification category."}), 400
             if subscription is None:
                 subscription = PublicStatusSubscription(
                     id=uuid.uuid4().hex,
                     email=address,
                     email_hash=email_hash,
+                    notification_preferences=preferences,
                 )
                 session.add(subscription)
+            subscription.notification_preferences = preferences
             subscription.confirmation_token_hash = _digest(token)
             subscription.confirmation_expires_at = datetime.now(timezone.utc) + TOKEN_TTL
             subscription.email = address
@@ -644,6 +733,44 @@ def create_public_status_blueprint(
             session.rollback()
             current_app.logger.exception("Unable to confirm a public status subscription.")
             return jsonify({"error": "confirmation_unavailable", "message": "The subscription could not be confirmed."}), 503
+        finally:
+            session.close()
+
+    @blueprint.get("/public/status/subscriptions/preferences")
+    def get_subscription_preferences():
+        token = request.args.get("token", "")
+        subscription_id = _valid_unsubscribe_token(token) if isinstance(token, str) and len(token) <= 128 else None
+        if subscription_id is None:
+            return jsonify({"error": "invalid_subscription_token"}), 400
+        session = session_factory()
+        try:
+            subscription = session.get(PublicStatusSubscription, subscription_id)
+            if subscription is None or not subscription.confirmed:
+                return jsonify({"error": "subscription_not_found"}), 404
+            return jsonify({"preferences": _notification_preferences(subscription.notification_preferences) or {}}), 200
+        finally:
+            session.close()
+
+    @blueprint.post("/public/status/subscriptions/preferences")
+    def update_subscription_preferences():
+        payload = request.get_json(silent=True)
+        token = payload.get("token") if isinstance(payload, dict) else None
+        subscription_id = _valid_unsubscribe_token(token) if isinstance(token, str) and len(token) <= 128 else None
+        preferences = _notification_preferences(payload.get("preferences") if isinstance(payload, dict) else None)
+        if subscription_id is None or preferences is None:
+            return jsonify({"error": "invalid_preferences", "message": "A valid subscription link and at least one category are required."}), 400
+        session = session_factory()
+        try:
+            subscription = session.get(PublicStatusSubscription, subscription_id)
+            if subscription is None or not subscription.confirmed:
+                return jsonify({"error": "subscription_not_found"}), 404
+            subscription.notification_preferences = preferences
+            session.commit()
+            return jsonify({"message": "Your PesaGuard status notification preferences have been updated."}), 200
+        except Exception:
+            session.rollback()
+            current_app.logger.exception("Unable to update public status notification preferences.")
+            return jsonify({"error": "preferences_unavailable"}), 503
         finally:
             session.close()
 
@@ -782,14 +909,44 @@ def create_public_status_blueprint(
                         + f'<p><a href="{STATUS_SITE_URL}">View status</a></p>'
                         + f'<p><a href="{unsubscribe_url}">Unsubscribe from status emails</a></p>'
                     )
-                    sent, error = send_email(
-                        subscriber.email,
-                        f"PesaGuard status update: {payload['overall']['label']}",
-                        text,
-                        html,
+                    event_snapshot = _status_event_snapshot(payload)
+                    event_type, category = _classify_status_event(subscriber.last_status_snapshot, event_snapshot)
+                    preferences = _notification_preferences(subscriber.notification_preferences) or {}
+                    if preferences.get(category) is not True:
+                        subscriber.last_status_fingerprint = fingerprint
+                        subscriber.last_status_snapshot = event_snapshot
+                        continue
+                    manage_url = f"{STATUS_SITE_URL}?manage={_unsubscribe_token(subscriber.id)}"
+                    subject, text, html = render_status_email(
+                        event_type,
+                        {
+                            "message": f"{event_type.replace('_', ' ').capitalize()}. {payload['overall']['label']}.",
+                            "action_url": STATUS_SITE_URL + ("incidents.html" if category == "incidents" else "maintenance.html" if category == "maintenance" else ""),
+                            "action_label": "View update",
+                            "details": {
+                                "Overall status": payload["overall"]["label"],
+                                "Updated": payload["lastUpdated"],
+                                "Affected services": ", ".join(
+                                    item.get("name", item.get("id", "")) for item in payload.get("services", [])
+                                    if item.get("status") in {"degraded", "outage"}
+                                ) or "No affected services reported",
+                            },
+                        },
                     )
+                    unsubscribe_url = f"{STATUS_SITE_URL}?unsubscribe={_unsubscribe_token(subscriber.id)}"
+                    text += f"\\n\\nManage preferences: {manage_url}\\nUnsubscribe: {unsubscribe_url}"
+                    html = html.replace("</body>", f'<p style="margin-top:16px;font-size:12px;color:#69776e;"><a href="{html_lib.escape(manage_url, quote=True)}">Manage notification preferences</a> · <a href="{html_lib.escape(unsubscribe_url, quote=True)}">Unsubscribe</a></p></body>')
+                    sent, provider_id = deliver_email(
+                        subscriber.email, subject, text, html,
+                        idempotency_key=f"status-{subscriber.id}-{fingerprint}",
+                        unsubscribe_url=unsubscribe_url,
+                        event_type=event_type,
+                    )
+                    error = None if sent else provider_id
                     if sent:
                         subscriber.last_status_fingerprint = fingerprint
+                        subscriber.last_status_snapshot = event_snapshot
+                        subscriber.last_provider_message_id = provider_id
                         sent_count += 1
                     else:
                         failed_count += 1
