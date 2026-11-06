@@ -10,7 +10,7 @@ from sqlalchemy.orm import sessionmaker
 from datetime import datetime, timedelta, timezone
 from sqlalchemy.pool import StaticPool
 
-from models import Base, PublicStatusIncident, PublicStatusMaintenance, PublicStatusSnapshot, PublicStatusSubscription
+from models import Base, PublicStatusHeartbeat, PublicStatusIncident, PublicStatusMaintenance, PublicStatusSnapshot, PublicStatusSubscription
 import public_status
 
 
@@ -23,7 +23,7 @@ def public_status_client(monkeypatch):
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
-    Base.metadata.create_all(engine, tables=[PublicStatusSubscription.__table__, PublicStatusSnapshot.__table__, PublicStatusIncident.__table__, PublicStatusMaintenance.__table__])
+    Base.metadata.create_all(engine, tables=[PublicStatusSubscription.__table__, PublicStatusSnapshot.__table__, PublicStatusIncident.__table__, PublicStatusMaintenance.__table__, PublicStatusHeartbeat.__table__])
     session_factory = sessionmaker(bind=engine, expire_on_commit=False)
     health = {
         "status": "ok",
@@ -68,6 +68,8 @@ def test_public_status_lists_each_backend_check_and_deployed_site(public_status_
     assert ids == {
         "api", "database", "kafka", "redis", "daraja",
         "public-website", "dashboard-site", "developer-site", "documentation-site", "status-site",
+        "transaction-processing", "reconciliation", "notification-delivery",
+        "background-processing", "webhook-ingestion",
     }
     assert all(service["status"] == "operational" for service in payload["services"])
     assert payload["verified"] is True
@@ -328,5 +330,37 @@ def test_monitor_automatically_opens_and_resolves_incident(public_status_client)
         incident = session.get(PublicStatusIncident, incident_id)
         assert incident.status == "resolved"
         assert incident.resolved_at is not None
+
+
+
+
+def test_authenticated_worker_heartbeat_is_published_and_expires(public_status_client, monkeypatch):
+    client, _, _, session_factory = public_status_client
+    monkeypatch.setenv("PESAGUARD_STATUS_HEARTBEAT_TOKEN", "heartbeat-secret-that-is-at-least-32-characters")
+    headers = {"Authorization": "Bearer heartbeat-secret-that-is-at-least-32-characters"}
+
+    response = client.post("/internal/status/heartbeat", headers=headers, json={
+        "serviceId": "reconciliation",
+        "instanceId": "worker-01",
+        "status": "operational",
+        "latencyMs": 42,
+        "environment": "production",
+    })
+    assert response.status_code == 202
+
+    status = client.get("/public/status")
+    service = next(item for item in status.get_json()["services"] if item["id"] == "reconciliation")
+    assert service["status"] == "operational"
+    assert service["latencyMs"] == 42
+    assert service["instancesReporting"] == 1
+
+    with session_factory() as session:
+        record = session.query(PublicStatusHeartbeat).filter_by(service_id="reconciliation").one()
+        record.last_seen_at = datetime.now(timezone.utc) - timedelta(minutes=5)
+        session.commit()
+
+    status = client.get("/public/status")
+    service = next(item for item in status.get_json()["services"] if item["id"] == "reconciliation")
+    assert service["status"] == "outage"
 
 
