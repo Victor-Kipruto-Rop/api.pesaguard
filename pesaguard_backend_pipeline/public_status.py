@@ -30,12 +30,12 @@ STATUS_SITE_URL = "https://status.pesaguard.co.ke/"
 EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 TOKEN_TTL = timedelta(hours=24)
 SITE_PROBES = (
-    ("api-edge", "Public API endpoint", "https://api.pesaguard.co.ke/health"),
-    ("public-website", "Public website", "https://pesaguard.co.ke/"),
-    ("dashboard-site", "Tenant dashboard", "https://app.pesaguard.co.ke/"),
-    ("developer-site", "Developer platform", "https://developers.pesaguard.co.ke/"),
-    ("documentation-site", "Documentation", "https://docs.pesaguard.co.ke/"),
-    ("status-site", "Status website", STATUS_SITE_URL),
+    ("api-performance", "API Performance & Availability", "https://api.pesaguard.co.ke/health"),
+    ("public-website", "Public Website", "https://pesaguard.co.ke/"),
+    ("tenant-dashboard", "Tenant Dashboard", "https://app.pesaguard.co.ke/"),
+    ("developer-platform", "Developer Platform", "https://developers.pesaguard.co.ke/"),
+    ("documentation", "Documentation", "https://docs.pesaguard.co.ke/"),
+    ("status-site", "Status Website", STATUS_SITE_URL),
 )
 _SITE_CACHE_SECONDS = 30
 _site_cache_lock = Lock()
@@ -43,12 +43,15 @@ _site_cache: dict[str, Any] = {"checked_at": 0.0, "services": []}
 _site_probe_pool = ThreadPoolExecutor(max_workers=12, thread_name_prefix="status-site-probe")
 
 
-def _probe_site(service_id: str, name: str, url: str) -> dict[str, str]:
+def _probe_site(service_id: str, name: str, url: str) -> dict[str, Any]:
+    started = monotonic()
+    latency_ms: float | None = None
     try:
         response = requests.get(url, timeout=(1, 2), allow_redirects=False, stream=True)
+        latency_ms = round((monotonic() - started) * 1000, 1)
         try:
             if 200 <= response.status_code < 400:
-                status = "operational"
+                status = "degraded" if latency_ms > 1000 else "operational"
             elif response.status_code == 429:
                 status = "degraded"
             elif response.status_code >= 500:
@@ -63,7 +66,12 @@ def _probe_site(service_id: str, name: str, url: str) -> dict[str, str]:
         "id": service_id,
         "name": name,
         "status": status,
-        "description": "Public HTTP reachability check from the PesaGuard API.",
+        "latencyMs": latency_ms,
+        "description": (
+            "External API availability and response latency."
+            if service_id == "api-performance"
+            else "Public HTTP reachability check from the PesaGuard API."
+        ),
     }
 
 
@@ -160,18 +168,18 @@ def build_public_status_payload(health: dict[str, Any]) -> dict[str, Any]:
     overall = status_map.get(raw_status, "unknown")
     checked_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     check_names = {
-        "database": ("Database", "Relational database connectivity."),
-        "kafka": ("Event processing", "Kafka broker connectivity."),
-        "redis": ("Cache", "Redis connectivity."),
-        "daraja": ("Payment provider", "Daraja provider connectivity."),
+        "database": ("Database Services", "Relational database connectivity."),
+        "kafka": ("Event Processing", "Kafka broker connectivity."),
+        "redis": ("Redis & Cache", "Redis connectivity."),
+        "daraja": ("M-Pesa Daraja Integration", "Safaricom Daraja connectivity."),
     }
     checks = health.get("checks")
     checks = checks if isinstance(checks, dict) else {}
     services = [{
-        "id": "api",
-        "name": "PesaGuard API",
+        "id": "core-api",
+        "name": "Core API",
         "status": overall,
-        "description": "Overall status reported by the API health checks.",
+        "description": "Internal API readiness and dependency health.",
     }]
     for check_id, (name, description) in check_names.items():
         check = checks.get(check_id)
