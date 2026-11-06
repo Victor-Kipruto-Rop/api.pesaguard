@@ -35,6 +35,7 @@ from export_routes import bp as export_bp, sanitize_csv_cell
 from ingestion import IngestionService
 from health import build_health_payload, sanitize_health_payload
 from public_status import create_public_status_blueprint
+from public_status_operations import create_public_status_operations_blueprint
 from logging_utils import (
     bind_observability_context,
     clear_observability_context,
@@ -507,6 +508,7 @@ app.register_blueprint(
 app.register_blueprint(
     create_public_status_blueprint(SessionLocal, lambda: build_health_payload())
 )
+app.register_blueprint(create_public_status_operations_blueprint(SessionLocal))
 
 
 def _open_session(read_only: Optional[bool] = None):
