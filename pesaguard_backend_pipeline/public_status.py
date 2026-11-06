@@ -306,30 +306,39 @@ def _status_event_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _classify_status_event(previous: dict[str, Any] | None, current: dict[str, Any]) -> tuple[str, str]:
+def _status_events(previous: dict[str, Any] | None, current: dict[str, Any], payload: dict[str, Any]) -> list[tuple[str, str, dict[str, Any] | None]]:
+    """Return every independently changed notification category for this poll."""
     previous = previous if isinstance(previous, dict) else {}
+    events: list[tuple[str, str, dict[str, Any] | None]] = []
     old_incidents = previous.get("incidents") if isinstance(previous.get("incidents"), dict) else {}
     new_incidents = current.get("incidents") if isinstance(current.get("incidents"), dict) else {}
+    incident_rows = payload.get("recentIncidents") or payload.get("activeIncidents") or []
+    incident_by_id = {str(item.get("id")): item for item in incident_rows if isinstance(item, dict) and item.get("id")}
     for incident_id, status in new_incidents.items():
         if incident_id not in old_incidents and status != "resolved":
-            return "incident_opened", "incidents"
-        if old_incidents.get(incident_id) != status:
-            return ("incident_resolved" if status == "resolved" else "incident_update"), "incidents"
+            events.append(("incident_opened", "incidents", incident_by_id.get(incident_id)))
+        elif old_incidents.get(incident_id) != status:
+            events.append(("incident_resolved" if status == "resolved" else "incident_update", "incidents", incident_by_id.get(incident_id)))
+
     old_maintenance = previous.get("maintenance") if isinstance(previous.get("maintenance"), dict) else {}
     new_maintenance = current.get("maintenance") if isinstance(current.get("maintenance"), dict) else {}
+    maintenance_rows = payload.get("recentMaintenance") or payload.get("activeMaintenance") or []
+    maintenance_by_id = {str(item.get("id")): item for item in maintenance_rows if isinstance(item, dict) and item.get("id")}
     for maintenance_id, status in new_maintenance.items():
         if maintenance_id not in old_maintenance:
-            return ("maintenance_started" if status == "in-progress" else "maintenance_scheduled"), "maintenance"
-        if old_maintenance.get(maintenance_id) != status:
-            mapped = {
+            event_type = "maintenance_started" if status == "in-progress" else "maintenance_scheduled"
+            events.append((event_type, "maintenance", maintenance_by_id.get(maintenance_id)))
+        elif old_maintenance.get(maintenance_id) != status:
+            event_type = {
                 "in-progress": "maintenance_started",
                 "completed": "maintenance_completed",
                 "cancelled": "maintenance_cancelled",
             }.get(status, "maintenance_scheduled")
-            return mapped, "maintenance"
+            events.append((event_type, "maintenance", maintenance_by_id.get(maintenance_id)))
+
     if previous.get("overall") != current.get("overall") or previous.get("services") != current.get("services"):
-        return "service_status_change", "service_status"
-    return "service_status_change", "service_status"
+        events.append(("service_status_change", "service_status", None))
+    return events
 
 
 def _fingerprint(payload: dict[str, Any]) -> str:
