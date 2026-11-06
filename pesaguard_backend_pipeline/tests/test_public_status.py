@@ -66,10 +66,10 @@ def test_public_status_lists_each_backend_check_and_deployed_site(public_status_
     payload = response.get_json()
     ids = {service["id"] for service in payload["services"]}
     assert ids == {
-        "api", "database", "kafka", "redis", "daraja",
+        "api", "database", "kafka", "redis", "daraja", "api-edge",
         "public-website", "dashboard-site", "developer-site", "documentation-site", "status-site",
         "transaction-processing", "reconciliation", "notification-delivery",
-        "background-processing", "webhook-ingestion",
+        "background-processing", "workflow-scheduler", "webhook-ingestion",
     }
     assert all(service["status"] == "operational" for service in payload["services"])
     assert payload["verified"] is True
@@ -78,6 +78,7 @@ def test_public_status_lists_each_backend_check_and_deployed_site(public_status_
 def test_public_status_probe_urls_use_canonical_domains():
     assert public_status.STATUS_SITE_URL == "https://status.pesaguard.co.ke/"
     probe_urls = {url for _, _, url in public_status.SITE_PROBES}
+    assert "https://api.pesaguard.co.ke/health" in probe_urls
     assert "https://pesaguard.co.ke/" in probe_urls
     assert "https://app.pesaguard.co.ke/" in probe_urls
     assert "https://developers.pesaguard.co.ke/" in probe_urls
