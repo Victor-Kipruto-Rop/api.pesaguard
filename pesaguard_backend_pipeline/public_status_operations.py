@@ -328,6 +328,24 @@ def attach_public_operations(payload: dict[str, Any], session_factory: Callable[
                     service["statusBeforeMaintenance"] = current_status
                 service["status"] = component_status
                 service["statusSource"] = "developer-platform"
+        measured_states = {
+            item.get("status") for item in payload.get("services", [])
+            if isinstance(item, dict) and item.get("status") != "maintenance"
+        }
+        overall = payload.setdefault("overall", {})
+        if "outage" in measured_states:
+            overall.update({
+                "status": "outage",
+                "label": "Service Disruption",
+                "description": "One or more measured PesaGuard services report an outage.",
+            })
+        elif "degraded" in measured_states and overall.get("status") != "outage":
+            overall.update({
+                "status": "degraded",
+                "label": "Partial System Degradation",
+                "description": "One or more measured PesaGuard services report reduced health.",
+            })
+        payload["verified"] = overall.get("status") != "unknown"
         for service in payload.get("services", []):
             if service.get("id") in maintenance_services:
                 service["statusBeforeMaintenance"] = service.get("status", "unknown")
