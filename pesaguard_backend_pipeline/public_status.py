@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import hmac
 import json
 import os
@@ -220,6 +221,16 @@ def _fingerprint(payload: dict[str, Any]) -> str:
             (service.get("id"), service.get("status"))
             for service in payload.get("services", [])
             if isinstance(service, dict)
+        ),
+        "incidents": sorted(
+            (item.get("id"), item.get("status"), item.get("updated"))
+            for item in payload.get("activeIncidents", [])
+            if isinstance(item, dict)
+        ),
+        "maintenance": sorted(
+            (item.get("id"), item.get("status"), item.get("updated"))
+            for item in payload.get("activeMaintenance", [])
+            if isinstance(item, dict)
         ),
     }
     serialized = json.dumps(stable, sort_keys=True, separators=(",", ":"))
@@ -636,6 +647,16 @@ def create_public_status_blueprint(
             from public_status_operations import attach_public_operations, attach_service_heartbeats, sync_monitor_incident
             payload = attach_service_heartbeats(payload, session_factory)
             payload = attach_public_operations(payload, session_factory)
+            incident_session = session_factory()
+            try:
+                sync_monitor_incident(incident_session, payload)
+                incident_session.commit()
+            except Exception:
+                incident_session.rollback()
+                raise
+            finally:
+                incident_session.close()
+            payload = attach_public_operations(payload, session_factory)
             fingerprint = _fingerprint(payload)
             payload["fingerprint"] = fingerprint
             session = session_factory()
@@ -658,7 +679,6 @@ def create_public_status_blueprint(
                     services=safe_services,
                     fingerprint=fingerprint,
                 ))
-                sync_monitor_incident(session, payload)
                 session.query(PublicStatusSnapshot).filter(
                     PublicStatusSnapshot.checked_at < datetime.now(timezone.utc) - timedelta(days=100)
                 ).delete(synchronize_session=False)
