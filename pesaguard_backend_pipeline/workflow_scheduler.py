@@ -11,6 +11,7 @@ import hashlib
 import logging
 import os
 import time
+import requests
 from calendar import monthrange
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -504,6 +505,28 @@ def process_queued_reconciliation_runs(
         session.close()
 
 
+
+def run_public_status_monitor() -> bool:
+    """Collect a central status sample and deliver incident/maintenance change notifications."""
+    token = os.getenv("PESAGUARD_STATUS_MONITOR_TOKEN", "")
+    if len(token) < 32:
+        logger.warning("Public status monitoring is not configured: monitor token is missing.")
+        return False
+    api_url = os.getenv("PESAGUARD_API_URL", "https://api.pesaguard.co.ke").rstrip("/")
+    try:
+        response = requests.post(
+            f"{api_url}/public/status/monitor",
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=(3, 20),
+        )
+        response.raise_for_status()
+        logger.info("Public status monitor completed: http_status=%s", response.status_code)
+        return True
+    except requests.RequestException as exc:
+        logger.warning("Public status monitor failed: error_type=%s", type(exc).__name__)
+        return False
+
+
 def main() -> None:
     import logging as _logging
 
@@ -513,11 +536,17 @@ def main() -> None:
     Base.metadata  # ensure model metadata is loaded before the worker starts
     session_factory = sessionmaker(bind=engine, expire_on_commit=False)
     interval = max(5, int(os.getenv("PESAGUARD_WORKFLOW_SCHEDULER_INTERVAL_SECONDS", "30")))
-    logger.info("Workflow scheduler started; interval=%s seconds", interval)
+    status_interval = max(30, int(os.getenv("PESAGUARD_STATUS_MONITOR_INTERVAL_SECONDS", "60")))
+    last_status_check = 0.0
+    logger.info("Workflow scheduler started; interval=%s seconds; status_monitor_interval=%s seconds", interval, status_interval)
     try:
         while True:
             due_stats = run_due_workflows(session_factory)
             run_stats = process_queued_reconciliation_runs(session_factory)
+            now = time.monotonic()
+            if now - last_status_check >= status_interval:
+                run_public_status_monitor()
+                last_status_check = time.monotonic()
             logger.info("Workflow scheduler cycle: schedules=%s reconciliation_runs=%s", due_stats, run_stats)
             time.sleep(interval)
     except KeyboardInterrupt:
