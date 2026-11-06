@@ -327,6 +327,7 @@ def _daily_history(
         row: dict[str, Any] = {
             "date": day,
             "status": status,
+            "coveragePercent": round(min(100.0, seconds / 86400 * 100), 2),
             "uptime": f"{(bucket['available'] / seconds) * 100:.2f}%" if seconds >= 86400 * MIN_DAILY_COVERAGE else None,
         }
         if service_id:
