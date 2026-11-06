@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import base64
 import html as html_lib
 import hmac
 import json
@@ -22,7 +23,7 @@ import requests
 from sqlalchemy.exc import IntegrityError
 
 from email_service import EmailService
-from models import PublicStatusSnapshot, PublicStatusSubscription
+from models import PublicStatusEmailWebhookEvent, PublicStatusSnapshot, PublicStatusSubscription
 from status_email_templates import render_status_email
 
 STATUS_SITE_URL = "https://status.pesaguard.co.ke/"
@@ -802,6 +803,91 @@ def create_public_status_blueprint(
             session.rollback()
             current_app.logger.exception("Unable to remove a public status subscription.")
             return jsonify({"error": "unsubscribe_unavailable", "message": "The subscription could not be removed."}), 503
+        finally:
+            session.close()
+
+    @blueprint.post("/webhooks/resend")
+    def resend_webhook():
+        """Verify Resend/Svix signatures and process delivery/suppression events."""
+        secret = os.getenv("RESEND_WEBHOOK_SECRET", "").strip()
+        if not secret.startswith("whsec_"):
+            return jsonify({"error": "webhook_not_configured"}), 503
+        raw_body = request.get_data(cache=False, as_text=False)
+        if not raw_body or len(raw_body) > 262144:
+            return jsonify({"error": "invalid_payload"}), 400
+        message_id = request.headers.get("svix-id", "")
+        timestamp = request.headers.get("svix-timestamp", "")
+        signature_header = request.headers.get("svix-signature", "")
+        try:
+            timestamp_int = int(timestamp)
+            if abs(datetime.now(timezone.utc).timestamp() - timestamp_int) > 300:
+                return jsonify({"error": "stale_webhook"}), 400
+            signing_key = base64.b64decode(secret[6:], validate=True)
+            signed_content = message_id.encode("utf-8") + b"." + timestamp.encode("utf-8") + b"." + raw_body
+            expected = base64.b64encode(hmac.new(signing_key, signed_content, hashlib.sha256).digest()).decode("ascii")
+            valid_signature = False
+            for entry in signature_header.split():
+                version, separator, candidate = entry.partition(",")
+                if separator and version == "v1" and hmac.compare_digest(candidate, expected):
+                    valid_signature = True
+                    break
+            if not message_id or not valid_signature:
+                return jsonify({"error": "invalid_signature"}), 400
+            event = json.loads(raw_body.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError, TypeError):
+            return jsonify({"error": "invalid_webhook"}), 400
+
+        event_type = event.get("type") if isinstance(event, dict) else None
+        data = event.get("data") if isinstance(event, dict) else None
+        if not isinstance(event_type, str) or len(event_type) > 64 or not isinstance(data, dict):
+            return jsonify({"error": "invalid_event"}), 400
+        provider_email_id = data.get("email_id") or data.get("id")
+        provider_email_id = provider_email_id if isinstance(provider_email_id, str) and len(provider_email_id) <= 128 else None
+        recipients = data.get("to") if isinstance(data.get("to"), list) else []
+        recipient = next((item.strip().lower() for item in recipients if isinstance(item, str) and EMAIL_PATTERN.fullmatch(item.strip())), None)
+        occurred = data.get("created_at") or event.get("created_at")
+        occurred_at = None
+        if isinstance(occurred, str):
+            try:
+                parsed = datetime.fromisoformat(occurred.replace("Z", "+00:00"))
+                occurred_at = parsed if parsed.tzinfo is not None else None
+            except ValueError:
+                occurred_at = None
+
+        session = session_factory()
+        try:
+            if session.get(PublicStatusEmailWebhookEvent, message_id) is not None:
+                return jsonify({"status": "duplicate"}), 200
+            session.add(PublicStatusEmailWebhookEvent(
+                provider_event_id=message_id,
+                event_type=event_type,
+                provider_email_id=provider_email_id,
+                recipient_hash=_digest(recipient) if recipient else None,
+                occurred_at=occurred_at,
+            ))
+            if provider_email_id and event_type in {"email.complained", "email.bounced", "email.suppressed"}:
+                bounce = data.get("bounce") if isinstance(data.get("bounce"), dict) else {}
+                bounce_type = str(data.get("bounce_type") or bounce.get("type") or "").lower()
+                hard_bounce = event_type != "email.bounced" or "hard" in bounce_type
+                if hard_bounce:
+                    subscriber = session.query(PublicStatusSubscription).filter_by(
+                        last_provider_message_id=provider_email_id,
+                        confirmed=True,
+                    ).one_or_none()
+                    if subscriber is not None:
+                        subscriber.confirmed = False
+                        subscriber.confirmed_at = None
+                        subscriber.confirmation_token_hash = None
+                        subscriber.confirmation_expires_at = None
+            session.commit()
+            return jsonify({"status": "accepted"}), 200
+        except IntegrityError:
+            session.rollback()
+            return jsonify({"status": "duplicate"}), 200
+        except Exception:
+            session.rollback()
+            current_app.logger.exception("Unable to process verified Resend status webhook.")
+            return jsonify({"error": "webhook_processing_failed"}), 503
         finally:
             session.close()
 
