@@ -181,6 +181,8 @@ projects:
                   envVarKey: RENDER_EXTERNAL_URL
               - key: PESAGUARD_CORS_ALLOWED_ORIGINS
                 sync: false
+              - key: PESAGUARD_STATUS_DEVELOPER_API_URL
+                sync: false
               - key: DARAJA_BASE_URL
                 value: https://sandbox.safaricom.co.ke
               - key: DARAJA_CONSUMER_KEY
