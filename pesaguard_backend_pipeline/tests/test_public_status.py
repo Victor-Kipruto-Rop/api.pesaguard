@@ -195,9 +195,12 @@ def test_history_endpoint_calculates_percentages_only_with_sufficient_coverage(p
     payload = response.get_json()
     assert payload["verified"] is True
     assert payload["periods"]["24h"] == "100.00%"
+    assert payload["periodCoverage"]["24h"] >= 99.9
+    assert payload["periodCoverage"]["7d"] < 20
     assert payload["periods"]["7d"] is None
     assert payload["services"]
     assert payload["services"][0]["periods"]["24h"] == "100.00%"
+    assert payload["services"][0]["periodCoverage"]["24h"] >= 99.9
     assert any("serviceId" in item for item in payload["history"])
     assert any("serviceId" not in item for item in payload["history"])
 
