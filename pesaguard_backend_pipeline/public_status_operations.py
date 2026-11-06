@@ -454,6 +454,12 @@ def _operator_audit(action: str) -> dict[str, str] | None:
 def create_public_status_operations_blueprint(session_factory: Callable[[], Any]) -> Blueprint:
     bp = Blueprint("public_status_operations", __name__)
 
+    @bp.after_request
+    def prevent_status_cache(response):
+        response.headers["Cache-Control"] = "no-store, max-age=0, must-revalidate"
+        response.headers["Pragma"] = "no-cache"
+        return response
+
     def _authorized() -> bool:
         expected = os.getenv("PESAGUARD_STATUS_OPERATIONS_TOKEN", "")
         supplied = request.headers.get("Authorization", "")
