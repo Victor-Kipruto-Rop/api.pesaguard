@@ -41,6 +41,8 @@ projects:
                 generateValue: true
               - key: PESAGUARD_STATUS_MONITOR_TOKEN
                 generateValue: true
+              - key: PESAGUARD_STATUS_MONITOR_INTERVAL_SECONDS
+                value: "60"
               - key: PESAGUARD_STATUS_OPERATIONS_TOKEN
                 generateValue: true
               - key: PESAGUARD_STATUS_HEARTBEAT_TOKEN
