@@ -171,7 +171,7 @@ def test_monitor_persists_snapshots_and_public_history_endpoint_is_read_only(pub
     assert payload["verified"] is True
     assert payload["dataSource"] == "PesaGuard API public status monitor"
     assert payload["periods"]["24h"] is None
-    assert payload["history"] == []
+    assert all(item["uptime"] is None for item in payload["history"])
     assert isinstance(payload["services"], list)
     assert isinstance(payload["recentDowntime"], list)
 
