@@ -224,12 +224,12 @@ def _fingerprint(payload: dict[str, Any]) -> str:
         ),
         "incidents": sorted(
             (item.get("id"), item.get("status"), item.get("updated"))
-            for item in payload.get("activeIncidents", [])
+            for item in payload.get("recentIncidents", payload.get("activeIncidents", []))
             if isinstance(item, dict)
         ),
         "maintenance": sorted(
             (item.get("id"), item.get("status"), item.get("updated"))
-            for item in payload.get("activeMaintenance", [])
+            for item in payload.get("recentMaintenance", payload.get("activeMaintenance", []))
             if isinstance(item, dict)
         ),
     }
