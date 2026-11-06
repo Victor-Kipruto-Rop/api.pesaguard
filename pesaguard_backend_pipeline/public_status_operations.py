@@ -308,6 +308,26 @@ def attach_public_operations(payload: dict[str, Any], session_factory: Callable[
         }
         if developer_maintenance:
             maintenance_services.update(developer_maintenance.get("services") or [])
+        component_service_ids = {
+            "API": "developer-api",
+            "DASHBOARD": "developer-site",
+            "AUTHENTICATION": "developer-api",
+            "WEBHOOKS": "webhook-ingestion",
+        }
+        status_rank = {"unknown": 0, "operational": 1, "maintenance": 2, "degraded": 3, "outage": 4}
+        for component, service_id in component_service_ids.items():
+            component_status = (developer.get("componentStatuses") or {}).get(component, "unknown")
+            if component_status not in status_rank or component_status == "unknown":
+                continue
+            service = next((item for item in payload.get("services", []) if item.get("id") == service_id), None)
+            if service is None:
+                continue
+            current_status = service.get("status", "unknown")
+            if status_rank[component_status] > status_rank.get(current_status, 0):
+                if current_status != "maintenance":
+                    service["statusBeforeMaintenance"] = current_status
+                service["status"] = component_status
+                service["statusSource"] = "developer-platform"
         for service in payload.get("services", []):
             if service.get("id") in maintenance_services:
                 service["statusBeforeMaintenance"] = service.get("status", "unknown")
