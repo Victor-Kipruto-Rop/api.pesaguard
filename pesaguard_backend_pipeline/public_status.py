@@ -485,7 +485,8 @@ def create_public_status_blueprint(
     def public_status():
         health = health_payload_provider()
         payload = build_public_status_payload(health)
-        from public_status_operations import attach_public_operations
+        from public_status_operations import attach_public_operations, attach_service_heartbeats
+        payload = attach_service_heartbeats(payload, session_factory)
         payload = attach_public_operations(payload, session_factory)
         code = 200 if payload["overall"]["status"] == "operational" else 503
         return jsonify(payload), code
@@ -631,7 +632,8 @@ def create_public_status_blueprint(
 
         try:
             payload = build_public_status_payload(health_payload_provider())
-            from public_status_operations import attach_public_operations, sync_monitor_incident
+            from public_status_operations import attach_public_operations, attach_service_heartbeats, sync_monitor_incident
+            payload = attach_service_heartbeats(payload, session_factory)
             payload = attach_public_operations(payload, session_factory)
             fingerprint = _fingerprint(payload)
             payload["fingerprint"] = fingerprint
