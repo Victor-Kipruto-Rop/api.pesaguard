@@ -305,8 +305,20 @@ def _status_event_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
             str(item.get("id")): str(item.get("status") or "unknown")
             for item in incidents if isinstance(item, dict) and item.get("id")
         },
+        "incident_updates": {
+            str(item.get("id")): str(item.get("updated") or (
+                (item.get("timeline") or [{}])[-1].get("timestamp") if isinstance(item.get("timeline"), list) and item.get("timeline") else ""
+            ))
+            for item in incidents if isinstance(item, dict) and item.get("id")
+        },
         "maintenance": {
             str(item.get("id")): str(item.get("status") or "unknown")
+            for item in maintenance if isinstance(item, dict) and item.get("id")
+        },
+        "maintenance_updates": {
+            str(item.get("id")): str(item.get("updated") or (
+                (item.get("timeline") or [{}])[-1].get("timestamp") if isinstance(item.get("timeline"), list) and item.get("timeline") else ""
+            ))
             for item in maintenance if isinstance(item, dict) and item.get("id")
         },
     }
@@ -320,16 +332,22 @@ def _status_events(previous: dict[str, Any] | None, current: dict[str, Any], pay
     new_incidents = current.get("incidents") if isinstance(current.get("incidents"), dict) else {}
     incident_rows = payload.get("recentIncidents") or payload.get("activeIncidents") or []
     incident_by_id = {str(item.get("id")): item for item in incident_rows if isinstance(item, dict) and item.get("id")}
+    old_incident_updates = previous.get("incident_updates") if isinstance(previous.get("incident_updates"), dict) else {}
+    new_incident_updates = current.get("incident_updates") if isinstance(current.get("incident_updates"), dict) else {}
     for incident_id, status in new_incidents.items():
         if incident_id not in old_incidents and status != "resolved":
             events.append(("incident_opened", "incidents", incident_by_id.get(incident_id)))
         elif old_incidents.get(incident_id) != status:
             events.append(("incident_resolved" if status == "resolved" else "incident_update", "incidents", incident_by_id.get(incident_id)))
+        elif old_incident_updates.get(incident_id) != new_incident_updates.get(incident_id):
+            events.append(("incident_update", "incidents", incident_by_id.get(incident_id)))
 
     old_maintenance = previous.get("maintenance") if isinstance(previous.get("maintenance"), dict) else {}
     new_maintenance = current.get("maintenance") if isinstance(current.get("maintenance"), dict) else {}
     maintenance_rows = payload.get("recentMaintenance") or payload.get("activeMaintenance") or []
     maintenance_by_id = {str(item.get("id")): item for item in maintenance_rows if isinstance(item, dict) and item.get("id")}
+    old_maintenance_updates = previous.get("maintenance_updates") if isinstance(previous.get("maintenance_updates"), dict) else {}
+    new_maintenance_updates = current.get("maintenance_updates") if isinstance(current.get("maintenance_updates"), dict) else {}
     for maintenance_id, status in new_maintenance.items():
         if maintenance_id not in old_maintenance:
             event_type = "maintenance_started" if status == "in-progress" else "maintenance_scheduled"
@@ -341,6 +359,8 @@ def _status_events(previous: dict[str, Any] | None, current: dict[str, Any], pay
                 "cancelled": "maintenance_cancelled",
             }.get(status, "maintenance_scheduled")
             events.append((event_type, "maintenance", maintenance_by_id.get(maintenance_id)))
+        elif old_maintenance_updates.get(maintenance_id) != new_maintenance_updates.get(maintenance_id):
+            events.append(("maintenance_update", "maintenance", maintenance_by_id.get(maintenance_id)))
 
     if previous.get("overall") != current.get("overall") or previous.get("services") != current.get("services"):
         events.append(("service_status_change", "service_status", None))
