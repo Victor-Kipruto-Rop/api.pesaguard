@@ -353,7 +353,7 @@ services:
     build:
       context: ../..
       dockerfile: infra/docker/Dockerfile.worker
-    command: ["python", "scripts/run_status_monitored_worker.py", "--service-id", "notification-delivery", "--", "python", "-m", "pesaguard_backend_pipeline.communications.worker"]
+    command: ["python", "../scripts/run_status_monitored_worker.py", "--service-id", "notification-delivery", "--", "python", "-m", "pesaguard_backend_pipeline.communications.worker"]
     healthcheck:
       test: ["CMD", "python", "-c", "from health import check_database_connection, check_redis_connectivity, check_kafka_connectivity; import sys; checks=(check_database_connection(), check_redis_connectivity(), check_kafka_connectivity()); sys.exit(0 if all(c.get('status') == 'ok' for c in checks) else 1)"]
       interval: 30s
