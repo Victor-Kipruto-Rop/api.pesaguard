@@ -261,7 +261,8 @@ def _deliver_email(
             return False, configuration_error
         headers = {}
         if unsubscribe_url:
-            token = parse_qs(urlparse(unsubscribe_url).query).get("unsubscribe", [])
+            parsed_unsubscribe = urlparse(unsubscribe_url)
+            token = parse_qs(parsed_unsubscribe.query).get("unsubscribe", []) or parse_qs(parsed_unsubscribe.fragment).get("unsubscribe", [])
             if token:
                 one_click_url = "https://api.pesaguard.co.ke/public/status/subscriptions/unsubscribe?token=" + quote(token[0], safe="")
                 headers["List-Unsubscribe"] = f"<{one_click_url}>"
@@ -693,8 +694,8 @@ def create_public_status_blueprint(
             subscription.confirmation_expires_at = datetime.now(timezone.utc) + TOKEN_TTL
             subscription.email = address
             session.commit()
-            confirm_url = f"{STATUS_SITE_URL}?confirm={token}"
-            unsubscribe_url = f"{STATUS_SITE_URL}?unsubscribe={_unsubscribe_token(subscription.id)}"
+            confirm_url = f"{STATUS_SITE_URL}#confirm={token}"
+            unsubscribe_url = f"{STATUS_SITE_URL}#unsubscribe={_unsubscribe_token(subscription.id)}"
             subject, text, html = render_status_email(
                 "subscription_confirmation",
                 {
@@ -1019,8 +1020,8 @@ def create_public_status_blueprint(
                             "action_label": "View update",
                             "details": details,
                         })
-                        unsubscribe_url = f"{STATUS_SITE_URL}?unsubscribe={_unsubscribe_token(subscriber.id)}"
-                        manage_url = f"{STATUS_SITE_URL}?manage={_unsubscribe_token(subscriber.id)}"
+                        unsubscribe_url = f"{STATUS_SITE_URL}#unsubscribe={_unsubscribe_token(subscriber.id)}"
+                        manage_url = f"{STATUS_SITE_URL}#manage={_unsubscribe_token(subscriber.id)}"
                         text += f"\\n\\nManage preferences: {manage_url}\\nUnsubscribe: {unsubscribe_url}"
                         html = html.replace("</body>", f'<p style="margin-top:16px;font-size:12px;color:#69776e;"><a href="{html_lib.escape(manage_url, quote=True)}">Manage notification preferences</a> · <a href="{html_lib.escape(unsubscribe_url, quote=True)}">Unsubscribe</a></p></body>')
                         event_key = _digest(f"{fingerprint}:{event_type}:{record.get('id', '')}")
