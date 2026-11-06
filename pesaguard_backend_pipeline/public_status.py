@@ -968,7 +968,7 @@ def create_public_status_blueprint(
                                 "Overall status": payload["overall"]["label"],
                                 "Updated": payload["lastUpdated"],
                                 "Affected services": ", ".join(
-                                    item.get("name", item.get("id", "")) for item in payload.get("services", [])
+                                    f"{item.get('name', item.get('id', ''))}: {item.get('status')}" for item in payload.get("services", [])
                                     if item.get("status") in {"degraded", "outage"}
                                 ) or "No affected services reported",
                             },
