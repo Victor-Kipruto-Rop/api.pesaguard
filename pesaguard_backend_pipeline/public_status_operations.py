@@ -135,6 +135,7 @@ def _developer_platform_operations() -> dict[str, Any]:
         or not parsed.hostname
         or (not local and parsed.hostname != "pesaguard.co.ke" and not parsed.hostname.endswith(".pesaguard.co.ke"))
         or parsed.username or parsed.password or parsed.query or parsed.fragment
+        or parsed.path not in {"", "/"}
     ):
         return {"status": "invalid_configuration", "incidents": [], "maintenance": None}
 
