@@ -10,7 +10,7 @@ from sqlalchemy.orm import sessionmaker
 from datetime import datetime, timedelta, timezone
 from sqlalchemy.pool import StaticPool
 
-from models import Base, PublicStatusSnapshot, PublicStatusSubscription
+from models import Base, PublicStatusIncident, PublicStatusMaintenance, PublicStatusSnapshot, PublicStatusSubscription
 import public_status
 
 
@@ -23,7 +23,7 @@ def public_status_client(monkeypatch):
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
-    Base.metadata.create_all(engine, tables=[PublicStatusSubscription.__table__, PublicStatusSnapshot.__table__])
+    Base.metadata.create_all(engine, tables=[PublicStatusSubscription.__table__, PublicStatusSnapshot.__table__, PublicStatusIncident.__table__, PublicStatusMaintenance.__table__])
     session_factory = sessionmaker(bind=engine, expire_on_commit=False)
     health = {
         "status": "ok",
@@ -37,6 +37,7 @@ def public_status_client(monkeypatch):
     monkeypatch.setattr(public_status, "_site_services", lambda: [
         {"id": "public-website", "name": "Public website", "status": "operational"},
         {"id": "dashboard-site", "name": "Dashboard", "status": "operational"},
+        {"id": "developer-site", "name": "Developer platform", "status": "operational"},
         {"id": "documentation-site", "name": "Documentation", "status": "operational"},
         {"id": "status-site", "name": "Status website", "status": "operational"},
     ])
@@ -66,7 +67,7 @@ def test_public_status_lists_each_backend_check_and_deployed_site(public_status_
     ids = {service["id"] for service in payload["services"]}
     assert ids == {
         "api", "database", "kafka", "redis", "daraja",
-        "public-website", "dashboard-site", "documentation-site", "status-site",
+        "public-website", "dashboard-site", "developer-site", "documentation-site", "status-site",
     }
     assert all(service["status"] == "operational" for service in payload["services"])
     assert payload["verified"] is True
@@ -77,6 +78,7 @@ def test_public_status_probe_urls_use_canonical_domains():
     probe_urls = {url for _, _, url in public_status.SITE_PROBES}
     assert "https://pesaguard.co.ke/" in probe_urls
     assert "https://app.pesaguard.co.ke/" in probe_urls
+    assert "https://developers.pesaguard.co.ke/" in probe_urls
     assert "https://docs.pesaguard.co.ke/" in probe_urls
     assert "https://status.pesaguard.co.ke/" in probe_urls
     assert not any("victorkipruto.com" in url for url in probe_urls)
@@ -250,3 +252,81 @@ def test_site_probe_timeout_is_reported_as_unknown_not_raised(monkeypatch):
         "status": "unknown",
         "description": "The public HTTP reachability check timed out.",
     }]
+
+
+def test_public_incident_and_maintenance_endpoints_require_operations_token(public_status_client, monkeypatch):
+    client, _, _, session_factory = public_status_client
+    monkeypatch.setenv("PESAGUARD_STATUS_OPERATIONS_TOKEN", "status-operations-secret-that-is-long-enough")
+
+    unauthorized = client.post("/internal/status/incidents", json={})
+    assert unauthorized.status_code == 401
+
+    headers = {"Authorization": "Bearer status-operations-secret-that-is-long-enough"}
+    incident = client.post("/internal/status/incidents", headers=headers, json={
+        "title": "Daraja connectivity disruption",
+        "description": "OAuth requests are failing.",
+        "severity": "major",
+        "status": "investigating",
+        "services": ["daraja", "api"],
+    })
+    assert incident.status_code == 201
+    incident_id = incident.get_json()["incident"]["id"]
+
+    public_incidents = client.get("/public/status/incidents")
+    assert public_incidents.status_code == 200
+    assert public_incidents.get_json()["verified"] is True
+    assert public_incidents.get_json()["incidents"][0]["id"] == incident_id
+
+    update = client.post(f"/internal/status/incidents/{incident_id}/updates", headers=headers, json={
+        "status": "resolved",
+        "message": "Daraja OAuth connectivity has recovered.",
+    })
+    assert update.status_code == 200
+    assert update.get_json()["incident"]["status"] == "resolved"
+
+    maintenance = client.post("/internal/status/maintenance", headers=headers, json={
+        "title": "Database maintenance",
+        "description": "PostgreSQL maintenance window.",
+        "services": ["database", "api"],
+        "scheduledStart": "2026-11-08T01:00:00Z",
+        "scheduledEnd": "2026-11-08T02:00:00Z",
+        "expectedDuration": "1 hour",
+    })
+    assert maintenance.status_code == 201
+    maintenance_id = maintenance.get_json()["maintenance"]["id"]
+
+    public_maintenance = client.get("/public/status/maintenance")
+    assert public_maintenance.status_code == 200
+    assert public_maintenance.get_json()["maintenance"][0]["id"] == maintenance_id
+
+    update = client.post(f"/internal/status/maintenance/{maintenance_id}/updates", headers=headers, json={
+        "status": "cancelled",
+        "message": "Maintenance postponed.",
+    })
+    assert update.status_code == 200
+    assert update.get_json()["maintenance"]["status"] == "cancelled"
+
+
+def test_monitor_automatically_opens_and_resolves_incident(public_status_client):
+    client, health, _, session_factory = public_status_client
+    headers = {"Authorization": "Bearer monitor-token-that-is-long-enough"}
+
+    health["status"] = "degraded"
+    health["checks"]["kafka"]["status"] = "failed"
+    response = client.post("/public/status/monitor", headers=headers)
+    assert response.status_code == 200
+    with session_factory() as session:
+        incident = session.query(PublicStatusIncident).filter_by(source="monitor").one()
+        assert incident.status == "investigating"
+        incident_id = incident.id
+
+    health["status"] = "ok"
+    health["checks"]["kafka"]["status"] = "ok"
+    response = client.post("/public/status/monitor", headers=headers)
+    assert response.status_code == 200
+    with session_factory() as session:
+        incident = session.get(PublicStatusIncident, incident_id)
+        assert incident.status == "resolved"
+        assert incident.resolved_at is not None
+
+
