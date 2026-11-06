@@ -670,19 +670,25 @@ def create_public_status_blueprint(
             session.commit()
             confirm_url = f"{STATUS_SITE_URL}?confirm={token}"
             unsubscribe_url = f"{STATUS_SITE_URL}?unsubscribe={_unsubscribe_token(subscription.id)}"
-            text = (
-                "Confirm your PesaGuard status email subscription by opening:\n"
-                f"{confirm_url}\n\n"
-                "If you did not request this, ignore this email. To remove this pending request:\n"
-                f"{unsubscribe_url}"
+            subject, text, html = render_status_email(
+                "subscription_confirmation",
+                {
+                    "message": "You requested operational email updates from PesaGuard. Confirm this address to activate the selected notification categories.",
+                    "action_url": confirm_url,
+                    "action_label": "Confirm email subscription",
+                    "details": {
+                        "Service status": "Enabled" if preferences["service_status"] else "Disabled",
+                        "Incident updates": "Enabled" if preferences["incidents"] else "Disabled",
+                        "Maintenance updates": "Enabled" if preferences["maintenance"] else "Disabled",
+                    },
+                },
             )
-            html = (
-                '<p>Confirm your PesaGuard status email subscription:</p>'
-                f'<p><a href="{confirm_url}">Review and confirm subscription</a></p>'
-                '<p>If you did not request this, ignore this email. You can also '
-                f'<a href="{unsubscribe_url}">remove this request</a>.</p>'
+            sent, error = deliver_email(
+                address, subject, text, html,
+                idempotency_key=f"status-confirm-{subscription.id}-{_digest(token)}",
+                unsubscribe_url=unsubscribe_url,
+                event_type="subscription_confirmation",
             )
-            sent, error = send_email(address, "Confirm PesaGuard status updates", text, html)
             if not sent:
                 current_app.logger.error("Status subscription confirmation email was not delivered: %s", error)
                 return jsonify({
