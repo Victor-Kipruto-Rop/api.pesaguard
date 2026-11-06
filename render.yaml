@@ -186,7 +186,7 @@ projects:
               - key: PESAGUARD_STATUS_DEVELOPER_API_BASE_URL
                 sync: false
               - key: PESAGUARD_EMAIL_PROVIDER
-                value: resend
+                sync: false
               - key: RESEND_API_KEY
                 sync: false
               - key: RESEND_FROM_EMAIL
