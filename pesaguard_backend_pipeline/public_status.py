@@ -297,6 +297,21 @@ def _period_percentage(
     return _percentage(intervals)
 
 
+def _period_coverage(
+    records: list[PublicStatusSnapshot],
+    now: datetime,
+    duration: timedelta,
+    service_id: str | None = None,
+) -> float:
+    intervals = _sample_intervals(records, now, now - duration, service_id)
+    measured = sum(
+        (end - start).total_seconds()
+        for start, end, status in intervals
+        if status in TRACKED_STATUSES
+    )
+    return round(min(100.0, measured / duration.total_seconds() * 100), 2)
+
+
 def _daily_history(
     records: list[PublicStatusSnapshot],
     now: datetime,
@@ -396,6 +411,10 @@ def build_public_status_history(session_factory: Callable[[], Any]) -> dict[str,
         name: _period_percentage(records, now, duration)
         for name, duration in HISTORY_RANGES.items()
     }
+    period_coverage = {
+        name: _period_coverage(records, now, duration)
+        for name, duration in HISTORY_RANGES.items()
+    }
     latest = records[-1] if records else None
     latest_services = latest.services if latest and isinstance(latest.services, list) else []
     services = []
@@ -408,12 +427,17 @@ def build_public_status_history(session_factory: Callable[[], Any]) -> dict[str,
             name: _period_percentage(records, now, duration, service_id)
             for name, duration in HISTORY_RANGES.items()
         }
+        service_coverage = {
+            name: _period_coverage(records, now, duration, service_id)
+            for name, duration in HISTORY_RANGES.items()
+        }
         services.append({
             "id": service_id,
             "name": service_name,
             "status": str(service.get("status") or "unknown"),
             "uptime": service_periods["90d"],
             "periods": service_periods,
+            "periodCoverage": service_coverage,
         })
 
     history = _daily_history(records, now)
@@ -434,6 +458,7 @@ def build_public_status_history(session_factory: Callable[[], Any]) -> dict[str,
         ),
         "overall": periods["90d"],
         "periods": periods,
+        "periodCoverage": period_coverage,
         "services": services,
         "history": history,
         "recentDowntime": _recent_downtime(records, now),
