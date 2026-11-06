@@ -703,17 +703,48 @@ def create_public_status_blueprint(
                         f"- {service['name']}: {service['status']}"
                         for service in payload["services"]
                     )
-                    lines.extend(["", f"Manage this subscription: {unsubscribe_url}"])
+                    incidents = payload.get("recentIncidents") or payload.get("activeIncidents") or []
+                    maintenance = payload.get("recentMaintenance") or payload.get("activeMaintenance") or []
+                    if incidents:
+                        lines.extend(["", "Recent incident updates:"])
+                        lines.extend(
+                            f"- {item.get('title', 'Incident')}: {item.get('status')} ({item.get('severity')})"
+                            for item in incidents
+                        )
+                    if maintenance:
+                        lines.extend(["", "Recent maintenance updates:"])
+                        lines.extend(
+                            f"- {item.get('title', 'Maintenance')}: {item.get('status')} "
+                            f"({item.get('scheduledStart')} to {item.get('scheduledEnd')})"
+                            for item in maintenance
+                        )
+                    lines.extend(["", f"View status: {STATUS_SITE_URL}", f"Manage this subscription: {unsubscribe_url}"])
                     text = "\n".join(lines)
                     html_services = "".join(
-                        f"<li>{service['name']}: {service['status']}</li>"
+                        f"<li>{html.escape(str(service['name']))}: {html.escape(str(service['status']))}</li>"
                         for service in payload["services"]
                     )
+                    html_incidents = "".join(
+                        f"<li><strong>{html.escape(str(item.get('title', 'Incident')))}</strong>: "
+                        f"{html.escape(str(item.get('status', 'unknown')))} "
+                        f"({html.escape(str(item.get('severity', 'unknown')))})</li>"
+                        for item in incidents
+                    )
+                    html_maintenance = "".join(
+                        f"<li><strong>{html.escape(str(item.get('title', 'Maintenance')))}</strong>: "
+                        f"{html.escape(str(item.get('status', 'unknown')))} "
+                        f"({html.escape(str(item.get('scheduledStart', '')))} to "
+                        f"{html.escape(str(item.get('scheduledEnd', '')))})</li>"
+                        for item in maintenance
+                    )
                     html = (
-                        f"<p>PesaGuard service status changed: <strong>{payload['overall']['label']}</strong></p>"
-                        f"<p>Updated: {payload['lastUpdated']}</p>"
-                        f"<ul>{html_services}</ul>"
-                        f'<p><a href="{unsubscribe_url}">Unsubscribe from status emails</a></p>'
+                        f"<p>PesaGuard service status changed: <strong>{html.escape(str(payload['overall']['label']))}</strong></p>"
+                        f"<p>Updated: {html.escape(str(payload['lastUpdated']))}</p>"
+                        f"<h3>Service health</h3><ul>{html_services}</ul>"
+                        + (f"<h3>Recent incident updates</h3><ul>{html_incidents}</ul>" if incidents else "")
+                        + (f"<h3>Recent maintenance updates</h3><ul>{html_maintenance}</ul>" if maintenance else "")
+                        + f'<p><a href="{STATUS_SITE_URL}">View status</a></p>'
+                        + f'<p><a href="{unsubscribe_url}">Unsubscribe from status emails</a></p>'
                     )
                     sent, error = send_email(
                         subscriber.email,
