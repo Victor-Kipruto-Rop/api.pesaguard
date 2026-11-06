@@ -134,6 +134,12 @@ def attach_public_operations(payload: dict[str, Any], session_factory: Callable[
                     "Maintenance window automatically transitioned based on its scheduled start and end times.",
                     now,
                 )
+                item.audit_log = list(item.audit_log or []) + [{
+                    "action": "maintenance.auto_transition",
+                    "actor": "status-monitor",
+                    "reason": "Maintenance lifecycle advanced from the configured schedule.",
+                    "timestamp": _iso(now),
+                }]
                 maintenance_changed = True
         if maintenance_changed:
             session.commit()
@@ -202,6 +208,12 @@ def sync_monitor_incident(session: Any, payload: dict[str, Any]) -> None:
                 status=status,
                 services=affected,
                 timeline=_timeline(status, description, now),
+                audit_log=[{
+                    "action": "incident.auto_opened",
+                    "actor": "status-monitor",
+                    "reason": "Automated monitoring detected a service health disruption.",
+                    "timestamp": _iso(now),
+                }],
                 source="monitor",
                 fingerprint=fingerprint,
                 is_public=True,
@@ -222,6 +234,12 @@ def sync_monitor_incident(session: Any, payload: dict[str, Any]) -> None:
                 "Monitoring detected a change in the affected services or severity.",
                 now,
             )
+            active.audit_log = list(active.audit_log or []) + [{
+                "action": "incident.auto_updated",
+                "actor": "status-monitor",
+                "reason": "Automated monitoring detected a service health transition.",
+                "timestamp": _iso(now),
+            }]
     elif active is not None:
         active.status = "resolved"
         active.resolved_at = now
@@ -231,6 +249,12 @@ def sync_monitor_incident(session: Any, payload: dict[str, Any]) -> None:
             "Automated monitoring reports that all monitored services have recovered.",
             now,
         )
+        active.audit_log = list(active.audit_log or []) + [{
+            "action": "incident.auto_resolved",
+            "actor": "status-monitor",
+            "reason": "Automated monitoring reports that all monitored services have recovered.",
+            "timestamp": _iso(now),
+        }]
 
 
 def attach_service_heartbeats(payload: dict[str, Any], session_factory: Callable[[], Any]) -> dict[str, Any]:
@@ -350,6 +374,12 @@ def create_public_status_operations_blueprint(session_factory: Callable[[], Any]
                         "Maintenance window automatically transitioned based on its scheduled start and end times.",
                         now,
                     )
+                    record.audit_log = list(record.audit_log or []) + [{
+                        "action": "maintenance.auto_transition",
+                        "actor": "status-monitor",
+                        "reason": "Maintenance lifecycle advanced from the configured schedule.",
+                        "timestamp": _iso(now),
+                    }]
                     changed = True
             if changed:
                 session.commit()
@@ -358,6 +388,34 @@ def create_public_status_operations_blueprint(session_factory: Callable[[], Any]
                 "generatedAt": _iso(_now()),
                 "maintenance": [_maintenance_json(item) for item in records],
             })
+        finally:
+            session.close()
+
+    @bp.get("/internal/status/incidents")
+    def internal_incidents():
+        if not _authorized():
+            return _unauthorized()
+        session = session_factory()
+        try:
+            records = session.query(PublicStatusIncident).order_by(PublicStatusIncident.updated_at.desc()).limit(100).all()
+            return jsonify({"incidents": [
+                {**_incident_json(item), "isPublic": item.is_public, "auditLog": item.audit_log or []}
+                for item in records
+            ]})
+        finally:
+            session.close()
+
+    @bp.get("/internal/status/maintenance")
+    def internal_maintenance():
+        if not _authorized():
+            return _unauthorized()
+        session = session_factory()
+        try:
+            records = session.query(PublicStatusMaintenance).order_by(PublicStatusMaintenance.updated_at.desc()).limit(100).all()
+            return jsonify({"maintenance": [
+                {**_maintenance_json(item), "isPublic": item.is_public, "auditLog": item.audit_log or []}
+                for item in records
+            ]})
         finally:
             session.close()
 
@@ -382,6 +440,7 @@ def create_public_status_operations_blueprint(session_factory: Callable[[], Any]
             id=uuid.uuid4().hex, title=title.strip(), description=description.strip(),
             severity=severity, status=status, services=services,
             timeline=_timeline(status, body.get("update", description.strip()), now),
+            audit_log=[audit_entry],
             source="operator", is_public=body.get("isPublic", True) is True,
             created_at=now, updated_at=now,
         )
