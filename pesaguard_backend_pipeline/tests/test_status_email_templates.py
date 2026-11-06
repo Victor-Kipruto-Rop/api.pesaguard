@@ -9,6 +9,7 @@ def test_all_status_lifecycle_templates_render_html_and_plain_text():
         "incident_update",
         "incident_resolved",
         "maintenance_scheduled",
+        "maintenance_update",
         "maintenance_started",
         "maintenance_completed",
         "maintenance_cancelled",
