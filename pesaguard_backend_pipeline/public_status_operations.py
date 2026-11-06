@@ -298,7 +298,11 @@ def attach_public_operations(payload: dict[str, Any], session_factory: Callable[
         payload["activeMaintenance"] = active_maintenance
         payload["recentIncidents"] = recent_incidents
         payload["recentMaintenance"] = recent_maintenance
-        payload["externalSources"] = {"developerPlatform": developer.get("status", "not_configured")}
+        developer_status = developer.get("status", "not_configured")
+        payload["externalSources"] = {"developerPlatform": developer_status}
+        if developer_status != "connected":
+            suffix = "temporarily unavailable." if developer_status == "unavailable" else "not configured."
+            payload["note"] = str(payload.get("note") or "").rstrip() + " Developer portal incident and maintenance source is " + suffix
         payload["operationsVerified"] = True
         return payload
     finally:
