@@ -184,7 +184,7 @@ projects:
               - key: PESAGUARD_STATUS_DEVELOPER_API_URL
                 sync: false
               - key: PESAGUARD_STATUS_DEVELOPER_API_BASE_URL
-                sync: false
+                value: https://api.pesaguard.co.ke
               - key: PESAGUARD_EMAIL_PROVIDER
                 sync: false
               - key: RESEND_API_KEY
