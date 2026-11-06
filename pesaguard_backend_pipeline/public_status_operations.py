@@ -9,6 +9,9 @@ from __future__ import annotations
 import hmac
 import os
 import uuid
+import threading
+import requests
+from urllib.parse import urlparse
 from datetime import datetime, timezone
 from typing import Any, Callable
 
@@ -114,6 +117,106 @@ def _maintenance_json(item: PublicStatusMaintenance) -> dict[str, Any]:
         "created": _iso(item.created_at),
         "updated": _iso(item.updated_at),
     }
+
+
+_DEVELOPER_SOURCE_LOCK = threading.Lock()
+_DEVELOPER_SOURCE_CACHE: dict[str, Any] = {"checked_at": 0.0, "status": "not_configured", "incidents": [], "maintenance": None}
+
+
+def _developer_platform_operations() -> dict[str, Any]:
+    base = os.getenv("PESAGUARD_STATUS_DEVELOPER_API_BASE_URL", "").strip().rstrip("/")
+    if not base:
+        return {"status": "not_configured", "incidents": [], "maintenance": None}
+    parsed = urlparse(base)
+    local = parsed.hostname in {"localhost", "127.0.0.1"}
+    if (
+        parsed.scheme != ("http" if local else "https")
+        or not parsed.hostname
+        or (not local and parsed.hostname != "pesaguard.co.ke" and not parsed.hostname.endswith(".pesaguard.co.ke"))
+        or parsed.username or parsed.password or parsed.query or parsed.fragment
+    ):
+        return {"status": "invalid_configuration", "incidents": [], "maintenance": None}
+
+    now_mono = time.monotonic()
+    with _DEVELOPER_SOURCE_LOCK:
+        if now_mono - _DEVELOPER_SOURCE_CACHE["checked_at"] < 30:
+            return dict(_DEVELOPER_SOURCE_CACHE)
+    result: dict[str, Any] = {"status": "unavailable", "incidents": [], "maintenance": None}
+    try:
+        incidents_response = requests.get(
+            f"{base}/api/v1/status/incidents",
+            headers={"Accept": "application/json", "User-Agent": "PesaGuard-Status/1.0"},
+            timeout=(2, 4),
+        )
+        incidents_response.raise_for_status()
+        incident_payload = incidents_response.json()
+        incident_rows = incident_payload.get("data") if isinstance(incident_payload, dict) else None
+        if not isinstance(incident_rows, list):
+            raise ValueError("Developer platform incident response did not contain a data array.")
+        mapped = []
+        for item in incident_rows[:100]:
+            if not isinstance(item, dict) or not item.get("id"):
+                continue
+            updates = item.get("updates") if isinstance(item.get("updates"), list) else []
+            timeline = [
+                {
+                    "status": str(item.get("status", "unknown")).lower(),
+                    "description": str(update.get("message", ""))[:5000],
+                    "timestamp": update.get("createdAt"),
+                }
+                for update in updates if isinstance(update, dict)
+            ]
+            updated = updates[-1].get("createdAt") if updates and isinstance(updates[-1], dict) else (
+                item.get("resolvedAt") or item.get("startedAt")
+            )
+            mapped.append({
+                "id": "developer-platform-" + str(item["id"]),
+                "title": str(item.get("title") or "Developer platform incident")[:180],
+                "description": str(item.get("summary") or "A public incident is recorded by the developer platform.")[:5000],
+                "severity": str(item.get("severity") or "major").lower(),
+                "status": str(item.get("status") or "unknown").lower(),
+                "services": ["developer-site", "developer-api"],
+                "timeline": timeline,
+                "created": item.get("startedAt"),
+                "updated": updated,
+                "resolvedAt": item.get("resolvedAt"),
+                "source": "developer-platform",
+            })
+        result["incidents"] = mapped
+        result["status"] = "connected"
+
+        runtime_response = requests.get(
+            f"{base}/api/v1/platform/status",
+            headers={"Accept": "application/json", "User-Agent": "PesaGuard-Status/1.0"},
+            timeout=(2, 4),
+        )
+        runtime_response.raise_for_status()
+        runtime_payload = runtime_response.json()
+        runtime = runtime_payload.get("data") if isinstance(runtime_payload, dict) else None
+        if isinstance(runtime, dict) and runtime.get("maintenanceMode") is True:
+            start = runtime.get("maintenanceStartsAt") or _iso(_now())
+            end = runtime.get("estimatedRecoveryAt")
+            result["maintenance"] = {
+                "id": "developer-platform-runtime-maintenance",
+                "title": "Developer platform maintenance",
+                "description": str(runtime.get("maintenanceMessage") or "The developer platform is in maintenance mode.")[:5000],
+                "status": "in-progress",
+                "services": ["developer-site", "developer-api"],
+                "timeline": [{"status": "in-progress", "description": str(runtime.get("maintenanceMessage") or "Maintenance mode enabled."), "timestamp": start}],
+                "scheduledStart": start,
+                "scheduledEnd": end,
+                "expectedDuration": None,
+                "created": start,
+                "updated": _iso(_now()),
+                "source": "developer-platform",
+            }
+    except (requests.RequestException, ValueError, TypeError) as exc:
+        result["status"] = "unavailable"
+        result["errorType"] = type(exc).__name__
+    result["checked_at"] = now_mono
+    with _DEVELOPER_SOURCE_LOCK:
+        _DEVELOPER_SOURCE_CACHE.update(result)
+    return result
 
 
 def attach_public_operations(payload: dict[str, Any], session_factory: Callable[[], Any]) -> dict[str, Any]:
