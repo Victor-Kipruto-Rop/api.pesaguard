@@ -291,6 +291,10 @@ def test_public_incident_and_maintenance_endpoints_require_operations_token(publ
     assert public_incidents.status_code == 200
     assert public_incidents.get_json()["verified"] is True
     assert public_incidents.get_json()["incidents"][0]["id"] == incident_id
+    assert "auditLog" not in public_incidents.get_json()["incidents"][0]
+    private_incidents = client.get("/internal/status/incidents", headers=headers)
+    assert private_incidents.status_code == 200
+    assert private_incidents.get_json()["incidents"][0]["auditLog"][0]["reason"]
 
     update = client.post(f"/internal/status/incidents/{incident_id}/updates", headers=headers, json={
         "status": "resolved",
@@ -313,6 +317,10 @@ def test_public_incident_and_maintenance_endpoints_require_operations_token(publ
     public_maintenance = client.get("/public/status/maintenance")
     assert public_maintenance.status_code == 200
     assert public_maintenance.get_json()["maintenance"][0]["id"] == maintenance_id
+    assert "auditLog" not in public_maintenance.get_json()["maintenance"][0]
+    private_maintenance = client.get("/internal/status/maintenance", headers=headers)
+    assert private_maintenance.status_code == 200
+    assert private_maintenance.get_json()["maintenance"][0]["auditLog"][0]["reason"]
 
     update = client.post(f"/internal/status/maintenance/{maintenance_id}/updates", headers=headers, json={
         "status": "cancelled",
