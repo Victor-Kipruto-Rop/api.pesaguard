@@ -356,6 +356,54 @@ def create_public_status_operations_blueprint(session_factory: Callable[[], Any]
         finally:
             session.close()
 
+    @bp.patch("/internal/status/incidents/<incident_id>")
+    def patch_incident(incident_id: str):
+        if not _authorized():
+            return _unauthorized()
+        body = request.get_json(silent=True) or {}
+        session = session_factory()
+        try:
+            record = session.get(PublicStatusIncident, incident_id)
+            if record is None:
+                return jsonify({"error": "incident_not_found"}), 404
+            if "title" in body:
+                if not isinstance(body["title"], str) or not body["title"].strip() or len(body["title"]) > 180:
+                    return jsonify({"error": "invalid_title"}), 400
+                record.title = body["title"].strip()
+            if "description" in body:
+                if not isinstance(body["description"], str) or not body["description"].strip() or len(body["description"]) > 5000:
+                    return jsonify({"error": "invalid_description"}), 400
+                record.description = body["description"].strip()
+            if "severity" in body:
+                if body["severity"] not in INCIDENT_SEVERITIES:
+                    return jsonify({"error": "invalid_severity"}), 400
+                record.severity = body["severity"]
+            if "status" in body:
+                if body["status"] not in INCIDENT_STATES:
+                    return jsonify({"error": "invalid_status"}), 400
+                record.status = body["status"]
+                record.resolved_at = _now() if record.status == "resolved" else None
+            if "services" in body:
+                services = _services(body["services"])
+                if services is None:
+                    return jsonify({"error": "invalid_services"}), 400
+                record.services = services
+            if "isPublic" in body:
+                if not isinstance(body["isPublic"], bool):
+                    return jsonify({"error": "invalid_visibility"}), 400
+                record.is_public = body["isPublic"]
+            record.updated_at = _now()
+            message = body.get("message")
+            if isinstance(message, str) and message.strip():
+                record.timeline = list(record.timeline or []) + _timeline(record.status, message.strip(), record.updated_at)
+            session.commit()
+            return jsonify({"incident": _incident_json(record)}), 200
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
     @bp.post("/internal/status/incidents/<incident_id>/updates")
     def update_incident(incident_id: str):
         if not _authorized():
@@ -413,6 +461,66 @@ def create_public_status_operations_blueprint(session_factory: Callable[[], Any]
             session.add(record)
             session.commit()
             return jsonify({"maintenance": _maintenance_json(record)}), 201
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    @bp.patch("/internal/status/maintenance/<maintenance_id>")
+    def patch_maintenance(maintenance_id: str):
+        if not _authorized():
+            return _unauthorized()
+        body = request.get_json(silent=True) or {}
+        session = session_factory()
+        try:
+            record = session.get(PublicStatusMaintenance, maintenance_id)
+            if record is None:
+                return jsonify({"error": "maintenance_not_found"}), 404
+            if "title" in body:
+                if not isinstance(body["title"], str) or not body["title"].strip() or len(body["title"]) > 180:
+                    return jsonify({"error": "invalid_title"}), 400
+                record.title = body["title"].strip()
+            if "description" in body:
+                if not isinstance(body["description"], str) or not body["description"].strip() or len(body["description"]) > 5000:
+                    return jsonify({"error": "invalid_description"}), 400
+                record.description = body["description"].strip()
+            if "services" in body:
+                services = _services(body["services"])
+                if services is None:
+                    return jsonify({"error": "invalid_services"}), 400
+                record.services = services
+            if "scheduledStart" in body:
+                start = _parse_time(body["scheduledStart"])
+                if start is None:
+                    return jsonify({"error": "invalid_scheduled_start"}), 400
+                record.scheduled_start = start
+            if "scheduledEnd" in body:
+                end = _parse_time(body["scheduledEnd"])
+                if end is None:
+                    return jsonify({"error": "invalid_scheduled_end"}), 400
+                record.scheduled_end = end
+            if record.scheduled_end <= record.scheduled_start:
+                return jsonify({"error": "invalid_window"}), 400
+            if "expectedDuration" in body:
+                value = body["expectedDuration"]
+                if value is not None and (not isinstance(value, str) or len(value) > 64):
+                    return jsonify({"error": "invalid_expected_duration"}), 400
+                record.expected_duration = value
+            if "status" in body:
+                if body["status"] not in MAINTENANCE_STATES:
+                    return jsonify({"error": "invalid_status"}), 400
+                record.status = body["status"]
+            if "isPublic" in body:
+                if not isinstance(body["isPublic"], bool):
+                    return jsonify({"error": "invalid_visibility"}), 400
+                record.is_public = body["isPublic"]
+            record.updated_at = _now()
+            message = body.get("message")
+            if isinstance(message, str) and message.strip():
+                record.timeline = list(record.timeline or []) + _timeline(record.status, message.strip(), record.updated_at)
+            session.commit()
+            return jsonify({"maintenance": _maintenance_json(record)}), 200
         except Exception:
             session.rollback()
             raise
