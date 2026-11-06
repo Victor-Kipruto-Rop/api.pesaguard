@@ -35,6 +35,7 @@ def public_status_client(monkeypatch):
         },
     }
     monkeypatch.setattr(public_status, "_site_services", lambda: [
+        {"id": "api-edge", "name": "Public API endpoint", "status": "operational"},
         {"id": "public-website", "name": "Public website", "status": "operational"},
         {"id": "dashboard-site", "name": "Dashboard", "status": "operational"},
         {"id": "developer-site", "name": "Developer platform", "status": "operational"},
@@ -68,6 +69,7 @@ def test_public_status_lists_each_backend_check_and_deployed_site(public_status_
     assert ids == {
         "api", "database", "kafka", "redis", "daraja", "api-edge",
         "public-website", "dashboard-site", "developer-site", "documentation-site", "status-site",
+        "developer-api", "transaction-ingestion",
         "transaction-processing", "reconciliation", "notification-delivery",
         "background-processing", "workflow-scheduler", "webhook-ingestion",
     }
@@ -75,8 +77,9 @@ def test_public_status_lists_each_backend_check_and_deployed_site(public_status_
         "transaction-processing", "reconciliation", "notification-delivery",
         "background-processing", "workflow-scheduler", "webhook-ingestion",
     }
-    assert all(service["status"] == "operational" for service in payload["services"] if service["id"] not in heartbeat_ids)
-    assert all(service["status"] == "unknown" for service in payload["services"] if service["id"] in heartbeat_ids)
+    unknown_capabilities = {"developer-api", "transaction-ingestion"}
+    assert all(service["status"] == "operational" for service in payload["services"] if service["id"] not in heartbeat_ids | unknown_capabilities)
+    assert all(service["status"] == "unknown" for service in payload["services"] if service["id"] in heartbeat_ids | unknown_capabilities)
     assert payload["verified"] is True
 
 
