@@ -179,13 +179,13 @@ def _developer_platform_operations() -> dict[str, Any]:
             affected = [str(value).upper() for value in (item.get("affectedServices") or []) if isinstance(value, str)]
             mapped_services = []
             if not affected or "ALL" in affected:
-                mapped_services.extend(["developer-api", "developer-site"])
+                mapped_services.extend(["developer-api", "developer-platform"])
             else:
                 for affected_service in affected:
                     if affected_service in {"API", "AUTHENTICATION"}:
                         mapped_services.append("developer-api")
                     elif affected_service == "DASHBOARD":
-                        mapped_services.append("developer-site")
+                        mapped_services.append("developer-platform")
                     elif affected_service == "WEBHOOKS":
                         mapped_services.append("webhook-ingestion")
             mapped.append({
@@ -226,7 +226,7 @@ def _developer_platform_operations() -> dict[str, Any]:
                 "title": "Developer platform maintenance",
                 "description": str(runtime.get("maintenanceMessage") or "The developer platform is in maintenance mode.")[:5000],
                 "status": "in-progress",
-                "services": ["developer-site", "developer-api"],
+                "services": ["developer-platform", "developer-api"],
                 "timeline": [{"status": "in-progress", "description": str(runtime.get("maintenanceMessage") or "Maintenance mode enabled."), "timestamp": start}],
                 "scheduledStart": start,
                 "scheduledEnd": end,
