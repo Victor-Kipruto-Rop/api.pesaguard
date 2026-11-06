@@ -286,6 +286,8 @@ def _notification_preferences(value: Any) -> dict[str, bool] | None:
         return {"service_status": True, "incidents": True, "maintenance": True}
     if not isinstance(value, dict) or set(value) - STATUS_NOTIFICATION_CATEGORIES:
         return None
+    if any(key in value and not isinstance(value[key], bool) for key in STATUS_NOTIFICATION_CATEGORIES):
+        return None
     preferences = {key: value.get(key, False) is True for key in STATUS_NOTIFICATION_CATEGORIES}
     return preferences if any(preferences.values()) else None
 
