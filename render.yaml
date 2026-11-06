@@ -203,7 +203,7 @@ projects:
             region: oregon
             plan: starter
             maxShutdownDelaySeconds: 120
-            dockerCommand: python pesaguard_backend_pipeline/reconciliation_job.py
+            dockerCommand: python scripts/run_status_monitored_worker.py --service-id reconciliation -- python pesaguard_backend_pipeline/reconciliation_job.py
             envVars:
               - fromGroup: pesaguard-staging-runtime
               - key: DATABASE_URL
@@ -244,7 +244,7 @@ projects:
             region: oregon
             plan: starter
             maxShutdownDelaySeconds: 120
-            dockerCommand: /bin/sh pesaguard_backend_pipeline/worker_entrypoint.sh
+            dockerCommand: python scripts/run_status_monitored_worker.py --service-id transaction-processing -- /bin/sh pesaguard_backend_pipeline/worker_entrypoint.sh
             envVars:
               - fromGroup: pesaguard-staging-runtime
               - key: DATABASE_URL
@@ -285,7 +285,7 @@ projects:
             region: oregon
             plan: starter
             maxShutdownDelaySeconds: 120
-            dockerCommand: python -m pesaguard_backend_pipeline.communications.worker
+            dockerCommand: python scripts/run_status_monitored_worker.py --service-id notification-delivery -- python -m pesaguard_backend_pipeline.communications.worker
             envVars:
               - fromGroup: pesaguard-staging-runtime
               - key: DATABASE_URL
@@ -326,7 +326,7 @@ projects:
             region: oregon
             plan: starter
             maxShutdownDelaySeconds: 120
-            dockerCommand: python pesaguard_backend_pipeline/workflow_scheduler.py
+            dockerCommand: python scripts/run_status_monitored_worker.py --service-id workflow-scheduler -- python pesaguard_backend_pipeline/workflow_scheduler.py
             envVars:
               - fromGroup: pesaguard-staging-runtime
               - key: DATABASE_URL
