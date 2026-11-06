@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from threading import Lock
 from time import monotonic
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 from flask import Blueprint, current_app, jsonify, request
 import requests
@@ -37,7 +38,7 @@ SITE_PROBES = (
 _SITE_CACHE_SECONDS = 30
 _site_cache_lock = Lock()
 _site_cache: dict[str, Any] = {"checked_at": 0.0, "services": []}
-_site_probe_pool = ThreadPoolExecutor(max_workers=len(SITE_PROBES), thread_name_prefix="status-site-probe")
+_site_probe_pool = ThreadPoolExecutor(max_workers=12, thread_name_prefix="status-site-probe")
 
 
 def _probe_site(service_id: str, name: str, url: str) -> dict[str, str]:
@@ -65,17 +66,33 @@ def _probe_site(service_id: str, name: str, url: str) -> dict[str, str]:
 
 
 def _site_services() -> list[dict[str, str]]:
+    probes = list(SITE_PROBES)
+    developer_api_url = os.getenv("PESAGUARD_STATUS_DEVELOPER_API_URL", "").strip()
+    if developer_api_url:
+        parsed = urlparse(developer_api_url)
+        if (
+            parsed.scheme == "https"
+            and parsed.hostname
+            and (parsed.hostname == "pesaguard.co.ke" or parsed.hostname.endswith(".pesaguard.co.ke"))
+            and not parsed.username
+            and not parsed.password
+            and not parsed.query
+            and not parsed.fragment
+        ):
+            probes.append(("developer-api", "Developer API readiness", developer_api_url))
+        else:
+            current_app.logger.warning("Ignoring invalid PESAGUARD_STATUS_DEVELOPER_API_URL; use an HTTPS PesaGuard host without credentials or query parameters.")
     now = monotonic()
     with _site_cache_lock:
         if now - _site_cache["checked_at"] < _SITE_CACHE_SECONDS:
             return list(_site_cache["services"])
     futures = [
         _site_probe_pool.submit(_probe_site, service_id, name, url)
-        for service_id, name, url in SITE_PROBES
+        for service_id, name, url in probes
     ]
     services = []
     deadline = monotonic() + 4
-    for (service_id, name, _), future in zip(SITE_PROBES, futures):
+    for (service_id, name, _), future in zip(probes, futures):
         try:
             services.append(future.result(timeout=max(0, deadline - monotonic())))
         except FutureTimeoutError:
@@ -161,20 +178,19 @@ def build_public_status_payload(health: dict[str, Any]) -> dict[str, Any]:
             "description": description,
         })
     services.extend(_site_services())
-    services.extend([
-        {
+    if not any(service.get("id") == "developer-api" for service in services):
+        services.append({
             "id": "developer-api",
             "name": "Developer API",
             "status": "unknown",
             "description": "The developer portal backend has no configured production readiness probe yet.",
-        },
-        {
+        })
+    services.append({
             "id": "transaction-ingestion",
             "name": "Transaction ingestion",
             "status": "unknown",
             "description": "A dedicated ingestion-worker readiness signal has not been configured.",
-        },
-    ])
+        })
     service_statuses = {service["status"] for service in services}
     if "outage" in service_statuses:
         overall = "outage"
