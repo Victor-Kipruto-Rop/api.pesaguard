@@ -1,0 +1,365 @@
+"""Public incident and maintenance APIs for PesaGuard Status.
+
+Public routes are read-only. Operator mutations require a dedicated,
+high-entropy PESAGUARD_STATUS_OPERATIONS_TOKEN and are never exposed to browsers.
+"""
+
+from __future__ import annotations
+
+import hmac
+import os
+import uuid
+from datetime import datetime, timezone
+from typing import Any, Callable
+
+from flask import Blueprint, jsonify, request
+
+from models import PublicStatusIncident, PublicStatusMaintenance
+
+INCIDENT_STATES = {"investigating", "identified", "monitoring", "resolved"}
+INCIDENT_SEVERITIES = {"minor", "major", "critical"}
+MAINTENANCE_STATES = {"scheduled", "in-progress", "completed", "cancelled"}
+ACTIVE_INCIDENT_STATES = {"investigating", "identified", "monitoring"}
+ACTIVE_MAINTENANCE_STATES = {"scheduled", "in-progress"}
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _parse_time(value: Any) -> datetime | None:
+    if not isinstance(value, str) or len(value) > 64:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(timezone.utc)
+
+
+def _iso(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _services(value: Any) -> list[str] | None:
+    if not isinstance(value, list) or not value or len(value) > 30:
+        return None
+    result = []
+    for item in value:
+        if not isinstance(item, str) or not item.strip() or len(item) > 96:
+            return None
+        normalized = item.strip()
+        if normalized not in result:
+            result.append(normalized)
+    return result
+
+
+def _timeline(status: str, message: str, timestamp: datetime | None = None) -> list[dict[str, str]]:
+    return [{"status": status, "description": message, "timestamp": _iso(timestamp or _now())}]
+
+
+def _incident_json(item: PublicStatusIncident) -> dict[str, Any]:
+    return {
+        "id": item.id,
+        "title": item.title,
+        "description": item.description,
+        "severity": item.severity,
+        "status": item.status,
+        "services": item.services or [],
+        "timeline": item.timeline or [],
+        "created": _iso(item.created_at),
+        "updated": _iso(item.updated_at),
+        "resolvedAt": _iso(item.resolved_at),
+        "source": item.source,
+    }
+
+
+def _maintenance_json(item: PublicStatusMaintenance) -> dict[str, Any]:
+    return {
+        "id": item.id,
+        "title": item.title,
+        "description": item.description,
+        "status": item.status,
+        "services": item.services or [],
+        "timeline": item.timeline or [],
+        "scheduledStart": _iso(item.scheduled_start),
+        "scheduledEnd": _iso(item.scheduled_end),
+        "expectedDuration": item.expected_duration,
+        "created": _iso(item.created_at),
+        "updated": _iso(item.updated_at),
+    }
+
+
+def attach_public_operations(payload: dict[str, Any], session_factory: Callable[[], Any]) -> dict[str, Any]:
+    """Attach verified public incident and maintenance state to the live status payload."""
+    now = _now()
+    session = session_factory()
+    try:
+        incidents = session.query(PublicStatusIncident).filter(
+            PublicStatusIncident.is_public.is_(True),
+            PublicStatusIncident.status.in_(ACTIVE_INCIDENT_STATES),
+        ).order_by(PublicStatusIncident.created_at.desc()).all()
+        maintenance = session.query(PublicStatusMaintenance).filter(
+            PublicStatusMaintenance.is_public.is_(True),
+            PublicStatusMaintenance.status.in_(ACTIVE_MAINTENANCE_STATES),
+            PublicStatusMaintenance.scheduled_end >= now,
+        ).order_by(PublicStatusMaintenance.scheduled_start.asc()).all()
+        active_incidents = [_incident_json(item) for item in incidents]
+        active_maintenance = [_maintenance_json(item) for item in maintenance]
+        maintenance_services = {
+            service_id
+            for item in maintenance
+            for service_id in (item.services or [])
+        }
+        for service in payload.get("services", []):
+            if service.get("id") in maintenance_services:
+                service["statusBeforeMaintenance"] = service.get("status", "unknown")
+                service["status"] = "maintenance"
+        payload["activeIncidents"] = active_incidents
+        payload["activeMaintenance"] = active_maintenance
+        payload["operationsVerified"] = True
+        return payload
+    finally:
+        session.close()
+
+
+def sync_monitor_incident(session: Any, payload: dict[str, Any]) -> None:
+    """Create/update/resolve one monitor-owned incident on real health transitions."""
+    overall = (payload.get("overall") or {}).get("status", "unknown")
+    if overall not in {"operational", "degraded", "outage"}:
+        return
+    services = payload.get("services") or []
+    affected = [
+        str(item.get("id"))
+        for item in services
+        if isinstance(item, dict) and item.get("status") in {"degraded", "outage"}
+    ]
+    fingerprint = str(payload.get("fingerprint") or "")
+    now = _now()
+    active = session.query(PublicStatusIncident).filter(
+        PublicStatusIncident.source == "monitor",
+        PublicStatusIncident.status.in_(ACTIVE_INCIDENT_STATES),
+    ).order_by(PublicStatusIncident.created_at.desc()).first()
+
+    if overall in {"degraded", "outage"}:
+        status = "investigating" if overall == "outage" else "identified"
+        title = "PesaGuard service disruption" if overall == "outage" else "PesaGuard service degradation"
+        description = (
+            "Automated monitoring detected one or more services reporting an outage."
+            if overall == "outage"
+            else "Automated monitoring detected degraded service health."
+        )
+        if active is None:
+            active = PublicStatusIncident(
+                id=uuid.uuid4().hex,
+                title=title,
+                description=description,
+                severity="critical" if overall == "outage" else "major",
+                status=status,
+                services=affected,
+                timeline=_timeline(status, description, now),
+                source="monitor",
+                fingerprint=fingerprint,
+                is_public=True,
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(active)
+        elif active.fingerprint != fingerprint or active.status != status or active.services != affected:
+            active.title = title
+            active.description = description
+            active.severity = "critical" if overall == "outage" else "major"
+            active.status = status
+            active.services = affected
+            active.fingerprint = fingerprint
+            active.updated_at = now
+            active.timeline = list(active.timeline or []) + _timeline(
+                status,
+                "Monitoring detected a change in the affected services or severity.",
+                now,
+            )
+    elif active is not None:
+        active.status = "resolved"
+        active.resolved_at = now
+        active.updated_at = now
+        active.timeline = list(active.timeline or []) + _timeline(
+            "resolved",
+            "Automated monitoring reports that all monitored services have recovered.",
+            now,
+        )
+
+
+def create_public_status_operations_blueprint(session_factory: Callable[[], Any]) -> Blueprint:
+    bp = Blueprint("public_status_operations", __name__)
+
+    def _authorized() -> bool:
+        expected = os.getenv("PESAGUARD_STATUS_OPERATIONS_TOKEN", "")
+        supplied = request.headers.get("Authorization", "")
+        return (
+            len(expected) >= 32
+            and supplied.startswith("Bearer ")
+            and hmac.compare_digest(supplied[7:].strip(), expected)
+        )
+
+    def _unauthorized():
+        return jsonify({"error": "unauthorized", "message": "Status operations credentials are required."}), 401
+
+    @bp.get("/public/status/incidents")
+    def public_incidents():
+        session = session_factory()
+        try:
+            records = session.query(PublicStatusIncident).filter(
+                PublicStatusIncident.is_public.is_(True)
+            ).order_by(PublicStatusIncident.created_at.desc()).limit(100).all()
+            return jsonify({
+                "verified": True,
+                "generatedAt": _iso(_now()),
+                "incidents": [_incident_json(item) for item in records],
+            })
+        finally:
+            session.close()
+
+    @bp.get("/public/status/maintenance")
+    def public_maintenance():
+        session = session_factory()
+        try:
+            records = session.query(PublicStatusMaintenance).filter(
+                PublicStatusMaintenance.is_public.is_(True)
+            ).order_by(PublicStatusMaintenance.scheduled_start.desc()).limit(100).all()
+            return jsonify({
+                "verified": True,
+                "generatedAt": _iso(_now()),
+                "maintenance": [_maintenance_json(item) for item in records],
+            })
+        finally:
+            session.close()
+
+    @bp.post("/internal/status/incidents")
+    def create_incident():
+        if not _authorized():
+            return _unauthorized()
+        body = request.get_json(silent=True) or {}
+        title, description = body.get("title"), body.get("description")
+        severity, status = body.get("severity", "major"), body.get("status", "investigating")
+        services = _services(body.get("services"))
+        if (not isinstance(title, str) or not title.strip() or len(title) > 180
+                or not isinstance(description, str) or not description.strip() or len(description) > 5000
+                or severity not in INCIDENT_SEVERITIES or status not in INCIDENT_STATES
+                or status == "resolved" or services is None):
+            return jsonify({"error": "invalid_incident", "message": "Provide a title, description, valid severity/status and affected service IDs."}), 400
+        now = _now()
+        record = PublicStatusIncident(
+            id=uuid.uuid4().hex, title=title.strip(), description=description.strip(),
+            severity=severity, status=status, services=services,
+            timeline=_timeline(status, body.get("update", description.strip()), now),
+            source="operator", is_public=body.get("isPublic", True) is True,
+            created_at=now, updated_at=now,
+        )
+        session = session_factory()
+        try:
+            session.add(record)
+            session.commit()
+            return jsonify({"incident": _incident_json(record)}), 201
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    @bp.post("/internal/status/incidents/<incident_id>/updates")
+    def update_incident(incident_id: str):
+        if not _authorized():
+            return _unauthorized()
+        body = request.get_json(silent=True) or {}
+        message = body.get("message")
+        status = body.get("status")
+        if not isinstance(message, str) or not message.strip() or len(message) > 5000:
+            return jsonify({"error": "invalid_update", "message": "An update message is required."}), 400
+        if status is not None and status not in INCIDENT_STATES:
+            return jsonify({"error": "invalid_status"}), 400
+        session = session_factory()
+        try:
+            record = session.get(PublicStatusIncident, incident_id)
+            if record is None:
+                return jsonify({"error": "incident_not_found"}), 404
+            if status:
+                record.status = status
+            record.updated_at = _now()
+            if record.status == "resolved":
+                record.resolved_at = record.updated_at
+            record.timeline = list(record.timeline or []) + _timeline(record.status, message.strip(), record.updated_at)
+            session.commit()
+            return jsonify({"incident": _incident_json(record)}), 200
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    @bp.post("/internal/status/maintenance")
+    def create_maintenance():
+        if not _authorized():
+            return _unauthorized()
+        body = request.get_json(silent=True) or {}
+        title, description = body.get("title"), body.get("description")
+        services = _services(body.get("services"))
+        start, end = _parse_time(body.get("scheduledStart")), _parse_time(body.get("scheduledEnd"))
+        status = body.get("status", "scheduled")
+        if (not isinstance(title, str) or not title.strip() or len(title) > 180
+                or not isinstance(description, str) or not description.strip() or len(description) > 5000
+                or services is None or start is None or end is None or end <= start
+                or status not in MAINTENANCE_STATES):
+            return jsonify({"error": "invalid_maintenance", "message": "Provide a title, description, affected service IDs and valid timezone-aware start/end times."}), 400
+        now = _now()
+        record = PublicStatusMaintenance(
+            id=uuid.uuid4().hex, title=title.strip(), description=description.strip(),
+            status=status, services=services, scheduled_start=start, scheduled_end=end,
+            expected_duration=body.get("expectedDuration") if isinstance(body.get("expectedDuration"), str) else None,
+            timeline=_timeline(status, body.get("update", description.strip()), now),
+            is_public=body.get("isPublic", True) is True, created_at=now, updated_at=now,
+        )
+        session = session_factory()
+        try:
+            session.add(record)
+            session.commit()
+            return jsonify({"maintenance": _maintenance_json(record)}), 201
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    @bp.post("/internal/status/maintenance/<maintenance_id>/updates")
+    def update_maintenance(maintenance_id: str):
+        if not _authorized():
+            return _unauthorized()
+        body = request.get_json(silent=True) or {}
+        message, status = body.get("message"), body.get("status")
+        if not isinstance(message, str) or not message.strip() or len(message) > 5000:
+            return jsonify({"error": "invalid_update", "message": "An update message is required."}), 400
+        if status is not None and status not in MAINTENANCE_STATES:
+            return jsonify({"error": "invalid_status"}), 400
+        session = session_factory()
+        try:
+            record = session.get(PublicStatusMaintenance, maintenance_id)
+            if record is None:
+                return jsonify({"error": "maintenance_not_found"}), 404
+            if status:
+                record.status = status
+            record.updated_at = _now()
+            record.timeline = list(record.timeline or []) + _timeline(record.status, message.strip(), record.updated_at)
+            session.commit()
+            return jsonify({"maintenance": _maintenance_json(record)}), 200
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    return bp
