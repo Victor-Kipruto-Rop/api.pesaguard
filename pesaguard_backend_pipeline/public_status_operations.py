@@ -26,21 +26,22 @@ MAINTENANCE_STATES = {"scheduled", "in-progress", "completed", "cancelled"}
 ACTIVE_INCIDENT_STATES = {"investigating", "identified", "monitoring"}
 ACTIVE_MAINTENANCE_STATES = {"scheduled", "in-progress"}
 PUBLIC_SERVICE_IDS = {
-    "api", "database", "kafka", "redis", "daraja", "api-edge",
-    "public-website", "dashboard-site", "developer-site", "documentation-site", "status-site",
-    "developer-api", "transaction-ingestion", "transaction-processing", "reconciliation",
-    "notification-delivery", "background-processing", "workflow-scheduler", "webhook-ingestion",
+    "core-api", "database", "kafka", "redis", "daraja", "api-performance",
+    "public-website", "tenant-dashboard", "developer-platform", "documentation", "status-site",
+    "developer-api", "authentication-access", "organization-onboarding", "risk-fraud", "reports-exports",
+    "transaction-ingestion", "transaction-processing", "reconciliation", "notifications-email",
+    "background-processing", "workflow-scheduler", "webhooks",
     "all",
 }
 
 
 HEARTBEAT_SERVICES = {
-    "transaction-processing": "Transaction processing worker",
-    "reconciliation": "Reconciliation worker",
-    "notification-delivery": "Notification delivery worker",
-    "background-processing": "Background processing workers",
-    "workflow-scheduler": "Workflow scheduler",
-    "webhook-ingestion": "Webhook ingestion workers",
+    "transaction-processing": "Transaction Processing",
+    "reconciliation": "Reconciliation Engine",
+    "notifications-email": "Notifications & Email Delivery",
+    "background-processing": "Background Processing",
+    "workflow-scheduler": "Workflow Scheduler",
+    "webhooks": "Webhook Ingestion",
 }
 HEARTBEAT_TTL_SECONDS = 120
 
@@ -314,9 +315,9 @@ def attach_public_operations(payload: dict[str, Any], session_factory: Callable[
             maintenance_services.update(developer_maintenance.get("services") or [])
         component_service_ids = {
             "API": "developer-api",
-            "DASHBOARD": "developer-site",
+            "DASHBOARD": "developer-platform",
             "AUTHENTICATION": "developer-api",
-            "WEBHOOKS": "webhook-ingestion",
+            "WEBHOOKS": "webhooks",
         }
         status_rank = {"unknown": 0, "operational": 1, "maintenance": 2, "degraded": 3, "outage": 4}
         for component, service_id in component_service_ids.items():
