@@ -692,6 +692,23 @@ class PublicStatusSubscription(Base):
     confirmed_at = Column(DateTime(timezone=True), nullable=True)
 
 
+class PublicStatusEmailWebhookEvent(Base):
+    """Deduplicated Resend delivery lifecycle events; stores no email body content."""
+
+    __tablename__ = "public_status_email_webhook_events"
+    __table_args__ = (
+        Index("ix_public_status_email_webhook_email", "provider_email_id"),
+        Index("ix_public_status_email_webhook_received", "received_at"),
+    )
+
+    provider_event_id = Column(String(128), primary_key=True)
+    event_type = Column(String(64), nullable=False)
+    provider_email_id = Column(String(128), nullable=True)
+    recipient_hash = Column(String(64), nullable=True)
+    occurred_at = Column(DateTime(timezone=True), nullable=True)
+    received_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+
+
 class PublicStatusSnapshot(Base):
     """Append-only health samples used for public uptime and incident evidence."""
 
