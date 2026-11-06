@@ -761,21 +761,21 @@ def create_public_status_blueprint(
                         for service in payload["services"]
                     )
                     html_incidents = "".join(
-                        f"<li><strong>{html.escape(str(item.get('title', 'Incident')))}</strong>: "
-                        f"{html.escape(str(item.get('status', 'unknown')))} "
-                        f"({html.escape(str(item.get('severity', 'unknown')))})</li>"
+                        f"<li><strong>{html_lib.escape(str(item.get('title', 'Incident')))}</strong>: "
+                        f"{html_lib.escape(str(item.get('status', 'unknown')))} "
+                        f"({html_lib.escape(str(item.get('severity', 'unknown')))})</li>"
                         for item in incidents
                     )
                     html_maintenance = "".join(
-                        f"<li><strong>{html.escape(str(item.get('title', 'Maintenance')))}</strong>: "
-                        f"{html.escape(str(item.get('status', 'unknown')))} "
-                        f"({html.escape(str(item.get('scheduledStart', '')))} to "
-                        f"{html.escape(str(item.get('scheduledEnd', '')))})</li>"
+                        f"<li><strong>{html_lib.escape(str(item.get('title', 'Maintenance')))}</strong>: "
+                        f"{html_lib.escape(str(item.get('status', 'unknown')))} "
+                        f"({html_lib.escape(str(item.get('scheduledStart', '')))} to "
+                        f"{html_lib.escape(str(item.get('scheduledEnd', '')))})</li>"
                         for item in maintenance
                     )
                     html = (
-                        f"<p>PesaGuard service status changed: <strong>{html.escape(str(payload['overall']['label']))}</strong></p>"
-                        f"<p>Updated: {html.escape(str(payload['lastUpdated']))}</p>"
+                        f"<p>PesaGuard service status changed: <strong>{html_lib.escape(str(payload['overall']['label']))}</strong></p>"
+                        f"<p>Updated: {html_lib.escape(str(payload['lastUpdated']))}</p>"
                         f"<h3>Service health</h3><ul>{html_services}</ul>"
                         + (f"<h3>Recent incident updates</h3><ul>{html_incidents}</ul>" if incidents else "")
                         + (f"<h3>Recent maintenance updates</h3><ul>{html_maintenance}</ul>" if maintenance else "")
