@@ -119,6 +119,34 @@ The central status API is the authoritative source for current health, persisted
 - `GET /public/status/incidents` returns the public incident timeline, including resolved incidents and public updates.
 - `GET /public/status/maintenance` returns public scheduled, in-progress, completed and cancelled maintenance windows.
 - `POST /public/status/subscriptions`, `/confirm`, and `/unsubscribe` implement double-opt-in status email subscriptions.
+- `GET/POST /public/status/subscriptions/preferences` reads and updates the three subscriber-selected categories using a signed, subscriber-specific management token.
+- `POST /webhooks/resend` verifies Resend/Svix signatures against the raw request body, rejects stale/replayed messages, records provider events and suppresses confirmed status subscriptions after a complaint, suppression or hard bounce.
+
+
+### Status email delivery and notification templates
+
+The status subscriber pipeline uses the shared `EmailService`. Set `PESAGUARD_EMAIL_PROVIDER=resend` to use Resend; SMTP remains available only when explicitly selected. Resend configuration is server-side only:
+
+- `RESEND_API_KEY`: private API key with email-send permissions.
+- `RESEND_FROM_EMAIL`: sender identity verified in Resend for `pesaguard.co.ke`.
+- `RESEND_REPLY_TO`: optional monitored support address.
+- `RESEND_WEBHOOK_SECRET`: the `whsec_...` signing secret for the webhook endpoint.
+- `PESAGUARD_EMAIL_PROVIDER=resend`.
+
+The status site never receives or stores provider credentials. Subscription is double opt-in; email addresses are normalized and hashed for lookup; only confirmed subscribers receive status updates. Each subscriber can independently enable service-state, incident and maintenance notifications. Preferences are read or changed with a signed link, and every message includes both a visible unsubscribe link and RFC 8058 one-click unsubscribe headers.
+
+The status email templates live in `pesaguard_backend_pipeline/status_email_templates.py` and use the same PesaGuard light email shell. Separate event templates cover:
+- subscription confirmation;
+- service status changes;
+- incident opened, updated and resolved;
+- maintenance scheduled, started, completed and cancelled;
+- notification preference and unsubscribe notices (available for future account lifecycle messaging).
+
+Every template contains a plain-text alternative, escaped user-controlled content, a concise preheader, and a status-page action link. Resend submissions use a stable idempotency key per subscriber and status fingerprint. Provider responses are not logged; only provider message IDs are stored.
+
+The configured webhook endpoint is `https://api.pesaguard.co.ke/webhooks/resend`. Register it in Resend with these events: `email.sent`, `email.delivered`, `email.delivery_delayed`, `email.bounced`, `email.complained`, `email.failed`, and `email.suppressed`. Copy its signing secret into `RESEND_WEBHOOK_SECRET`. The webhook checks the `svix-id`, `svix-timestamp`, and `svix-signature` headers using the raw request bytes, applies a five-minute replay window, and deduplicates event IDs. Complaints, provider suppression and hard bounces disable the affected status subscription; soft bounces are recorded without automatically suppressing it.
+
+The webhook deliberately does not treat a successful Resend API submission as proof of inbox delivery. Delivery, bounce and complaint events are the authoritative provider feedback. Monitor the Resend dashboard and application logs for delivery failures.
 
 ### Authenticated operator and service routes
 
@@ -158,12 +186,12 @@ The API also reports database, Redis, Kafka-compatible broker and Safaricom Dara
 
 ### Production prerequisites
 
-1. Configure SMTP host, port, sender, TLS and provider credentials as required. Keep the existing production `JWT_SECRET_KEY`; it signs status unsubscribe links.
+1. Set `PESAGUARD_EMAIL_PROVIDER=resend`, `RESEND_API_KEY`, `RESEND_FROM_EMAIL` (must be a verified sender), optional `RESEND_REPLY_TO`, and `RESEND_WEBHOOK_SECRET` on the production API service. Keep the existing production `JWT_SECRET_KEY`; it signs status unsubscribe and preference links. Never place Resend credentials on Cloudflare Pages.
 2. Generate and configure three independent random secrets (each at least 32 characters): `PESAGUARD_STATUS_MONITOR_TOKEN`, `PESAGUARD_STATUS_OPERATIONS_TOKEN`, and `PESAGUARD_STATUS_HEARTBEAT_TOKEN`. Configure the monitor token on the API and workflow-scheduler worker, and the heartbeat token on the API and monitored workers. Configure the operations token on the API service and copy it into the trusted Operations CLI secret store; do not share it with worker containers. Never commit or log these values.
 3. Set `PESAGUARD_STATUS_MONITOR_INTERVAL_SECONDS=60` on the workflow-scheduler worker.
 4. Set `PESAGUARD_STATUS_DEVELOPER_API_BASE_URL` only after confirming the Spring Boot backend's HTTPS origin and reverse-proxy routes. Leave it unset rather than guessing the production backend hostname. Set `PESAGUARD_STATUS_DEVELOPER_API_URL` only if its readiness route differs from `/health/ready`.
 5. Set `PESAGUARD_CORS_ALLOWED_ORIGINS` to include `https://api.pesaguard.co.ke`, `https://pesaguard.co.ke`, `https://app.pesaguard.co.ke`, `https://developers.pesaguard.co.ke`, `https://docs.pesaguard.co.ke`, and `https://status.pesaguard.co.ke`. An explicit value replaces defaults, so preserve any other origins used by connected clients.
-6. Back up production PostgreSQL, then run `python -m alembic upgrade head` from the backend checkout before deploying. This includes the public status history, incident/maintenance and worker heartbeat migrations. Do not apply migrations to production until the backup and change window are approved.
+6. Back up production PostgreSQL, then run `python -m alembic upgrade head` from the backend checkout before deploying. This includes public status history, incident/maintenance, worker heartbeat, subscription preferences and Resend webhook event migrations. Do not apply migrations to production until the backup and change window are approved.
 7. Update the production worker start commands to use the same monitored wrapper as staging, with their matching service IDs. Keep the API web service's own `/livez` health check.
 8. Configure the Cloudflare Pages project `status-pesaguard`, bind `status.pesaguard.co.ke`, and verify DNS, TLS, CORS and API route availability before the status-site cutover.
 
