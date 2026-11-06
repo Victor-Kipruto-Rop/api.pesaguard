@@ -711,3 +711,22 @@ def test_status_event_detection_returns_all_changed_categories():
         "service_status_change", "incident_opened", "maintenance_scheduled",
     }
 
+
+
+def test_developer_api_probe_uses_only_a_configured_pesaguard_or_render_origin(monkeypatch):
+    monkeypatch.setenv("PESAGUARD_STATUS_DEVELOPER_API_BASE_URL", "https://developers.pesaguard.co.ke")
+    monkeypatch.delenv("PESAGUARD_STATUS_DEVELOPER_API_URL", raising=False)
+    monkeypatch.setitem(public_status._site_cache, "checked_at", 0.0)
+    monkeypatch.setitem(public_status._site_cache, "services", [])
+    observed = []
+
+    def fake_probe(service_id, name, url):
+        observed.append((service_id, url))
+        return {"id": service_id, "name": name, "status": "operational"}
+
+    monkeypatch.setattr(public_status, "_probe_site", fake_probe)
+    services = public_status._site_services()
+    assert any(item["id"] == "developer-api" for item in services)
+    assert ("developer-api", "https://developers.pesaguard.co.ke/health/ready") in observed
+
+
