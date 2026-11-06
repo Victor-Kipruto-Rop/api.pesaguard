@@ -730,3 +730,29 @@ def test_developer_api_probe_uses_only_a_configured_pesaguard_or_render_origin(m
     assert ("developer-api", "https://developers.pesaguard.co.ke/health/ready") in observed
 
 
+
+
+def test_status_event_detection_notifies_new_timeline_updates_without_state_change():
+    previous = {
+        "overall": "operational", "services": {"api": "operational"},
+        "incidents": {"incident-1": "investigating"},
+        "incident_updates": {"incident-1": "2026-11-06T10:00:00Z"},
+        "maintenance": {"maintenance-1": "scheduled"},
+        "maintenance_updates": {"maintenance-1": "2026-11-06T10:00:00Z"},
+    }
+    current = {
+        "overall": "operational", "services": {"api": "operational"},
+        "incidents": {"incident-1": "investigating"},
+        "incident_updates": {"incident-1": "2026-11-06T10:05:00Z"},
+        "maintenance": {"maintenance-1": "scheduled"},
+        "maintenance_updates": {"maintenance-1": "2026-11-06T10:06:00Z"},
+    }
+    payload = {
+        "recentIncidents": [{"id": "incident-1", "status": "investigating", "updated": "2026-11-06T10:05:00Z"}],
+        "recentMaintenance": [{"id": "maintenance-1", "status": "scheduled", "updated": "2026-11-06T10:06:00Z"}],
+    }
+    events = public_status._status_events(previous, current, payload)
+    assert {(event, category) for event, category, _ in events} == {
+        ("incident_update", "incidents"), ("maintenance_update", "maintenance"),
+    }
+
