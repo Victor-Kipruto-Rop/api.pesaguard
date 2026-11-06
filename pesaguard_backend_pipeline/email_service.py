@@ -72,7 +72,7 @@ class EmailService:
             raise ValueError("SMTP_PORT must be between 1 and 65535")
         if self.use_ssl and self.use_tls:
             raise ValueError("Select either SMTP_USE_SSL or SMTP_USE_TLS, not both")
-        self.from_email = from_email if from_email is not None else (self.resend_from_email or env_value("SMTP_FROM_EMAIL", "EMAIL_FROM"))
+        self.from_email = from_email if from_email is not None else (self.resend_from_email if self.email_provider == "resend" else env_value("SMTP_FROM_EMAIL", "EMAIL_FROM"))
         self.from_name = from_name if from_name is not None else env_value("SMTP_FROM_NAME", default="PesaGuard")
         self.username = username if username is not None else env_value("SMTP_USERNAME", "EMAIL_USERNAME")
         self.password = password if password is not None else env_value("SMTP_PASSWORD", "EMAIL_PASSWORD")
@@ -250,7 +250,7 @@ class EmailService:
     def configuration_error(self) -> Optional[str]:
         """Validate delivery configuration without opening a connection."""
         if self.email_provider == "resend":
-            if not self.resend_api_key or not self.from_email.strip():
+            if not self.resend_api_key or not self.resend_from_email.strip():
                 return "Resend configuration missing: RESEND_API_KEY and RESEND_FROM_EMAIL are required"
             return None
         if self.email_provider != "smtp":
