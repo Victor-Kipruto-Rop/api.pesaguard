@@ -20,7 +20,7 @@ import requests
 from sqlalchemy.exc import IntegrityError
 
 from email_service import EmailService
-from models import PublicStatusSubscription
+from models import PublicStatusSnapshot, PublicStatusSubscription
 
 STATUS_SITE_URL = "https://status.pesaguard.co.ke/"
 EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -215,6 +215,221 @@ def _fingerprint(payload: dict[str, Any]) -> str:
     }
     serialized = json.dumps(stable, sort_keys=True, separators=(",", ":"))
     return _digest(serialized)
+
+
+
+HISTORY_RANGES = {
+    "24h": timedelta(hours=24),
+    "7d": timedelta(days=7),
+    "30d": timedelta(days=30),
+    "90d": timedelta(days=90),
+}
+MAX_SAMPLE_GAP = timedelta(minutes=10)
+MIN_PERIOD_COVERAGE = 0.80
+MIN_DAILY_COVERAGE = 0.50
+TRACKED_STATUSES = {"operational", "degraded", "outage"}
+
+
+def _as_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _sample_status(record: PublicStatusSnapshot, service_id: str | None = None) -> str:
+    if not service_id:
+        return str(record.overall_status or "unknown").lower()
+    for service in record.services or []:
+        if isinstance(service, dict) and str(service.get("id") or "") == service_id:
+            return str(service.get("status") or "unknown").lower()
+    return "unknown"
+
+
+def _sample_intervals(
+    records: list[PublicStatusSnapshot],
+    now: datetime,
+    cutoff: datetime,
+    service_id: str | None = None,
+) -> list[tuple[datetime, datetime, str]]:
+    ordered = sorted(records, key=lambda item: _as_utc(item.checked_at))
+    intervals = []
+    for index, record in enumerate(ordered):
+        start = _as_utc(record.checked_at)
+        next_start = _as_utc(ordered[index + 1].checked_at) if index + 1 < len(ordered) else now
+        end = min(next_start, start + MAX_SAMPLE_GAP, now)
+        start = max(start, cutoff)
+        status = _sample_status(record, service_id)
+        if end > start and status in TRACKED_STATUSES:
+            intervals.append((start, end, status))
+    return intervals
+
+
+def _percentage(intervals: list[tuple[datetime, datetime, str]], minimum_coverage: float) -> str | None:
+    measured = sum((end - start).total_seconds() for start, end, _ in intervals)
+    if measured <= 0:
+        return None
+    available = sum(
+        (end - start).total_seconds()
+        for start, end, status in intervals
+        if status in {"operational", "degraded"}
+    )
+    # Do not publish a percentage from a sparse sample set.
+    # Coverage is checked by the caller against the requested window.
+    return f"{(available / measured) * 100:.2f}%"
+
+
+def _period_percentage(
+    records: list[PublicStatusSnapshot],
+    now: datetime,
+    duration: timedelta,
+    service_id: str | None = None,
+) -> str | None:
+    cutoff = now - duration
+    intervals = _sample_intervals(records, now, cutoff, service_id)
+    measured = sum((end - start).total_seconds() for start, end, _ in intervals)
+    if measured < duration.total_seconds() * MIN_PERIOD_COVERAGE:
+        return None
+    return _percentage(intervals, MIN_PERIOD_COVERAGE)
+
+
+def _daily_history(
+    records: list[PublicStatusSnapshot],
+    now: datetime,
+    service_id: str | None = None,
+    service_name: str | None = None,
+) -> list[dict[str, Any]]:
+    cutoff = now - HISTORY_RANGES["90d"]
+    buckets: dict[str, dict[str, Any]] = {}
+    for start, end, status in _sample_intervals(records, now, cutoff, service_id):
+        day = start.date().isoformat()
+        bucket = buckets.setdefault(day, {"seconds": 0.0, "available": 0.0, "statuses": {}})
+        seconds = (end - start).total_seconds()
+        bucket["seconds"] += seconds
+        bucket["statuses"][status] = bucket["statuses"].get(status, 0.0) + seconds
+        if status in {"operational", "degraded"}:
+            bucket["available"] += seconds
+
+    rows = []
+    for day, bucket in sorted(buckets.items()):
+        seconds = bucket["seconds"]
+        # A day with sparse checks is visible as a status marker, not a fabricated percentage.
+        status = next(
+            (candidate for candidate in ("outage", "degraded", "operational") if bucket["statuses"].get(candidate, 0) > 0),
+            "unknown",
+        )
+        row: dict[str, Any] = {
+            "date": day,
+            "status": status,
+            "uptime": f"{(bucket['available'] / seconds) * 100:.2f}%" if seconds >= 86400 * MIN_DAILY_COVERAGE else None,
+        }
+        if service_id:
+            row["serviceId"] = service_id
+            row["service"] = service_name or service_id
+        rows.append(row)
+    return rows
+
+
+def _format_duration(seconds: float) -> str:
+    minutes = max(1, int(seconds // 60))
+    if minutes < 60:
+        return f"{minutes}m"
+    hours, remainder = divmod(minutes, 60)
+    return f"{hours}h {remainder}m" if remainder else f"{hours}h"
+
+
+def _recent_downtime(records: list[PublicStatusSnapshot], now: datetime) -> list[dict[str, str]]:
+    if not records:
+        return []
+    latest_services = records[-1].services or []
+    targets: list[tuple[str | None, str]] = [(None, "PesaGuard overall")]
+    targets.extend(
+        (str(item.get("id")), str(item.get("name") or item.get("id")))
+        for item in latest_services
+        if isinstance(item, dict) and item.get("id")
+    )
+    events = []
+    for service_id, service_name in targets:
+        active: dict[str, Any] | None = None
+        intervals = _sample_intervals(records, now, now - HISTORY_RANGES["90d"], service_id)
+        for start, end, status in intervals:
+            if status == "outage":
+                if active and start - active["end"] <= MAX_SAMPLE_GAP:
+                    active["end"] = end
+                else:
+                    if active:
+                        events.append(active)
+                    active = {"service": service_name, "start": start, "end": end}
+            elif active:
+                events.append(active)
+                active = None
+        if active:
+            events.append(active)
+    events.sort(key=lambda item: item["start"], reverse=True)
+    return [{
+        "service": item["service"],
+        "date": item["start"].isoformat().replace("+00:00", "Z"),
+        "duration": _format_duration((item["end"] - item["start"]).total_seconds()),
+        "description": "A monitored outage was observed. Only intervals between checks no more than ten minutes apart are counted.",
+    } for item in events[:10]]
+
+
+def build_public_status_history(session_factory: Callable[[], Any]) -> dict[str, Any]:
+    """Return time-weighted uptime only where monitoring coverage is sufficient."""
+    now = datetime.now(timezone.utc)
+    session = session_factory()
+    try:
+        records = session.query(PublicStatusSnapshot).filter(
+            PublicStatusSnapshot.checked_at >= now - HISTORY_RANGES["90d"] - MAX_SAMPLE_GAP
+        ).order_by(PublicStatusSnapshot.checked_at.asc()).all()
+    finally:
+        session.close()
+
+    periods = {
+        name: _period_percentage(records, now, duration)
+        for name, duration in HISTORY_RANGES.items()
+    }
+    latest = records[-1] if records else None
+    latest_services = latest.services if latest and isinstance(latest.services, list) else []
+    services = []
+    for service in latest_services:
+        if not isinstance(service, dict) or not service.get("id"):
+            continue
+        service_id = str(service["id"])
+        service_name = str(service.get("name") or service_id)
+        service_periods = {
+            name: _period_percentage(records, now, duration, service_id)
+            for name, duration in HISTORY_RANGES.items()
+        }
+        services.append({
+            "id": service_id,
+            "name": service_name,
+            "status": str(service.get("status") or "unknown"),
+            "uptime": service_periods["90d"],
+            "periods": service_periods,
+        })
+
+    history = _daily_history(records, now)
+    for service in services:
+        history.extend(_daily_history(records, now, service["id"], service["name"]))
+    history.sort(key=lambda item: (item["date"], item.get("serviceId", "")))
+
+    return {
+        "version": "1.0.0",
+        "generatedAt": now.isoformat().replace("+00:00", "Z"),
+        "lastUpdated": _as_utc(latest.checked_at).isoformat().replace("+00:00", "Z") if latest else None,
+        "dataSource": "PesaGuard API public status monitor",
+        "verified": bool(records),
+        "note": (
+            "Uptime is calculated from five-minute monitoring samples. Gaps longer than ten minutes and "
+            "unknown or maintenance intervals are excluded. Period percentages are published only after "
+            "at least 80% of the requested period has measured coverage; daily percentages require 50% coverage."
+        ),
+        "overall": periods["90d"],
+        "periods": periods,
+        "services": services,
+        "history": history,
+        "recentDowntime": _recent_downtime(records, now),
+    }
 
 
 def create_public_status_blueprint(
