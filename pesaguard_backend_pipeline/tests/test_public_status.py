@@ -454,10 +454,11 @@ def test_incident_and_maintenance_changes_notify_confirmed_status_subscribers(pu
     assert "cancelled" in deliveries[-1]["text"]
 
 
-def test_maintenance_window_auto_completes_after_scheduled_end(public_status_client, monkeypatch):
+def test_maintenance_reads_are_side_effect_free_and_monitor_persists_lifecycle(public_status_client, monkeypatch):
     client, _, _, session_factory = public_status_client
     monkeypatch.setenv("PESAGUARD_STATUS_OPERATIONS_TOKEN", "status-operations-secret-that-is-long-enough")
     headers = {"Authorization": "Bearer status-operations-secret-that-is-long-enough"}
+    monitor_headers = {"Authorization": "Bearer monitor-token-that-is-long-enough"}
     response = client.post("/internal/status/maintenance", headers=headers, json={
         "title": "Past database maintenance",
         "description": "This window is already over.",
@@ -468,14 +469,28 @@ def test_maintenance_window_auto_completes_after_scheduled_end(public_status_cli
     assert response.status_code == 201
     maintenance_id = response.get_json()["maintenance"]["id"]
 
+    # Public GETs derive the correct current state but must never write records.
     response = client.get("/public/status/maintenance")
     assert response.status_code == 200
     item = next(value for value in response.get_json()["maintenance"] if value["id"] == maintenance_id)
     assert item["status"] == "completed"
+    status = client.get("/public/status").get_json()
+    status_item = next(value for value in status["recentMaintenance"] if value["id"] == maintenance_id)
+    assert status_item["status"] == "completed"
+    with session_factory() as session:
+        record = session.get(PublicStatusMaintenance, maintenance_id)
+        assert record.status == "scheduled"
+        assert record.timeline[-1]["status"] == "scheduled"
+        assert not any(entry.get("action") == "maintenance.auto_transition" for entry in record.audit_log or [])
+
+    # The authenticated monitor owns durable lifecycle transitions and audit history.
+    monitored = client.post("/public/status/monitor", headers=monitor_headers)
+    assert monitored.status_code == 200
     with session_factory() as session:
         record = session.get(PublicStatusMaintenance, maintenance_id)
         assert record.status == "completed"
         assert record.timeline[-1]["status"] == "completed"
+        assert record.audit_log[-1]["action"] == "maintenance.auto_transition"
 
 
 
