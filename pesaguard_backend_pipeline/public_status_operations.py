@@ -121,7 +121,6 @@ def _maintenance_json(item: PublicStatusMaintenance) -> dict[str, Any]:
         "id": item.id,
         "title": item.title,
         "description": item.description,
-        "severity": None,
         "status": _effective_maintenance_status(item),
         "services": item.services or [],
         "timeline": item.timeline or [],
