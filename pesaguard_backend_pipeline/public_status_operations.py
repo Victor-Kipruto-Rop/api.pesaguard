@@ -105,12 +105,24 @@ def _incident_json(item: PublicStatusIncident) -> dict[str, Any]:
     }
 
 
+def _effective_maintenance_status(item: PublicStatusMaintenance, now: datetime | None = None) -> str:
+    """Derive the time-based public state without mutating a database record."""
+    now = now or _now()
+    if item.status in {"scheduled", "in-progress"}:
+        if item.scheduled_end <= now:
+            return "completed"
+        if item.scheduled_start <= now:
+            return "in-progress"
+    return item.status
+
+
 def _maintenance_json(item: PublicStatusMaintenance) -> dict[str, Any]:
     return {
         "id": item.id,
         "title": item.title,
         "description": item.description,
-        "status": item.status,
+        "severity": None,
+        "status": _effective_maintenance_status(item),
         "services": item.services or [],
         "timeline": item.timeline or [],
         "scheduledStart": _iso(item.scheduled_start),
@@ -244,8 +256,13 @@ def _developer_platform_operations() -> dict[str, Any]:
     return result
 
 
-def attach_public_operations(payload: dict[str, Any], session_factory: Callable[[], Any]) -> dict[str, Any]:
-    """Attach verified public incident and maintenance state to the live status payload."""
+def attach_public_operations(
+    payload: dict[str, Any],
+    session_factory: Callable[[], Any],
+    *,
+    advance_maintenance: bool = False,
+) -> dict[str, Any]:
+    """Attach public operations data; only the authenticated monitor may persist time transitions."""
     now = _now()
     session = session_factory()
     try:
@@ -255,31 +272,27 @@ def attach_public_operations(payload: dict[str, Any], session_factory: Callable[
         maintenance = session.query(PublicStatusMaintenance).filter(
             PublicStatusMaintenance.is_public.is_(True),
         ).order_by(PublicStatusMaintenance.updated_at.desc()).limit(100).all()
-        maintenance_changed = False
-        for item in maintenance:
-            next_status = item.status
-            if item.status in {"scheduled", "in-progress"}:
-                if item.scheduled_end <= now:
-                    next_status = "completed"
-                elif item.scheduled_start <= now:
-                    next_status = "in-progress"
-            if next_status != item.status:
-                item.status = next_status
-                item.updated_at = now
-                item.timeline = list(item.timeline or []) + _timeline(
-                    next_status,
-                    "Maintenance window automatically transitioned based on its scheduled start and end times.",
-                    now,
-                )
-                item.audit_log = list(item.audit_log or []) + [{
-                    "action": "maintenance.auto_transition",
-                    "actor": "status-monitor",
-                    "reason": "Maintenance lifecycle advanced from the configured schedule.",
-                    "timestamp": _iso(now),
-                }]
-                maintenance_changed = True
-        if maintenance_changed:
-            session.commit()
+        if advance_maintenance:
+            maintenance_changed = False
+            for item in maintenance:
+                next_status = _effective_maintenance_status(item, now)
+                if next_status != item.status:
+                    item.status = next_status
+                    item.updated_at = now
+                    item.timeline = list(item.timeline or []) + _timeline(
+                        next_status,
+                        "Maintenance window automatically transitioned based on its scheduled start and end times.",
+                        now,
+                    )
+                    item.audit_log = list(item.audit_log or []) + [{
+                        "action": "maintenance.auto_transition",
+                        "actor": "status-monitor",
+                        "reason": "Maintenance lifecycle advanced from the configured schedule.",
+                        "timestamp": _iso(now),
+                    }]
+                    maintenance_changed = True
+            if maintenance_changed:
+                session.commit()
         developer = _developer_platform_operations()
         developer_incidents = developer.get("incidents") or []
         developer_maintenance = developer.get("maintenance")
@@ -567,32 +580,6 @@ def create_public_status_operations_blueprint(session_factory: Callable[[], Any]
             records = session.query(PublicStatusMaintenance).filter(
                 PublicStatusMaintenance.is_public.is_(True)
             ).order_by(PublicStatusMaintenance.scheduled_start.desc()).limit(100).all()
-            now = _now()
-            changed = False
-            for record in records:
-                next_status = record.status
-                if record.status in {"scheduled", "in-progress"}:
-                    if record.scheduled_end <= now:
-                        next_status = "completed"
-                    elif record.scheduled_start <= now:
-                        next_status = "in-progress"
-                if next_status != record.status:
-                    record.status = next_status
-                    record.updated_at = now
-                    record.timeline = list(record.timeline or []) + _timeline(
-                        next_status,
-                        "Maintenance window automatically transitioned based on its scheduled start and end times.",
-                        now,
-                    )
-                    record.audit_log = list(record.audit_log or []) + [{
-                        "action": "maintenance.auto_transition",
-                        "actor": "status-monitor",
-                        "reason": "Maintenance lifecycle advanced from the configured schedule.",
-                        "timestamp": _iso(now),
-                    }]
-                    changed = True
-            if changed:
-                session.commit()
             developer = _developer_platform_operations()
             maintenance = [_maintenance_json(item) for item in records]
             if developer.get("maintenance"):
