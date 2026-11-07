@@ -986,7 +986,7 @@ def create_public_status_blueprint(
             payload = build_public_status_payload(health_payload_provider())
             from public_status_operations import attach_public_operations, attach_service_heartbeats, sync_monitor_incident
             payload = attach_service_heartbeats(payload, session_factory)
-            payload = attach_public_operations(payload, session_factory)
+            payload = attach_public_operations(payload, session_factory, advance_maintenance=True)
             incident_session = session_factory()
             try:
                 sync_monitor_incident(incident_session, payload)
