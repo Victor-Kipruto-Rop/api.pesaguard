@@ -10,6 +10,8 @@ PesaGuard has two different OpenAPI artifacts; they must not be confused:
 
 The repository's current README states that M-Pesa/Daraja is the active payment scope. Airtel Money and bank integration documents are design references unless a working adapter, tests, configuration, and deployment evidence demonstrate otherwise.
 
+The public `POST /api/v1/transactions` request contract accepts only the canonical provider value `mpesa`. Non-M-Pesa connector classes and schema files retained in the repository are not supported public payment-provider integrations.
+
 ## Interactive API documentation
 
 The canonical FastAPI control plane exposes:
