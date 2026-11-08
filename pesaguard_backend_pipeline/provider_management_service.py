@@ -111,7 +111,7 @@ class ProviderManagementService:
             "updated_at": provider.updated_at.isoformat() if provider.updated_at else None,
         }
 
-    def register(self, tenant_id: str, name: str, provider_type: str = "payment", **configuration: Any) -> Dict[str, Any]:
+    def register(self, tenant_id: str, name: str, provider_type: str = "mpesa", **configuration: Any) -> Dict[str, Any]:
         if not str(tenant_id or "").strip():
             raise ValueError("Tenant ID is required")
         if not str(name or "").strip():
