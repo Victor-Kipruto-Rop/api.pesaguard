@@ -6,6 +6,10 @@ Real-time M-Pesa reconciliation and anomaly detection for SACCOs, e-commerce ope
 
 The repository contains the production application, migrations, Docker deployment, readiness checks, backup tooling, and CI/CD workflows. It must still pass the staging deployment gate before live payment traffic is enabled.
 
+## Supported payment-provider scope
+
+Safaricom Daraja M-Pesa is the only payment-provider integration currently supported by the public API. The tenant-scoped `POST /api/v1/transactions` endpoint accepts only `provider: "mpesa"`, and Daraja C2B callbacks are received at `/webhook/mpesa/confirmation`. Other connector classes and schema drafts retained in the repository are not supported public payment rails and must not be configured or represented as live integrations.
+
 ## Technology stack
 
 - Python 3.12
