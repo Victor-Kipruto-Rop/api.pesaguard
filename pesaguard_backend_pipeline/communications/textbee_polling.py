@@ -104,11 +104,13 @@ def sweep_textbee_message_history(session: Session, *, now: datetime | None = No
                         "Textbee history page %s returned HTTP %s for device %s",
                         page, response.status_code, device.id,
                     )
+                    sweep_complete = False
                     break
                 try:
                     body = response.json()
                 except ValueError:
                     logger.warning("Textbee history page %s returned invalid JSON", page)
+                    sweep_complete = False
                     break
 
             messages = body.get("data", []) if isinstance(body, dict) else []
