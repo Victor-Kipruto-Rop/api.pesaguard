@@ -19,6 +19,7 @@ def upgrade() -> None:
         sa.Column("sim_subscription_id", sa.Integer()),
         sa.Column("enabled", sa.Integer(), nullable=False, server_default="1"),
         sa.Column("is_default", sa.Integer(), nullable=False, server_default="0"),
+        sa.Column("last_history_sweep_at", sa.DateTime(timezone=True)),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
         sa.UniqueConstraint("provider", "provider_device_id", name="uq_communication_sms_device_provider_id"),
