@@ -247,8 +247,19 @@ def create_textbee_blueprint(session_factory, require_auth_fn, current_user_fn):
                 body = payload.get("message")
                 sms_id = payload.get("smsId")
                 if not isinstance(sender_raw, str) or not isinstance(body, str) or not body.strip():
-                    raise ValueError("incoming SMS sender and message are required")
-                sender = _normalize_phone(sender_raw)
+                    event.status = "unroutable"
+                    event.processing_status = "unprocessed"
+                    event.last_error = "Incoming SMS sender or message is missing"
+                    session.commit()
+                    return jsonify({"status": "pending_review"}), 202
+                try:
+                    sender = _normalize_phone(sender_raw)
+                except ValueError as exc:
+                    event.status = "unroutable"
+                    event.processing_status = "unprocessed"
+                    event.last_error = str(exc)
+                    session.commit()
+                    return jsonify({"status": "pending_review"}), 202
                 conversation = session.query(CommunicationConversation).filter_by(
                     tenant_id=device.tenant_id, device_id=device.id, contact_phone=sender
                 ).one_or_none()
