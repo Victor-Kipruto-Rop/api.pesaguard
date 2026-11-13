@@ -195,6 +195,16 @@ projects:
                 sync: false
               - key: RESEND_WEBHOOK_SECRET
                 sync: false
+              - key: PESAGUARD_SMS_PROVIDER
+                sync: false
+              - key: TEXTBEE_BASE_URL
+                value: https://api.textbee.dev/api/v1
+              - key: TEXTBEE_API_KEY
+                sync: false
+              - key: TEXTBEE_WEBHOOK_SECRET
+                sync: false
+              - key: TEXTBEE_DEVICE_ID
+                sync: false
               - key: DARAJA_BASE_URL
                 value: https://sandbox.safaricom.co.ke
               - key: DARAJA_CONSUMER_KEY
@@ -328,6 +338,14 @@ projects:
                   type: web
                   name: pesaguard-staging-api
                   envVarKey: PESAGUARD_API_URL
+              - key: PESAGUARD_SMS_PROVIDER
+                sync: false
+              - key: TEXTBEE_BASE_URL
+                value: https://api.textbee.dev/api/v1
+              - key: TEXTBEE_API_KEY
+                sync: false
+              - key: TEXTBEE_DEVICE_ID
+                sync: false
               - key: OTEL_SERVICE_NAME
                 value: pesaguard-communications-worker
 
