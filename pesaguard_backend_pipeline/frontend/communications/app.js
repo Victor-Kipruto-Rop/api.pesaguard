@@ -63,6 +63,10 @@ const els = {
   registerDeviceStatus: document.getElementById("register-device-status"),
 };
 
+if (!els.apiBase.value && window.location.origin) {
+  els.apiBase.value = window.location.origin;
+}
+
 function isSecureApi(url) {
   let parsed;
   try {
