@@ -41,7 +41,7 @@ For business-event notifications, keep using the existing `NotificationPolicyEng
 
 This integration does not introduce a per-transaction SMS fan-out or a new scheduled digest service. Daily/weekly digests should be generated from aggregate reporting data, not by sending individual transaction records.
 
-The communications worker also runs a daily Textbee message-history sweep (seven-day lookback by default, configurable up to 30 days). It deduplicates by Textbee message ID, so messages recovered by polling are not reprocessed if their webhook later arrives.
+The communications worker also runs a daily Textbee message-history sweep (seven-day lookback by default, configurable up to 30 days). It uses cursor pagination to avoid page drift while new messages arrive and deduplicates by Textbee message ID, so messages recovered by polling are not reprocessed if their webhook later arrives.
 
 ## PesaGuard communications console
 
