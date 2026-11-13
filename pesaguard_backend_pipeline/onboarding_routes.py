@@ -271,6 +271,7 @@ def create_onboarding_blueprint(session_factory: Callable[[], Any]):
             if not isinstance(merged.get("organization_name"), str) or not isinstance(merged.get("organization_type"), str):
                 return jsonify({"error": "invalid_organization_profile"}), 422
             persisted = _persisted_data(merged)
+            state["data"] = merged
             state["state"]["data"] = persisted
             state["state"]["current_step"] = step
             state["state"]["updated_at"] = _now()
