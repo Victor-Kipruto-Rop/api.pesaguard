@@ -237,7 +237,8 @@ def _publish_transition(notification: CommunicationNotification, provider: str, 
         logger.debug("status event publication skipped", exc_info=True)
 
 
-def consume_notification_events(session_factory: Callable[[], Session], *, provider_factory: Callable[[], Any] = build_africas_talking_provider) -> None:
+def consume_notification_events(session_factory: Callable[[], Session], *, provider_factory: Callable[[], Any] | None = None) -> None:
+    provider_factory = provider_factory or build_sms_provider
     """Consume notification Kafka events when kafka-python-ng is installed."""
     from kafka import KafkaConsumer
 
@@ -313,7 +314,7 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
             session.close()
 
 
-def run_worker(session_factory: Callable[[], Session], *, provider_factory: Callable[[], Any] = build_africas_talking_provider) -> None:
+def run_worker(session_factory: Callable[[], Session], *, provider_factory: Callable[[], Any] | None = None) -> None:
     """Run the durable outbox loop; Kafka ingestion is enabled separately by configuration."""
     from .governor import RateGovernor, default_provider_rate_per_minute
 
