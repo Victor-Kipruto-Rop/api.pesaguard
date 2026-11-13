@@ -324,8 +324,17 @@ def create_textbee_blueprint(session_factory, require_auth_fn, current_user_fn):
             return jsonify({"error": "provider_device_id_and_inbox_number_required"}), 400
         try:
             inbox_number = _normalize_phone(inbox_number)
-        except ValueError as exc:
+            sim_id = payload.get("sim_subscription_id")
+            if sim_id is not None:
+                sim_id = int(sim_id)
+                if sim_id < 0:
+                    raise ValueError("sim_subscription_id must be non-negative")
+        except (ValueError, TypeError) as exc:
             return jsonify({"error": str(exc)}), 400
+        requested_default = payload.get("is_default")
+        if requested_default is not None and not isinstance(requested_default, bool):
+            return jsonify({"error": "is_default_must_be_boolean"}), 400
+
         session = session_factory()
         try:
             existing = session.query(CommunicationSmsDevice).filter_by(
@@ -333,29 +342,64 @@ def create_textbee_blueprint(session_factory, require_auth_fn, current_user_fn):
             ).one_or_none()
             if existing is not None and existing.tenant_id != tenant:
                 return jsonify({"error": "device_already_assigned_to_another_tenant"}), 409
+
+            if requested_default is None:
+                if existing is not None:
+                    make_default = bool(existing.is_default)
+                else:
+                    make_default = session.query(CommunicationSmsDevice).filter_by(
+                        tenant_id=tenant, provider="textbee", enabled=1, is_default=1
+                    ).count() == 0
+            else:
+                make_default = requested_default
+
+            if make_default:
+                session.query(CommunicationSmsDevice).filter_by(
+                    tenant_id=tenant, provider="textbee"
+                ).update({CommunicationSmsDevice.is_default: 0}, synchronize_session=False)
+
             if existing is None:
                 existing = CommunicationSmsDevice(
                     id=f"sms_device_{uuid.uuid4().hex}", tenant_id=tenant,
                     provider="textbee", provider_device_id=provider_device_id.strip(),
-                    inbox_number=inbox_number,
-                    sim_subscription_id=payload.get("sim_subscription_id"),
-                    enabled=1,
+                    inbox_number=inbox_number, sim_subscription_id=sim_id,
+                    enabled=1, is_default=int(make_default),
                 )
                 session.add(existing)
             else:
                 existing.inbox_number = inbox_number
-                existing.sim_subscription_id = payload.get("sim_subscription_id")
+                existing.sim_subscription_id = sim_id
                 existing.enabled = 1
+                existing.is_default = int(make_default)
             session.commit()
             return jsonify({
                 "id": existing.id, "provider": existing.provider,
                 "provider_device_id": existing.provider_device_id,
                 "inbox_number": existing.inbox_number, "enabled": bool(existing.enabled),
+                "is_default": bool(existing.is_default),
             }), 201
         except Exception:
             session.rollback()
             current_app.logger.exception("Textbee device registration failed")
             return jsonify({"error": "device_registration_failed"}), 500
+        finally:
+            session.close()
+
+    @blueprint.get("/api/v1/communications/textbee/devices")
+    @require_auth_fn("read:communications")
+    def list_textbee_devices():
+        tenant = _tenant_id()
+        session = session_factory()
+        try:
+            rows = session.query(CommunicationSmsDevice).filter_by(
+                tenant_id=tenant, provider="textbee"
+            ).order_by(CommunicationSmsDevice.created_at.asc()).all()
+            return jsonify([{
+                "id": row.id, "provider_device_id": row.provider_device_id,
+                "inbox_number": row.inbox_number, "enabled": bool(row.enabled),
+                "is_default": bool(row.is_default),
+                "sim_subscription_id": row.sim_subscription_id,
+            } for row in rows])
         finally:
             session.close()
 
