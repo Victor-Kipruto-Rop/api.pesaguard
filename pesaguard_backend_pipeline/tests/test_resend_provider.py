@@ -10,11 +10,11 @@ from pesaguard_backend_pipeline.communications.core.interfaces import Notificati
 from pesaguard_backend_pipeline.communications.providers.resend import ResendEmailProvider
 
 
-def request(**variables):
+def request(message="Your reconciliation report is ready.", **variables):
     return NotificationRequest(
         tenant_id="tenant-email-test",
         recipient="Customer@Example.com",
-        message="Your reconciliation report is ready.",
+        message=message,
         channel=CommunicationChannel.EMAIL,
         priority=CommunicationPriority.NORMAL,
         idempotency_key="email-event-123",
