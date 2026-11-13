@@ -71,7 +71,7 @@ def _enqueue_policy_sms_event(session: Session, event: dict[str, Any], provider_
         trace_id=event.get("trace_id"),
     ))
     return True
-from .providers.factory import build_sms_provider, build_africas_talking_provider, build_textbee_provider
+from .providers.factory import build_sms_provider, build_africas_talking_provider, build_textbee_provider, build_resend_email_provider
 
 logger = logging.getLogger(__name__)
 
@@ -112,6 +112,8 @@ def process_outbox_once(
             if channel is CommunicationChannel.PUSH:
                 from .providers.factory import build_default_provider_for_channel
                 provider = build_default_provider_for_channel(channel)
+            elif use_configured_provider_factory and channel is CommunicationChannel.EMAIL:
+                provider = build_resend_email_provider()
             elif use_configured_provider_factory and notification.provider == "textbee":
                 provider = build_textbee_provider()
             elif use_configured_provider_factory and notification.provider == "africas_talking":
