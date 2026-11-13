@@ -484,6 +484,7 @@ data_catalog = load_catalog()
 from pesaguard_backend_pipeline.communications.routes import create_webhook_blueprint
 from pesaguard_backend_pipeline.communications.product_routes import create_product_blueprint
 from pesaguard_backend_pipeline.communications.operations_routes import create_operations_blueprint
+from pesaguard_backend_pipeline.communications.textbee_routes import create_textbee_blueprint
 
 app.register_blueprint(
     create_webhook_blueprint(
@@ -501,6 +502,13 @@ app.register_blueprint(
 )
 app.register_blueprint(
     create_operations_blueprint(
+        SessionLocal,
+        require_auth_fn=require_auth,
+        current_user_fn=get_current_user,
+    )
+)
+app.register_blueprint(
+    create_textbee_blueprint(
         SessionLocal,
         require_auth_fn=require_auth,
         current_user_fn=get_current_user,
