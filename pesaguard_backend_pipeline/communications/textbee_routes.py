@@ -285,6 +285,12 @@ def create_textbee_blueprint(session_factory, require_auth_fn, current_user_fn):
                         notification.delivered_at = datetime.now(timezone.utc)
                     if target == "failed":
                         notification.failed_at = datetime.now(timezone.utc)
+                    conversation_message = session.query(CommunicationConversationMessage).filter_by(
+                        provider="textbee",
+                        provider_message_id=f"notification:{notification.id}",
+                    ).one_or_none()
+                    if conversation_message is not None:
+                        conversation_message.status = target
                     event.tenant_id = notification.tenant_id
                     event.processing_status = "processed"
                     event.status = "processed"
