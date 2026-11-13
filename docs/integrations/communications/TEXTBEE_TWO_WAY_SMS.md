@@ -1,0 +1,146 @@
+# Textbee two-way SMS integration
+
+This integration extends PesaGuard's existing provider-neutral communications outbox. Africa's Talking remains the default unless `PESAGUARD_SMS_PROVIDER=textbee` is explicitly configured.
+
+## Architecture
+
+- Outbound notifications use the existing `communication_notifications` and outbox worker.
+- The Textbee adapter submits messages to the Textbee REST API.
+- Tenant-owned Android devices are mapped in `communication_sms_devices`.
+- Textbee inbound events are authenticated using the timestamped `X-Textbee-Signature` header.
+- Incoming messages are persisted as tenant-scoped conversations and message records.
+- `HELP`, `STATUS`, `SUPPORT`, `STOP` and `START` have explicit rule-based handling. `SUPPORT` pauses automation.
+- Human agents can list conversations, read history, reply and resume automation.
+- SMS replies never authorize transfers, reversals, settlement or ledger changes.
+
+## Deployment configuration
+
+Set the following on the PesaGuard API service and communications worker in Render:
+
+| Variable | Value |
+|---|---|
+| `PESAGUARD_SMS_PROVIDER` | `textbee` |
+| `TEXTBEE_BASE_URL` | `https://api.textbee.dev/api/v1` |
+| `TEXTBEE_API_KEY` | API key from Textbee |
+| `TEXTBEE_WEBHOOK_SECRET` | Random secret of at least 20 characters |
+
+The webhook secret is required on the API service. Keep all credentials in Render secrets, never in Git.
+
+Apply the database migration before enabling the feature:
+
+```bash
+cd pesaguard_backend_pipeline
+alembic upgrade head
+```
+
+## Textbee Android setup
+
+1. Register the Android phone in the Textbee dashboard.
+2. Grant SMS permissions.
+3. In the Textbee app, enable **Receive SMS**.
+4. Keep the phone powered, online and permitted to run in the background.
+5. Confirm the phone appears online in Textbee.
+
+Incoming SMS will not reach PesaGuard until Receive SMS is enabled.
+
+## Configure the webhook
+
+In Textbee Dashboard > Webhooks, create a subscription:
+
+- Delivery URL: `https://api.pesaguard.co.ke/webhooks/textbee` (use the actual deployed API host for the environment).
+- Signing secret: the exact value of `TEXTBEE_WEBHOOK_SECRET`.
+- Events: `MESSAGE_RECEIVED`, `MESSAGE_SENT`, `MESSAGE_DELIVERED`, `MESSAGE_FAILED`, `UNKNOWN_STATE`.
+
+Textbee signs the raw request body with a timestamped HMAC-SHA256 signature. PesaGuard verifies `X-Textbee-Signature`, enforces a five-minute timestamp window and deduplicates on the provider idempotency key. Do not use the legacy `X-Signature` header for new subscriptions.
+
+## Map a Textbee device to a PesaGuard tenant
+
+Use an authenticated tenant administrator token with `manage:communications`:
+
+```bash
+curl -X POST https://api.pesaguard.co.ke/api/v1/communications/textbee/devices \
+  -H "Authorization: Bearer $PESAGUARD_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "provider_device_id": "TEXTBEE_DEVICE_ID",
+    "inbox_number": "+2547XXXXXXXX",
+    "sim_subscription_id": 1
+  }'
+```
+
+The device ID must belong to the Textbee account whose API key is configured. A device can only be mapped to one PesaGuard tenant. The communications worker selects a device mapped to the authenticated notification tenant; it does not trust an arbitrary cross-tenant device ID.
+
+## Send a test SMS
+
+With `PESAGUARD_SMS_PROVIDER=textbee`, use the existing authenticated SMS endpoint:
+
+```bash
+curl -X POST https://api.pesaguard.co.ke/api/v1/communications/sms \
+  -H "Authorization: Bearer $PESAGUARD_TOKEN" \
+  -H "Idempotency-Key: textbee-smoke-001" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "recipient": "+2547XXXXXXXX",
+    "message": "PesaGuard Textbee connectivity test. Reply HELP to test two-way messaging.",
+    "idempotency_key": "textbee-smoke-001"
+  }'
+```
+
+A `202` response means PesaGuard queued the message. It does not prove carrier delivery. Check the notification status and Textbee delivery events.
+
+## Test an inbound reply
+
+1. From a second phone, send `HELP` to the SIM number registered with Textbee.
+2. Confirm the Textbee dashboard records the received SMS.
+3. Confirm the webhook delivery log reports a 2xx response.
+4. Read the tenant inbox:
+
+```bash
+curl https://api.pesaguard.co.ke/api/v1/communications/inbox \
+  -H "Authorization: Bearer $PESAGUARD_TOKEN"
+```
+
+5. Open a conversation:
+
+```bash
+curl https://api.pesaguard.co.ke/api/v1/communications/inbox/CONVERSATION_ID \
+  -H "Authorization: Bearer $PESAGUARD_TOKEN"
+```
+
+6. Reply as a human agent:
+
+```bash
+curl -X POST https://api.pesaguard.co.ke/api/v1/communications/inbox/CONVERSATION_ID/reply \
+  -H "Authorization: Bearer $PESAGUARD_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"message":"Thank you. A PesaGuard support agent is reviewing your request."}'
+```
+
+A human reply pauses automated responses. A user with `manage:communications` can resume automation:
+
+```bash
+curl -X POST https://api.pesaguard.co.ke/api/v1/communications/inbox/CONVERSATION_ID/resume-automation \
+  -H "Authorization: Bearer $PESAGUARD_TOKEN"
+```
+
+## Keyword behaviour
+
+| Keyword | Behaviour |
+|---|---|
+| HELP | Sends the supported command list |
+| STATUS | Gives a safe portal/support instruction; does not disclose account data |
+| SUPPORT | Creates a support handoff and pauses automation |
+| STOP | Records opt-out for non-essential/marketing SMS |
+| START | Explains how to request re-subscription; does not silently grant consent |
+| Other text | Stored in the inbox for human handling |
+
+## Tests
+
+Run the targeted tests:
+
+```bash
+pytest pesaguard_backend_pipeline/tests/test_communications_textbee.py -q
+pytest pesaguard_backend_pipeline/tests/test_communications.py -q
+```
+
+Then run the complete communications suite and Alembic migration check in CI. A real end-to-end SMS test still requires an online Android device, a working SIM with SMS capability, a configured Textbee API key/webhook and a consenting test recipient.
