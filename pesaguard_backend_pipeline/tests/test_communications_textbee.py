@@ -240,3 +240,116 @@ def test_textbee_support_keyword_pauses_automation(monkeypatch):
     finally:
         session.close()
         engine.dispose()
+
+
+def test_tenant_admin_can_register_default_textbee_device():
+    engine = create_engine("sqlite://")
+    import pesaguard_backend_pipeline.communications.models  # noqa: F401
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    app = Flask(__name__)
+    app.register_blueprint(create_textbee_blueprint(
+        factory,
+        require_auth_fn=lambda _permission: (lambda fn: fn),
+        current_user_fn=lambda: SimpleNamespace(tenant_id="tenant-a", user_id="admin-1"),
+    ))
+    response = app.test_client().post("/api/v1/communications/textbee/devices", json={
+        "provider_device_id": "tb-device-admin",
+        "inbox_number": "0712345678",
+        "sim_subscription_id": 3,
+        "is_default": True,
+    })
+    assert response.status_code == 201
+    assert response.json["inbox_number"] == "+254712345678"
+    assert response.json["is_default"] is True
+    session = factory()
+    try:
+        device = session.query(CommunicationSmsDevice).one()
+        assert device.tenant_id == "tenant-a"
+        assert device.sim_subscription_id == 3
+        assert device.is_default == 1
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def test_agent_reply_queues_textbee_sms_and_pauses_automation(monkeypatch):
+    import pesaguard_backend_pipeline.communications.textbee_routes as routes
+
+    class FakeProvider:
+        name = "textbee"
+
+        def validate_recipient(self, channel, recipient):
+            return recipient
+
+    monkeypatch.setattr(routes, "TextbeeProvider", lambda: FakeProvider())
+    engine = create_engine("sqlite://")
+    import pesaguard_backend_pipeline.communications.models  # noqa: F401
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    session = factory()
+    session.add(CommunicationSmsDevice(
+        id="device-agent", tenant_id="tenant-a", provider="textbee",
+        provider_device_id="tb-agent-device", inbox_number="+254700000010",
+        enabled=1, is_default=1,
+    ))
+    session.add(CommunicationConversation(
+        id="conversation-agent", tenant_id="tenant-a", device_id="device-agent",
+        contact_phone="+254712345678", status="open", automation_enabled=1,
+    ))
+    session.commit()
+    session.close()
+
+    app = Flask(__name__)
+    app.register_blueprint(create_textbee_blueprint(
+        factory,
+        require_auth_fn=lambda _permission: (lambda fn: fn),
+        current_user_fn=lambda: SimpleNamespace(tenant_id="tenant-a", user_id="agent-7"),
+    ))
+    response = app.test_client().post(
+        "/api/v1/communications/inbox/conversation-agent/reply",
+        json={"message": "A support agent is reviewing your request."},
+    )
+    assert response.status_code == 202
+    session = factory()
+    try:
+        conversation = session.query(CommunicationConversation).one()
+        notification = session.query(CommunicationNotification).one()
+        assert conversation.automation_enabled == 0
+        assert conversation.status == "assigned"
+        assert conversation.assigned_agent_id == "agent-7"
+        assert notification.provider == "textbee"
+        assert notification.recipient == "+254712345678"
+        assert session.query(CommunicationOutboxEntry).count() == 1
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def test_inbox_conversation_is_not_visible_to_another_tenant(monkeypatch):
+    engine = create_engine("sqlite://")
+    import pesaguard_backend_pipeline.communications.models  # noqa: F401
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    session = factory()
+    session.add(CommunicationSmsDevice(
+        id="device-private", tenant_id="tenant-a", provider="textbee",
+        provider_device_id="tb-private", inbox_number="+254700000011",
+        enabled=1, is_default=1,
+    ))
+    session.add(CommunicationConversation(
+        id="conversation-private", tenant_id="tenant-a", device_id="device-private",
+        contact_phone="+254712345678", status="open", automation_enabled=1,
+    ))
+    session.commit()
+    session.close()
+
+    app = Flask(__name__)
+    app.register_blueprint(create_textbee_blueprint(
+        factory,
+        require_auth_fn=lambda _permission: (lambda fn: fn),
+        current_user_fn=lambda: SimpleNamespace(tenant_id="tenant-b", user_id="agent-b"),
+    ))
+    response = app.test_client().get("/api/v1/communications/inbox/conversation-private")
+    assert response.status_code == 404
+    engine.dispose()
