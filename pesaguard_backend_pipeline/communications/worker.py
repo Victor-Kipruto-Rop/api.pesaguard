@@ -40,7 +40,7 @@ def _enqueue_policy_sms_event(session: Session, event: dict[str, Any], provider_
         return False
     context = event.get("context") if isinstance(event.get("context"), dict) else {}
     recipient = str(event.get("recipient") or "").strip()
-    if not recipient:
+    if not recipient or "@" in recipient:
         return False
     # Never trust tenant policy overrides embedded in a Kafka event payload.
     # The default server-side policy is fail-closed for routine transactions.
@@ -88,7 +88,8 @@ def _enqueue_policy_email_event(session: Session, event: dict[str, Any]) -> bool
     tenant_id = str(event.get("tenant_id") or "").strip()
     event_name = str(event.get("event") or "").strip()
     context = event.get("context") if isinstance(event.get("context"), dict) else {}
-    recipient = str(event.get("recipient_email") or context.get("recipient_email") or "").strip().lower()
+    generic_recipient = str(event.get("recipient") or "").strip()
+    recipient = str(event.get("recipient_email") or context.get("recipient_email") or (generic_recipient if "@" in generic_recipient else "")).strip().lower()
     if not tenant_id or not event_name or not recipient:
         return False
     from .policy import NotificationPolicyEngine
