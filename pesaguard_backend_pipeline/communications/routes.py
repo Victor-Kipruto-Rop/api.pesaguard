@@ -120,7 +120,7 @@ def create_webhook_blueprint(
                 return jsonify({"error": {"code": "INVALID_REQUEST", "message": "variables must be an object."}}), 400
             # Sender identity and provider are deployment-controlled. Never allow a
             # tenant API caller to spoof the From address or choose another provider.
-            variables = {key: value for key, value in variables.items() if key not in {"html", "from", "from_email"}}
+            variables = {key: value for key, value in variables.items() if key not in {"html", "from", "from_email", "reply_to", "headers", "action_url"}}
             subject = payload.get("subject") or variables.get("subject") or "PesaGuard account notification"
             if not isinstance(subject, str) or not subject.strip() or len(subject) > 200:
                 return jsonify({"error": {"code": "INVALID_REQUEST", "message": "subject must contain 1 to 200 characters."}}), 400
