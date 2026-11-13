@@ -199,6 +199,10 @@ def test_policy_engine_decides_channels_priorities_and_escalations():
     very_high_value = engine.decide("transaction.completed", tenant_id="tenant-a", context={"amount": 500_000})
     assert CommunicationChannel.VOICE in very_high_value.channels
 
+    mfa = engine.decide("security.mfa_required", tenant_id="tenant-a", context={})
+    assert mfa.channels == (CommunicationChannel.SMS, CommunicationChannel.EMAIL)
+    assert mfa.priority is CommunicationPriority.CRITICAL
+
     confirmed = engine.decide("fraud.confirmed", tenant_id="tenant-a", context={"risk_score": 92})
     assert confirmed.priority is CommunicationPriority.CRITICAL and confirmed.create_incident is True
 
