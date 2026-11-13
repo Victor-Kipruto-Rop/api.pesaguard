@@ -190,6 +190,11 @@ def test_policy_engine_decides_channels_priorities_and_escalations():
     assert CommunicationChannel.SMS in high_value.channels
     assert CommunicationChannel.EMAIL in high_value.channels
     assert high_value.priority is CommunicationPriority.HIGH
+    assert CommunicationChannel.VOICE not in high_value.channels
+
+    for routine_event in ("transaction.received", "transaction.pending"):
+        decision = engine.decide(routine_event, tenant_id="tenant-a", context={})
+        assert decision.channels == ()
 
     very_high_value = engine.decide("transaction.completed", tenant_id="tenant-a", context={"amount": 500_000})
     assert CommunicationChannel.VOICE in very_high_value.channels
@@ -419,6 +424,10 @@ def test_notification_event_worker_uses_policy_to_suppress_routine_sms():
         "context": {"amount": 1500, "message": "Routine transaction"},
     }
     assert _enqueue_policy_sms_event(db, routine, lambda: provider) is False
+    assert db.query(CommunicationNotification).count() == 0
+
+    ingestion = {**routine, "event": "transaction.received", "event_id": "received-event-1"}
+    assert _enqueue_policy_sms_event(db, ingestion, lambda: provider) is False
     assert db.query(CommunicationNotification).count() == 0
 
     high_value = {
