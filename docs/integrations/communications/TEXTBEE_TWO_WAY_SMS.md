@@ -111,6 +111,10 @@ A `202` response means PesaGuard queued the message. It does not prove carrier d
 
 PesaGuard retries Textbee rate-limit responses at most once after backoff. Invalid requests and authentication failures are not retried. If the HTTP request times out or the connection drops after submission, the outcome is ambiguous: PesaGuard dead-letters the attempt rather than automatically sending a possible duplicate. Check Textbee Messaging > History or the batch status before manually resubmitting.
 
+## Webhook retry behavior
+
+The endpoint persists unmatched device events for investigation but returns HTTP 503 so Textbee retries while the device-to-tenant mapping is corrected. If an automated reply cannot be placed in PesaGuard's durable outbox, the inbound transaction is rolled back and the endpoint returns HTTP 500; Textbee can retry instead of silently losing the reply. Malformed sender values are retained for manual review because retrying cannot repair the source payload.
+
 ## Test an inbound reply
 
 1. From a second phone, send `HELP` to the SIM number registered with Textbee.
