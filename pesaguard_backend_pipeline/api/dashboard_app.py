@@ -85,6 +85,27 @@ def _env_int(name: str, default: int) -> int:
     return value
 
 app = Flask(__name__)
+
+# Same-origin communications console: access tokens remain in browser memory,
+# and the UI calls the authenticated API on this host without cross-origin setup.
+_COMMUNICATIONS_UI_DIR = Path(__file__).resolve().parents[1] / "frontend" / "communications"
+
+
+@app.get("/communications")
+@app.get("/communications/")
+def communications_console():
+    index_file = _COMMUNICATIONS_UI_DIR / "index.html"
+    if not index_file.is_file():
+        return jsonify({"error": "communications_console_unavailable"}), 404
+    return send_file(index_file, mimetype="text/html")
+
+
+@app.get("/communications/app.js")
+def communications_console_script():
+    script_file = _COMMUNICATIONS_UI_DIR / "app.js"
+    if not script_file.is_file():
+        return jsonify({"error": "communications_console_unavailable"}), 404
+    return send_file(script_file, mimetype="application/javascript")
 app.register_blueprint(tenant_org_bp)
 runtime_config = RuntimeConfig.from_env()
 PUBLIC_API_URL = runtime_config.public_api_url
