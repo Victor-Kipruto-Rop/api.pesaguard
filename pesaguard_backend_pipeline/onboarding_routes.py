@@ -58,7 +58,7 @@ _DEFAULT_DATA = {
     "use_cases": [], "monthly_volume": "", "reconciliation_method": "", "terms_accepted": False,
     "payment_source": "mpesa", "record_source": "", "selected_source_ids": [],
     "selected_service_ids": [], "financial_source_configurations": {},
-    "mpesa_configuration_draft": {}, "reconciliation_draft": None,
+    "mpesa_configuration_draft": {"shortcode": "", "shortcode_type": "", "business_identifier_name": "", "register_callbacks": False}, "reconciliation_draft": None,
 }
 
 
