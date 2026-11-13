@@ -1,0 +1,65 @@
+version: "1"
+
+previews:
+  generation: "off"
+
+projects:
+  - name: PesaGuard
+    environments:
+      - name: staging
+        services:
+          - type: web
+            name: pesaguard-api-staging
+            runtime: docker
+            repo: https://github.com/Victor-Kipruto-Rop/api.pesaguard
+            branch: fix/onboarding-daraja-integration
+            dockerContext: .
+            dockerfilePath: infra/docker/Dockerfile
+            region: oregon
+            plan: free
+            autoDeployTrigger: "off"
+            healthCheckPath: /livez
+            envVars:
+              - key: PESAGUARD_ENVIRONMENT
+                value: staging
+              - key: PYTHON_DOTENV_DISABLED
+                value: "1"
+              - key: PESAGUARD_API_AUTH_REQUIRED
+                value: "1"
+              - key: PESAGUARD_SHARED_METRICS
+                value: "1"
+              - key: PESAGUARD_HEALTH_REQUIRE_KAFKA
+                value: "0"
+              - key: PESAGUARD_HEALTH_REQUIRE_REDIS
+                value: "0"
+              - key: PESAGUARD_API_MAX_BODY_BYTES
+                value: "1048576"
+              - key: PESAGUARD_WEBHOOK_MAX_BODY_BYTES
+                value: "1048576"
+              - key: PESAGUARD_API_RATE_LIMIT_PER_MINUTE
+                value: "60"
+              - key: PESAGUARD_WEBHOOK_RATE_LIMIT_PER_MINUTE
+                value: "30"
+              - key: JWT_SECRET_KEY
+                generateValue: true
+              - key: PESAGUARD_PAYLOAD_ENCRYPTION_KEY
+                generateValue: true
+              - key: PESAGUARD_API_URL
+                fromService:
+                  type: web
+                  name: pesaguard-api-staging
+                  envVarKey: RENDER_EXTERNAL_URL
+              - key: DATABASE_URL
+                fromDatabase:
+                  name: pesaguard-staging-db
+                  property: connectionString
+              - key: DARAJA_BASE_URL
+                value: https://sandbox.safaricom.co.ke
+              - key: DARAJA_CONSUMER_KEY
+                sync: false
+              - key: DARAJA_CONSUMER_SECRET
+                sync: false
+              - key: DARAJA_SHARED_SECRET
+                sync: false
+              - key: WEB_CONCURRENCY
+                value: "1"
