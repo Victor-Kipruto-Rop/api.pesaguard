@@ -762,3 +762,45 @@ def test_textbee_history_sweep_uses_cursor_pagination(monkeypatch):
     assert device.last_history_sweep_at is not None
     session.close()
     engine.dispose()
+
+
+
+def test_stop_and_start_consent_commands_work_when_automation_is_paused():
+    from pesaguard_backend_pipeline.communications.textbee_routes import _automated_reply
+
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    session = factory()
+    device = CommunicationSmsDevice(
+        id="device-consent-paused", tenant_id="tenant-consent", provider="textbee",
+        provider_device_id="tb-consent-paused", inbox_number="+254700000030",
+        enabled=1, is_default=1,
+    )
+    conversation = CommunicationConversation(
+        id="conversation-consent-paused", tenant_id="tenant-consent",
+        device_id=device.id, contact_phone="+254712345670",
+        status="open", automation_enabled=0,
+    )
+    session.add_all([device, conversation])
+    session.commit()
+
+    stopped = _automated_reply(
+        session, tenant_id="tenant-consent", device=device, conversation=conversation,
+        sender=conversation.contact_phone, body="STOP", message_id="stop-paused",
+    )
+    assert stopped and "opted out" in stopped
+    consent = session.query(CommunicationConsent).filter_by(
+        tenant_id="tenant-consent", recipient=conversation.contact_phone, channel="sms"
+    ).one()
+    assert consent.granted == 0
+
+    started = _automated_reply(
+        session, tenant_id="tenant-consent", device=device, conversation=conversation,
+        sender=conversation.contact_phone, body="START", message_id="start-paused",
+    )
+    assert started and "opted in" in started
+    assert consent.granted == 1
+    assert consent.source == "textbee_start"
+    session.close()
+    engine.dispose()
