@@ -31,6 +31,10 @@ def sweep_textbee_message_history(session: Session, *, now: datetime | None = No
         interval_hours = max(1, int(os.getenv("PESAGUARD_TEXTBEE_HISTORY_SWEEP_HOURS", "24")))
     except ValueError:
         interval_hours = 24
+    try:
+        lookback_days = min(30, max(2, int(os.getenv("PESAGUARD_TEXTBEE_HISTORY_SWEEP_DAYS", "7"))))
+    except ValueError:
+        lookback_days = 7
 
     devices = session.query(CommunicationSmsDevice).filter_by(
         provider="textbee", enabled=1
@@ -47,7 +51,7 @@ def sweep_textbee_message_history(session: Session, *, now: datetime | None = No
         params = {
             "direction": "received",
             "deviceIds": device.provider_device_id,
-            "from": (now - timedelta(days=2)).isoformat(),
+            "from": (now - timedelta(days=lookback_days)).isoformat(),
             "to": now.isoformat(),
             "order": "asc",
             "limit": 100,
