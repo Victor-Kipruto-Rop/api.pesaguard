@@ -200,6 +200,16 @@ def _verification_payload(state: dict[str, Any]) -> dict[str, Any]:
 
 
 def create_onboarding_blueprint(session_factory: Callable[[], Any]):
+    @bp.get("/sign-in/options")
+    def get_sign_in_options():
+        # Password authentication is implemented. SSO and usernameless passkey
+        # login remain disabled until their complete callback ceremonies exist.
+        return jsonify({"data": {
+            "password_enabled": True,
+            "sso_providers": [],
+            "sso_exchange_available": False,
+        }}), 200
+
     @bp.get("/onboarding")
     @require_auth()
     def get_onboarding_status():
@@ -400,7 +410,8 @@ def create_onboarding_blueprint(session_factory: Callable[[], Any]):
             if account is None:
                 return jsonify({"error": "account_not_found"}), 404
             documents = _state(account)["documents"]
-            return jsonify({"documents": documents}), 200
+            public_documents = [{key: value for key, value in item.items() if key != "storage_key"} for item in documents if isinstance(item, dict)]
+            return jsonify({"documents": public_documents}), 200
 
     @bp.post("/onboarding/verification-documents")
     @require_auth()
