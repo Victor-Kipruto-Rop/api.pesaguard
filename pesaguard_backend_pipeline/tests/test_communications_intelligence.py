@@ -404,3 +404,30 @@ def test_saved_filters_and_quotas_persist_per_tenant():
     assert db.query(CommunicationSavedFilter).filter_by(tenant_id="tenant-a").count() == 1
     assert db.query(CommunicationSavedFilter).filter_by(name="Failed SMS today").count() == 2
     assert db.query(CommunicationTenantQuota).filter_by(tenant_id="tenant-a", scope="sms_daily").one().limit_value == 10000
+
+def test_notification_event_worker_uses_policy_to_suppress_routine_sms():
+    from pesaguard_backend_pipeline.communications.worker import _enqueue_policy_sms_event
+
+    db = session()
+    provider = StubProvider("textbee")
+    routine = {
+        "event": "transaction.completed",
+        "event_id": "routine-transaction-1",
+        "tenant_id": "tenant-a",
+        "recipient": "+254700000001",
+        "context": {"amount": 1500, "message": "Routine transaction"},
+    }
+    assert _enqueue_policy_sms_event(db, routine, lambda: provider) is False
+    assert db.query(CommunicationNotification).count() == 0
+
+    high_value = {
+        **routine,
+        "event_id": "high-value-transaction-1",
+        "context": {"amount": 250_000, "message": "High-value transaction"},
+    }
+    assert _enqueue_policy_sms_event(db, high_value, lambda: provider) is True
+    notification = db.query(CommunicationNotification).one()
+    assert notification.message == "High-value transaction"
+    assert notification.priority == "high"
+    assert notification.provider == "textbee"
+    db.close()
