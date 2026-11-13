@@ -440,3 +440,13 @@ def test_password_login_supports_totp_challenge_when_email_otp_is_disabled(clien
     )
     assert verified.status_code == 200, verified.get_data(as_text=True)
     assert verified.get_json()["access_token"]
+
+
+def test_onboarding_blueprint_is_mounted_under_the_identity_api_prefix(client):
+    rules = {rule.rule for rule in app.url_map.iter_rules()}
+    assert "/auth/sign-in/options" in rules
+    assert "/auth/onboarding" in rules
+    assert "/auth/onboarding/progress" in rules
+    assert "/auth/onboarding/verification/submit" in rules
+    assert "/auth/review/onboarding-verification" in rules
+    assert "/onboarding" not in rules
