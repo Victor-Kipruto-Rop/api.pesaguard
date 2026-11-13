@@ -415,6 +415,7 @@ def test_notification_event_worker_uses_policy_to_suppress_routine_sms():
         "event_id": "routine-transaction-1",
         "tenant_id": "tenant-a",
         "recipient": "+254700000001",
+        "tenant_config": {"notify_routine_transactions": True},
         "context": {"amount": 1500, "message": "Routine transaction"},
     }
     assert _enqueue_policy_sms_event(db, routine, lambda: provider) is False
