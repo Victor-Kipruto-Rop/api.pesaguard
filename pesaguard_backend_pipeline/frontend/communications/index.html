@@ -82,7 +82,19 @@
     </fieldset>
   </section>
 
-  <section id="history-filters" class="panel" aria-labelledby="filter-heading">
+  <section id="send-sms-panel" class="panel" aria-labelledby="send-sms-heading">
+    <fieldset>
+      <legend id="send-sms-heading">Send an SMS</legend>
+      <label for="sms-recipient">Recipient</label>
+      <input id="sms-recipient" type="tel" inputmode="tel" autocomplete="tel" placeholder="+2547XXXXXXXX" required>
+      <label for="sms-message">Message</label>
+      <textarea id="sms-message" maxlength="1600" rows="3" placeholder="Write a customer notification..." required></textarea>
+      <button id="send-sms" class="primary" type="button">Queue SMS</button>
+      <span id="send-sms-status" role="status" aria-live="polite"></span>
+    </fieldset>
+  </section>
+
+<section id="history-filters" class="panel" aria-labelledby="filter-heading">
     <fieldset>
       <legend id="filter-heading">Messages</legend>
       <label for="search">Search recipient</label>
@@ -123,6 +135,20 @@
       </div>
       <button id="refresh-inbox" type="button">Refresh inbox</button>
     </div>
+    <details class="panel">
+      <summary>Register a Textbee device for this tenant</summary>
+      <p class="footnote">Use the device ID from your Textbee dashboard. The phone number must belong to the SIM installed in that Android device.</p>
+      <form id="register-device-form">
+        <label for="textbee-device-id">Textbee device ID</label>
+        <input id="textbee-device-id" type="text" autocomplete="off" required>
+        <label for="textbee-inbox-number">SIM phone number</label>
+        <input id="textbee-inbox-number" type="tel" inputmode="tel" placeholder="+2547XXXXXXXX" required>
+        <label for="textbee-sim-id">SIM subscription ID (optional)</label>
+        <input id="textbee-sim-id" type="number" min="0" step="1">
+        <button type="submit">Register device</button>
+        <span id="register-device-status" role="status" aria-live="polite"></span>
+      </form>
+    </details>
     <div class="inbox-layout">
       <aside aria-label="Conversations">
         <div id="conversation-list" aria-live="polite"></div>
