@@ -202,7 +202,8 @@ def sweep_textbee_message_history(session: Session, *, now: datetime | None = No
                 device_processed += 1
             session.commit()
 
-        device.last_history_sweep_at = now
-        session.commit()
+        if sweep_complete:
+            device.last_history_sweep_at = now
+            session.commit()
         processed += device_processed
     return processed
