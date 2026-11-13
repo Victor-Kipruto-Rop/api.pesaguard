@@ -244,3 +244,12 @@ The additive transaction lifecycle algorithm checks reversal/original linkage, t
 ## Advanced analytics primitives
 
 The new advanced_reconciliation_algorithms.py module provides seasonal amount assessment and distribution-shift detection. These are advisory-only helpers, not enabled in the live matching/risk decision path. See docs/algorithms/ADVANCED_RECONCILIATION_ALGORITHMS.md for scope, safety boundaries, and test commands. Production activation requires tenant-scoped history, finance-reviewed holdout evaluation, false-positive analysis, monitoring, and an approved rollout.
+
+
+### Transactional email notifications (Resend)
+
+The communications outbox uses Resend for tenant email notifications. The authenticated endpoint `POST /api/v1/communications/email` persists messages to the durable outbox; the communications worker submits them and the signed `POST /webhooks/resend` endpoint updates delivery lifecycle state. Resend acceptance is not treated as inbox delivery. Configure the API key and sender on both API and communications worker, and configure the webhook secret on the API only.
+
+Recommended sender identities are `notifications@pesaguard.co.ke` with replies directed to a monitored `support@pesaguard.co.ke` mailbox. Verify the domain and DNS records in Resend before enabling sends.
+
+See [Resend email notifications setup and operations](docs/integrations/communications/RESEND_EMAIL_NOTIFICATIONS.md).
