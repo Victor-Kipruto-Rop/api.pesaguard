@@ -441,3 +441,98 @@ def test_notification_event_worker_uses_policy_to_suppress_routine_sms():
     assert notification.priority == "high"
     assert notification.provider == "textbee"
     db.close()
+
+
+def test_resend_delivery_events_update_email_outbox_and_never_regress(monkeypatch):
+    from pesaguard_backend_pipeline.communications.webhooks import process_resend_delivery_event
+
+    db = session()
+    notification = CommunicationNotification(
+        id="email-notification-1",
+        tenant_id="tenant-a",
+        channel="email",
+        recipient="member@example.com",
+        message="Report ready",
+        priority="normal",
+        status="accepted",
+        idempotency_key="email-idempotency-1",
+        provider="resend",
+        provider_message_id="re_email_1",
+        metadata_json={},
+    )
+    db.add(notification)
+    db.flush()
+
+    delivered_payload = {"type": "email.delivered", "data": {"email_id": "re_email_1", "to": ["member@example.com"]}}
+    delivered = process_resend_delivery_event(
+        db, provider_event_id="svix-delivered-1", event_type="email.delivered",
+        payload=delivered_payload, raw_body=b'{"type":"email.delivered"}',
+    )
+    assert delivered["status"] == "processed"
+    assert notification.status == "delivered"
+    assert notification.delivered_at is not None
+
+    late_sent = process_resend_delivery_event(
+        db, provider_event_id="svix-sent-late", event_type="email.sent",
+        payload={"type": "email.sent", "data": {"email_id": "re_email_1"}},
+        raw_body=b'{"type":"email.sent"}',
+    )
+    assert late_sent["status"] == "processed"
+    assert notification.status == "delivered"
+
+    duplicate = process_resend_delivery_event(
+        db, provider_event_id="svix-delivered-1", event_type="email.delivered",
+        payload=delivered_payload, raw_body=b'{"type":"email.delivered"}',
+    )
+    assert duplicate["status"] == "duplicate"
+
+    complaint = process_resend_delivery_event(
+        db, provider_event_id="svix-complaint-1", event_type="email.complained",
+        payload={"type": "email.complained", "data": {"email_id": "re_email_1"}},
+        raw_body=b'{"type":"email.complained"}',
+    )
+    assert complaint["status"] == "processed"
+    assert notification.status == "complained"
+    db.close()
+
+
+def test_resend_delivery_event_for_unknown_message_is_retained_for_replay():
+    from pesaguard_backend_pipeline.communications.webhooks import process_resend_delivery_event
+
+    db = session()
+    result = process_resend_delivery_event(
+        db, provider_event_id="svix-unknown-1", event_type="email.delivered",
+        payload={"type": "email.delivered", "data": {"email_id": "re_not_yet_persisted"}},
+        raw_body=b'{"type":"email.delivered"}',
+    )
+    assert result["status"] == "pending_review"
+    stored = db.query(CommunicationWebhookEvent).filter_by(provider="resend", provider_event_id="svix-unknown-1").one()
+    assert stored.processing_status == "unprocessed"
+    db.close()
+
+
+def test_notification_worker_enqueues_policy_approved_resend_email(monkeypatch):
+    import pesaguard_backend_pipeline.communications.worker as worker
+
+    db = session()
+    provider = StubProvider("resend")
+    provider.supported_channels = frozenset({CommunicationChannel.EMAIL})
+    monkeypatch.setattr(worker, "build_resend_email_provider", lambda: provider)
+    event = {
+        "event": "transaction.completed",
+        "event_id": "high-value-email-1",
+        "tenant_id": "tenant-a",
+        "recipient_email": "finance@example.com",
+        "context": {
+            "amount": 250_000,
+            "subject": "High-value transaction",
+            "message": "A high-value transaction requires your attention.",
+        },
+    }
+    assert worker._enqueue_policy_email_event(db, event) is True
+    notification = db.query(CommunicationNotification).filter_by(channel="email").one()
+    assert notification.provider == "resend"
+    assert notification.recipient == "finance@example.com"
+    assert notification.metadata_json["subject"] == "High-value transaction"
+    assert notification.idempotency_key == "high-value-email-1:email:finance@example.com"
+    db.close()
