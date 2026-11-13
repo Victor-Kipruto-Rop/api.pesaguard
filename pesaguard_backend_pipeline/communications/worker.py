@@ -347,7 +347,7 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
                     # Event policy is authoritative: routine transaction.received,
                     # transaction.pending and ordinary transaction.completed events
                     # do not create individual SMS messages.
-                    _enqueue_policy_sms_event(session, event, provider_factory)
+                    _enqueue_policy_sms_event(session, {**event, "event_id": event_id}, provider_factory)
             session.commit()
             consumer.commit()
         except Exception:
