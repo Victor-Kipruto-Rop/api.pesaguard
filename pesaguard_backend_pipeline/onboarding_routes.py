@@ -20,9 +20,9 @@ from typing import Any, Callable
 from flask import Blueprint, jsonify, request
 from werkzeug.utils import secure_filename
 
-from auth_rbac import get_current_user, require_auth
-from data_protection import decrypt_value, encrypt_value, protect_payload, unprotect_payload
-from models import Organization, OrganizationApproval, OrganizationMembership, UserAccount
+from pesaguard_backend_pipeline.auth_rbac import get_current_user, require_auth
+from pesaguard_backend_pipeline.data_protection import decrypt_value, encrypt_value, protect_payload, unprotect_payload
+from pesaguard_backend_pipeline.models import Organization, OrganizationApproval, OrganizationMembership, UserAccount
 
 logger = logging.getLogger("pesaguard.onboarding")
 bp = Blueprint("tenant_onboarding", __name__)
