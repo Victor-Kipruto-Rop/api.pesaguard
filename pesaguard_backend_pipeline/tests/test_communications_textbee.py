@@ -696,3 +696,15 @@ def test_textbee_auto_reply_queue_failure_is_retryable_and_rolls_back(monkeypatc
     finally:
         session.close()
         engine.dispose()
+
+
+def test_webhook_body_limit_check_preserves_raw_body_for_signature_verification():
+    from flask import request
+    from pesaguard_backend_pipeline.security_helpers import is_payload_within_limit
+
+    app = Flask(__name__)
+    raw_body = b'{"webhookEvent":"MESSAGE_RECEIVED"}'
+    with app.test_request_context("/webhooks/textbee", method="POST", data=raw_body):
+        request.environ.pop("CONTENT_LENGTH", None)
+        assert is_payload_within_limit(request, max_body_bytes=1024)
+        assert request.get_data(cache=False) == raw_body
