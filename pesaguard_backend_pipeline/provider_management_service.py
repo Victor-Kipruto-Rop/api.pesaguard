@@ -123,7 +123,7 @@ class ProviderManagementService:
                 tenant_id=str(tenant_id),
                 name=str(name).strip(),
                 provider_type=str(provider_type or "payment"),
-                status=str(configuration.get("status") or "active"),
+                status=str(configuration.get("status") or ("inactive" if str(provider_type).strip().lower() == "mpesa" else "active")),
                 credentials=self._protect_configuration(dict(configuration.get("credentials") or {}), protect_all=True),
                 api_configuration=self._protect_configuration(dict(configuration.get("api_configuration") or {})),
                 account_configuration=self._protect_configuration(dict(configuration.get("account_configuration") or {})),
