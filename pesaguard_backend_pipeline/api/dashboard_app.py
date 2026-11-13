@@ -941,7 +941,9 @@ def providers():
             supported_currencies=payload.get("supported_currencies"),
             capabilities=payload.get("capabilities"),
             webhook_configuration=payload.get("webhook_configuration"),
-            status=payload.get("status"),
+            # M-Pesa sources must never become active from a client-supplied status.
+            # Activation is reserved for a successful server-side Daraja verification.
+            status="inactive" if payload.get("provider_type") == "mpesa" else payload.get("status"),
         )
     except ValueError as error:
         logger.info("Provider registration rejected: %s", error)
@@ -982,6 +984,13 @@ def provider_detail(provider_id: str):
     error, payload = _validate_provider_payload(payload, partial=True)
     if error:
         return error
+    existing_provider = provider_management.get(tenant_id, provider_id)
+    if existing_provider is None:
+        return jsonify({"error": "not_found", "message": "Provider not found."}), 404
+    if str(existing_provider.get("provider_type") or "").lower() == "mpesa":
+        # Prevent clients from bypassing the Daraja connection check by PATCHing status.
+        payload.pop("status", None)
+        payload["status"] = "inactive"
     try:
         provider = provider_management.update(tenant_id, provider_id, payload)
     except Exception:
