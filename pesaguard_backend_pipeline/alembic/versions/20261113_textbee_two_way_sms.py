@@ -18,6 +18,7 @@ def upgrade() -> None:
         sa.Column("inbox_number", sa.String(32), nullable=False),
         sa.Column("sim_subscription_id", sa.Integer()),
         sa.Column("enabled", sa.Integer(), nullable=False, server_default="1"),
+        sa.Column("is_default", sa.Integer(), nullable=False, server_default="0"),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
         sa.UniqueConstraint("provider", "provider_device_id", name="uq_communication_sms_device_provider_id"),
@@ -27,6 +28,14 @@ def upgrade() -> None:
         "ix_communication_sms_device_tenant_enabled",
         "communication_sms_devices",
         ["tenant_id", "enabled"],
+    )
+    op.create_index(
+        "uq_communication_sms_device_default_per_tenant",
+        "communication_sms_devices",
+        ["tenant_id"],
+        unique=True,
+        postgresql_where=sa.text("is_default = 1"),
+        sqlite_where=sa.text("is_default = 1"),
     )
     op.create_table(
         "communication_conversations",
@@ -83,5 +92,6 @@ def downgrade() -> None:
     op.drop_index("ix_communication_conversation_assignee", table_name="communication_conversations")
     op.drop_index("ix_communication_conversation_tenant_status", table_name="communication_conversations")
     op.drop_table("communication_conversations")
+    op.drop_index("uq_communication_sms_device_default_per_tenant", table_name="communication_sms_devices")
     op.drop_index("ix_communication_sms_device_tenant_enabled", table_name="communication_sms_devices")
     op.drop_table("communication_sms_devices")
