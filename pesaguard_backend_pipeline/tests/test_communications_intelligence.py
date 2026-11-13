@@ -581,3 +581,30 @@ def test_terminal_sms_failure_queues_resend_email_fallback(monkeypatch):
     assert fallback.status == "queued"
     assert fallback.idempotency_key == f"{sms_notification.id}:fallback:email"
     db.close()
+
+
+def test_unmatched_resend_webhook_can_be_replayed_after_notification_is_persisted():
+    from pesaguard_backend_pipeline.communications.webhooks import process_resend_delivery_event
+
+    db = session()
+    payload = {"type": "email.delivered", "data": {"email_id": "re_email_late"}}
+    result = process_resend_delivery_event(
+        db, provider_event_id="svix-late-1", event_type="email.delivered",
+        payload=payload, raw_body=b'{"type":"email.delivered"}',
+    )
+    assert result["status"] == "pending_review"
+    event = db.query(CommunicationWebhookEvent).filter_by(provider="resend", provider_event_id="svix-late-1").one()
+    notification = CommunicationNotification(
+        id="email-late-notification", tenant_id="tenant-a", channel="email",
+        recipient="member@example.com", message="Report ready", priority="normal",
+        status="accepted", idempotency_key="email-late-1", provider="resend",
+        provider_message_id="re_email_late", metadata_json={},
+    )
+    db.add(notification)
+    db.flush()
+
+    replay = replay_webhook_event(db, event.id, provider="resend")
+    assert replay["status"] == "processed"
+    assert notification.status == "delivered"
+    assert event.processing_status == "processed"
+    db.close()
