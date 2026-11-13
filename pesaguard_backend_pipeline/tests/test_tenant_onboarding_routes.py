@@ -358,3 +358,36 @@ def test_password_login_email_otp_challenge_is_one_time_and_issues_session(clien
     )
     assert replay.status_code == 401
     assert replay.get_json()["error"] == "invalid_login_challenge"
+
+
+def test_changing_saved_kra_pin_invalidates_previous_verification(client):
+    import hashlib
+
+    identity = _authenticated_user(client)
+    first_pin = "A123456789B"
+    second_pin = "A987654321C"
+    assert _save_profile(client, identity, tax_identifier=first_pin).status_code == 200
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(
+            id=identity["user_id"], tenant_id=identity["tenant_id"]
+        ).one()
+        attributes = dict(account.attributes or {})
+        attributes["kra_pin_verification"] = {
+            "pin_sha256": hashlib.sha256(first_pin.encode("utf-8")).hexdigest(),
+            "status": "verified",
+            "verified_at": "2026-11-13T00:00:00+00:00",
+        }
+        account.attributes = attributes
+        session.commit()
+
+    assert _save_profile(client, identity, tax_identifier=second_pin).status_code == 200
+    verification = client.get("/auth/onboarding/verification", headers=_headers(identity))
+    assert verification.status_code == 200
+    kra_check = next(item for item in verification.get_json()["checks"] if item["type"] == "kra_pin")
+    assert kra_check["status"] == "pending"
+    assert kra_check["required"] is True
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(
+            id=identity["user_id"], tenant_id=identity["tenant_id"]
+        ).one()
+        assert account.attributes["kra_pin_verification"]["status"] == "superseded"
