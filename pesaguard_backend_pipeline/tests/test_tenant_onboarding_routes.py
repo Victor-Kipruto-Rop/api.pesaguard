@@ -269,7 +269,7 @@ def test_refresh_response_contains_identity_fields_required_for_session_restore(
     identity = _authenticated_user(client)
     response = client.post(
         "/auth/refresh",
-        json={"refresh_token": identity["refresh_token"]},
+        json={},
     )
     assert response.status_code == 200
     payload = response.get_json()
