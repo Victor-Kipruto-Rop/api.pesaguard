@@ -11,7 +11,7 @@ import re
 from dataclasses import dataclass
 
 
-PIN_PATTERN = re.compile(r"^[AP]\\d{9}[A-Z]$", re.IGNORECASE)
+PIN_PATTERN = re.compile(r"^[AP]\d{9}[A-Z]$", re.IGNORECASE)
 
 
 class KraServiceUnavailable(RuntimeError):
