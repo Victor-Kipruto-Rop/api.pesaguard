@@ -9,7 +9,7 @@ from .application.notification_service import NotificationService
 from .core.enums import CommunicationChannel, CommunicationPriority
 from .core.interfaces import NotificationRequest
 from .providers.email import EmailProviderConfig
-from .providers.factory import build_sms_provider
+from .providers.factory import build_sms_provider, build_resend_email_provider
 from .models import CommunicationSmsDevice
 from .webhooks import process_delivery_webhook
 
@@ -115,17 +115,22 @@ def create_webhook_blueprint(
         session = session_factory()
         try:
             priority = CommunicationPriority(str(payload.get("priority", "normal")).lower())
-            provider = email_provider_factory() if email_provider_factory is not None else None
-            config = EmailProviderConfig(
-                provider=str(payload.get("provider", "smtp_email")).lower(),
-                from_email=str(payload.get("from_email") or "no-reply@pesaguard.co.ke"),
-            )
-            email_service = EmailService(
-                session,
-                gateway_client=None,
-                config=config,
-                provider=provider,
-            )
+            provider = email_provider_factory() if email_provider_factory is not None else build_resend_email_provider()
+            variables = payload.get("variables") or {}
+            if not isinstance(variables, dict):
+                return jsonify({"error": {"code": "INVALID_REQUEST", "message": "variables must be an object."}}), 400
+            # Sender identity and provider are deployment-controlled. Never allow a
+            # tenant API caller to spoof the From address or choose another provider.
+            variables = {key: value for key, value in variables.items() if key not in {"html", "from", "from_email"}}
+            subject = payload.get("subject") or variables.get("subject") or "PesaGuard account notification"
+            if not isinstance(subject, str) or not subject.strip() or len(subject) > 200:
+                return jsonify({"error": {"code": "INVALID_REQUEST", "message": "subject must contain 1 to 200 characters."}}), 400
+            variables["subject"] = subject.strip()
+            variables.setdefault("tags", [
+                {"name": "product", "value": "pesaguard"},
+                {"name": "channel", "value": "communications"},
+            ])
+            email_service = EmailService(session, provider=provider)
             notification = email_service.enqueue(
                 NotificationRequest(
                     tenant_id=tenant_id,
@@ -135,7 +140,7 @@ def create_webhook_blueprint(
                     priority=priority,
                     idempotency_key=idempotency_key,
                     template_id=payload.get("template_id"),
-                    variables=payload.get("variables") or {},
+                    variables=variables,
                     correlation_id=request.headers.get("X-Correlation-ID"),
                     trace_id=request.headers.get("X-Trace-ID"),
                 )
