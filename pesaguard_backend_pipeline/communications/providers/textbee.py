@@ -63,7 +63,7 @@ class TextbeeProvider(ProviderAdapter):
             "recipients": [recipient],
             "message": request.message,
         }
-        device_id = metadata.get("deviceId") or os.getenv("TEXTBEE_DEVICE_ID")
+        device_id = metadata.get("deviceId")
         if device_id:
             payload["deviceId"] = str(device_id)
         sim_id = metadata.get("simSubscriptionId")
