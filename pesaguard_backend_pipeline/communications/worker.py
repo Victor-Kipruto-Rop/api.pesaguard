@@ -64,7 +64,7 @@ def process_outbox_once(
             if channel is CommunicationChannel.PUSH:
                 from .providers.factory import build_default_provider_for_channel
                 provider = build_default_provider_for_channel(channel)
-            elif notification.provider == "textbee":
+            elif use_configured_provider_factory and notification.provider == "textbee":
                 provider = build_textbee_provider()
             elif use_configured_provider_factory and notification.provider == "africas_talking":
                 # Preserve the provider selected when the notification was queued,
