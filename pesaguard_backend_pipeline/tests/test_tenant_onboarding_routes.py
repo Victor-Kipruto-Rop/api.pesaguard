@@ -323,7 +323,7 @@ def test_password_login_email_otp_challenge_is_one_time_and_issues_session(clien
     monkeypatch.setattr(
         advanced_features,
         "_mfa_policy_for_tenant",
-        lambda _tenant_id: {"email_otp_for_login": True, "allowed_factors": [], "challenge_ttl_seconds": 300},
+        lambda _tenant_id: {"email_otp_for_login": True, "allowed_factors": [], "required_for_roles": [], "challenge_ttl_seconds": 300},
     )
     challenge = client.post(
         "/auth/login",
