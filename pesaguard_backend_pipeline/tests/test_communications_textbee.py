@@ -100,7 +100,7 @@ def test_textbee_timestamped_signature_accepts_valid_and_rejects_tampered_body()
     timestamp = str(int(time.time()))
     body = b'{"webhookEvent":"MESSAGE_RECEIVED"}'
     digest = hmac.new(secret.encode(), timestamp.encode() + b"." + body, hashlib.sha256).hexdigest()
-    verify_textbee_signature(body, f"t={timestamp},v1={digest}", secret, now=1794570000)
+    verify_textbee_signature(body, f"t={timestamp},v1={digest}", secret, now=int(timestamp))
     with pytest.raises(ValueError, match="invalid"):
         verify_textbee_signature(body + b" ", f"t={timestamp},v1={digest}", secret, now=1794570000)
 
