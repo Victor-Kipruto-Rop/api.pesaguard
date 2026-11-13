@@ -170,7 +170,7 @@ def create_textbee_blueprint(session_factory, require_auth_fn, current_user_fn):
             existing = session.query(CommunicationWebhookEvent).filter_by(
                 provider="textbee", provider_event_id=event_id, event_type=event_type
             ).one_or_none()
-            if existing is not None:
+            if existing is not None and existing.processing_status in {"processed", "ignored"}:
                 return jsonify({"status": "duplicate"}), 200
 
             device = None
@@ -180,21 +180,30 @@ def create_textbee_blueprint(session_factory, require_auth_fn, current_user_fn):
                     provider="textbee", provider_device_id=device_id, enabled=1
                 ).one_or_none()
 
-            event = CommunicationWebhookEvent(
-                id=f"communication_webhook_{uuid.uuid4().hex}",
-                tenant_id=device.tenant_id if device else None,
-                provider="textbee",
-                provider_event_id=event_id,
-                event_type=event_type,
-                payload=payload,
-                payload_hash=hashlib.sha256(raw_body).hexdigest(),
-                status="received",
-                processing_status="pending",
-                signature_valid=1,
-                attempt_count=1,
-                received_at=datetime.now(timezone.utc),
-            )
-            session.add(event)
+            if existing is None:
+                event = CommunicationWebhookEvent(
+                    id=f"communication_webhook_{uuid.uuid4().hex}",
+                    tenant_id=device.tenant_id if device else None,
+                    provider="textbee",
+                    provider_event_id=event_id,
+                    event_type=event_type,
+                    payload=payload,
+                    payload_hash=hashlib.sha256(raw_body).hexdigest(),
+                    status="received",
+                    processing_status="pending",
+                    signature_valid=1,
+                    attempt_count=1,
+                    received_at=datetime.now(timezone.utc),
+                )
+                session.add(event)
+            else:
+                event = existing
+                event.tenant_id = device.tenant_id if device else event.tenant_id
+                event.payload = payload
+                event.payload_hash = hashlib.sha256(raw_body).hexdigest()
+                event.signature_valid = 1
+                event.attempt_count = (event.attempt_count or 0) + 1
+                event.last_error = None
 
             if event_type == "MESSAGE_RECEIVED":
                 if device is None:
@@ -299,6 +308,10 @@ def create_textbee_blueprint(session_factory, require_auth_fn, current_user_fn):
                     event.processing_status = "unprocessed"
                     event.status = "unmatched"
                     event.last_error = "No matching Textbee notification batch was found"
+                    session.commit()
+                    # Ask Textbee to retry; a provider event may race the
+                    # outbox worker's commit of the returned batch identifier.
+                    return jsonify({"status": "retryable_unmatched_delivery"}), 503
             else:
                 event.processing_status = "processed"
                 event.status = "ignored"
