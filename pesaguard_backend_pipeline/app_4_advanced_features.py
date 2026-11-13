@@ -3007,6 +3007,9 @@ def refresh_auth_tokens():
         "access_token": access_token,
         "refresh_token": replacement_refresh_token,
         "token_type": "Bearer",
+        "user_id": user.user_id,
+        "username": user.username,
+        "tenant_id": user.tenant_id,
         "expires_in": AuthRBAC.ACCESS_TOKEN_TTL_MINUTES * 60,
     }), 200
 
@@ -3080,11 +3083,14 @@ def verify_email():
     return jsonify({
         "status": "verified",
         "user_id": user_record.id,
+        "username": verified_account.username,
         "email": email,
         "tenant_id": tenant_id,
         "access_token": access_token,
         "refresh_token": refresh_token,
         "session_id": session_id,
+        "device_id": str(data.get("device_id") or ""),
+        "expires_in": AuthRBAC.ACCESS_TOKEN_TTL_MINUTES * 60,
     }), 200
 
 
@@ -7380,6 +7386,12 @@ def verify_onboarding_kra_pin():
 
     return jsonify({"status": result.status, "message": result.message}), 200
 
+
+# Register the authenticated onboarding endpoints on the same identity app so
+# both /auth/* and the canonical /api/v1/auth/* mount expose one contract.
+from pesaguard_backend_pipeline.onboarding_routes import create_onboarding_blueprint  # noqa: E402
+
+app.register_blueprint(create_onboarding_blueprint(SessionLocal))
 
 
 if __name__ == "__main__":
