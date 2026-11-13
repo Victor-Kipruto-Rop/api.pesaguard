@@ -2858,11 +2858,7 @@ def login():
                         otp_session.commit()
                         local_part, _, email_domain = user_record.email.partition("@")
                         masked_email = (local_part[:1] + "***@" + email_domain) if email_domain else "***"
-                        if _is_production_environment():
-                            if not email_service.smtp_server:
-                                otp_session.query(MFAChallenge).filter_by(id=challenge_id).update({MFAChallenge.status: "delivery_failed"})
-                                otp_session.commit()
-                                return _api_error("email_unavailable", "Sign-in verification email delivery is not configured.", 503)
+                        if runtime_environment() in {"production", "staging"}:
                             delivered, delivery_error = email_service._send_email(
                                 user_record.email,
                                 "Your PesaGuard sign-in verification code",
@@ -2885,7 +2881,7 @@ def login():
                             "loginChallengeExpiresAt": expires_at.isoformat(),
                             "loginChallengeResendAvailableAt": (_now_utc() + timedelta(seconds=30)).isoformat(),
                             "maskedLoginEmail": masked_email,
-                            **({"verification_code": code} if not _is_production_environment() else {}),
+                            **({"verification_code": code} if runtime_environment() not in {"production", "staging"} else {}),
                         }), 401
                     finally:
                         otp_session.close()
