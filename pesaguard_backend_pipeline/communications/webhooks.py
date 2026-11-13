@@ -173,9 +173,15 @@ def replay_webhook_event(session: Session, event_id: str, *, provider: str = "af
         raise ValueError("webhook event not found")
     if event.processing_status == "processed":
         return {"status": "already_processed", "event_id": event.id}
+    stored_payload = event.payload or {}
+    if event.provider == "resend":
+        resend_data = stored_payload.get("data") if isinstance(stored_payload.get("data"), dict) else {}
+        stored_message_id = _first_string(resend_data, "email_id", "id")
+    else:
+        stored_message_id = _first_string(stored_payload, "messageId", "messageID", "id")
     notification = session.query(CommunicationNotification).filter_by(
         provider=event.provider,
-        provider_message_id=_first_string(event.payload or {}, "messageId", "messageID", "id"),
+        provider_message_id=stored_message_id,
     ).one_or_none()
     event.attempt_count = (event.attempt_count or 0) + 1
     if notification is None:
@@ -292,3 +298,115 @@ def _publish_status_event(notification: CommunicationNotification, provider: str
         ))
     except Exception:
         pass
+
+
+
+_RESEND_EVENT_STATUSES = {
+    "email.sent": NotificationStatus.SENT,
+    "email.delivered": NotificationStatus.DELIVERED,
+    "email.delivery_delayed": NotificationStatus.SUBMITTED,
+    "email.opened": NotificationStatus.OPENED,
+    "email.clicked": NotificationStatus.CLICKED,
+    "email.bounced": NotificationStatus.BOUNCED,
+    "email.complained": NotificationStatus.COMPLAINED,
+    "email.failed": NotificationStatus.FAILED,
+    "email.suppressed": NotificationStatus.REJECTED,
+}
+
+
+def process_resend_delivery_event(
+    session: Session,
+    *,
+    provider_event_id: str,
+    event_type: str,
+    payload: Mapping[str, Any],
+    raw_body: bytes,
+) -> dict[str, Any]:
+    """Persist one verified Resend webhook and update its outbox notification.
+
+    The caller must verify the Svix signature against raw_body before invoking
+    this function. Unknown provider message IDs are retained for later replay.
+    """
+    if not provider_event_id or len(provider_event_id) > 255:
+        raise ValueError("Resend webhook event ID is invalid")
+    if event_type not in _RESEND_EVENT_STATUSES:
+        return {"status": "ignored"}
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    provider_message_id = _first_string(data, "email_id", "id")
+    if not provider_message_id:
+        raise ValueError("Resend webhook is missing data.email_id")
+
+    existing = session.query(CommunicationWebhookEvent).filter_by(
+        provider="resend", provider_event_id=provider_event_id, event_type=event_type
+    ).one_or_none()
+    if existing is not None:
+        return {"status": "duplicate", "event_id": existing.id}
+
+    notification = session.query(CommunicationNotification).filter_by(
+        provider="resend", provider_message_id=provider_message_id
+    ).one_or_none()
+    now = datetime.now(timezone.utc)
+    event_payload = {"type": event_type, "data": dict(data)}
+    event = CommunicationWebhookEvent(
+        id=f"communication_webhook_{uuid.uuid4().hex}",
+        tenant_id=notification.tenant_id if notification is not None else None,
+        provider="resend",
+        provider_event_id=provider_event_id,
+        event_type=event_type,
+        payload=event_payload,
+        payload_hash=_payload_hash(raw_body),
+        status="received",
+        processing_status="pending",
+        signature_valid=1,
+        attempt_count=1,
+        received_at=now,
+    )
+    session.add(event)
+    if notification is None:
+        event.processing_status = "unprocessed"
+        event.status = "unmatched"
+        event.last_error = "Resend callback does not reference a known PesaGuard email notification"
+        session.flush()
+        return {"status": "pending_review", "event_id": event.id}
+
+    status = _RESEND_EVENT_STATUSES[event_type]
+    current = NotificationStatus(notification.status)
+    # Provider events can arrive out of order. Never regress a delivered/opened
+    # message because a delayed "sent" event arrived afterwards. A bounce or
+    # complaint is authoritative and may supersede a prior delivery/open event.
+    terminal = {NotificationStatus.BOUNCED, NotificationStatus.COMPLAINED,
+                NotificationStatus.FAILED, NotificationStatus.REJECTED}
+    if current not in terminal:
+        if status in terminal:
+            notification.status = status.value
+        else:
+            try:
+                notification.status = transition(current, status)
+            except ValueError:
+                pass
+    if status == NotificationStatus.DELIVERED and notification.delivered_at is None:
+        notification.delivered_at = now
+        if notification.submitted_at is None:
+            notification.submitted_at = now
+    if status in {NotificationStatus.FAILED, NotificationStatus.BOUNCED, NotificationStatus.COMPLAINED,
+                  NotificationStatus.REJECTED} and notification.failed_at is None:
+        notification.failed_at = now
+    notification.updated_at = now
+    session.add(CommunicationDeliveryReport(
+        id=f"delivery_{uuid.uuid4().hex}",
+        notification_id=notification.id,
+        tenant_id=notification.tenant_id,
+        provider="resend",
+        provider_event_id=provider_event_id,
+        status=status.value,
+        raw_payload=event_payload,
+        received_at=now,
+        delivered_at=now if status == NotificationStatus.DELIVERED else None,
+    ))
+    event.processing_status = "processed"
+    event.status = "processed"
+    event.processed_at = now
+    session.flush()
+    _publish_status_event(notification, "resend", provider_event_id)
+    return {"status": "processed", "event_id": event.id, "notification_id": notification.id,
+            "delivery_status": notification.status}
