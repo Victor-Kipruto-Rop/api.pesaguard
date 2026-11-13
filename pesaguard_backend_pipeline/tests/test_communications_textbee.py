@@ -708,3 +708,57 @@ def test_webhook_body_limit_check_preserves_raw_body_for_signature_verification(
         request.environ.pop("CONTENT_LENGTH", None)
         assert is_payload_within_limit(request, max_body_bytes=1024)
         assert request.get_data(cache=False) == raw_body
+
+
+def test_textbee_history_sweep_uses_cursor_pagination(monkeypatch):
+    import pesaguard_backend_pipeline.communications.textbee_polling as polling
+
+    monkeypatch.setenv("TEXTBEE_API_KEY", "test-textbee-api-key")
+    monkeypatch.setattr(polling, "_enqueue_textbee_reply", lambda *args, **kwargs: None)
+    calls = []
+    pages = [
+        {
+            "data": [{
+                "_id": "cursor-sms-1", "direction": "received",
+                "sender": "+254712345681", "message": "Hello",
+                "receivedAt": "2026-11-13T10:00:00.000Z",
+            }],
+            "meta": {"hasMore": True, "nextCursor": "cursor-page-2"},
+        },
+        {
+            "data": [{
+                "_id": "cursor-sms-2", "direction": "received",
+                "sender": "+254712345682", "message": "Need help",
+                "receivedAt": "2026-11-13T10:01:00.000Z",
+            }],
+            "meta": {"hasMore": False, "nextCursor": None},
+        },
+    ]
+
+    def fake_get(url, *, headers, params, timeout):
+        calls.append({"url": url, "params": dict(params), "timeout": timeout})
+        index = 1 if "cursor" in params else 0
+        return FakeResponse(200, pages[index])
+
+    monkeypatch.setattr(polling.requests, "get", fake_get)
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    session = factory()
+    session.add(CommunicationSmsDevice(
+        id="device-cursor", tenant_id="tenant-cursor", provider="textbee",
+        provider_device_id="tb-cursor", inbox_number="+254700000021",
+        enabled=1, is_default=1,
+    ))
+    session.commit()
+
+    assert polling.sweep_textbee_message_history(session) == 2
+    assert len(calls) == 2
+    assert calls[1]["params"]["cursor"] == "cursor-page-2"
+    assert "page" not in calls[1]["params"]
+    messages = session.query(CommunicationConversationMessage).filter_by(direction="inbound").all()
+    assert {message.provider_message_id for message in messages} == {"cursor-sms-1", "cursor-sms-2"}
+    device = session.query(CommunicationSmsDevice).one()
+    assert device.last_history_sweep_at is not None
+    session.close()
+    engine.dispose()
