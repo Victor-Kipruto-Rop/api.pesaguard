@@ -423,6 +423,6 @@ def process_resend_delivery_event(
     event.status = "processed"
     event.processed_at = now
     session.flush()
-    _publish_status_event(notification, "resend", provider_event_id)
+    _publish_status_event(notification, "resend", provider_message_id)
     return {"status": "processed", "event_id": event.id, "notification_id": notification.id,
             "delivery_status": notification.status}
