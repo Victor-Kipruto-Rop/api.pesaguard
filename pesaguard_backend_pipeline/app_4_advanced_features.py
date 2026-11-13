@@ -2589,6 +2589,33 @@ def _verify_credentials(username: str, password: str) -> Optional[Dict[str, Any]
     return user
 
 
+def _set_refresh_cookie(response, refresh_token: str):
+    """Keep the rotating refresh credential in an HttpOnly host-only cookie."""
+    secure_cookie = runtime_environment() in {"production", "staging"} or bool(request.is_secure)
+    response.set_cookie(
+        "pesaguard_refresh",
+        refresh_token,
+        max_age=30 * 24 * 60 * 60,
+        httponly=True,
+        secure=secure_cookie,
+        samesite="Lax",
+        path="/",
+    )
+    return response
+
+
+def _clear_refresh_cookie(response):
+    secure_cookie = runtime_environment() in {"production", "staging"} or bool(request.is_secure)
+    response.delete_cookie(
+        "pesaguard_refresh",
+        path="/",
+        httponly=True,
+        secure=secure_cookie,
+        samesite="Lax",
+    )
+    return response
+
+
 @_idempotent_route("/auth/login", methods=["POST"])
 @rate_limit(max_requests_per_minute=30, tokens_per_request=1, endpoint_name="auth_login", fail_closed=True)
 def login():
@@ -2854,7 +2881,7 @@ def login():
         )
         _authentication_audit(tenant_id, "login.succeeded", "success", user_id=user_record.id, identifier=str(username), reason="password_verified")
         principal = _build_local_jwt_user(user_record)
-        return jsonify({
+        response = jsonify({
             "token": access_token,
             "access_token": access_token,
             "refresh_token": refresh_token,
@@ -2879,7 +2906,9 @@ def login():
                 "level": risk_result["risk_level"],
                 "signals": risk_result["signals"],
             },
-        }), 200
+        })
+        _set_refresh_cookie(response, refresh_token)
+        return response, 200
 
     user = _verify_credentials(username, password)
     if not user:
@@ -2961,7 +2990,7 @@ def login():
 
     logger.info("Successful login for username=%s tenant_id=%s", username, user["tenant_id"])
     _authentication_audit(user["tenant_id"], "login.succeeded", "success", user_id=f"user_{username}", identifier=str(username), reason="password_verified")
-    return jsonify({
+    response = jsonify({
         "token": token,
         "access_token": token,
         "refresh_token": refresh_token,
@@ -2973,7 +3002,9 @@ def login():
         "roles": user.get("roles", ["operator"]),
         "permissions": AuthRBAC._get_permissions_for_roles(user.get("roles", ["operator"])),
         "expires_in": AuthRBAC.ACCESS_TOKEN_TTL_MINUTES * 60,
-    }), 200
+    })
+    _set_refresh_cookie(response, refresh_token)
+    return response, 200
 
 
 @_idempotent_route("/auth/refresh", methods=["POST"])
@@ -2983,7 +3014,7 @@ def refresh_auth_tokens():
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict):
         return _api_error("invalid_request", "A JSON object is required.", 400)
-    token = payload.get("refresh_token")
+    token = payload.get("refresh_token") or request.cookies.get("pesaguard_refresh")
     if not isinstance(token, str) or not token.strip():
         return _api_error("invalid_request", "refresh_token is required.", 400)
 
@@ -3003,7 +3034,7 @@ def refresh_auth_tokens():
         tenant_id=user.tenant_id,
         roles=user.roles,
     )
-    return jsonify({
+    response = jsonify({
         "access_token": access_token,
         "refresh_token": replacement_refresh_token,
         "token_type": "Bearer",
@@ -3011,7 +3042,9 @@ def refresh_auth_tokens():
         "username": user.username,
         "tenant_id": user.tenant_id,
         "expires_in": AuthRBAC.ACCESS_TOKEN_TTL_MINUTES * 60,
-    }), 200
+    })
+    _set_refresh_cookie(response, replacement_refresh_token)
+    return response, 200
 
 
 @_idempotent_route("/auth/register", methods=["POST"])
@@ -3080,7 +3113,7 @@ def verify_email():
         request.remote_addr,
         authentication_method="email_verification",
     )
-    return jsonify({
+    response = jsonify({
         "status": "verified",
         "user_id": user_record.id,
         "username": verified_account.username,
@@ -3091,7 +3124,9 @@ def verify_email():
         "session_id": session_id,
         "device_id": str(data.get("device_id") or ""),
         "expires_in": AuthRBAC.ACCESS_TOKEN_TTL_MINUTES * 60,
-    }), 200
+    })
+    _set_refresh_cookie(response, refresh_token)
+    return response, 200
 
 
 @_idempotent_route("/auth/verify-email/resend", methods=["POST"])
@@ -3765,7 +3800,11 @@ def logout_current_session():
     session_id = str((request.get_json(silent=True) or {}).get("session_id") or "").strip()
     if not session_id:
         return _api_error("invalid_request", "session_id is required.", 400)
-    return revoke_session_route(session_id)
+    result = revoke_session_route(session_id)
+    response = result[0] if isinstance(result, tuple) else result
+    if hasattr(response, "delete_cookie"):
+        _clear_refresh_cookie(response)
+    return result
 
 
 @_idempotent_route("/auth/logout-all", methods=["POST"])
