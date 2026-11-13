@@ -7,6 +7,7 @@ customer documents to an ephemeral deployment filesystem.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import logging
@@ -471,8 +472,9 @@ def create_onboarding_blueprint(session_factory: Callable[[], Any]):
             return jsonify({"error": "invalid_evidence_storage_path"}), 400
         descriptor = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
-            with os.fdopen(descriptor, "wb") as handle:
-                handle.write(content)
+            encrypted_content = encrypt_value(base64.b64encode(content).decode("ascii")).encode("ascii")
+        with os.fdopen(descriptor, "wb") as handle:
+                handle.write(encrypted_content)
                 handle.flush()
                 os.fsync(handle.fileno())
         except Exception:
