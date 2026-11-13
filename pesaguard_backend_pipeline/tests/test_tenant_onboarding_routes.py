@@ -278,7 +278,10 @@ def test_refresh_response_contains_identity_fields_required_for_session_restore(
     assert payload["user_id"] == identity["user_id"]
     assert payload["tenant_id"] == identity["tenant_id"]
     assert payload["username"] == identity["email"]
+    assert payload["session_id"] == identity["session_id"]
     assert payload["expires_in"] > 0
+    verified = client.get("/auth/verify", headers={"Authorization": f"Bearer {payload['access_token']}"})
+    assert verified.status_code == 200
 
 
 def test_auth_cors_allows_credentials_only_for_configured_dashboard_origin(client, monkeypatch):
