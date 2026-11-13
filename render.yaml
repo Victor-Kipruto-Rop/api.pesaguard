@@ -342,8 +342,6 @@ projects:
                 value: https://api.textbee.dev/api/v1
               - key: TEXTBEE_API_KEY
                 sync: false
-              - key: TEXTBEE_DEVICE_ID
-                sync: false
               - key: OTEL_SERVICE_NAME
                 value: pesaguard-communications-worker
 
