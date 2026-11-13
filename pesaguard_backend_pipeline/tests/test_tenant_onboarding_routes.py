@@ -305,3 +305,54 @@ def test_auth_cors_allows_credentials_only_for_configured_dashboard_origin(clien
     assert rejected.status_code == 200
     assert "Access-Control-Allow-Origin" not in rejected.headers
     assert "Access-Control-Allow-Credentials" not in rejected.headers
+
+
+def test_password_login_email_otp_challenge_is_one_time_and_issues_session(client, monkeypatch):
+    import app_4_advanced_features as advanced_features
+
+    identity = _authenticated_user(client)
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(
+            id=identity["user_id"], tenant_id=identity["tenant_id"]
+        ).one()
+        account.mfa_enabled = True
+        session.commit()
+
+    monkeypatch.setattr(
+        advanced_features,
+        "_mfa_policy_for_tenant",
+        lambda _tenant_id: {"email_otp_for_login": True, "allowed_factors": [], "challenge_ttl_seconds": 300},
+    )
+    challenge = client.post(
+        "/auth/login",
+        json={"username": identity["email"], "password": identity["password"]},
+    )
+    assert challenge.status_code == 401
+    challenge_payload = challenge.get_json()
+    assert challenge_payload["error"] == "LOGIN_EMAIL_MFA_REQUIRED"
+    assert challenge_payload["loginChallengeTenantId"] == identity["tenant_id"]
+    assert challenge_payload["verification_code"]
+
+    verified = client.post(
+        "/auth/login/email-otp/verify",
+        json={
+            "challenge_id": challenge_payload["loginChallengeId"],
+            "tenant_id": identity["tenant_id"],
+            "code": challenge_payload["verification_code"],
+        },
+    )
+    assert verified.status_code == 200, verified.get_data(as_text=True)
+    session_payload = verified.get_json()
+    assert session_payload["access_token"]
+    assert session_payload["session_id"]
+
+    replay = client.post(
+        "/auth/login/email-otp/verify",
+        json={
+            "challenge_id": challenge_payload["loginChallengeId"],
+            "tenant_id": identity["tenant_id"],
+            "code": challenge_payload["verification_code"],
+        },
+    )
+    assert replay.status_code == 401
+    assert replay.get_json()["error"] == "invalid_login_challenge"
