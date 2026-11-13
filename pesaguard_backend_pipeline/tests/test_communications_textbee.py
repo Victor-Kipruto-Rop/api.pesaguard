@@ -360,4 +360,7 @@ def test_textbee_sent_and_delivery_states_follow_notification_lifecycle():
 
     assert transition("accepted", "sent") == "sent"
     assert transition("sent", "delivered") == "delivered"
-    from pesaguard_backend_pipeline.communications.core.state_machine import InvalidNotificationTransition\n\n    with pytest.raises(InvalidNotificationTransition):\n        transition("delivered", "sent")
+    from pesaguard_backend_pipeline.communications.core.state_machine import InvalidNotificationTransition
+
+    with pytest.raises(InvalidNotificationTransition):
+        transition("delivered", "sent")
