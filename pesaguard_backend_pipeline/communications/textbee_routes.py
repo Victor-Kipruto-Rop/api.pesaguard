@@ -95,6 +95,12 @@ def _verify_textbee_device(provider_device_id: str) -> None:
         body = {}
     if isinstance(body, dict) and body.get("success") is False:
         raise ValueError(str(body.get("message") or "Textbee device verification failed"))
+    device = body.get("data", body) if isinstance(body, dict) else {}
+    if isinstance(device, dict):
+        if device.get("enabled") is False:
+            raise ValueError("Textbee device is disabled; enable it before registering")
+        if device.get("receiveSMSEnabled") is False:
+            raise ValueError("Enable Receive SMS in the Textbee Android app before registering this device")
 
 
 def _enqueue_textbee_reply(session, *, tenant_id: str, device: CommunicationSmsDevice,
