@@ -3047,6 +3047,7 @@ def refresh_auth_tokens():
         username=user.username,
         tenant_id=user.tenant_id,
         roles=user.roles,
+        session_id=user.session_id,
     )
     response = jsonify({
         "access_token": access_token,
@@ -3055,6 +3056,7 @@ def refresh_auth_tokens():
         "user_id": user.user_id,
         "username": user.username,
         "tenant_id": user.tenant_id,
+        "session_id": user.session_id or "",
         "expires_in": AuthRBAC.ACCESS_TOKEN_TTL_MINUTES * 60,
     })
     _set_refresh_cookie(response, replacement_refresh_token)
