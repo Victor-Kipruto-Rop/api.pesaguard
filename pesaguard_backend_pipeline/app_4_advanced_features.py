@@ -789,10 +789,24 @@ def _incident_belongs_to_tenant(session, incident_id: str, tenant_id: str) -> Op
 
 @app.after_request
 def _inject_security_headers(response: Response) -> Response:
-    """Inject robust security and CORS headers into all API responses."""
-    response.headers["Access-Control-Allow-Origin"] = os.getenv("PESAGUARD_ALLOWED_ORIGIN", "")
+    """Inject security headers and exact-origin credentialed CORS for dashboard auth."""
+    origin = request.headers.get("Origin", "").strip()
+    configured_origins = {
+        item.strip().rstrip("/")
+        for item in os.getenv(
+            "PESAGUARD_CORS_ALLOWED_ORIGINS",
+            os.getenv("PESAGUARD_ALLOWED_ORIGIN", ""),
+        ).split(",")
+        if item.strip()
+    }
+    if origin and origin.rstrip("/") in configured_origins:
+        response.headers["Access-Control-Allow-Origin"] = origin
+        response.headers["Access-Control-Allow-Credentials"] = "true"
+        response.headers["Vary"] = "Origin"
     response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
-    response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+    response.headers["Access-Control-Allow-Headers"] = (
+        "Content-Type, Authorization, Idempotency-Key, X-Correlation-ID, X-Request-ID"
+    )
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["X-XSS-Protection"] = "1; mode=block"
