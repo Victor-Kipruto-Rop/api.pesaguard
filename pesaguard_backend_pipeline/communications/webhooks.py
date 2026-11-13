@@ -179,6 +179,14 @@ def replay_webhook_event(session: Session, event_id: str, *, provider: str = "af
         stored_message_id = _first_string(resend_data, "email_id", "id")
     else:
         stored_message_id = _first_string(stored_payload, "messageId", "messageID", "id")
+    if event.provider == "resend":
+        return process_resend_delivery_event(
+            session,
+            provider_event_id=event.provider_event_id,
+            event_type=event.event_type,
+            payload=event.payload,
+            raw_body=b"",
+        )
     notification = session.query(CommunicationNotification).filter_by(
         provider=event.provider,
         provider_message_id=stored_message_id,
@@ -339,7 +347,7 @@ def process_resend_delivery_event(
     existing = session.query(CommunicationWebhookEvent).filter_by(
         provider="resend", provider_event_id=provider_event_id, event_type=event_type
     ).one_or_none()
-    if existing is not None:
+    if existing is not None and existing.processing_status == "processed":
         return {"status": "duplicate", "event_id": existing.id}
 
     notification = session.query(CommunicationNotification).filter_by(
@@ -347,21 +355,29 @@ def process_resend_delivery_event(
     ).one_or_none()
     now = datetime.now(timezone.utc)
     event_payload = {"type": event_type, "data": dict(data)}
-    event = CommunicationWebhookEvent(
-        id=f"communication_webhook_{uuid.uuid4().hex}",
-        tenant_id=notification.tenant_id if notification is not None else None,
-        provider="resend",
-        provider_event_id=provider_event_id,
-        event_type=event_type,
-        payload=event_payload,
-        payload_hash=_payload_hash(raw_body),
-        status="received",
-        processing_status="pending",
-        signature_valid=1,
-        attempt_count=1,
-        received_at=now,
-    )
-    session.add(event)
+    if existing is None:
+        event = CommunicationWebhookEvent(
+            id=f"communication_webhook_{uuid.uuid4().hex}",
+            tenant_id=notification.tenant_id if notification is not None else None,
+            provider="resend",
+            provider_event_id=provider_event_id,
+            event_type=event_type,
+            payload=event_payload,
+            payload_hash=_payload_hash(raw_body),
+            status="received",
+            processing_status="pending",
+            signature_valid=1,
+            attempt_count=1,
+            received_at=now,
+        )
+        session.add(event)
+    else:
+        event = existing
+        event.attempt_count = (event.attempt_count or 0) + 1
+        if notification is not None:
+            event.tenant_id = notification.tenant_id
+        event.status = "received"
+        event.last_error = None
     if notification is None:
         event.processing_status = "unprocessed"
         event.status = "unmatched"
