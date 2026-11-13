@@ -344,16 +344,16 @@ def create_textbee_blueprint(session_factory, require_auth_fn, current_user_fn):
                     except Exception:
                         # Out-of-order provider events must not regress a terminal state.
                         pass
-                    if target == "delivered":
+                    if target == "delivered" and notification.status == "delivered":
                         notification.delivered_at = datetime.now(timezone.utc)
-                    if target == "failed":
+                    if target == "failed" and notification.status == "failed":
                         notification.failed_at = datetime.now(timezone.utc)
                     conversation_message = session.query(CommunicationConversationMessage).filter_by(
                         provider="textbee",
                         provider_message_id=f"notification:{notification.id}",
                     ).one_or_none()
                     if conversation_message is not None:
-                        conversation_message.status = target
+                        conversation_message.status = notification.status
                     event.tenant_id = notification.tenant_id
                     event.processing_status = "processed"
                     event.status = "processed"
