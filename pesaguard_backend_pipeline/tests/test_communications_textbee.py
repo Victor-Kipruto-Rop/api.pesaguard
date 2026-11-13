@@ -14,16 +14,18 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from pesaguard_backend_pipeline.models import Base
-from pesaguard_backend_pipeline.communications.core.enums import CommunicationChannel
+from pesaguard_backend_pipeline.communications.core.enums import CommunicationChannel, CommunicationPriority
 from pesaguard_backend_pipeline.communications.core.interfaces import NotificationRequest
 from pesaguard_backend_pipeline.communications.models import (
     CommunicationConversation,
     CommunicationConversationMessage,
+    CommunicationConsent,
     CommunicationNotification,
     CommunicationOutboxEntry,
     CommunicationSmsDevice,
 )
 from pesaguard_backend_pipeline.communications.providers.textbee import TextbeeProvider
+from pesaguard_backend_pipeline.communications.application.notification_service import NotificationService
 from pesaguard_backend_pipeline.communications.textbee_routes import (
     create_textbee_blueprint,
     verify_textbee_signature,
@@ -544,3 +546,54 @@ def test_communications_console_exposes_sms_send_and_two_way_inbox():
     assert "/api/v1/communications/inbox" in script
     assert "/api/v1/communications/textbee/devices" in script
     assert '@app.get("/communications/")' in dashboard_app
+
+
+def test_stop_command_blocks_marketing_sms_but_not_transactional_sms(monkeypatch):
+    from pesaguard_backend_pipeline.communications.textbee_routes import _automated_reply
+
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    session = factory()
+    device = CommunicationSmsDevice(
+        id="device-stop", tenant_id="tenant-stop", provider="textbee",
+        provider_device_id="tb-stop", inbox_number="+254700000020",
+        enabled=1, is_default=1,
+    )
+    conversation = CommunicationConversation(
+        id="conversation-stop", tenant_id="tenant-stop", device_id="device-stop",
+        contact_phone="+254712345678", status="open", automation_enabled=1,
+    )
+    session.add_all([device, conversation])
+    session.commit()
+
+    reply = _automated_reply(
+        session, tenant_id="tenant-stop", device=device, conversation=conversation,
+        sender="+254712345678", body="STOP", message_id="stop-1",
+    )
+    assert "opted out of marketing SMS" in reply
+    consent = session.query(CommunicationConsent).filter_by(
+        tenant_id="tenant-stop", recipient="+254712345678", channel="sms"
+    ).one()
+    assert consent.granted == 0
+    assert consent.purpose == "marketing"
+
+    provider = TextbeeProvider(api_key="test-key", http=FakeHTTP())
+    marketing = NotificationRequest(
+        tenant_id="tenant-stop", recipient="+254712345678", message="Offer",
+        channel=CommunicationChannel.SMS, priority=CommunicationPriority.NORMAL,
+        idempotency_key="marketing-after-stop", variables={"purpose": "marketing"},
+    )
+    with pytest.raises(ValueError, match="marketing consent is required"):
+        NotificationService(session, provider).enqueue(marketing)
+
+    # Essential transactional messages remain eligible after a marketing opt-out.
+    transactional = NotificationRequest(
+        tenant_id="tenant-stop", recipient="+254712345678", message="Security alert",
+        channel=CommunicationChannel.SMS, priority=CommunicationPriority.CRITICAL,
+        idempotency_key="transactional-after-stop", variables={"purpose": "transactional"},
+    )
+    queued = NotificationService(session, provider).enqueue(transactional)
+    assert queued.status == "queued"
+    session.close()
+    engine.dispose()
