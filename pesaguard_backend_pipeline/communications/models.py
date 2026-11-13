@@ -386,6 +386,7 @@ class CommunicationSmsDevice(Base):
     sim_subscription_id = Column(Integer, nullable=True)
     enabled = Column(Integer, nullable=False, default=1, server_default="1")
     is_default = Column(Integer, nullable=False, default=0, server_default="0")
+    last_history_sweep_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, server_default="now()")
     updated_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, server_default="now()")
 
