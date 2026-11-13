@@ -66,7 +66,15 @@ def _enqueue_policy_sms_event(session: Session, event: dict[str, Any], provider_
         priority=decision.priority,
         template_id=decision.template,
         idempotency_key=event_id,
-        variables={"purpose": "transactional", "event": event_name, "policy_reasons": list(decision.reasons)},
+        variables={
+            "purpose": "transactional",
+            "event": event_name,
+            "policy_reasons": list(decision.reasons),
+            "policy_fallback_channels": [channel.value for channel in decision.fallback_channels],
+            "fallback_email_recipient": str(event.get("recipient_email") or context.get("recipient_email") or "").strip().lower(),
+            "fallback_email_subject": str(context.get("email_subject") or context.get("subject") or context.get("title") or "PesaGuard transaction alert")[:200],
+            "fallback_email_message": str(context.get("email_message") or context.get("message") or context.get("summary") or message)[:12000],
+        },
         correlation_id=event.get("correlation_id"),
         trace_id=event.get("trace_id"),
     ))
@@ -275,6 +283,40 @@ def _handle_send_failure(
     )
     if notification.failed_at is None and not will_retry:
         notification.failed_at = datetime.now(timezone.utc)
+
+    # Only activate configured fallback channels after the primary send is
+    # terminal. Stable idempotency prevents duplicate fallback emails if the
+    # worker replays the same failed outbox entry.
+    fallback_channels = set((notification.metadata_json or {}).get("policy_fallback_channels") or [])
+    fallback_email = str((notification.metadata_json or {}).get("fallback_email_recipient") or "").strip().lower()
+    if (
+        not will_retry
+        and notification.channel == CommunicationChannel.SMS.value
+        and "email" in fallback_channels
+        and fallback_email
+    ):
+        try:
+            from .application.notification_service import NotificationService
+            from .providers.factory import build_resend_email_provider
+            variables = dict(notification.metadata_json or {})
+            subject = str(variables.get("fallback_email_subject") or "PesaGuard transaction alert")[:200]
+            message = str(variables.get("fallback_email_message") or notification.message)[:12000]
+            NotificationService(session, build_resend_email_provider()).enqueue(NotificationRequest(
+                tenant_id=notification.tenant_id,
+                recipient=fallback_email,
+                message=message,
+                channel=CommunicationChannel.EMAIL,
+                priority=CommunicationPriority(notification.priority),
+                template_id=notification.template_id,
+                idempotency_key=f"{notification.id}:fallback:email"[:255],
+                variables={"purpose": "transactional", "subject": subject, "title": subject,
+                           "fallback_for_notification": notification.id},
+                correlation_id=notification.correlation_id,
+                trace_id=notification.trace_id,
+            ))
+        except Exception:
+            logger.exception("Configured Resend fallback email could not be queued for notification=%s", notification.id)
+
     if publish_events:
         _publish_transition(notification, provider_name, notification.provider_message_id)
     if failure_count >= _PROVIDER_FAILURE_THRESHOLD:
