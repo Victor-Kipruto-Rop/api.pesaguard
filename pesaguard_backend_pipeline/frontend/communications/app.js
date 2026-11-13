@@ -136,6 +136,13 @@ function connect() {
   state.baseUrl = url.replace(/\/+$/, "");
   state.token = token; // kept only on this object, for this tab, for this page load
   state.tenant = decodeTenant(token);
+  state.selectedConversationId = "";
+  clearChildren(els.conversationList);
+  clearChildren(els.conversationThread);
+  els.replyBody.value = "";
+  els.replyBody.disabled = true;
+  els.replySubmit.disabled = true;
+  els.resumeAutomation.disabled = true;
   setConnectionError("");
   setSessionState("connected");
   clearChildren(els.tenantBanner);
@@ -154,6 +161,15 @@ function disconnect() {
   setSessionState("disconnected");
   clearChildren(els.tenantBanner);
   clearChildren(els.results);
+  clearChildren(els.conversationList);
+  clearChildren(els.conversationThread);
+  els.conversationMode.textContent = "";
+  els.replyBody.value = "";
+  els.replyBody.disabled = true;
+  els.replySubmit.disabled = true;
+  els.resumeAutomation.disabled = true;
+  els.sendSmsStatus.textContent = "";
+  els.registerDeviceStatus.textContent = "";
 }
 
 function clearToken() {
@@ -161,8 +177,7 @@ function clearToken() {
   // but an older build might have, so proactively remove any leftover value.
   localStorage.removeItem('pg_token');
   els.token.value = "";
-  state.token = "";
-  setSessionState(state.baseUrl ? "connected, no token" : "disconnected");
+  disconnect();
 }
 
 async function api(path, { params, method = "GET", body } = {}) {
