@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -96,7 +97,7 @@ def test_textbee_provider_treats_rate_limit_as_retryable():
 
 def test_textbee_timestamped_signature_accepts_valid_and_rejects_tampered_body():
     secret = "a-secure-test-webhook-secret-at-least-20"
-    timestamp = "1794570000"
+    timestamp = str(int(time.time()))
     body = b'{"webhookEvent":"MESSAGE_RECEIVED"}'
     digest = hmac.new(secret.encode(), timestamp.encode() + b"." + body, hashlib.sha256).hexdigest()
     verify_textbee_signature(body, f"t={timestamp},v1={digest}", secret, now=1794570000)
