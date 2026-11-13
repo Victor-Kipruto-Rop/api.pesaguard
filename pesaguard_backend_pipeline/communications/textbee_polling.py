@@ -55,7 +55,6 @@ def sweep_textbee_message_history(session: Session, *, now: datetime | None = No
             "to": now.isoformat(),
             "order": "asc",
             "limit": 100,
-            "page": 1,
         }
         headers = {"x-api-key": api_key, "Accept": "application/json"}
         try:
@@ -82,19 +81,18 @@ def sweep_textbee_message_history(session: Session, *, now: datetime | None = No
         if not isinstance(first_body, dict) or not isinstance(first_body.get("data"), list):
             logger.warning("Textbee history sweep returned an unexpected response for device %s", device.id)
             continue
-        meta = first_body.get("meta", {}) if isinstance(first_body.get("meta"), dict) else {}
-        try:
-            total_pages = min(1000, max(1, int(meta.get("totalPages", 1))))
-        except (TypeError, ValueError):
-            total_pages = 1
-
         device_processed = 0
         sweep_complete = True
-        for page in range(1, total_pages + 1):
-            if page == 1:
+        cursor = None
+        page_number = 0
+        while page_number < 1000:
+            if page_number == 0:
                 body = first_body
             else:
-                page_params = {**params, "page": page}
+                if not cursor:
+                    sweep_complete = False
+                    break
+                page_params = {**params, "cursor": cursor}
                 try:
                     response = requests.get(
                         f"{base_url}/gateway/messages",
@@ -103,28 +101,27 @@ def sweep_textbee_message_history(session: Session, *, now: datetime | None = No
                         timeout=15,
                     )
                 except requests.RequestException:
-                    logger.exception("Textbee history page %s failed for device %s", page, device.id)
+                    logger.exception("Textbee history cursor page failed for device %s", device.id)
                     sweep_complete = False
                     break
                 if response.status_code != 200:
                     logger.warning(
-                        "Textbee history page %s returned HTTP %s for device %s",
-                        page, response.status_code, device.id,
+                        "Textbee history cursor page returned HTTP %s for device %s",
+                        response.status_code, device.id,
                     )
                     sweep_complete = False
                     break
                 try:
                     body = response.json()
                 except ValueError:
-                    logger.warning("Textbee history page %s returned invalid JSON", page)
+                    logger.warning("Textbee history cursor page returned invalid JSON for device %s", device.id)
                     sweep_complete = False
                     break
 
-            messages = body.get("data", []) if isinstance(body, dict) else None
-            if not isinstance(messages, list):
+            if not isinstance(body, dict) or not isinstance(body.get("data"), list):
                 sweep_complete = False
                 break
-            for item in messages:
+            for item in body["data"]:
                 if not isinstance(item, dict):
                     continue
                 sms_id = str(item.get("_id") or "").strip()
@@ -201,6 +198,19 @@ def sweep_textbee_message_history(session: Session, *, now: datetime | None = No
                     logger.exception("Textbee poll recovery could not queue auto-reply for %s", sms_id)
                 device_processed += 1
             session.commit()
+            page_number += 1
+            meta = body.get("meta", {}) if isinstance(body.get("meta"), dict) else {}
+            if not meta.get("hasMore", False):
+                break
+            next_cursor = meta.get("nextCursor")
+            if not isinstance(next_cursor, str) or not next_cursor:
+                sweep_complete = False
+                break
+            cursor = next_cursor
+        else:
+            # Do not checkpoint an incomplete sweep; a later run resumes from
+            # the overlapping lookback window and safely deduplicates messages.
+            sweep_complete = False
 
         if sweep_complete:
             device.last_history_sweep_at = now
