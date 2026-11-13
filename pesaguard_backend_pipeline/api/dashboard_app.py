@@ -647,11 +647,12 @@ _ALLOWED_PROVIDER_CONFIG_KEYS = {
     },
     "api_configuration": {
         "base_url", "endpoint", "host", "port", "timeout", "verify_tls",
-        "api_version", "region", "sandbox",
+        "api_version", "region", "sandbox", "register_callbacks",
     },
     "account_configuration": {
         "account_id", "account_name", "country", "currency", "paybill",
-        "shortcode", "till_number", "merchant_id",
+        "shortcode", "shortcode_type", "business_identifier_name",
+        "till_number", "merchant_id",
     },
     "metadata": {"description", "environment", "owner", "tags"},
     "webhook_configuration": {"url", "events", "timeout", "verify_tls", "secret", "signing_secret"},
