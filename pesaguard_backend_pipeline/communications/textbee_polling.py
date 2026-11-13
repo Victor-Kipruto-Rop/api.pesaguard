@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import uuid
 from datetime import datetime, timedelta, timezone
 
 import requests
@@ -81,6 +82,7 @@ def sweep_textbee_message_history(session: Session, *, now: datetime | None = No
             total_pages = 1
 
         device_processed = 0
+        sweep_complete = True
         for page in range(1, total_pages + 1):
             if page == 1:
                 body = first_body
@@ -95,6 +97,7 @@ def sweep_textbee_message_history(session: Session, *, now: datetime | None = No
                     )
                 except requests.RequestException:
                     logger.exception("Textbee history page %s failed for device %s", page, device.id)
+                    sweep_complete = False
                     break
                 if response.status_code != 200:
                     logger.warning(
@@ -136,7 +139,7 @@ def sweep_textbee_message_history(session: Session, *, now: datetime | None = No
                 ).one_or_none()
                 if conversation is None:
                     conversation = CommunicationConversation(
-                        id=f"conversation_{__import__('uuid').uuid4().hex}",
+                        id=f"conversation_{uuid.uuid4().hex}",
                         tenant_id=device.tenant_id,
                         device_id=device.id,
                         contact_phone=sender,
@@ -155,7 +158,7 @@ def sweep_textbee_message_history(session: Session, *, now: datetime | None = No
                     created_at = now
 
                 session.add(CommunicationConversationMessage(
-                    id=f"conversation_message_{__import__('uuid').uuid4().hex}",
+                    id=f"conversation_message_{uuid.uuid4().hex}",
                     tenant_id=device.tenant_id,
                     conversation_id=conversation.id,
                     provider="textbee",
