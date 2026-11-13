@@ -23,6 +23,50 @@ from .cost import build_cost
 from .incidents import report_incident, sla_breach
 from .models import CommunicationAttempt, CommunicationConversationMessage, CommunicationNotification, CommunicationSmsDevice
 from .outbox import claim_entries, complete_entry, fail_entry
+
+
+def _enqueue_policy_sms_event(session: Session, event: dict[str, Any], provider_factory: Callable[[], Any]) -> bool:
+    """Enqueue SMS only when the event policy explicitly selects SMS.
+
+    This is the final guard against accidentally turning high-volume ingestion
+    or successful transaction events into one message per ledger row.
+    """
+    from .application.notification_service import NotificationService
+    from .policy import NotificationPolicyEngine
+
+    tenant_id = str(event.get("tenant_id") or "").strip()
+    event_name = str(event.get("event") or "").strip()
+    if not tenant_id or not event_name:
+        return False
+    context = event.get("context") if isinstance(event.get("context"), dict) else {}
+    decision = NotificationPolicyEngine().decide(
+        event_name,
+        tenant_id=tenant_id,
+        tenant_config=event.get("tenant_config") if isinstance(event.get("tenant_config"), dict) else None,
+        context=context,
+    )
+    if CommunicationChannel.SMS not in decision.channels:
+        return False
+
+    event_id = str(event.get("event_id") or event.get("id") or "").strip()
+    if not event_id:
+        return False
+    message = context.get("message")
+    if not isinstance(message, str) or not message.strip():
+        message = str(decision.template or event_name)
+    NotificationService(session, provider_factory()).enqueue(NotificationRequest(
+        tenant_id=tenant_id,
+        recipient=str(event.get("recipient") or ""),
+        message=message[:1600],
+        channel=CommunicationChannel.SMS,
+        priority=decision.priority,
+        template_id=decision.template,
+        idempotency_key=event_id,
+        variables={"purpose": "transactional", "event": event_name, "policy_reasons": list(decision.reasons)},
+        correlation_id=event.get("correlation_id"),
+        trace_id=event.get("trace_id"),
+    ))
+    return True
 from .providers.factory import build_sms_provider, build_africas_talking_provider, build_textbee_provider
 
 logger = logging.getLogger(__name__)
@@ -258,9 +302,7 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
                 from .application.notification_service import NotificationService
                 event_name = str(event.get("event") or "")
                 push_event_types = {
-                    "transaction.received": "transaction_received",
-                    "transaction.pending": "transaction_received",
-                    "transaction.failed": "transaction_received",
+                    "transaction.failed": "transaction_failed",
                     "transaction.mismatch": "reconciliation_exception",
                     "reconciliation.exception_created": "reconciliation_exception",
                     "reconciliation.completed": "reconciliation_completed",
@@ -279,7 +321,7 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
                     from .core.enums import CommunicationChannel
                     from .providers.factory import build_default_provider_for_channel
                     title_body = {
-                        "transaction_received": ("M-Pesa activity received", "A new M-Pesa transaction callback was received. Open PesaGuard to review."),
+                        "transaction_failed": ("Transaction failed", "A transaction failed and requires review. Open PesaGuard for details."),
                         "reconciliation_exception": ("Reconciliation needs attention", "A reconciliation exception requires review. Open PesaGuard to investigate."),
                         "reconciliation_completed": ("Reconciliation completed", "A reconciliation run has completed. Open PesaGuard to review the results."),
                         "report_ready": ("Report is ready", "A requested report is ready to view in PesaGuard."),
@@ -297,15 +339,11 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
                         correlation_id=event.get("correlation_id"),
                         trace_id=event.get("trace_id"),
                     ))
-                elif event.get("delivery_channel") != "push":
-                    NotificationService(session, provider_factory()).enqueue(NotificationRequest(
-                        tenant_id=event["tenant_id"],
-                        recipient=event["recipient"],
-                        message=str(event.get("context", {}).get("message", event_name)),
-                        idempotency_key=event_id,
-                        correlation_id=event.get("correlation_id"),
-                        trace_id=event.get("trace_id"),
-                    ))
+                elif event.get("delivery_channel") in {None, "", "sms", "textbee", "africas_talking"}:
+                    # Event policy is authoritative: routine transaction.received,
+                    # transaction.pending and ordinary transaction.completed events
+                    # do not create individual SMS messages.
+                    _enqueue_policy_sms_event(session, event, provider_factory)
             session.commit()
             consumer.commit()
         except Exception:
