@@ -3,6 +3,7 @@ from __future__ import annotations
 import html
 import os
 import re
+from urllib.parse import urlsplit
 from typing import Any
 
 import requests
@@ -49,8 +50,12 @@ class ResendEmailProvider(ProviderAdapter):
         safe_message = html.escape(message).replace("\n", "<br>")
         action_url = variables.get("action_url")
         action = ""
-        if isinstance(action_url, str) and action_url.startswith("https://") and len(action_url) <= 2048:
-            label = html.escape(str(variables.get("action_label") or "Open PesaGuard"))
+        if isinstance(action_url, str) and len(action_url) <= 2048:
+            parsed_action = urlsplit(action_url)
+            host = (parsed_action.hostname or "").lower()
+            allowed_host = host == "pesaguard.co.ke" or host.endswith(".pesaguard.co.ke")
+            if parsed_action.scheme == "https" and allowed_host and not parsed_action.username and not parsed_action.password:
+                label = html.escape(str(variables.get("action_label") or "Open PesaGuard"))
             action = (
                 '<p style="margin:28px 0 0"><a href="' + html.escape(action_url, quote=True)
                 + '" style="display:inline-block;background:#16865b;color:#fff;text-decoration:none;'
