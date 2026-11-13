@@ -23,7 +23,7 @@ from .cost import build_cost
 from .incidents import report_incident, sla_breach
 from .models import CommunicationAttempt, CommunicationNotification, CommunicationSmsDevice
 from .outbox import claim_entries, complete_entry, fail_entry
-from .providers.factory import build_sms_provider
+from .providers.factory import build_sms_provider, build_africas_talking_provider, build_textbee_provider
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +39,7 @@ def process_outbox_once(
     limit: int = 50,
     publish_events: bool = True,
 ) -> int:
+    use_configured_provider_factory = provider_factory is None
     provider_factory = provider_factory or build_sms_provider
     worker_id = worker_id or f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
     entries = claim_entries(session, worker_id=worker_id, limit=limit)
@@ -63,6 +64,12 @@ def process_outbox_once(
             if channel is CommunicationChannel.PUSH:
                 from .providers.factory import build_default_provider_for_channel
                 provider = build_default_provider_for_channel(channel)
+            elif notification.provider == "textbee":
+                provider = build_textbee_provider()
+            elif use_configured_provider_factory and notification.provider == "africas_talking":
+                # Preserve the provider selected when the notification was queued,
+                # even if the deployment's default provider changes later.
+                provider = build_africas_talking_provider()
             else:
                 provider = provider_factory()
             variables = dict(notification.metadata_json or {})
