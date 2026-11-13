@@ -160,9 +160,9 @@ def _automated_reply(session, *, tenant_id: str, device: CommunicationSmsDevice,
             consent.purpose = "marketing"
             consent.source = "textbee_stop"
             consent.updated_at = datetime.now(timezone.utc)
-        return "PesaGuard: You have been opted out of non-essential SMS. Contact your SACCO if you need to change this preference."
+        return "PesaGuard: You have been opted out of marketing SMS. Essential service and security messages may still be sent."
     if command == "HELP":
-        return "PesaGuard Support: Reply STATUS for help with a transaction, SUPPORT to speak with the team, or STOP to opt out of non-essential SMS."
+        return "PesaGuard Support: Reply STATUS for help with a transaction, SUPPORT to speak with the team, or STOP to opt out of marketing SMS."
     if command == "SUPPORT":
         conversation.automation_enabled = 0
         conversation.status = "open"
