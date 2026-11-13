@@ -79,6 +79,12 @@ projects:
                 value: "false"
               - key: AFRICASTALKING_ENVIRONMENT
                 value: sandbox
+              - key: KRA_API_BASE_URL
+                value: https://sbx.kra.go.ke
+              - key: KRA_CONSUMER_KEY
+                sync: false
+              - key: KRA_CONSUMER_SECRET
+                sync: false
               # These are Render's actual staging region labels, not a claim of
               # in-country Kenyan residency. Staging must use synthetic data.
               - key: DEPLOYMENT_REGION
