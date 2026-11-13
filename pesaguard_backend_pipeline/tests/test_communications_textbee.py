@@ -242,7 +242,15 @@ def test_textbee_support_keyword_pauses_automation(monkeypatch):
         engine.dispose()
 
 
-def test_tenant_admin_can_register_default_textbee_device():
+def test_tenant_admin_can_register_default_textbee_device(monkeypatch):
+    import pesaguard_backend_pipeline.communications.textbee_routes as routes
+
+    monkeypatch.setenv("TEXTBEE_API_KEY", "test-textbee-api-key")
+    monkeypatch.setattr(
+        routes.requests,
+        "get",
+        lambda *args, **kwargs: FakeResponse(200, {"success": True, "data": {"_id": "tb-device-admin"}}),
+    )
     engine = create_engine("sqlite://")
     import pesaguard_backend_pipeline.communications.models  # noqa: F401
     Base.metadata.create_all(engine)
