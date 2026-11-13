@@ -33,6 +33,15 @@ cd pesaguard_backend_pipeline
 alembic upgrade head
 ```
 
+## PesaGuard communications console
+
+After deploying the API build, open the same-origin console at:
+
+- Production: `https://api.pesaguard.co.ke/communications/`
+- Staging: use the staging API's external HTTPS URL followed by `/communications/`.
+
+Connect with a PesaGuard access token that has the appropriate `read:communications`, `send:communications` and `manage:communications` permissions. The token remains in the current browser tab's memory. The console supports manual SMS submission, delivery history, device registration, the two-way inbox, agent replies and resuming automation.
+
 ## Textbee Android setup
 
 1. Register the Android phone in the Textbee dashboard.
