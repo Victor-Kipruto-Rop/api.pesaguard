@@ -10,6 +10,7 @@ from .core.enums import CommunicationChannel, CommunicationPriority
 from .core.interfaces import NotificationRequest
 from .providers.email import EmailProviderConfig
 from .providers.factory import build_sms_provider
+from .models import CommunicationSmsDevice
 from .webhooks import process_delivery_webhook
 
 
@@ -41,9 +42,36 @@ def create_webhook_blueprint(
         session = session_factory()
         try:
             priority = CommunicationPriority(str(payload.get("priority", "normal")).lower())
+            provider = provider_factory()
+            variables = dict(payload.get("variables") or {})
+            if provider.name == "textbee":
+                device_query = session.query(CommunicationSmsDevice).filter_by(
+                    tenant_id=tenant_id, provider="textbee", enabled=1
+                )
+                requested_device_id = variables.get("deviceId")
+                if requested_device_id:
+                    devices = device_query.filter_by(
+                        provider_device_id=str(requested_device_id)
+                    ).limit(2).all()
+                else:
+                    devices = device_query.filter_by(is_default=1).limit(2).all()
+                    if not devices:
+                        devices = device_query.limit(2).all()
+                if len(devices) != 1:
+                    session.rollback()
+                    return jsonify({
+                        "error": {
+                            "code": "TEXTBEE_DEVICE_NOT_CONFIGURED",
+                            "message": "Register one default Textbee device for this tenant or select a mapped device.",
+                        }
+                    }), 409
+                variables["deviceId"] = devices[0].provider_device_id
+                variables.pop("simSubscriptionId", None)
+                if devices[0].sim_subscription_id is not None:
+                    variables["simSubscriptionId"] = devices[0].sim_subscription_id
             notification = NotificationService(
                 session,
-                provider_factory(),
+                provider,
             ).enqueue(
                 NotificationRequest(
                     tenant_id=tenant_id,
@@ -53,7 +81,7 @@ def create_webhook_blueprint(
                     priority=priority,
                     idempotency_key=idempotency_key,
                     template_id=payload.get("template_id"),
-                    variables=payload.get("variables") or {},
+                    variables=variables,
                     correlation_id=request.headers.get("X-Correlation-ID"),
                     trace_id=request.headers.get("X-Trace-ID"),
                 )
