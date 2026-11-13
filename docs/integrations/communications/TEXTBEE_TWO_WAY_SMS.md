@@ -64,11 +64,19 @@ Incoming SMS will not reach PesaGuard until Receive SMS is enabled.
 
 ## Configure the webhook
 
-In Textbee Dashboard > Webhooks, create a subscription:
+Create the subscription automatically with the setup script (recommended), or create it in Textbee Dashboard > Webhooks:
 
 - Delivery URL: `https://api.pesaguard.co.ke/webhooks/textbee` (use the actual deployed API host for the environment).
 - Signing secret: the exact value of `TEXTBEE_WEBHOOK_SECRET`.
 - Events: `MESSAGE_RECEIVED`, `MESSAGE_SENT`, `MESSAGE_DELIVERED`, `MESSAGE_FAILED`, `UNKNOWN_STATE`.
+
+For the setup script, provide `TEXTBEE_API_KEY`, `TEXTBEE_WEBHOOK_SECRET` and `TEXTBEE_WEBHOOK_URL` in the environment, then run:
+
+```bash
+python scripts/setup_textbee_webhook.py
+```
+
+The script lists existing subscriptions first, updates a matching inactive/misconfigured subscription, and creates one only when no matching delivery URL exists. It never prints the API key or signing secret.
 
 Textbee signs the raw request body with a timestamped HMAC-SHA256 signature. PesaGuard verifies `X-Textbee-Signature`, enforces a five-minute timestamp window and deduplicates on the provider idempotency key. Do not use the legacy `X-Signature` header for new subscriptions.
 
@@ -158,7 +166,7 @@ curl -X POST https://api.pesaguard.co.ke/api/v1/communications/inbox/CONVERSATIO
 | STATUS | Gives a safe portal/support instruction; does not disclose account data |
 | SUPPORT | Creates a support handoff and pauses automation |
 | STOP | Records opt-out for non-essential/marketing SMS |
-| START | Explains how to request re-subscription; does not silently grant consent |
+| START | Explicitly opts the sender back in to non-essential SMS; STOP remains available |
 | Other text | Stored in the inbox for human handling |
 
 ## Tests
