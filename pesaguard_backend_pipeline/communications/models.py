@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from sqlalchemy import CheckConstraint, Column, DateTime, ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint
+from sqlalchemy import CheckConstraint, Column, DateTime, ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint, text as sql_text
 from sqlalchemy.orm import declarative_base
 
 try:
@@ -368,6 +368,13 @@ class CommunicationSmsDevice(Base):
         UniqueConstraint("provider", "provider_device_id", name="uq_communication_sms_device_provider_id"),
         CheckConstraint("tenant_id IS NOT NULL AND tenant_id <> ''", name="ck_communication_sms_device_tenant"),
         Index("ix_communication_sms_device_tenant_enabled", "tenant_id", "enabled"),
+        Index(
+            "uq_communication_sms_device_default_per_tenant",
+            "tenant_id",
+            unique=True,
+            postgresql_where=sql_text("is_default = 1"),
+            sqlite_where=sql_text("is_default = 1"),
+        ),
         {"extend_existing": True},
     )
 
