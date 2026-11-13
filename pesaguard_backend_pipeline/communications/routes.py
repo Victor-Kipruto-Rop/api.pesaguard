@@ -108,8 +108,18 @@ def create_webhook_blueprint(
         recipient = payload.get("recipient")
         message = payload.get("message")
         idempotency_key = payload.get("idempotency_key") or request.headers.get("Idempotency-Key")
-        if not tenant_id or not isinstance(recipient, str) or not isinstance(message, str) or not isinstance(idempotency_key, str):
-            return jsonify({"error": {"code": "INVALID_REQUEST", "message": "recipient, message, and idempotency_key are required."}}), 400
+        if (
+            not tenant_id
+            or not isinstance(recipient, str)
+            or len(recipient) > 254
+            or not isinstance(message, str)
+            or not message.strip()
+            or len(message) > 12000
+            or not isinstance(idempotency_key, str)
+            or not idempotency_key.strip()
+            or len(idempotency_key) > 255
+        ):
+            return jsonify({"error": {"code": "INVALID_REQUEST", "message": "recipient, message (1-12000 characters), and a valid idempotency_key are required."}}), 400
 
         session = session_factory()
         try:
