@@ -146,6 +146,9 @@ def test_evidence_upload_list_and_delete_use_persistent_storage(client, monkeypa
     assert document["storage_status"] == "stored"
     assert document["content_sha256"]
     assert "storage_key" not in document
+    stored_file = next(tmp_path.iterdir())
+    assert not stored_file.read_bytes().startswith(b"%PDF-")
+    assert stored_file.read_text().startswith("enc:v1:")
 
     listed = client.get("/auth/onboarding/verification-documents", headers=_headers(identity))
     assert listed.status_code == 200
