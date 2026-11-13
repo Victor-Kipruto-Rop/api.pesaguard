@@ -305,14 +305,22 @@ def create_textbee_blueprint(session_factory, require_auth_fn, current_user_fn):
                     session, tenant_id=device.tenant_id, device=device,
                     conversation=conversation, sender=sender, body=body, message_id=str(sms_id or event_id),
                 )
+                reply_queue_failed = False
                 if reply:
-                    _enqueue_textbee_reply(
-                        session, tenant_id=device.tenant_id, device=device,
-                        conversation=conversation, recipient=sender, message=reply,
-                        idempotency_key=f"textbee-auto-reply:{event_id}",
-                    )
+                    try:
+                        _enqueue_textbee_reply(
+                            session, tenant_id=device.tenant_id, device=device,
+                            conversation=conversation, recipient=sender, message=reply,
+                            idempotency_key=f"textbee-auto-reply:{event_id}",
+                        )
+                    except Exception as exc:
+                        # Preserve the customer's inbound message even when the
+                        # Textbee API key/provider cannot queue an auto-response.
+                        reply_queue_failed = True
+                        event.last_error = f"automatic reply could not be queued: {exc}"[:500]
+                        current_app.logger.exception("Textbee automatic reply could not be queued")
                 event.processing_status = "processed"
-                event.status = "processed"
+                event.status = "processed_with_reply_error" if reply_queue_failed else "processed"
                 event.processed_at = now
             elif event_type == "UNKNOWN_STATE":
                 # Textbee explicitly says this state is ambiguous; retain the
