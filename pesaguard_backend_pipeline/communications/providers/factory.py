@@ -54,7 +54,10 @@ def build_default_provider_for_channel(
 
         return FirebaseMessagingProvider()
     if channel is CommunicationChannel.EMAIL:
-        return build_resend_email_provider(client)
+        selected = os.getenv("PESAGUARD_EMAIL_PROVIDER", "resend").strip().lower()
+        if selected == "resend":
+            return build_resend_email_provider(client)
+        raise RuntimeError(f"unsupported configured email provider for communications outbox: {selected!r}")
     if client is None:
         raise RuntimeError(f"no default provider configured for channel {channel.value!r}; provide a gateway client")
     from .generic import GenericChannelProvider
