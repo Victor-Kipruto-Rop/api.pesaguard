@@ -8,8 +8,7 @@ from .application.email_service import EmailService
 from .application.notification_service import NotificationService
 from .core.enums import CommunicationChannel, CommunicationPriority
 from .core.interfaces import NotificationRequest
-from .providers.email import EmailProviderConfig
-from .providers.factory import build_sms_provider, build_resend_email_provider
+from .providers.factory import build_sms_provider, build_default_provider_for_channel
 from .models import CommunicationSmsDevice
 from .webhooks import process_delivery_webhook
 
@@ -115,7 +114,7 @@ def create_webhook_blueprint(
         session = session_factory()
         try:
             priority = CommunicationPriority(str(payload.get("priority", "normal")).lower())
-            provider = email_provider_factory() if email_provider_factory is not None else build_resend_email_provider()
+            provider = email_provider_factory() if email_provider_factory is not None else build_default_provider_for_channel(CommunicationChannel.EMAIL)
             variables = payload.get("variables") or {}
             if not isinstance(variables, dict):
                 return jsonify({"error": {"code": "INVALID_REQUEST", "message": "variables must be an object."}}), 400
