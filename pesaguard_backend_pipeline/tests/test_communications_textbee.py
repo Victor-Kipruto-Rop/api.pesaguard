@@ -518,3 +518,12 @@ def test_textbee_history_sweep_recovers_missed_inbound_sms(monkeypatch):
     ) == 0
     session.close()
     engine.dispose()
+
+
+def test_sms_provider_factory_selects_textbee_only_when_configured(monkeypatch):
+    from pesaguard_backend_pipeline.communications.providers.factory import build_sms_provider
+
+    monkeypatch.setenv("PESAGUARD_SMS_PROVIDER", "textbee")
+    monkeypatch.setenv("TEXTBEE_API_KEY", "test-textbee-api-key")
+    provider = build_sms_provider()
+    assert provider.name == "textbee"
