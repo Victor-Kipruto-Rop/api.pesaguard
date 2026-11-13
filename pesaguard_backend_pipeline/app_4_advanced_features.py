@@ -3157,9 +3157,16 @@ def verify_login_email_otp():
     location_info = challenge_data.get("location_info") if isinstance(challenge_data.get("location_info"), dict) else {}
     _clear_login_failures(user_record)
     with SessionLocal() as session:
+        db_user = session.query(UserAccount).filter_by(
+            id=user_record.id,
+            tenant_id=tenant_id,
+        ).with_for_update().first()
+        if db_user is None:
+            return _api_error("invalid_login_challenge", "The sign-in verification code is invalid or expired.", 401)
+        db_user.attributes = user_record.attributes
         identity = _upsert_user_identity(
             session,
-            user_record,
+            db_user,
             email_verified=True,
         )
         identity.last_login_at = _now_utc()
