@@ -1185,17 +1185,19 @@ def enforce_api_security():
             return jsonify({"error": "not_found", "message": "Documentation is disabled."}), 404
 
     is_resend_webhook_request = request.path == "/webhooks/resend"
+    is_textbee_webhook_request = request.path == "/webhooks/textbee"
     is_webhook_request = (
         request.path in {"/webhook", "/webhook/", "/webhook/mpesa/confirmation", "/webhook/mpesa/validation"}
         or request.path.startswith("/webhook/")
         or is_resend_webhook_request
+        or is_textbee_webhook_request
     )
     body_limit = runtime_config.webhook_body_limit if is_webhook_request else runtime_config.api_body_limit
     if not is_payload_within_limit(request, max_body_bytes=body_limit):
         return jsonify({"error": "request_too_large", "message": "Payload exceeds maximum allowed size."}), 413
 
     client_ip = get_client_ip(request)
-    if is_webhook_request and not is_resend_webhook_request and not is_allowed_source(client_ip, request):
+    if is_webhook_request and not is_resend_webhook_request and not is_textbee_webhook_request and not is_allowed_source(client_ip, request):
         record_security_event()
         logger.warning("Rejected API request from unauthorized source IP: %s", client_ip)
         return jsonify({"error": "forbidden_source", "message": "Access denied from this source."}), 403
@@ -1287,6 +1289,7 @@ def enforce_api_security():
         _api_auth_required()
         and not request.path.startswith("/public/status")
         and not is_resend_webhook_request
+        and not is_textbee_webhook_request
         and not internal_key_sync
         and not internal_tenant_resolve
         and not internal_key_lifecycle
