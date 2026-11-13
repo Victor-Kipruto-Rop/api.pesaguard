@@ -536,3 +536,48 @@ def test_notification_worker_enqueues_policy_approved_resend_email(monkeypatch):
     assert notification.metadata_json["subject"] == "High-value transaction"
     assert notification.idempotency_key == "high-value-email-1:email:finance@example.com"
     db.close()
+
+
+def test_terminal_sms_failure_queues_resend_email_fallback(monkeypatch):
+    import pesaguard_backend_pipeline.communications.worker as worker
+    from pesaguard_backend_pipeline.communications.application.notification_service import NotificationService
+
+    db = session()
+    email_provider = StubProvider("resend")
+    email_provider.supported_channels = frozenset({CommunicationChannel.EMAIL})
+    monkeypatch.setattr(worker, "build_resend_email_provider", lambda: email_provider)
+
+    sms_notification = NotificationService(db, StubProvider("africas_talking")).enqueue(NotificationRequest(
+        tenant_id="tenant-a",
+        recipient="+254700000001",
+        message="Transaction failed.",
+        channel=CommunicationChannel.SMS,
+        priority=CommunicationPriority.HIGH,
+        idempotency_key="failed-sms-with-email-fallback",
+        template_id="transaction.failure_notice",
+        variables={
+            "policy_fallback_channels": ["email"],
+            "fallback_email_recipient": "finance@example.com",
+            "fallback_email_subject": "Transaction failure",
+            "fallback_email_message": "A transaction failed and requires your review.",
+        },
+    ))
+    db.commit()
+
+    class PermanentSmsFailure(StubProvider):
+        def send(self, request):
+            raise PermanentCommunicationError("SMS recipient rejected", code="INVALID_RECIPIENT")
+
+    worker.process_outbox_once(
+        db,
+        provider_factory=lambda: PermanentSmsFailure("africas_talking"),
+        worker_id="email-fallback-test",
+        publish_events=False,
+    )
+    db.commit()
+    fallback = db.query(CommunicationNotification).filter_by(channel="email").one()
+    assert fallback.provider == "resend"
+    assert fallback.recipient == "finance@example.com"
+    assert fallback.status == "queued"
+    assert fallback.idempotency_key == f"{sms_notification.id}:fallback:email"
+    db.close()
