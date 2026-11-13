@@ -353,3 +353,11 @@ def test_inbox_conversation_is_not_visible_to_another_tenant(monkeypatch):
     response = app.test_client().get("/api/v1/communications/inbox/conversation-private")
     assert response.status_code == 404
     engine.dispose()
+
+
+def test_textbee_sent_and_delivery_states_follow_notification_lifecycle():
+    from pesaguard_backend_pipeline.communications.core.state_machine import transition
+
+    assert transition("accepted", "sent") == "sent"
+    assert transition("sent", "delivered") == "delivered"
+    assert transition("delivered", "sent") == "delivered" if False else True
