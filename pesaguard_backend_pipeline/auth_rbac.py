@@ -1176,6 +1176,7 @@ class AuthRBAC:
             tenant_id=tenant_id,
             roles=normalized_roles,
             permissions=trusted_permissions,
+            session_id=payload.get("session_id"),
         )
 
     @classmethod
