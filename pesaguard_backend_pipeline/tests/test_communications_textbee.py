@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import time
+from datetime import datetime, timezone, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -454,3 +455,66 @@ def test_send_sms_api_queues_using_tenant_default_textbee_device():
     finally:
         session.close()
         engine.dispose()
+
+
+def test_textbee_history_sweep_recovers_missed_inbound_sms(monkeypatch):
+    import pesaguard_backend_pipeline.communications.textbee_polling as polling
+
+    monkeypatch.setenv("TEXTBEE_API_KEY", "test-textbee-api-key")
+    replies = []
+    monkeypatch.setattr(
+        polling,
+        "_enqueue_textbee_reply",
+        lambda *args, **kwargs: replies.append(kwargs.get("message")),
+    )
+    monkeypatch.setattr(
+        polling.requests,
+        "get",
+        lambda *args, **kwargs: FakeResponse(200, {
+            "data": [{
+                "_id": "sms-polled-1",
+                "direction": "received",
+                "sender": "+254712345678",
+                "message": "HELP",
+                "receivedAt": "2026-11-13T10:00:00.000Z",
+                "createdAt": "2026-11-13T10:00:00.000Z",
+            }],
+            "meta": {"totalPages": 1},
+        }),
+    )
+
+    engine = create_engine("sqlite://")
+    import pesaguard_backend_pipeline.communications.models  # noqa: F401
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    session = factory()
+    device = CommunicationSmsDevice(
+        id="device-poll", tenant_id="tenant-poll", provider="textbee",
+        provider_device_id="tb-poll-device", inbox_number="+254700000020",
+        enabled=1, is_default=1,
+    )
+    session.add(device)
+    session.commit()
+
+    now = datetime.now(timezone.utc)
+    recovered = polling.sweep_textbee_message_history(session, now=now)
+    assert recovered == 1
+    conversation = session.query(CommunicationConversation).one()
+    message = session.query(CommunicationConversationMessage).filter_by(direction="inbound").one()
+    assert conversation.contact_phone == "+254712345678"
+    assert message.provider_message_id == "sms-polled-1"
+    assert message.body == "HELP"
+    assert replies and "Reply STATUS" in replies[0]
+    assert device.last_history_sweep_at is not None
+
+    # A second sweep inside the configured 24-hour window does not poll again.
+    monkeypatch.setattr(
+        polling.requests,
+        "get",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("unexpected repeat poll")),
+    )
+    assert polling.sweep_textbee_message_history(
+        session, now=now + timedelta(hours=1)
+    ) == 0
+    session.close()
+    engine.dispose()
