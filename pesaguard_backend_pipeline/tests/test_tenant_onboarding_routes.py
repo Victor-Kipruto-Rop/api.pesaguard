@@ -54,6 +54,8 @@ def _authenticated_user(client):
         "user_id": payload["user_id"],
         "token": payload["access_token"],
         "refresh_token": payload["refresh_token"],
+        "session_id": payload["session_id"],
+        "password": password,
     }
 
 
