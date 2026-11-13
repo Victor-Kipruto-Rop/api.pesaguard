@@ -320,6 +320,8 @@ def run_worker(session_factory: Callable[[], Session], *, provider_factory: Call
 
     worker_id = f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
     interval = max(1, int(os.getenv("PESAGUARD_OUTBOX_POLL_SECONDS", "5")))
+    history_check_interval = max(60, int(os.getenv("PESAGUARD_TEXTBEE_HISTORY_CHECK_SECONDS", "3600")))
+    last_history_check = 0.0
     governor = RateGovernor(provider_rates={"africas_talking": default_provider_rate_per_minute()})
     while True:
         session = session_factory()
@@ -329,6 +331,16 @@ def run_worker(session_factory: Callable[[], Session], *, provider_factory: Call
                 wait = governor.wait_seconds("africas_talking")
                 if wait > 0:
                     time.sleep(min(wait, interval))
+            if time.monotonic() - last_history_check >= history_check_interval:
+                try:
+                    from .textbee_polling import sweep_textbee_message_history
+
+                    recovered = sweep_textbee_message_history(session)
+                    if recovered:
+                        logger.info("Recovered %s inbound Textbee SMS messages from history", recovered)
+                except Exception:
+                    logger.exception("Textbee message history recovery sweep failed")
+                last_history_check = time.monotonic()
         finally:
             session.close()
         time.sleep(interval)
