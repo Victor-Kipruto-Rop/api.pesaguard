@@ -33,6 +33,14 @@ cd pesaguard_backend_pipeline
 alembic upgrade head
 ```
 
+## Preventing SACCO notification overload
+
+Textbee is a delivery adapter; it does not subscribe to every transaction or broadcast one SMS per ledger entry. Routine successful transactions remain available in PesaGuard's transaction and reconciliation views. Only messages explicitly admitted to the communications outbox are sent.
+
+For business-event notifications, keep using the existing `NotificationPolicyEngine` to select severity, channels and priority. Use the existing incident fingerprinting to aggregate repeated failures into one incident with an occurrence count. Critical exceptions can trigger targeted SMS; normal transaction activity should be handled through dashboards and reporting.
+
+This integration does not introduce a per-transaction SMS fan-out or a new scheduled digest service. Daily/weekly digests should be generated from aggregate reporting data, not by sending individual transaction records.
+
 ## PesaGuard communications console
 
 After deploying the API build, open the same-origin console at:
