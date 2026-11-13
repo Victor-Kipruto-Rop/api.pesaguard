@@ -1186,6 +1186,7 @@ def enforce_api_security():
 
     is_resend_webhook_request = request.path == "/webhooks/resend"
     is_textbee_webhook_request = request.path == "/webhooks/textbee"
+    is_communications_console_request = request.path in {"/communications", "/communications/", "/communications/app.js"}
     is_webhook_request = (
         request.path in {"/webhook", "/webhook/", "/webhook/mpesa/confirmation", "/webhook/mpesa/validation"}
         or request.path.startswith("/webhook/")
@@ -1290,6 +1291,7 @@ def enforce_api_security():
         and not request.path.startswith("/public/status")
         and not is_resend_webhook_request
         and not is_textbee_webhook_request
+        and not is_communications_console_request
         and not internal_key_sync
         and not internal_tenant_resolve
         and not internal_key_lifecycle
