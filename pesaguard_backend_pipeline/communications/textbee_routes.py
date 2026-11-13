@@ -314,7 +314,13 @@ def create_textbee_blueprint(session_factory, require_auth_fn, current_user_fn):
                 event.processing_status = "processed"
                 event.status = "processed"
                 event.processed_at = now
-            elif event_type in {"MESSAGE_SENT", "MESSAGE_DELIVERED", "MESSAGE_FAILED", "UNKNOWN_STATE"}:
+            elif event_type == "UNKNOWN_STATE":
+                # Textbee explicitly says this state is ambiguous; retain the
+                # raw event for review without regressing the message lifecycle.
+                event.processing_status = "processed"
+                event.status = "unknown_state"
+                event.processed_at = datetime.now(timezone.utc)
+            elif event_type in {"MESSAGE_SENT", "MESSAGE_DELIVERED", "MESSAGE_FAILED"}:
                 batch_id = payload.get("smsBatchId")
                 notification = session.query(CommunicationNotification).filter_by(
                     provider="textbee", provider_message_id=str(batch_id)
@@ -324,7 +330,6 @@ def create_textbee_blueprint(session_factory, require_auth_fn, current_user_fn):
                         "MESSAGE_SENT": "sent",
                         "MESSAGE_DELIVERED": "delivered",
                         "MESSAGE_FAILED": "failed",
-                        "UNKNOWN_STATE": "accepted",
                     }[event_type]
                     try:
                         notification.status = transition(notification.status, target)
