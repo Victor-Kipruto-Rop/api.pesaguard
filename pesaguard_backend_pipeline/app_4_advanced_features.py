@@ -2885,7 +2885,18 @@ def login():
                         }), 401
                     finally:
                         otp_session.close()
+                has_active_totp = False
                 if "totp" in mfa_policy["allowed_factors"]:
+                    totp_session = SessionLocal()
+                    try:
+                        has_active_totp = totp_session.query(MFAFactor).filter_by(
+                            tenant_id=user_record.tenant_id,
+                            user_id=user_record.id,
+                            factor_type="totp",
+                        ).filter(MFAFactor.status.in_(("active", "locked"))).first() is not None
+                    finally:
+                        totp_session.close()
+                if has_active_totp:
                     otp_session = SessionLocal()
                     try:
                         otp_session.query(MFAChallenge).filter_by(
