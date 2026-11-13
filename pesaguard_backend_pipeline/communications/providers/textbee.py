@@ -84,13 +84,16 @@ class TextbeeProvider(ProviderAdapter):
                 timeout=self.timeout,
             )
         except requests.Timeout as exc:
-            raise TransientCommunicationError(
-                "Textbee request timed out; delivery outcome may be unknown",
-                code="PROVIDER_TIMEOUT",
+            # Textbee may have accepted the request before the response timed
+            # out. Do not auto-retry an ambiguous send and risk duplicate SMS.
+            raise PermanentCommunicationError(
+                "Textbee request timed out; delivery outcome is unknown. Check Textbee message history before resubmitting.",
+                code="PROVIDER_OUTCOME_UNKNOWN",
             ) from exc
         except requests.RequestException as exc:
-            raise TransientCommunicationError(
-                "Textbee could not be reached", code="PROVIDER_UNAVAILABLE"
+            raise PermanentCommunicationError(
+                "Textbee connection failed and delivery outcome may be unknown. Check Textbee message history before resubmitting.",
+                code="PROVIDER_OUTCOME_UNKNOWN",
             ) from exc
 
         try:
