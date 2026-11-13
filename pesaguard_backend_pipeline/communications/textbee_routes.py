@@ -247,7 +247,9 @@ def create_textbee_blueprint(session_factory, require_auth_fn, current_user_fn):
                     event.processing_status = "unprocessed"
                     event.last_error = "Textbee device is not mapped to an active PesaGuard tenant inbox"
                     session.commit()
-                    return jsonify({"status": "pending_review"}), 202
+                    # Do not acknowledge an unroutable event as delivered.
+                    # Textbee will retry while the tenant/device mapping is fixed.
+                    return jsonify({"status": "pending_review"}), 503
 
                 sender_raw = payload.get("sender")
                 body = payload.get("message")
@@ -311,22 +313,14 @@ def create_textbee_blueprint(session_factory, require_auth_fn, current_user_fn):
                     session, tenant_id=device.tenant_id, device=device,
                     conversation=conversation, sender=sender, body=body, message_id=str(sms_id or event_id),
                 )
-                reply_queue_failed = False
                 if reply:
-                    try:
-                        _enqueue_textbee_reply(
-                            session, tenant_id=device.tenant_id, device=device,
-                            conversation=conversation, recipient=sender, message=reply,
-                            idempotency_key=f"textbee-auto-reply:{event_id}",
-                        )
-                    except Exception as exc:
-                        # Preserve the customer's inbound message even when the
-                        # Textbee API key/provider cannot queue an auto-response.
-                        reply_queue_failed = True
-                        event.last_error = f"automatic reply could not be queued: {exc}"[:500]
-                        current_app.logger.exception("Textbee automatic reply could not be queued")
+                    _enqueue_textbee_reply(
+                        session, tenant_id=device.tenant_id, device=device,
+                        conversation=conversation, recipient=sender, message=reply,
+                        idempotency_key=f"textbee-auto-reply:{event_id}",
+                    )
                 event.processing_status = "processed"
-                event.status = "processed_with_reply_error" if reply_queue_failed else "processed"
+                event.status = "processed"
                 event.processed_at = now
             elif event_type == "UNKNOWN_STATE":
                 # Textbee explicitly says this state is ambiguous; retain the
