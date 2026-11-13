@@ -932,8 +932,25 @@ def create_public_status_blueprint(
 
         session = session_factory()
         try:
+            communications_result = {"status": "ignored"}
+            if event_type in {
+                "email.sent", "email.delivered", "email.delivery_delayed",
+                "email.opened", "email.clicked", "email.bounced",
+                "email.complained", "email.failed", "email.suppressed",
+            }:
+                # One verified Resend webhook updates both public-status
+                # subscriptions and the tenant-scoped communications outbox.
+                from pesaguard_backend_pipeline.communications.webhooks import process_resend_delivery_event
+                communications_result = process_resend_delivery_event(
+                    session,
+                    provider_event_id=message_id,
+                    event_type=event_type,
+                    payload=event,
+                    raw_body=raw_body,
+                )
             if session.get(PublicStatusEmailWebhookEvent, message_id) is not None:
-                return jsonify({"status": "duplicate"}), 200
+                session.commit()
+                return jsonify({"status": "duplicate", "communications": communications_result["status"]}), 200
             session.add(PublicStatusEmailWebhookEvent(
                 provider_event_id=message_id,
                 event_type=event_type,
@@ -961,7 +978,7 @@ def create_public_status_blueprint(
                         subscriber.confirmation_token_hash = None
                         subscriber.confirmation_expires_at = None
             session.commit()
-            return jsonify({"status": "accepted"}), 200
+            return jsonify({"status": "accepted", "communications": communications_result["status"]}), 200
         except IntegrityError:
             session.rollback()
             return jsonify({"status": "duplicate"}), 200
