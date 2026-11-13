@@ -15,7 +15,6 @@ from urllib.parse import urlparse
 import requests
 
 
-API_BASE = os.getenv("TEXTBEE_BASE_URL", "https://api.textbee.dev/api/v1").rstrip("/")
 EVENTS = [
     "MESSAGE_RECEIVED",
     "MESSAGE_SENT",
@@ -40,9 +39,10 @@ def main(http=requests) -> int:
         print("TEXTBEE_WEBHOOK_URL must be a public HTTPS URL ending in /webhooks/textbee", file=sys.stderr)
         return 2
 
+    api_base = os.getenv("TEXTBEE_BASE_URL", "https://api.textbee.dev/api/v1").rstrip("/")
     headers = {"x-api-key": api_key, "Accept": "application/json"}
     try:
-        response = http.get(f"{API_BASE}/webhooks", headers=headers, timeout=15)
+        response = http.get(f"{api_base}/webhooks", headers=headers, timeout=15)
         if response.status_code != 200:
             print(f"Textbee could not list webhook subscriptions (HTTP {response.status_code})", file=sys.stderr)
             return 1
@@ -71,11 +71,12 @@ def main(http=requests) -> int:
                 print("Matching Textbee subscription has no ID; refusing to create a duplicate", file=sys.stderr)
                 return 1
             current_events = set(existing.get("events") or [])
-            if existing.get("isActive") and current_events == set(EVENTS):
+            same_secret = existing.get("signingSecret") == signing_secret
+            if existing.get("isActive") and current_events == set(EVENTS) and same_secret:
                 print(f"Textbee webhook already active and correctly configured (id={webhook_id})")
                 return 0
             result = http.patch(
-                f"{API_BASE}/webhooks/{webhook_id}",
+                f"{api_base}/webhooks/{webhook_id}",
                 headers=headers,
                 json=payload,
                 timeout=15,
@@ -83,7 +84,7 @@ def main(http=requests) -> int:
             action = "updated"
         else:
             result = http.post(
-                f"{API_BASE}/webhooks",
+                f"{api_base}/webhooks",
                 headers=headers,
                 json=payload,
                 timeout=15,
