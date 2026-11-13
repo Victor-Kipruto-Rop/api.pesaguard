@@ -19,6 +19,7 @@ from pesaguard_backend_pipeline.communications.core.interfaces import Notificati
 from pesaguard_backend_pipeline.communications.models import (
     CommunicationConversation,
     CommunicationConversationMessage,
+    CommunicationWebhookEvent,
     CommunicationConsent,
     CommunicationNotification,
     CommunicationOutboxEntry,
@@ -597,3 +598,101 @@ def test_stop_command_blocks_marketing_sms_but_not_transactional_sms(monkeypatch
     assert queued.status == "queued"
     session.close()
     engine.dispose()
+
+
+def _signed_textbee_request(client, secret, payload):
+    raw = json.dumps(payload).encode("utf-8")
+    timestamp = str(int(time.time()))
+    signature = hmac.new(
+        secret.encode("utf-8"), timestamp.encode() + b"." + raw, hashlib.sha256
+    ).hexdigest()
+    return client.post(
+        "/webhooks/textbee",
+        data=raw,
+        headers={
+            "Content-Type": "application/json",
+            "X-Textbee-Signature": f"t={timestamp},v1={signature}",
+        },
+    )
+
+
+def test_unmapped_textbee_device_is_persisted_and_returns_retryable_503(monkeypatch):
+    secret = "textbee-test-webhook-secret-at-least-20"
+    monkeypatch.setenv("TEXTBEE_WEBHOOK_SECRET", secret)
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    app = Flask(__name__)
+    app.register_blueprint(create_textbee_blueprint(
+        factory,
+        require_auth_fn=lambda _permission: (lambda fn: fn),
+        current_user_fn=lambda: SimpleNamespace(tenant_id="tenant-a", user_id="agent-a"),
+    ))
+    payload = {
+        "smsId": "incoming-unmapped",
+        "message": "HELP",
+        "deviceId": "textbee-device-not-registered",
+        "webhookSubscriptionId": "subscription-1",
+        "webhookEvent": "MESSAGE_RECEIVED",
+        "idempotencyKey": "unmapped-event-1",
+        "sender": "+254712345678",
+        "receivedAt": "2026-11-13T10:00:00.000Z",
+    }
+    response = _signed_textbee_request(app.test_client(), secret, payload)
+    assert response.status_code == 503
+    session = factory()
+    try:
+        event = session.query(CommunicationWebhookEvent).one()
+        assert event.processing_status == "unprocessed"
+        assert event.status == "unmatched"
+        assert event.tenant_id is None
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def test_textbee_auto_reply_queue_failure_is_retryable_and_rolls_back(monkeypatch):
+    import pesaguard_backend_pipeline.communications.textbee_routes as routes
+
+    secret = "textbee-test-webhook-secret-at-least-20"
+    monkeypatch.setenv("TEXTBEE_WEBHOOK_SECRET", secret)
+    monkeypatch.setattr(
+        routes, "_enqueue_textbee_reply",
+        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("outbox unavailable")),
+    )
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    session = factory()
+    session.add(CommunicationSmsDevice(
+        id="device-retry", tenant_id="tenant-retry", provider="textbee",
+        provider_device_id="tb-retry", inbox_number="+254700000099", enabled=1,
+    ))
+    session.commit()
+    session.close()
+    app = Flask(__name__)
+    app.register_blueprint(create_textbee_blueprint(
+        factory,
+        require_auth_fn=lambda _permission: (lambda fn: fn),
+        current_user_fn=lambda: SimpleNamespace(tenant_id="tenant-retry", user_id="agent-retry"),
+    ))
+    payload = {
+        "smsId": "incoming-retry",
+        "message": "HELP",
+        "deviceId": "tb-retry",
+        "webhookSubscriptionId": "subscription-1",
+        "webhookEvent": "MESSAGE_RECEIVED",
+        "idempotencyKey": "retry-event-1",
+        "sender": "+254712345679",
+        "receivedAt": "2026-11-13T10:00:00.000Z",
+    }
+    response = _signed_textbee_request(app.test_client(), secret, payload)
+    assert response.status_code == 500
+    session = factory()
+    try:
+        assert session.query(CommunicationWebhookEvent).count() == 0
+        assert session.query(CommunicationConversation).count() == 0
+        assert session.query(CommunicationConversationMessage).count() == 0
+    finally:
+        session.close()
+        engine.dispose()
