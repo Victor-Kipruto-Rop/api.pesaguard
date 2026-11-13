@@ -246,7 +246,7 @@ class NotificationPolicyEngine:
             )
         if amount is not None and amount >= float(config["high_value_threshold"]):
             return PolicyDecision(
-                channels=(CommunicationChannel.SMS, CommunicationChannel.EMAIL, CommunicationChannel.VOICE),
+                channels=(CommunicationChannel.SMS, CommunicationChannel.EMAIL),
                 priority=CommunicationPriority.HIGH,
                 template="transaction.high_value_receipt",
                 reasons=("high_value_transaction",),
