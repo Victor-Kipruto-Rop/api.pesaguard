@@ -75,9 +75,12 @@ def sweep_textbee_message_history(session: Session, *, now: datetime | None = No
         except ValueError:
             logger.warning("Textbee history sweep returned invalid JSON for device %s", device.id)
             continue
-        meta = first_body.get("meta", {}) if isinstance(first_body, dict) else {}
+        if not isinstance(first_body, dict) or not isinstance(first_body.get("data"), list):
+            logger.warning("Textbee history sweep returned an unexpected response for device %s", device.id)
+            continue
+        meta = first_body.get("meta", {}) if isinstance(first_body.get("meta"), dict) else {}
         try:
-            total_pages = min(100, max(1, int(meta.get("totalPages", 1))))
+            total_pages = min(1000, max(1, int(meta.get("totalPages", 1))))
         except (TypeError, ValueError):
             total_pages = 1
 
@@ -113,9 +116,10 @@ def sweep_textbee_message_history(session: Session, *, now: datetime | None = No
                     sweep_complete = False
                     break
 
-            messages = body.get("data", []) if isinstance(body, dict) else []
+            messages = body.get("data", []) if isinstance(body, dict) else None
             if not isinstance(messages, list):
-                continue
+                sweep_complete = False
+                break
             for item in messages:
                 if not isinstance(item, dict):
                     continue
