@@ -101,10 +101,15 @@ class TextbeeProvider(ProviderAdapter):
         except (ValueError, AttributeError):
             body = {}
 
-        if response.status_code == 429 or response.status_code >= 500:
+        if response.status_code == 429:
             raise TransientCommunicationError(
-                _provider_error(body, "Textbee temporarily rejected the request"),
-                code="PROVIDER_RATE_LIMITED" if response.status_code == 429 else "PROVIDER_UNAVAILABLE",
+                _provider_error(body, "Textbee rate limit reached"),
+                code="PROVIDER_RATE_LIMITED",
+            )
+        if response.status_code >= 500:
+            raise PermanentCommunicationError(
+                "Textbee returned a server error; delivery outcome may be unknown. Check message history before resubmitting.",
+                code="PROVIDER_OUTCOME_UNKNOWN",
             )
         if response.status_code < 200 or response.status_code >= 300:
             raise PermanentCommunicationError(
