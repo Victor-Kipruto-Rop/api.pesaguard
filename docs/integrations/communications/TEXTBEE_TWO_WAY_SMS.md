@@ -107,6 +107,10 @@ curl -X POST https://api.pesaguard.co.ke/api/v1/communications/sms \
 
 A `202` response means PesaGuard queued the message. It does not prove carrier delivery. Check the notification status and Textbee delivery events.
 
+## Delivery uncertainty and retries
+
+PesaGuard retries Textbee rate-limit responses at most once after backoff. Invalid requests and authentication failures are not retried. If the HTTP request times out or the connection drops after submission, the outcome is ambiguous: PesaGuard dead-letters the attempt rather than automatically sending a possible duplicate. Check Textbee Messaging > History or the batch status before manually resubmitting.
+
 ## Test an inbound reply
 
 1. From a second phone, send `HELP` to the SIM number registered with Textbee.
