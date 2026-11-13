@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import hmac
 import json
 import time
@@ -804,3 +805,99 @@ def test_stop_and_start_consent_commands_work_when_automation_is_paused():
     assert consent.source == "textbee_start"
     session.close()
     engine.dispose()
+
+
+def test_textbee_history_sweep_rolls_back_inbound_when_auto_reply_enqueue_fails(monkeypatch):
+    import pesaguard_backend_pipeline.communications.textbee_polling as polling
+
+    monkeypatch.setenv("TEXTBEE_API_KEY", "test-textbee-api-key")
+    monkeypatch.setattr(
+        polling.requests,
+        "get",
+        lambda *args, **kwargs: FakeResponse(200, {
+            "data": [{
+                "_id": "sms-reply-retry",
+                "direction": "received",
+                "sender": "+254712345678",
+                "message": "HELP",
+                "receivedAt": "2026-11-13T10:00:00.000Z",
+            }],
+            "meta": {"hasMore": False},
+        }),
+    )
+    monkeypatch.setattr(
+        polling,
+        "_enqueue_textbee_reply",
+        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("outbox unavailable")),
+    )
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    session = factory()
+    session.add(CommunicationSmsDevice(
+        id="device-poll-retry", tenant_id="tenant-poll-retry", provider="textbee",
+        provider_device_id="tb-poll-retry", inbox_number="+254700000022",
+        enabled=1, is_default=1,
+    ))
+    session.commit()
+
+    assert polling.sweep_textbee_message_history(session) == 0
+    assert session.query(CommunicationConversationMessage).filter_by(direction="inbound").count() == 0
+    device = session.query(CommunicationSmsDevice).one()
+    assert device.last_history_sweep_at is None
+    session.close()
+    engine.dispose()
+
+
+def test_textbee_webhook_setup_script_creates_and_reconciles_subscription(monkeypatch):
+    script_path = Path(__file__).resolve().parents[2] / "scripts" / "setup_textbee_webhook.py"
+    spec = importlib.util.spec_from_file_location("setup_textbee_webhook", script_path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(module)
+
+    monkeypatch.setenv("TEXTBEE_API_KEY", "api-key-for-tests")
+    monkeypatch.setenv("TEXTBEE_WEBHOOK_SECRET", "test-webhook-secret-long-enough")
+    monkeypatch.setenv("TEXTBEE_WEBHOOK_URL", "https://api.example.test/webhooks/textbee")
+    calls = []
+    subscriptions = []
+
+    class Response:
+        def __init__(self, status_code, body):
+            self.status_code = status_code
+            self._body = body
+
+        def json(self):
+            return self._body
+
+    class FakeHTTP:
+        def get(self, url, **kwargs):
+            calls.append(("GET", url, kwargs))
+            return Response(200, {"data": list(subscriptions)})
+
+        def post(self, url, **kwargs):
+            calls.append(("POST", url, kwargs))
+            subscriptions.append({
+                "_id": "subscription-1",
+                "deliveryUrl": kwargs["json"]["deliveryUrl"],
+                "events": kwargs["json"]["events"],
+                "signingSecret": kwargs["json"]["signingSecret"],
+                "isActive": True,
+            })
+            return Response(201, {"data": {"_id": "subscription-1"}})
+
+        def patch(self, url, **kwargs):
+            calls.append(("PATCH", url, kwargs))
+            subscriptions[0].update(kwargs["json"])
+            return Response(200, {"data": {"_id": "subscription-1"}})
+
+    http = FakeHTTP()
+    assert module.main(http) == 0
+    assert calls[-1][0] == "POST"
+    assert module.main(http) == 0
+    assert calls[-1][0] == "GET"
+    monkeypatch.setenv("TEXTBEE_WEBHOOK_SECRET", "rotated-webhook-secret-long-enough")
+    assert module.main(http) == 0
+    assert calls[-1][0] == "PATCH"
+    assert subscriptions[0]["signingSecret"] == "rotated-webhook-secret-long-enough"
+    assert "rotated-webhook-secret-long-enough" not in str(calls[-1][2].get("headers", {}))
