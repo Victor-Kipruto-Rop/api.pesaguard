@@ -279,3 +279,26 @@ def test_refresh_response_contains_identity_fields_required_for_session_restore(
     assert payload["tenant_id"] == identity["tenant_id"]
     assert payload["username"] == identity["email"]
     assert payload["expires_in"] > 0
+
+
+def test_auth_cors_allows_credentials_only_for_configured_dashboard_origin(client, monkeypatch):
+    monkeypatch.setenv(
+        "PESAGUARD_CORS_ALLOWED_ORIGINS",
+        "https://app.pesaguard.co.ke,https://staging-app.pesaguard.co.ke",
+    )
+    allowed = client.get(
+        "/auth/sign-in/options",
+        headers={"Origin": "https://app.pesaguard.co.ke"},
+    )
+    assert allowed.status_code == 200
+    assert allowed.headers["Access-Control-Allow-Origin"] == "https://app.pesaguard.co.ke"
+    assert allowed.headers["Access-Control-Allow-Credentials"] == "true"
+    assert allowed.headers["Vary"] == "Origin"
+
+    rejected = client.get(
+        "/auth/sign-in/options",
+        headers={"Origin": "https://attacker.example"},
+    )
+    assert rejected.status_code == 200
+    assert "Access-Control-Allow-Origin" not in rejected.headers
+    assert "Access-Control-Allow-Credentials" not in rejected.headers
