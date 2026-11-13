@@ -6,6 +6,7 @@ import json
 import os
 import re
 import uuid
+from urllib.parse import quote
 from datetime import datetime, timezone
 from typing import Any
 
@@ -65,6 +66,35 @@ def _normalize_phone(value: str) -> str:
     if not re.fullmatch(r"\\+[1-9]\\d{7,14}", phone):
         raise ValueError("sender must be a valid international phone number")
     return phone
+
+
+def _verify_textbee_device(provider_device_id: str) -> None:
+    api_key = os.getenv("TEXTBEE_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("Textbee API key is not configured")
+    base_url = os.getenv("TEXTBEE_BASE_URL", "https://api.textbee.dev/api/v1").rstrip("/")
+    try:
+        response = requests.get(
+            base_url + "/gateway/devices/" + quote(provider_device_id, safe=""),
+            headers={"x-api-key": api_key, "Accept": "application/json"},
+            timeout=10,
+        )
+    except requests.RequestException as exc:
+        raise RuntimeError("Textbee device verification is temporarily unavailable") from exc
+    if response.status_code == 404:
+        raise ValueError("Textbee device was not found for the configured API key")
+    if response.status_code in {401, 403}:
+        raise RuntimeError("Textbee API key is invalid or does not have device access")
+    if response.status_code == 429 or response.status_code >= 500:
+        raise RuntimeError("Textbee device verification is temporarily unavailable")
+    if response.status_code < 200 or response.status_code >= 300:
+        raise ValueError("Textbee rejected the device verification request")
+    try:
+        body = response.json()
+    except ValueError:
+        body = {}
+    if isinstance(body, dict) and body.get("success") is False:
+        raise ValueError(str(body.get("message") or "Textbee device verification failed"))
 
 
 def _enqueue_textbee_reply(session, *, tenant_id: str, device: CommunicationSmsDevice,
@@ -342,8 +372,11 @@ def create_textbee_blueprint(session_factory, require_auth_fn, current_user_fn):
                 sim_id = int(sim_id)
                 if sim_id < 0:
                     raise ValueError("sim_subscription_id must be non-negative")
+            _verify_textbee_device(provider_device_id.strip())
         except (ValueError, TypeError) as exc:
             return jsonify({"error": str(exc)}), 400
+        except RuntimeError as exc:
+            return jsonify({"error": "textbee_device_verification_unavailable", "message": str(exc)}), 503
         requested_default = payload.get("is_default")
         if requested_default is not None and not isinstance(requested_default, bool):
             return jsonify({"error": "is_default_must_be_boolean"}), 400
