@@ -394,3 +394,41 @@ def test_changing_saved_kra_pin_invalidates_previous_verification(client):
             id=identity["user_id"], tenant_id=identity["tenant_id"]
         ).one()
         assert account.attributes["kra_pin_verification"]["status"] == "superseded"
+
+
+def test_password_login_supports_totp_challenge_when_email_otp_is_disabled(client, monkeypatch):
+    import app_4_advanced_features as advanced_features
+
+    identity = _authenticated_user(client)
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(
+            id=identity["user_id"], tenant_id=identity["tenant_id"]
+        ).one()
+        account.mfa_enabled = True
+        session.commit()
+
+    monkeypatch.setattr(
+        advanced_features,
+        "_mfa_policy_for_tenant",
+        lambda _tenant_id: {"email_otp_for_login": False, "allowed_factors": ["totp"], "required_for_roles": []},
+    )
+    monkeypatch.setattr(advanced_features, "_verify_mfa_code", lambda _account, code: code == "123456")
+    challenge = client.post(
+        "/auth/login",
+        json={"username": identity["email"], "password": identity["password"]},
+    )
+    assert challenge.status_code == 401
+    challenge_payload = challenge.get_json()
+    assert challenge_payload["error"] == "LOGIN_EMAIL_MFA_REQUIRED"
+    assert challenge_payload["maskedLoginEmail"] == ""
+
+    verified = client.post(
+        "/auth/login/email-otp/verify",
+        json={
+            "challenge_id": challenge_payload["loginChallengeId"],
+            "tenant_id": identity["tenant_id"],
+            "code": "123456",
+        },
+    )
+    assert verified.status_code == 200, verified.get_data(as_text=True)
+    assert verified.get_json()["access_token"]
