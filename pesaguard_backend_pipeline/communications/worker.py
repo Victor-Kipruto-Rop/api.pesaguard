@@ -79,14 +79,20 @@ def process_outbox_once(
                 )
                 requested_device_id = variables.get("deviceId")
                 if requested_device_id:
-                    device_query = device_query.filter_by(provider_device_id=str(requested_device_id))
-                devices = device_query.order_by(CommunicationSmsDevice.created_at.asc()).limit(2).all()
+                    devices = device_query.filter_by(
+                        provider_device_id=str(requested_device_id)
+                    ).limit(2).all()
+                else:
+                    devices = device_query.filter_by(is_default=1).limit(2).all()
+                    if not devices:
+                        devices = device_query.limit(2).all()
                 if len(devices) != 1:
                     raise PermanentCommunicationError(
-                        "A single tenant-owned Textbee device must be selected and enabled",
+                        "A tenant-owned default Textbee device must be configured, or a mapped device selected",
                         code="TEXTBEE_DEVICE_NOT_CONFIGURED",
                     )
                 variables["deviceId"] = devices[0].provider_device_id
+                variables.pop("simSubscriptionId", None)
                 if devices[0].sim_subscription_id is not None:
                     variables["simSubscriptionId"] = devices[0].sim_subscription_id
             request = NotificationRequest(
