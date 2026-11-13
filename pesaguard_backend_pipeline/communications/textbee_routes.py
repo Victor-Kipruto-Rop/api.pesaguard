@@ -58,12 +58,12 @@ def verify_textbee_signature(raw_body: bytes, header: str | None, secret: str, *
 
 
 def _normalize_phone(value: str) -> str:
-    phone = re.sub(r"[\\s().-]", "", value)
+    phone = re.sub(r"[\s().-]", "", value)
     if phone.startswith("0") and len(phone) == 10:
         phone = "+254" + phone[1:]
     elif phone.startswith("254") and len(phone) == 12:
         phone = "+" + phone
-    if not re.fullmatch(r"\\+[1-9]\\d{7,14}", phone):
+    if not re.fullmatch(r"\+[1-9]\d{7,14}", phone):
         raise ValueError("sender must be a valid international phone number")
     return phone
 
