@@ -39,12 +39,12 @@ class TextbeeProvider(ProviderAdapter):
 
     def validate_recipient(self, channel: CommunicationChannel, recipient: str) -> str:
         value = super().validate_recipient(channel, recipient)
-        value = re.sub(r"[\\s().-]", "", value)
+        value = re.sub(r"[\s().-]", "", value)
         if value.startswith("0") and len(value) == 10:
             value = "+254" + value[1:]
         elif value.startswith("254") and len(value) == 12:
             value = "+" + value
-        if not re.fullmatch(r"\\+[1-9]\\d{7,14}", value):
+        if not re.fullmatch(r"\+[1-9]\d{7,14}", value):
             raise PermanentCommunicationError(
                 "recipient must be an international E.164 phone number",
                 code="INVALID_RECIPIENT",
