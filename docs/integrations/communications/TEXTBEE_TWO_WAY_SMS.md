@@ -35,9 +35,9 @@ alembic upgrade head
 
 ## Preventing SACCO notification overload
 
-Textbee is a delivery adapter; it does not subscribe to every transaction or broadcast one SMS per ledger entry. Routine successful transactions remain available in PesaGuard's transaction and reconciliation views. Only messages explicitly admitted to the communications outbox are sent.
+Textbee is a delivery adapter; it does not subscribe to every transaction or broadcast one SMS per ledger entry. Routine successful transactions remain available in PesaGuard's transaction and reconciliation views. The default `transaction.completed` policy emits no SMS, email or voice notification for ordinary low-risk transactions. A tenant can explicitly opt in to routine transaction SMS using the `notify_routine_transactions` communication policy setting, but this should only be enabled after agreeing the expected message volume and cost. Only messages explicitly admitted to the communications outbox are sent.
 
-For business-event notifications, keep using the existing `NotificationPolicyEngine` to select severity, channels and priority. Use the existing incident fingerprinting to aggregate repeated failures into one incident with an occurrence count. Critical exceptions can trigger targeted SMS; normal transaction activity should be handled through dashboards and reporting.
+For business-event notifications, keep using the existing `NotificationPolicyEngine` to select severity, channels and priority. Routine success events are suppressed by default; high-value transactions, failures, suspicious activity and reconciliation exceptions can still trigger targeted alerts. Use the existing incident fingerprinting to aggregate repeated failures into one incident with an occurrence count. Normal transaction activity should be handled through dashboards and reporting.
 
 This integration does not introduce a per-transaction SMS fan-out or a new scheduled digest service. Daily/weekly digests should be generated from aggregate reporting data, not by sending individual transaction records.
 
