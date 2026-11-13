@@ -15,10 +15,11 @@ import os
 import re
 import uuid
 from datetime import datetime, timezone
+from io import BytesIO
 from pathlib import Path
 from typing import Any, Callable
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, Response, jsonify, request
 from werkzeug.utils import secure_filename
 
 from pesaguard_backend_pipeline.auth_rbac import get_current_user, require_auth
@@ -540,6 +541,239 @@ def create_onboarding_blueprint(session_factory: Callable[[], Any]):
             root = Path(storage_root).expanduser().resolve()
             (root / key).unlink(missing_ok=True)
         return jsonify({"status": "deleted"}), 200
+
+    def _review_document_content(metadata: dict[str, Any]) -> bytes:
+        storage_root = os.getenv("PESAGUARD_ONBOARDING_EVIDENCE_DIR", "").strip()
+        storage_key = metadata.get("storage_key")
+        if not storage_root or not isinstance(storage_key, str) or not re.fullmatch(r"evidence_[a-f0-9]+\.bin", storage_key):
+            raise FileNotFoundError("Persistent evidence storage is unavailable.")
+        root = Path(storage_root).expanduser().resolve()
+        target = (root / storage_key).resolve()
+        if target.parent != root:
+            raise FileNotFoundError("Evidence storage key is invalid.")
+        encoded = decrypt_value(target.read_text(encoding="ascii"))
+        content = base64.b64decode(encoded, validate=True)
+        if hashlib.sha256(content).hexdigest() != metadata.get("content_sha256"):
+            raise ValueError("Evidence document integrity check failed.")
+        return content
+
+    @bp.get("/review/onboarding-verification")
+    @require_auth("manage:settings")
+    def get_onboarding_verification_review_queue():
+        user_id, tenant_id = _principal()
+        if not user_id:
+            return jsonify({"error": "authenticated_identity_required"}), 401
+        try:
+            limit = int(request.args.get("limit", "50"))
+            offset = int(request.args.get("offset", "0"))
+        except (TypeError, ValueError):
+            return jsonify({"error": "invalid_pagination"}), 400
+        if limit < 1 or limit > 100 or offset < 0:
+            return jsonify({"error": "invalid_pagination"}), 400
+        with session_factory() as session:
+            approvals = session.query(OrganizationApproval).filter_by(
+                tenant_id=tenant_id,
+                request_type="organization_verification",
+                status="pending",
+            ).order_by(OrganizationApproval.created_at.asc()).offset(offset).limit(limit).all()
+            items = []
+            for approval in approvals:
+                organization = session.query(Organization).filter_by(
+                    id=approval.organization_id,
+                    tenant_id=tenant_id,
+                ).first()
+                if organization is None:
+                    continue
+                items.append({
+                    "job_id": approval.id,
+                    "organization_name": organization.name,
+                    "status": "review_required",
+                    "reason_code": approval.reason or "organization_verification_pending",
+                    "submitted_at": approval.created_at.isoformat() if approval.created_at else None,
+                })
+            return jsonify({"items": items, "limit": limit, "offset": offset}), 200
+
+    @bp.get("/review/onboarding-verification/<job_id>")
+    @require_auth("manage:settings")
+    def get_onboarding_verification_review_detail(job_id: str):
+        user_id, tenant_id = _principal()
+        if not user_id:
+            return jsonify({"error": "authenticated_identity_required"}), 401
+        with session_factory() as session:
+            approval = session.query(OrganizationApproval).filter_by(
+                id=job_id,
+                tenant_id=tenant_id,
+                request_type="organization_verification",
+                status="pending",
+            ).first()
+            if approval is None:
+                return jsonify({"error": "review_job_not_found"}), 404
+            organization = session.query(Organization).filter_by(
+                id=approval.organization_id,
+                tenant_id=tenant_id,
+            ).first()
+            account = session.query(UserAccount).filter_by(
+                id=approval.requested_by,
+                tenant_id=tenant_id,
+            ).first()
+            if organization is None or account is None:
+                return jsonify({"error": "review_subject_not_found"}), 404
+            state = _state(account)
+            data = _client_data(state["data"])
+            documents = [
+                {key: value for key, value in item.items() if key != "storage_key"}
+                for item in state["documents"] if isinstance(item, dict)
+            ]
+            integrity_status = "passed"
+            reason_code = None
+            try:
+                for item in state["documents"]:
+                    if isinstance(item, dict):
+                        _review_document_content(item)
+            except (OSError, ValueError, TypeError):
+                integrity_status = "review_required"
+                reason_code = "evidence_integrity_check_failed"
+            return jsonify({
+                "job_id": approval.id,
+                "status": "review_required",
+                "integrity_status": integrity_status,
+                "reason_code": reason_code,
+                "created_at": approval.created_at.isoformat() if approval.created_at else None,
+                "updated_at": approval.reviewed_at.isoformat() if approval.reviewed_at else None,
+                "verification_checks": [
+                    {
+                        "type": "evidence_integrity",
+                        "status": "passed" if integrity_status == "passed" else "review_required",
+                        "reason_code": reason_code or "evidence_integrity_verified",
+                    }
+                ],
+                "profile": {
+                    "organization_name": str(data.get("organization_name") or organization.name),
+                    "legal_registered_name": str(data.get("legal_registered_name") or ""),
+                    "organization_type": str(data.get("organization_type") or ""),
+                    "registration_status": str(data.get("registration_status") or ""),
+                    "registration_number": str(data.get("registration_number") or ""),
+                    "registration_country": str(data.get("registration_country") or ""),
+                    "registration_authority": str(data.get("registration_authority") or ""),
+                    "tax_identifier": str(data.get("tax_identifier") or ""),
+                    "license_sector": str(data.get("license_sector") or "not_applicable"),
+                    "industry": str(data.get("industry") or ""),
+                    "verification_people": data.get("verification_people") or [],
+                    "ownership_records": data.get("ownership_records") or [],
+                    "authorized_representatives": data.get("authorized_representatives") or [],
+                },
+                "documents": documents,
+            }), 200
+
+    @bp.get("/review/onboarding-verification/<job_id>/documents/<document_id>")
+    @require_auth("manage:settings")
+    def download_onboarding_verification_review_document(job_id: str, document_id: str):
+        user_id, tenant_id = _principal()
+        if not user_id:
+            return jsonify({"error": "authenticated_identity_required"}), 401
+        with session_factory() as session:
+            approval = session.query(OrganizationApproval).filter_by(
+                id=job_id,
+                tenant_id=tenant_id,
+                request_type="organization_verification",
+                status="pending",
+            ).first()
+            if approval is None:
+                return jsonify({"error": "review_job_not_found"}), 404
+            account = session.query(UserAccount).filter_by(
+                id=approval.requested_by,
+                tenant_id=tenant_id,
+            ).first()
+            if account is None:
+                return jsonify({"error": "review_subject_not_found"}), 404
+            documents = _state(account)["documents"]
+            metadata = next(
+                (item for item in documents if isinstance(item, dict) and item.get("id") == document_id),
+                None,
+            )
+            if metadata is None:
+                return jsonify({"error": "evidence_document_not_found"}), 404
+            try:
+                content = _review_document_content(metadata)
+            except FileNotFoundError:
+                return jsonify({"error": "evidence_storage_unavailable"}), 503
+            except (OSError, ValueError, TypeError):
+                logger.exception("Evidence integrity validation failed for review job %s", job_id)
+                return jsonify({"error": "evidence_integrity_check_failed"}), 409
+            filename = secure_filename(str(metadata.get("file_name") or "evidence-document")) or "evidence-document"
+            return Response(
+                content,
+                mimetype=str(metadata.get("content_type") or "application/octet-stream"),
+                headers={
+                    "Content-Disposition": f'attachment; filename="{filename}"',
+                    "Cache-Control": "private, no-store",
+                    "X-Content-Type-Options": "nosniff",
+                },
+            ), 200
+
+    @bp.post("/review/onboarding-verification/<job_id>")
+    @require_auth("manage:settings")
+    def decide_onboarding_verification_review(job_id: str):
+        user_id, tenant_id = _principal()
+        if not user_id:
+            return jsonify({"error": "authenticated_identity_required"}), 401
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return jsonify({"error": "invalid_request"}), 400
+        decision = str(payload.get("decision") or "")
+        reason = str(payload.get("reason") or "").strip()
+        if decision not in {"approve", "reject"} or len(reason) > 500 or (decision == "reject" and not reason):
+            return jsonify({"error": "invalid_review_decision"}), 422
+        with session_factory() as session:
+            approval = session.query(OrganizationApproval).filter_by(
+                id=job_id,
+                tenant_id=tenant_id,
+                request_type="organization_verification",
+                status="pending",
+            ).with_for_update().first()
+            if approval is None:
+                return jsonify({"error": "review_job_not_found"}), 404
+            organization = session.query(Organization).filter_by(
+                id=approval.organization_id,
+                tenant_id=tenant_id,
+            ).with_for_update().first()
+            account = session.query(UserAccount).filter_by(
+                id=approval.requested_by,
+                tenant_id=tenant_id,
+            ).with_for_update().first()
+            if organization is None or account is None:
+                return jsonify({"error": "review_subject_not_found"}), 404
+            state = _state(account)
+            if decision == "approve":
+                approval.status = "approved"
+                organization.status = "active"
+                state["state"]["verification_status"] = "verified"
+                state["state"]["verification_updated_at"] = _now()
+                result_status = "verified"
+            else:
+                approval.status = "rejected"
+                approval.reason = reason
+                organization.status = "rejected"
+                state["state"]["verification_status"] = "rejected"
+                state["state"]["verification_updated_at"] = _now()
+                result_status = "rejected"
+            approval.approver_id = user_id
+            approval.reviewed_at = datetime.now(timezone.utc)
+            approval.approval_metadata = {
+                **(approval.approval_metadata or {}),
+                "review_decision": decision,
+                "review_reason": reason or None,
+                "reviewed_by": user_id,
+            }
+            state["attributes"]["onboarding"] = state["state"]
+            account.attributes = state["attributes"]
+            session.commit()
+            return jsonify({
+                "job_id": approval.id,
+                "status": result_status,
+                "review_id": approval.id,
+                "updated_at": approval.reviewed_at.isoformat(),
+            }), 200
 
     @bp.post("/onboarding/complete")
     @require_auth()
