@@ -8,7 +8,7 @@ from test_config import configure_test_database
 configure_test_database()
 
 from app_4_advanced_features import SessionLocal, app
-from models import Organization, OrganizationApproval, OrganizationMembership, UserAccount, UserIdentity, UserSession
+from models import MFAFactor, Organization, OrganizationApproval, OrganizationMembership, UserAccount, UserIdentity, UserSession
 
 
 @pytest.fixture
@@ -405,6 +405,14 @@ def test_password_login_supports_totp_challenge_when_email_otp_is_disabled(clien
             id=identity["user_id"], tenant_id=identity["tenant_id"]
         ).one()
         account.mfa_enabled = True
+        session.add(MFAFactor(
+            id=f"factor_{uuid.uuid4().hex}",
+            tenant_id=identity["tenant_id"],
+            user_id=identity["user_id"],
+            factor_type="totp",
+            status="active",
+            secret_encrypted="test-encrypted-secret",
+        ))
         session.commit()
 
     monkeypatch.setattr(
