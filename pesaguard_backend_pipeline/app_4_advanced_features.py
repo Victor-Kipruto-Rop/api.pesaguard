@@ -7697,7 +7697,7 @@ def verify_onboarding_kra_pin():
 # both /auth/* and the canonical /api/v1/auth/* mount expose one contract.
 from pesaguard_backend_pipeline.onboarding_routes import create_onboarding_blueprint  # noqa: E402
 
-app.register_blueprint(create_onboarding_blueprint(SessionLocal))
+app.register_blueprint(create_onboarding_blueprint(SessionLocal), url_prefix="/auth")
 
 
 if __name__ == "__main__":
