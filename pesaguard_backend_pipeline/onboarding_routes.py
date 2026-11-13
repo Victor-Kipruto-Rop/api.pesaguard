@@ -473,7 +473,7 @@ def create_onboarding_blueprint(session_factory: Callable[[], Any]):
         descriptor = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
             encrypted_content = encrypt_value(base64.b64encode(content).decode("ascii")).encode("ascii")
-        with os.fdopen(descriptor, "wb") as handle:
+            with os.fdopen(descriptor, "wb") as handle:
                 handle.write(encrypted_content)
                 handle.flush()
                 os.fsync(handle.fileno())
