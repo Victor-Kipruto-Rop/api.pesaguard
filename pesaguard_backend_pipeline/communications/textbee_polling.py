@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 
 
 def sweep_textbee_message_history(session: Session, *, now: datetime | None = None) -> int:
-    """Daily two-day overlap sweep to recover inbound SMS missed by webhooks.
+    """Daily configurable overlap sweep (seven days by default) to recover inbound SMS missed by webhooks.
 
     Textbee may omit MESSAGE_RECEIVED webhooks for messages uploaded more than
     48 hours after receipt. The overlap window follows Textbee's documented
