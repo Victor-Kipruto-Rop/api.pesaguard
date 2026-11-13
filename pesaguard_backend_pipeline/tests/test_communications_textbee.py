@@ -5,6 +5,7 @@ import hmac
 import json
 import time
 from datetime import datetime, timezone, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -527,3 +528,19 @@ def test_sms_provider_factory_selects_textbee_only_when_configured(monkeypatch):
     monkeypatch.setenv("TEXTBEE_API_KEY", "test-textbee-api-key")
     provider = build_sms_provider()
     assert provider.name == "textbee"
+
+
+def test_communications_console_exposes_sms_send_and_two_way_inbox():
+    pipeline = Path(__file__).resolve().parents[1]
+    html = (pipeline / "frontend" / "communications" / "index.html").read_text(encoding="utf-8")
+    script = (pipeline / "frontend" / "communications" / "app.js").read_text(encoding="utf-8")
+    dashboard_app = (pipeline / "api" / "dashboard_app.py").read_text(encoding="utf-8")
+
+    assert 'id="send-sms"' in html
+    assert 'id="register-device-form"' in html
+    assert 'id="inbox-panel"' in html
+    assert 'id="reply-form"' in html
+    assert "/api/v1/communications/sms" in script
+    assert "/api/v1/communications/inbox" in script
+    assert "/api/v1/communications/textbee/devices" in script
+    assert '@app.get("/communications/")' in dashboard_app
