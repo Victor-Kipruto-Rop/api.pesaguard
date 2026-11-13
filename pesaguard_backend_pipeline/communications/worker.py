@@ -299,7 +299,6 @@ def _handle_send_failure(
     ):
         try:
             from .application.notification_service import NotificationService
-            from .providers.factory import build_resend_email_provider
             variables = dict(notification.metadata_json or {})
             subject = str(variables.get("fallback_email_subject") or "PesaGuard transaction alert")[:200]
             message = str(variables.get("fallback_email_message") or notification.message)[:12000]
