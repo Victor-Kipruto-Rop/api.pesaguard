@@ -62,7 +62,6 @@ def main(http=requests) -> int:
             "deliveryUrl": delivery_url,
             "signingSecret": signing_secret,
             "events": EVENTS,
-            "isActive": True,
         }
         headers["Content-Type"] = "application/json"
         if existing:
@@ -78,7 +77,7 @@ def main(http=requests) -> int:
             result = http.patch(
                 f"{api_base}/webhooks/{webhook_id}",
                 headers=headers,
-                json=payload,
+                json={**payload, "isActive": True},
                 timeout=15,
             )
             action = "updated"
