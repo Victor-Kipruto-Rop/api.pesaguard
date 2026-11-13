@@ -75,7 +75,9 @@ def is_payload_within_limit(request: Request, max_body_bytes: int | None = None)
     if content_length is not None:
         return content_length <= max_body_bytes
 
-    body = request.get_data(cache=False, as_text=False)
+    # Cache the body so downstream webhook handlers can still verify its
+    # signature against the exact raw bytes when Content-Length is absent.
+    body = request.get_data(cache=True, as_text=False)
     return len(body or b"") <= max_body_bytes
 
 
