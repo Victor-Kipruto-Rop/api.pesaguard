@@ -174,10 +174,25 @@ def test_policy_engine_decides_channels_priorities_and_escalations():
     engine = NotificationPolicyEngine()
 
     small = engine.decide("transaction.completed", tenant_id="tenant-a", context={"amount": 1500})
-    assert small.channels == (CommunicationChannel.SMS,) and small.priority is CommunicationPriority.NORMAL
+    assert small.channels == ()
+    assert small.priority is CommunicationPriority.LOW
+    assert "routine_transaction_recorded_without_notification" in small.reasons
+
+    tenant_opt_in = engine.decide(
+        "transaction.completed", tenant_id="tenant-a",
+        tenant_config={"notify_routine_transactions": True},
+        context={"amount": 1500},
+    )
+    assert tenant_opt_in.channels == (CommunicationChannel.SMS,)
+    assert tenant_opt_in.priority is CommunicationPriority.NORMAL
 
     high_value = engine.decide("transaction.completed", tenant_id="tenant-a", context={"amount": 250_000})
-    assert CommunicationChannel.VOICE in high_value.channels and high_value.priority is CommunicationPriority.HIGH
+    assert CommunicationChannel.SMS in high_value.channels
+    assert CommunicationChannel.EMAIL in high_value.channels
+    assert high_value.priority is CommunicationPriority.HIGH
+
+    very_high_value = engine.decide("transaction.completed", tenant_id="tenant-a", context={"amount": 500_000})
+    assert CommunicationChannel.VOICE in very_high_value.channels
 
     confirmed = engine.decide("fraud.confirmed", tenant_id="tenant-a", context={"risk_score": 92})
     assert confirmed.priority is CommunicationPriority.CRITICAL and confirmed.create_incident is True
