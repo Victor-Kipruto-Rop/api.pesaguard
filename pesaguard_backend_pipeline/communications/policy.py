@@ -335,7 +335,7 @@ class NotificationPolicyEngine:
 
     def _decide_security_mfa_required(self, tenant_id: str, context: Mapping[str, Any], config: Mapping[str, Any]) -> PolicyDecision:
         return PolicyDecision(
-            channels=(CommunicationChannel.SMS,),
+            channels=(CommunicationChannel.SMS, CommunicationChannel.EMAIL),
             priority=CommunicationPriority.CRITICAL,
             template="security.otp",
             reasons=("security_authentication_immediate",),
