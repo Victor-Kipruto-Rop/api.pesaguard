@@ -158,7 +158,8 @@ def _handle_send_failure(
     category = category_for_exception(exc)
     latency_ms = int((datetime.now(timezone.utc) - started_at).total_seconds() * 1000)
     max_attempts = entry.max_attempts or _MAX_ATTEMPTS_DEFAULT
-    will_retry = bool(exc.retryable and is_retryable(category) and entry.attempt_count < max_attempts)
+    attempt_limit = min(max_attempts, 2) if exc.code == "PROVIDER_RATE_LIMITED" else max_attempts
+    will_retry = bool(exc.retryable and is_retryable(category) and entry.attempt_count < attempt_limit)
     attempt.status = "retrying" if will_retry else "dead_letter"
     attempt.error_code = exc.code
     attempt.error_category = category.value
