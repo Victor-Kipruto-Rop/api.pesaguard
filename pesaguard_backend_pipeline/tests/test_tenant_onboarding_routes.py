@@ -1,0 +1,281 @@
+import io
+import uuid
+
+import pytest
+
+from test_config import configure_test_database
+
+configure_test_database()
+
+from app_4_advanced_features import SessionLocal, app
+from models import Organization, OrganizationApproval, OrganizationMembership, UserAccount, UserIdentity, UserSession
+
+
+@pytest.fixture
+def client():
+    app.config["TESTING"] = True
+    with app.test_client() as test_client:
+        yield test_client
+
+
+def _authenticated_user(client):
+    suffix = uuid.uuid4().hex[:12]
+    email = f"onboarding-{suffix}@example.com"
+    tenant_id = f"onboarding-{suffix}"
+    password = "StrongPass123!"
+    registration = client.post(
+        "/auth/register",
+        json={
+            "username": email,
+            "email": email,
+            "password": password,
+            "tenant_id": tenant_id,
+        },
+    )
+    assert registration.status_code == 201, registration.get_data(as_text=True)
+    verification_token = registration.get_json()["verification_token"]
+    verified = client.post(
+        "/auth/verify-email",
+        json={"email": email, "token": verification_token, "tenant_id": tenant_id},
+    )
+    assert verified.status_code == 200, verified.get_data(as_text=True)
+    verified_payload = verified.get_json()
+    assert verified_payload["expires_in"] > 0
+    assert verified_payload["username"] == email
+    login = client.post(
+        "/auth/login",
+        json={"username": email, "password": password, "tenant_id": tenant_id},
+    )
+    assert login.status_code == 200, login.get_data(as_text=True)
+    payload = login.get_json()
+    return {
+        "email": email,
+        "tenant_id": tenant_id,
+        "user_id": payload["user_id"],
+        "token": payload["access_token"],
+        "refresh_token": payload["refresh_token"],
+    }
+
+
+def _headers(identity):
+    return {"Authorization": f"Bearer {identity['token']}"}
+
+
+def _save_profile(client, identity, **overrides):
+    data = {
+        "organization_name": "Acme Cooperative",
+        "organization_type": "Cooperative Society",
+        "contact_phone": "+254700000000",
+        "payment_source": "mpesa",
+        "record_source": "internal_ledger",
+        "terms_accepted": True,
+        "registration_country": "KE",
+        "license_sector": "not_applicable",
+    }
+    data.update(overrides)
+    return client.post(
+        "/auth/onboarding/progress",
+        headers=_headers(identity),
+        json={"current_step": "organization", "data": data},
+    )
+
+
+def _upload_pdf(client, identity, document_type):
+    return client.post(
+        "/auth/onboarding/verification-documents",
+        headers=_headers(identity),
+        data={
+            "document_type": document_type,
+            "file": (io.BytesIO(b"%PDF-1.7\nPesaGuard test evidence\n"), f"{document_type}.pdf", "application/pdf"),
+        },
+        content_type="multipart/form-data",
+    )
+
+
+def test_onboarding_status_requires_authentication_and_returns_persisted_default(client):
+    response = client.get("/auth/onboarding")
+    assert response.status_code == 401
+
+    identity = _authenticated_user(client)
+    status = client.get("/auth/onboarding", headers=_headers(identity))
+    assert status.status_code == 200
+    payload = status.get_json()
+    assert payload["onboarding_required"] is True
+    assert payload["current_step"] == "organization"
+    assert payload["data"]["organization_name"] == ""
+    assert payload["user"]["email"] == identity["email"]
+    assert payload["user"]["email_verified"] is True
+
+
+def test_onboarding_progress_is_tenant_scoped_and_encrypts_tax_identifier(client):
+    identity = _authenticated_user(client)
+    pin = "A123456789B"
+    saved = _save_profile(client, identity, tax_identifier=pin)
+    assert saved.status_code == 200, saved.get_data(as_text=True)
+    assert saved.get_json()["data"]["tax_identifier"] == pin
+
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(
+            id=identity["user_id"], tenant_id=identity["tenant_id"]
+        ).one()
+        persisted = account.attributes["onboarding"]["data"]["tax_identifier"]
+        assert persisted.startswith("enc:v1:")
+        assert pin not in str(account.attributes)
+
+    restored = client.get("/auth/onboarding", headers=_headers(identity))
+    assert restored.status_code == 200
+    assert restored.get_json()["data"]["tax_identifier"] == pin
+
+    invalid_step = client.post(
+        "/auth/onboarding/progress",
+        headers=_headers(identity),
+        json={"current_step": "admin", "data": {"organization_name": "Changed"}},
+    )
+    assert invalid_step.status_code == 422
+
+
+def test_evidence_upload_list_and_delete_use_persistent_storage(client, monkeypatch, tmp_path):
+    monkeypatch.setenv("PESAGUARD_ONBOARDING_EVIDENCE_DIR", str(tmp_path))
+    identity = _authenticated_user(client)
+
+    uploaded = _upload_pdf(client, identity, "certificate_of_incorporation")
+    assert uploaded.status_code == 201, uploaded.get_data(as_text=True)
+    document = uploaded.get_json()["document"]
+    assert document["storage_status"] == "stored"
+    assert document["content_sha256"]
+    assert "storage_key" not in document
+
+    listed = client.get("/auth/onboarding/verification-documents", headers=_headers(identity))
+    assert listed.status_code == 200
+    assert listed.get_json()["documents"][0]["id"] == document["id"]
+    assert "storage_key" not in listed.get_json()["documents"][0]
+
+    deleted = client.delete(
+        f"/auth/onboarding/verification-documents/{document['id']}",
+        headers=_headers(identity),
+    )
+    assert deleted.status_code == 200
+    assert client.get(
+        "/auth/onboarding/verification-documents", headers=_headers(identity)
+    ).get_json()["documents"] == []
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_verification_requires_evidence_and_creates_pending_approval(client, monkeypatch, tmp_path):
+    monkeypatch.setenv("PESAGUARD_ONBOARDING_EVIDENCE_DIR", str(tmp_path))
+    identity = _authenticated_user(client)
+    assert _save_profile(client, identity).status_code == 200
+
+    incomplete = client.post(
+        "/auth/onboarding/verification/submit",
+        headers=_headers(identity),
+        json={},
+    )
+    assert incomplete.status_code == 422
+    assert "legal_evidence" in incomplete.get_json()["outstanding_checks"]
+
+    for document_type in (
+        "certificate_of_incorporation",
+        "memorandum_articles",
+        "beneficial_ownership_disclosure",
+    ):
+        uploaded = _upload_pdf(client, identity, document_type)
+        assert uploaded.status_code == 201, uploaded.get_data(as_text=True)
+
+    submitted = client.post(
+        "/auth/onboarding/verification/submit",
+        headers=_headers(identity),
+        json={},
+    )
+    assert submitted.status_code == 200
+    assert submitted.get_json()["status"] == "pending"
+
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(
+            id=identity["user_id"], tenant_id=identity["tenant_id"]
+        ).one()
+        organization_id = account.attributes["onboarding"]["organization_id"]
+        organization = session.query(Organization).filter_by(
+            id=organization_id, tenant_id=identity["tenant_id"]
+        ).one()
+        membership = session.query(OrganizationMembership).filter_by(
+            tenant_id=identity["tenant_id"],
+            user_id=identity["user_id"],
+            organization_id=organization_id,
+        ).one()
+        approval = session.query(OrganizationApproval).filter_by(
+            tenant_id=identity["tenant_id"],
+            organization_id=organization_id,
+            request_type="organization_verification",
+            status="pending",
+        ).one()
+        assert organization.status == "pending"
+        assert membership.role == "owner"
+        assert approval.requested_by == identity["user_id"]
+
+
+def test_onboarding_completion_requires_verification_submission(client, monkeypatch, tmp_path):
+    monkeypatch.setenv("PESAGUARD_ONBOARDING_EVIDENCE_DIR", str(tmp_path))
+    identity = _authenticated_user(client)
+    assert _save_profile(client, identity).status_code == 200
+
+    blocked = client.post(
+        "/auth/onboarding/complete",
+        headers=_headers(identity),
+        json={},
+    )
+    assert blocked.status_code == 422
+    assert blocked.get_json()["error"] == "organization_verification_not_submitted"
+
+    for document_type in (
+        "certificate_of_incorporation",
+        "memorandum_articles",
+        "beneficial_ownership_disclosure",
+    ):
+        assert _upload_pdf(client, identity, document_type).status_code == 201
+
+    submitted = client.post(
+        "/auth/onboarding/verification/submit",
+        headers=_headers(identity),
+        json={},
+    )
+    assert submitted.status_code == 200
+
+    completed = client.post(
+        "/auth/onboarding/complete",
+        headers=_headers(identity),
+        json={},
+    )
+    assert completed.status_code == 200
+    payload = completed.get_json()
+    assert payload["onboarding_required"] is False
+    assert payload["organization_id"]
+
+    restored = client.get("/auth/onboarding", headers=_headers(identity))
+    assert restored.status_code == 200
+    assert restored.get_json()["current_step"] == "complete"
+
+
+def test_sign_in_options_only_advertise_implemented_authentication(client):
+    response = client.get("/auth/sign-in/options")
+    assert response.status_code == 200
+    data = response.get_json()["data"]
+    assert data["password_enabled"] is True
+    assert data["sso_providers"] == []
+    assert data["sso_exchange_available"] is False
+
+
+def test_refresh_response_contains_identity_fields_required_for_session_restore(client):
+    identity = _authenticated_user(client)
+    response = client.post(
+        "/auth/refresh",
+        json={"refresh_token": identity["refresh_token"]},
+    )
+    assert response.status_code == 200
+    payload = response.get_json()
+    assert payload["access_token"]
+    assert payload["refresh_token"]
+    assert payload["user_id"] == identity["user_id"]
+    assert payload["tenant_id"] == identity["tenant_id"]
+    assert payload["username"] == identity["email"]
+    assert payload["expires_in"] > 0
