@@ -449,4 +449,6 @@ def test_onboarding_blueprint_is_mounted_under_the_identity_api_prefix(client):
     assert "/auth/onboarding/progress" in rules
     assert "/auth/onboarding/verification/submit" in rules
     assert "/auth/review/onboarding-verification" in rules
+    assert "/auth/onboarding/kra-pin/verify" in rules
     assert "/onboarding" not in rules
+    assert "/onboarding/kra-pin/verify" not in rules
