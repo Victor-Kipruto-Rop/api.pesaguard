@@ -58,11 +58,11 @@ def test_resend_provider_escapes_untrusted_message_and_rejects_untrusted_action_
     http.post.return_value = response
     provider = ResendEmailProvider(api_key="re_test_key", from_email="notifications@pesaguard.co.ke", http=http)
 
-    provider.send(request(message="<script>alert(1)</script>", action_url="javascript:alert(1)"))
+    provider.send(request(message="<script>alert(1)</script>", action_url="https://evil.example/phishing"))
     payload = http.post.call_args.kwargs["json"]
     assert "&lt;script&gt;" in payload["html"]
     assert "<script>" not in payload["html"]
-    assert "javascript:" not in payload["html"]
+    assert "https://evil.example" not in payload["html"]
 
 
 def test_resend_provider_uses_transient_errors_for_rate_limits_and_server_failures():
