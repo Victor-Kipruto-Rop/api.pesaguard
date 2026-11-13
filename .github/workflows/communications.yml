@@ -5,7 +5,10 @@ on:
   push:
     branches: [ main, staging ]
     paths:
+      - '.github/workflows/communications.yml'
       - 'pesaguard_backend_pipeline/communications/**'
+      - 'scripts/setup_textbee_webhook.py'
+      - 'docs/integrations/communications/TEXTBEE_TWO_WAY_SMS.md'
       - 'scripts/setup_textbee_webhook.py'
       - 'docs/integrations/communications/TEXTBEE_TWO_WAY_SMS.md'
       - 'pesaguard_backend_pipeline/tests/test_communications*.py'
