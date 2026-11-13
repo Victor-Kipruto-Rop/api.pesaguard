@@ -21,6 +21,7 @@ from .models import (
     CommunicationConversation,
     CommunicationConversationMessage,
     CommunicationNotification,
+    CommunicationPreference,
     CommunicationSmsDevice,
     CommunicationWebhookEvent,
 )
@@ -141,10 +142,12 @@ def _enqueue_textbee_reply(session, *, tenant_id: str, device: CommunicationSmsD
 def _automated_reply(session, *, tenant_id: str, device: CommunicationSmsDevice,
                      conversation: CommunicationConversation, sender: str, body: str,
                      message_id: str) -> str | None:
-    if not conversation.automation_enabled:
-        return None
     command = body.strip().upper()
-    if command == "STOP":
+    # STOP and START are consent controls, not conversational automation. They
+    # must continue to work after SUPPORT or an agent has paused auto-replies.
+    if command in {"STOP", "START"}:
+        granted = int(command == "START")
+        source = "textbee_start" if granted else "textbee_stop"
         consent = session.query(CommunicationConsent).filter_by(
             tenant_id=tenant_id, recipient=sender, channel="sms"
         ).one_or_none()
@@ -152,15 +155,26 @@ def _automated_reply(session, *, tenant_id: str, device: CommunicationSmsDevice,
             consent = CommunicationConsent(
                 id=f"consent_{uuid.uuid4().hex}", tenant_id=tenant_id,
                 recipient=sender, channel="sms", purpose="marketing",
-                granted=0, source="textbee_stop",
+                granted=granted, source=source,
             )
             session.add(consent)
         else:
-            consent.granted = 0
+            consent.granted = granted
             consent.purpose = "marketing"
-            consent.source = "textbee_stop"
+            consent.source = source
             consent.updated_at = datetime.now(timezone.utc)
+        preference = session.query(CommunicationPreference).filter_by(
+            tenant_id=tenant_id, recipient=sender
+        ).one_or_none()
+        if preference is not None:
+            preference.marketing_opt_in = granted
+            preference.updated_at = datetime.now(timezone.utc)
+        if granted:
+            return "PesaGuard: You have opted in to non-essential SMS updates. Reply STOP at any time to opt out."
         return "PesaGuard: You have been opted out of marketing SMS. Essential service and security messages may still be sent."
+
+    if not conversation.automation_enabled:
+        return None
     if command == "HELP":
         return "PesaGuard Support: Reply STATUS for help with a transaction, SUPPORT to speak with the team, or STOP to opt out of marketing SMS."
     if command == "SUPPORT":
@@ -169,8 +183,6 @@ def _automated_reply(session, *, tenant_id: str, device: CommunicationSmsDevice,
         return "PesaGuard: Your message has been added to the support inbox. A team member will assist you."
     if command == "STATUS":
         return "PesaGuard: For account-specific transaction information, sign in to your verified PesaGuard portal or reply SUPPORT for assistance."
-    if command == "START":
-        return "PesaGuard: To resume non-essential SMS, please contact your SACCO and confirm your communication preferences."
     return None
 
 
