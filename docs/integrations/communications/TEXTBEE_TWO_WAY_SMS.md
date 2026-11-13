@@ -9,7 +9,7 @@ This integration extends PesaGuard's existing provider-neutral communications ou
 - Tenant-owned Android devices are mapped in `communication_sms_devices`.
 - Textbee inbound events are authenticated using the timestamped `X-Textbee-Signature` header.
 - Incoming messages are persisted as tenant-scoped conversations and message records.
-- `HELP`, `STATUS`, `SUPPORT`, `STOP` and `START` have explicit rule-based handling. `SUPPORT` pauses automation.
+- `HELP`, `STATUS`, `SUPPORT`, `STOP` and `START` have explicit rule-based handling. `SUPPORT` pauses automation; `STOP` records a marketing-SMS opt-out. Essential service and security messages are not suppressed by this marketing preference.
 - Human agents can list conversations, read history, reply and resume automation.
 - SMS replies never authorize transfers, reversals, settlement or ledger changes.
 
