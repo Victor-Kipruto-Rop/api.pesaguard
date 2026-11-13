@@ -7622,7 +7622,7 @@ def bulk_escalate_incidents():
 # KRA PIN verification for authenticated organization onboarding
 # ======================================================================
 
-@_idempotent_route("/onboarding/kra-pin/verify", methods=["POST"])
+@_idempotent_route("/auth/onboarding/kra-pin/verify", methods=["POST"])
 @require_auth()
 @rate_limit(max_requests_per_minute=5, tokens_per_request=1, endpoint_name="onboarding_kra_pin_verify", fail_closed=True)
 def verify_onboarding_kra_pin():
