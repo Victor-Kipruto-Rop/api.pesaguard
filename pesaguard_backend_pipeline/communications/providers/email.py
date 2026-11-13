@@ -328,7 +328,7 @@ class EmailProviderHealth:
 
     def snapshot(self) -> dict[str, Any]:
         return {
-            "provider": "smtp_email",
+            "provider": "resend",
             "health_score": self.score,
             "status": "healthy" if self.score >= 90 else "degraded",
             "samples": self.samples,
