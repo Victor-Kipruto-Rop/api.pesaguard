@@ -20,6 +20,7 @@ const state = {
   baseUrl: "",
   token: "",
   tenant: "",
+  selectedConversationId: "",
 };
 
 const els = {
@@ -37,6 +38,19 @@ const els = {
   tenantBanner: document.getElementById("tenant-banner"),
   sessionState: document.getElementById("session-state"),
   connectionError: document.getElementById("connection-error"),
+  viewMessages: document.getElementById("view-messages"),
+  viewInbox: document.getElementById("view-inbox"),
+  historyFilters: document.getElementById("history-filters"),
+  historyResults: document.getElementById("history-results"),
+  inboxPanel: document.getElementById("inbox-panel"),
+  refreshInbox: document.getElementById("refresh-inbox"),
+  conversationList: document.getElementById("conversation-list"),
+  conversationThread: document.getElementById("conversation-thread"),
+  conversationMode: document.getElementById("conversation-mode"),
+  resumeAutomation: document.getElementById("resume-automation"),
+  replyForm: document.getElementById("reply-form"),
+  replyBody: document.getElementById("reply-body"),
+  replySubmit: document.getElementById("reply-submit"),
 };
 
 function isSecureApi(url) {
@@ -115,12 +129,14 @@ function connect() {
     els.tenantBanner.appendChild(document.createTextNode(`Tenant: ${state.tenant}`));
   }
   loadMessages();
+  loadInbox();
 }
 
 function disconnect() {
   state.baseUrl = "";
   state.token = "";
   state.tenant = "";
+  state.selectedConversationId = "";
   setSessionState("disconnected");
   clearChildren(els.tenantBanner);
   clearChildren(els.results);
@@ -135,7 +151,7 @@ function clearToken() {
   setSessionState(state.baseUrl ? "connected, no token" : "disconnected");
 }
 
-async function api(path, { params } = {}) {
+async function api(path, { params, method = "GET", body } = {}) {
   if (!isSecureApi(state.baseUrl)) {
     throw new Error("not connected to a secure API base URL");
   }
@@ -143,12 +159,15 @@ async function api(path, { params } = {}) {
   for (const [key, value] of Object.entries(params || {})) {
     if (value) url.searchParams.set(key, value);
   }
+  const headers = { Authorization: "Bearer " + state.token };
+  if (body !== undefined) headers["Content-Type"] = "application/json";
   let response;
   try {
     response = await fetch(url.toString(), {
-      method: "GET",
+      method,
       credentials: "omit",
-      headers: { Authorization: `Bearer ${state.token}` },
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
     });
   } catch {
     throw new Error("network error reaching the API");
@@ -162,10 +181,17 @@ async function api(path, { params } = {}) {
   }
   if (response.status === 429) {
     const retryAfter = response.headers.get("Retry-After");
-    throw new Error(`rate limited (429) — try again${retryAfter ? ` in ${retryAfter}s` : ""}`);
+    throw new Error("rate limited (429) — try again" + (retryAfter ? " in " + retryAfter + "s" : ""));
   }
   if (!response.ok) {
-    throw new Error(`request failed (${response.status})`);
+    let detail = "";
+    try {
+      const payload = await response.json();
+      detail = payload.message || payload.error || "";
+    } catch {
+      // Keep the HTTP status as the safe fallback.
+    }
+    throw new Error(detail ? "request failed (" + response.status + "): " + detail : "request failed (" + response.status + ")");
   }
   return response.json();
 }
@@ -256,11 +282,151 @@ async function loadTemplates() {
   }
 }
 
+
+
+function switchView(view) {
+  const inbox = view === "inbox";
+  els.historyFilters.hidden = inbox;
+  els.historyResults.hidden = inbox;
+  els.inboxPanel.hidden = !inbox;
+  els.viewMessages.setAttribute("aria-pressed", String(!inbox));
+  els.viewInbox.setAttribute("aria-pressed", String(inbox));
+  if (inbox) loadInbox();
+}
+
+function renderInbox(conversations) {
+  clearChildren(els.conversationList);
+  if (!conversations.length) {
+    const empty = document.createElement("p");
+    empty.className = "muted";
+    empty.textContent = "No SMS conversations yet. Incoming customer replies will appear here.";
+    els.conversationList.appendChild(empty);
+    return;
+  }
+  for (const conversation of conversations) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "conversation-item";
+    button.setAttribute("aria-current", String(conversation.id === state.selectedConversationId));
+    const title = document.createElement("strong");
+    title.textContent = conversation.contact_phone || "Unknown sender";
+    const status = document.createElement("small");
+    status.textContent = (conversation.status || "open") + " · " + (conversation.automation_enabled ? "automation on" : "human support");
+    const updated = document.createElement("small");
+    updated.textContent = conversation.last_message_at || conversation.updated_at || "";
+    button.append(title, status, updated);
+    button.addEventListener("click", () => loadConversation(conversation.id));
+    els.conversationList.appendChild(button);
+  }
+}
+
+async function loadInbox() {
+  if (!state.token) return;
+  els.conversationList.setAttribute("aria-busy", "true");
+  try {
+    const conversations = await api("/api/v1/communications/inbox");
+    renderInbox(Array.isArray(conversations) ? conversations : []);
+    if (state.selectedConversationId) {
+      await loadConversation(state.selectedConversationId, false);
+    }
+  } catch (err) {
+    setConnectionError(err.message);
+  } finally {
+    els.conversationList.setAttribute("aria-busy", "false");
+  }
+}
+
+function renderConversation(conversation) {
+  clearChildren(els.conversationThread);
+  const heading = document.createElement("h3");
+  heading.textContent = conversation.contact_phone || "SMS conversation";
+  const subheading = document.createElement("p");
+  subheading.className = "muted";
+  subheading.textContent = (conversation.status || "open") + " · " + (conversation.automation_enabled ? "Automated replies enabled" : "Human agent handling this conversation");
+  els.conversationThread.append(heading, subheading);
+  for (const message of conversation.messages || []) {
+    const bubble = document.createElement("div");
+    bubble.className = "thread-message " + (message.direction === "inbound" ? "inbound" : "outbound");
+    const text = document.createElement("div");
+    text.textContent = message.body || "";
+    const meta = document.createElement("small");
+    meta.textContent = (message.direction === "inbound" ? "Customer" : "PesaGuard") + " · " + (message.status || "") + " · " + (message.created_at || "");
+    bubble.append(text, meta);
+    els.conversationThread.appendChild(bubble);
+  }
+  els.conversationMode.textContent = conversation.automation_enabled
+    ? "Automation is active. A human reply will take over this conversation."
+    : "Automation is paused while a human agent handles this conversation.";
+  els.replyBody.disabled = false;
+  els.replySubmit.disabled = false;
+  els.resumeAutomation.disabled = Boolean(conversation.automation_enabled);
+}
+
+async function loadConversation(conversationId, updateSelection = true) {
+  if (!state.token) return;
+  if (updateSelection) state.selectedConversationId = conversationId;
+  try {
+    const conversation = await api("/api/v1/communications/inbox/" + encodeURIComponent(conversationId));
+    renderConversation(conversation);
+    if (updateSelection) {
+      const buttons = els.conversationList.querySelectorAll(".conversation-item");
+      buttons.forEach((button) => {
+        button.setAttribute("aria-current", String(button.textContent.includes(conversation.contact_phone)));
+      });
+    }
+  } catch (err) {
+    setConnectionError(err.message);
+  }
+}
+
+async function sendHumanReply(event) {
+  event.preventDefault();
+  const message = els.replyBody.value.trim();
+  if (!state.selectedConversationId || !message) return;
+  els.replySubmit.disabled = true;
+  setConnectionError("");
+  try {
+    await api("/api/v1/communications/inbox/" + encodeURIComponent(state.selectedConversationId) + "/reply", {
+      method: "POST",
+      body: { message },
+    });
+    els.replyBody.value = "";
+    await loadConversation(state.selectedConversationId, false);
+    await loadInbox();
+  } catch (err) {
+    setConnectionError(err.message);
+  } finally {
+    els.replySubmit.disabled = false;
+  }
+}
+
+async function resumeConversationAutomation() {
+  if (!state.selectedConversationId) return;
+  els.resumeAutomation.disabled = true;
+  try {
+    await api("/api/v1/communications/inbox/" + encodeURIComponent(state.selectedConversationId) + "/resume-automation", {
+      method: "POST",
+      body: {},
+    });
+    await loadConversation(state.selectedConversationId, false);
+    await loadInbox();
+  } catch (err) {
+    setConnectionError(err.message);
+  } finally {
+    els.resumeAutomation.disabled = false;
+  }
+}
+
 els.connect.addEventListener("click", connect);
 els.disconnect.addEventListener("click", disconnect);
 els.clearToken.addEventListener("click", clearToken);
 els.refresh.addEventListener("click", () => loadMessages(false));
 els.reload.addEventListener("click", () => loadMessages(true));
 els.loadTemplates.addEventListener("click", loadTemplates);
+els.viewMessages.addEventListener("click", () => switchView("messages"));
+els.viewInbox.addEventListener("click", () => switchView("inbox"));
+els.refreshInbox.addEventListener("click", loadInbox);
+els.replyForm.addEventListener("submit", sendHumanReply);
+els.resumeAutomation.addEventListener("click", resumeConversationAutomation);
 
 setSessionState("disconnected");
