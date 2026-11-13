@@ -7306,6 +7306,82 @@ def bulk_escalate_incidents():
         session.close()
 
 
+# ======================================================================
+# KRA PIN verification for authenticated organization onboarding
+# ======================================================================
+
+@_idempotent_route("/onboarding/kra-pin/verify", methods=["POST"])
+@require_auth()
+@rate_limit(max_requests_per_minute=5, tokens_per_request=1, endpoint_name="onboarding_kra_pin_verify", fail_closed=True)
+def verify_onboarding_kra_pin():
+    """Verify an organization KRA PIN using server-managed KRA credentials.
+
+    The submitted PIN is never logged or persisted in plaintext. Only its SHA-256
+    fingerprint, the verification outcome, and consent metadata are retained.
+    """
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return _api_error("invalid_request", "A JSON object is required.", 400)
+
+    tax_identifier = str(payload.get("tax_identifier") or "").strip().upper()
+    if not re.fullmatch(r"[AP]\d{9}[A-Z]", tax_identifier):
+        return _api_error("invalid_kra_pin_format", "Enter a valid KRA PIN: A or P, nine digits, and a final letter.", 422)
+    if payload.get("consent") is not True:
+        return _api_error("kra_verification_consent_required", "The taxpayer's consent is required before checking this PIN with KRA.", 400)
+
+    current_user = get_current_user()
+    user_id = str(getattr(current_user, "user_id", "") or "").strip()
+    tenant_id = str(getattr(current_user, "tenant_id", "") or "").strip()
+    if not user_id or not tenant_id:
+        return _api_error("authenticated_identity_required", "A valid authenticated user and tenant are required.", 401)
+
+    from pesaguard_backend_pipeline.kra_pin_service import KraServiceUnavailable, verify_kra_pin
+
+    try:
+        result = verify_kra_pin(tax_identifier)
+    except KraServiceUnavailable as exc:
+        logger.warning(
+            "KRA PIN verification unavailable for tenant %s and user %s: %s",
+            tenant_id,
+            user_id,
+            str(exc),
+        )
+        return _api_error(
+            "kra_service_unavailable",
+            "KRA verification is temporarily unavailable. Your PIN has not been marked invalid; try again later.",
+            503,
+        )
+
+    pin_fingerprint = hashlib.sha256(tax_identifier.encode("utf-8")).hexdigest()
+    verified_at = _now_utc().isoformat() if result.status == "verified" else None
+    session = SessionLocal()
+    try:
+        account = session.query(UserAccount).filter_by(id=user_id, tenant_id=tenant_id).with_for_update().first()
+        if account is None:
+            return _api_error("authenticated_identity_not_found", "The authenticated account could not be found.", 404)
+
+        attributes = dict(account.attributes or {})
+        attributes["kra_pin_verification"] = {
+            "pin_sha256": pin_fingerprint,
+            "status": result.status,
+            "verified_at": verified_at,
+            "consent_at": _now_utc().isoformat(),
+            "consent_by": user_id,
+            "provider": "kenya_revenue_authority",
+        }
+        account.attributes = attributes
+        session.commit()
+    except Exception:
+        session.rollback()
+        logger.exception("Could not persist KRA verification state for tenant %s and user %s", tenant_id, user_id)
+        return _api_error("kra_verification_persistence_failed", "KRA returned a result, but PesaGuard could not save the verification state. Try again.", 503)
+    finally:
+        session.close()
+
+    return jsonify({"status": result.status, "message": result.message}), 200
+
+
+
 if __name__ == "__main__":
     debug_mode = os.getenv("FLASK_DEBUG", "0") == "1"
     if debug_mode:
