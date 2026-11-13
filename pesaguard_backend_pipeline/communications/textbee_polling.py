@@ -203,6 +203,7 @@ def sweep_textbee_message_history(session: Session, *, now: datetime | None = No
                 device_processed += 1
             if page_failed:
                 session.rollback()
+                device_processed = 0
                 sweep_complete = False
                 break
             session.commit()
