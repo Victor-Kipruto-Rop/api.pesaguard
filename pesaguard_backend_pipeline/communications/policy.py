@@ -52,6 +52,7 @@ class PolicyDecision:
 # Default thresholds are tenant-overridable via tenant configuration.
 _DEFAULTS: dict[str, Any] = {
     "high_value_threshold": 100_000.0,
+    "notify_routine_transactions": False,
     "very_high_value_threshold": 500_000.0,
     "currency": "KES",
     "reconciliation_analyst_max": 1_000.0,
@@ -236,10 +237,20 @@ class NotificationPolicyEngine:
                 template="transaction.high_value_receipt",
                 reasons=("high_value_transaction",),
             )
+        if bool(config.get("notify_routine_transactions", False)):
+            return PolicyDecision(
+                channels=(CommunicationChannel.SMS,),
+                priority=CommunicationPriority.NORMAL,
+                template="transaction.receipt",
+                reasons=("tenant_opted_in_to_routine_transaction_sms",),
+            )
+        # Successful low-risk transactions are recorded in the ledger and
+        # dashboard, not broadcast as one SMS per transaction. This is the
+        # safe default for high-volume SACCOs and merchants.
         return PolicyDecision(
-            channels=(CommunicationChannel.SMS,),
-            priority=CommunicationPriority.NORMAL,
-            template="transaction.receipt",
+            channels=(),
+            priority=CommunicationPriority.LOW,
+            reasons=("routine_transaction_recorded_without_notification",),
         )
 
     def _decide_transaction_failed(self, tenant_id: str, context: Mapping[str, Any], config: Mapping[str, Any]) -> PolicyDecision:
