@@ -364,3 +364,38 @@ def test_textbee_sent_and_delivery_states_follow_notification_lifecycle():
 
     with pytest.raises(InvalidNotificationTransition):
         transition("delivered", "sent")
+
+
+def test_send_sms_api_requires_a_tenant_mapped_textbee_device():
+    from pesaguard_backend_pipeline.communications.routes import create_webhook_blueprint
+
+    class FakeProvider:
+        name = "textbee"
+
+        def validate_recipient(self, channel, recipient):
+            return recipient
+
+    engine = create_engine("sqlite://")
+    import pesaguard_backend_pipeline.communications.models  # noqa: F401
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    app = Flask(__name__)
+    app.register_blueprint(create_webhook_blueprint(
+        factory,
+        provider_factory=lambda: FakeProvider(),
+        require_auth_fn=lambda _permission: (lambda fn: fn),
+        current_user_fn=lambda: SimpleNamespace(tenant_id="tenant-a", user_id="sender-1"),
+    ))
+    response = app.test_client().post("/api/v1/communications/sms", json={
+        "recipient": "+254712345678",
+        "message": "Test",
+        "idempotency_key": "textbee-no-device",
+    })
+    assert response.status_code == 409
+    session = factory()
+    try:
+        assert session.query(CommunicationNotification).count() == 0
+        assert session.query(CommunicationOutboxEntry).count() == 0
+    finally:
+        session.close()
+        engine.dispose()
