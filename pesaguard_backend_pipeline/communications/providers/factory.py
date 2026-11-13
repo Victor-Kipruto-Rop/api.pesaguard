@@ -35,6 +35,12 @@ def build_sms_provider(client: Any | None = None, provider: str | None = None):
     raise RuntimeError(f"unsupported SMS provider configuration: {selected!r}")
 
 
+def build_resend_email_provider(client: Any | None = None):
+    from .resend import ResendEmailProvider
+
+    return ResendEmailProvider(http=client) if client is not None else ResendEmailProvider()
+
+
 def build_default_provider_for_channel(
     channel: CommunicationChannel,
     client: Any | None = None,
@@ -48,12 +54,7 @@ def build_default_provider_for_channel(
 
         return FirebaseMessagingProvider()
     if channel is CommunicationChannel.EMAIL:
-        from .smtp import SmtpEmailProvider
-
-        from_email = kwargs.get("from_email") or kwargs.get("sender") or ""
-        if client is None or not from_email:
-            raise RuntimeError("email provider requires a gateway client and from_email")
-        return SmtpEmailProvider(client, from_email=from_email)
+        return build_resend_email_provider(client)
     if client is None:
         raise RuntimeError(f"no default provider configured for channel {channel.value!r}; provide a gateway client")
     from .generic import GenericChannelProvider
