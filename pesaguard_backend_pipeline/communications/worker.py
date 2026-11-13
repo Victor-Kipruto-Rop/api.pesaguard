@@ -39,10 +39,14 @@ def _enqueue_policy_sms_event(session: Session, event: dict[str, Any], provider_
     if not tenant_id or not event_name:
         return False
     context = event.get("context") if isinstance(event.get("context"), dict) else {}
+    recipient = str(event.get("recipient") or "").strip()
+    if not recipient:
+        return False
+    # Never trust tenant policy overrides embedded in a Kafka event payload.
+    # The default server-side policy is fail-closed for routine transactions.
     decision = NotificationPolicyEngine().decide(
         event_name,
         tenant_id=tenant_id,
-        tenant_config=event.get("tenant_config") if isinstance(event.get("tenant_config"), dict) else None,
         context=context,
     )
     if CommunicationChannel.SMS not in decision.channels:
@@ -56,7 +60,7 @@ def _enqueue_policy_sms_event(session: Session, event: dict[str, Any], provider_
         message = str(decision.template or event_name)
     NotificationService(session, provider_factory()).enqueue(NotificationRequest(
         tenant_id=tenant_id,
-        recipient=str(event.get("recipient") or ""),
+        recipient=recipient,
         message=message[:1600],
         channel=CommunicationChannel.SMS,
         priority=decision.priority,
