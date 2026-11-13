@@ -71,6 +71,52 @@ def _enqueue_policy_sms_event(session: Session, event: dict[str, Any], provider_
         trace_id=event.get("trace_id"),
     ))
     return True
+
+
+def _enqueue_policy_email_event(session: Session, event: dict[str, Any]) -> bool:
+    """Queue targeted policy-approved email using the shared durable outbox."""
+    from .application.notification_service import NotificationService
+
+    tenant_id = str(event.get("tenant_id") or "").strip()
+    event_name = str(event.get("event") or "").strip()
+    context = event.get("context") if isinstance(event.get("context"), dict) else {}
+    recipient = str(event.get("recipient_email") or context.get("recipient_email") or "").strip().lower()
+    if not tenant_id or not event_name or not recipient:
+        return False
+    from .policy import NotificationPolicyEngine
+    decision = NotificationPolicyEngine().decide(event_name, tenant_id=tenant_id, context=context)
+    if CommunicationChannel.EMAIL not in decision.channels:
+        return False
+    event_id = str(event.get("event_id") or event.get("id") or "").strip()
+    if not event_id:
+        return False
+    message = context.get("email_message") or context.get("message") or context.get("summary")
+    if not isinstance(message, str) or not message.strip():
+        message = str(decision.template or event_name).replace(".", " ").capitalize()
+    subject = context.get("email_subject") or context.get("subject") or context.get("title")
+    if not isinstance(subject, str) or not subject.strip():
+        subject = "PesaGuard account notification"
+    provider = build_resend_email_provider()
+    NotificationService(session, provider).enqueue(NotificationRequest(
+        tenant_id=tenant_id,
+        recipient=recipient,
+        message=message[:12000],
+        channel=CommunicationChannel.EMAIL,
+        priority=decision.priority,
+        template_id=decision.template,
+        idempotency_key=f"{event_id}:email:{recipient}"[:255],
+        variables={
+            "purpose": "transactional",
+            "subject": subject[:200],
+            "title": subject[:200],
+            "event": event_name,
+            "policy_reasons": list(decision.reasons),
+            "tags": [{"name": "product", "value": "pesaguard"}, {"name": "event", "value": event_name[:64]}],
+        },
+        correlation_id=event.get("correlation_id"),
+        trace_id=event.get("trace_id"),
+    ))
+    return True
 from .providers.factory import build_sms_provider, build_africas_talking_provider, build_textbee_provider, build_resend_email_provider
 
 logger = logging.getLogger(__name__)
@@ -345,11 +391,15 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
                         correlation_id=event.get("correlation_id"),
                         trace_id=event.get("trace_id"),
                     ))
-                elif event.get("delivery_channel") in {None, "", "sms", "textbee", "africas_talking"}:
-                    # Event policy is authoritative: routine transaction.received,
-                    # transaction.pending and ordinary transaction.completed events
-                    # do not create individual SMS messages.
-                    _enqueue_policy_sms_event(session, {**event, "event_id": event_id}, provider_factory)
+                else:
+                    delivery_channel = event.get("delivery_channel")
+                    if delivery_channel in {None, "", "sms", "textbee", "africas_talking", "multi", "all"}:
+                        # Event policy is authoritative: routine transaction.received,
+                        # transaction.pending and ordinary transaction.completed events
+                        # do not create individual SMS messages.
+                        _enqueue_policy_sms_event(session, {**event, "event_id": event_id}, provider_factory)
+                    if delivery_channel in {None, "", "email", "multi", "all"}:
+                        _enqueue_policy_email_event(session, {**event, "event_id": event_id})
             session.commit()
             consumer.commit()
         except Exception:
