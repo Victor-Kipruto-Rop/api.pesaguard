@@ -59,6 +59,7 @@ const els = {
   textbeeDeviceId: document.getElementById("textbee-device-id"),
   textbeeInboxNumber: document.getElementById("textbee-inbox-number"),
   textbeeSimId: document.getElementById("textbee-sim-id"),
+  textbeeIsDefault: document.getElementById("textbee-is-default"),
   registerDeviceStatus: document.getElementById("register-device-status"),
 };
 
@@ -332,6 +333,7 @@ async function registerTextbeeDevice(event) {
   const body = {
     provider_device_id: providerDeviceId,
     inbox_number: inboxNumber,
+    is_default: els.textbeeIsDefault.checked,
   };
   if (simValue) body.sim_subscription_id = Number(simValue);
   els.registerDeviceStatus.textContent = "Registering device...";
