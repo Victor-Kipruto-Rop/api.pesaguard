@@ -51,6 +51,15 @@ const els = {
   replyForm: document.getElementById("reply-form"),
   replyBody: document.getElementById("reply-body"),
   replySubmit: document.getElementById("reply-submit"),
+  sendSms: document.getElementById("send-sms"),
+  smsRecipient: document.getElementById("sms-recipient"),
+  smsMessage: document.getElementById("sms-message"),
+  sendSmsStatus: document.getElementById("send-sms-status"),
+  registerDeviceForm: document.getElementById("register-device-form"),
+  textbeeDeviceId: document.getElementById("textbee-device-id"),
+  textbeeInboxNumber: document.getElementById("textbee-inbox-number"),
+  textbeeSimId: document.getElementById("textbee-sim-id"),
+  registerDeviceStatus: document.getElementById("register-device-status"),
 };
 
 function isSecureApi(url) {
@@ -284,6 +293,59 @@ async function loadTemplates() {
 
 
 
+
+
+async function sendSmsNow() {
+  const recipient = els.smsRecipient.value.trim();
+  const message = els.smsMessage.value.trim();
+  if (!recipient || !message) {
+    els.sendSmsStatus.textContent = "Enter a recipient and message.";
+    return;
+  }
+  els.sendSms.disabled = true;
+  els.sendSmsStatus.textContent = "Submitting to the PesaGuard queue...";
+  try {
+    const idempotencyKey = "communications-console-" + Date.now() + "-" + Math.random().toString(36).slice(2);
+    const result = await api("/api/v1/communications/sms", {
+      method: "POST",
+      body: { recipient, message, idempotency_key: idempotencyKey },
+    });
+    els.sendSmsStatus.textContent = "Queued: " + result.id + " (" + result.status + "). Check delivery history for carrier status.";
+    els.smsMessage.value = "";
+    await loadMessages();
+  } catch (err) {
+    els.sendSmsStatus.textContent = err.message;
+  } finally {
+    els.sendSms.disabled = false;
+  }
+}
+
+async function registerTextbeeDevice(event) {
+  event.preventDefault();
+  const providerDeviceId = els.textbeeDeviceId.value.trim();
+  const inboxNumber = els.textbeeInboxNumber.value.trim();
+  const simValue = els.textbeeSimId.value.trim();
+  if (!providerDeviceId || !inboxNumber) {
+    els.registerDeviceStatus.textContent = "Device ID and SIM phone number are required.";
+    return;
+  }
+  const body = {
+    provider_device_id: providerDeviceId,
+    inbox_number: inboxNumber,
+  };
+  if (simValue) body.sim_subscription_id = Number(simValue);
+  els.registerDeviceStatus.textContent = "Registering device...";
+  try {
+    const result = await api("/api/v1/communications/textbee/devices", {
+      method: "POST",
+      body,
+    });
+    els.registerDeviceStatus.textContent = "Registered " + result.provider_device_id + " for this tenant.";
+  } catch (err) {
+    els.registerDeviceStatus.textContent = err.message;
+  }
+}
+
 function switchView(view) {
   const inbox = view === "inbox";
   els.historyFilters.hidden = inbox;
@@ -428,5 +490,7 @@ els.viewInbox.addEventListener("click", () => switchView("inbox"));
 els.refreshInbox.addEventListener("click", loadInbox);
 els.replyForm.addEventListener("submit", sendHumanReply);
 els.resumeAutomation.addEventListener("click", resumeConversationAutomation);
+els.sendSms.addEventListener("click", sendSmsNow);
+els.registerDeviceForm.addEventListener("submit", registerTextbeeDevice);
 
 setSessionState("disconnected");
