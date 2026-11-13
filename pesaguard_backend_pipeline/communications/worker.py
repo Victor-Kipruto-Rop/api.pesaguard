@@ -23,7 +23,7 @@ from .cost import build_cost
 from .incidents import report_incident, sla_breach
 from .models import CommunicationAttempt, CommunicationNotification
 from .outbox import claim_entries, complete_entry, fail_entry
-from .providers.factory import build_africas_talking_provider
+from .providers.factory import build_sms_provider
 
 logger = logging.getLogger(__name__)
 
@@ -34,11 +34,12 @@ _MAX_ATTEMPTS_DEFAULT = 5
 def process_outbox_once(
     session: Session,
     *,
-    provider_factory: Callable[[], Any] = build_africas_talking_provider,
+    provider_factory: Callable[[], Any] | None = None,
     worker_id: str | None = None,
     limit: int = 50,
     publish_events: bool = True,
 ) -> int:
+    provider_factory = provider_factory or build_sms_provider
     worker_id = worker_id or f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
     entries = claim_entries(session, worker_id=worker_id, limit=limit)
     provider_failures: dict[str, int] = {}
