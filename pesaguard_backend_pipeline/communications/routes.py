@@ -9,13 +9,13 @@ from .application.notification_service import NotificationService
 from .core.enums import CommunicationChannel, CommunicationPriority
 from .core.interfaces import NotificationRequest
 from .providers.email import EmailProviderConfig
-from .providers.factory import build_africas_talking_provider
+from .providers.factory import build_sms_provider
 from .webhooks import process_delivery_webhook
 
 
 def create_webhook_blueprint(
     session_factory,
-    provider_factory=build_africas_talking_provider,
+    provider_factory=build_sms_provider,
     require_auth_fn=None,
     current_user_fn=None,
     email_provider_factory=None,
