@@ -163,11 +163,25 @@ def _ensure_organization(session, account, state, user_id: str, tenant_id: str):
     return organization
 
 
+def _current_tax_identifier(state: dict[str, Any]) -> str:
+    value = state["data"].get("tax_identifier", "")
+    if isinstance(value, str) and value.startswith("enc:v1:"):
+        value = decrypt_value(value)
+    return str(value or "").strip().upper()
+
+
+def _kra_pin_is_currently_verified(state: dict[str, Any]) -> bool:
+    kra = state["attributes"].get("kra_pin_verification")
+    tax_identifier = _current_tax_identifier(state)
+    if not tax_identifier or not isinstance(kra, dict) or kra.get("status") != "verified":
+        return False
+    fingerprint = hashlib.sha256(tax_identifier.encode("utf-8")).hexdigest()
+    return bool(kra.get("pin_sha256")) and kra.get("pin_sha256") == fingerprint
+
+
 def _verification_payload(state: dict[str, Any]) -> dict[str, Any]:
     data = state["data"]
-    attributes = state["attributes"]
-    kra = attributes.get("kra_pin_verification")
-    kra_verified = isinstance(kra, dict) and kra.get("status") == "verified"
+    kra_verified = _kra_pin_is_currently_verified(state)
     documents = state["documents"]
     doc_types = {
         item.get("document_type") for item in documents
@@ -270,6 +284,16 @@ def create_onboarding_blueprint(session_factory: Callable[[], Any]):
                     merged[key] = value
             if not isinstance(merged.get("organization_name"), str) or not isinstance(merged.get("organization_type"), str):
                 return jsonify({"error": "invalid_organization_profile"}), 422
+            current_pin = str(merged.get("tax_identifier") or "").strip().upper()
+            previous_kra = state["attributes"].get("kra_pin_verification")
+            if isinstance(previous_kra, dict) and previous_kra.get("status") == "verified":
+                current_fingerprint = hashlib.sha256(current_pin.encode("utf-8")).hexdigest() if current_pin else ""
+                if current_fingerprint != previous_kra.get("pin_sha256"):
+                    state["attributes"]["kra_pin_verification"] = {
+                        **previous_kra,
+                        "status": "superseded",
+                        "verified_at": None,
+                    }
             persisted = _persisted_data(merged)
             state["data"] = merged
             state["state"]["data"] = persisted
@@ -532,10 +556,8 @@ def create_onboarding_blueprint(session_factory: Callable[[], Any]):
             data = state["data"]
             if not data.get("terms_accepted") or not data.get("organization_name") or not data.get("organization_type") or not data.get("contact_phone"):
                 return jsonify({"error": "onboarding_incomplete", "message": "Complete the organization profile and accept the terms."}), 422
-            if data.get("tax_identifier"):
-                kra = state["attributes"].get("kra_pin_verification")
-                if not isinstance(kra, dict) or kra.get("status") != "verified":
-                    return jsonify({"error": "kra_verification_required", "message": "Verify the KRA PIN before completing onboarding."}), 422
+            if data.get("tax_identifier") and not _kra_pin_is_currently_verified(state):
+                return jsonify({"error": "kra_verification_required", "message": "Verify the current KRA PIN before completing onboarding."}), 422
             verification = _verification_payload(state)
             if state["state"].get("verification_status") not in {"pending", "verified"}:
                 return jsonify({"error": "organization_verification_not_submitted", "message": "Submit the required organization verification evidence first."}), 422
