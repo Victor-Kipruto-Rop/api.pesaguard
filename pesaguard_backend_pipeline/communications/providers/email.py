@@ -171,19 +171,20 @@ class EmailProviderFactory:
 
     def create(self) -> CommunicationProvider:
         provider_name = self.registry._normalize(self.config.provider)
-        if provider_name not in self.registry.names():
+        resolved_name = self.registry._aliases.get(provider_name, provider_name)
+        if resolved_name not in self.registry.names():
             raise ValueError(f"unsupported explicit email provider: {self.config.provider}")
         provider_cls = self.registry.get(provider_name)
-        if provider_name in {"resend", "resend_email"}:
+        if resolved_name == "resend":
             return provider_cls(
                 api_key=self.config.gateway_client.get("api_key") if isinstance(self.config.gateway_client, dict) else None,
                 from_email=self.config.from_email or None,
             )
-        if provider_name in {"smtp_email", "smtp", "email_smtp", "ses_email", "ses", "sendgrid_email", "sendgrid", "mailgun_email", "mailgun"}:
+        if resolved_name in {"smtp_email", "ses_email", "sendgrid_email", "mailgun_email"}:
             if self.gateway_client is None:
                 raise RuntimeError("email provider requires an injected gateway client")
             return provider_cls(self.gateway_client, from_email=self.config.from_email)
-        if provider_name in {"mock_email", "mock", "email_mock"}:
+        if resolved_name == "mock_email":
             return provider_cls(self.gateway_client, from_email=self.config.from_email)
         raise ValueError(f"unsupported explicit email provider: {self.config.provider}")
 
