@@ -407,3 +407,50 @@ def test_send_sms_api_requires_a_tenant_mapped_textbee_device():
     finally:
         session.close()
         engine.dispose()
+
+
+def test_send_sms_api_queues_using_tenant_default_textbee_device():
+    from pesaguard_backend_pipeline.communications.routes import create_webhook_blueprint
+
+    class FakeProvider:
+        name = "textbee"
+
+        def validate_recipient(self, channel, recipient):
+            return recipient
+
+    engine = create_engine("sqlite://")
+    import pesaguard_backend_pipeline.communications.models  # noqa: F401
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    session = factory()
+    session.add(CommunicationSmsDevice(
+        id="device-send", tenant_id="tenant-a", provider="textbee",
+        provider_device_id="tb-send-device", inbox_number="+254700000012",
+        sim_subscription_id=5, enabled=1, is_default=1,
+    ))
+    session.commit()
+    session.close()
+
+    app = Flask(__name__)
+    app.register_blueprint(create_webhook_blueprint(
+        factory,
+        provider_factory=lambda: FakeProvider(),
+        require_auth_fn=lambda _permission: (lambda fn: fn),
+        current_user_fn=lambda: SimpleNamespace(tenant_id="tenant-a", user_id="sender-1"),
+    ))
+    response = app.test_client().post("/api/v1/communications/sms", json={
+        "recipient": "+254712345678",
+        "message": "PesaGuard SMS test",
+        "idempotency_key": "textbee-default-device-send",
+    })
+    assert response.status_code == 202
+    session = factory()
+    try:
+        notification = session.query(CommunicationNotification).one()
+        assert notification.provider == "textbee"
+        assert notification.metadata_json["deviceId"] == "tb-send-device"
+        assert notification.metadata_json["simSubscriptionId"] == 5
+        assert session.query(CommunicationOutboxEntry).count() == 1
+    finally:
+        session.close()
+        engine.dispose()
