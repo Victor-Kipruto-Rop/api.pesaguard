@@ -121,6 +121,7 @@ def sweep_textbee_message_history(session: Session, *, now: datetime | None = No
             if not isinstance(body, dict) or not isinstance(body.get("data"), list):
                 sweep_complete = False
                 break
+            page_failed = False
             for item in body["data"]:
                 if not isinstance(item, dict):
                     continue
@@ -193,10 +194,17 @@ def sweep_textbee_message_history(session: Session, *, now: datetime | None = No
                             idempotency_key=f"textbee-poll-auto-reply:{sms_id}",
                         )
                 except Exception:
-                    # Preserve the inbound message even if the auto-reply provider
-                    # is temporarily unavailable; the support inbox can take over.
+                    # Do not persist this inbound message without its required
+                    # auto-reply: the next overlapping sweep must be able to retry
+                    # the entire page rather than deduplicating a reply that was lost.
                     logger.exception("Textbee poll recovery could not queue auto-reply for %s", sms_id)
+                    page_failed = True
+                    break
                 device_processed += 1
+            if page_failed:
+                session.rollback()
+                sweep_complete = False
+                break
             session.commit()
             page_number += 1
             meta = body.get("meta", {}) if isinstance(body.get("meta"), dict) else {}
