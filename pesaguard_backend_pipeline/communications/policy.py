@@ -186,7 +186,7 @@ class NotificationPolicyEngine:
         return self._apply_quiet_hours(decision, config, customer_preference)
 
     def _apply_quiet_hours(self, decision: PolicyDecision, config: Mapping[str, Any], customer_preference) -> PolicyDecision:
-        if decision.delay_until is not None:
+        if decision.delay_until is not None or not decision.channels:
             return decision
         override_allowed = bool(config.get("critical_override_quiet_hours")) and decision.priority == CommunicationPriority.CRITICAL
         if override_allowed:
@@ -219,6 +219,20 @@ class NotificationPolicyEngine:
         return candidate.astimezone(timezone.utc)
 
     # -- individual event policies -------------------------------------------
+
+    def _decide_transaction_received(self, tenant_id: str, context: Mapping[str, Any], config: Mapping[str, Any]) -> PolicyDecision:
+        return PolicyDecision(
+            channels=(),
+            priority=CommunicationPriority.LOW,
+            reasons=("transaction_ingestion_recorded_without_notification",),
+        )
+
+    def _decide_transaction_pending(self, tenant_id: str, context: Mapping[str, Any], config: Mapping[str, Any]) -> PolicyDecision:
+        return PolicyDecision(
+            channels=(),
+            priority=CommunicationPriority.LOW,
+            reasons=("routine_pending_state_recorded_without_notification",),
+        )
 
     def _decide_transaction_completed(self, tenant_id: str, context: Mapping[str, Any], config: Mapping[str, Any]) -> PolicyDecision:
         amount = _amount(context)
@@ -269,6 +283,15 @@ class NotificationPolicyEngine:
             template="transaction.reversal_notice",
             fallback_channels=(CommunicationChannel.EMAIL,),
             reasons=("transaction_reversal_notice",),
+        )
+
+    def _decide_transaction_refunded(self, tenant_id: str, context: Mapping[str, Any], config: Mapping[str, Any]) -> PolicyDecision:
+        return PolicyDecision(
+            channels=(CommunicationChannel.SMS,),
+            priority=CommunicationPriority.HIGH,
+            template="transaction.refund_notice",
+            fallback_channels=(CommunicationChannel.EMAIL,),
+            reasons=("transaction_refund_notice",),
         )
 
     def _decide_transaction_suspicious(self, tenant_id: str, context: Mapping[str, Any], config: Mapping[str, Any]) -> PolicyDecision:
