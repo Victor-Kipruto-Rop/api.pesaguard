@@ -168,7 +168,8 @@ def process_outbox_once(
                 from .providers.factory import build_default_provider_for_channel
                 provider = build_default_provider_for_channel(channel)
             elif use_configured_provider_factory and channel is CommunicationChannel.EMAIL:
-                provider = build_resend_email_provider()
+                from .providers.factory import build_default_provider_for_channel
+                provider = build_default_provider_for_channel(channel)
             elif use_configured_provider_factory and notification.provider == "textbee":
                 provider = build_textbee_provider()
             elif use_configured_provider_factory and notification.provider == "africas_talking":
