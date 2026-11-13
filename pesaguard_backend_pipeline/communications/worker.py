@@ -21,7 +21,7 @@ from .core.state_machine import transition
 from .core.exceptions import CommunicationError, PermanentCommunicationError
 from .cost import build_cost
 from .incidents import report_incident, sla_breach
-from .models import CommunicationAttempt, CommunicationNotification, CommunicationSmsDevice
+from .models import CommunicationAttempt, CommunicationConversationMessage, CommunicationNotification, CommunicationSmsDevice
 from .outbox import claim_entries, complete_entry, fail_entry
 from .providers.factory import build_sms_provider, build_africas_talking_provider, build_textbee_provider
 
@@ -107,6 +107,13 @@ def process_outbox_once(
             notification.provider = result.provider
             notification.provider_message_id = result.provider_message_id
             notification.status = transition(notification.status, result.status)
+            if result.provider == "textbee":
+                conversation_message = session.query(CommunicationConversationMessage).filter_by(
+                    provider="textbee",
+                    provider_message_id=f"notification:{notification.id}",
+                ).one_or_none()
+                if conversation_message is not None:
+                    conversation_message.status = result.status
             if notification.submitted_at is None and notification.status in {"accepted", "submitted", "sent"}:
                 notification.submitted_at = datetime.now(timezone.utc)
             attempt.status = result.status
