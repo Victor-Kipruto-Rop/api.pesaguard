@@ -18,10 +18,10 @@ from .core.enums import CommunicationChannel, CommunicationPriority
 from .core.error_categories import ProviderErrorCategory, category_for_exception, is_retryable
 from .core.interfaces import NotificationRequest
 from .core.state_machine import transition
-from .core.exceptions import CommunicationError
+from .core.exceptions import CommunicationError, PermanentCommunicationError
 from .cost import build_cost
 from .incidents import report_incident, sla_breach
-from .models import CommunicationAttempt, CommunicationNotification
+from .models import CommunicationAttempt, CommunicationNotification, CommunicationSmsDevice
 from .outbox import claim_entries, complete_entry, fail_entry
 from .providers.factory import build_sms_provider
 
@@ -65,6 +65,23 @@ def process_outbox_once(
                 provider = build_default_provider_for_channel(channel)
             else:
                 provider = provider_factory()
+            variables = dict(notification.metadata_json or {})
+            if notification.provider == "textbee":
+                device_query = session.query(CommunicationSmsDevice).filter_by(
+                    tenant_id=notification.tenant_id, provider="textbee", enabled=1
+                )
+                requested_device_id = variables.get("deviceId")
+                if requested_device_id:
+                    device_query = device_query.filter_by(provider_device_id=str(requested_device_id))
+                devices = device_query.order_by(CommunicationSmsDevice.created_at.asc()).limit(2).all()
+                if len(devices) != 1:
+                    raise PermanentCommunicationError(
+                        "A single tenant-owned Textbee device must be selected and enabled",
+                        code="TEXTBEE_DEVICE_NOT_CONFIGURED",
+                    )
+                variables["deviceId"] = devices[0].provider_device_id
+                if devices[0].sim_subscription_id is not None:
+                    variables["simSubscriptionId"] = devices[0].sim_subscription_id
             request = NotificationRequest(
                 tenant_id=notification.tenant_id,
                 recipient=notification.recipient,
@@ -74,7 +91,7 @@ def process_outbox_once(
                 idempotency_key=notification.idempotency_key,
                 notification_id=notification.id,
                 template_id=notification.template_id,
-                variables=notification.metadata_json or {},
+                variables=variables,
                 correlation_id=notification.correlation_id,
                 trace_id=notification.trace_id,
             )
