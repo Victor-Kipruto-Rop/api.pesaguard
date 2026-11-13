@@ -2885,6 +2885,44 @@ def login():
                         }), 401
                     finally:
                         otp_session.close()
+                if "totp" in mfa_policy["allowed_factors"]:
+                    otp_session = SessionLocal()
+                    try:
+                        otp_session.query(MFAChallenge).filter_by(
+                            tenant_id=user_record.tenant_id,
+                            user_id=user_record.id,
+                            challenge_type="login_totp",
+                            status="pending",
+                        ).update({MFAChallenge.status: "superseded"}, synchronize_session=False)
+                        challenge_id = f"login_totp_{uuid.uuid4().hex[:16]}"
+                        expires_at = _now_utc() + timedelta(minutes=5)
+                        otp_session.add(MFAChallenge(
+                            id=challenge_id,
+                            user_id=user_record.id,
+                            tenant_id=user_record.tenant_id,
+                            code_hash=hashlib.sha256(challenge_id.encode("utf-8")).hexdigest(),
+                            challenge_type="login_totp",
+                            challenge_data={
+                                "device_id": device_id,
+                                "risk_result": risk_result,
+                                "location_info": location_info,
+                                "authorization_version": int(user_record.authorization_version or 0),
+                            },
+                            status="pending",
+                            expires_at=expires_at,
+                            attempts=0,
+                        ))
+                        otp_session.commit()
+                        return jsonify({
+                            "error": "LOGIN_EMAIL_MFA_REQUIRED",
+                            "message": "Enter the six-digit code from your authenticator app.",
+                            "loginChallengeId": challenge_id,
+                            "loginChallengeTenantId": user_record.tenant_id,
+                            "loginChallengeExpiresAt": expires_at.isoformat(),
+                            "maskedLoginEmail": "",
+                        }), 401
+                    finally:
+                        otp_session.close()
                 if "webauthn" in mfa_policy["allowed_factors"]:
                     session = SessionLocal()
                     try:
@@ -3113,21 +3151,14 @@ def verify_login_email_otp():
 
     session = SessionLocal()
     try:
-        challenge = session.query(MFAChallenge).filter_by(
-            id=challenge_id,
-            tenant_id=tenant_id,
-            challenge_type="login_email_otp",
+        challenge = session.query(MFAChallenge).filter(
+            MFAChallenge.id == challenge_id,
+            MFAChallenge.tenant_id == tenant_id,
+            MFAChallenge.challenge_type.in_(("login_email_otp", "login_totp")),
         ).with_for_update().first()
         if challenge is None or challenge.status != "pending" or _is_expired(challenge.expires_at) or challenge.attempts >= 5:
             return _api_error("invalid_login_challenge", "The sign-in verification code is invalid or expired.", 401)
         challenge.attempts += 1
-        expected_hash = hashlib.sha256(code.encode("utf-8")).hexdigest()
-        if not hmac.compare_digest(challenge.code_hash, expected_hash):
-            if challenge.attempts >= 5:
-                challenge.status = "failed"
-            session.commit()
-            return _api_error("invalid_login_challenge", "The sign-in verification code is invalid or expired.", 401)
-
         account = session.query(UserAccount).filter_by(
             id=challenge.user_id,
             tenant_id=tenant_id,
@@ -3140,6 +3171,16 @@ def verify_login_email_otp():
             or int(account.authorization_version or 0) != int(challenge_data.get("authorization_version", -1))
         ):
             challenge.status = "failed"
+            session.commit()
+            return _api_error("invalid_login_challenge", "The sign-in verification code is invalid or expired.", 401)
+        if challenge.challenge_type == "login_email_otp":
+            expected_hash = hashlib.sha256(code.encode("utf-8")).hexdigest()
+            code_valid = hmac.compare_digest(challenge.code_hash, expected_hash)
+        else:
+            code_valid = _verify_mfa_code(account, code)
+        if not code_valid:
+            if challenge.attempts >= 5:
+                challenge.status = "failed"
             session.commit()
             return _api_error("invalid_login_challenge", "The sign-in verification code is invalid or expired.", 401)
         challenge.status = "verified"
@@ -3181,7 +3222,7 @@ def verify_login_email_otp():
         device_id,
         request.headers.get("User-Agent"),
         request.remote_addr,
-        authentication_method="password+email_otp",
+        authentication_method="password+email_otp" if challenge.challenge_type == "login_email_otp" else "password+totp",
         mfa_verified=True,
         location_info=location_info,
         risk_result=risk_result,
@@ -3193,7 +3234,7 @@ def verify_login_email_otp():
         "success",
         user_id=user_record.id,
         identifier=user_record.email,
-        reason="password_and_email_otp_verified",
+        reason="password_and_email_otp_verified" if challenge.challenge_type == "login_email_otp" else "password_and_totp_verified",
     )
     response = jsonify({
         "token": access_token,
