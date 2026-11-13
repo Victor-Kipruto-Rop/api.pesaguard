@@ -1,0 +1,241 @@
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+from types import SimpleNamespace
+
+import pytest
+from flask import Flask
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from pesaguard_backend_pipeline.models import Base
+from pesaguard_backend_pipeline.communications.core.enums import CommunicationChannel
+from pesaguard_backend_pipeline.communications.core.interfaces import NotificationRequest
+from pesaguard_backend_pipeline.communications.models import (
+    CommunicationConversation,
+    CommunicationConversationMessage,
+    CommunicationNotification,
+    CommunicationOutboxEntry,
+    CommunicationSmsDevice,
+)
+from pesaguard_backend_pipeline.communications.providers.textbee import TextbeeProvider
+from pesaguard_backend_pipeline.communications.textbee_routes import (
+    create_textbee_blueprint,
+    verify_textbee_signature,
+)
+
+
+class FakeResponse:
+    def __init__(self, status_code=200, body=None):
+        self.status_code = status_code
+        self._body = body or {"success": True, "data": {"smsBatchId": "batch-123"}}
+
+    def json(self):
+        return self._body
+
+
+class FakeHTTP:
+    def __init__(self, response=None, error=None):
+        self.response = response or FakeResponse()
+        self.error = error
+        self.calls = []
+
+    def post(self, url, **kwargs):
+        self.calls.append((url, kwargs))
+        if self.error:
+            raise self.error
+        return self.response
+
+
+def test_textbee_provider_normalizes_kenyan_number_and_uses_reply_device():
+    http = FakeHTTP()
+    provider = TextbeeProvider(api_key="test-key", http=http)
+    result = provider.send(NotificationRequest(
+        tenant_id="tenant-a",
+        recipient="0712345678",
+        message="Hello",
+        idempotency_key="sms-1",
+        variables={"deviceId": "device-1", "simSubscriptionId": 7},
+    ))
+
+    assert result.provider == "textbee"
+    assert result.provider_message_id == "batch-123"
+    assert result.status == "accepted"
+    url, call = http.calls[0]
+    assert url.endswith("/gateway/send-sms")
+    assert call["headers"]["x-api-key"] == "test-key"
+    assert call["json"] == {
+        "recipients": ["+254712345678"],
+        "message": "Hello",
+        "deviceId": "device-1",
+        "simSubscriptionId": 7,
+    }
+
+
+def test_textbee_provider_rejects_invalid_phone_number():
+    provider = TextbeeProvider(api_key="test-key", http=FakeHTTP())
+    with pytest.raises(Exception, match="E.164"):
+        provider.validate_recipient(CommunicationChannel.SMS, "not-a-phone")
+
+
+def test_textbee_provider_treats_rate_limit_as_retryable():
+    from pesaguard_backend_pipeline.communications.core.exceptions import TransientCommunicationError
+
+    provider = TextbeeProvider(
+        api_key="test-key",
+        http=FakeHTTP(response=FakeResponse(429, {"message": "rate limited"})),
+    )
+    with pytest.raises(TransientCommunicationError):
+        provider.send(NotificationRequest(
+            tenant_id="tenant-a", recipient="+254712345678",
+            message="Hello", idempotency_key="sms-rate-limit",
+        ))
+
+
+def test_textbee_timestamped_signature_accepts_valid_and_rejects_tampered_body():
+    secret = "a-secure-test-webhook-secret-at-least-20"
+    timestamp = "1794570000"
+    body = b'{"webhookEvent":"MESSAGE_RECEIVED"}'
+    digest = hmac.new(secret.encode(), timestamp.encode() + b"." + body, hashlib.sha256).hexdigest()
+    verify_textbee_signature(body, f"t={timestamp},v1={digest}", secret, now=1794570000)
+    with pytest.raises(ValueError, match="invalid"):
+        verify_textbee_signature(body + b" ", f"t={timestamp},v1={digest}", secret, now=1794570000)
+
+
+def test_textbee_signature_rejects_stale_timestamp():
+    secret = "a-secure-test-webhook-secret-at-least-20"
+    body = b'{}'
+    timestamp = "1000"
+    digest = hmac.new(secret.encode(), timestamp.encode() + b"." + body, hashlib.sha256).hexdigest()
+    with pytest.raises(ValueError, match="outside"):
+        verify_textbee_signature(body, f"t={timestamp},v1={digest}", secret, now=2000)
+
+
+def test_inbound_help_sms_creates_conversation_and_queues_reply(monkeypatch):
+    import pesaguard_backend_pipeline.communications.textbee_routes as routes
+
+    class FakeProvider:
+        name = "textbee"
+
+        def validate_recipient(self, channel, recipient):
+            return recipient
+
+    monkeypatch.setattr(routes, "TextbeeProvider", lambda: FakeProvider())
+    monkeypatch.setenv("TEXTBEE_WEBHOOK_SECRET", "a-secure-test-webhook-secret-at-least-20")
+
+    engine = create_engine("sqlite://")
+    import pesaguard_backend_pipeline.communications.models  # noqa: F401
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    session = factory()
+    session.add(CommunicationSmsDevice(
+        id="device-map-1", tenant_id="tenant-a", provider="textbee",
+        provider_device_id="tb-device-1", inbox_number="+254700000001",
+        enabled=1,
+    ))
+    session.commit()
+    session.close()
+
+    app = Flask(__name__)
+    app.register_blueprint(create_textbee_blueprint(
+        factory,
+        require_auth_fn=lambda _permission: (lambda fn: fn),
+        current_user_fn=lambda: SimpleNamespace(tenant_id="tenant-a", user_id="agent-1"),
+    ))
+    body = json.dumps({
+        "smsId": "incoming-1",
+        "message": "HELP",
+        "deviceId": "tb-device-1",
+        "webhookSubscriptionId": "sub-1",
+        "webhookEvent": "MESSAGE_RECEIVED",
+        "idempotencyKey": "event-1",
+        "sender": "+254712345678",
+        "receivedAt": "2026-11-13T10:00:00.000Z",
+    }).encode()
+    timestamp = "1794570000"
+    digest = hmac.new(
+        b"a-secure-test-webhook-secret-at-least-20",
+        timestamp.encode() + b"." + body,
+        hashlib.sha256,
+    ).hexdigest()
+
+    response = app.test_client().post(
+        "/webhooks/textbee",
+        data=body,
+        headers={"Content-Type": "application/json", "X-Textbee-Signature": f"t={timestamp},v1={digest}"},
+    )
+
+    assert response.status_code == 200
+    session = factory()
+    try:
+        conversation = session.query(CommunicationConversation).one()
+        assert conversation.tenant_id == "tenant-a"
+        assert conversation.contact_phone == "+254712345678"
+        assert conversation.automation_enabled == 1
+        inbound = session.query(CommunicationConversationMessage).filter_by(direction="inbound").one()
+        assert inbound.body == "HELP"
+        outbound = session.query(CommunicationConversationMessage).filter_by(direction="outbound").one()
+        assert "Reply STATUS" in outbound.body
+        assert session.query(CommunicationNotification).count() == 1
+        assert session.query(CommunicationOutboxEntry).count() == 1
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def test_textbee_support_keyword_pauses_automation(monkeypatch):
+    import pesaguard_backend_pipeline.communications.textbee_routes as routes
+
+    class FakeProvider:
+        name = "textbee"
+
+        def validate_recipient(self, channel, recipient):
+            return recipient
+
+    monkeypatch.setattr(routes, "TextbeeProvider", lambda: FakeProvider())
+    monkeypatch.setenv("TEXTBEE_WEBHOOK_SECRET", "a-secure-test-webhook-secret-at-least-20")
+
+    engine = create_engine("sqlite://")
+    import pesaguard_backend_pipeline.communications.models  # noqa: F401
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    session = factory()
+    session.add(CommunicationSmsDevice(
+        id="device-map-2", tenant_id="tenant-b", provider="textbee",
+        provider_device_id="tb-device-2", inbox_number="+254700000002", enabled=1,
+    ))
+    session.commit()
+    session.close()
+
+    app = Flask(__name__)
+    app.register_blueprint(create_textbee_blueprint(
+        factory,
+        require_auth_fn=lambda _permission: (lambda fn: fn),
+        current_user_fn=lambda: SimpleNamespace(tenant_id="tenant-b", user_id="agent-2"),
+    ))
+    body = json.dumps({
+        "smsId": "incoming-2", "message": "SUPPORT", "deviceId": "tb-device-2",
+        "webhookSubscriptionId": "sub-1", "webhookEvent": "MESSAGE_RECEIVED",
+        "idempotencyKey": "event-2", "sender": "+254712345679",
+        "receivedAt": "2026-11-13T10:00:00.000Z",
+    }).encode()
+    timestamp = "1794570000"
+    digest = hmac.new(
+        b"a-secure-test-webhook-secret-at-least-20",
+        timestamp.encode() + b"." + body, hashlib.sha256,
+    ).hexdigest()
+    response = app.test_client().post(
+        "/webhooks/textbee", data=body,
+        headers={"Content-Type": "application/json", "X-Textbee-Signature": f"t={timestamp},v1={digest}"},
+    )
+    assert response.status_code == 200
+    session = factory()
+    try:
+        conversation = session.query(CommunicationConversation).one()
+        assert conversation.automation_enabled == 0
+        assert conversation.status == "open"
+    finally:
+        session.close()
+        engine.dispose()
