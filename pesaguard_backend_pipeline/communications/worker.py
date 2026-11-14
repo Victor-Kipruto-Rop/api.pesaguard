@@ -47,8 +47,6 @@ def _enqueue_policy_sms_event(session: Session, event: dict[str, Any], provider_
     # The default server-side policy is fail-closed for routine transactions.
     from .notification_engine import TenantNotificationSettings
     tenant_settings = session.query(TenantNotificationSettings).filter_by(tenant_id=tenant_id).one_or_none()
-    if tenant_settings is not None and (not tenant_settings.enabled or not tenant_settings.channels_enabled.get("sms", True)):
-        return False
     policy_config = {
         "high_value_threshold": str(tenant_settings.high_value_threshold),
         "quiet_hours_start": tenant_settings.quiet_hours_start,
@@ -59,6 +57,8 @@ def _enqueue_policy_sms_event(session: Session, event: dict[str, Any], provider_
         event_name, tenant_id=tenant_id, tenant_config=policy_config, context=context,
     )
     if CommunicationChannel.SMS not in decision.channels:
+        return False
+    if tenant_settings is not None and decision.priority != CommunicationPriority.CRITICAL and (not tenant_settings.enabled or not tenant_settings.channels_enabled.get("sms", True)):
         return False
 
     event_id = str(event.get("event_id") or event.get("id") or "").strip()
@@ -104,8 +104,6 @@ def _enqueue_policy_email_event(session: Session, event: dict[str, Any]) -> str 
     from .policy import NotificationPolicyEngine
     from .notification_engine import TenantNotificationSettings
     tenant_settings = session.query(TenantNotificationSettings).filter_by(tenant_id=tenant_id).one_or_none()
-    if tenant_settings is not None and (not tenant_settings.enabled or not tenant_settings.channels_enabled.get("email", True)):
-        return False
     policy_config = {
         "high_value_threshold": str(tenant_settings.high_value_threshold),
         "quiet_hours_start": tenant_settings.quiet_hours_start,
@@ -114,6 +112,8 @@ def _enqueue_policy_email_event(session: Session, event: dict[str, Any]) -> str 
     } if tenant_settings else None
     decision = NotificationPolicyEngine().decide(event_name, tenant_id=tenant_id, tenant_config=policy_config, context=context)
     if CommunicationChannel.EMAIL not in decision.channels:
+        return False
+    if tenant_settings is not None and decision.priority != CommunicationPriority.CRITICAL and (not tenant_settings.enabled or not tenant_settings.channels_enabled.get("email", True)):
         return False
     event_id = str(event.get("event_id") or event.get("id") or "").strip()
     if not event_id:
