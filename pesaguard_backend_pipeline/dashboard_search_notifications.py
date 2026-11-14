@@ -116,8 +116,6 @@ def _queue_dashboard_channel(session, *, tenant_id, item, identity, channel, pol
         return {"status": "no_verified_recipient"}
     from pesaguard_backend_pipeline.communications.notification_engine import TenantNotificationSettings
     tenant_settings = session.query(TenantNotificationSettings).filter_by(tenant_id=tenant_id).one_or_none()
-    if tenant_settings is not None and (not tenant_settings.enabled or not tenant_settings.channels_enabled.get(channel, True)):
-        return {"status": "disabled_by_tenant_preference"}
     preference = session.query(CommunicationPreference).filter_by(
         tenant_id=tenant_id, recipient=recipient,
     ).one_or_none()
@@ -136,6 +134,8 @@ def _queue_dashboard_channel(session, *, tenant_id, item, identity, channel, pol
     enum_channel = CommunicationChannel(channel)
     if enum_channel not in decision.channels:
         return {"status": "not_selected_by_policy"}
+    if tenant_settings is not None and decision.priority != CommunicationPriority.CRITICAL and (not tenant_settings.enabled or not tenant_settings.channels_enabled.get(channel, True)):
+        return {"status": "disabled_by_tenant_preference"}
 
     try:
         provider = build_resend_email_provider() if channel == "email" else build_sms_provider()
