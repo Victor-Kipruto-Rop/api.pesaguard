@@ -52,7 +52,7 @@ projects:
               - key: PESAGUARD_NOTIFICATION_GROUP
                 value: pesaguard-communications
               - key: PESAGUARD_NOTIFICATION_AUTO_OFFSET_RESET
-                value: earliest
+                value: latest
               - key: RQ_QUEUE_NAME
                 value: transaction_events
               - key: PESAGUARD_WORKFLOW_SCHEDULER_INTERVAL_SECONDS
