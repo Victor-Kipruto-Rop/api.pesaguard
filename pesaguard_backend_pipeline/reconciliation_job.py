@@ -44,8 +44,6 @@ from models import Base, Discrepancy, ProcessedTransaction, ReconciliationMatch,
 from workflow_models import TenantWorkflowRecord
 from reconciliation_engine import ReconciliationEngine, evaluate_smart_reconciliation_shadow
 from tenant_settings import TenantSettingsStore
-from communications.events import discrepancy_notification_event
-from background_tasks import enqueue_notification_event
 from lifecycle import transition_reconciliation
 try:
     from .reversal_lifecycle_integration import assess_persisted_reversal, is_reversal_event
@@ -140,6 +138,16 @@ def dispatch_discrepancy_alert(evaluation: Dict[str, Any], tenant_id: Optional[s
     else:
         from communications.events import discrepancy_notification_event
         event = discrepancy_notification_event(evaluation, str(tid))
+    event_context = dict(event.get("context") or {})
+    source_event = evaluation.get("event") if isinstance(evaluation.get("event"), dict) else {}
+    event_context.setdefault(
+        "amount",
+        evaluation.get("difference") or evaluation.get("variance")
+        or source_event.get("TransAmount") or source_event.get("amount"),
+    )
+    event_context.setdefault("currency", source_event.get("Currency") or source_event.get("currency") or "KES")
+    event_context.setdefault("transaction_id", evaluation.get("trans_id") or evaluation.get("transaction_id"))
+    event["context"] = event_context
     stable_id = hashlib.sha256(
         f"{tid}:{evaluation.get('trans_id') or evaluation.get('transaction_id') or ''}:{event.get('event')}".encode("utf-8")
     ).hexdigest()
