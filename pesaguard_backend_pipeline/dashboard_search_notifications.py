@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from flask import Blueprint, jsonify, request
 from sqlalchemy import CheckConstraint, Column, DateTime, Index, JSON, String, Text, or_
 
-from .models import (
+from models import (
     Base,
     Discrepancy,
     ImportJob,
@@ -145,7 +145,7 @@ def create_dashboard_search_notifications_blueprint(session_factory, require_aut
         return user, tenant_id, user_id
 
     def _allowed(user, permissions):
-        from .auth_rbac import AuthRBAC
+        from auth_rbac import AuthRBAC
         return any(AuthRBAC.check_permission(user, permission) for permission in permissions)
 
     @bp.get("/search")
