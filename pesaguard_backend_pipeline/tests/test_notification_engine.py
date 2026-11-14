@@ -281,3 +281,19 @@ def test_transaction_event_fans_out_only_to_configured_tenant_recipients():
     assert events[0]["recipient_user_id"] == "user-a"
     assert events[0]["delivery_channel"] == "multi"
     assert events[0]["context"]["status"] == "provider_reported"
+
+def test_tenant_event_publisher_targets_only_configured_recipients(monkeypatch):
+    from pesaguard_backend_pipeline.communications import events
+    db = db_session()
+    settings = get_or_create_settings(db, "tenant-a")
+    settings.recipient_user_ids = ["user-a", "user-b", "user-a"]
+    db.commit()
+    calls = []
+    monkeypatch.setattr(events, "publish_notification_event", lambda payload, topic=events.NOTIFICATION_EVENT_TOPIC: calls.append(dict(payload)) or True)
+    result = events.publish_tenant_notification_event(db, {
+        "tenant_id": "tenant-a", "event": "reconciliation.exception_created",
+        "event_id": "recon-event-1", "context": {"transaction_id": "tx-1"},
+    })
+    assert result == {"status": "queued", "recipient_count": 2}
+    assert {item["recipient_user_id"] for item in calls} == {"user-a", "user-b"}
+    assert all(item["delivery_channel"] == "multi" for item in calls)
