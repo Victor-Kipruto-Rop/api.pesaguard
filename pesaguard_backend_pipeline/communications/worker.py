@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from environment import required_env
 
+import base64
 import json
 import logging
 import os
@@ -655,43 +656,114 @@ def _publish_transition(notification: CommunicationNotification, provider: str, 
         logger.debug("status event publication skipped", exc_info=True)
 
 
+def _commit_notification_offset(consumer, message) -> None:
+    """Commit only the record that was durably processed, never prefetched offsets."""
+    from kafka.structs import OffsetAndMetadata, TopicPartition
+    partition = TopicPartition(message.topic, message.partition)
+    consumer.commit({partition: OffsetAndMetadata(message.offset + 1, "")})
+
+
+def _persist_notification_event_dead_letter(
+    session: Session, message, payload: dict[str, Any], *,
+    error_code: str, error_detail: str, tenant_id: str | None = None,
+    event_id: str | None = None,
+) -> None:
+    """Persist a malformed Kafka record before acknowledging its source offset."""
+    from .notification_engine import NotificationEventDeadLetter
+    existing = session.query(NotificationEventDeadLetter).filter_by(
+        source_topic=message.topic,
+        source_partition=message.partition,
+        source_offset=message.offset,
+    ).one_or_none()
+    if existing is not None:
+        return
+    session.add(NotificationEventDeadLetter(
+        tenant_id=tenant_id,
+        source_topic=message.topic,
+        source_partition=message.partition,
+        source_offset=message.offset,
+        event_id=event_id,
+        error_code=error_code[:64],
+        error_detail=error_detail[:500],
+        payload=payload,
+        status="open",
+    ))
+
+
 def consume_notification_events(session_factory: Callable[[], Session], *, provider_factory: Callable[[], Any] | None = None) -> None:
-    provider_factory = provider_factory or build_sms_provider
-    """Consume notification Kafka events when kafka-python-ng is installed."""
+    """Consume Kafka notification events with DB-before-offset at-least-once semantics."""
     from kafka import KafkaConsumer
 
+    provider_factory = provider_factory or build_sms_provider
     consumer = KafkaConsumer(
         os.getenv("PESAGUARD_NOTIFICATION_TOPIC", "pesaguard.notifications.requested"),
         bootstrap_servers=os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092"),
         group_id=os.getenv("PESAGUARD_NOTIFICATION_GROUP", "pesaguard-communications"),
         enable_auto_commit=False,
-        value_deserializer=lambda value: json.loads(value.decode("utf-8")),
+        max_poll_records=1,
+        auto_offset_reset=os.getenv("PESAGUARD_NOTIFICATION_AUTO_OFFSET_RESET", "earliest"),
     )
-    for message in consumer:
-        session = session_factory()
-        try:
-            event = dict(message.value)
-            event_id = str(event.get("event_id") or event.get("id") or
-                            f"{message.topic}:{message.partition}:{message.offset}")
-            # Resolve user-addressed events against the tenant's verified identity
-            # so channel workers never guess an email or mobile number.
-            user_id = str(event.get("recipient_user_id") or event.get("user_id") or "").strip()
-            tenant_id = str(event.get("tenant_id") or "").strip()
-            if event.get("recipient_phone") and not event.get("recipient"):
-                event["recipient"] = event["recipient_phone"]
-            if user_id and tenant_id:
-                from models import UserIdentity
-                identity = session.query(UserIdentity).filter_by(
-                    tenant_id=tenant_id, user_id=user_id, status="ACTIVE",
-                ).one_or_none()
-                if identity is not None:
-                    if identity.email_verified and identity.email:
-                        event.setdefault("recipient_email", identity.email)
-                    if identity.phone_verified and identity.phone:
-                        event.setdefault("recipient", identity.phone)
-            # Only resolve digest recipients from an active, tenant-scoped verified identity.
-            verified_email = None
-            if tenant_id:
+    try:
+        for message in consumer:
+            session = session_factory()
+            try:
+                raw_value = message.value
+                try:
+                    if isinstance(raw_value, bytes):
+                        event = json.loads(raw_value.decode("utf-8"))
+                    elif isinstance(raw_value, str):
+                        event = json.loads(raw_value)
+                    else:
+                        event = raw_value
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    _persist_notification_event_dead_letter(
+                        session, message,
+                        {"raw_base64": base64.b64encode(bytes(raw_value)).decode("ascii")},
+                        error_code="INVALID_JSON",
+                        error_detail="Notification event is not valid UTF-8 JSON",
+                    )
+                    session.commit()
+                    _commit_notification_offset(consumer, message)
+                    continue
+
+                if not isinstance(event, dict) or not str(event.get("tenant_id") or "").strip() or not str(event.get("event") or "").strip():
+                    safe_payload = event if isinstance(event, dict) else {
+                        "raw_base64": base64.b64encode(
+                            raw_value if isinstance(raw_value, bytes) else str(raw_value).encode("utf-8")
+                        ).decode("ascii")
+                    }
+                    _persist_notification_event_dead_letter(
+                        session, message, safe_payload,
+                        error_code="INVALID_EVENT_ENVELOPE",
+                        error_detail="Notification event requires a JSON object, tenant_id and event name",
+                        tenant_id=str(event.get("tenant_id") or "")[:128] if isinstance(event, dict) else None,
+                        event_id=str(event.get("event_id") or event.get("id") or "")[:128] if isinstance(event, dict) else None,
+                    )
+                    session.commit()
+                    _commit_notification_offset(consumer, message)
+                    continue
+
+                event = dict(event)
+                event_id = str(event.get("event_id") or event.get("id") or
+                                f"{message.topic}:{message.partition}:{message.offset}")
+                tenant_id = str(event.get("tenant_id") or "").strip()
+                # Resolve user-addressed events against the tenant's verified identity
+                # so channel workers never guess an email or mobile number.
+                user_id = str(event.get("recipient_user_id") or event.get("user_id") or "").strip()
+                if event.get("recipient_phone") and not event.get("recipient"):
+                    event["recipient"] = event["recipient_phone"]
+                if user_id:
+                    from models import UserIdentity
+                    identity = session.query(UserIdentity).filter_by(
+                        tenant_id=tenant_id, user_id=user_id, status="ACTIVE",
+                    ).one_or_none()
+                    if identity is not None:
+                        if identity.email_verified and identity.email:
+                            event.setdefault("recipient_email", identity.email)
+                        if identity.phone_verified and identity.phone:
+                            event.setdefault("recipient", identity.phone)
+                # Only resolve digest recipients from an active, tenant-scoped verified identity.
+                verified_email = None
                 from models import UserIdentity
                 supplied_email = str(event.get("recipient_email") or "").strip().lower()
                 if supplied_email:
@@ -700,101 +772,104 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
                     ).one_or_none()
                     if verified_identity is not None:
                         verified_email = verified_identity.email
-            if user_id and tenant_id:
-                from models import UserIdentity
-                verified_identity = session.query(UserIdentity).filter_by(
-                    tenant_id=tenant_id, user_id=user_id, status="ACTIVE", email_verified=True,
-                ).one_or_none()
-                if verified_identity is not None:
-                    verified_email = verified_identity.email
-            event_context = _notification_event_context(event)
-            event_name_for_digest = str(event.get("event") or "")
-            if verified_email and event_name_for_digest in {"transaction.completed", "transaction.failed", "transaction.reversed", "transaction.mismatch"}:
-                from .notification_engine import get_or_create_settings, record_digest_event
-                settings = get_or_create_settings(session, tenant_id)
-                try:
-                    amount = event_context.get("amount") or "0"
-                    currency = str(event_context.get("currency") or settings.currency).upper()
-                    amount_decimal = __import__("decimal").Decimal(str(amount))
-                    threshold = __import__("decimal").Decimal(str(settings.high_value_threshold))
-                    configured_currency = str(settings.currency).upper()
-                    if currency != configured_currency or amount_decimal < threshold:
-                        record_digest_event(
-                            session, tenant_id=tenant_id, recipient=verified_email, event_id=event_id,
-                            event_type=event_name_for_digest, amount=amount_decimal, currency=currency,
-                            outcome="failed" if event_name_for_digest in {"transaction.failed", "transaction.mismatch"} else "success",
-                            payload={"transaction_id": event_context.get("transaction_id") or event_context.get("resource_id")},
-                            occurred_at=_event_occurred_at(event, event_context),
-                        )
-                except (ValueError, TypeError, ArithmeticError):
-                    logger.warning("Digest event rejected for tenant=%s event_id=%s", tenant_id, event_id)
-            delivery_refs: dict[str, dict[str, Any]] = {}
-            if (event.get("recipient") or event.get("recipient_phone") or event.get("recipient_email")
-                    or event.get("recipient_user_id") or event.get("user_id")):
-                from .application.notification_service import NotificationService
-                event_name = str(event.get("event") or "")
-                push_event_types = {
-                    "transaction.failed": "transaction_failed",
-                    "transaction.mismatch": "reconciliation_exception",
-                    "reconciliation.exception_created": "reconciliation_exception",
-                    "reconciliation.completed": "reconciliation_completed",
-                    "report.ready": "report_ready",
-                    "fraud.suspected": "security_alert",
-                    "fraud.confirmed": "security_alert",
-                    "fraud.blocked": "security_alert",
-                    "security.mfa_required": "security_alert",
-                    "provider.degraded": "integration_unavailable",
-                    "provider.failed": "integration_unavailable",
-                }
-                push_event_type = push_event_types.get(event_name)
-                if event.get("delivery_channel") == "push" and push_event_type:
-                    from .core.enums import CommunicationChannel
-                    from .providers.factory import build_default_provider_for_channel
-                    title_body = {
-                        "transaction_failed": ("Transaction failed", "A transaction failed and requires review. Open PesaGuard for details."),
-                        "reconciliation_exception": ("Reconciliation needs attention", "A reconciliation exception requires review. Open PesaGuard to investigate."),
-                        "reconciliation_completed": ("Reconciliation completed", "A reconciliation run has completed. Open PesaGuard to review the results."),
-                        "report_ready": ("Report is ready", "A requested report is ready to view in PesaGuard."),
-                        "security_alert": ("Security alert", "A security event requires your attention. Open PesaGuard to review."),
-                        "integration_unavailable": ("M-Pesa connection issue", "The M-Pesa integration is unavailable. Check PesaGuard for status."),
-                    }[push_event_type]
-                    NotificationService(session, build_default_provider_for_channel(CommunicationChannel.PUSH)).enqueue(NotificationRequest(
-                        tenant_id=event["tenant_id"],
-                        recipient=str(event["recipient"]),
-                        message=title_body[1],
-                        channel=CommunicationChannel.PUSH,
-                        priority=CommunicationPriority.HIGH if push_event_type in {"security_alert", "integration_unavailable", "reconciliation_exception"} else CommunicationPriority.NORMAL,
-                        idempotency_key=f"fcm:{event_id}:{event['recipient']}",
-                        variables={"event_type": push_event_type, "event_id": event_id},
-                        correlation_id=event.get("correlation_id"),
-                        trace_id=event.get("trace_id"),
-                    ))
-                else:
-                    delivery_channel = event.get("delivery_channel")
-                    if delivery_channel in {None, "", "sms", "textbee", "africas_talking", "multi", "all"}:
-                        # Event policy is authoritative: routine transaction.received,
-                        # transaction.pending and ordinary transaction.completed events
-                        # do not create individual SMS messages.
-                        sms_id = _enqueue_policy_sms_event(session, {**event, "event_id": event_id}, provider_factory)
-                        if sms_id:
-                            delivery_refs["sms"] = {"status": "queued", "notification_id": sms_id}
-                    if delivery_channel in {None, "", "email", "multi", "all"}:
-                        email_id = _enqueue_policy_email_event(session, {**event, "event_id": event_id})
-                        if email_id:
-                            delivery_refs["email"] = {"status": "queued", "notification_id": email_id}
-                    if delivery_channel in {None, "", "webhook", "multi", "all"}:
-                        webhook_id = _enqueue_policy_webhook_event(session, {**event, "event_id": event_id}, event_id)
-                        if webhook_id:
-                            delivery_refs["webhook"] = {"status": "queued", "notification_id": webhook_id}
-            _enqueue_dashboard_in_app_event(session, event, event_id, delivery_refs=delivery_refs)
-            session.commit()
-            consumer.commit()
-        except Exception:
-            session.rollback()
-            logger.exception("Notification event processing failed")
-        finally:
-            session.close()
+                if user_id:
+                    verified_identity = session.query(UserIdentity).filter_by(
+                        tenant_id=tenant_id, user_id=user_id, status="ACTIVE", email_verified=True,
+                    ).one_or_none()
+                    if verified_identity is not None:
+                        verified_email = verified_identity.email
 
+                event_context = _notification_event_context(event)
+                event_name_for_digest = str(event.get("event") or "")
+                if verified_email and event_name_for_digest in {"transaction.completed", "transaction.failed", "transaction.reversed", "transaction.mismatch"}:
+                    from .notification_engine import get_or_create_settings, record_digest_event
+                    settings = get_or_create_settings(session, tenant_id)
+                    try:
+                        amount = event_context.get("amount") or "0"
+                        currency = str(event_context.get("currency") or settings.currency).upper()
+                        amount_decimal = Decimal(str(amount))
+                        threshold = Decimal(str(settings.high_value_threshold))
+                        configured_currency = str(settings.currency).upper()
+                        if currency != configured_currency or amount_decimal < threshold:
+                            record_digest_event(
+                                session, tenant_id=tenant_id, recipient=verified_email, event_id=event_id,
+                                event_type=event_name_for_digest, amount=amount_decimal, currency=currency,
+                                outcome="failed" if event_name_for_digest in {"transaction.failed", "transaction.mismatch"} else "success",
+                                payload={"transaction_id": event_context.get("transaction_id") or event_context.get("resource_id")},
+                                occurred_at=_event_occurred_at(event, event_context),
+                            )
+                    except (ValueError, TypeError, ArithmeticError):
+                        logger.warning("Digest event rejected for tenant=%s event_id=%s", tenant_id, event_id)
+
+                delivery_refs: dict[str, dict[str, Any]] = {}
+                if (event.get("recipient") or event.get("recipient_phone") or event.get("recipient_email")
+                        or event.get("recipient_user_id") or event.get("user_id")):
+                    event_name = str(event.get("event") or "")
+                    push_event_types = {
+                        "transaction.failed": "transaction_failed",
+                        "transaction.mismatch": "reconciliation_exception",
+                        "reconciliation.exception_created": "reconciliation_exception",
+                        "reconciliation.completed": "reconciliation_completed",
+                        "report.ready": "report_ready",
+                        "fraud.suspected": "security_alert",
+                        "fraud.confirmed": "security_alert",
+                        "fraud.blocked": "security_alert",
+                        "security.mfa_required": "security_alert",
+                        "provider.degraded": "integration_unavailable",
+                        "provider.failed": "integration_unavailable",
+                    }
+                    push_event_type = push_event_types.get(event_name)
+                    if event.get("delivery_channel") == "push" and push_event_type:
+                        from .application.notification_service import NotificationService
+                        from .core.enums import CommunicationChannel
+                        from .providers.factory import build_default_provider_for_channel
+                        title_body = {
+                            "transaction_failed": ("Transaction failed", "A transaction failed and requires review. Open PesaGuard for details."),
+                            "reconciliation_exception": ("Reconciliation needs attention", "A reconciliation exception requires review. Open PesaGuard to investigate."),
+                            "reconciliation_completed": ("Reconciliation completed", "A reconciliation run has completed. Open PesaGuard to review the results."),
+                            "report_ready": ("Report is ready", "A requested report is ready to view in PesaGuard."),
+                            "security_alert": ("Security alert", "A security event requires your attention. Open PesaGuard to review."),
+                            "integration_unavailable": ("M-Pesa connection issue", "The M-Pesa integration is unavailable. Check PesaGuard for status."),
+                        }[push_event_type]
+                        NotificationService(session, build_default_provider_for_channel(CommunicationChannel.PUSH)).enqueue(NotificationRequest(
+                            tenant_id=tenant_id,
+                            recipient=str(event["recipient"]),
+                            message=title_body[1],
+                            channel=CommunicationChannel.PUSH,
+                            priority=CommunicationPriority.HIGH if push_event_type in {"security_alert", "integration_unavailable", "reconciliation_exception"} else CommunicationPriority.NORMAL,
+                            idempotency_key=f"fcm:{event_id}:{event['recipient']}",
+                            variables={"event_type": push_event_type, "event_id": event_id},
+                            correlation_id=event.get("correlation_id"),
+                            trace_id=event.get("trace_id"),
+                        ))
+                    else:
+                        delivery_channel = event.get("delivery_channel")
+                        if delivery_channel in {None, "", "sms", "textbee", "africas_talking", "multi", "all"}:
+                            sms_id = _enqueue_policy_sms_event(session, {**event, "event_id": event_id}, provider_factory)
+                            if sms_id:
+                                delivery_refs["sms"] = {"status": "queued", "notification_id": sms_id}
+                        if delivery_channel in {None, "", "email", "multi", "all"}:
+                            email_id = _enqueue_policy_email_event(session, {**event, "event_id": event_id})
+                            if email_id:
+                                delivery_refs["email"] = {"status": "queued", "notification_id": email_id}
+                        if delivery_channel in {None, "", "webhook", "multi", "all"}:
+                            webhook_id = _enqueue_policy_webhook_event(session, {**event, "event_id": event_id}, event_id)
+                            if webhook_id:
+                                delivery_refs["webhook"] = {"status": "queued", "notification_id": webhook_id}
+                _enqueue_dashboard_in_app_event(session, event, event_id, delivery_refs=delivery_refs)
+                session.commit()
+                _commit_notification_offset(consumer, message)
+            except Exception:
+                session.rollback()
+                logger.exception(
+                    "Notification event processing failed; Kafka offset left uncommitted",
+                    extra={"topic": message.topic, "partition": message.partition, "offset": message.offset},
+                )
+                raise
+            finally:
+                session.close()
+    finally:
+        consumer.close()
 
 def run_worker(session_factory: Callable[[], Session], *, provider_factory: Callable[[], Any] | None = None) -> None:
     """Run the durable outbox loop; Kafka ingestion is enabled separately by configuration."""
@@ -837,17 +912,34 @@ def run_worker(session_factory: Callable[[], Session], *, provider_factory: Call
         time.sleep(interval)
 
 
-def _session_factory() -> Session:
-    from sqlalchemy import create_engine
-    from sqlalchemy.orm import sessionmaker
+_SESSION_ENGINE = None
+_SESSION_MAKER = None
 
-    engine = create_engine(required_env("DATABASE_URL"), pool_pre_ping=True)
-    try:
-        from metrics import instrument_engine_query_timing
-        instrument_engine_query_timing(engine)
-    except Exception:
-        logger.debug("Communications worker engine query timing instrumentation skipped.", exc_info=True)
-    return sessionmaker(bind=engine, expire_on_commit=False)()
+
+def _session_factory() -> Session:
+    """Reuse one bounded SQLAlchemy pool per worker process instead of leaking engines."""
+    global _SESSION_ENGINE, _SESSION_MAKER
+    if _SESSION_MAKER is None:
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+
+        pool_size = max(1, int(os.getenv("PESAGUARD_COMMUNICATIONS_DB_POOL_SIZE", "5")))
+        max_overflow = max(0, int(os.getenv("PESAGUARD_COMMUNICATIONS_DB_MAX_OVERFLOW", "5")))
+        _SESSION_ENGINE = create_engine(
+            required_env("DATABASE_URL"),
+            pool_pre_ping=True,
+            pool_recycle=1800,
+            pool_size=pool_size,
+            max_overflow=max_overflow,
+        )
+        try:
+            from metrics import instrument_engine_query_timing
+            instrument_engine_query_timing(_SESSION_ENGINE)
+        except Exception:
+            logger.debug("Communications worker engine query timing instrumentation skipped.", exc_info=True)
+        _SESSION_MAKER = sessionmaker(bind=_SESSION_ENGINE, expire_on_commit=False)
+    return _SESSION_MAKER()
+
 
 
 def _retry_delay(attempt: int) -> int:
