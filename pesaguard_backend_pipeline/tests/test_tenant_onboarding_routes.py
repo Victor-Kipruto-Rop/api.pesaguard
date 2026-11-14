@@ -452,3 +452,71 @@ def test_onboarding_blueprint_is_mounted_under_the_identity_api_prefix(client):
     assert "/auth/onboarding/kra-pin/verify" in rules
     assert "/onboarding" not in rules
     assert "/onboarding/kra-pin/verify" not in rules
+
+
+def test_kra_pin_verification_requires_explicit_consent_and_fails_closed(client, monkeypatch):
+    from pesaguard_backend_pipeline import kra_pin_service
+
+    identity = _authenticated_user(client)
+    pin = "P123456789A"
+
+    without_consent = client.post(
+        "/auth/onboarding/kra-pin/verify",
+        headers=_headers(identity),
+        json={"tax_identifier": pin, "consent": False},
+    )
+    assert without_consent.status_code == 400
+    assert without_consent.get_json()["error"] == "kra_verification_consent_required"
+
+    def unavailable(_pin):
+        raise kra_pin_service.KraServiceUnavailable(
+            "official GavaConnect API contract is not configured"
+        )
+
+    monkeypatch.setattr(kra_pin_service, "verify_kra_pin", unavailable)
+    response = client.post(
+        "/auth/onboarding/kra-pin/verify",
+        headers=_headers(identity),
+        json={"tax_identifier": pin, "consent": True},
+    )
+    assert response.status_code == 503
+    assert response.get_json()["error"] == "kra_service_unavailable"
+    assert pin not in response.get_data(as_text=True)
+
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(
+            id=identity["user_id"], tenant_id=identity["tenant_id"]
+        ).one()
+        assert "kra_pin_verification" not in (account.attributes or {})
+
+
+def test_kra_pin_verification_persists_only_fingerprint_after_provider_success(client, monkeypatch):
+    import hashlib
+
+    from pesaguard_backend_pipeline import kra_pin_service
+
+    identity = _authenticated_user(client)
+    pin = "P123456789A"
+    monkeypatch.setattr(
+        kra_pin_service,
+        "verify_kra_pin",
+        lambda _pin: kra_pin_service.KraPinResult("verified", "KRA PIN verified."),
+    )
+
+    response = client.post(
+        "/auth/onboarding/kra-pin/verify",
+        headers=_headers(identity),
+        json={"tax_identifier": pin, "consent": True},
+    )
+    assert response.status_code == 200
+    assert response.get_json()["status"] == "verified"
+
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(
+            id=identity["user_id"], tenant_id=identity["tenant_id"]
+        ).one()
+        verification = account.attributes["kra_pin_verification"]
+        assert verification["pin_sha256"] == hashlib.sha256(pin.encode("utf-8")).hexdigest()
+        assert verification["status"] == "verified"
+        assert verification["consent_by"] == identity["user_id"]
+        assert pin not in str(account.attributes)
