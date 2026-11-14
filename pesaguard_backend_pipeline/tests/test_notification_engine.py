@@ -1,5 +1,5 @@
 """Tenant notification settings, digest aggregation and quota tests."""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -7,7 +7,7 @@ from pesaguard_backend_pipeline.communications.models import CommunicationNotifi
 from pesaguard_backend_pipeline.communications.core.enums import CommunicationChannel, CommunicationPriority
 from pesaguard_backend_pipeline.communications.notification_engine import (
     NotificationDigest, NotificationDigestItem, NotificationEventDeadLetter, TenantNotificationSettings, RedisTenantRateLimiter,
-    build_digest_message, get_or_create_settings, record_digest_event, validate_settings_patch,
+    build_digest_message, get_or_create_settings, queue_due_digests, record_digest_event, validate_settings_patch,
 )
 from pesaguard_backend_pipeline.models import Base
 
@@ -310,3 +310,25 @@ def test_tenant_event_publisher_targets_only_configured_recipients(monkeypatch):
     assert result == {"status": "queued", "recipient_count": 2}
     assert {item["recipient_user_id"] for item in calls} == {"user-a", "user-b"}
     assert all(item["delivery_channel"] == "multi" for item in calls)
+
+def test_digest_provider_failure_uses_bounded_retry_backoff():
+    db = db_session()
+    settings = get_or_create_settings(db, "tenant-a")
+    settings.digest_frequency = "daily"
+    now = datetime(2026, 11, 15, 12, 0, tzinfo=timezone.utc)
+    record_digest_event(
+        db, tenant_id="tenant-a", recipient="finance@example.test",
+        event_id="digest-backoff-1", event_type="transaction.received",
+        amount="1200.00", currency="KES", outcome="reported",
+        occurred_at=datetime(2026, 11, 13, 10, 0, tzinfo=timezone.utc),
+    )
+    db.commit()
+    def unavailable_provider():
+        raise RuntimeError("email provider unavailable")
+    assert queue_due_digests(db, provider_factory=unavailable_provider, now=now) == 0
+    digest = db.query(NotificationDigest).filter_by(tenant_id="tenant-a").one()
+    assert digest.status == "ready"
+    assert digest.attempt_count == 1
+    assert digest.next_attempt_at == now + timedelta(seconds=30)
+    assert queue_due_digests(db, provider_factory=unavailable_provider, now=now) == 0
+    assert digest.attempt_count == 1
