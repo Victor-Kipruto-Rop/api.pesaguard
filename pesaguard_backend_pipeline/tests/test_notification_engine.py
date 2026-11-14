@@ -5,7 +5,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from pesaguard_backend_pipeline.communications.models import CommunicationNotification, CommunicationOutboxEntry
 from pesaguard_backend_pipeline.communications.notification_engine import (
-    NotificationDigest, NotificationDigestItem, TenantNotificationSettings, RedisTenantRateLimiter,
+    NotificationDigest, NotificationDigestItem, NotificationEventDeadLetter, TenantNotificationSettings, RedisTenantRateLimiter,
     build_digest_message, get_or_create_settings, record_digest_event, validate_settings_patch,
 )
 from pesaguard_backend_pipeline.models import Base
@@ -164,3 +164,68 @@ def test_event_timestamp_parser_uses_source_time_and_falls_back_safely():
     assert fallback.tzinfo is not None
     context = _notification_event_context({"amount": "250.50", "currency": "KES", "context": {"status": "SUCCESS"}})
     assert context == {"status": "SUCCESS", "amount": "250.50", "currency": "KES"}
+
+def test_malformed_notification_event_dead_letter_is_durable_and_idempotent():
+    from types import SimpleNamespace
+    from pesaguard_backend_pipeline.communications.worker import _persist_notification_event_dead_letter
+    db = db_session()
+    message = SimpleNamespace(topic="pesaguard.notifications.requested", partition=2, offset=41)
+    payload = {"raw_base64": "eyJldmVudCI6"}
+    _persist_notification_event_dead_letter(
+        db, message, payload, error_code="INVALID_JSON",
+        error_detail="Notification event is not valid UTF-8 JSON",
+    )
+    db.commit()
+    _persist_notification_event_dead_letter(
+        db, message, payload, error_code="INVALID_JSON",
+        error_detail="Notification event is not valid UTF-8 JSON",
+    )
+    db.commit()
+    rows = db.query(NotificationEventDeadLetter).filter_by(
+        source_topic=message.topic, source_partition=2, source_offset=41,
+    ).all()
+    assert len(rows) == 1
+    assert rows[0].status == "open" and rows[0].payload == payload
+
+
+def test_routine_successful_transaction_does_not_enqueue_tenant_sms():
+    from pesaguard_backend_pipeline.communications.worker import _enqueue_policy_sms_event
+    class FakeSmsProvider:
+        name = "fake-sms"
+        def validate_recipient(self, channel, recipient):
+            return recipient
+    db = db_session()
+    settings = get_or_create_settings(db, "tenant-a")
+    settings.high_value_threshold = Decimal("100000.00")
+    settings.currency = "KES"
+    event = {
+        "tenant_id": "tenant-a", "event": "transaction.completed",
+        "event_id": "routine-success-1", "recipient": "254700000000",
+        "amount": "2500.00", "currency": "KES",
+    }
+    result = _enqueue_policy_sms_event(db, event, lambda: FakeSmsProvider())
+    assert result is False
+    assert db.query(CommunicationNotification).filter_by(tenant_id="tenant-a").count() == 0
+
+
+def test_high_value_success_can_enqueue_sms_at_tenant_threshold():
+    from pesaguard_backend_pipeline.communications.worker import _enqueue_policy_sms_event
+    class FakeSmsProvider:
+        name = "fake-sms"
+        def validate_recipient(self, channel, recipient):
+            return recipient
+    db = db_session()
+    settings = get_or_create_settings(db, "tenant-a")
+    settings.high_value_threshold = Decimal("100000.00")
+    settings.currency = "KES"
+    event = {
+        "tenant_id": "tenant-a", "event": "transaction.completed",
+        "event_id": "high-value-success-1", "recipient": "254700000000",
+        "amount": "100000.00", "currency": "KES",
+    }
+    result = _enqueue_policy_sms_event(db, event, lambda: FakeSmsProvider())
+    db.commit()
+    assert result
+    notification = db.query(CommunicationNotification).filter_by(id=result).one()
+    assert notification.channel == "sms"
+    assert notification.tenant_id == "tenant-a"
