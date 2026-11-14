@@ -114,6 +114,10 @@ def _queue_dashboard_channel(session, *, tenant_id, item, identity, channel, pol
     recipient = identity.email if channel == "email" else identity.phone
     if not recipient:
         return {"status": "no_verified_recipient"}
+    from pesaguard_backend_pipeline.communications.notification_engine import TenantNotificationSettings
+    tenant_settings = session.query(TenantNotificationSettings).filter_by(tenant_id=tenant_id).one_or_none()
+    if tenant_settings is not None and (not tenant_settings.enabled or not tenant_settings.channels_enabled.get(channel, True)):
+        return {"status": "disabled_by_tenant_preference"}
     preference = session.query(CommunicationPreference).filter_by(
         tenant_id=tenant_id, recipient=recipient,
     ).one_or_none()
