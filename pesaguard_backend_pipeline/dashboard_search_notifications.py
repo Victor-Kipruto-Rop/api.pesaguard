@@ -192,6 +192,25 @@ def create_dashboard_search_notifications_blueprint(session_factory, require_aut
         from auth_rbac import AuthRBAC
         return any(AuthRBAC.check_permission(user, permission) for permission in permissions)
 
+    @bp.get("/iam/identity")
+    @require_auth_fn()
+    def current_dashboard_identity():
+        user, tenant_id, user_id = _user_context()
+        if not tenant_id or not user_id:
+            return jsonify({"error": "tenant_context_required"}), 403
+        roles = getattr(user, "roles", []) or []
+        permissions = getattr(user, "permissions", []) or []
+        return jsonify({"data": {
+            "tenant": {"id": tenant_id},
+            "subject": {
+                "type": "user",
+                "id": user_id,
+                "username": getattr(user, "username", None),
+                "roles": [str(value) for value in roles if isinstance(value, str)],
+                "permissions": [str(value) for value in permissions if isinstance(value, str)],
+            },
+        }})
+
     @bp.get("/search")
     @require_auth_fn()
     def global_search():
