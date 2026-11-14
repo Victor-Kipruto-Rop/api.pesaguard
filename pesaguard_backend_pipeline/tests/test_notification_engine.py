@@ -155,3 +155,12 @@ def test_closed_digest_is_enqueued_once_to_communications_outbox():
     notification = db.query(CommunicationNotification).filter_by(id=digest.notification_id).one()
     assert notification.channel == "email"
     assert db.query(CommunicationOutboxEntry).filter_by(notification_id=notification.id).count() == 1
+
+def test_event_timestamp_parser_uses_source_time_and_falls_back_safely():
+    from pesaguard_backend_pipeline.communications.worker import _event_occurred_at, _notification_event_context
+    parsed = _event_occurred_at({"occurred_at": "2026-11-14T10:15:00+03:00"}, {})
+    assert parsed.isoformat() == "2026-11-14T10:15:00+03:00"
+    fallback = _event_occurred_at({"occurred_at": "not-a-date"}, {})
+    assert fallback.tzinfo is not None
+    context = _notification_event_context({"amount": "250.50", "currency": "KES", "context": {"status": "SUCCESS"}})
+    assert context == {"status": "SUCCESS", "amount": "250.50", "currency": "KES"}
