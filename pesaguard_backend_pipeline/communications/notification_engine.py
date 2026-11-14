@@ -71,6 +71,28 @@ class NotificationDigestItem(Base):
     payload = Column(JSON, nullable=False, default=dict, server_default="{}")
     created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, server_default="now()")
 
+class NotificationEventDeadLetter(Base):
+    """Durable quarantine for malformed notification Kafka events."""
+    __tablename__ = "notification_event_dead_letters"
+    __table_args__ = (
+        UniqueConstraint("source_topic", "source_partition", "source_offset", name="uq_notification_event_dead_letter_source"),
+        Index("ix_notification_event_dead_letters_status", "status", "created_at"),
+        CheckConstraint("status IN ('open','replayed','discarded')", name="ck_notification_event_dead_letter_status"),
+    )
+    id = Column(String(64), primary_key=True, default=lambda: "nedl_" + uuid.uuid4().hex)
+    tenant_id = Column(String(128), nullable=True)
+    source_topic = Column(String(249), nullable=False)
+    source_partition = Column(Integer, nullable=False)
+    source_offset = Column(Integer, nullable=False)
+    event_id = Column(String(128), nullable=True)
+    error_code = Column(String(64), nullable=False)
+    error_detail = Column(Text, nullable=False)
+    payload = Column(JSON, nullable=False, default=dict, server_default="{}")
+    status = Column(String(16), nullable=False, default="open", server_default="open")
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, server_default="now()")
+    resolved_at = Column(DateTime(timezone=True), nullable=True)
+
+
 def get_or_create_settings(session: Session, tenant_id: str):
     if not tenant_id: raise ValueError("tenant_id is required")
     row = session.query(TenantNotificationSettings).filter_by(tenant_id=tenant_id).with_for_update().one_or_none()
