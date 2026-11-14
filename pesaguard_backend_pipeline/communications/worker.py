@@ -562,8 +562,9 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
                 from .notification_engine import get_or_create_settings, record_digest_event
                 settings = get_or_create_settings(session, tenant_id)
                 try:
-                    amount = event.get("amount") or (event.get("context") or {}).get("amount") or "0"
-                    currency = str(event.get("currency") or (event.get("context") or {}).get("currency") or settings.currency).upper()
+                    event_context = event.get("context") if isinstance(event.get("context"), dict) else {}
+                    amount = event.get("amount") or event_context.get("amount") or "0"
+                    currency = str(event.get("currency") or event_context.get("currency") or settings.currency).upper()
                     amount_decimal = __import__("decimal").Decimal(str(amount))
                     threshold = __import__("decimal").Decimal(str(settings.high_value_threshold))
                     if amount_decimal < threshold:
