@@ -1,13 +1,12 @@
-"""
-Security helper functions for IP resolution, payload limit checks, and HMAC source validation.
+"""Security helpers for Daraja callback source validation and request limits.
 
-Provides constant-time HMAC header evaluation, reverse-proxy aware IP parsing,
-and strict fail-closed webhook validation for Daraja callback endpoints.
+Safaricom Daraja callbacks are unsigned. Callback origin checks therefore use
+an explicitly configured Safaricom IP allowlist. Forwarded client addresses are
+trusted only when the direct peer is in an explicit reverse-proxy allowlist.
 """
 
 from __future__ import annotations
 
-import hmac
 import ipaddress
 import logging
 import os
@@ -18,128 +17,98 @@ from flask import Request
 logger = logging.getLogger("pesaguard.security_helpers")
 
 
+def _parse_networks(variable_name: str):
+    raw = os.getenv(variable_name, "").strip()
+    if not raw:
+        return [], False
+    networks = []
+    for value in raw.split(","):
+        candidate = value.strip()
+        if not candidate:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(candidate, strict=False))
+        except ValueError:
+            logger.error("Invalid IP/CIDR entry in %s; refusing to trust the configured list", variable_name)
+            return [], True
+    return networks, not bool(networks)
+
+
+def _address_in_networks(address: str, networks) -> bool:
+    try:
+        parsed = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    return any(parsed in network for network in networks)
+
+
 def get_client_ip(request: Request) -> str:
-    """Safely resolve the client IP address from the incoming Flask HTTP request.
+    """Resolve source address without trusting caller-supplied forwarding headers.
 
-    Evaluates `X-Forwarded-For` headers ONLY if `PESAGUARD_TRUSTED_PROXY_COUNT`
-    is explicitly set to a positive integer (e.g., 1 when running behind a single
-    AWS ALB or NGINX reverse proxy). Otherwise, defaults to `request.remote_addr`
-    to prevent header spoofing attacks.
-
-    Args:
-        request: Flask request instance
-
-    Returns:
-        Resolved client IP string or empty string
+    X-Forwarded-For is considered only when REMOTE_ADDR belongs to the
+    explicitly configured PESAGUARD_TRUSTED_PROXY_IPS network list. The hop
+    count must describe the trusted proxy chain in front of this service.
     """
+    peer = request.remote_addr or ""
+    trusted_networks, invalid = _parse_networks("PESAGUARD_TRUSTED_PROXY_IPS")
+    if invalid or not trusted_networks or not _address_in_networks(peer, trusted_networks):
+        return peer
     try:
         trusted_proxy_count = int(os.getenv("PESAGUARD_TRUSTED_PROXY_COUNT", "0"))
     except ValueError:
-        trusted_proxy_count = 0
-
-    if trusted_proxy_count > 0:
-        forwarded_for = request.headers.get("X-Forwarded-For")
-        if forwarded_for:
-            hops = [h.strip() for h in forwarded_for.split(",") if h.strip()]
-            client_index = len(hops) - trusted_proxy_count
-            if client_index >= 0:
-                candidate = hops[client_index]
-                try:
-                    return str(ipaddress.ip_address(candidate))
-                except ValueError:
-                    logger.warning("Ignoring invalid trusted-proxy client address")
-
-    return request.remote_addr or ""
+        return peer
+    if trusted_proxy_count <= 0:
+        return peer
+    forwarded_for = request.headers.get("X-Forwarded-For", "")
+    hops = [part.strip() for part in forwarded_for.split(",") if part.strip()]
+    if len(hops) < trusted_proxy_count:
+        logger.warning("Forwarded address chain shorter than configured trusted proxy count")
+        return peer
+    candidate = hops[-trusted_proxy_count]
+    try:
+        return str(ipaddress.ip_address(candidate))
+    except ValueError:
+        logger.warning("Ignoring invalid forwarded client address")
+        return peer
 
 
 def _parse_allowed_ips() -> List[str]:
-    """Parse raw comma-separated IP and CIDR definitions from environment variables."""
     raw = os.getenv("DARAJA_ALLOWED_IPS", "")
-    if not raw:
-        return []
     return [ip.strip() for ip in raw.split(",") if ip.strip()]
 
 
 def is_payload_within_limit(request: Request, max_body_bytes: int | None = None) -> bool:
-    """Guard against oversized HTTP request payloads prior to parsing.
-
-    Args:
-        request: Incoming Flask request object
-
-    Returns:
-        True if request body is within limit, False otherwise
-    """
+    """Guard against oversized HTTP request payloads prior to parsing."""
     if max_body_bytes is None:
         max_body_bytes = int(os.getenv("PESAGUARD_API_MAX_BODY_BYTES", "1048576"))
     content_length = request.content_length
     if content_length is not None:
         return content_length <= max_body_bytes
-
     body = request.get_data(cache=False, as_text=False)
     return len(body or b"") <= max_body_bytes
 
 
 def is_allowed_source(client_ip: str, request: Request) -> bool:
-    """Validate incoming Daraja webhook origin via constant-time HMAC secret or IP allowlist.
+    """Authorize Daraja callback using only the configured provider IP allowlist.
 
-    Fails CLOSED (rejects requests) if neither `DARAJA_SHARED_SECRET` nor
-    `DARAJA_ALLOWED_IPS` is configured, unless explicitly overridden for local
-    development via `PESAGUARD_ALLOW_UNRESTRICTED_WEBHOOK_SOURCE=1`.
-
-    Args:
-        client_ip: Resolved client IP address string
-        request: Incoming Flask request object
-
-    Returns:
-        True if origin source is authenticated and authorized, False otherwise
+    Safaricom callbacks do not carry a Daraja HMAC signature or a custom
+    X-Daraja-Shared-Secret header. DARAJA_CONSUMER_SECRET authenticates outbound
+    API requests and must never be treated as a callback signing key.
     """
-    shared_secret = os.getenv("DARAJA_SHARED_SECRET", "").strip()
-    configured_ips = _parse_allowed_ips()
+    del request  # Kept in the public signature for backwards compatibility.
+    environment = os.getenv("PESAGUARD_ENVIRONMENT", os.getenv("FLASK_ENV", "")).strip().lower()
+    if environment in {"development", "test"} and os.getenv(
+        "PESAGUARD_ALLOW_UNRESTRICTED_WEBHOOK_SOURCE", "0"
+    ).strip() == "1":
+        return True
 
-    # Fail closed if security parameters are completely unconfigured.
-    if not shared_secret and not configured_ips:
-        logger.error(
-            "Webhook source validation is fully unconfigured (missing DARAJA_SHARED_SECRET "
-            "and DARAJA_ALLOWED_IPS). Rejecting all incoming webhook requests."
-        )
+    allowed_networks, invalid = _parse_networks("DARAJA_ALLOWED_IPS")
+    if invalid or not allowed_networks:
+        logger.error("DARAJA_ALLOWED_IPS is missing or invalid; rejecting Daraja callback")
         return False
-
-    # Check shared secret HMAC header using constant-time digest comparison
-    if shared_secret:
-        header_secret = request.headers.get("X-Daraja-Shared-Secret", "")
-        if not hmac.compare_digest(header_secret, shared_secret):
-            logger.warning(
-                "Webhook request failed HMAC secret comparison. client_ip=%s",
-                client_ip,
-            )
-            return False
-
-    # Validate client IP / CIDR range if configured
-    if configured_ips:
-        try:
-            parsed_ip = ipaddress.ip_address(client_ip)
-        except ValueError:
-            logger.warning("Invalid client IP address provided for validation: '%s'", client_ip)
-            return False
-
-        ip_allowed = False
-        for allowed in configured_ips:
-            try:
-                if "/" in allowed:
-                    network = ipaddress.ip_network(allowed, strict=False)
-                    if parsed_ip in network:
-                        ip_allowed = True
-                        break
-                elif parsed_ip == ipaddress.ip_address(allowed):
-                    ip_allowed = True
-                    break
-            except ValueError:
-                continue
-
-        if not ip_allowed:
-            logger.warning("Webhook request from unauthorized IP: %s", client_ip)
-            return False
-
+    if not _address_in_networks(client_ip, allowed_networks):
+        logger.warning("Daraja callback rejected because source IP is not allowlisted")
+        return False
     return True
 
 
