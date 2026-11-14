@@ -8,7 +8,8 @@ import os
 import socket
 import uuid
 import random
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from typing import Any, Callable
 
 from sqlalchemy.orm import Session
@@ -44,10 +45,11 @@ def _enqueue_policy_sms_event(session: Session, event: dict[str, Any], provider_
         return False
     # Never trust tenant policy overrides embedded in a Kafka event payload.
     # The default server-side policy is fail-closed for routine transactions.
+    from .notification_engine import TenantNotificationSettings
+    tenant_settings = session.query(TenantNotificationSettings).filter_by(tenant_id=tenant_id).one_or_none()
+    policy_config = {"high_value_threshold": str(tenant_settings.high_value_threshold)} if tenant_settings else None
     decision = NotificationPolicyEngine().decide(
-        event_name,
-        tenant_id=tenant_id,
-        context=context,
+        event_name, tenant_id=tenant_id, tenant_config=policy_config, context=context,
     )
     if CommunicationChannel.SMS not in decision.channels:
         return False
@@ -93,7 +95,10 @@ def _enqueue_policy_email_event(session: Session, event: dict[str, Any]) -> str 
     if not tenant_id or not event_name or not recipient:
         return False
     from .policy import NotificationPolicyEngine
-    decision = NotificationPolicyEngine().decide(event_name, tenant_id=tenant_id, context=context)
+    from .notification_engine import TenantNotificationSettings
+    tenant_settings = session.query(TenantNotificationSettings).filter_by(tenant_id=tenant_id).one_or_none()
+    policy_config = {"high_value_threshold": str(tenant_settings.high_value_threshold)} if tenant_settings else None
+    decision = NotificationPolicyEngine().decide(event_name, tenant_id=tenant_id, tenant_config=policy_config, context=context)
     if CommunicationChannel.EMAIL not in decision.channels:
         return False
     event_id = str(event.get("event_id") or event.get("id") or "").strip()
@@ -151,8 +156,11 @@ def _enqueue_dashboard_in_app_event(session: Session, event: dict[str, Any], eve
     # high-value successes become individual tenant inbox alerts.
     if event_name == "transaction.completed":
         from .policy import _tenant_defaults, _amount
+        from .notification_engine import TenantNotificationSettings
         amount = _amount(context)
-        if amount is None or amount < float(_tenant_defaults(None)["high_value_threshold"]):
+        tenant_settings = session.query(TenantNotificationSettings).filter_by(tenant_id=tenant_id).one_or_none()
+        threshold = Decimal(str(tenant_settings.high_value_threshold if tenant_settings else _tenant_defaults(None)["high_value_threshold"]))
+        if amount is None or amount < threshold:
             return False
 
     from models import UserIdentity
@@ -643,6 +651,15 @@ def run_worker(session_factory: Callable[[], Session], *, provider_factory: Call
     while True:
         session = session_factory()
         try:
+            from .notification_engine import queue_due_digests
+            try:
+                queued_digests = queue_due_digests(session, provider_factory=build_resend_email_provider, limit=25)
+                if queued_digests:
+                    session.commit()
+                    logger.info("Queued %s notification digests", queued_digests)
+            except Exception:
+                session.rollback()
+                logger.exception("Notification digest scheduler failed")
             processed = process_outbox_once(session, provider_factory=provider_factory, worker_id=worker_id)
             if processed:
                 wait = governor.wait_seconds("africas_talking")
