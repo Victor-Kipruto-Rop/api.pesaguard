@@ -43,13 +43,16 @@ def test_digest_membership_is_idempotent_and_uses_decimal_totals():
     subject,body=build_digest_message(db,digest)
     assert "hourly transaction summary" in subject and "1260.25" in body
 
-def test_digest_rejects_mixed_currencies():
+def test_digest_separates_currencies_in_the_same_window():
     db=db_session(); get_or_create_settings(db,"tenant-a").digest_frequency="daily"
     now=datetime(2026,11,14,10,20,tzinfo=timezone.utc)
-    record_digest_event(db,tenant_id="tenant-a",recipient="x@example.test",event_id="1",event_type="transaction.completed",amount="1",currency="KES",outcome="success",occurred_at=now)
-    try: record_digest_event(db,tenant_id="tenant-a",recipient="x@example.test",event_id="2",event_type="transaction.completed",amount="1",currency="USD",outcome="success",occurred_at=now)
-    except ValueError: pass
-    else: raise AssertionError("mixed currencies were combined")
+    kes=record_digest_event(db,tenant_id="tenant-a",recipient="x@example.test",event_id="1",event_type="transaction.completed",amount="100.25",currency="KES",outcome="success",occurred_at=now)
+    usd=record_digest_event(db,tenant_id="tenant-a",recipient="x@example.test",event_id="2",event_type="transaction.completed",amount="10.50",currency="USD",outcome="success",occurred_at=now)
+    db.commit()
+    assert kes.id != usd.id
+    assert kes.currency == "KES" and Decimal(str(kes.total_amount)) == Decimal("100.25")
+    assert usd.currency == "USD" and Decimal(str(usd.total_amount)) == Decimal("10.50")
+    assert db.query(NotificationDigest).filter_by(tenant_id="tenant-a").count() == 2
 
 class FakeRedis:
     def __init__(self,fail=False): self.counts={}; self.fail=fail
