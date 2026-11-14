@@ -51,6 +51,8 @@ projects:
                 value: pesaguard.notifications.requested
               - key: PESAGUARD_NOTIFICATION_GROUP
                 value: pesaguard-communications
+              - key: PESAGUARD_NOTIFICATION_CONSUMER_RETRY_SECONDS
+                value: "5"
               - key: PESAGUARD_NOTIFICATION_AUTO_OFFSET_RESET
                 value: latest
               - key: RQ_QUEUE_NAME
