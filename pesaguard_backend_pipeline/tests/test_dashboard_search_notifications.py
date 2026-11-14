@@ -20,7 +20,10 @@ def inbox_client(monkeypatch):
     SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
     Base.metadata.create_all(engine)
     UserNotification.__table__.create(bind=engine, checkfirst=True)
-    def session_factory(read_only=None):\n        return SessionLocal()\n\n    principal = SimpleNamespace(
+    def session_factory(read_only=None):
+        return SessionLocal()
+
+    principal = SimpleNamespace(
         tenant_id="tenant-a",
         user_id="user-a",
         permissions=["read:discrepancies"],
