@@ -49,6 +49,10 @@ projects:
                 value: pesaguard:event-delivery
               - key: PESAGUARD_NOTIFICATION_TOPIC
                 value: pesaguard.notifications.requested
+              - key: PESAGUARD_NOTIFICATION_GROUP
+                value: pesaguard-communications
+              - key: PESAGUARD_NOTIFICATION_AUTO_OFFSET_RESET
+                value: earliest
               - key: RQ_QUEUE_NAME
                 value: transaction_events
               - key: PESAGUARD_WORKFLOW_SCHEDULER_INTERVAL_SECONDS
@@ -58,7 +62,7 @@ projects:
               - key: KAFKA_LAG_TOPICS
                 value: pesaguard.transactions.raw,pesaguard.reconciliation.exceptions,pesaguard.notifications.requested
               - key: KAFKA_LAG_GROUPS
-                value: reconciliation,communications
+                value: reconciliation,communications,pesaguard-communications
               - key: OTEL_SERVICE_VERSION
                 value: "1.0.0"
               - key: OTEL_DEPLOYMENT_ENVIRONMENT
@@ -352,6 +356,44 @@ projects:
                 sync: false
               - key: OTEL_SERVICE_NAME
                 value: pesaguard-communications-worker
+
+          # Consumes transaction/security events and durably queues tenant notifications.
+          # Kept separate from the outbox delivery worker so Kafka consumption can scale independently.
+          - type: worker
+            name: pesaguard-staging-notification-consumer
+            runtime: image
+            image:
+              url: ghcr.io/victor-kipruto-rop/api.pesaguard:staging
+              creds:
+                fromRegistryCreds:
+                  name: pesaguard-ghcr
+            region: oregon
+            plan: starter
+            maxShutdownDelaySeconds: 120
+            dockerCommand: python scripts/run_status_monitored_worker.py --service-id notification-consumer -- python -m pesaguard_backend_pipeline.communications.consumer
+            envVars:
+              - fromGroup: pesaguard-staging-runtime
+              - key: DATABASE_URL
+                fromDatabase:
+                  name: pesaguard-staging-postgres
+                  property: connectionString
+              - key: REDIS_URL
+                fromService:
+                  type: keyvalue
+                  name: pesaguard-staging-redis
+                  property: connectionString
+              - key: PESAGUARD_EVENT_STATE_REDIS_URL
+                fromService:
+                  type: keyvalue
+                  name: pesaguard-staging-redis
+                  property: connectionString
+              - key: KAFKA_BOOTSTRAP_SERVERS
+                fromService:
+                  type: pserv
+                  name: pesaguard-staging-redpanda
+                  property: hostport
+              - key: OTEL_SERVICE_NAME
+                value: pesaguard-notification-consumer
 
           - type: worker
             name: pesaguard-staging-scheduler
