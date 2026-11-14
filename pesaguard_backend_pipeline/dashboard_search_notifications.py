@@ -623,7 +623,7 @@ def create_dashboard_search_notifications_blueprint(session_factory, require_aut
                 "digest_frequency": settings.digest_frequency, "timezone": settings.timezone,
                 "high_value_threshold": str(settings.high_value_threshold), "currency": settings.currency,
                 "channels_enabled": settings.channels_enabled, "email_hourly_limit": settings.email_hourly_limit,
-                "sms_hourly_limit": settings.sms_hourly_limit, "quiet_hours_start": settings.quiet_hours_start,
+                "sms_hourly_limit": settings.sms_hourly_limit, "webhook_hourly_limit": settings.webhook_hourly_limit, "quiet_hours_start": settings.quiet_hours_start,
                 "quiet_hours_end": settings.quiet_hours_end, "enabled": bool(settings.enabled),
             }})
         except Exception:
