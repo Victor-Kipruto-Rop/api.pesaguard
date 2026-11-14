@@ -1,0 +1,312 @@
+"""Tenant-safe dashboard search and per-user in-app notification inbox."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timezone
+
+from flask import Blueprint, jsonify, request
+from sqlalchemy import CheckConstraint, Column, DateTime, Index, JSON, String, Text, or_
+
+from .models import (
+    Base,
+    Discrepancy,
+    ImportJob,
+    ReconciliationMatch,
+    Report,
+    Transaction,
+    UserAccount,
+    WebhookDelivery,
+)
+
+
+class UserNotification(Base):
+    """A durable in-app notification addressed to one user in one tenant."""
+
+    __tablename__ = "user_notifications"
+    __table_args__ = (
+        CheckConstraint("tenant_id IS NOT NULL AND tenant_id <> ''", name="ck_user_notification_tenant_nonempty"),
+        CheckConstraint("user_id IS NOT NULL AND user_id <> ''", name="ck_user_notification_user_nonempty"),
+        Index("ix_user_notification_inbox", "tenant_id", "user_id", "created_at"),
+        Index("ix_user_notification_unread", "tenant_id", "user_id", "read_at", "created_at"),
+    )
+
+    id = Column(String(64), primary_key=True, default=lambda: f"ntf_{uuid.uuid4().hex}")
+    tenant_id = Column(String(128), nullable=False)
+    user_id = Column(String(128), nullable=False)
+    category = Column(String(48), nullable=False, default="system", server_default="system")
+    title = Column(String(200), nullable=False)
+    body = Column(Text, nullable=False)
+    resource_type = Column(String(64), nullable=True)
+    resource_id = Column(String(128), nullable=True)
+    action_url = Column(String(512), nullable=True)
+    metadata_json = Column("metadata", JSON, nullable=False, default=dict, server_default="{}")
+    read_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc), server_default="now()")
+
+
+def create_user_notification(
+    session,
+    *,
+    tenant_id: str,
+    user_id: str,
+    title: str,
+    body: str,
+    category: str = "system",
+    resource_type: str | None = None,
+    resource_id: str | None = None,
+    action_url: str | None = None,
+    metadata: dict | None = None,
+) -> UserNotification:
+    """Create an inbox item inside the caller's transaction; caller commits."""
+    if not tenant_id or not user_id:
+        raise ValueError("tenant_id and user_id are required")
+    if not isinstance(title, str) or not title.strip() or len(title) > 200:
+        raise ValueError("title must contain 1 to 200 characters")
+    if not isinstance(body, str) or not body.strip() or len(body) > 4000:
+        raise ValueError("body must contain 1 to 4000 characters")
+    if action_url and (not action_url.startswith("/") or action_url.startswith("//")):
+        raise ValueError("action_url must be a relative application path")
+    item = UserNotification(
+        tenant_id=str(tenant_id),
+        user_id=str(user_id),
+        title=title.strip(),
+        body=body.strip(),
+        category=str(category or "system")[:48],
+        resource_type=str(resource_type)[:64] if resource_type else None,
+        resource_id=str(resource_id)[:128] if resource_id else None,
+        action_url=action_url,
+        metadata_json=metadata if isinstance(metadata, dict) else {},
+    )
+    session.add(item)
+    return item
+
+
+RESOURCE_SEARCH = {
+    "transactions": {
+        "model": Transaction,
+        "permission": ("read:transactions", "read:discrepancies"),
+        "fields": ("trans_id", "external_reference", "provider_transaction_id", "status", "provider", "currency"),
+        "route": "/transactions",
+        "label": "Transaction",
+    },
+    "reconciliation": {
+        "model": ReconciliationMatch,
+        "permission": ("read:discrepancies", "read:analytics"),
+        "fields": ("id", "transaction_id", "status", "match_type"),
+        "route": "/reconciliation",
+        "label": "Reconciliation result",
+    },
+    "discrepancies": {
+        "model": Discrepancy,
+        "permission": ("read:discrepancies",),
+        "fields": ("id", "trans_id", "anomaly_type", "severity", "status"),
+        "route": "/exceptions",
+        "label": "Discrepancy",
+    },
+    "imports": {
+        "model": ImportJob,
+        "permission": ("read:transactions",),
+        "fields": ("id", "file_name", "filename", "status", "source"),
+        "route": "/data-imports",
+        "label": "Import",
+    },
+    "reports": {
+        "model": Report,
+        "permission": ("read:analytics",),
+        "fields": ("id", "report_type", "title", "status"),
+        "route": "/reports",
+        "label": "Report",
+    },
+    "webhooks": {
+        "model": WebhookDelivery,
+        "permission": ("manage:webhooks",),
+        "fields": ("id", "event_type", "status", "endpoint_id"),
+        "route": "/webhooks",
+        "label": "Webhook delivery",
+    },
+    "team_members": {
+        "model": UserAccount,
+        "permission": ("manage:users",),
+        "fields": ("id", "username", "email", "status"),
+        "route": "/team-members",
+        "label": "Team member",
+    },
+}
+
+
+def create_dashboard_search_notifications_blueprint(session_factory, require_auth_fn, current_user_fn):
+    bp = Blueprint("dashboard_search_notifications", __name__, url_prefix="/api/v1")
+
+    def _user_context():
+        user = current_user_fn()
+        tenant_id = str(getattr(user, "tenant_id", "") or "").strip()
+        user_id = str(getattr(user, "user_id", "") or getattr(user, "id", "") or "").strip()
+        return user, tenant_id, user_id
+
+    def _allowed(user, permissions):
+        from .auth_rbac import AuthRBAC
+        return any(AuthRBAC.check_permission(user, permission) for permission in permissions)
+
+    @bp.get("/search")
+    @require_auth_fn()
+    def global_search():
+        query_text = (request.args.get("q") or "").strip()
+        if len(query_text) < 2:
+            return jsonify({"error": "invalid_query", "message": "q must contain at least 2 characters."}), 400
+        if len(query_text) > 120:
+            return jsonify({"error": "invalid_query", "message": "q must not exceed 120 characters."}), 400
+        requested_types = [value.strip() for value in (request.args.get("types") or ",".join(RESOURCE_SEARCH)).split(",") if value.strip()]
+        if not requested_types or any(value not in RESOURCE_SEARCH for value in requested_types):
+            return jsonify({"error": "invalid_types", "message": "One or more resource types are unsupported."}), 400
+        try:
+            limit = min(max(int(request.args.get("limit", "10")), 1), 25)
+        except ValueError:
+            return jsonify({"error": "invalid_limit", "message": "limit must be an integer between 1 and 25."}), 400
+
+        user, tenant_id, user_id = _user_context()
+        if not tenant_id or not user_id:
+            return jsonify({"error": "tenant_context_required"}), 403
+
+        session = session_factory(read_only=True)
+        try:
+            items = []
+            unavailable = []
+            for resource_type in requested_types:
+                config = RESOURCE_SEARCH[resource_type]
+                if not _allowed(user, config["permission"]):
+                    unavailable.append(resource_type)
+                    continue
+                model = config["model"]
+                if not hasattr(model, "tenant_id"):
+                    unavailable.append(resource_type)
+                    continue
+                filters = [getattr(model, field).ilike(f"%{query_text}%") for field in config["fields"] if hasattr(model, field)]
+                if not filters:
+                    continue
+                rows = (
+                    session.query(model)
+                    .filter(model.tenant_id == tenant_id, or_(*filters))
+                    .order_by(model.created_at.desc() if hasattr(model, "created_at") else model.id.desc())
+                    .limit(limit)
+                    .all()
+                )
+                for row in rows:
+                    record_id = str(getattr(row, "id", ""))
+                    title = next((str(getattr(row, field)) for field in config["fields"] if hasattr(row, field) and getattr(row, field) not in (None, "")), record_id)
+                    items.append({
+                        "id": record_id,
+                        "type": resource_type,
+                        "type_label": config["label"],
+                        "title": title[:200],
+                        "summary": str(getattr(row, "status", "") or config["label"])[:240],
+                        "href": f"{config['route']}?record={record_id}",
+                        "created_at": getattr(row, "created_at", None).isoformat() if getattr(row, "created_at", None) else None,
+                    })
+            items.sort(key=lambda item: item["created_at"] or "", reverse=True)
+            return jsonify({
+                "query": query_text,
+                "items": items[:limit],
+                "total_returned": min(len(items), limit),
+                "searched_types": [value for value in requested_types if value not in unavailable],
+                "restricted_types": unavailable,
+            })
+        finally:
+            session.close()
+
+    @bp.get("/notifications")
+    @require_auth_fn()
+    def list_notifications():
+        _, tenant_id, user_id = _user_context()
+        if not tenant_id or not user_id:
+            return jsonify({"error": "tenant_context_required"}), 403
+        try:
+            limit = min(max(int(request.args.get("limit", "25")), 1), 100)
+            offset = max(int(request.args.get("offset", "0")), 0)
+        except ValueError:
+            return jsonify({"error": "invalid_pagination"}), 400
+        session = session_factory(read_only=True)
+        try:
+            base = session.query(UserNotification).filter_by(tenant_id=tenant_id, user_id=user_id)
+            unread_count = base.filter(UserNotification.read_at.is_(None)).count()
+            rows = base.order_by(UserNotification.created_at.desc(), UserNotification.id.desc()).offset(offset).limit(limit).all()
+            return jsonify({
+                "items": [{
+                    "id": row.id,
+                    "category": row.category,
+                    "title": row.title,
+                    "body": row.body,
+                    "resource_type": row.resource_type,
+                    "resource_id": row.resource_id,
+                    "action_url": row.action_url,
+                    "read_at": row.read_at.isoformat() if row.read_at else None,
+                    "created_at": row.created_at.isoformat() if row.created_at else None,
+                } for row in rows],
+                "unread_count": unread_count,
+                "limit": limit,
+                "offset": offset,
+            })
+        finally:
+            session.close()
+
+    @bp.get("/notifications/unread-count")
+    @require_auth_fn()
+    def notification_unread_count():
+        _, tenant_id, user_id = _user_context()
+        if not tenant_id or not user_id:
+            return jsonify({"error": "tenant_context_required"}), 403
+        session = session_factory(read_only=True)
+        try:
+            count = session.query(UserNotification).filter_by(
+                tenant_id=tenant_id, user_id=user_id
+            ).filter(UserNotification.read_at.is_(None)).count()
+            return jsonify({"unread_count": count})
+        finally:
+            session.close()
+
+    @bp.patch("/notifications/<notification_id>/read")
+    @require_auth_fn()
+    def mark_notification_read(notification_id):
+        _, tenant_id, user_id = _user_context()
+        if not tenant_id or not user_id:
+            return jsonify({"error": "tenant_context_required"}), 403
+        session = session_factory()
+        try:
+            item = session.query(UserNotification).filter_by(
+                id=notification_id, tenant_id=tenant_id, user_id=user_id
+            ).one_or_none()
+            if item is None:
+                return jsonify({"error": "notification_not_found"}), 404
+            if item.read_at is None:
+                item.read_at = datetime.now(timezone.utc)
+                session.commit()
+            return jsonify({"id": item.id, "read_at": item.read_at.isoformat()})
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    @bp.post("/notifications/read-all")
+    @require_auth_fn()
+    def mark_all_notifications_read():
+        _, tenant_id, user_id = _user_context()
+        if not tenant_id or not user_id:
+            return jsonify({"error": "tenant_context_required"}), 403
+        session = session_factory()
+        try:
+            now = datetime.now(timezone.utc)
+            changed = session.query(UserNotification).filter_by(
+                tenant_id=tenant_id, user_id=user_id
+            ).filter(UserNotification.read_at.is_(None)).update(
+                {UserNotification.read_at: now}, synchronize_session=False
+            )
+            session.commit()
+            return jsonify({"updated": changed, "read_at": now.isoformat()})
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    return bp
