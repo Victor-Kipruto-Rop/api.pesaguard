@@ -47,7 +47,14 @@ def _enqueue_policy_sms_event(session: Session, event: dict[str, Any], provider_
     # The default server-side policy is fail-closed for routine transactions.
     from .notification_engine import TenantNotificationSettings
     tenant_settings = session.query(TenantNotificationSettings).filter_by(tenant_id=tenant_id).one_or_none()
-    policy_config = {"high_value_threshold": str(tenant_settings.high_value_threshold)} if tenant_settings else None
+    if tenant_settings is not None and (not tenant_settings.enabled or not tenant_settings.channels_enabled.get("sms", True)):
+        return False
+    policy_config = {
+        "high_value_threshold": str(tenant_settings.high_value_threshold),
+        "quiet_hours_start": tenant_settings.quiet_hours_start,
+        "quiet_hours_end": tenant_settings.quiet_hours_end,
+        "quiet_hours_timezone": tenant_settings.timezone,
+    } if tenant_settings else None
     decision = NotificationPolicyEngine().decide(
         event_name, tenant_id=tenant_id, tenant_config=policy_config, context=context,
     )
@@ -97,7 +104,14 @@ def _enqueue_policy_email_event(session: Session, event: dict[str, Any]) -> str 
     from .policy import NotificationPolicyEngine
     from .notification_engine import TenantNotificationSettings
     tenant_settings = session.query(TenantNotificationSettings).filter_by(tenant_id=tenant_id).one_or_none()
-    policy_config = {"high_value_threshold": str(tenant_settings.high_value_threshold)} if tenant_settings else None
+    if tenant_settings is not None and (not tenant_settings.enabled or not tenant_settings.channels_enabled.get("email", True)):
+        return False
+    policy_config = {
+        "high_value_threshold": str(tenant_settings.high_value_threshold),
+        "quiet_hours_start": tenant_settings.quiet_hours_start,
+        "quiet_hours_end": tenant_settings.quiet_hours_end,
+        "quiet_hours_timezone": tenant_settings.timezone,
+    } if tenant_settings else None
     decision = NotificationPolicyEngine().decide(event_name, tenant_id=tenant_id, tenant_config=policy_config, context=context)
     if CommunicationChannel.EMAIL not in decision.channels:
         return False
@@ -149,8 +163,18 @@ def _enqueue_dashboard_in_app_event(session: Session, event: dict[str, Any], eve
     if not tenant_id or not event_name:
         return False
     from .policy import NotificationPolicyEngine
-    decision = NotificationPolicyEngine().decide(event_name, tenant_id=tenant_id, context=context)
+    from .notification_engine import TenantNotificationSettings
+    tenant_settings = session.query(TenantNotificationSettings).filter_by(tenant_id=tenant_id).one_or_none()
+    policy_config = {
+        "high_value_threshold": str(tenant_settings.high_value_threshold),
+        "quiet_hours_start": tenant_settings.quiet_hours_start,
+        "quiet_hours_end": tenant_settings.quiet_hours_end,
+        "quiet_hours_timezone": tenant_settings.timezone,
+    } if tenant_settings else None
+    decision = NotificationPolicyEngine().decide(event_name, tenant_id=tenant_id, tenant_config=policy_config, context=context)
     if not decision.channels:
+        return False
+    if tenant_settings is not None and (not tenant_settings.enabled or not tenant_settings.channels_enabled.get("in_app", True)) and decision.priority != CommunicationPriority.CRITICAL:
         return False
     # Routine successful payments stay in the ledger and digest stream; only
     # high-value successes become individual tenant inbox alerts.
@@ -343,6 +367,16 @@ def process_outbox_once(
                 trace_id=notification.trace_id,
             )
             result = provider.send(request)
+            digest_id = variables.get("digest_id")
+            if digest_id and result.status in {"accepted", "submitted", "sent", "delivered"}:
+                from .notification_engine import NotificationDigest
+                digest = session.query(NotificationDigest).filter_by(
+                    id=str(digest_id), tenant_id=notification.tenant_id, notification_id=notification.id,
+                ).one_or_none()
+                if digest is not None:
+                    digest.status = "sent"
+                    digest.sent_at = datetime.now(timezone.utc)
+                    digest.failure_reason = None
             latency_ms = int((datetime.now(timezone.utc) - started_at).total_seconds() * 1000)
             notification.provider = result.provider
             notification.provider_message_id = result.provider_message_id
