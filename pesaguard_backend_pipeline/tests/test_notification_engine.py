@@ -80,3 +80,26 @@ def test_policy_fails_closed_for_unknown_events_and_uses_decimal_thresholds():
     assert at_threshold.priority is CommunicationPriority.HIGH
     assert CommunicationChannel.EMAIL in at_threshold.channels
     assert above_threshold.priority is CommunicationPriority.HIGH
+
+
+def test_webhook_event_is_queued_only_for_opted_in_tenant_subscription():
+    from pesaguard_backend_pipeline.communications.worker import _enqueue_policy_webhook_event
+    from pesaguard_backend_pipeline.models import WebhookConfig
+    from pesaguard_backend_pipeline.communications.models import CommunicationNotification, CommunicationOutboxEntry
+    db = db_session()
+    settings = get_or_create_settings(db, "tenant-a")
+    settings.channels_enabled = {**settings.channels_enabled, "webhook": True}
+    db.add(WebhookConfig(
+        id="webhook_test_01", tenant_id="tenant-a", url="https://hooks.example.test/events",
+        event_types=["transaction.completed"], active=True, retry_attempts=2, timeout_seconds=5,
+        signing_secret="encrypted-placeholder",
+    ))
+    db.flush()
+    event = {"tenant_id": "tenant-a", "event": "transaction.completed", "context": {"amount": "100.00", "currency": "KES", "transaction_id": "txn-1"}}
+    notification_id = _enqueue_policy_webhook_event(db, event, "evt-webhook-1")
+    duplicate_id = _enqueue_policy_webhook_event(db, event, "evt-webhook-1")
+    db.commit()
+    assert notification_id == duplicate_id
+    notification = db.query(CommunicationNotification).filter_by(id=notification_id).one()
+    assert notification.channel == "webhook"
+    assert db.query(CommunicationOutboxEntry).filter_by(notification_id=notification_id).count() == 1
