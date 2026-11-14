@@ -686,36 +686,74 @@ def create_dashboard_search_notifications_blueprint(session_factory, require_aut
             return jsonify({"error": "tenant_context_required"}), 403
         if not _allowed(user, ("manage:notifications", "manage:settings")):
             return jsonify({"error": "permission_denied"}), 403
-        from pesaguard_backend_pipeline.communications.notification_engine import NotificationEventDeadLetter
+        from pesaguard_backend_pipeline.communications.notification_engine import NotificationEventDeadLetter, TenantNotificationSettings
         session = session_factory()
         try:
             rows = session.query(NotificationEventDeadLetter).filter_by(
                 tenant_id=tenant_id, status="open",
             ).order_by(NotificationEventDeadLetter.created_at.desc()).limit(100).all()
-            return jsonify({"data": [
-                {
+            settings = session.query(TenantNotificationSettings).filter_by(tenant_id=tenant_id).one_or_none()
+            configured_recipients = list(settings.recipient_user_ids or []) if settings else []
+            data = []
+            for row in rows:
+                stored = row.payload if isinstance(row.payload, dict) else {}
+                candidates = []
+                for item in stored.get("failed_deliveries", []):
+                    event = item.get("event") if isinstance(item, dict) else None
+                    if not isinstance(event, dict):
+                        continue
+                    context = event.get("context") if isinstance(event.get("context"), dict) else {}
+                    candidates.append({
+                        "event": event.get("event"),
+                        "event_id": event.get("event_id") or row.event_id,
+                        "recipient_user_id": event.get("recipient_user_id") or event.get("user_id"),
+                        "context": {
+                            key: context[key] for key in (
+                                "title", "summary", "amount", "currency", "status",
+                                "transaction_id", "risk_score", "severity",
+                            ) if key in context
+                        },
+                    })
+                if not candidates:
+                    event_name = stored.get("event")
+                    context = stored.get("context") if isinstance(stored.get("context"), dict) else {}
+                    if not event_name and stored.get("event_type") == "transaction.received":
+                        source_payload = stored.get("payload") if isinstance(stored.get("payload"), dict) else {}
+                        event_name = "transaction.received"
+                        context = {
+                            "amount": source_payload.get("TransAmount") or source_payload.get("amount"),
+                            "currency": source_payload.get("Currency") or source_payload.get("currency") or "KES",
+                            "transaction_id": stored.get("aggregate_id") or source_payload.get("TransID"),
+                            "status": "provider_reported",
+                            "title": "M-Pesa transaction received",
+                            "summary": "A provider-reported M-Pesa transaction was received and is awaiting reconciliation.",
+                        }
+                    if event_name:
+                        existing_recipient = stored.get("recipient_user_id") or stored.get("user_id")
+                        recipient_ids = [existing_recipient] if existing_recipient else configured_recipients
+                        candidates = [
+                            {
+                                "event": event_name,
+                                "event_id": stored.get("event_id") or row.event_id or f"dlq-replay:{row.id}",
+                                "recipient_user_id": recipient_id,
+                                "context": {
+                                    key: context[key] for key in (
+                                        "title", "summary", "amount", "currency", "status",
+                                        "transaction_id", "risk_score", "severity",
+                                    ) if key in context
+                                },
+                            }
+                            for recipient_id in recipient_ids
+                        ]
+                data.append({
                     "id": row.id, "source_topic": row.source_topic,
                     "source_partition": row.source_partition, "source_offset": row.source_offset,
                     "event_id": row.event_id, "error_code": row.error_code,
                     "error_detail": row.error_detail, "status": row.status,
                     "created_at": row.created_at.isoformat() if row.created_at else None,
-                    "replay_candidates": [
-                        {
-                            "event": item.get("event", {}).get("event"),
-                            "event_id": item.get("event", {}).get("event_id") or row.event_id,
-                            "recipient_user_id": item.get("event", {}).get("recipient_user_id") or item.get("event", {}).get("user_id"),
-                            "context": {
-                                key: item.get("event", {}).get("context", {})[key]
-                                for key in ("title", "summary", "amount", "currency", "status", "transaction_id", "risk_score", "severity")
-                                if isinstance(item.get("event", {}).get("context"), dict) and key in item.get("event", {}).get("context", {})
-                            },
-                        }
-                        for item in (row.payload or {}).get("failed_deliveries", [])
-                        if isinstance(item, dict) and isinstance(item.get("event"), dict)
-                    ] if isinstance(row.payload, dict) else [],
-                }
-                for row in rows
-            ]})
+                    "replay_candidates": candidates,
+                })
+            return jsonify({"data": data})
         finally:
             session.close()
 
