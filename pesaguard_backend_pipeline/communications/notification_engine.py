@@ -22,7 +22,7 @@ class TenantNotificationSettings(Base):
     high_value_threshold = Column(Numeric(20, 4), nullable=False, default=Decimal("100000.00"), server_default="100000.00")
     currency = Column(String(3), nullable=False, default="KES", server_default="KES")
     channels_enabled = Column(JSON, nullable=False, default=lambda: {"in_app": True, "email": True, "sms": True, "webhook": False}, server_default='{"in_app":true,"email":true,"sms":true,"webhook":false}')
-    recipient_user_ids = Column(JSON, nullable=False, default=list, server_default="[]")
+    recipient_user_ids = Column(JSON, nullable=False, default=list, server_default=text("'[]'"))
     email_hourly_limit = Column(Integer, nullable=False, default=12, server_default="12")
     sms_hourly_limit = Column(Integer, nullable=False, default=30, server_default="30")
     webhook_hourly_limit = Column(Integer, nullable=False, default=120, server_default="120")
