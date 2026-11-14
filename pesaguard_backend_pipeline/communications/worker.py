@@ -827,7 +827,7 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
                     continue
 
                 if message.topic == transaction_topic:
-                    if not str(source_event.get("event_type") or ""):
+                    if not str(source_event.get("event_type") or "") or not str(source_event.get("event_id") or "") or not isinstance(source_event.get("payload"), dict):
                         _persist_notification_event_dead_letter(
                             session, message, source_event,
                             error_code="INVALID_TRANSACTION_EVENT",
