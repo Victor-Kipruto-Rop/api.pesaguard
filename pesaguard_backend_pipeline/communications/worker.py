@@ -147,6 +147,13 @@ def _enqueue_dashboard_in_app_event(session: Session, event: dict[str, Any], eve
     decision = NotificationPolicyEngine().decide(event_name, tenant_id=tenant_id, context=context)
     if not decision.channels:
         return False
+    # Routine successful payments stay in the ledger and digest stream; only
+    # high-value successes become individual tenant inbox alerts.
+    if event_name == "transaction.completed":
+        from .policy import _tenant_defaults, _amount
+        amount = _amount(context)
+        if amount is None or amount < float(_tenant_defaults(None)["high_value_threshold"]):
+            return False
 
     from models import UserIdentity
     identity = None
