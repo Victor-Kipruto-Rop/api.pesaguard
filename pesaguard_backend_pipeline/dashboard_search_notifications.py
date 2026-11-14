@@ -455,7 +455,7 @@ def create_dashboard_search_notifications_blueprint(session_factory, require_aut
             delivery_refs = {}
             for row in rows:
                 channels = (row.metadata_json or {}).get("deliveries", {})
-                for channel in ("email", "sms"):
+                for channel in ("email", "sms", "webhook"):
                     notification_id = channels.get(channel, {}).get("notification_id") if isinstance(channels.get(channel), dict) else None
                     if notification_id:
                         delivery_refs.setdefault(channel, set()).add(notification_id)
@@ -472,7 +472,7 @@ def create_dashboard_search_notifications_blueprint(session_factory, require_aut
             for row in rows:
                 saved = (row.metadata_json or {}).get("deliveries", {})
                 channel_states = {}
-                for channel in ("email", "sms"):
+                for channel in ("email", "sms", "webhook"):
                     state = dict(saved.get(channel) or {"status": "not_eligible"})
                     delivery = delivery_records.get(state.get("notification_id"))
                     if delivery is not None:
