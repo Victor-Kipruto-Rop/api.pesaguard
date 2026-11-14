@@ -21,9 +21,10 @@ class TenantNotificationSettings(Base):
     timezone = Column(String(64), nullable=False, default="Africa/Nairobi", server_default="Africa/Nairobi")
     high_value_threshold = Column(Numeric(20, 4), nullable=False, default=Decimal("100000.00"), server_default="100000.00")
     currency = Column(String(3), nullable=False, default="KES", server_default="KES")
-    channels_enabled = Column(JSON, nullable=False, default=lambda: {"in_app": True, "email": True, "sms": True}, server_default='{"in_app":true,"email":true,"sms":true}')
+    channels_enabled = Column(JSON, nullable=False, default=lambda: {"in_app": True, "email": True, "sms": True, "webhook": False}, server_default='{"in_app":true,"email":true,"sms":true}')
     email_hourly_limit = Column(Integer, nullable=False, default=12, server_default="12")
     sms_hourly_limit = Column(Integer, nullable=False, default=30, server_default="30")
+    webhook_hourly_limit = Column(Integer, nullable=False, default=120, server_default="120")
     quiet_hours_start = Column(String(5), nullable=True)
     quiet_hours_end = Column(String(5), nullable=True)
     enabled = Column(Integer, nullable=False, default=1, server_default="1")
@@ -78,7 +79,7 @@ def get_or_create_settings(session: Session, tenant_id: str):
     return row
 
 def validate_settings_patch(payload: dict[str, Any]) -> dict[str, Any]:
-    allowed = {"digest_frequency", "timezone", "high_value_threshold", "currency", "channels_enabled", "email_hourly_limit", "sms_hourly_limit", "quiet_hours_start", "quiet_hours_end", "enabled"}
+    allowed = {"digest_frequency", "timezone", "high_value_threshold", "currency", "channels_enabled", "email_hourly_limit", "sms_hourly_limit", "webhook_hourly_limit", "quiet_hours_start", "quiet_hours_end", "enabled"}
     if not isinstance(payload, dict) or set(payload) - allowed: raise ValueError("unsupported notification settings fields")
     result = dict(payload)
     if "digest_frequency" in result and result["digest_frequency"] not in {"realtime", "hourly", "daily", "weekly"}: raise ValueError("invalid digest_frequency")
@@ -99,8 +100,8 @@ def validate_settings_patch(payload: dict[str, Any]) -> dict[str, Any]:
     if ("quiet_hours_start" in result) != ("quiet_hours_end" in result): raise ValueError("quiet hours start and end must be updated together")
     if "channels_enabled" in result:
         channels = result["channels_enabled"]
-        if not isinstance(channels, dict) or set(channels) - {"in_app", "email", "sms"} or any(not isinstance(v, bool) for v in channels.values()): raise ValueError("channels_enabled must contain boolean channel flags")
-        result["channels_enabled"] = {**{"in_app": True, "email": True, "sms": True}, **channels}
+        if not isinstance(channels, dict) or set(channels) - {"in_app", "email", "sms", "webhook"} or any(not isinstance(v, bool) for v in channels.values()): raise ValueError("channels_enabled must contain boolean channel flags")
+        result["channels_enabled"] = {**{"in_app": True, "email": True, "sms": True, "webhook": False}, **channels}
     if "enabled" in result and not isinstance(result["enabled"], bool): raise ValueError("enabled must be boolean")
     return result
 
