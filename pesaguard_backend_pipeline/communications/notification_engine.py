@@ -89,7 +89,10 @@ def validate_settings_patch(payload: dict[str, Any]) -> dict[str, Any]:
         except (InvalidOperation, TypeError): raise ValueError("high_value_threshold must be decimal")
         if not amount.is_finite() or amount < 0 or amount > Decimal("9999999999999999.9999"): raise ValueError("high_value_threshold is outside supported range")
         result["high_value_threshold"] = amount
-    if "currency" in result and (not isinstance(result["currency"], str) or len(result["currency"]) != 3 or not result["currency"].isalpha()): raise ValueError("currency must be a three-letter ISO code")
+    if "currency" in result:
+        if not isinstance(result["currency"], str) or len(result["currency"]) != 3 or not result["currency"].isalpha():
+            raise ValueError("currency must be a three-letter ISO code")
+        result["currency"] = result["currency"].upper()
     for key in ("email_hourly_limit", "sms_hourly_limit", "webhook_hourly_limit"):
         if key in result and (isinstance(result[key], bool) or not isinstance(result[key], int) or not 0 <= result[key] <= 10000): raise ValueError(key + " must be between 0 and 10000")
     for key in ("quiet_hours_start", "quiet_hours_end"):
@@ -98,6 +101,8 @@ def validate_settings_patch(payload: dict[str, Any]) -> dict[str, Any]:
             if len(value) != 5 or value[2] != ":" or not value[:2].isdigit() or not value[3:].isdigit() or int(value[:2]) > 23 or int(value[3:]) > 59: raise ValueError(key + " must use HH:MM")
             result[key] = value
     if ("quiet_hours_start" in result) != ("quiet_hours_end" in result): raise ValueError("quiet hours start and end must be updated together")
+    if result.get("quiet_hours_start") and result.get("quiet_hours_start") == result.get("quiet_hours_end"):
+        raise ValueError("quiet hours start and end must be different")
     if "channels_enabled" in result:
         channels = result["channels_enabled"]
         if not isinstance(channels, dict) or set(channels) - {"in_app", "email", "sms", "webhook"} or any(not isinstance(v, bool) for v in channels.values()): raise ValueError("channels_enabled must contain boolean channel flags")
