@@ -165,7 +165,20 @@ def _add_workflow_notification(session, record, event_name):
     else:
         title = f"{domain_label} updated"
         body = f"{record.title or domain_label} changed to {status}."
-    route = str(record.domain or "").replace("_", "-")
+    workflow_routes = {
+        "reconciliation_run": "/reconciliation-runs",
+        "matching_rule": "/matching-rules",
+        "data_quality_finding": "/data-quality",
+        "scheduled_reconciliation": "/scheduled-reconciliation",
+        "settlement_review": "/settlements",
+        "refund_reversal_request": "/refunds-reversals",
+        "report_definition": "/reports",
+        "report_run": "/reports",
+        "fraud_investigation": "/investigations",
+        "privacy_request": "/retention-privacy",
+        "support_case": "/support-requests",
+    }
+    route = workflow_routes.get(str(record.domain or ""))
     create_user_notification(
         session,
         tenant_id=str(record.tenant_id),
@@ -175,7 +188,7 @@ def _add_workflow_notification(session, record, event_name):
         category="workflow",
         resource_type=str(record.domain or "")[:64],
         resource_id=str(record.id or "")[:128],
-        action_url=f"/{route}?record={record.id}" if route else None,
+        action_url=f"{route}?record={record.id}" if route else None,
         metadata={"event": event_name, "status": str(record.status or "")},
     )
 
