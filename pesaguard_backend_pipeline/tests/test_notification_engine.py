@@ -66,3 +66,17 @@ def test_redis_quota_is_tenant_scoped_and_fails_closed():
     unavailable=RedisTenantRateLimiter(FakeRedis(fail=True))
     assert not unavailable.acquire(tenant_id="tenant-a",channel="email",limit=10)["allowed"]
     assert unavailable.acquire(tenant_id="tenant-a",channel="email",limit=10,priority="critical")["allowed"]
+
+
+def test_policy_fails_closed_for_unknown_events_and_uses_decimal_thresholds():
+    from pesaguard_backend_pipeline.communications.core.enums import CommunicationChannel, CommunicationPriority
+    from pesaguard_backend_pipeline.communications.policy import NotificationPolicyEngine
+    policy = NotificationPolicyEngine()
+    unknown = policy.decide("transaction.some_unregistered_event", tenant_id="tenant-a")
+    assert unknown.channels == ()
+    assert "unsupported_event_fail_closed" in unknown.reasons
+    at_threshold = policy.decide("transaction.completed", tenant_id="tenant-a", context={"amount": "100000.00"})
+    above_threshold = policy.decide("transaction.completed", tenant_id="tenant-a", context={"amount": "100000.0001"})
+    assert at_threshold.priority is CommunicationPriority.HIGH
+    assert CommunicationChannel.EMAIL in at_threshold.channels
+    assert above_threshold.priority is CommunicationPriority.HIGH
