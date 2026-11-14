@@ -14,14 +14,14 @@ def utc_now():
 
 class TenantNotificationSettings(Base):
     __tablename__ = "tenant_notification_settings"
-    __table_args__ = (UniqueConstraint("tenant_id", name="uq_tenant_notification_settings_tenant"), CheckConstraint("digest_frequency IN ('realtime','hourly','daily','weekly')", name="ck_notification_digest_frequency"), CheckConstraint("email_hourly_limit >= 0 AND sms_hourly_limit >= 0", name="ck_notification_channel_limits"), CheckConstraint("high_value_threshold >= 0", name="ck_notification_threshold_nonnegative"))
+    __table_args__ = (UniqueConstraint("tenant_id", name="uq_tenant_notification_settings_tenant"), CheckConstraint("digest_frequency IN ('realtime','hourly','daily','weekly')", name="ck_notification_digest_frequency"), CheckConstraint("email_hourly_limit >= 0 AND sms_hourly_limit >= 0 AND webhook_hourly_limit >= 0", name="ck_notification_channel_limits"), CheckConstraint("high_value_threshold >= 0", name="ck_notification_threshold_nonnegative"))
     id = Column(String(64), primary_key=True, default=lambda: "tns_" + uuid.uuid4().hex)
     tenant_id = Column(String(128), nullable=False)
     digest_frequency = Column(String(16), nullable=False, default="daily", server_default="daily")
     timezone = Column(String(64), nullable=False, default="Africa/Nairobi", server_default="Africa/Nairobi")
     high_value_threshold = Column(Numeric(20, 4), nullable=False, default=Decimal("100000.00"), server_default="100000.00")
     currency = Column(String(3), nullable=False, default="KES", server_default="KES")
-    channels_enabled = Column(JSON, nullable=False, default=lambda: {"in_app": True, "email": True, "sms": True, "webhook": False}, server_default='{"in_app":true,"email":true,"sms":true}')
+    channels_enabled = Column(JSON, nullable=False, default=lambda: {"in_app": True, "email": True, "sms": True, "webhook": False}, server_default='{"in_app":true,"email":true,"sms":true,"webhook":false}')
     email_hourly_limit = Column(Integer, nullable=False, default=12, server_default="12")
     sms_hourly_limit = Column(Integer, nullable=False, default=30, server_default="30")
     webhook_hourly_limit = Column(Integer, nullable=False, default=120, server_default="120")
@@ -90,7 +90,7 @@ def validate_settings_patch(payload: dict[str, Any]) -> dict[str, Any]:
         if not amount.is_finite() or amount < 0 or amount > Decimal("9999999999999999.9999"): raise ValueError("high_value_threshold is outside supported range")
         result["high_value_threshold"] = amount
     if "currency" in result and (not isinstance(result["currency"], str) or len(result["currency"]) != 3 or not result["currency"].isalpha()): raise ValueError("currency must be a three-letter ISO code")
-    for key in ("email_hourly_limit", "sms_hourly_limit"):
+    for key in ("email_hourly_limit", "sms_hourly_limit", "webhook_hourly_limit"):
         if key in result and (isinstance(result[key], bool) or not isinstance(result[key], int) or not 0 <= result[key] <= 10000): raise ValueError(key + " must be between 0 and 10000")
     for key in ("quiet_hours_start", "quiet_hours_end"):
         if key in result and result[key] is not None:
