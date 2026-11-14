@@ -44,6 +44,7 @@ def upgrade() -> None:
         sa.UniqueConstraint("tenant_id","recipient","frequency","window_start","currency",name="uq_notification_digest_window_currency"),
         sa.CheckConstraint("status IN ('collecting','ready','queued','sent','failed')",name="ck_notification_digest_status"))
     op.create_index("ix_notification_digest_due","notification_digests",["status","window_end"])
+    op.create_index("ix_notification_digest_retry_due","notification_digests",["status","next_attempt_at","window_end"])
     op.create_table("notification_digest_items",
         sa.Column("id",sa.String(64),primary_key=True),sa.Column("digest_id",sa.String(64),sa.ForeignKey("notification_digests.id",ondelete="CASCADE"),nullable=False),
         sa.Column("tenant_id",sa.String(128),nullable=False),sa.Column("event_id",sa.String(128),nullable=False),
@@ -58,6 +59,7 @@ def upgrade() -> None:
 def downgrade() -> None:
     op.drop_index("ix_notification_digest_items_digest",table_name="notification_digest_items")
     op.drop_table("notification_digest_items")
+    op.drop_index("ix_notification_digest_retry_due",table_name="notification_digests")
     op.drop_index("ix_notification_digest_due",table_name="notification_digests")
     op.drop_table("notification_digests")
     op.drop_table("tenant_notification_settings")
