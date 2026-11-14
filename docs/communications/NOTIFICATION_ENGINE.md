@@ -71,3 +71,11 @@ No provider secret belongs in the dashboard or in a source-controlled environmen
 ## Known integration boundary
 
 Webhook notifications are queued through the communications outbox and dispatched by the background worker. The webhook toggle is off by default and only active subscriptions matching the event type receive signed callbacks. Verify webhook delivery history and provider quotas during staging.
+
+## Event ingestion and consumer operations
+
+The Kafka notification consumer runs as a dedicated worker process, separate from the communications outbox delivery worker. It consumes `PESAGUARD_NOTIFICATION_TOPIC` with manual per-record offset commits. The database transaction commits before the corresponding Kafka offset is acknowledged; processing failures leave the offset uncommitted and restart the consumer with backoff.
+
+Malformed JSON and invalid event envelopes are persisted to `notification_event_dead_letters` before their offsets are acknowledged. Delivery failures remain in the communications outbox dead-letter state. The two queues serve different failure domains and must both be monitored.
+
+The dedicated Render worker and local Compose service are included in the Blueprint. Adding the Render worker creates an additional billable service when the Blueprint is synchronized; review the plan and cost before syncing. The release workflow and PowerShell staging deploy script deploy the same immutable image digest to this consumer as to the API and other workers.
