@@ -204,3 +204,37 @@ def publish_status_event(payload: Mapping[str, Any], topic: str = NOTIFICATION_S
         except Exception:
             pass
         return False
+
+def publish_tenant_notification_event(session, payload: Mapping[str, Any], topic: str = NOTIFICATION_EVENT_TOPIC) -> dict[str, Any]:
+    """Fan out one committed business event only to explicitly selected tenant users.
+
+    Call after the source business transaction commits. Per-recipient Kafka keys
+    and downstream idempotency keep retries safe without tenant-wide broadcasts.
+    """
+    tenant_id = str(payload.get("tenant_id") or "").strip()
+    event_id = str(payload.get("event_id") or "").strip()
+    if not tenant_id or not event_id or not payload.get("event"):
+        raise ValueError("tenant_id, event_id and event are required")
+    from .notification_engine import TenantNotificationSettings
+
+    settings = session.query(TenantNotificationSettings).filter_by(tenant_id=tenant_id).one_or_none()
+    if settings is None or not settings.enabled:
+        return {"status": "skipped", "reason": "tenant_notifications_disabled", "recipient_count": 0}
+    recipients = list(dict.fromkeys(
+        value.strip() for value in (settings.recipient_user_ids or [])
+        if isinstance(value, str) and value.strip()
+    ))
+    if not recipients:
+        return {"status": "skipped", "reason": "no_configured_recipients", "recipient_count": 0}
+    published = 0
+    for user_id in recipients:
+        recipient_event = {
+            **dict(payload),
+            "recipient": user_id,
+            "recipient_user_id": user_id,
+            "delivery_channel": "multi",
+        }
+        if not publish_notification_event(recipient_event, topic=topic):
+            raise RuntimeError(f"notification event publish failed for tenant recipient {user_id}")
+        published += 1
+    return {"status": "queued", "recipient_count": published}
