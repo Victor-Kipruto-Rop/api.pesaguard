@@ -20,7 +20,7 @@ def inbox_client(monkeypatch):
     SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
     Base.metadata.create_all(engine)
     UserNotification.__table__.create(bind=engine, checkfirst=True)
-    principal = SimpleNamespace(
+    def session_factory(read_only=None):\n        return SessionLocal()\n\n    principal = SimpleNamespace(
         tenant_id="tenant-a",
         user_id="user-a",
         permissions=["read:discrepancies"],
@@ -30,7 +30,7 @@ def inbox_client(monkeypatch):
     ))
     app = Flask(__name__)
     app.register_blueprint(create_dashboard_search_notifications_blueprint(
-        session_factory=SessionLocal,
+        session_factory=session_factory,
         require_auth_fn=lambda *_args, **_kwargs: (lambda view: view),
         current_user_fn=lambda: principal,
     ))
