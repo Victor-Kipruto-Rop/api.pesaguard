@@ -226,13 +226,6 @@ class NotificationPolicyEngine:
     def _decide_transaction_received(self, tenant_id: str, context: Mapping[str, Any], config: Mapping[str, Any]) -> PolicyDecision:
         """Routine provider-reported transactions are digested; high-value ones alert immediately."""
         amount = _amount(context)
-        if config.get("digest_frequency") == "realtime":
-            return PolicyDecision(
-                channels=(CommunicationChannel.SMS, CommunicationChannel.EMAIL),
-                priority=CommunicationPriority.NORMAL,
-                template="transaction.realtime",
-                reasons=("tenant_realtime_transaction_notifications",),
-            )
         if amount is not None and amount >= Decimal(str(config["high_value_threshold"])):
             return PolicyDecision(
                 channels=(CommunicationChannel.SMS, CommunicationChannel.EMAIL),
@@ -240,6 +233,13 @@ class NotificationPolicyEngine:
                 template="transaction.high_value_provider_reported",
                 fallback_channels=(CommunicationChannel.EMAIL,),
                 reasons=("high_value_provider_reported_transaction",),
+            )
+        if config.get("digest_frequency") == "realtime":
+            return PolicyDecision(
+                channels=(CommunicationChannel.SMS, CommunicationChannel.EMAIL),
+                priority=CommunicationPriority.NORMAL,
+                template="transaction.realtime",
+                reasons=("tenant_realtime_transaction_notifications",),
             )
         return PolicyDecision(
             channels=(),
