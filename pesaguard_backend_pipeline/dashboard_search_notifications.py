@@ -124,8 +124,14 @@ def _queue_dashboard_channel(session, *, tenant_id, item, identity, channel, pol
     preferred_channels = preference.channels if preference is not None else None
     if isinstance(preferred_channels, list) and preferred_channels and channel not in preferred_channels:
         return {"status": "disabled_by_preference"}
+    policy_config = {
+        "quiet_hours_start": tenant_settings.quiet_hours_start if tenant_settings else None,
+        "quiet_hours_end": tenant_settings.quiet_hours_end if tenant_settings else None,
+        "quiet_hours_timezone": tenant_settings.timezone if tenant_settings else "Africa/Nairobi",
+    } if tenant_settings else None
     decision = NotificationPolicyEngine().decide(
-        policy_event, tenant_id=tenant_id, context=context, customer_preference=preference,
+        policy_event, tenant_id=tenant_id, tenant_config=policy_config,
+        context=context, customer_preference=preference,
     )
     enum_channel = CommunicationChannel(channel)
     if enum_channel not in decision.channels:
