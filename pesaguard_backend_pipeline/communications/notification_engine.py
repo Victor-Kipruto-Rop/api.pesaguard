@@ -115,27 +115,56 @@ def _bounds(now: datetime, frequency: str, tz_name: str):
 
 def record_digest_event(session: Session, *, tenant_id: str, recipient: str, event_id: str, event_type: str, amount, currency: str, outcome: str, payload=None, occurred_at=None):
     """Persist immutable digest membership; replayed events cannot double count."""
-    settings = get_or_create_settings(session, tenant_id)
-    if not settings.enabled or settings.digest_frequency == "realtime" or not settings.channels_enabled.get("email", True): return None
-    if not recipient or not event_id: raise ValueError("recipient and stable event_id are required")
+    if not tenant_id or not recipient or not event_id:
+        raise ValueError("tenant_id, recipient and stable event_id are required")
+    existing = session.query(NotificationDigestItem).filter_by(
+        tenant_id=tenant_id, event_id=event_id, recipient=recipient,
+    ).one_or_none()
+    if existing is not None:
+        return session.query(NotificationDigest).filter_by(
+            id=existing.digest_id, tenant_id=tenant_id,
+        ).one_or_none()
+    normalized_currency = str(currency or "").upper()
+    if len(normalized_currency) != 3 or not normalized_currency.isalpha():
+        raise ValueError("currency must be a three-letter ISO code")
     value = Decimal(str(amount))
-    if not value.is_finite() or value < 0: raise ValueError("amount must be a non-negative decimal")
+    if not value.is_finite() or value < 0:
+        raise ValueError("amount must be a non-negative decimal")
+    settings = get_or_create_settings(session, tenant_id)
+    if not settings.enabled or settings.digest_frequency == "realtime" or not settings.channels_enabled.get("email", True):
+        return None
     occurred_at = occurred_at or utc_now()
     start, end = _bounds(occurred_at, settings.digest_frequency, settings.timezone)
-    digest = session.query(NotificationDigest).filter_by(tenant_id=tenant_id, recipient=recipient, frequency=settings.digest_frequency, window_start=start).with_for_update().one_or_none()
+    digest = session.query(NotificationDigest).filter_by(
+        tenant_id=tenant_id, recipient=recipient, frequency=settings.digest_frequency, window_start=start,
+    ).with_for_update().one_or_none()
     if digest is None:
-        digest = NotificationDigest(tenant_id=tenant_id, recipient=recipient, frequency=settings.digest_frequency, currency=currency.upper(), window_start=start, window_end=end)
-        session.add(digest); session.flush()
-    if digest.currency != currency.upper(): raise ValueError("one digest cannot combine currencies")
-    existing = session.query(NotificationDigestItem).filter_by(tenant_id=tenant_id, event_id=event_id, recipient=recipient).one_or_none()
-    if existing: return digest
-    if digest.status not in {"collecting", "ready"}: raise ValueError("digest window is already queued")
-    session.add(NotificationDigestItem(digest_id=digest.id, tenant_id=tenant_id, event_id=event_id, recipient=recipient, amount=value, currency=currency.upper(), outcome=outcome[:24], event_type=event_type[:96], occurred_at=occurred_at, payload=payload if isinstance(payload, dict) else {}))
-    digest.event_count += 1; digest.total_amount = Decimal(str(digest.total_amount or 0)) + value
-    if outcome.lower() in {"failed", "rejected", "error"}: digest.failed_count += 1
-    elif outcome.lower() in {"success", "successful", "completed", "delivered"}: digest.successful_count += 1
-    if digest.highest_amount is None or value > Decimal(str(digest.highest_amount)): digest.highest_amount, digest.highest_event_id = value, event_id
-    digest.updated_at = utc_now(); session.flush()
+        digest = NotificationDigest(
+            tenant_id=tenant_id, recipient=recipient, frequency=settings.digest_frequency,
+            currency=normalized_currency, window_start=start, window_end=end,
+        )
+        session.add(digest)
+        session.flush()
+    if digest.currency != normalized_currency:
+        raise ValueError("one digest cannot combine currencies")
+    if digest.status not in {"collecting", "ready"}:
+        raise ValueError("digest window is already queued")
+    session.add(NotificationDigestItem(
+        digest_id=digest.id, tenant_id=tenant_id, event_id=event_id, recipient=recipient,
+        amount=value, currency=normalized_currency, outcome=str(outcome)[:24],
+        event_type=str(event_type)[:96], occurred_at=occurred_at,
+        payload=payload if isinstance(payload, dict) else {},
+    ))
+    digest.event_count += 1
+    digest.total_amount = Decimal(str(digest.total_amount or 0)) + value
+    if str(outcome).lower() in {"failed", "rejected", "error", "mismatch"}:
+        digest.failed_count += 1
+    elif str(outcome).lower() in {"success", "successful", "completed", "delivered"}:
+        digest.successful_count += 1
+    if digest.highest_amount is None or value > Decimal(str(digest.highest_amount)):
+        digest.highest_amount, digest.highest_event_id = value, event_id
+    digest.updated_at = utc_now()
+    session.flush()
     return digest
 
 def build_digest_message(session: Session, digest: NotificationDigest):
