@@ -103,3 +103,24 @@ def test_webhook_event_is_queued_only_for_opted_in_tenant_subscription():
     notification = db.query(CommunicationNotification).filter_by(id=notification_id).one()
     assert notification.channel == "webhook"
     assert db.query(CommunicationOutboxEntry).filter_by(notification_id=notification_id).count() == 1
+
+def test_replayed_event_after_window_rotation_does_not_create_empty_digest():
+    db = db_session()
+    settings = get_or_create_settings(db, "tenant-a")
+    settings.digest_frequency = "hourly"
+    first_window = datetime(2026, 11, 14, 10, 20, tzinfo=timezone.utc)
+    next_window = datetime(2026, 11, 14, 11, 20, tzinfo=timezone.utc)
+    first = record_digest_event(db, tenant_id="tenant-a", recipient="verified@example.test", event_id="stable-evt", event_type="transaction.completed", amount="50.00", currency="KES", outcome="success", occurred_at=first_window)
+    replay = record_digest_event(db, tenant_id="tenant-a", recipient="verified@example.test", event_id="stable-evt", event_type="transaction.completed", amount="50.00", currency="KES", outcome="success", occurred_at=next_window)
+    db.commit()
+    assert replay.id == first.id
+    assert db.query(NotificationDigest).filter_by(tenant_id="tenant-a").count() == 1
+
+def test_critical_notifications_bypass_tenant_hourly_quota():
+    class ExplodingRedis:
+        def eval(self, *args):
+            raise AssertionError("critical delivery must not consume tenant quota")
+    limiter = RedisTenantRateLimiter(ExplodingRedis())
+    result = limiter.acquire(tenant_id="tenant-a", channel="email", limit=0, priority="critical")
+    assert result["allowed"] is True
+    assert result["reason"] == "critical_priority_override"
