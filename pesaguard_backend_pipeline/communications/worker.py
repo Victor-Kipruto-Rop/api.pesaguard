@@ -423,10 +423,14 @@ def process_outbox_once(
                 )
                 if not webhook_result.get("webhooks_triggered"):
                     raise PermanentCommunicationError("No active tenant webhook subscribes to this event", code="WEBHOOK_SUBSCRIBER_NOT_FOUND")
+                delivery_results = webhook_result.get("deliveries") or []
+                all_failed = bool(delivery_results) and all(item.get("status") != "success" for item in delivery_results)
                 result = ProviderMessage(
                     "pesaguard_webhook", f"webhook-event:{variables.get('event_id') or notification.id}",
-                    "accepted", webhook_result,
+                    "failed" if all_failed else "accepted", webhook_result,
                 )
+                if all_failed:
+                    notification.failure_reason = "all_webhook_subscribers_failed"
             else:
                 result = provider.send(request)
             digest_id = variables.get("digest_id")
