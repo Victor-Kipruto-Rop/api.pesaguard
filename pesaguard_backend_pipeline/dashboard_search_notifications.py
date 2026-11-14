@@ -135,6 +135,50 @@ RESOURCE_SEARCH = {
 }
 
 
+# Emit durable in-app notices from persisted workflow lifecycle events. The
+# notification shares the workflow transaction, so it cannot outlive a rollback.
+from workflow_models import TenantWorkflowRecord
+
+
+@event.listens_for(Session, "before_flush")
+def _notify_workflow_lifecycle(session, _flush_context, _instances):
+    for record in list(session.new):
+        if isinstance(record, TenantWorkflowRecord):
+            _add_workflow_notification(session, record, "created")
+    for record in list(session.dirty):
+        if isinstance(record, TenantWorkflowRecord):
+            state = inspect(record)
+            if state.attrs.status.history.has_changes():
+                _add_workflow_notification(session, record, "status_changed")
+
+
+def _add_workflow_notification(session, record, event_name):
+    recipient_id = str(record.created_by or record.updated_by or "").strip()
+    if not recipient_id:
+        return
+    domain_label = str(record.domain or "workspace item").replace("_", " ").title()
+    status = str(record.status or "").replace("_", " ")
+    if event_name == "created":
+        title = f"{domain_label} created"
+        body = f"{record.title or domain_label} was created with status {status}."
+    else:
+        title = f"{domain_label} updated"
+        body = f"{record.title or domain_label} changed to {status}."
+    route = str(record.domain or "").replace("_", "-")
+    create_user_notification(
+        session,
+        tenant_id=str(record.tenant_id),
+        user_id=recipient_id,
+        title=title[:200],
+        body=body[:4000],
+        category="workflow",
+        resource_type=str(record.domain or "")[:64],
+        resource_id=str(record.id or "")[:128],
+        action_url=f"/{route}?record={record.id}" if route else None,
+        metadata={"event": event_name, "status": str(record.status or "")},
+    )
+
+
 def create_dashboard_search_notifications_blueprint(session_factory, require_auth_fn, current_user_fn):
     bp = Blueprint("dashboard_search_notifications", __name__, url_prefix="/api/v1")
 
