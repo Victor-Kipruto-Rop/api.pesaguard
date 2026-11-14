@@ -125,6 +125,11 @@ try {
             Id = (Get-RequiredTextValue -Name "RENDER_STAGING_COMMUNICATIONS_SERVICE_ID" -Prompt "Render staging communications service ID")
         },
         @{
+            Name = "Notification event consumer"
+            Hook = (Get-RequiredSecret -Name "RENDER_STAGING_NOTIFICATION_CONSUMER_DEPLOY_HOOK" -Prompt "Render staging notification consumer deploy hook URL")
+            Id = (Get-RequiredTextValue -Name "RENDER_STAGING_NOTIFICATION_CONSUMER_SERVICE_ID" -Prompt "Render staging notification consumer service ID")
+        },
+        @{
             Name = "Workflow scheduler"
             Hook = (Get-RequiredSecret -Name "RENDER_STAGING_SCHEDULER_DEPLOY_HOOK" -Prompt "Render staging scheduler deploy hook URL")
             Id = (Get-RequiredTextValue -Name "RENDER_STAGING_SCHEDULER_SERVICE_ID" -Prompt "Render staging scheduler service ID")
@@ -142,7 +147,7 @@ try {
     }
 
     Write-Host ""
-    Write-Host "This operation will migrate the staging database and deploy revision $Revision to five staging services."
+    Write-Host "This operation will migrate the staging database and deploy revision $Revision to six staging services."
     $confirmation = Read-RequiredText -Prompt "Type DEPLOY-STAGING to continue"
     if ($confirmation -cne "DEPLOY-STAGING") {
         throw "Staging deployment cancelled."
