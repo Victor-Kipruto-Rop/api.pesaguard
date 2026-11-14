@@ -4,7 +4,7 @@ from decimal import Decimal
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from pesaguard_backend_pipeline.communications.models import CommunicationNotification, CommunicationOutboxEntry
-from pesaguard_backend_pipeline.communications.core.enums import CommunicationChannel
+from pesaguard_backend_pipeline.communications.core.enums import CommunicationChannel, CommunicationPriority
 from pesaguard_backend_pipeline.communications.notification_engine import (
     NotificationDigest, NotificationDigestItem, NotificationEventDeadLetter, TenantNotificationSettings, RedisTenantRateLimiter,
     build_digest_message, get_or_create_settings, record_digest_event, validate_settings_patch,
@@ -257,6 +257,19 @@ def test_transaction_received_policy_sends_only_high_value_immediate_alerts():
     )
     assert routine.channels == ()
     assert set(high.channels) == {CommunicationChannel.SMS, CommunicationChannel.EMAIL}
+    realtime = engine.decide(
+        "transaction.received", tenant_id="tenant-a",
+        tenant_config={"high_value_threshold": "100000.00", "currency": "KES", "digest_frequency": "realtime"},
+        context={"amount": "2500.00", "currency": "KES"},
+    )
+    realtime_high = engine.decide(
+        "transaction.received", tenant_id="tenant-a",
+        tenant_config={"high_value_threshold": "100000.00", "currency": "KES", "digest_frequency": "realtime"},
+        context={"amount": "100000.00", "currency": "KES"},
+    )
+    assert set(realtime.channels) == {CommunicationChannel.SMS, CommunicationChannel.EMAIL}
+    assert realtime.priority == CommunicationPriority.NORMAL
+    assert realtime_high.priority == CommunicationPriority.HIGH
 
 
 def test_transaction_event_fans_out_only_to_configured_tenant_recipients():
