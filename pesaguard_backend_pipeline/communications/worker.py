@@ -261,7 +261,11 @@ def _enqueue_dashboard_in_app_event(session: Session, event: dict[str, Any], eve
 
     from models import UserIdentity
     identity = None
-    user_id = str(event.get("recipient_user_id") or event.get("user_id") or "").strip()
+    user_id = str(
+        event.get("recipient_user_id") or event.get("user_id")
+        or (event.get("recipient") if event.get("delivery_channel") == "push" else "")
+        or ""
+    ).strip()
     if user_id:
         identity = session.query(UserIdentity).filter_by(
             tenant_id=tenant_id, user_id=user_id, status="ACTIVE",
@@ -749,7 +753,11 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
                 tenant_id = str(event.get("tenant_id") or "").strip()
                 # Resolve user-addressed events against the tenant's verified identity
                 # so channel workers never guess an email or mobile number.
-                user_id = str(event.get("recipient_user_id") or event.get("user_id") or "").strip()
+                user_id = str(
+                    event.get("recipient_user_id") or event.get("user_id")
+                    or (event.get("recipient") if event.get("delivery_channel") == "push" else "")
+                    or ""
+                ).strip()
                 if event.get("recipient_phone") and not event.get("recipient"):
                     event["recipient"] = event["recipient_phone"]
                 if user_id:
