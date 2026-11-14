@@ -264,6 +264,21 @@ def _apply_delivery_payload(
     session.add(report)
     notification.status = transition(notification.status, status)
     notification.updated_at = now
+    digest_id = (notification.metadata_json or {}).get("digest_id")
+    if digest_id:
+        from .notification_engine import NotificationDigest
+        digest = session.query(NotificationDigest).filter_by(
+            id=str(digest_id), tenant_id=notification.tenant_id, notification_id=notification.id,
+        ).one_or_none()
+        if digest is not None:
+            if status in {NotificationStatus.DELIVERED, NotificationStatus.SUBMITTED}:
+                digest.status = "sent"
+                digest.sent_at = now
+                digest.failure_reason = None
+            elif status == NotificationStatus.FAILED:
+                digest.status = "failed"
+                digest.failure_reason = "email_provider_delivery_failed"
+            digest.updated_at = now
     if status == NotificationStatus.SUBMITTED and notification.submitted_at is None:
         notification.submitted_at = now
     elif status == NotificationStatus.DELIVERED:
