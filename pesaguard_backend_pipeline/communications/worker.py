@@ -39,10 +39,22 @@ def _enqueue_policy_sms_event(session: Session, event: dict[str, Any], provider_
     event_name = str(event.get("event") or "").strip()
     if not tenant_id or not event_name:
         return False
-    context = event.get("context") if isinstance(event.get("context"), dict) else {}
+    context = _notification_event_context(event)
     recipient = str(event.get("recipient") or "").strip()
     if not recipient or "@" in recipient:
         return False
+    # Ordinary successful transactions belong in the ledger/digest, not in
+    # tenant SMS inboxes. Only tenant-threshold high-value successes bypass it.
+    if event_name == "transaction.completed":
+        from .notification_engine import TenantNotificationSettings
+        from .policy import _amount, _tenant_defaults
+        tenant_settings = session.query(TenantNotificationSettings).filter_by(tenant_id=tenant_id).one_or_none()
+        amount = _amount(context)
+        configured_currency = str(tenant_settings.currency if tenant_settings else "KES").upper()
+        event_currency = str(context.get("currency") or configured_currency).upper()
+        threshold = Decimal(str(tenant_settings.high_value_threshold if tenant_settings else _tenant_defaults(None)["high_value_threshold"]))
+        if amount is None or event_currency != configured_currency or amount < threshold:
+            return False
     # Never trust tenant policy overrides embedded in a Kafka event payload.
     # The default server-side policy is fail-closed for routine transactions.
     from .notification_engine import TenantNotificationSettings
@@ -96,7 +108,7 @@ def _enqueue_policy_email_event(session: Session, event: dict[str, Any]) -> str 
 
     tenant_id = str(event.get("tenant_id") or "").strip()
     event_name = str(event.get("event") or "").strip()
-    context = event.get("context") if isinstance(event.get("context"), dict) else {}
+    context = _notification_event_context(event)
     generic_recipient = str(event.get("recipient") or "").strip()
     recipient = str(event.get("recipient_email") or context.get("recipient_email") or (generic_recipient if "@" in generic_recipient else "")).strip().lower()
     if not tenant_id or not event_name or not recipient:
@@ -208,7 +220,7 @@ def _enqueue_dashboard_in_app_event(session: Session, event: dict[str, Any], eve
     """Mirror policy-approved operational events into the authenticated user's inbox."""
     tenant_id = str(event.get("tenant_id") or "").strip()
     event_name = str(event.get("event") or "").strip()
-    context = event.get("context") if isinstance(event.get("context"), dict) else {}
+    context = _notification_event_context(event)
     if not tenant_id or not event_name:
         return False
     from .policy import NotificationPolicyEngine
@@ -301,6 +313,32 @@ def _enqueue_dashboard_in_app_event(session: Session, event: dict[str, Any], eve
         notification_id=stable_id,
     )
     return True
+
+def _notification_event_context(event: dict[str, Any]) -> dict[str, Any]:
+    """Normalize event envelope fields without trusting event-supplied policy settings."""
+    context = dict(event.get("context")) if isinstance(event.get("context"), dict) else {}
+    for key in (
+        "amount", "currency", "status", "transaction_id", "resource_id",
+        "risk_score", "title", "summary", "message", "recipient_email", "recipient_phone",
+    ):
+        if key not in context and event.get(key) is not None:
+            context[key] = event[key]
+    return context
+
+
+def _event_occurred_at(event: dict[str, Any], context: dict[str, Any]) -> datetime:
+    """Use source event time when valid; fall back to ingestion time."""
+    value = event.get("occurred_at") or event.get("created_at") or context.get("timestamp")
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+            return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    return datetime.now(timezone.utc)
+
 
 def _tenant_quota_decision(session: Session, notification: CommunicationNotification):
     """Apply a shared Redis quota before contacting an external provider."""
@@ -659,6 +697,7 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
                 ).one_or_none()
                 if verified_identity is not None:
                     verified_email = verified_identity.email
+            event_context = _notification_event_context(event)
             event_name_for_digest = str(event.get("event") or "")
             if verified_email and event_name_for_digest in {"transaction.completed", "transaction.failed", "transaction.reversed", "transaction.mismatch"}:
                 from .notification_engine import get_or_create_settings, record_digest_event
@@ -666,7 +705,7 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
                 try:
                     event_context = event.get("context") if isinstance(event.get("context"), dict) else {}
                     amount = event.get("amount") or event_context.get("amount") or "0"
-                    currency = str(event.get("currency") or event_context.get("currency") or settings.currency).upper()
+                    currency = str(event_context.get("currency") or settings.currency).upper()
                     amount_decimal = __import__("decimal").Decimal(str(amount))
                     threshold = __import__("decimal").Decimal(str(settings.high_value_threshold))
                     if amount_decimal < threshold:
@@ -674,7 +713,7 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
                             session, tenant_id=tenant_id, recipient=verified_email, event_id=event_id,
                             event_type=event_name_for_digest, amount=amount_decimal, currency=currency,
                             outcome="failed" if event_name_for_digest in {"transaction.failed", "transaction.mismatch"} else "success",
-                            payload={"transaction_id": event.get("transaction_id") or event.get("resource_id")},
+                            payload={"transaction_id": event_context.get("transaction_id") or event_context.get("resource_id")},
                             occurred_at=_event_occurred_at(event, event_context),
                         )
                 except (ValueError, TypeError, ArithmeticError):
