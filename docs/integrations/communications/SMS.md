@@ -4,6 +4,14 @@
 
 SMS is the primary communication channel for PesaGuard, delivered through Africa's Talking. The SMS system handles transaction receipts, fraud alerts, security notifications, and marketing messages.
 
+## Optional Textbee Android/SIM gateway
+
+PesaGuard can also use Textbee for SMS delivery and two-way customer conversations. Africa's Talking remains the backwards-compatible default. Select Textbee explicitly with `PESAGUARD_SMS_PROVIDER=textbee` after the tenant has a registered Textbee device and the API/webhook secrets are configured.
+
+Textbee adds inbound SMS webhooks and a tenant-scoped support inbox. The receiving Android device must have **Receive SMS** enabled. A tenant can register one or more devices and select a default sending device. Incoming messages are routed by the registered Textbee device ID, not by a sender-supplied tenant identifier.
+
+See [Textbee two-way SMS setup and smoke test](TEXTBEE_TWO_WAY_SMS.md) for Render configuration, webhook signing, device mapping, the communications console, and end-to-end verification.
+
 ## SMS Architecture
 
 ```

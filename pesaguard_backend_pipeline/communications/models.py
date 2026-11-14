@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from sqlalchemy import CheckConstraint, Column, DateTime, ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint
+from sqlalchemy import CheckConstraint, Column, DateTime, ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint, text as sql_text
 from sqlalchemy.orm import declarative_base
 
 try:
@@ -357,3 +357,84 @@ class CommunicationTenantQuota(Base):
     limit_value = Column(Integer, nullable=False)
     window = Column(String(32), nullable=False, default="daily", server_default="daily")
     updated_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, server_default="now()")
+
+
+
+class CommunicationSmsDevice(Base):
+    """Tenant-owned Textbee device/inbox mapping used for safe inbound routing."""
+
+    __tablename__ = "communication_sms_devices"
+    __table_args__ = (
+        UniqueConstraint("provider", "provider_device_id", name="uq_communication_sms_device_provider_id"),
+        CheckConstraint("tenant_id IS NOT NULL AND tenant_id <> ''", name="ck_communication_sms_device_tenant"),
+        Index("ix_communication_sms_device_tenant_enabled", "tenant_id", "enabled"),
+        Index(
+            "uq_communication_sms_device_default_per_tenant",
+            "tenant_id",
+            unique=True,
+            postgresql_where=sql_text("is_default = 1"),
+            sqlite_where=sql_text("is_default = 1"),
+        ),
+        {"extend_existing": True},
+    )
+
+    id = Column(String(64), primary_key=True)
+    tenant_id = Column(String(128), nullable=False)
+    provider = Column(String(32), nullable=False, default="textbee", server_default="textbee")
+    provider_device_id = Column(String(128), nullable=False)
+    inbox_number = Column(String(32), nullable=False)
+    sim_subscription_id = Column(Integer, nullable=True)
+    enabled = Column(Integer, nullable=False, default=1, server_default="1")
+    is_default = Column(Integer, nullable=False, default=0, server_default="0")
+    last_history_sweep_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, server_default="now()")
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, server_default="now()")
+
+
+class CommunicationConversation(Base):
+    """Tenant-scoped two-way SMS conversation and human/automation ownership."""
+
+    __tablename__ = "communication_conversations"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "device_id", "contact_phone", name="uq_communication_conversation_contact"),
+        CheckConstraint("status IN ('open', 'assigned', 'waiting', 'resolved', 'closed')", name="ck_communication_conversation_status"),
+        Index("ix_communication_conversation_tenant_status", "tenant_id", "status", "updated_at"),
+        Index("ix_communication_conversation_assignee", "tenant_id", "assigned_agent_id", "status"),
+        {"extend_existing": True},
+    )
+
+    id = Column(String(64), primary_key=True)
+    tenant_id = Column(String(128), nullable=False)
+    device_id = Column(String(64), ForeignKey("communication_sms_devices.id"), nullable=False)
+    contact_phone = Column(String(32), nullable=False)
+    status = Column(String(24), nullable=False, default="open", server_default="open")
+    automation_enabled = Column(Integer, nullable=False, default=1, server_default="1")
+    assigned_agent_id = Column(String(128), nullable=True)
+    subject = Column(String(255), nullable=True)
+    last_message_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, server_default="now()")
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, server_default="now()")
+
+
+class CommunicationConversationMessage(Base):
+    """Inbound and outbound messages retained as a conversation audit trail."""
+
+    __tablename__ = "communication_conversation_messages"
+    __table_args__ = (
+        UniqueConstraint("provider", "provider_message_id", name="uq_communication_conversation_provider_message"),
+        CheckConstraint("direction IN ('inbound', 'outbound')", name="ck_communication_conversation_message_direction"),
+        Index("ix_communication_conversation_message_tenant_conversation", "tenant_id", "conversation_id", "created_at"),
+        {"extend_existing": True},
+    )
+
+    id = Column(String(64), primary_key=True)
+    tenant_id = Column(String(128), nullable=False)
+    conversation_id = Column(String(64), ForeignKey("communication_conversations.id"), nullable=False)
+    provider = Column(String(32), nullable=False, default="textbee", server_default="textbee")
+    provider_message_id = Column(String(255), nullable=True)
+    direction = Column(String(16), nullable=False)
+    body = Column(Text, nullable=False)
+    status = Column(String(32), nullable=False, default="received", server_default="received")
+    sender_phone = Column(String(32), nullable=True)
+    recipient_phone = Column(String(32), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, server_default="now()")

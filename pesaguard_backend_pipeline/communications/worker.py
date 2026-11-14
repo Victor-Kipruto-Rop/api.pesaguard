@@ -18,12 +18,115 @@ from .core.enums import CommunicationChannel, CommunicationPriority
 from .core.error_categories import ProviderErrorCategory, category_for_exception, is_retryable
 from .core.interfaces import NotificationRequest
 from .core.state_machine import transition
-from .core.exceptions import CommunicationError
+from .core.exceptions import CommunicationError, PermanentCommunicationError
 from .cost import build_cost
 from .incidents import report_incident, sla_breach
-from .models import CommunicationAttempt, CommunicationNotification
+from .models import CommunicationAttempt, CommunicationConversationMessage, CommunicationNotification, CommunicationSmsDevice
 from .outbox import claim_entries, complete_entry, fail_entry
-from .providers.factory import build_africas_talking_provider
+
+
+def _enqueue_policy_sms_event(session: Session, event: dict[str, Any], provider_factory: Callable[[], Any]) -> bool:
+    """Enqueue SMS only when the event policy explicitly selects SMS.
+
+    This is the final guard against accidentally turning high-volume ingestion
+    or successful transaction events into one message per ledger row.
+    """
+    from .application.notification_service import NotificationService
+    from .policy import NotificationPolicyEngine
+
+    tenant_id = str(event.get("tenant_id") or "").strip()
+    event_name = str(event.get("event") or "").strip()
+    if not tenant_id or not event_name:
+        return False
+    context = event.get("context") if isinstance(event.get("context"), dict) else {}
+    recipient = str(event.get("recipient") or "").strip()
+    if not recipient or "@" in recipient:
+        return False
+    # Never trust tenant policy overrides embedded in a Kafka event payload.
+    # The default server-side policy is fail-closed for routine transactions.
+    decision = NotificationPolicyEngine().decide(
+        event_name,
+        tenant_id=tenant_id,
+        context=context,
+    )
+    if CommunicationChannel.SMS not in decision.channels:
+        return False
+
+    event_id = str(event.get("event_id") or event.get("id") or "").strip()
+    if not event_id:
+        return False
+    message = context.get("message")
+    if not isinstance(message, str) or not message.strip():
+        message = str(decision.template or event_name)
+    NotificationService(session, provider_factory()).enqueue(NotificationRequest(
+        tenant_id=tenant_id,
+        recipient=recipient,
+        message=message[:1600],
+        channel=CommunicationChannel.SMS,
+        priority=decision.priority,
+        template_id=decision.template,
+        idempotency_key=event_id,
+        variables={
+            "purpose": "transactional",
+            "event": event_name,
+            "policy_reasons": list(decision.reasons),
+            "policy_fallback_channels": [channel.value for channel in decision.fallback_channels],
+            "fallback_email_recipient": str(event.get("recipient_email") or context.get("recipient_email") or "").strip().lower(),
+            "fallback_email_subject": str(context.get("email_subject") or context.get("subject") or context.get("title") or "PesaGuard transaction alert")[:200],
+            "fallback_email_message": str(context.get("email_message") or context.get("message") or context.get("summary") or message)[:12000],
+        },
+        correlation_id=event.get("correlation_id"),
+        trace_id=event.get("trace_id"),
+    ))
+    return True
+
+
+def _enqueue_policy_email_event(session: Session, event: dict[str, Any]) -> bool:
+    """Queue targeted policy-approved email using the shared durable outbox."""
+    from .application.notification_service import NotificationService
+
+    tenant_id = str(event.get("tenant_id") or "").strip()
+    event_name = str(event.get("event") or "").strip()
+    context = event.get("context") if isinstance(event.get("context"), dict) else {}
+    generic_recipient = str(event.get("recipient") or "").strip()
+    recipient = str(event.get("recipient_email") or context.get("recipient_email") or (generic_recipient if "@" in generic_recipient else "")).strip().lower()
+    if not tenant_id or not event_name or not recipient:
+        return False
+    from .policy import NotificationPolicyEngine
+    decision = NotificationPolicyEngine().decide(event_name, tenant_id=tenant_id, context=context)
+    if CommunicationChannel.EMAIL not in decision.channels:
+        return False
+    event_id = str(event.get("event_id") or event.get("id") or "").strip()
+    if not event_id:
+        return False
+    message = context.get("email_message") or context.get("message") or context.get("summary")
+    if not isinstance(message, str) or not message.strip():
+        message = str(decision.template or event_name).replace(".", " ").capitalize()
+    subject = context.get("email_subject") or context.get("subject") or context.get("title")
+    if not isinstance(subject, str) or not subject.strip():
+        subject = "PesaGuard account notification"
+    provider = build_resend_email_provider()
+    NotificationService(session, provider).enqueue(NotificationRequest(
+        tenant_id=tenant_id,
+        recipient=recipient,
+        message=message[:12000],
+        channel=CommunicationChannel.EMAIL,
+        priority=decision.priority,
+        template_id=decision.template,
+        idempotency_key=f"{event_id}:email:{recipient}"[:255],
+        variables={
+            "purpose": "transactional",
+            "subject": subject[:200],
+            "title": subject[:200],
+            "event": event_name,
+            "policy_reasons": list(decision.reasons),
+            "tags": [{"name": "product", "value": "pesaguard"}, {"name": "event", "value": event_name[:64]}],
+        },
+        correlation_id=event.get("correlation_id"),
+        trace_id=event.get("trace_id"),
+    ))
+    return True
+from .providers.factory import build_sms_provider, build_africas_talking_provider, build_textbee_provider, build_resend_email_provider
 
 logger = logging.getLogger(__name__)
 
@@ -34,11 +137,13 @@ _MAX_ATTEMPTS_DEFAULT = 5
 def process_outbox_once(
     session: Session,
     *,
-    provider_factory: Callable[[], Any] = build_africas_talking_provider,
+    provider_factory: Callable[[], Any] | None = None,
     worker_id: str | None = None,
     limit: int = 50,
     publish_events: bool = True,
 ) -> int:
+    use_configured_provider_factory = provider_factory is None
+    provider_factory = provider_factory or build_sms_provider
     worker_id = worker_id or f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
     entries = claim_entries(session, worker_id=worker_id, limit=limit)
     provider_failures: dict[str, int] = {}
@@ -62,8 +167,40 @@ def process_outbox_once(
             if channel is CommunicationChannel.PUSH:
                 from .providers.factory import build_default_provider_for_channel
                 provider = build_default_provider_for_channel(channel)
+            elif use_configured_provider_factory and channel is CommunicationChannel.EMAIL:
+                from .providers.factory import build_default_provider_for_channel
+                provider = build_default_provider_for_channel(channel)
+            elif use_configured_provider_factory and notification.provider == "textbee":
+                provider = build_textbee_provider()
+            elif use_configured_provider_factory and notification.provider == "africas_talking":
+                # Preserve the provider selected when the notification was queued,
+                # even if the deployment's default provider changes later.
+                provider = build_africas_talking_provider()
             else:
                 provider = provider_factory()
+            variables = dict(notification.metadata_json or {})
+            if notification.provider == "textbee":
+                device_query = session.query(CommunicationSmsDevice).filter_by(
+                    tenant_id=notification.tenant_id, provider="textbee", enabled=1
+                )
+                requested_device_id = variables.get("deviceId")
+                if requested_device_id:
+                    devices = device_query.filter_by(
+                        provider_device_id=str(requested_device_id)
+                    ).limit(2).all()
+                else:
+                    devices = device_query.filter_by(is_default=1).limit(2).all()
+                    if not devices:
+                        devices = device_query.limit(2).all()
+                if len(devices) != 1:
+                    raise PermanentCommunicationError(
+                        "A tenant-owned default Textbee device must be configured, or a mapped device selected",
+                        code="TEXTBEE_DEVICE_NOT_CONFIGURED",
+                    )
+                variables["deviceId"] = devices[0].provider_device_id
+                variables.pop("simSubscriptionId", None)
+                if devices[0].sim_subscription_id is not None:
+                    variables["simSubscriptionId"] = devices[0].sim_subscription_id
             request = NotificationRequest(
                 tenant_id=notification.tenant_id,
                 recipient=notification.recipient,
@@ -73,7 +210,7 @@ def process_outbox_once(
                 idempotency_key=notification.idempotency_key,
                 notification_id=notification.id,
                 template_id=notification.template_id,
-                variables=notification.metadata_json or {},
+                variables=variables,
                 correlation_id=notification.correlation_id,
                 trace_id=notification.trace_id,
             )
@@ -82,6 +219,13 @@ def process_outbox_once(
             notification.provider = result.provider
             notification.provider_message_id = result.provider_message_id
             notification.status = transition(notification.status, result.status)
+            if result.provider == "textbee":
+                conversation_message = session.query(CommunicationConversationMessage).filter_by(
+                    provider="textbee",
+                    provider_message_id=f"notification:{notification.id}",
+                ).one_or_none()
+                if conversation_message is not None:
+                    conversation_message.status = result.status
             if notification.submitted_at is None and notification.status in {"accepted", "submitted", "sent"}:
                 notification.submitted_at = datetime.now(timezone.utc)
             attempt.status = result.status
@@ -120,7 +264,8 @@ def _handle_send_failure(
     category = category_for_exception(exc)
     latency_ms = int((datetime.now(timezone.utc) - started_at).total_seconds() * 1000)
     max_attempts = entry.max_attempts or _MAX_ATTEMPTS_DEFAULT
-    will_retry = bool(exc.retryable and is_retryable(category) and entry.attempt_count < max_attempts)
+    attempt_limit = min(max_attempts, 2) if exc.code == "PROVIDER_RATE_LIMITED" else max_attempts
+    will_retry = bool(exc.retryable and is_retryable(category) and entry.attempt_count < attempt_limit)
     attempt.status = "retrying" if will_retry else "dead_letter"
     attempt.error_code = exc.code
     attempt.error_category = category.value
@@ -140,6 +285,39 @@ def _handle_send_failure(
     )
     if notification.failed_at is None and not will_retry:
         notification.failed_at = datetime.now(timezone.utc)
+
+    # Only activate configured fallback channels after the primary send is
+    # terminal. Stable idempotency prevents duplicate fallback emails if the
+    # worker replays the same failed outbox entry.
+    fallback_channels = set((notification.metadata_json or {}).get("policy_fallback_channels") or [])
+    fallback_email = str((notification.metadata_json or {}).get("fallback_email_recipient") or "").strip().lower()
+    if (
+        not will_retry
+        and notification.channel == CommunicationChannel.SMS.value
+        and "email" in fallback_channels
+        and fallback_email
+    ):
+        try:
+            from .application.notification_service import NotificationService
+            variables = dict(notification.metadata_json or {})
+            subject = str(variables.get("fallback_email_subject") or "PesaGuard transaction alert")[:200]
+            message = str(variables.get("fallback_email_message") or notification.message)[:12000]
+            NotificationService(session, build_resend_email_provider()).enqueue(NotificationRequest(
+                tenant_id=notification.tenant_id,
+                recipient=fallback_email,
+                message=message,
+                channel=CommunicationChannel.EMAIL,
+                priority=CommunicationPriority(notification.priority),
+                template_id=notification.template_id,
+                idempotency_key=f"{notification.id}:fallback:email"[:255],
+                variables={"purpose": "transactional", "subject": subject, "title": subject,
+                           "fallback_for_notification": notification.id},
+                correlation_id=notification.correlation_id,
+                trace_id=notification.trace_id,
+            ))
+        except Exception:
+            logger.exception("Configured Resend fallback email could not be queued for notification=%s", notification.id)
+
     if publish_events:
         _publish_transition(notification, provider_name, notification.provider_message_id)
     if failure_count >= _PROVIDER_FAILURE_THRESHOLD:
@@ -199,7 +377,8 @@ def _publish_transition(notification: CommunicationNotification, provider: str, 
         logger.debug("status event publication skipped", exc_info=True)
 
 
-def consume_notification_events(session_factory: Callable[[], Session], *, provider_factory: Callable[[], Any] = build_africas_talking_provider) -> None:
+def consume_notification_events(session_factory: Callable[[], Session], *, provider_factory: Callable[[], Any] | None = None) -> None:
+    provider_factory = provider_factory or build_sms_provider
     """Consume notification Kafka events when kafka-python-ng is installed."""
     from kafka import KafkaConsumer
 
@@ -218,9 +397,7 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
                 from .application.notification_service import NotificationService
                 event_name = str(event.get("event") or "")
                 push_event_types = {
-                    "transaction.received": "transaction_received",
-                    "transaction.pending": "transaction_received",
-                    "transaction.failed": "transaction_received",
+                    "transaction.failed": "transaction_failed",
                     "transaction.mismatch": "reconciliation_exception",
                     "reconciliation.exception_created": "reconciliation_exception",
                     "reconciliation.completed": "reconciliation_completed",
@@ -239,7 +416,7 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
                     from .core.enums import CommunicationChannel
                     from .providers.factory import build_default_provider_for_channel
                     title_body = {
-                        "transaction_received": ("M-Pesa activity received", "A new M-Pesa transaction callback was received. Open PesaGuard to review."),
+                        "transaction_failed": ("Transaction failed", "A transaction failed and requires review. Open PesaGuard for details."),
                         "reconciliation_exception": ("Reconciliation needs attention", "A reconciliation exception requires review. Open PesaGuard to investigate."),
                         "reconciliation_completed": ("Reconciliation completed", "A reconciliation run has completed. Open PesaGuard to review the results."),
                         "report_ready": ("Report is ready", "A requested report is ready to view in PesaGuard."),
@@ -257,15 +434,15 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
                         correlation_id=event.get("correlation_id"),
                         trace_id=event.get("trace_id"),
                     ))
-                elif event.get("delivery_channel") != "push":
-                    NotificationService(session, provider_factory()).enqueue(NotificationRequest(
-                        tenant_id=event["tenant_id"],
-                        recipient=event["recipient"],
-                        message=str(event.get("context", {}).get("message", event_name)),
-                        idempotency_key=event_id,
-                        correlation_id=event.get("correlation_id"),
-                        trace_id=event.get("trace_id"),
-                    ))
+                else:
+                    delivery_channel = event.get("delivery_channel")
+                    if delivery_channel in {None, "", "sms", "textbee", "africas_talking", "multi", "all"}:
+                        # Event policy is authoritative: routine transaction.received,
+                        # transaction.pending and ordinary transaction.completed events
+                        # do not create individual SMS messages.
+                        _enqueue_policy_sms_event(session, {**event, "event_id": event_id}, provider_factory)
+                    if delivery_channel in {None, "", "email", "multi", "all"}:
+                        _enqueue_policy_email_event(session, {**event, "event_id": event_id})
             session.commit()
             consumer.commit()
         except Exception:
@@ -275,12 +452,14 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
             session.close()
 
 
-def run_worker(session_factory: Callable[[], Session], *, provider_factory: Callable[[], Any] = build_africas_talking_provider) -> None:
+def run_worker(session_factory: Callable[[], Session], *, provider_factory: Callable[[], Any] | None = None) -> None:
     """Run the durable outbox loop; Kafka ingestion is enabled separately by configuration."""
     from .governor import RateGovernor, default_provider_rate_per_minute
 
     worker_id = f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
     interval = max(1, int(os.getenv("PESAGUARD_OUTBOX_POLL_SECONDS", "5")))
+    history_check_interval = max(60, int(os.getenv("PESAGUARD_TEXTBEE_HISTORY_CHECK_SECONDS", "3600")))
+    last_history_check = 0.0
     governor = RateGovernor(provider_rates={"africas_talking": default_provider_rate_per_minute()})
     while True:
         session = session_factory()
@@ -290,6 +469,16 @@ def run_worker(session_factory: Callable[[], Session], *, provider_factory: Call
                 wait = governor.wait_seconds("africas_talking")
                 if wait > 0:
                     time.sleep(min(wait, interval))
+            if time.monotonic() - last_history_check >= history_check_interval:
+                try:
+                    from .textbee_polling import sweep_textbee_message_history
+
+                    recovered = sweep_textbee_message_history(session)
+                    if recovered:
+                        logger.info("Recovered %s inbound Textbee SMS messages from history", recovered)
+                except Exception:
+                    logger.exception("Textbee message history recovery sweep failed")
+                last_history_check = time.monotonic()
         finally:
             session.close()
         time.sleep(interval)

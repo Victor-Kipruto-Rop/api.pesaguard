@@ -10,6 +10,7 @@ from ..core.interfaces import CommunicationProvider, NotificationRequest, Provid
 from .factory import build_default_provider_for_channel
 from .router import ProviderRouter
 from .smtp import SmtpEmailProvider
+from .resend import ResendEmailProvider
 
 
 class _BaseCloudEmailProvider(SmtpEmailProvider):
@@ -57,6 +58,7 @@ class EmailProviderRegistry:
 
     def __init__(self):
         self._providers: dict[str, type[CommunicationProvider]] = {
+            "resend": ResendEmailProvider,
             "smtp_email": SmtpEmailProvider,
             "smtp": SmtpEmailProvider,
             "email_smtp": SmtpEmailProvider,
@@ -71,7 +73,9 @@ class EmailProviderRegistry:
             "email_mock": MockEmailProvider,
         }
         self._aliases: dict[str, str] = {
-            "email": "smtp_email",
+            "email": "resend",
+            "resend_email": "resend",
+            "smtp": "smtp_email",
             "smtp_email_provider": "smtp_email",
             "smtp_provider": "smtp_email",
             "mail_provider": "smtp_email",
@@ -152,8 +156,8 @@ class EmailProviderConfig:
     directly in a way that is discoverable for operators and tests.
     """
 
-    provider: str = "smtp_email"
-    from_email: str = "no-reply@pesaguard.co.ke"
+    provider: str = "resend"
+    from_email: str = ""
     gateway_client: Any | None = None
 
 
@@ -167,14 +171,20 @@ class EmailProviderFactory:
 
     def create(self) -> CommunicationProvider:
         provider_name = self.registry._normalize(self.config.provider)
-        if provider_name not in self.registry.names():
+        resolved_name = self.registry._aliases.get(provider_name, provider_name)
+        if resolved_name not in self.registry.names():
             raise ValueError(f"unsupported explicit email provider: {self.config.provider}")
         provider_cls = self.registry.get(provider_name)
-        if provider_name in {"smtp_email", "smtp", "email_smtp", "ses_email", "ses", "sendgrid_email", "sendgrid", "mailgun_email", "mailgun"}:
+        if resolved_name == "resend":
+            return provider_cls(
+                api_key=self.config.gateway_client.get("api_key") if isinstance(self.config.gateway_client, dict) else None,
+                from_email=self.config.from_email or None,
+            )
+        if resolved_name in {"smtp_email", "ses_email", "sendgrid_email", "mailgun_email"}:
             if self.gateway_client is None:
                 raise RuntimeError("email provider requires an injected gateway client")
             return provider_cls(self.gateway_client, from_email=self.config.from_email)
-        if provider_name in {"mock_email", "mock", "email_mock"}:
+        if resolved_name == "mock_email":
             return provider_cls(self.gateway_client, from_email=self.config.from_email)
         raise ValueError(f"unsupported explicit email provider: {self.config.provider}")
 
@@ -319,7 +329,7 @@ class EmailProviderHealth:
 
     def snapshot(self) -> dict[str, Any]:
         return {
-            "provider": "smtp_email",
+            "provider": "resend",
             "health_score": self.score,
             "status": "healthy" if self.score >= 90 else "degraded",
             "samples": self.samples,

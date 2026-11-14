@@ -52,6 +52,7 @@ class PolicyDecision:
 # Default thresholds are tenant-overridable via tenant configuration.
 _DEFAULTS: dict[str, Any] = {
     "high_value_threshold": 100_000.0,
+    "notify_routine_transactions": False,
     "very_high_value_threshold": 500_000.0,
     "currency": "KES",
     "reconciliation_analyst_max": 1_000.0,
@@ -185,7 +186,7 @@ class NotificationPolicyEngine:
         return self._apply_quiet_hours(decision, config, customer_preference)
 
     def _apply_quiet_hours(self, decision: PolicyDecision, config: Mapping[str, Any], customer_preference) -> PolicyDecision:
-        if decision.delay_until is not None:
+        if decision.delay_until is not None or not decision.channels:
             return decision
         override_allowed = bool(config.get("critical_override_quiet_hours")) and decision.priority == CommunicationPriority.CRITICAL
         if override_allowed:
@@ -219,6 +220,20 @@ class NotificationPolicyEngine:
 
     # -- individual event policies -------------------------------------------
 
+    def _decide_transaction_received(self, tenant_id: str, context: Mapping[str, Any], config: Mapping[str, Any]) -> PolicyDecision:
+        return PolicyDecision(
+            channels=(),
+            priority=CommunicationPriority.LOW,
+            reasons=("transaction_ingestion_recorded_without_notification",),
+        )
+
+    def _decide_transaction_pending(self, tenant_id: str, context: Mapping[str, Any], config: Mapping[str, Any]) -> PolicyDecision:
+        return PolicyDecision(
+            channels=(),
+            priority=CommunicationPriority.LOW,
+            reasons=("routine_pending_state_recorded_without_notification",),
+        )
+
     def _decide_transaction_completed(self, tenant_id: str, context: Mapping[str, Any], config: Mapping[str, Any]) -> PolicyDecision:
         amount = _amount(context)
         if amount is not None and amount >= float(config["very_high_value_threshold"]):
@@ -231,15 +246,25 @@ class NotificationPolicyEngine:
             )
         if amount is not None and amount >= float(config["high_value_threshold"]):
             return PolicyDecision(
-                channels=(CommunicationChannel.SMS, CommunicationChannel.EMAIL, CommunicationChannel.VOICE),
+                channels=(CommunicationChannel.SMS, CommunicationChannel.EMAIL),
                 priority=CommunicationPriority.HIGH,
                 template="transaction.high_value_receipt",
                 reasons=("high_value_transaction",),
             )
+        if bool(config.get("notify_routine_transactions", False)):
+            return PolicyDecision(
+                channels=(CommunicationChannel.SMS,),
+                priority=CommunicationPriority.NORMAL,
+                template="transaction.receipt",
+                reasons=("tenant_opted_in_to_routine_transaction_sms",),
+            )
+        # Successful low-risk transactions are recorded in the ledger and
+        # dashboard, not broadcast as one SMS per transaction. This is the
+        # safe default for high-volume SACCOs and merchants.
         return PolicyDecision(
-            channels=(CommunicationChannel.SMS,),
-            priority=CommunicationPriority.NORMAL,
-            template="transaction.receipt",
+            channels=(),
+            priority=CommunicationPriority.LOW,
+            reasons=("routine_transaction_recorded_without_notification",),
         )
 
     def _decide_transaction_failed(self, tenant_id: str, context: Mapping[str, Any], config: Mapping[str, Any]) -> PolicyDecision:
@@ -258,6 +283,15 @@ class NotificationPolicyEngine:
             template="transaction.reversal_notice",
             fallback_channels=(CommunicationChannel.EMAIL,),
             reasons=("transaction_reversal_notice",),
+        )
+
+    def _decide_transaction_refunded(self, tenant_id: str, context: Mapping[str, Any], config: Mapping[str, Any]) -> PolicyDecision:
+        return PolicyDecision(
+            channels=(CommunicationChannel.SMS,),
+            priority=CommunicationPriority.HIGH,
+            template="transaction.refund_notice",
+            fallback_channels=(CommunicationChannel.EMAIL,),
+            reasons=("transaction_refund_notice",),
         )
 
     def _decide_transaction_suspicious(self, tenant_id: str, context: Mapping[str, Any], config: Mapping[str, Any]) -> PolicyDecision:
@@ -301,7 +335,7 @@ class NotificationPolicyEngine:
 
     def _decide_security_mfa_required(self, tenant_id: str, context: Mapping[str, Any], config: Mapping[str, Any]) -> PolicyDecision:
         return PolicyDecision(
-            channels=(CommunicationChannel.SMS,),
+            channels=(CommunicationChannel.SMS, CommunicationChannel.EMAIL),
             priority=CommunicationPriority.CRITICAL,
             template="security.otp",
             reasons=("security_authentication_immediate",),
