@@ -442,8 +442,40 @@ def create_dashboard_search_notifications_blueprint(session_factory, require_aut
             base = session.query(UserNotification).filter_by(tenant_id=tenant_id, user_id=user_id)
             unread_count = base.filter(UserNotification.read_at.is_(None)).count()
             rows = base.order_by(UserNotification.created_at.desc(), UserNotification.id.desc()).offset(offset).limit(limit).all()
-            return jsonify({
-                "items": [{
+            delivery_refs = {}
+            for row in rows:
+                channels = (row.metadata_json or {}).get("deliveries", {})
+                for channel in ("email", "sms"):
+                    notification_id = channels.get(channel, {}).get("notification_id") if isinstance(channels.get(channel), dict) else None
+                    if notification_id:
+                        delivery_refs.setdefault(channel, set()).add(notification_id)
+            delivery_records = {}
+            if any(delivery_refs.values()):
+                from pesaguard_backend_pipeline.communications.models import CommunicationNotification
+                ids = set().union(*delivery_refs.values())
+                delivery_records = {
+                    value.id: value for value in session.query(CommunicationNotification).filter(
+                        CommunicationNotification.tenant_id == tenant_id, CommunicationNotification.id.in_(ids)
+                    ).all()
+                }
+            response_items = []
+            for row in rows:
+                saved = (row.metadata_json or {}).get("deliveries", {})
+                channel_states = {}
+                for channel in ("email", "sms"):
+                    state = dict(saved.get(channel) or {"status": "not_eligible"})
+                    delivery = delivery_records.get(state.get("notification_id"))
+                    if delivery is not None:
+                        state.update({
+                            "status": delivery.status,
+                            "provider": delivery.provider,
+                            "submitted_at": delivery.submitted_at.isoformat() if delivery.submitted_at else None,
+                            "delivered_at": delivery.delivered_at.isoformat() if delivery.delivered_at else None,
+                            "failed_at": delivery.failed_at.isoformat() if delivery.failed_at else None,
+                            "failure_code": delivery.failure_code,
+                        })
+                    channel_states[channel] = state
+                response_items.append({
                     "id": row.id,
                     "category": row.category,
                     "title": row.title,
@@ -453,7 +485,13 @@ def create_dashboard_search_notifications_blueprint(session_factory, require_aut
                     "action_url": row.action_url,
                     "read_at": row.read_at.isoformat() if row.read_at else None,
                     "created_at": row.created_at.isoformat() if row.created_at else None,
-                } for row in rows],
+                    "deliveries": {
+                        "in_app": {"status": "read" if row.read_at else "unread"},
+                        **channel_states,
+                    },
+                })
+            return jsonify({
+                "items": response_items,
                 "unread_count": unread_count,
                 "limit": limit,
                 "offset": offset,
