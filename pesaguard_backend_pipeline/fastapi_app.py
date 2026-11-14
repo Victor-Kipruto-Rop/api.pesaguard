@@ -12,7 +12,7 @@ try:
 except ImportError as exc:  # pragma: no cover - exercised in dependency installation
     raise RuntimeError("FastAPI control plane requires fastapi, uvicorn, and a2wsgi dependencies") from exc
 
-from .api.dashboard_app import create_app as create_dashboard_app
+from .api import dashboard_app as _dashboard_module
 from .health import build_health_payload, sanitize_health_payload
 try:
     # Shared top-level module used by legacy Flask entry points in Docker.
@@ -162,4 +162,16 @@ app.mount(
 )
 
 # The dashboard Flask application owns the remaining dashboard API routes.
-app.mount("/", WSGIMiddleware(create_dashboard_app()))
+# Register the dashboard search and user notification APIs on the same authenticated
+# Flask application that owns the existing tenant dashboard endpoints.
+from .dashboard_search_notifications import create_dashboard_search_notifications_blueprint  # noqa: E402
+
+_dashboard_flask_app = _dashboard_module.create_app()
+_dashboard_flask_app.register_blueprint(
+    create_dashboard_search_notifications_blueprint(
+        session_factory=_dashboard_module.SessionLocal,
+        require_auth_fn=_dashboard_module.require_auth,
+        current_user_fn=_dashboard_module.get_current_user,
+    )
+)
+app.mount("/", WSGIMiddleware(_dashboard_flask_app))
