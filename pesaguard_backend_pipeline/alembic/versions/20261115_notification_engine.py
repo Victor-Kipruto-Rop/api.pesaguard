@@ -13,7 +13,7 @@ def upgrade() -> None:
         sa.Column("timezone", sa.String(64), nullable=False, server_default="Africa/Nairobi"),
         sa.Column("high_value_threshold", sa.Numeric(20,4), nullable=False, server_default="100000.00"),
         sa.Column("currency", sa.String(3), nullable=False, server_default="KES"),
-        sa.Column("channels_enabled", sa.JSON(), nullable=False, server_default=sa.text("""'{"in_app":true,"email":true,"sms":true}'""")),
+        sa.Column("channels_enabled", sa.JSON(), nullable=False, server_default=sa.text("""'{"in_app":true,"email":true,"sms":true,"webhook":false}'""")),
         sa.Column("email_hourly_limit", sa.Integer(), nullable=False, server_default="12"),
         sa.Column("sms_hourly_limit", sa.Integer(), nullable=False, server_default="30"),
         sa.Column("webhook_hourly_limit", sa.Integer(), nullable=False, server_default="120"),
@@ -23,7 +23,7 @@ def upgrade() -> None:
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
         sa.UniqueConstraint("tenant_id", name="uq_tenant_notification_settings_tenant"),
         sa.CheckConstraint("digest_frequency IN ('realtime','hourly','daily','weekly')", name="ck_notification_digest_frequency"),
-        sa.CheckConstraint("email_hourly_limit >= 0 AND sms_hourly_limit >= 0", name="ck_notification_channel_limits"),
+        sa.CheckConstraint("email_hourly_limit >= 0 AND sms_hourly_limit >= 0 AND webhook_hourly_limit >= 0", name="ck_notification_channel_limits"),
         sa.CheckConstraint("high_value_threshold >= 0", name="ck_notification_threshold_nonnegative"))
     op.create_table("notification_digests",
         sa.Column("id", sa.String(64), primary_key=True), sa.Column("tenant_id", sa.String(128), nullable=False),
