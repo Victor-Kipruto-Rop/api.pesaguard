@@ -4,7 +4,7 @@ from alembic import op
 import sqlalchemy as sa
 
 revision = "20261114_user_notification_inbox"
-down_revision = "20261106_status_ops_audit"
+down_revision = "20261113_textbee_two_way_sms"
 branch_labels = None
 depends_on = None
 
