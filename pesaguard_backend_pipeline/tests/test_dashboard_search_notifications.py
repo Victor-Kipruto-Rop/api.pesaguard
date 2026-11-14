@@ -106,3 +106,12 @@ def test_notification_inbox_is_per_user_and_read_state_is_durable(inbox_client):
     with SessionLocal() as session:
         item = session.query(UserNotification).filter_by(id="notice-a").one()
         assert item.read_at is not None
+
+
+def test_identity_endpoint_exposes_verified_permission_context(inbox_client):
+    client, _, _ = inbox_client
+    response = client.get("/api/v1/iam/identity")
+    assert response.status_code == 200
+    subject = response.get_json()["data"]["subject"]
+    assert subject["id"] == "user-a"
+    assert subject["permissions"] == ["read:discrepancies"]
