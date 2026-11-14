@@ -559,4 +559,67 @@ def create_dashboard_search_notifications_blueprint(session_factory, require_aut
         finally:
             session.close()
 
+
+    @bp.get("/notification-settings")
+    @require_auth_fn()
+    def get_notification_settings():
+        user, tenant_id, user_id = _user_context()
+        if not tenant_id or not user_id:
+            return jsonify({"error": "tenant_context_required"}), 403
+        if not _allowed(user, ("manage:settings", "manage:notifications", "read:settings")):
+            return jsonify({"error": "permission_denied"}), 403
+        from pesaguard_backend_pipeline.communications.notification_engine import get_or_create_settings
+        session = session_factory()
+        try:
+            settings = get_or_create_settings(session, tenant_id)
+            session.commit()
+            return jsonify({"data": {
+                "digest_frequency": settings.digest_frequency, "timezone": settings.timezone,
+                "high_value_threshold": str(settings.high_value_threshold), "currency": settings.currency,
+                "channels_enabled": settings.channels_enabled, "email_hourly_limit": settings.email_hourly_limit,
+                "sms_hourly_limit": settings.sms_hourly_limit, "quiet_hours_start": settings.quiet_hours_start,
+                "quiet_hours_end": settings.quiet_hours_end, "enabled": bool(settings.enabled),
+            }})
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    @bp.patch("/notification-settings")
+    @require_auth_fn()
+    def update_notification_settings():
+        user, tenant_id, user_id = _user_context()
+        if not tenant_id or not user_id:
+            return jsonify({"error": "tenant_context_required"}), 403
+        if not _allowed(user, ("manage:settings", "manage:notifications")):
+            return jsonify({"error": "permission_denied"}), 403
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return jsonify({"error": "invalid_payload"}), 400
+        from pesaguard_backend_pipeline.communications.notification_engine import get_or_create_settings, validate_settings_patch
+        try:
+            patch = validate_settings_patch(payload)
+        except (ValueError, TypeError, KeyError) as exc:
+            return jsonify({"error": "invalid_notification_settings", "message": str(exc)}), 400
+        session = session_factory()
+        try:
+            settings = get_or_create_settings(session, tenant_id)
+            for key, value in patch.items():
+                setattr(settings, key, int(value) if key == "enabled" else value)
+            settings.updated_at = datetime.now(timezone.utc)
+            session.commit()
+            return jsonify({"data": {
+                "digest_frequency": settings.digest_frequency, "timezone": settings.timezone,
+                "high_value_threshold": str(settings.high_value_threshold), "currency": settings.currency,
+                "channels_enabled": settings.channels_enabled, "email_hourly_limit": settings.email_hourly_limit,
+                "sms_hourly_limit": settings.sms_hourly_limit, "quiet_hours_start": settings.quiet_hours_start,
+                "quiet_hours_end": settings.quiet_hours_end, "enabled": bool(settings.enabled),
+            }})
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
     return bp
