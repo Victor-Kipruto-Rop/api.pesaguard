@@ -4,6 +4,7 @@ from decimal import Decimal
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from pesaguard_backend_pipeline.communications.models import CommunicationNotification, CommunicationOutboxEntry
+from pesaguard_backend_pipeline.communications.core.enums import CommunicationChannel
 from pesaguard_backend_pipeline.communications.notification_engine import (
     NotificationDigest, NotificationDigestItem, NotificationEventDeadLetter, TenantNotificationSettings, RedisTenantRateLimiter,
     build_digest_message, get_or_create_settings, record_digest_event, validate_settings_patch,
