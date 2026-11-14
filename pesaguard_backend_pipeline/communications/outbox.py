@@ -104,6 +104,16 @@ def fail_entry(
     notification.status = transition(notification.status, notification_status)
     notification.failure_reason = entry.last_error
     notification.updated_at = utc_now()
+    digest_id = (notification.metadata_json or {}).get("digest_id")
+    if digest_id and entry.status == "dead_letter":
+        from .notification_engine import NotificationDigest
+        digest = session.query(NotificationDigest).filter_by(
+            id=str(digest_id), tenant_id=notification.tenant_id, notification_id=notification.id,
+        ).one_or_none()
+        if digest is not None:
+            digest.status = "failed"
+            digest.failure_reason = entry.last_error[:1000]
+            digest.updated_at = utc_now()
 
 
 def replay_dead_letter(session: Session, entry_id: str) -> CommunicationOutboxEntry:
@@ -120,6 +130,16 @@ def replay_dead_letter(session: Session, entry_id: str) -> CommunicationOutboxEn
         notification.status = transition(notification.status, "retrying")
     notification.failure_reason = None
     notification.updated_at = utc_now()
+    digest_id = (notification.metadata_json or {}).get("digest_id")
+    if digest_id:
+        from .notification_engine import NotificationDigest
+        digest = session.query(NotificationDigest).filter_by(
+            id=str(digest_id), tenant_id=notification.tenant_id, notification_id=notification.id,
+        ).one_or_none()
+        if digest is not None:
+            digest.status = "queued"
+            digest.failure_reason = None
+            digest.updated_at = utc_now()
     session.flush()
     return entry
 
