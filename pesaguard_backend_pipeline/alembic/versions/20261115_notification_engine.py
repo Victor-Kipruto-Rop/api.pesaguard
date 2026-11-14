@@ -16,6 +16,7 @@ def upgrade() -> None:
         sa.Column("channels_enabled", sa.JSON(), nullable=False, server_default=sa.text("""'{"in_app":true,"email":true,"sms":true}'""")),
         sa.Column("email_hourly_limit", sa.Integer(), nullable=False, server_default="12"),
         sa.Column("sms_hourly_limit", sa.Integer(), nullable=False, server_default="30"),
+        sa.Column("webhook_hourly_limit", sa.Integer(), nullable=False, server_default="120"),
         sa.Column("quiet_hours_start", sa.String(5)), sa.Column("quiet_hours_end", sa.String(5)),
         sa.Column("enabled", sa.Integer(), nullable=False, server_default="1"),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
