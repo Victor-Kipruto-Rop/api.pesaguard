@@ -8,6 +8,7 @@ from sqlalchemy.orm import sessionmaker
 
 from auth_rbac import AuthRBAC
 from models import Base, Discrepancy
+from workflow_models import TenantWorkflowRecord
 from dashboard_search_notifications import (
     UserNotification,
     create_dashboard_search_notifications_blueprint,
@@ -110,6 +111,29 @@ def test_notification_inbox_is_per_user_and_read_state_is_durable(inbox_client):
         item = session.query(UserNotification).filter_by(id="notice-a").one()
         assert item.read_at is not None
 
+
+
+def test_workflow_lifecycle_emits_a_user_notification(inbox_client):
+    client, SessionLocal, _ = inbox_client
+    with SessionLocal() as session:
+        session.add(TenantWorkflowRecord(
+            id="wf-reconcile-a",
+            tenant_id="tenant-a",
+            domain="reconciliation_run",
+            status="completed",
+            title="Daily M-Pesa reconciliation",
+            payload={},
+            created_by="user-a",
+            updated_by="user-a",
+            version=1,
+        ))
+        session.commit()
+
+    response = client.get("/api/v1/notifications")
+    assert response.status_code == 200
+    item = response.get_json()["items"][0]
+    assert item["title"] == "Reconciliation Run created"
+    assert item["action_url"] == "/reconciliation-runs?record=wf-reconcile-a"
 
 def test_identity_endpoint_exposes_verified_permission_context(inbox_client):
     client, _, _ = inbox_client
