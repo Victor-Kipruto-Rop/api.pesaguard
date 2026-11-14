@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any
 from zoneinfo import ZoneInfo
-from sqlalchemy import CheckConstraint, Column, DateTime, ForeignKey, Index, Integer, JSON, Numeric, String, Text, UniqueConstraint, text
+from sqlalchemy import CheckConstraint, Column, DateTime, ForeignKey, Index, Integer, JSON, Numeric, String, Text, UniqueConstraint, func, text
 from sqlalchemy.orm import Session
 from pesaguard_backend_pipeline.models import Base
 
@@ -30,7 +30,7 @@ class TenantNotificationSettings(Base):
     quiet_hours_end = Column(String(5), nullable=True)
     enabled = Column(Integer, nullable=False, default=1, server_default="1")
     updated_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, server_default="now()")
-    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, server_default="now()")
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, server_default=func.now())
 
 class NotificationDigest(Base):
     __tablename__ = "notification_digests"
@@ -89,7 +89,7 @@ class NotificationEventDeadLetter(Base):
     error_code = Column(String(64), nullable=False)
     error_detail = Column(Text, nullable=False)
     payload = Column(JSON, nullable=False, default=dict, server_default="{}")
-    status = Column(String(16), nullable=False, default="open", server_default="open")
+    status = Column(String(16), nullable=False, default="open", server_default=text("'open'"))
     created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, server_default="now()")
     resolved_at = Column(DateTime(timezone=True), nullable=True)
 
