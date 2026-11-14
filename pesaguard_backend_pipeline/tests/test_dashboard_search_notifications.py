@@ -170,7 +170,7 @@ def test_workflow_notification_queues_email_and_policy_approved_textbee_sms(inbo
         session.commit()
 
     with SessionLocal() as session:
-        inbox_item = session.query(UserNotification).filter_by(id=session.query(UserNotification.id).scalar_subquery()).first()
+        inbox_item = session.query(UserNotification).filter_by(tenant_id="tenant-a", user_id="user-a").one()
         deliveries = session.query(CommunicationNotification).filter_by(tenant_id="tenant-a").all()
         assert inbox_item is not None
         assert {item.channel for item in deliveries} == {"email", "sms"}
