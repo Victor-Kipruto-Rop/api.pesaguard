@@ -160,7 +160,8 @@ def queue_due_digests(session: Session, *, provider_factory, now=None, limit=100
             notification = NotificationService(session, provider_factory()).enqueue(NotificationRequest(tenant_id=digest.tenant_id, recipient=digest.recipient, message=message, channel=CommunicationChannel.EMAIL, priority=CommunicationPriority.BULK, template_id="transaction.digest", idempotency_key="digest:" + digest.id + ":email", variables={"purpose": "transactional", "subject": subject, "digest_id": digest.id}, correlation_id=digest.id))
             digest.notification_id, digest.status, digest.queued_at = notification.id, "queued", now; digest.updated_at = now; queued += 1
         except Exception as exc:
-            digest.status, digest.failure_reason = "failed", type(exc).__name__; digest.updated_at = now
+            # Provider/configuration failures leave the closed digest retryable.
+            digest.status, digest.failure_reason = "ready", type(exc).__name__; digest.updated_at = now
     session.flush()
     return queued
 
