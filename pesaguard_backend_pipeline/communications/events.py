@@ -115,7 +115,7 @@ def publish_notification_event(payload: Mapping[str, Any], topic: str = NOTIFICA
         future = producer.send(
             topic,
             key=event_id.encode("utf-8"),
-            value={**dict(payload), "delivery_channel": "push"},
+            value={**dict(payload), "recipient_user_id": recipient, "delivery_channel": "multi"},
             headers=[("tenant_id", tenant_id.encode("utf-8"))],
         )
         # Do not report success until the broker acknowledges the durable write.
