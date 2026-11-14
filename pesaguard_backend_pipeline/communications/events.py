@@ -112,12 +112,14 @@ def publish_notification_event(payload: Mapping[str, Any], topic: str = NOTIFICA
         from ..producer import _producer_manager
 
         producer = _producer_manager.get_producer()
-        producer.send(
+        future = producer.send(
             topic,
             key=event_id.encode("utf-8"),
             value={**dict(payload), "delivery_channel": "push"},
             headers=[("tenant_id", tenant_id.encode("utf-8"))],
         )
+        # Do not report success until the broker acknowledges the durable write.
+        future.get(timeout=10)
         return True
     except Exception:
         logging.getLogger("pesaguard.communications").exception(
