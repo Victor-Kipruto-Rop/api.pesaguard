@@ -223,6 +223,23 @@ class NotificationPolicyEngine:
 
     # -- individual event policies -------------------------------------------
 
+    def _decide_transaction_received(self, tenant_id: str, context: Mapping[str, Any], config: Mapping[str, Any]) -> PolicyDecision:
+        """Routine provider-reported transactions are digested; high-value ones alert immediately."""
+        amount = _amount(context)
+        if amount is not None and amount >= Decimal(str(config["high_value_threshold"])):
+            return PolicyDecision(
+                channels=(CommunicationChannel.SMS, CommunicationChannel.EMAIL),
+                priority=CommunicationPriority.HIGH,
+                template="transaction.high_value_provider_reported",
+                fallback_channels=(CommunicationChannel.EMAIL,),
+                reasons=("high_value_provider_reported_transaction",),
+            )
+        return PolicyDecision(
+            channels=(),
+            priority=CommunicationPriority.LOW,
+            reasons=("routine_transaction_digest_only",),
+        )
+
     def _decide_transaction_completed(self, tenant_id: str, context: Mapping[str, Any], config: Mapping[str, Any]) -> PolicyDecision:
         amount = _amount(context)
         if amount is not None and amount >= Decimal(str(config["very_high_value_threshold"])):
