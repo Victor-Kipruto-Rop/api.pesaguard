@@ -124,3 +124,31 @@ def test_critical_notifications_bypass_tenant_hourly_quota():
     result = limiter.acquire(tenant_id="tenant-a", channel="email", limit=0, priority="critical")
     assert result["allowed"] is True
     assert result["reason"] == "critical_priority_override"
+
+
+def test_closed_digest_is_enqueued_once_to_communications_outbox():
+    from pesaguard_backend_pipeline.communications.notification_engine import queue_due_digests
+    from pesaguard_backend_pipeline.communications.models import CommunicationOutboxEntry, CommunicationNotification
+    from pesaguard_backend_pipeline.communications.core.enums import CommunicationChannel
+    db = db_session()
+    get_or_create_settings(db, "tenant-a").digest_frequency = "hourly"
+    occurred = datetime(2026, 11, 14, 10, 20, tzinfo=timezone.utc)
+    digest = record_digest_event(db, tenant_id="tenant-a", recipient="verified@example.test", event_id="evt-queue-1", event_type="transaction.completed", amount="250.00", currency="KES", outcome="success", occurred_at=occurred)
+    db.flush()
+
+    class FakeEmailProvider:
+        name = "test-email"
+        supported_channels = frozenset({CommunicationChannel.EMAIL})
+        def validate_recipient(self, channel, recipient):
+            assert channel is CommunicationChannel.EMAIL
+            return recipient
+        def send(self, request):
+            raise AssertionError("enqueue must not send synchronously")
+
+    now = datetime(2026, 11, 14, 12, 0, tzinfo=timezone.utc)
+    queued = queue_due_digests(db, provider_factory=FakeEmailProvider, now=now, limit=10)
+    db.commit()
+    assert queued == 1 and digest.status == "queued"
+    notification = db.query(CommunicationNotification).filter_by(id=digest.notification_id).one()
+    assert notification.channel == "email"
+    assert db.query(CommunicationOutboxEntry).filter_by(notification_id=notification.id).count() == 1
