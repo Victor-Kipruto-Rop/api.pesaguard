@@ -717,7 +717,8 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
                     currency = str(event_context.get("currency") or settings.currency).upper()
                     amount_decimal = __import__("decimal").Decimal(str(amount))
                     threshold = __import__("decimal").Decimal(str(settings.high_value_threshold))
-                    if amount_decimal < threshold:
+                    configured_currency = str(settings.currency).upper()
+                    if currency != configured_currency or amount_decimal < threshold:
                         record_digest_event(
                             session, tenant_id=tenant_id, recipient=verified_email, event_id=event_id,
                             event_type=event_name_for_digest, amount=amount_decimal, currency=currency,
