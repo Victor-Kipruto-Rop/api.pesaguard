@@ -4,7 +4,7 @@
 
 The notification subsystem is asynchronous. Transaction and reconciliation producers publish events to the existing Kafka notification topic. The communications consumer resolves tenant-scoped verified identities, applies policy, creates in-app inbox records, queues channel notifications in the communications outbox, and records digest membership. Provider delivery remains the responsibility of the communications outbox worker.
 
-The worker enforces tenant/channel hourly quotas with an atomic Redis Lua counter before contacting Resend or TextBee. Quota deferrals release the lease and do not consume the provider retry budget. When Redis is unavailable, ordinary delivery fails closed and is deferred; critical notifications can proceed so security escalation is not silently suppressed.
+The worker enforces tenant/channel hourly quotas with an atomic Redis Lua counter before contacting Resend, TextBee or the webhook dispatcher. Quota deferrals release the lease and do not consume the provider retry budget. When Redis is unavailable, ordinary delivery fails closed and is deferred; critical notifications can proceed so security escalation is not silently suppressed.
 
 ## Tenant preferences API
 
@@ -17,8 +17,8 @@ Supported settings:
 - Digest cadence: realtime, hourly, daily or weekly.
 - IANA timezone (default `Africa/Nairobi`).
 - Exact decimal high-value threshold and ISO currency code.
-- In-app, email and SMS channel toggles.
-- Per-tenant email and SMS hourly limits.
+- In-app, email, SMS and webhook channel toggles (webhook is opt-in).
+- Per-tenant email, SMS and webhook hourly limits.
 - Quiet-hours start/end and tenant-wide notification enablement.
 
 ## Digest processing
@@ -44,6 +44,8 @@ Digest events are currently collected from the supported transaction lifecycle e
 Apply the Alembic migration after the notification inbox migration:
 `20261115_notification_engine` follows `20261114_user_notification_inbox`.
 
+Webhook fan-out uses the existing tenant-owned WebhookConfig records and WebhookManager from the communications worker, not the transaction request path. Endpoint registration continues to use the existing webhook API. The dispatcher revalidates HTTPS destinations, pins public DNS resolution, signs payloads with HMAC, protects audit payloads and records per-endpoint delivery attempts. Only a bounded allowlist of event context fields is included in notification webhook payloads. Webhook delivery failures remain visible in the existing webhook delivery history.
+
 Required runtime dependencies:
 - PostgreSQL with the new migration applied.
 - Existing Redis service exposed through `REDIS_URL`.
@@ -68,4 +70,4 @@ No provider secret belongs in the dashboard or in a source-controlled environmen
 
 ## Known integration boundary
 
-The existing WebhookManager already supports tenant-owned HTTPS webhook registration, SSRF checks, encrypted signing secrets and delivery audit history. This notification-engine change does not yet add a separate asynchronous webhook fan-out queue for every notification event. Do not enable webhook as a notification channel until that integration is implemented and tested. Existing webhook event subscriptions continue to operate through their current workflow.
+Webhook notifications are queued through the communications outbox and dispatched by the background worker. The webhook toggle is off by default and only active subscriptions matching the event type receive signed callbacks. Verify webhook delivery history and provider quotas during staging.
