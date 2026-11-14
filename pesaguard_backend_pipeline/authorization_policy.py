@@ -426,6 +426,11 @@ ENDPOINT_PERMISSIONS: Dict[str, str] = {
 # labels describe the route's authentication boundary; they never grant a
 # customer API scope.
 ENDPOINT_EXEMPTIONS: Dict[str, str] = {
+    "GET /api/v1/search": "session",
+    "GET /api/v1/notifications": "session",
+    "GET /api/v1/notifications/unread-count": "session",
+    "PATCH /api/v1/notifications/<notification_id>/read": "session",
+    "POST /api/v1/notifications/read-all": "session",
     "GET /api/v1/iam/identity": "session",
     "GET /auth/devices": "session",
     "GET /auth/mfa/factors": "session",
