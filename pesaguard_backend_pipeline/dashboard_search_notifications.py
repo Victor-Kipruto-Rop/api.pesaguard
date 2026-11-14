@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import os
 import uuid
 from datetime import datetime, timezone
 
@@ -17,6 +19,7 @@ from models import (
     Report,
     Transaction,
     UserAccount,
+    UserIdentity,
     WebhookDelivery,
 )
 
@@ -58,6 +61,7 @@ def create_user_notification(
     resource_id: str | None = None,
     action_url: str | None = None,
     metadata: dict | None = None,
+    notification_id: str | None = None,
 ) -> UserNotification:
     """Create an inbox item inside the caller's transaction; caller commits."""
     if not tenant_id or not user_id:
@@ -69,6 +73,7 @@ def create_user_notification(
     if action_url and (not action_url.startswith("/") or action_url.startswith("//")):
         raise ValueError("action_url must be a relative application path")
     item = UserNotification(
+        id=notification_id or f"ntf_{uuid.uuid4().hex}",
         tenant_id=str(tenant_id),
         user_id=str(user_id),
         title=title.strip(),
@@ -82,6 +87,135 @@ def create_user_notification(
     session.add(item)
     return item
 
+
+def _workflow_policy_event(record, lifecycle_event: str) -> str:
+    domain = str(record.domain or "").strip().lower()
+    status = str(record.status or "").strip().lower()
+    if domain == "fraud_investigation":
+        if status in {"confirmed", "approved"}:
+            return "fraud.confirmed"
+        if status in {"blocked", "rejected"}:
+            return "fraud.blocked"
+        return "fraud.suspected"
+    if domain == "reconciliation_run" and status in {"failed", "open", "triage", "pending_review", "needs_information"}:
+        return "reconciliation.exception_created"
+    return f"workflow.{lifecycle_event}"
+
+
+def _queue_dashboard_channel(session, *, tenant_id, item, identity, channel, policy_event, context):
+    """Add a provider notification and outbox row without nested session.flush()."""
+    from pesaguard_backend_pipeline.communications.core.enums import CommunicationChannel, CommunicationPriority
+    from pesaguard_backend_pipeline.communications.models import (
+        CommunicationNotification, CommunicationOutboxEntry, CommunicationPreference, CommunicationSmsDevice,
+    )
+    from pesaguard_backend_pipeline.communications.policy import NotificationPolicyEngine
+    from pesaguard_backend_pipeline.communications.providers.factory import build_resend_email_provider, build_sms_provider
+
+    recipient = identity.email if channel == "email" else identity.phone
+    if not recipient:
+        return {"status": "no_verified_recipient"}
+    preference = session.query(CommunicationPreference).filter_by(
+        tenant_id=tenant_id, recipient=recipient,
+    ).one_or_none()
+    preferred_channels = preference.channels if preference is not None else None
+    if isinstance(preferred_channels, list) and preferred_channels and channel not in preferred_channels:
+        return {"status": "disabled_by_preference"}
+    decision = NotificationPolicyEngine().decide(
+        policy_event, tenant_id=tenant_id, context=context, customer_preference=preference,
+    )
+    enum_channel = CommunicationChannel(channel)
+    if enum_channel not in decision.channels:
+        return {"status": "not_selected_by_policy"}
+
+    try:
+        provider = build_resend_email_provider() if channel == "email" else build_sms_provider()
+        normalized_recipient = provider.validate_recipient(enum_channel, str(recipient))
+        variables = {
+            "purpose": "transactional",
+            "event": policy_event,
+            "policy_reasons": list(decision.reasons),
+            "dashboard_notification_id": item.id,
+        }
+        if channel == "email":
+            dashboard_base = os.getenv("PESAGUARD_DASHBOARD_URL", "https://app.pesaguard.co.ke").rstrip("/")
+            variables.update({
+                "subject": item.title[:200],
+                "title": item.title[:200],
+                "action_url": dashboard_base + (item.action_url or "/notifications"),
+                "action_label": "Open notification",
+                "tags": [{"name": "product", "value": "pesaguard"}, {"name": "channel", "value": "email"}],
+            })
+            message = item.body[:12000]
+        else:
+            if provider.name == "textbee":
+                devices = session.query(CommunicationSmsDevice).filter_by(
+                    tenant_id=tenant_id, provider="textbee", enabled=1,
+                ).order_by(CommunicationSmsDevice.is_default.desc()).limit(2).all()
+                selected = [device for device in devices if device.is_default] or devices
+                if len(selected) != 1:
+                    return {"status": "device_not_configured"}
+                variables["deviceId"] = selected[0].provider_device_id
+                if selected[0].sim_subscription_id is not None:
+                    variables["simSubscriptionId"] = selected[0].sim_subscription_id
+            message = f"PesaGuard alert: {item.title[:120]}. Sign in to your dashboard to review."
+
+        now = datetime.now(timezone.utc)
+        notification_id = f"comm_{uuid.uuid4().hex}"
+        idempotency_key = f"{item.id}:{channel}:{normalized_recipient}"[:255]
+        communication = CommunicationNotification(
+            id=notification_id, tenant_id=tenant_id, channel=channel, recipient=normalized_recipient,
+            message=message, template_id=decision.template, priority=decision.priority.value,
+            status="queued", idempotency_key=idempotency_key, provider=provider.name,
+            correlation_id=None, trace_id=None, metadata_json=variables,
+            queued_at=now, created_at=now, updated_at=now,
+        )
+        outbox = CommunicationOutboxEntry(
+            id=f"comm_outbox_{uuid.uuid4().hex}", notification_id=notification_id,
+            tenant_id=tenant_id, status="pending", attempt_count=0, max_attempts=5,
+            available_at=decision.delay_until or now, created_at=now,
+        )
+        session.add(communication)
+        session.add(outbox)
+        return {"status": "queued", "notification_id": notification_id, "provider": provider.name}
+    except Exception as exc:
+        logging.getLogger(__name__).warning(
+            "Unable to queue %s notification for tenant %s: %s", channel, tenant_id, type(exc).__name__,
+        )
+        return {"status": "not_configured"}
+
+
+def _enqueue_workflow_delivery_channels(session, *, item, record, lifecycle_event: str, user_id: str):
+    """Fan out policy-approved email/SMS while keeping in-app delivery independent."""
+    identity = session.query(UserIdentity).filter_by(
+        tenant_id=str(record.tenant_id), user_id=str(user_id), status="ACTIVE",
+    ).one_or_none()
+    states = {"email": {"status": "not_eligible"}, "sms": {"status": "not_eligible"}}
+    if identity is None:
+        states = {"email": {"status": "identity_unavailable"}, "sms": {"status": "identity_unavailable"}}
+        item.metadata_json = {**dict(item.metadata_json or {}), "deliveries": states}
+        return
+    policy_event = _workflow_policy_event(record, lifecycle_event)
+    payload = record.payload if isinstance(record.payload, dict) else {}
+    context = {**payload, "title": item.title, "message": item.body, "email_subject": item.title, "email_message": item.body}
+    if identity.email_verified and identity.email:
+        states["email"] = _queue_dashboard_channel(
+            session, tenant_id=str(record.tenant_id), item=item, identity=identity,
+            channel="email", policy_event=policy_event, context=context,
+        )
+    else:
+        states["email"] = {"status": "email_not_verified"}
+    if identity.phone_verified and identity.phone:
+        states["sms"] = _queue_dashboard_channel(
+            session, tenant_id=str(record.tenant_id), item=item, identity=identity,
+            channel="sms", policy_event=policy_event, context=context,
+        )
+    else:
+        states["sms"] = {"status": "phone_not_verified"}
+    item.metadata_json = {
+        **dict(item.metadata_json or {}),
+        "policy_event": policy_event,
+        "deliveries": states,
+    }
 
 RESOURCE_SEARCH = {
     "transactions": {
@@ -191,6 +325,7 @@ def _add_workflow_notification(session, record, event_name):
         action_url=f"{route}?record={record.id}" if route else None,
         metadata={"event": event_name, "status": str(record.status or "")},
     )
+    _enqueue_workflow_delivery_channels(session, item=item, record=record, lifecycle_event=event_name, user_id=recipient_id)
 
 
 def create_dashboard_search_notifications_blueprint(session_factory, require_auth_fn, current_user_fn):
