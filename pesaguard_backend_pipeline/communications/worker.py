@@ -25,7 +25,7 @@ from .models import CommunicationAttempt, CommunicationConversationMessage, Comm
 from .outbox import claim_entries, complete_entry, fail_entry
 
 
-def _enqueue_policy_sms_event(session: Session, event: dict[str, Any], provider_factory: Callable[[], Any]) -> bool:
+def _enqueue_policy_sms_event(session: Session, event: dict[str, Any], provider_factory: Callable[[], Any]) -> str | None:
     """Enqueue SMS only when the event policy explicitly selects SMS.
 
     This is the final guard against accidentally turning high-volume ingestion
@@ -58,7 +58,7 @@ def _enqueue_policy_sms_event(session: Session, event: dict[str, Any], provider_
     message = context.get("message")
     if not isinstance(message, str) or not message.strip():
         message = str(decision.template or event_name)
-    NotificationService(session, provider_factory()).enqueue(NotificationRequest(
+    notification = NotificationService(session, provider_factory()).enqueue(NotificationRequest(
         tenant_id=tenant_id,
         recipient=recipient,
         message=message[:1600],
@@ -78,10 +78,10 @@ def _enqueue_policy_sms_event(session: Session, event: dict[str, Any], provider_
         correlation_id=event.get("correlation_id"),
         trace_id=event.get("trace_id"),
     ))
-    return True
+    return notification.id
 
 
-def _enqueue_policy_email_event(session: Session, event: dict[str, Any]) -> bool:
+def _enqueue_policy_email_event(session: Session, event: dict[str, Any]) -> str | None:
     """Queue targeted policy-approved email using the shared durable outbox."""
     from .application.notification_service import NotificationService
 
@@ -106,7 +106,7 @@ def _enqueue_policy_email_event(session: Session, event: dict[str, Any]) -> bool
     if not isinstance(subject, str) or not subject.strip():
         subject = "PesaGuard account notification"
     provider = build_resend_email_provider()
-    NotificationService(session, provider).enqueue(NotificationRequest(
+    notification = NotificationService(session, provider).enqueue(NotificationRequest(
         tenant_id=tenant_id,
         recipient=recipient,
         message=message[:12000],
@@ -125,7 +125,7 @@ def _enqueue_policy_email_event(session: Session, event: dict[str, Any]) -> bool
         correlation_id=event.get("correlation_id"),
         trace_id=event.get("trace_id"),
     ))
-    return True
+    return notification.id
 from .providers.factory import build_sms_provider, build_africas_talking_provider, build_textbee_provider, build_resend_email_provider
 
 logger = logging.getLogger(__name__)
@@ -136,7 +136,7 @@ _MAX_ATTEMPTS_DEFAULT = 5
 
 
 
-def _enqueue_dashboard_in_app_event(session: Session, event: dict[str, Any], event_id: str) -> bool:
+def _enqueue_dashboard_in_app_event(session: Session, event: dict[str, Any], event_id: str, *, delivery_refs: dict[str, dict[str, Any]] | None = None) -> bool:
     """Mirror policy-approved operational events into the authenticated user's inbox."""
     tenant_id = str(event.get("tenant_id") or "").strip()
     event_name = str(event.get("event") or "").strip()
@@ -200,7 +200,15 @@ def _enqueue_dashboard_in_app_event(session: Session, event: dict[str, Any], eve
     create_user_notification(
         session, tenant_id=tenant_id, user_id=identity.user_id, title=title, body=body,
         category=category, resource_type=category, resource_id=resource_id or None,
-        action_url=action_url, metadata={"event": event_name, "source_event_id": event_id},
+        action_url=action_url, metadata={
+            "event": event_name,
+            "source_event_id": event_id,
+            "deliveries": {
+                "in_app": {"status": "unread"},
+                "email": (delivery_refs or {}).get("email", {"status": "not_eligible"}),
+                "sms": (delivery_refs or {}).get("sms", {"status": "not_eligible"}),
+            },
+        },
         notification_id=stable_id,
     )
     return True
@@ -466,6 +474,7 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
             event = message.value
             event_id = str(event.get("event_id") or event.get("id") or
                             f"{message.topic}:{message.partition}:{message.offset}")
+            delivery_refs: dict[str, dict[str, Any]] = {}
             if event.get("recipient") or event.get("recipient_user_id") or event.get("user_id"):
                 from .application.notification_service import NotificationService
                 event_name = str(event.get("event") or "")
@@ -511,10 +520,14 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
                         # Event policy is authoritative: routine transaction.received,
                         # transaction.pending and ordinary transaction.completed events
                         # do not create individual SMS messages.
-                        _enqueue_policy_sms_event(session, {**event, "event_id": event_id}, provider_factory)
+                        sms_id = _enqueue_policy_sms_event(session, {**event, "event_id": event_id}, provider_factory)
+                        if sms_id:
+                            delivery_refs["sms"] = {"status": "queued", "notification_id": sms_id}
                     if delivery_channel in {None, "", "email", "multi", "all"}:
-                        _enqueue_policy_email_event(session, {**event, "event_id": event_id})
-            _enqueue_dashboard_in_app_event(session, event, event_id)
+                        email_id = _enqueue_policy_email_event(session, {**event, "event_id": event_id})
+                        if email_id:
+                            delivery_refs["email"] = {"status": "queued", "notification_id": email_id}
+            _enqueue_dashboard_in_app_event(session, event, event_id, delivery_refs=delivery_refs)
             session.commit()
             consumer.commit()
         except Exception:
