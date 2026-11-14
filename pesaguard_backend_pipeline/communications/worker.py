@@ -41,7 +41,7 @@ def _enqueue_policy_sms_event(session: Session, event: dict[str, Any], provider_
     if not tenant_id or not event_name:
         return False
     context = _notification_event_context(event)
-    recipient = str(event.get("recipient") or "").strip()
+    recipient = str(event.get("recipient_phone") or (event.get("recipient") if not event.get("recipient_user_id") else "") or "").strip()
     if not recipient or "@" in recipient:
         return False
     # Ordinary successful transactions belong in the ledger/digest, not in
@@ -755,11 +755,9 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
                 # so channel workers never guess an email or mobile number.
                 user_id = str(
                     event.get("recipient_user_id") or event.get("user_id")
-                    or (event.get("recipient") if event.get("delivery_channel") == "push" else "")
+                    or (event.get("recipient") if event.get("delivery_channel") in {"push", "multi", "all"} else "")
                     or ""
                 ).strip()
-                if event.get("recipient_phone") and not event.get("recipient"):
-                    event["recipient"] = event["recipient_phone"]
                 if user_id:
                     from models import UserIdentity
                     identity = session.query(UserIdentity).filter_by(
@@ -769,7 +767,7 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
                         if identity.email_verified and identity.email:
                             event.setdefault("recipient_email", identity.email)
                         if identity.phone_verified and identity.phone:
-                            event.setdefault("recipient", identity.phone)
+                            event["recipient_phone"] = identity.phone
                 # Only resolve digest recipients from an active, tenant-scoped verified identity.
                 verified_email = None
                 from models import UserIdentity
@@ -827,7 +825,8 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
                         "provider.failed": "integration_unavailable",
                     }
                     push_event_type = push_event_types.get(event_name)
-                    if event.get("delivery_channel") == "push" and push_event_type:
+                    delivery_channel = event.get("delivery_channel")
+                    if delivery_channel in {None, "", "push", "multi", "all"} and push_event_type and user_id:
                         from .application.notification_service import NotificationService
                         from .core.enums import CommunicationChannel
                         from .providers.factory import build_default_provider_for_channel
@@ -850,8 +849,7 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
                             correlation_id=event.get("correlation_id"),
                             trace_id=event.get("trace_id"),
                         ))
-                    else:
-                        delivery_channel = event.get("delivery_channel")
+                    if delivery_channel != "push":
                         if delivery_channel in {None, "", "sms", "textbee", "africas_talking", "multi", "all"}:
                             sms_id = _enqueue_policy_sms_event(session, {**event, "event_id": event_id}, provider_factory)
                             if sms_id:
