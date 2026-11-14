@@ -955,29 +955,36 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
                     }
                     push_event_type = push_event_types.get(event_name)
                     if delivery_channel in {None, "", "push", "multi", "all"} and push_event_type and user_id:
-                        from .application.notification_service import NotificationService
-                        from .core.enums import CommunicationChannel
-                        from .providers.factory import build_default_provider_for_channel
-                        title_body = {
-                            "transaction_received": ("M-Pesa activity received", "A provider-reported M-Pesa transaction was received. Open PesaGuard to review."),
-                            "transaction_failed": ("Transaction failed", "A transaction failed and requires review. Open PesaGuard for details."),
-                            "reconciliation_exception": ("Reconciliation needs attention", "A reconciliation exception requires review. Open PesaGuard to investigate."),
-                            "reconciliation_completed": ("Reconciliation completed", "A reconciliation run has completed. Open PesaGuard to review the results."),
-                            "report_ready": ("Report is ready", "A requested report is ready to view in PesaGuard."),
-                            "security_alert": ("Security alert", "A security event requires your attention. Open PesaGuard to review."),
-                            "integration_unavailable": ("M-Pesa connection issue", "The M-Pesa integration is unavailable. Check PesaGuard for status."),
-                        }[push_event_type]
-                        NotificationService(session, build_default_provider_for_channel(CommunicationChannel.PUSH)).enqueue(NotificationRequest(
-                            tenant_id=tenant_id,
-                            recipient=user_id,
-                            message=title_body[1],
-                            channel=CommunicationChannel.PUSH,
-                            priority=CommunicationPriority.HIGH if push_event_type in {"security_alert", "integration_unavailable", "reconciliation_exception"} else CommunicationPriority.NORMAL,
-                            idempotency_key=f"fcm:{event_id}:{user_id}",
-                            variables={"event_type": push_event_type, "event_id": event_id},
-                            correlation_id=event.get("correlation_id"),
-                            trace_id=event.get("trace_id"),
-                        ))
+                        from .notification_engine import TenantNotificationSettings
+                        tenant_settings = session.query(TenantNotificationSettings).filter_by(tenant_id=tenant_id).one_or_none()
+                        mandatory_security_event = event_name.startswith(("security.", "fraud."))
+                        push_enabled = mandatory_security_event or tenant_settings is None or (
+                            bool(tenant_settings.enabled) and tenant_settings.channels_enabled.get("in_app", True)
+                        )
+                        if push_enabled:
+                                from .application.notification_service import NotificationService
+                            from .core.enums import CommunicationChannel
+                            from .providers.factory import build_default_provider_for_channel
+                            title_body = {
+                                "transaction_received": ("M-Pesa activity received", "A provider-reported M-Pesa transaction was received. Open PesaGuard to review."),
+                                "transaction_failed": ("Transaction failed", "A transaction failed and requires review. Open PesaGuard for details."),
+                                "reconciliation_exception": ("Reconciliation needs attention", "A reconciliation exception requires review. Open PesaGuard to investigate."),
+                                "reconciliation_completed": ("Reconciliation completed", "A reconciliation run has completed. Open PesaGuard to review the results."),
+                                "report_ready": ("Report is ready", "A requested report is ready to view in PesaGuard."),
+                                "security_alert": ("Security alert", "A security event requires your attention. Open PesaGuard to review."),
+                                "integration_unavailable": ("M-Pesa connection issue", "The M-Pesa integration is unavailable. Check PesaGuard for status."),
+                            }[push_event_type]
+                            NotificationService(session, build_default_provider_for_channel(CommunicationChannel.PUSH)).enqueue(NotificationRequest(
+                                tenant_id=tenant_id,
+                                recipient=user_id,
+                                message=title_body[1],
+                                channel=CommunicationChannel.PUSH,
+                                priority=CommunicationPriority.HIGH if push_event_type in {"security_alert", "integration_unavailable", "reconciliation_exception"} else CommunicationPriority.NORMAL,
+                                idempotency_key=f"fcm:{event_id}:{user_id}",
+                                variables={"event_type": push_event_type, "event_id": event_id},
+                                correlation_id=event.get("correlation_id"),
+                                trace_id=event.get("trace_id"),
+                            ))
                     if delivery_channel != "push":
                         channel_event_id = f"{event_id}:{user_id}" if user_id else event_id
                         if delivery_channel in {None, "", "sms", "textbee", "africas_talking", "multi", "all"}:
