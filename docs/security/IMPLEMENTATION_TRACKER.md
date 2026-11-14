@@ -68,8 +68,8 @@ financial traffic on the basis of this tracker.
   and revocation.
 - [ ] Verify per-tenant/per-key rate limits and production fail-closed behavior.
 - [ ] Verify request schema/size limits, safe error responses, and resource caps.
-- [ ] Verify Daraja callback authentication, constant-time secret comparison,
-  source allowlisting, replay handling, idempotency, and conflict quarantine.
+- [x] Replace unsupported Daraja callback HMAC/custom-header assumptions with fail-closed source-IP allowlisting and explicitly trusted reverse-proxy handling; regression tests added (execution pending).
+- [ ] Obtain Safaricom-approved callback CIDRs, configure the real ingress proxy chain, and verify callback source allowlisting, replay handling, idempotency, conflict quarantine, and independent transaction reconciliation.
 - [ ] Verify transaction writes, audit records, and outbox operations are atomic
   where required.
 - [ ] Test concurrent duplicate/conflicting callbacks against PostgreSQL.
@@ -134,7 +134,8 @@ financial traffic on the basis of this tracker.
   status checks. Enable branch protection/rulesets with required CI and review
   before accepting security changes into `main`.
 - Recent Actions runs fail before starting any steps because of the reported
-  GitHub billing lock; the current PR's checks have not produced a passing run.
+  GitHub Actions startup/billing restriction; the current PR's checks have not produced a passing run.
+- Daraja callbacks are unsigned according to the Safaricom callback contract. The previous custom X-Daraja-Shared-Secret requirement and optional X-Daraja-Signature verification against DARAJA_CONSUMER_SECRET were not provider-compatible and have been removed from the receiver path. Production/staging now require DARAJA_ALLOWED_IPS; proxy forwarding is trusted only when the direct peer is in PESAGUARD_TRUSTED_PROXY_IPS.
 - Render has no provisioned managed Redis service, and the production GitHub
   staging environment/deployment secrets remain unconfigured.
 - PR #106 merged the Redis key-type fix, focused tests, rotation runbook, webhook encryption, and Alertmanager authentication. Follow-up branch `security/webhook-ip-pinning-2026-10` adds an IP-pinned HTTPS transport to close the DNS-rebinding gap.
