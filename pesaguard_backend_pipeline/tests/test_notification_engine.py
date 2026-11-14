@@ -229,3 +229,54 @@ def test_high_value_success_can_enqueue_sms_at_tenant_threshold():
     notification = db.query(CommunicationNotification).filter_by(id=result).one()
     assert notification.channel == "sms"
     assert notification.tenant_id == "tenant-a"
+
+def test_notification_recipient_user_ids_are_validated():
+    assert validate_settings_patch({"recipient_user_ids": ["user-a", "user-b"]})["recipient_user_ids"] == ["user-a", "user-b"]
+    for value in (["user-a", "user-a"], [""], ["x" * 129], "user-a"):
+        try:
+            validate_settings_patch({"recipient_user_ids": value})
+        except (ValueError, TypeError):
+            pass
+        else:
+            raise AssertionError("invalid notification recipients accepted")
+
+
+def test_transaction_received_policy_sends_only_high_value_immediate_alerts():
+    from pesaguard_backend_pipeline.communications.policy import NotificationPolicyEngine
+    engine = NotificationPolicyEngine()
+    routine = engine.decide(
+        "transaction.received", tenant_id="tenant-a",
+        tenant_config={"high_value_threshold": "100000.00", "currency": "KES"},
+        context={"amount": "2500.00", "currency": "KES"},
+    )
+    high = engine.decide(
+        "transaction.received", tenant_id="tenant-a",
+        tenant_config={"high_value_threshold": "100000.00", "currency": "KES"},
+        context={"amount": "100000.00", "currency": "KES"},
+    )
+    assert routine.channels == ()
+    assert set(high.channels) == {CommunicationChannel.SMS, CommunicationChannel.EMAIL}
+
+
+def test_transaction_event_fans_out_only_to_configured_tenant_recipients():
+    from pesaguard_backend_pipeline.communications.worker import _expand_transaction_event_for_recipients
+    from pesaguard_backend_pipeline.models import UserIdentity
+    db = db_session()
+    settings = get_or_create_settings(db, "tenant-a")
+    settings.recipient_user_ids = ["user-a"]
+    db.add(UserIdentity(
+        user_id="user-a", tenant_id="tenant-a", external_id="external-a",
+        email="user-a@example.test", email_verified=True, status="ACTIVE",
+    ))
+    db.commit()
+    source = {
+        "event_type": "transaction.received", "event_id": "provider-event-1",
+        "tenant_id": "tenant-a", "aggregate_id": "mpesa-tx-1",
+        "occurred_at": "2026-11-14T10:15:00+03:00",
+        "payload": {"TransAmount": "2500.00", "Currency": "KES", "TransID": "mpesa-tx-1"},
+    }
+    events = _expand_transaction_event_for_recipients(db, source)
+    assert len(events) == 1
+    assert events[0]["recipient_user_id"] == "user-a"
+    assert events[0]["delivery_channel"] == "multi"
+    assert events[0]["context"]["status"] == "provider_reported"
