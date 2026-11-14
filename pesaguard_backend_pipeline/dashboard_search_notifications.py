@@ -699,6 +699,20 @@ def create_dashboard_search_notifications_blueprint(session_factory, require_aut
                     "event_id": row.event_id, "error_code": row.error_code,
                     "error_detail": row.error_detail, "status": row.status,
                     "created_at": row.created_at.isoformat() if row.created_at else None,
+                    "replay_candidates": [
+                        {
+                            "event": item.get("event", {}).get("event"),
+                            "event_id": item.get("event", {}).get("event_id") or row.event_id,
+                            "recipient_user_id": item.get("event", {}).get("recipient_user_id") or item.get("event", {}).get("user_id"),
+                            "context": {
+                                key: item.get("event", {}).get("context", {})[key]
+                                for key in ("title", "summary", "amount", "currency", "status", "transaction_id", "risk_score", "severity")
+                                if isinstance(item.get("event", {}).get("context"), dict) and key in item.get("event", {}).get("context", {})
+                            },
+                        }
+                        for item in (row.payload or {}).get("failed_deliveries", [])
+                        if isinstance(item, dict) and isinstance(item.get("event"), dict)
+                    ] if isinstance(row.payload, dict) else [],
                 }
                 for row in rows
             ]})
@@ -723,9 +737,15 @@ def create_dashboard_search_notifications_blueprint(session_factory, require_aut
             "fraud.suspected", "fraud.confirmed", "fraud.blocked",
             "security.mfa_required", "report.ready", "provider.degraded", "provider.failed",
         }
-        recipient_user_id = str(payload.get("recipient_user_id") or "").strip()
-        if event_name not in allowed_events or not recipient_user_id:
-            return jsonify({"error": "invalid_replay_payload", "message": "A supported event and recipient_user_id are required."}), 400
+        raw_recipients = payload.get("recipient_user_ids")
+        if raw_recipients is None:
+            single = str(payload.get("recipient_user_id") or "").strip()
+            raw_recipients = [single] if single else []
+        if event_name not in allowed_events or not isinstance(raw_recipients, list) or not raw_recipients:
+            return jsonify({"error": "invalid_replay_payload", "message": "A supported event and recipient_user_ids are required."}), 400
+        recipient_ids = list(dict.fromkeys(str(value).strip() for value in raw_recipients if isinstance(value, str) and value.strip()))
+        if not recipient_ids or len(recipient_ids) > 100 or len(recipient_ids) != len(raw_recipients):
+            return jsonify({"error": "invalid_replay_recipients"}), 400
         from models import UserIdentity
         from pesaguard_backend_pipeline.communications.events import publish_notification_event
         from pesaguard_backend_pipeline.communications.notification_engine import NotificationEventDeadLetter, get_or_create_settings
@@ -739,31 +759,41 @@ def create_dashboard_search_notifications_blueprint(session_factory, require_aut
             if dead_letter.status != "open":
                 return jsonify({"error": "dead_letter_not_open"}), 409
             settings = get_or_create_settings(session, tenant_id)
-            if recipient_user_id not in (settings.recipient_user_ids or []):
+            configured = set(settings.recipient_user_ids or [])
+            if not set(recipient_ids).issubset(configured):
                 return jsonify({"error": "recipient_not_configured"}), 400
-            identity = session.query(UserIdentity).filter_by(
-                tenant_id=tenant_id, user_id=recipient_user_id, status="ACTIVE",
-            ).one_or_none()
-            if identity is None or not ((identity.email_verified and identity.email) or (identity.phone_verified and identity.phone)):
-                return jsonify({"error": "recipient_not_verified"}), 400
-            corrected_event = {
-                **payload,
-                "tenant_id": tenant_id,
-                "recipient": recipient_user_id,
-                "recipient_user_id": recipient_user_id,
-                "event_id": f"dlq-replay:{dead_letter.id}",
-                "delivery_channel": "multi",
+            identities = session.query(UserIdentity).filter(
+                UserIdentity.tenant_id == tenant_id,
+                UserIdentity.user_id.in_(recipient_ids),
+                UserIdentity.status == "ACTIVE",
+            ).all()
+            verified_ids = {
+                identity.user_id for identity in identities
+                if (identity.email_verified and identity.email) or (identity.phone_verified and identity.phone)
             }
-            if not publish_notification_event(corrected_event):
-                return jsonify({"error": "notification_replay_publish_failed"}), 503
+            if verified_ids != set(recipient_ids):
+                return jsonify({"error": "recipient_not_verified"}), 400
+            stable_event_id = str(payload.get("event_id") or dead_letter.event_id or f"dlq-replay:{dead_letter.id}")
+            for recipient_id in recipient_ids:
+                corrected_event = {
+                    **payload,
+                    "tenant_id": tenant_id,
+                    "recipient": recipient_id,
+                    "recipient_user_id": recipient_id,
+                    "event_id": stable_event_id,
+                    "delivery_channel": "multi",
+                }
+                if not publish_notification_event(corrected_event):
+                    return jsonify({"error": "notification_replay_publish_failed"}), 503
             dead_letter.status = "replayed"
             dead_letter.resolved_at = datetime.now(timezone.utc)
             session.commit()
-            return jsonify({"status": "queued", "dead_letter_id": dead_letter.id})
+            return jsonify({"status": "queued", "dead_letter_id": dead_letter.id, "recipient_count": len(recipient_ids)})
         except Exception:
             session.rollback()
             raise
         finally:
             session.close()
+
 
     return bp
