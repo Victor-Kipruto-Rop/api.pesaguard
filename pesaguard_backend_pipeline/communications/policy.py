@@ -52,6 +52,7 @@ class PolicyDecision:
 
 # Default thresholds are tenant-overridable via tenant configuration.
 _DEFAULTS: dict[str, Any] = {
+    "digest_frequency": "daily",
     "high_value_threshold": "100000.00",
     "very_high_value_threshold": "500000.00",
     "currency": "KES",
