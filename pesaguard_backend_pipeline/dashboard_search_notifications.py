@@ -678,4 +678,92 @@ def create_dashboard_search_notifications_blueprint(session_factory, require_aut
         finally:
             session.close()
 
+    @bp.get("/notification-events/dead-letters")
+    @require_auth_fn()
+    def list_notification_event_dead_letters():
+        user, tenant_id, user_id = _user_context()
+        if not tenant_id or not user_id:
+            return jsonify({"error": "tenant_context_required"}), 403
+        if not _allowed(user, ("manage:notifications", "manage:settings")):
+            return jsonify({"error": "permission_denied"}), 403
+        from pesaguard_backend_pipeline.communications.notification_engine import NotificationEventDeadLetter
+        session = session_factory()
+        try:
+            rows = session.query(NotificationEventDeadLetter).filter_by(
+                tenant_id=tenant_id, status="open",
+            ).order_by(NotificationEventDeadLetter.created_at.desc()).limit(100).all()
+            return jsonify({"data": [
+                {
+                    "id": row.id, "source_topic": row.source_topic,
+                    "source_partition": row.source_partition, "source_offset": row.source_offset,
+                    "event_id": row.event_id, "error_code": row.error_code,
+                    "error_detail": row.error_detail, "status": row.status,
+                    "created_at": row.created_at.isoformat() if row.created_at else None,
+                }
+                for row in rows
+            ]})
+        finally:
+            session.close()
+
+    @bp.post("/notification-events/dead-letters/<string:dead_letter_id>/replay")
+    @require_auth_fn()
+    def replay_notification_event_dead_letter(dead_letter_id: str):
+        user, tenant_id, user_id = _user_context()
+        if not tenant_id or not user_id:
+            return jsonify({"error": "tenant_context_required"}), 403
+        if not _allowed(user, ("manage:notifications", "manage:settings")):
+            return jsonify({"error": "permission_denied"}), 403
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict) or not isinstance(payload.get("context", {}), dict):
+            return jsonify({"error": "invalid_replay_payload"}), 400
+        event_name = str(payload.get("event") or "").strip()
+        allowed_events = {
+            "transaction.received", "transaction.failed", "transaction.reversed",
+            "transaction.mismatch", "reconciliation.exception_created",
+            "fraud.suspected", "fraud.confirmed", "fraud.blocked",
+            "security.mfa_required", "report.ready", "provider.degraded", "provider.failed",
+        }
+        recipient_user_id = str(payload.get("recipient_user_id") or "").strip()
+        if event_name not in allowed_events or not recipient_user_id:
+            return jsonify({"error": "invalid_replay_payload", "message": "A supported event and recipient_user_id are required."}), 400
+        from models import UserIdentity
+        from pesaguard_backend_pipeline.communications.events import publish_notification_event
+        from pesaguard_backend_pipeline.communications.notification_engine import NotificationEventDeadLetter, get_or_create_settings
+        session = session_factory()
+        try:
+            dead_letter = session.query(NotificationEventDeadLetter).filter_by(
+                id=dead_letter_id, tenant_id=tenant_id,
+            ).with_for_update().one_or_none()
+            if dead_letter is None:
+                return jsonify({"error": "dead_letter_not_found"}), 404
+            if dead_letter.status != "open":
+                return jsonify({"error": "dead_letter_not_open"}), 409
+            settings = get_or_create_settings(session, tenant_id)
+            if recipient_user_id not in (settings.recipient_user_ids or []):
+                return jsonify({"error": "recipient_not_configured"}), 400
+            identity = session.query(UserIdentity).filter_by(
+                tenant_id=tenant_id, user_id=recipient_user_id, status="ACTIVE",
+            ).one_or_none()
+            if identity is None or not ((identity.email_verified and identity.email) or (identity.phone_verified and identity.phone)):
+                return jsonify({"error": "recipient_not_verified"}), 400
+            corrected_event = {
+                **payload,
+                "tenant_id": tenant_id,
+                "recipient": recipient_user_id,
+                "recipient_user_id": recipient_user_id,
+                "event_id": f"dlq-replay:{dead_letter.id}",
+                "delivery_channel": "multi",
+            }
+            if not publish_notification_event(corrected_event):
+                return jsonify({"error": "notification_replay_publish_failed"}), 503
+            dead_letter.status = "replayed"
+            dead_letter.resolved_at = datetime.now(timezone.utc)
+            session.commit()
+            return jsonify({"status": "queued", "dead_letter_id": dead_letter.id})
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
     return bp
