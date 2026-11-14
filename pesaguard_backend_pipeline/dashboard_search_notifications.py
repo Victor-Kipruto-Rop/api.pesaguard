@@ -6,8 +6,8 @@ import uuid
 from datetime import datetime, timezone
 
 from flask import Blueprint, jsonify, request
-from sqlalchemy import CheckConstraint, Column, DateTime, Index, JSON, String, Text, inspect, or_
-from sqlalchemy.orm import Session, event
+from sqlalchemy import CheckConstraint, Column, DateTime, Index, JSON, String, Text, event, inspect, or_
+from sqlalchemy.orm import Session
 
 from models import (
     Base,
