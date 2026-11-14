@@ -134,6 +134,77 @@ _PROVIDER_FAILURE_THRESHOLD = max(1, int(os.getenv("PESAGUARD_COMMUNICATION_PROV
 _MAX_ATTEMPTS_DEFAULT = 5
 
 
+
+
+def _enqueue_dashboard_in_app_event(session: Session, event: dict[str, Any], event_id: str) -> bool:
+    """Mirror policy-approved operational events into the authenticated user's inbox."""
+    tenant_id = str(event.get("tenant_id") or "").strip()
+    event_name = str(event.get("event") or "").strip()
+    context = event.get("context") if isinstance(event.get("context"), dict) else {}
+    if not tenant_id or not event_name:
+        return False
+    from .policy import NotificationPolicyEngine
+    decision = NotificationPolicyEngine().decide(event_name, tenant_id=tenant_id, context=context)
+    if not decision.channels:
+        return False
+
+    from models import UserIdentity
+    identity = None
+    user_id = str(event.get("recipient_user_id") or event.get("user_id") or "").strip()
+    if user_id:
+        identity = session.query(UserIdentity).filter_by(
+            tenant_id=tenant_id, user_id=user_id, status="ACTIVE",
+        ).one_or_none()
+    else:
+        email = str(event.get("recipient_email") or context.get("recipient_email") or "").strip().lower()
+        generic_recipient = str(event.get("recipient") or "").strip()
+        if not email and "@" in generic_recipient:
+            email = generic_recipient.lower()
+        phone = str(event.get("recipient_phone") or context.get("recipient_phone") or "").strip()
+        if not phone and generic_recipient and "@" not in generic_recipient:
+            phone = generic_recipient
+        if email:
+            identity = session.query(UserIdentity).filter_by(
+                tenant_id=tenant_id, email=email, email_verified=True, status="ACTIVE",
+            ).one_or_none()
+        if identity is None and phone:
+            identity = session.query(UserIdentity).filter_by(
+                tenant_id=tenant_id, phone=phone, phone_verified=True, status="ACTIVE",
+            ).one_or_none()
+    if identity is None:
+        return False
+
+    from dashboard_search_notifications import UserNotification, create_user_notification
+    stable_id = "ntf_" + uuid.uuid5(uuid.NAMESPACE_URL, f"{tenant_id}:{identity.user_id}:{event_id}").hex
+    existing = session.query(UserNotification).filter_by(
+        id=stable_id, tenant_id=tenant_id, user_id=identity.user_id,
+    ).one_or_none()
+    if existing is not None:
+        return False
+    title = str(context.get("title") or event.get("title") or "PesaGuard alert").strip()[:200]
+    body = str(context.get("summary") or context.get("message") or event.get("message") or title).strip()[:4000]
+    if not body:
+        body = title
+    route = (
+        "/transactions" if event_name.startswith("transaction.") else
+        "/reconciliation" if event_name.startswith("reconciliation.") or event_name == "transaction.mismatch" else
+        "/investigations" if event_name.startswith("fraud.") else
+        "/security" if event_name.startswith("security.") else
+        "/integrations" if event_name.startswith("provider.") else
+        "/reports" if event_name.startswith("report.") else
+        "/notifications"
+    )
+    resource_id = str(event.get("resource_id") or event.get("transaction_id") or context.get("resource_id") or "").strip()
+    action_url = f"{route}?record={resource_id}" if resource_id else route
+    category = next((name for name in ("fraud", "security", "reconciliation", "transaction", "provider", "report") if event_name.startswith(name + ".")), "system")
+    create_user_notification(
+        session, tenant_id=tenant_id, user_id=identity.user_id, title=title, body=body,
+        category=category, resource_type=category, resource_id=resource_id or None,
+        action_url=action_url, metadata={"event": event_name, "source_event_id": event_id},
+        notification_id=stable_id,
+    )
+    return True
+
 def process_outbox_once(
     session: Session,
     *,
@@ -393,7 +464,7 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
         session = session_factory()
         try:
             event = message.value
-            if event.get("recipient"):
+            if event.get("recipient") or event.get("recipient_user_id") or event.get("user_id"):
                 from .application.notification_service import NotificationService
                 event_name = str(event.get("event") or "")
                 push_event_types = {
@@ -443,6 +514,7 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
                         _enqueue_policy_sms_event(session, {**event, "event_id": event_id}, provider_factory)
                     if delivery_channel in {None, "", "email", "multi", "all"}:
                         _enqueue_policy_email_event(session, {**event, "event_id": event_id})
+            _enqueue_dashboard_in_app_event(session, event, event_id)
             session.commit()
             consumer.commit()
         except Exception:
