@@ -6,7 +6,8 @@ import uuid
 from datetime import datetime, timezone
 
 from flask import Blueprint, jsonify, request
-from sqlalchemy import CheckConstraint, Column, DateTime, Index, JSON, String, Text, or_
+from sqlalchemy import CheckConstraint, Column, DateTime, Index, JSON, String, Text, inspect, or_
+from sqlalchemy.orm import Session, event
 
 from models import (
     Base,
@@ -20,7 +21,7 @@ from models import (
 )
 
 
-class UserNotification(NotificationBase):
+class UserNotification(Base):
     """A durable in-app notification addressed to one user in one tenant."""
 
     __tablename__ = "user_notifications"
