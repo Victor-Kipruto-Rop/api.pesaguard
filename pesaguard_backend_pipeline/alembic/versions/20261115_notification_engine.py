@@ -40,7 +40,7 @@ def upgrade() -> None:
         sa.Column("failure_reason", sa.Text()), sa.Column("queued_at", sa.DateTime(timezone=True)), sa.Column("sent_at", sa.DateTime(timezone=True)),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
-        sa.UniqueConstraint("tenant_id","recipient","frequency","window_start",name="uq_notification_digest_window"),
+        sa.UniqueConstraint("tenant_id","recipient","frequency","window_start","currency",name="uq_notification_digest_window_currency"),
         sa.CheckConstraint("status IN ('collecting','ready','queued','sent','failed')",name="ck_notification_digest_status"))
     op.create_index("ix_notification_digest_due","notification_digests",["status","window_end"])
     op.create_table("notification_digest_items",
