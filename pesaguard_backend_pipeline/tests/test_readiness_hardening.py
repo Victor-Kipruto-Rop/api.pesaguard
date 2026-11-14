@@ -86,7 +86,8 @@ def test_webhook_rejects_oversized_payload_and_bad_source(webhook_client):
     response = webhook_client.post(
         "/webhook/mpesa/confirmation",
         json={"TransactionType": "Pay Bill", "TransID": "abc", "TransTime": "20240101120000", "TransAmount": "10", "BusinessShortCode": "123456", "MSISDN": "254700000000"},
-        headers={"X-Daraja-Shared-Secret": "wrong-secret"},
+        headers={"X-Daraja-Shared-Secret": "test-secret"},
+        environ_base={"REMOTE_ADDR": "198.51.100.10"},
     )
     assert response.status_code == 403
 
@@ -163,60 +164,86 @@ def test_webhook_accepts_valid_source_and_replays_are_ignored(webhook_client):
     first_response = webhook_client.post(
         "/webhook/mpesa/confirmation",
         json=payload,
-        headers={"X-Daraja-Shared-Secret": "test-secret"},
     )
     assert first_response.status_code == 200
 
     duplicate_response = webhook_client.post(
         "/webhook/mpesa/confirmation",
         json=payload,
-        headers={"X-Daraja-Shared-Secret": "test-secret"},
     )
     assert duplicate_response.status_code == 200
     assert "duplicate ignored" in duplicate_response.get_json()["ResultDesc"].lower()
 
 
-@pytest.mark.parametrize(
-    ("signature", "expected_status"),
-    [
-        ("valid", 200),
-        ("invalid", 403),
-    ],
-)
-def test_webhook_verifies_daraja_signature(
-    webhook_client, monkeypatch, signature, expected_status
-):
-    import json
-
-    from shared.daraja.validator import compute_hmac
-
-    monkeypatch.setenv("DARAJA_CONSUMER_SECRET", "consumer-secret")
+def test_webhook_accepts_unsigned_daraja_callback_from_allowlisted_source(webhook_client, monkeypatch):
+    monkeypatch.delenv("DARAJA_CONSUMER_SECRET", raising=False)
     payload = {
         "TransactionType": "Pay Bill",
-        "TransID": f"signature-{signature}",
+        "TransID": "unsigned-daraja-callback",
         "TransTime": "20240101120000",
         "TransAmount": "10",
         "BusinessShortCode": "123456",
         "MSISDN": "254700000000",
     }
-    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-    daraja_signature = (
-        compute_hmac("consumer-secret", body).hex()
-        if signature == "valid"
-        else "00" * 32
-    )
+    response = webhook_client.post("/webhook/mpesa/confirmation", json=payload)
+    assert response.status_code == 200
 
+
+def test_webhook_rejects_non_allowlisted_source_even_with_legacy_shared_secret(webhook_client, monkeypatch):
+    monkeypatch.setenv("DARAJA_ALLOWED_IPS", "192.0.2.10")
+    monkeypatch.setenv("DARAJA_SHARED_SECRET", "test-secret")
+    payload = {
+        "TransactionType": "Pay Bill",
+        "TransID": "untrusted-source-callback",
+        "TransTime": "20240101120000",
+        "TransAmount": "10",
+        "BusinessShortCode": "123456",
+        "MSISDN": "254700000000",
+    }
     response = webhook_client.post(
         "/webhook/mpesa/confirmation",
-        data=body,
-        content_type="application/json",
-        headers={
-            "X-Daraja-Shared-Secret": "test-secret",
-            "X-Daraja-Signature": daraja_signature,
-        },
+        json=payload,
+        headers={"X-Daraja-Shared-Secret": "test-secret"},
     )
+    assert response.status_code == 403
 
-    assert response.status_code == expected_status
+
+def test_forwarded_for_is_ignored_when_direct_peer_is_not_trusted(monkeypatch):
+    from flask import Flask, request
+    from security_helpers import get_client_ip
+    app = Flask(__name__)
+    monkeypatch.setenv("PESAGUARD_TRUSTED_PROXY_IPS", "10.0.0.0/8")
+    monkeypatch.setenv("PESAGUARD_TRUSTED_PROXY_COUNT", "1")
+    with app.test_request_context(
+        "/",
+        headers={"X-Forwarded-For": "198.51.100.42"},
+        environ_base={"REMOTE_ADDR": "203.0.113.9"},
+    ):
+        assert get_client_ip(request) == "203.0.113.9"
+
+
+def test_forwarded_for_is_used_only_from_trusted_proxy(monkeypatch):
+    from flask import Flask, request
+    from security_helpers import get_client_ip
+    app = Flask(__name__)
+    monkeypatch.setenv("PESAGUARD_TRUSTED_PROXY_IPS", "10.0.0.0/8")
+    monkeypatch.setenv("PESAGUARD_TRUSTED_PROXY_COUNT", "1")
+    with app.test_request_context(
+        "/",
+        headers={"X-Forwarded-For": "198.51.100.42"},
+        environ_base={"REMOTE_ADDR": "10.0.0.7"},
+    ):
+        assert get_client_ip(request) == "198.51.100.42"
+
+
+def test_shared_secret_alone_does_not_authenticate_daraja_callback(monkeypatch):
+    from flask import Flask, request
+    from security_helpers import is_allowed_source
+    app = Flask(__name__)
+    monkeypatch.delenv("DARAJA_ALLOWED_IPS", raising=False)
+    monkeypatch.setenv("DARAJA_SHARED_SECRET", "legacy-secret")
+    with app.test_request_context("/", headers={"X-Daraja-Shared-Secret": "legacy-secret"}):
+        assert is_allowed_source("127.0.0.1", request) is False
 
 
 def test_webhook_health_returns_ok_when_services_available(webhook_client, monkeypatch):
