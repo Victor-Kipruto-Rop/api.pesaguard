@@ -123,7 +123,7 @@ def _enqueue_policy_email_event(session: Session, event: dict[str, Any]) -> str 
         "quiet_hours_end": tenant_settings.quiet_hours_end,
         "quiet_hours_timezone": tenant_settings.timezone,
     } if tenant_settings else None
-    if event_name == "transaction.completed":
+    if event_name in {"transaction.completed", "transaction.received"}:
         from .policy import _amount, _tenant_defaults
         amount = _amount(context)
         configured_currency = str(tenant_settings.currency if tenant_settings else "KES").upper()
