@@ -1,0 +1,68 @@
+"""Tenant notification settings, digest aggregation and quota tests."""
+from datetime import datetime, timezone
+from decimal import Decimal
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from pesaguard_backend_pipeline.communications.models import CommunicationNotification, CommunicationOutboxEntry
+from pesaguard_backend_pipeline.communications.notification_engine import (
+    NotificationDigest, NotificationDigestItem, TenantNotificationSettings, RedisTenantRateLimiter,
+    build_digest_message, get_or_create_settings, record_digest_event, validate_settings_patch,
+)
+from pesaguard_backend_pipeline.models import Base
+
+def db_session():
+    import pesaguard_backend_pipeline.communications.notification_engine  # noqa
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    return sessionmaker(bind=engine)()
+
+def test_tenant_settings_are_isolated_and_patch_validated():
+    db=db_session(); a=get_or_create_settings(db,"tenant-a"); b=get_or_create_settings(db,"tenant-b")
+    patch=validate_settings_patch({"digest_frequency":"hourly","timezone":"Africa/Nairobi","high_value_threshold":"250000.25","email_hourly_limit":8})
+    for key,value in patch.items(): setattr(a,key,value)
+    db.commit()
+    assert a.id != b.id and a.digest_frequency=="hourly" and b.digest_frequency=="daily"
+
+def test_invalid_settings_are_rejected():
+    for payload in ({"timezone":"Mars/Olympus"},{"tenant_id":"tenant-b"},{"email_hourly_limit":-1},{"digest_frequency":"every_second"}):
+        try: validate_settings_patch(payload)
+        except (ValueError,TypeError): pass
+        else: raise AssertionError("invalid settings payload accepted")
+
+def test_digest_membership_is_idempotent_and_uses_decimal_totals():
+    db=db_session(); get_or_create_settings(db,"tenant-a").digest_frequency="hourly"
+    now=datetime(2026,11,14,10,20,tzinfo=timezone.utc)
+    digest=record_digest_event(db,tenant_id="tenant-a",recipient="verified@example.test",event_id="evt-1",event_type="transaction.completed",amount="1250.25",currency="KES",outcome="success",occurred_at=now)
+    duplicate=record_digest_event(db,tenant_id="tenant-a",recipient="verified@example.test",event_id="evt-1",event_type="transaction.completed",amount="1250.25",currency="KES",outcome="success",occurred_at=now)
+    record_digest_event(db,tenant_id="tenant-a",recipient="verified@example.test",event_id="evt-2",event_type="transaction.failed",amount="10.00",currency="KES",outcome="failed",occurred_at=now)
+    db.commit()
+    assert digest.id==duplicate.id and digest.event_count==2
+    assert digest.successful_count==1 and digest.failed_count==1
+    assert Decimal(str(digest.total_amount))==Decimal("1260.25")
+    assert db.query(NotificationDigestItem).filter_by(tenant_id="tenant-a").count()==2
+    subject,body=build_digest_message(db,digest)
+    assert "hourly transaction summary" in subject and "1260.25" in body
+
+def test_digest_rejects_mixed_currencies():
+    db=db_session(); get_or_create_settings(db,"tenant-a").digest_frequency="daily"
+    now=datetime(2026,11,14,10,20,tzinfo=timezone.utc)
+    record_digest_event(db,tenant_id="tenant-a",recipient="x@example.test",event_id="1",event_type="transaction.completed",amount="1",currency="KES",outcome="success",occurred_at=now)
+    try: record_digest_event(db,tenant_id="tenant-a",recipient="x@example.test",event_id="2",event_type="transaction.completed",amount="1",currency="USD",outcome="success",occurred_at=now)
+    except ValueError: pass
+    else: raise AssertionError("mixed currencies were combined")
+
+class FakeRedis:
+    def __init__(self,fail=False): self.counts={}; self.fail=fail
+    def eval(self,script,key_count,key,expiry):
+        if self.fail: raise RuntimeError("redis unavailable")
+        self.counts[key]=self.counts.get(key,0)+1
+        return [self.counts[key],expiry]
+
+def test_redis_quota_is_tenant_scoped_and_fails_closed():
+    limiter=RedisTenantRateLimiter(FakeRedis())
+    assert limiter.acquire(tenant_id="tenant-a",channel="email",limit=1)["allowed"]
+    assert not limiter.acquire(tenant_id="tenant-a",channel="email",limit=1)["allowed"]
+    assert limiter.acquire(tenant_id="tenant-b",channel="email",limit=1)["allowed"]
+    unavailable=RedisTenantRateLimiter(FakeRedis(fail=True))
+    assert not unavailable.acquire(tenant_id="tenant-a",channel="email",limit=10)["allowed"]
+    assert unavailable.acquire(tenant_id="tenant-a",channel="email",limit=10,priority="critical")["allowed"]
