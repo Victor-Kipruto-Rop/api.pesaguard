@@ -31,7 +31,6 @@ from security_helpers import (
     is_payload_within_limit,
     sanitize_error_message,
 )
-from shared.daraja.validator import validate_daraja_callback
 from tenant_settings import TenantSettingsStore
 from validators import validate_daraja_payload
 from ingestion import IngestionError, IngestionService
@@ -288,8 +287,6 @@ def enforce_webhook_security():
         request.path in {"/webhook", "/webhook/", "/webhook/mpesa/confirmation", "/webhook/mpesa/validation"}
         or request.path.startswith("/daraja")
         or request.path.startswith("/webhook/")
-        or request.headers.get("X-Daraja-Shared-Secret") is not None
-        or request.headers.get("X-PesaGuard-Signature") is not None
     )
 
     if not is_payload_within_limit(
@@ -319,16 +316,6 @@ def enforce_webhook_security():
             response.headers["Retry-After"] = str(status.get("retry_after", 60))
             return response
 
-        daraja_signature = request.headers.get("X-Daraja-Signature")
-        if daraja_signature:
-            try:
-                _verify_daraja_signature(request.data, daraja_signature)
-            except Exception as e:
-                record_security_event()
-                logger.warning("Webhook signature verification failed", extra={"error": str(e)})
-                return jsonify({"ResultCode": 1, "ResultDesc": "Invalid signature"}), 403
-
-
 @require_auth("read:metrics")
 def _authenticated_metrics():
     return Response(build_metrics_payload(), mimetype="text/plain; version=0.0.4")
@@ -339,15 +326,6 @@ def metrics():
     if prometheus_token_matches(request):
         return Response(build_metrics_payload(), mimetype="text/plain; version=0.0.4")
     return _authenticated_metrics()
-
-
-def _verify_daraja_signature(request_body: bytes, signature: str) -> None:
-    """Verify incoming webhook signature from Daraja using constant-time comparison."""
-    consumer_secret = os.getenv("DARAJA_CONSUMER_SECRET", "")
-    if not consumer_secret:
-        raise ValueError("DARAJA_CONSUMER_SECRET not configured")
-    if not validate_daraja_callback(request_body, signature, consumer_secret):
-        raise ValueError("Signature mismatch")
 
 
 @app.route("/livez", methods=["GET"])
