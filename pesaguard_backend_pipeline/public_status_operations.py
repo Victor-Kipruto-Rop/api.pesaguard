@@ -39,6 +39,7 @@ HEARTBEAT_SERVICES = {
     "transaction-processing": "Transaction Processing",
     "reconciliation": "Reconciliation Engine",
     "notifications-email": "Notifications & Email Delivery",
+    "notification-consumer": "Notification Event Consumer",
     "background-processing": "Background Processing",
     "workflow-scheduler": "Workflow Scheduler",
     "webhooks": "Webhook Ingestion",
