@@ -220,6 +220,30 @@ def _enqueue_dashboard_in_app_event(session: Session, event: dict[str, Any], eve
     )
     return True
 
+def _tenant_quota_decision(session: Session, notification: CommunicationNotification):
+    """Apply a shared Redis quota before contacting an external provider."""
+    if notification.channel not in {"email", "sms"}:
+        return {"allowed": True, "reason": "not_rate_limited"}
+    from .notification_engine import RedisTenantRateLimiter, TenantNotificationSettings
+    settings = session.query(TenantNotificationSettings).filter_by(tenant_id=notification.tenant_id).one_or_none()
+    default_limit = 12 if notification.channel == "email" else 30
+    limit = int(getattr(settings, f"{notification.channel}_hourly_limit", default_limit))
+    try:
+        import redis
+        redis_url = os.getenv("REDIS_URL")
+        if not redis_url:
+            raise RuntimeError("REDIS_URL is not configured")
+        client = redis.Redis.from_url(redis_url, decode_responses=False, socket_connect_timeout=2, socket_timeout=2)
+        return RedisTenantRateLimiter(client).acquire(
+            tenant_id=notification.tenant_id, channel=notification.channel, limit=limit,
+            priority=notification.priority,
+        )
+    except Exception:
+        if notification.priority == "critical":
+            return {"allowed": True, "reason": "redis_unavailable_critical_override"}
+        return {"allowed": False, "reason": "rate_limiter_unavailable_fail_closed", "retry_after_seconds": 60}
+
+
 def process_outbox_once(
     session: Session,
     *,
@@ -235,6 +259,16 @@ def process_outbox_once(
     provider_failures: dict[str, int] = {}
     for entry in entries:
         notification = session.query(CommunicationNotification).filter_by(id=entry.notification_id).one()
+        quota = _tenant_quota_decision(session, notification)
+        if not quota.get("allowed"):
+            # Quota deferrals are not provider failures and must not consume retry budget.
+            entry.status = "retrying"
+            entry.available_at = datetime.now(timezone.utc) + timedelta(seconds=max(1, int(quota.get("retry_after_seconds", 60))))
+            entry.attempt_count = max(0, entry.attempt_count - 1)
+            entry.leased_by = None
+            entry.lease_expires_at = None
+            session.commit()
+            continue
         notification.status = transition(notification.status, "processing")
         _report_sla_breach_if_needed(session, notification)
         started_at = datetime.now(timezone.utc)
@@ -497,6 +531,42 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
                         event.setdefault("recipient_email", identity.email)
                     if identity.phone_verified and identity.phone:
                         event.setdefault("recipient", identity.phone)
+            # Only resolve digest recipients from an active, tenant-scoped verified identity.
+            verified_email = None
+            if tenant_id:
+                from models import UserIdentity
+                supplied_email = str(event.get("recipient_email") or "").strip().lower()
+                if supplied_email:
+                    verified_identity = session.query(UserIdentity).filter_by(
+                        tenant_id=tenant_id, email=supplied_email, email_verified=True, status="ACTIVE",
+                    ).one_or_none()
+                    if verified_identity is not None:
+                        verified_email = verified_identity.email
+            if user_id and tenant_id:
+                from models import UserIdentity
+                verified_identity = session.query(UserIdentity).filter_by(
+                    tenant_id=tenant_id, user_id=user_id, status="ACTIVE", email_verified=True,
+                ).one_or_none()
+                if verified_identity is not None:
+                    verified_email = verified_identity.email
+            event_name_for_digest = str(event.get("event") or "")
+            if verified_email and event_name_for_digest in {"transaction.completed", "transaction.failed", "transaction.reversed", "transaction.mismatch"}:
+                from .notification_engine import get_or_create_settings, record_digest_event
+                settings = get_or_create_settings(session, tenant_id)
+                try:
+                    amount = event.get("amount") or (event.get("context") or {}).get("amount") or "0"
+                    currency = str(event.get("currency") or (event.get("context") or {}).get("currency") or settings.currency).upper()
+                    amount_decimal = __import__("decimal").Decimal(str(amount))
+                    threshold = __import__("decimal").Decimal(str(settings.high_value_threshold))
+                    if amount_decimal < threshold:
+                        record_digest_event(
+                            session, tenant_id=tenant_id, recipient=verified_email, event_id=event_id,
+                            event_type=event_name_for_digest, amount=amount_decimal, currency=currency,
+                            outcome="failed" if event_name_for_digest in {"transaction.failed", "transaction.mismatch"} else "success",
+                            payload={"transaction_id": event.get("transaction_id") or event.get("resource_id")},
+                        )
+                except (ValueError, TypeError, ArithmeticError):
+                    logger.warning("Digest event rejected for tenant=%s event_id=%s", tenant_id, event_id)
             delivery_refs: dict[str, dict[str, Any]] = {}
             if (event.get("recipient") or event.get("recipient_phone") or event.get("recipient_email")
                     or event.get("recipient_user_id") or event.get("user_id")):
