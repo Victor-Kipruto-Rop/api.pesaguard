@@ -7,7 +7,7 @@ PesaGuard already contains several security primitives in the repository, includ
 - Flask route protection and admin-token checks in `app.py`.
 - JWT, RBAC and role enforcement helpers in `auth_rbac.py`, `rbac.py`, and related files.
 - Rate limiting in `rate_limiter.py`.
-- Webhook source validation and request-size helpers in `security_helpers.py` and shared validators.
+- Webhook source validation and request-size helpers in `security_helpers.py` and shared validators. Daraja callbacks are unsigned; the receiver requires an explicitly configured Safaricom source-IP allowlist and never treats the outbound consumer secret or a custom header as a provider signature.
 - Environment-driven configuration for secrets and credentials using `.env.example` and `.env`-style secret storage.
 - Dependency and security scan workflows in `.github/workflows/dependency-scan.yml`.
 
@@ -17,7 +17,7 @@ PesaGuard already contains several security primitives in the repository, includ
 - Store `SENTRY_DSN`, `SOURCERY_TOKEN`, provider credentials, and deployment secrets externally in the runtime environment or CI secret store.
 - Keep `send_default_pii=False` in Sentry configuration.
 - Do not log credentials, PINs, API keys, authorization headers, cookies, or tokens.
-- Continue to treat webhook payloads as untrusted and validate source, format, and signatures where available.
+- Treat Daraja callbacks as unsigned provider claims. Validate their source IP against CIDRs confirmed with Safaricom, validate payload format, enforce idempotency, and reconcile independently before treating an event as confirmed financial evidence. Do not claim a Daraja HMAC signature exists.
 
 ## Security areas that remain external or future
 
