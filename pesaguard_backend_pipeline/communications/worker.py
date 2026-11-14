@@ -767,15 +767,6 @@ def run_worker(session_factory: Callable[[], Session], *, provider_factory: Call
             except Exception:
                 session.rollback()
                 logger.exception("Notification digest scheduler failed")
-            from .notification_engine import queue_due_digests
-            try:
-                queued_digests = queue_due_digests(session, provider_factory=build_resend_email_provider, limit=25)
-                if queued_digests:
-                    session.commit()
-                    logger.info("Queued %s notification digests", queued_digests)
-            except Exception:
-                session.rollback()
-                logger.exception("Notification digest scheduler failed")
             processed = process_outbox_once(session, provider_factory=provider_factory, worker_id=worker_id)
             if processed:
                 wait = governor.wait_seconds("africas_talking")
