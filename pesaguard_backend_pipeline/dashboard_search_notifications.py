@@ -20,7 +20,7 @@ from models import (
 )
 
 
-class UserNotification(Base):
+class UserNotification(NotificationBase):
     """A durable in-app notification addressed to one user in one tenant."""
 
     __tablename__ = "user_notifications"
