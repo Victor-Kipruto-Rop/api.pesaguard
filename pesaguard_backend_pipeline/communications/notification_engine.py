@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any
 from zoneinfo import ZoneInfo
-from sqlalchemy import CheckConstraint, Column, DateTime, ForeignKey, Index, Integer, JSON, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import CheckConstraint, Column, DateTime, ForeignKey, Index, Integer, JSON, Numeric, String, Text, UniqueConstraint, text
 from sqlalchemy.orm import Session
 from pesaguard_backend_pipeline.models import Base
 
@@ -33,7 +33,7 @@ class TenantNotificationSettings(Base):
 
 class NotificationDigest(Base):
     __tablename__ = "notification_digests"
-    __table_args__ = (UniqueConstraint("tenant_id", "recipient", "frequency", "window_start", name="uq_notification_digest_window"), CheckConstraint("status IN ('collecting','ready','queued','sent','failed')", name="ck_notification_digest_status"), Index("ix_notification_digest_due", "status", "window_end"))
+    __table_args__ = (UniqueConstraint("tenant_id", "recipient", "frequency", "window_start", "currency", name="uq_notification_digest_window_currency"), CheckConstraint("status IN ('collecting','ready','queued','sent','failed')", name="ck_notification_digest_status"), Index("ix_notification_digest_due", "status", "window_end"))
     id = Column(String(64), primary_key=True, default=lambda: "dig_" + uuid.uuid4().hex)
     tenant_id = Column(String(128), nullable=False)
     recipient = Column(String(255), nullable=False)
@@ -122,6 +122,12 @@ def record_digest_event(session: Session, *, tenant_id: str, recipient: str, eve
     """Persist immutable digest membership; replayed events cannot double count."""
     if not tenant_id or not recipient or not event_id:
         raise ValueError("tenant_id, recipient and stable event_id are required")
+    # PostgreSQL advisory locks serialize duplicate deliveries and concurrent
+    # first inserts for the same tenant/recipient/window without process-local locks.
+    bind = session.get_bind()
+    if bind.dialect.name == "postgresql":
+        event_lock = f"digest-event:{tenant_id}:{recipient}:{event_id}"
+        session.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"), {"lock_key": event_lock})
     existing = session.query(NotificationDigestItem).filter_by(
         tenant_id=tenant_id, event_id=event_id, recipient=recipient,
     ).one_or_none()
@@ -140,8 +146,12 @@ def record_digest_event(session: Session, *, tenant_id: str, recipient: str, eve
         return None
     occurred_at = occurred_at or utc_now()
     start, end = _bounds(occurred_at, settings.digest_frequency, settings.timezone)
+    window_lock = f"digest-window:{tenant_id}:{recipient}:{settings.digest_frequency}:{start.isoformat()}:{normalized_currency}"
+    if bind.dialect.name == "postgresql":
+        session.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"), {"lock_key": window_lock})
     digest = session.query(NotificationDigest).filter_by(
-        tenant_id=tenant_id, recipient=recipient, frequency=settings.digest_frequency, window_start=start,
+        tenant_id=tenant_id, recipient=recipient, frequency=settings.digest_frequency,
+        window_start=start, currency=normalized_currency,
     ).with_for_update().one_or_none()
     if digest is None:
         digest = NotificationDigest(
