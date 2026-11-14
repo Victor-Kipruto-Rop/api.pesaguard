@@ -78,7 +78,7 @@ def test_public_status_lists_each_backend_check_and_deployed_site(public_status_
         "developer-api", "authentication-access", "organization-onboarding",
         "risk-fraud", "reports-exports", "transaction-ingestion",
         "transaction-processing", "reconciliation", "notifications-email",
-        "background-processing", "workflow-scheduler", "webhooks",
+        "notification-consumer", "background-processing", "workflow-scheduler", "webhooks",
     }
     heartbeat_ids = {
         "transaction-processing", "reconciliation", "notifications-email",
