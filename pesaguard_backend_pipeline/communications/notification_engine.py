@@ -22,6 +22,7 @@ class TenantNotificationSettings(Base):
     high_value_threshold = Column(Numeric(20, 4), nullable=False, default=Decimal("100000.00"), server_default="100000.00")
     currency = Column(String(3), nullable=False, default="KES", server_default="KES")
     channels_enabled = Column(JSON, nullable=False, default=lambda: {"in_app": True, "email": True, "sms": True, "webhook": False}, server_default='{"in_app":true,"email":true,"sms":true,"webhook":false}')
+    recipient_user_ids = Column(JSON, nullable=False, default=list, server_default="[]")
     email_hourly_limit = Column(Integer, nullable=False, default=12, server_default="12")
     sms_hourly_limit = Column(Integer, nullable=False, default=30, server_default="30")
     webhook_hourly_limit = Column(Integer, nullable=False, default=120, server_default="120")
@@ -101,7 +102,7 @@ def get_or_create_settings(session: Session, tenant_id: str):
     return row
 
 def validate_settings_patch(payload: dict[str, Any]) -> dict[str, Any]:
-    allowed = {"digest_frequency", "timezone", "high_value_threshold", "currency", "channels_enabled", "email_hourly_limit", "sms_hourly_limit", "webhook_hourly_limit", "quiet_hours_start", "quiet_hours_end", "enabled"}
+    allowed = {"digest_frequency", "timezone", "high_value_threshold", "currency", "channels_enabled", "email_hourly_limit", "sms_hourly_limit", "webhook_hourly_limit", "quiet_hours_start", "quiet_hours_end", "enabled", "recipient_user_ids"}
     if not isinstance(payload, dict) or set(payload) - allowed: raise ValueError("unsupported notification settings fields")
     result = dict(payload)
     if "digest_frequency" in result and result["digest_frequency"] not in {"realtime", "hourly", "daily", "weekly"}: raise ValueError("invalid digest_frequency")
@@ -125,6 +126,19 @@ def validate_settings_patch(payload: dict[str, Any]) -> dict[str, Any]:
     if ("quiet_hours_start" in result) != ("quiet_hours_end" in result): raise ValueError("quiet hours start and end must be updated together")
     if result.get("quiet_hours_start") and result.get("quiet_hours_start") == result.get("quiet_hours_end"):
         raise ValueError("quiet hours start and end must be different")
+    if "recipient_user_ids" in result:
+        recipients = result["recipient_user_ids"]
+        if not isinstance(recipients, list) or len(recipients) > 100:
+            raise ValueError("recipient_user_ids must be a list containing at most 100 user IDs")
+        normalized = []
+        for user_id in recipients:
+            if not isinstance(user_id, str) or not user_id.strip() or len(user_id.strip()) > 128:
+                raise ValueError("recipient_user_ids must contain non-empty user IDs of at most 128 characters")
+            value = user_id.strip()
+            if value in normalized:
+                raise ValueError("recipient_user_ids must not contain duplicates")
+            normalized.append(value)
+        result["recipient_user_ids"] = normalized
     if "channels_enabled" in result:
         channels = result["channels_enabled"]
         if not isinstance(channels, dict) or set(channels) - {"in_app", "email", "sms", "webhook"} or any(not isinstance(v, bool) for v in channels.values()): raise ValueError("channels_enabled must contain boolean channel flags")
