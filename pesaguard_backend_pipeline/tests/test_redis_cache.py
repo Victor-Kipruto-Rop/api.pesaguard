@@ -84,7 +84,6 @@ def test_redis_cache_used(webhook_client, monkeypatch):
     r1 = webhook_client.post(
         "/webhook/mpesa/confirmation",
         json=payload,
-        headers={"X-Daraja-Shared-Secret": "test-secret"}
     )
     assert r1.status_code == 200
 
