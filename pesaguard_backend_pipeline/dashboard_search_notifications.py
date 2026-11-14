@@ -313,7 +313,7 @@ def _add_workflow_notification(session, record, event_name):
         "support_case": "/support-requests",
     }
     route = workflow_routes.get(str(record.domain or ""))
-    create_user_notification(
+    item = create_user_notification(
         session,
         tenant_id=str(record.tenant_id),
         user_id=recipient_id,
