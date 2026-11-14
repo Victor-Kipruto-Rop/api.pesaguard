@@ -20,7 +20,7 @@ def upgrade() -> None:
         sa.Column("error_code", sa.String(64), nullable=False),
         sa.Column("error_detail", sa.Text(), nullable=False),
         sa.Column("payload", sa.JSON(), nullable=False, server_default=sa.text("'{}'")),
-        sa.Column("status", sa.String(16), nullable=False, server_default="open"),
+        sa.Column("status", sa.String(16), nullable=False, server_default=sa.text("'open'")),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
         sa.Column("resolved_at", sa.DateTime(timezone=True)),
         sa.UniqueConstraint(
