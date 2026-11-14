@@ -10,6 +10,7 @@ class CommunicationChannel(StrEnum):
     USSD = "ussd"
     WHATSAPP = "whatsapp"
     PUSH = "push"
+    WEBHOOK = "webhook"
 
 
 class CommunicationPriority(StrEnum):

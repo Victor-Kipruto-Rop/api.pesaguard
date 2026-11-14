@@ -21,7 +21,7 @@ x-observability-env: &observability-env
   PROMETHEUS_MULTIPROC_DIR: /tmp/pesaguard-prometheus
   KAFKA_LAG_TOPICS: ${KAFKA_LAG_TOPICS:-pesaguard.transactions.raw,pesaguard.reconciliation.exceptions,pesaguard.notifications.requested}
   PESAGUARD_EVENT_STATE_REDIS_URL: ${PESAGUARD_EVENT_STATE_REDIS_URL_DOCKER:-redis://redis:6379/1}
-  KAFKA_LAG_GROUPS: ${KAFKA_LAG_GROUPS:-reconciliation,communications}
+  KAFKA_LAG_GROUPS: ${KAFKA_LAG_GROUPS:-reconciliation,communications,pesaguard-communications}
   PYTHONPATH: /app:/app/pesaguard_backend_pipeline
 
 services:
@@ -386,6 +386,47 @@ services:
 
       migrate:
         condition: service_completed_successfully
+  notification_consumer:
+    build:
+      context: ../..
+      dockerfile: infra/docker/Dockerfile.worker
+    command: ["python", "../scripts/run_status_monitored_worker.py", "--service-id", "notification-consumer", "--", "python", "-m", "pesaguard_backend_pipeline.communications.consumer"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "from health import check_database_connection, check_redis_connectivity, check_kafka_connectivity; import sys; checks=(check_database_connection(), check_redis_connectivity(), check_kafka_connectivity()); sys.exit(0 if all(c.get('status') == 'ok' for c in checks) else 1)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    env_file:
+      - ${PESAGUARD_COMPOSE_ENV_FILE:-../../.env}
+    environment:
+      <<: [*residency-env, *observability-env]
+      OTEL_SERVICE_NAME: pesaguard-notification-consumer
+      DATABASE_URL: ${DATABASE_URL_DOCKER:?DATABASE_URL_DOCKER must be set}
+      REDIS_URL: ${REDIS_URL_DOCKER:?REDIS_URL_DOCKER must be set}
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS_DOCKER:?KAFKA_BOOTSTRAP_SERVERS_DOCKER must be set}
+      PESAGUARD_NOTIFICATION_TOPIC: ${PESAGUARD_NOTIFICATION_TOPIC:-pesaguard.notifications.requested}
+      PESAGUARD_NOTIFICATION_TRANSACTION_TOPIC: ${PESAGUARD_NOTIFICATION_TRANSACTION_TOPIC:-pesaguard.transactions.raw}
+      PESAGUARD_NOTIFICATION_GROUP: ${PESAGUARD_NOTIFICATION_GROUP:-pesaguard-communications}
+      PESAGUARD_NOTIFICATION_AUTO_OFFSET_RESET: ${PESAGUARD_NOTIFICATION_AUTO_OFFSET_RESET:-latest}
+      PESAGUARD_NOTIFICATION_CONSUMER_RETRY_SECONDS: ${PESAGUARD_NOTIFICATION_CONSUMER_RETRY_SECONDS:-5}
+      SENTRY_DSN: ${SENTRY_DSN:-}
+      SENTRY_ENVIRONMENT: ${SENTRY_ENVIRONMENT:-development}
+      SENTRY_RELEASE: ${SENTRY_RELEASE:-}
+      SENTRY_TRACES_SAMPLE_RATE: ${SENTRY_TRACES_SAMPLE_RATE:-0.1}
+      SENTRY_PROFILES_SAMPLE_RATE: ${SENTRY_PROFILES_SAMPLE_RATE:-0.0}
+      SENTRY_SEND_DEFAULT_PII: ${SENTRY_SEND_DEFAULT_PII:-false}
+    depends_on:
+      redpanda:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
 volumes:
   pgdata:
   wal_archive:

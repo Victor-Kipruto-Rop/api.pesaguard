@@ -30,7 +30,7 @@ PUBLIC_SERVICE_IDS = {
     "public-website", "tenant-dashboard", "developer-platform", "documentation", "status-site",
     "developer-api", "authentication-access", "organization-onboarding", "risk-fraud", "reports-exports",
     "transaction-ingestion", "transaction-processing", "reconciliation", "notifications-email",
-    "background-processing", "workflow-scheduler", "webhooks",
+    "notification-consumer", "background-processing", "workflow-scheduler", "webhooks",
     "all",
 }
 
@@ -39,6 +39,7 @@ HEARTBEAT_SERVICES = {
     "transaction-processing": "Transaction Processing",
     "reconciliation": "Reconciliation Engine",
     "notifications-email": "Notifications & Email Delivery",
+    "notification-consumer": "Notification Event Consumer",
     "background-processing": "Background Processing",
     "workflow-scheduler": "Workflow Scheduler",
     "webhooks": "Webhook Ingestion",
