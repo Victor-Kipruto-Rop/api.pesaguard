@@ -586,7 +586,8 @@ def create_dashboard_search_notifications_blueprint(session_factory, require_aut
             return jsonify({"data": {
                 "digest_frequency": settings.digest_frequency, "timezone": settings.timezone,
                 "high_value_threshold": str(settings.high_value_threshold), "currency": settings.currency,
-                "channels_enabled": settings.channels_enabled, "email_hourly_limit": settings.email_hourly_limit,
+                "channels_enabled": settings.channels_enabled, "recipient_user_ids": settings.recipient_user_ids or [],
+                "email_hourly_limit": settings.email_hourly_limit,
                 "sms_hourly_limit": settings.sms_hourly_limit, "webhook_hourly_limit": settings.webhook_hourly_limit, "quiet_hours_start": settings.quiet_hours_start,
                 "quiet_hours_end": settings.quiet_hours_end, "enabled": bool(settings.enabled),
             }})
@@ -615,6 +616,21 @@ def create_dashboard_search_notifications_blueprint(session_factory, require_aut
         session = session_factory()
         try:
             settings = get_or_create_settings(session, tenant_id)
+            if "recipient_user_ids" in patch:
+                from models import UserIdentity
+                requested_ids = patch["recipient_user_ids"]
+                if requested_ids:
+                    identities = session.query(UserIdentity).filter(
+                        UserIdentity.tenant_id == tenant_id,
+                        UserIdentity.user_id.in_(requested_ids),
+                        UserIdentity.status == "ACTIVE",
+                    ).all()
+                    verified_ids = {
+                        identity.user_id for identity in identities
+                        if (identity.email_verified and identity.email) or (identity.phone_verified and identity.phone)
+                    }
+                    if verified_ids != set(requested_ids):
+                        return jsonify({"error": "invalid_notification_recipients", "message": "Every recipient must be an active user in this tenant with a verified email address or phone number."}), 400
             for key, value in patch.items():
                 setattr(settings, key, int(value) if key == "enabled" else value)
             settings.updated_at = datetime.now(timezone.utc)
@@ -622,13 +638,43 @@ def create_dashboard_search_notifications_blueprint(session_factory, require_aut
             return jsonify({"data": {
                 "digest_frequency": settings.digest_frequency, "timezone": settings.timezone,
                 "high_value_threshold": str(settings.high_value_threshold), "currency": settings.currency,
-                "channels_enabled": settings.channels_enabled, "email_hourly_limit": settings.email_hourly_limit,
+                "channels_enabled": settings.channels_enabled, "recipient_user_ids": settings.recipient_user_ids or [],
+                "email_hourly_limit": settings.email_hourly_limit,
                 "sms_hourly_limit": settings.sms_hourly_limit, "webhook_hourly_limit": settings.webhook_hourly_limit, "quiet_hours_start": settings.quiet_hours_start,
                 "quiet_hours_end": settings.quiet_hours_end, "enabled": bool(settings.enabled),
             }})
         except Exception:
             session.rollback()
             raise
+        finally:
+            session.close()
+
+    @bp.get("/notification-recipients")
+    @require_auth_fn()
+    def list_notification_recipients():
+        user, tenant_id, user_id = _user_context()
+        if not tenant_id or not user_id:
+            return jsonify({"error": "tenant_context_required"}), 403
+        if not _allowed(user, ("manage:settings", "manage:notifications")):
+            return jsonify({"error": "permission_denied"}), 403
+        from models import UserIdentity
+        session = session_factory()
+        try:
+            identities = session.query(UserIdentity).filter_by(
+                tenant_id=tenant_id, status="ACTIVE",
+            ).order_by(UserIdentity.display_name.asc(), UserIdentity.user_id.asc()).limit(500).all()
+            return jsonify({"data": [
+                {
+                    "user_id": identity.user_id,
+                    "display_name": identity.display_name or identity.email or identity.user_id,
+                    "email": identity.email if identity.email_verified else None,
+                    "email_verified": bool(identity.email_verified),
+                    "phone": identity.phone if identity.phone_verified else None,
+                    "phone_verified": bool(identity.phone_verified),
+                }
+                for identity in identities
+                if (identity.email_verified and identity.email) or (identity.phone_verified and identity.phone)
+            ]})
         finally:
             session.close()
 
