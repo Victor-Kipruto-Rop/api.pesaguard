@@ -17,11 +17,11 @@ class TenantNotificationSettings(Base):
     __table_args__ = (UniqueConstraint("tenant_id", name="uq_tenant_notification_settings_tenant"), CheckConstraint("digest_frequency IN ('realtime','hourly','daily','weekly')", name="ck_notification_digest_frequency"), CheckConstraint("email_hourly_limit >= 0 AND sms_hourly_limit >= 0 AND webhook_hourly_limit >= 0", name="ck_notification_channel_limits"), CheckConstraint("high_value_threshold >= 0", name="ck_notification_threshold_nonnegative"))
     id = Column(String(64), primary_key=True, default=lambda: "tns_" + uuid.uuid4().hex)
     tenant_id = Column(String(128), nullable=False)
-    digest_frequency = Column(String(16), nullable=False, default="daily", server_default="daily")
-    timezone = Column(String(64), nullable=False, default="Africa/Nairobi", server_default="Africa/Nairobi")
+    digest_frequency = Column(String(16), nullable=False, default="daily", server_default=text("'daily'"))
+    timezone = Column(String(64), nullable=False, default="Africa/Nairobi", server_default=text("'Africa/Nairobi'"))
     high_value_threshold = Column(Numeric(20, 4), nullable=False, default=Decimal("100000.00"), server_default="100000.00")
-    currency = Column(String(3), nullable=False, default="KES", server_default="KES")
-    channels_enabled = Column(JSON, nullable=False, default=lambda: {"in_app": True, "email": True, "sms": True, "webhook": False}, server_default='{"in_app":true,"email":true,"sms":true,"webhook":false}')
+    currency = Column(String(3), nullable=False, default="KES", server_default=text("'KES'"))
+    channels_enabled = Column(JSON, nullable=False, default=lambda: {"in_app": True, "email": True, "sms": True, "webhook": False}, server_default=text("""'{"in_app":true,"email":true,"sms":true,"webhook":false}'"""))
     recipient_user_ids = Column(JSON, nullable=False, default=list, server_default=text("'[]'"))
     email_hourly_limit = Column(Integer, nullable=False, default=12, server_default="12")
     sms_hourly_limit = Column(Integer, nullable=False, default=30, server_default="30")
@@ -29,7 +29,7 @@ class TenantNotificationSettings(Base):
     quiet_hours_start = Column(String(5), nullable=True)
     quiet_hours_end = Column(String(5), nullable=True)
     enabled = Column(Integer, nullable=False, default=1, server_default="1")
-    updated_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, server_default="now()")
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, server_default=func.now())
     created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, server_default=func.now())
 
 class NotificationDigest(Base):
@@ -39,10 +39,10 @@ class NotificationDigest(Base):
     tenant_id = Column(String(128), nullable=False)
     recipient = Column(String(255), nullable=False)
     frequency = Column(String(16), nullable=False)
-    currency = Column(String(3), nullable=False, default="KES", server_default="KES")
+    currency = Column(String(3), nullable=False, default="KES", server_default=text("'KES'"))
     window_start = Column(DateTime(timezone=True), nullable=False)
     window_end = Column(DateTime(timezone=True), nullable=False)
-    status = Column(String(16), nullable=False, default="collecting", server_default="collecting")
+    status = Column(String(16), nullable=False, default="collecting", server_default=text("'collecting'"))
     event_count = Column(Integer, nullable=False, default=0, server_default="0")
     successful_count = Column(Integer, nullable=False, default=0, server_default="0")
     failed_count = Column(Integer, nullable=False, default=0, server_default="0")
@@ -53,8 +53,8 @@ class NotificationDigest(Base):
     failure_reason = Column(Text, nullable=True)
     queued_at = Column(DateTime(timezone=True), nullable=True)
     sent_at = Column(DateTime(timezone=True), nullable=True)
-    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, server_default="now()")
-    updated_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, server_default="now()")
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, server_default=func.now())
 
 class NotificationDigestItem(Base):
     __tablename__ = "notification_digest_items"
@@ -69,8 +69,8 @@ class NotificationDigestItem(Base):
     outcome = Column(String(24), nullable=False)
     event_type = Column(String(96), nullable=False)
     occurred_at = Column(DateTime(timezone=True), nullable=False)
-    payload = Column(JSON, nullable=False, default=dict, server_default="{}")
-    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, server_default="now()")
+    payload = Column(JSON, nullable=False, default=dict, server_default=text("'{}'"))
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, server_default=func.now())
 
 class NotificationEventDeadLetter(Base):
     """Durable quarantine for malformed notification Kafka events."""
@@ -88,9 +88,9 @@ class NotificationEventDeadLetter(Base):
     event_id = Column(String(128), nullable=True)
     error_code = Column(String(64), nullable=False)
     error_detail = Column(Text, nullable=False)
-    payload = Column(JSON, nullable=False, default=dict, server_default="{}")
+    payload = Column(JSON, nullable=False, default=dict, server_default=text("'{}'"))
     status = Column(String(16), nullable=False, default="open", server_default=text("'open'"))
-    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, server_default="now()")
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, server_default=func.now())
     resolved_at = Column(DateTime(timezone=True), nullable=True)
 
 
