@@ -962,7 +962,7 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
                             bool(tenant_settings.enabled) and tenant_settings.channels_enabled.get("in_app", True)
                         )
                         if push_enabled:
-                                from .application.notification_service import NotificationService
+                            from .application.notification_service import NotificationService
                             from .core.enums import CommunicationChannel
                             from .providers.factory import build_default_provider_for_channel
                             title_body = {
