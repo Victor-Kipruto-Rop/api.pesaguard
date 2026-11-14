@@ -87,7 +87,6 @@ def test_gateway_to_notification_trace_survives_every_boundary(monkeypatch, capl
         "/webhook/mpesa/confirmation",
         json=payload,
         headers={
-            "X-Daraja-Shared-Secret": DARAJA_SECRET,
             "X-Trace-ID": trace_id,
             "X-Correlation-ID": correlation_id,
             "X-Tenant-ID": "tenant-a",
