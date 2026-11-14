@@ -222,7 +222,16 @@ def build_digest_message(session: Session, digest: NotificationDigest):
     items = session.query(NotificationDigestItem).filter_by(tenant_id=digest.tenant_id, digest_id=digest.id).order_by(NotificationDigestItem.occurred_at.asc()).all()
     if not items: raise ValueError("empty digest cannot be dispatched")
     subject = "PesaGuard " + digest.frequency + " transaction summary"
-    lines = ["Transaction summary for " + digest.tenant_id, "Period: " + digest.window_start.isoformat() + " to " + digest.window_end.isoformat(), "Transactions: " + str(digest.event_count), "Successful: " + str(digest.successful_count), "Failed: " + str(digest.failed_count), "Total volume: " + digest.currency + " " + format(Decimal(str(digest.total_amount)), ".2f")]
+    reported_count = sum(1 for item in items if item.event_type == "transaction.received")
+    lines = [
+        "Transaction summary for " + digest.tenant_id,
+        "Period: " + digest.window_start.isoformat() + " to " + digest.window_end.isoformat(),
+        "Transaction events: " + str(digest.event_count),
+        "Provider-reported transactions: " + str(reported_count),
+        "Confirmed completed: " + str(digest.successful_count),
+        "Failed or exception events: " + str(digest.failed_count),
+        "Total volume: " + digest.currency + " " + format(Decimal(str(digest.total_amount)), ".2f"),
+    ]
     if digest.highest_amount is not None: lines.append("Highest transaction: " + digest.currency + " " + format(Decimal(str(digest.highest_amount)), ".2f"))
     lines.append("Open PesaGuard to review the full transaction ledger.")
     return subject, "\n".join(lines)
