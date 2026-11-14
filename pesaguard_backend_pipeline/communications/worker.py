@@ -478,6 +478,8 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
             # so channel workers never guess an email or mobile number.
             user_id = str(event.get("recipient_user_id") or event.get("user_id") or "").strip()
             tenant_id = str(event.get("tenant_id") or "").strip()
+            if event.get("recipient_phone") and not event.get("recipient"):
+                event["recipient"] = event["recipient_phone"]
             if user_id and tenant_id:
                 from models import UserIdentity
                 identity = session.query(UserIdentity).filter_by(
@@ -489,7 +491,8 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
                     if identity.phone_verified and identity.phone:
                         event.setdefault("recipient", identity.phone)
             delivery_refs: dict[str, dict[str, Any]] = {}
-            if event.get("recipient") or event.get("recipient_user_id") or event.get("user_id"):
+            if (event.get("recipient") or event.get("recipient_phone") or event.get("recipient_email")
+                    or event.get("recipient_user_id") or event.get("user_id")):
                 from .application.notification_service import NotificationService
                 event_name = str(event.get("event") or "")
                 push_event_types = {
