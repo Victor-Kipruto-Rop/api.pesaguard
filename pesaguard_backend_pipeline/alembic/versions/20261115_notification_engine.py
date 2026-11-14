@@ -14,6 +14,7 @@ def upgrade() -> None:
         sa.Column("high_value_threshold", sa.Numeric(20,4), nullable=False, server_default="100000.00"),
         sa.Column("currency", sa.String(3), nullable=False, server_default="KES"),
         sa.Column("channels_enabled", sa.JSON(), nullable=False, server_default=sa.text("""'{"in_app":true,"email":true,"sms":true,"webhook":false}'""")),
+        sa.Column("recipient_user_ids", sa.JSON(), nullable=False, server_default=sa.text("'[]'")),
         sa.Column("email_hourly_limit", sa.Integer(), nullable=False, server_default="12"),
         sa.Column("sms_hourly_limit", sa.Integer(), nullable=False, server_default="30"),
         sa.Column("webhook_hourly_limit", sa.Integer(), nullable=False, server_default="120"),
