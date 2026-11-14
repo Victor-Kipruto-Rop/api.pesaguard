@@ -248,7 +248,7 @@ def _enqueue_dashboard_in_app_event(session: Session, event: dict[str, Any], eve
         return False
     # Routine successful payments stay in the ledger and digest stream; only
     # high-value successes become individual tenant inbox alerts.
-    if event_name == "transaction.completed":
+    if event_name in {"transaction.completed", "transaction.received"}:
         from .policy import _tenant_defaults, _amount
         from .notification_engine import TenantNotificationSettings
         amount = _amount(context)
@@ -263,7 +263,7 @@ def _enqueue_dashboard_in_app_event(session: Session, event: dict[str, Any], eve
     identity = None
     user_id = str(
         event.get("recipient_user_id") or event.get("user_id")
-        or (event.get("recipient") if event.get("delivery_channel") == "push" else "")
+        or (event.get("recipient") if event.get("delivery_channel") in {"push", "multi", "all"} else "")
         or ""
     ).strip()
     if user_id:
