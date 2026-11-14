@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any
 from zoneinfo import ZoneInfo
-from sqlalchemy import CheckConstraint, Column, DateTime, ForeignKey, Index, Integer, JSON, Numeric, String, Text, UniqueConstraint, func, text
+from sqlalchemy import CheckConstraint, Column, DateTime, ForeignKey, Index, Integer, JSON, Numeric, String, Text, UniqueConstraint, func, or_, text
 from sqlalchemy.orm import Session
 from pesaguard_backend_pipeline.models import Base
 
@@ -34,7 +34,7 @@ class TenantNotificationSettings(Base):
 
 class NotificationDigest(Base):
     __tablename__ = "notification_digests"
-    __table_args__ = (UniqueConstraint("tenant_id", "recipient", "frequency", "window_start", "currency", name="uq_notification_digest_window_currency"), CheckConstraint("status IN ('collecting','ready','queued','sent','failed')", name="ck_notification_digest_status"), Index("ix_notification_digest_due", "status", "window_end"))
+    __table_args__ = (UniqueConstraint("tenant_id", "recipient", "frequency", "window_start", "currency", name="uq_notification_digest_window_currency"), CheckConstraint("status IN ('collecting','ready','queued','sent','failed')", name="ck_notification_digest_status"), Index("ix_notification_digest_due", "status", "window_end"), Index("ix_notification_digest_retry_due", "status", "next_attempt_at", "window_end"))
     id = Column(String(64), primary_key=True, default=lambda: "dig_" + uuid.uuid4().hex)
     tenant_id = Column(String(128), nullable=False)
     recipient = Column(String(255), nullable=False)
@@ -51,6 +51,8 @@ class NotificationDigest(Base):
     highest_event_id = Column(String(128), nullable=True)
     notification_id = Column(String(64), ForeignKey("communication_notifications.id"), nullable=True)
     failure_reason = Column(Text, nullable=True)
+    attempt_count = Column(Integer, nullable=False, default=0, server_default="0")
+    next_attempt_at = Column(DateTime(timezone=True), nullable=True)
     queued_at = Column(DateTime(timezone=True), nullable=True)
     sent_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, server_default=func.now())
@@ -247,16 +249,29 @@ def queue_due_digests(session: Session, *, provider_factory, now=None, limit=100
     from pesaguard_backend_pipeline.communications.core.enums import CommunicationChannel, CommunicationPriority
     from pesaguard_backend_pipeline.communications.core.interfaces import NotificationRequest
     now = now or utc_now()
-    rows = session.query(NotificationDigest).filter(NotificationDigest.status.in_(("collecting", "ready")), NotificationDigest.window_end <= now).order_by(NotificationDigest.window_end.asc()).with_for_update(skip_locked=True).limit(limit).all()
+    rows = session.query(NotificationDigest).filter(
+        NotificationDigest.status.in_(("collecting", "ready")),
+        NotificationDigest.window_end <= now,
+        or_(NotificationDigest.next_attempt_at.is_(None), NotificationDigest.next_attempt_at <= now),
+    ).order_by(NotificationDigest.window_end.asc()).with_for_update(skip_locked=True).limit(limit).all()
     queued = 0
     for digest in rows:
         try:
             subject, message = build_digest_message(session, digest)
+            digest.attempt_count += 1
             notification = NotificationService(session, provider_factory()).enqueue(NotificationRequest(tenant_id=digest.tenant_id, recipient=digest.recipient, message=message, channel=CommunicationChannel.EMAIL, priority=CommunicationPriority.BULK, template_id="transaction.digest", idempotency_key="digest:" + digest.id + ":email", variables={"purpose": "transactional", "subject": subject, "digest_id": digest.id}, correlation_id=digest.id))
-            digest.notification_id, digest.status, digest.queued_at = notification.id, "queued", now; digest.updated_at = now; queued += 1
+            digest.notification_id, digest.status, digest.queued_at = notification.id, "queued", now
+            digest.next_attempt_at = None
+            digest.failure_reason = None
+            digest.updated_at = now
+            queued += 1
         except Exception as exc:
-            # Provider/configuration failures leave the closed digest retryable.
-            digest.status, digest.failure_reason = "ready", type(exc).__name__; digest.updated_at = now
+            # Provider/configuration failures leave the closed digest retryable with bounded backoff.
+            delay = min(3600, 30 * (2 ** min(max(digest.attempt_count - 1, 0), 7)))
+            digest.status = "ready"
+            digest.failure_reason = type(exc).__name__
+            digest.next_attempt_at = now + timedelta(seconds=delay)
+            digest.updated_at = now
     session.flush()
     return queued
 
