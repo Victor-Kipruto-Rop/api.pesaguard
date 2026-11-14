@@ -171,11 +171,15 @@ class RedisTenantRateLimiter:
     SCRIPT = "local n=redis.call('INCR',KEYS[1]); if n==1 then redis.call('EXPIRE',KEYS[1],ARGV[1]) end; return {n,redis.call('TTL',KEYS[1])}"
     def __init__(self, redis_client): self.redis = redis_client
     def acquire(self, *, tenant_id: str, channel: str, limit: int, priority="normal", window_seconds=3600):
+        if priority == "critical":
+            return {"allowed": True, "reason": "critical_priority_override", "remaining": 0}
         if limit <= 0: return {"allowed": False, "reason": "tenant_limit_disabled", "remaining": 0}
-        bucket = int(utc_now().timestamp()) // window_seconds
+        timestamp = int(utc_now().timestamp())
+        bucket = timestamp // window_seconds
+        expires_in = max(1, window_seconds - (timestamp % window_seconds))
         key = "pesaguard:notification-quota:" + tenant_id + ":" + channel + ":" + str(bucket)
         try:
-            count, ttl = self.redis.eval(self.SCRIPT, 1, key, window_seconds); count, ttl = int(count), max(int(ttl), 0)
+            count, ttl = self.redis.eval(self.SCRIPT, 1, key, expires_in); count, ttl = int(count), max(int(ttl), 0)
             return {"allowed": count <= limit, "reason": "allowed" if count <= limit else "tenant_hourly_limit", "remaining": max(limit-count, 0), "retry_after_seconds": ttl}
         except Exception:
             if priority == "critical": return {"allowed": True, "reason": "redis_unavailable_critical_override", "remaining": 0}
