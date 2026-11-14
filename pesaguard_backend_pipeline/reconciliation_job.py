@@ -117,12 +117,39 @@ signal.signal(signal.SIGTERM, _signal_handler)
 
 
 def dispatch_discrepancy_alert(evaluation: Dict[str, Any], tenant_id: Optional[str] = None) -> Dict[str, Any]:
-    """Queue multi-channel alerts without calling communication providers in reconciliation."""
+    """Publish reconciliation/fraud alerts to explicitly configured tenant recipients."""
     if evaluation.get("status") not in {"needs_review", "missing_payment"} and not evaluation.get("anomalies"):
         return {"status": "skipped", "trans_id": evaluation.get("trans_id")}
 
     tid = tenant_id or evaluation.get("tenant_id") or DEFAULT_TENANT_ID
-    return enqueue_notification_event(discrepancy_notification_event(evaluation, str(tid)))
+    fraud = evaluation.get("fraud_risk") if isinstance(evaluation.get("fraud_risk"), dict) else {}
+    risk_level = str(fraud.get("risk_level") or "").upper()
+    if risk_level in {"HIGH", "CRITICAL"}:
+        from communications.events import fraud_notification_event
+        event = fraud_notification_event(
+            {
+                "risk_score": fraud.get("score") or fraud.get("risk_score"),
+                "transaction_id": evaluation.get("trans_id") or evaluation.get("transaction_id"),
+                "severity": evaluation.get("severity") or risk_level.lower(),
+                "summary": "A high-risk transaction was flagged during reconciliation.",
+                "reason_codes": fraud.get("reason_codes") or [],
+            },
+            str(tid),
+            event="fraud.suspected",
+        )
+    else:
+        from communications.events import discrepancy_notification_event
+        event = discrepancy_notification_event(evaluation, str(tid))
+    stable_id = hashlib.sha256(
+        f"{tid}:{evaluation.get('trans_id') or evaluation.get('transaction_id') or ''}:{event.get('event')}".encode("utf-8")
+    ).hexdigest()
+    event["event_id"] = "reconciliation-alert:" + stable_id
+    session = AuditSession()
+    try:
+        from communications.events import publish_tenant_notification_event
+        return publish_tenant_notification_event(session, event)
+    finally:
+        session.close()
 
 
 def _persist_transaction_quality_findings(session, evaluation: Dict[str, Any], tenant_id: str, trans_id: str, provider_id: str) -> int:
