@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
+from decimal import Decimal
 from typing import Any, Mapping
 import uuid
 
@@ -9,6 +10,21 @@ from topics import TOPIC_COMMUNICATION_AUDIT, TOPIC_NOTIFICATION_EVENTS, TOPIC_N
 NOTIFICATION_EVENT_TOPIC = TOPIC_NOTIFICATION_EVENTS
 NOTIFICATION_STATUS_TOPIC = TOPIC_NOTIFICATION_STATUS
 COMMUNICATION_AUDIT_TOPIC = TOPIC_COMMUNICATION_AUDIT
+
+def _json_safe(value: Any) -> Any:
+    """Normalize financial and timestamp values before publishing JSON events."""
+    if isinstance(value, Decimal):
+        return format(value, "f")
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, Mapping):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_json_safe(item) for item in value]
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return str(value)
+
 
 SUPPORTED_NOTIFICATION_EVENTS = frozenset({
     "transaction.received",
@@ -54,7 +70,7 @@ def build_notification_event(
         "event_id": normalized_event_id,
         "tenant_id": tenant_id.strip(),
         "recipient": recipient.strip() if isinstance(recipient, str) and recipient.strip() else None,
-        "context": dict(context or {}),
+        "context": _json_safe(dict(context or {})),
         "correlation_id": correlation_id,
         "trace_id": trace_id,
         "occurred_at": datetime.now(timezone.utc).isoformat(),
@@ -115,7 +131,7 @@ def publish_notification_event(payload: Mapping[str, Any], topic: str = NOTIFICA
         future = producer.send(
             topic,
             key=event_id.encode("utf-8"),
-            value={**dict(payload), "recipient_user_id": recipient, "delivery_channel": "multi"},
+            value=_json_safe({**dict(payload), "recipient_user_id": recipient, "delivery_channel": "multi"}),
             headers=[("tenant_id", tenant_id.encode("utf-8"))],
         )
         # Do not report success until the broker acknowledges the durable write.
