@@ -570,7 +570,7 @@ def create_dashboard_search_notifications_blueprint(session_factory, require_aut
         user, tenant_id, user_id = _user_context()
         if not tenant_id or not user_id:
             return jsonify({"error": "tenant_context_required"}), 403
-        if not _allowed(user, ("manage:settings", "manage:notifications", "read:settings")):
+        if not _allowed(user, ("manage:settings", "view:settings")):
             return jsonify({"error": "permission_denied"}), 403
         from pesaguard_backend_pipeline.communications.notification_engine import get_or_create_settings
         session = session_factory()
