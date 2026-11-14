@@ -177,6 +177,8 @@ def record_digest_event(session: Session, *, tenant_id: str, recipient: str, eve
     value = Decimal(str(amount))
     if not value.is_finite() or value < 0:
         raise ValueError("amount must be a non-negative decimal")
+    if value > Decimal("9999999999999999.9999") or value != value.quantize(Decimal("0.0001")):
+        raise ValueError("amount exceeds the supported precision for a transaction digest")
     settings = get_or_create_settings(session, tenant_id)
     if not settings.enabled or settings.digest_frequency == "realtime" or not settings.channels_enabled.get("email", True):
         return None
@@ -207,7 +209,10 @@ def record_digest_event(session: Session, *, tenant_id: str, recipient: str, eve
         payload=payload if isinstance(payload, dict) else {},
     ))
     digest.event_count += 1
-    digest.total_amount = Decimal(str(digest.total_amount or 0)) + value
+    next_total = Decimal(str(digest.total_amount or 0)) + value
+    if next_total > Decimal("99999999999999999999.9999"):
+        raise ValueError("digest total exceeds supported monetary precision")
+    digest.total_amount = next_total
     if str(outcome).lower() in {"failed", "rejected", "error", "mismatch"}:
         digest.failed_count += 1
     elif str(outcome).lower() in {"success", "successful", "completed", "delivered"}:
