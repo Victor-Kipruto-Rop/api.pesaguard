@@ -180,7 +180,8 @@ class NotificationPolicyEngine:
         context = dict(context or {})
         handler = getattr(self, f"_decide_{event.replace('.', '_')}", None)
         if handler is None:
-            return PolicyDecision((CommunicationChannel.EMAIL,), CommunicationPriority.NORMAL)
+            # Unknown event types must fail closed rather than send unsolicited email.
+            return PolicyDecision((), CommunicationPriority.LOW, reasons=("unsupported_event_fail_closed",))
         decision = handler(tenant_id, context, config)
         return self._apply_quiet_hours(decision, config, customer_preference)
 
