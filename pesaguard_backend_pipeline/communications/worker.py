@@ -471,9 +471,23 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
     for message in consumer:
         session = session_factory()
         try:
-            event = message.value
+            event = dict(message.value)
             event_id = str(event.get("event_id") or event.get("id") or
                             f"{message.topic}:{message.partition}:{message.offset}")
+            # Resolve user-addressed events against the tenant's verified identity
+            # so channel workers never guess an email or mobile number.
+            user_id = str(event.get("recipient_user_id") or event.get("user_id") or "").strip()
+            tenant_id = str(event.get("tenant_id") or "").strip()
+            if user_id and tenant_id:
+                from models import UserIdentity
+                identity = session.query(UserIdentity).filter_by(
+                    tenant_id=tenant_id, user_id=user_id, status="ACTIVE",
+                ).one_or_none()
+                if identity is not None:
+                    if identity.email_verified and identity.email:
+                        event.setdefault("recipient_email", identity.email)
+                    if identity.phone_verified and identity.phone:
+                        event.setdefault("recipient", identity.phone)
             delivery_refs: dict[str, dict[str, Any]] = {}
             if event.get("recipient") or event.get("recipient_user_id") or event.get("user_id"):
                 from .application.notification_service import NotificationService
