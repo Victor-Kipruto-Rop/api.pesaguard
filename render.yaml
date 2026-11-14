@@ -215,7 +215,11 @@ projects:
                 sync: false
               - key: DARAJA_CONSUMER_SECRET
                 sync: false
-              - key: DARAJA_SHARED_SECRET
+              - key: DARAJA_ALLOWED_IPS
+                sync: false
+              - key: PESAGUARD_TRUSTED_PROXY_IPS
+                sync: false
+              - key: PESAGUARD_TRUSTED_PROXY_COUNT
                 sync: false
               - key: OTEL_SERVICE_NAME
                 value: pesaguard-api
