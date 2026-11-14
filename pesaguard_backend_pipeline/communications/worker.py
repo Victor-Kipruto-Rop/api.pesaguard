@@ -122,6 +122,14 @@ def _enqueue_policy_email_event(session: Session, event: dict[str, Any]) -> str 
         "quiet_hours_end": tenant_settings.quiet_hours_end,
         "quiet_hours_timezone": tenant_settings.timezone,
     } if tenant_settings else None
+    if event_name == "transaction.completed":
+        from .policy import _amount, _tenant_defaults
+        amount = _amount(context)
+        configured_currency = str(tenant_settings.currency if tenant_settings else "KES").upper()
+        event_currency = str(context.get("currency") or configured_currency).upper()
+        threshold = Decimal(str(tenant_settings.high_value_threshold if tenant_settings else _tenant_defaults(None)["high_value_threshold"]))
+        if amount is None or event_currency != configured_currency or amount < threshold:
+            return False
     decision = NotificationPolicyEngine().decide(event_name, tenant_id=tenant_id, tenant_config=policy_config, context=context)
     if CommunicationChannel.EMAIL not in decision.channels:
         return False
@@ -244,8 +252,10 @@ def _enqueue_dashboard_in_app_event(session: Session, event: dict[str, Any], eve
         from .notification_engine import TenantNotificationSettings
         amount = _amount(context)
         tenant_settings = session.query(TenantNotificationSettings).filter_by(tenant_id=tenant_id).one_or_none()
+        configured_currency = str(tenant_settings.currency if tenant_settings else "KES").upper()
+        event_currency = str(context.get("currency") or configured_currency).upper()
         threshold = Decimal(str(tenant_settings.high_value_threshold if tenant_settings else _tenant_defaults(None)["high_value_threshold"]))
-        if amount is None or amount < threshold:
+        if amount is None or event_currency != configured_currency or amount < threshold:
             return False
 
     from models import UserIdentity
@@ -703,8 +713,7 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
                 from .notification_engine import get_or_create_settings, record_digest_event
                 settings = get_or_create_settings(session, tenant_id)
                 try:
-                    event_context = event.get("context") if isinstance(event.get("context"), dict) else {}
-                    amount = event.get("amount") or event_context.get("amount") or "0"
+                    amount = event_context.get("amount") or "0"
                     currency = str(event_context.get("currency") or settings.currency).upper()
                     amount_decimal = __import__("decimal").Decimal(str(amount))
                     threshold = __import__("decimal").Decimal(str(settings.high_value_threshold))
