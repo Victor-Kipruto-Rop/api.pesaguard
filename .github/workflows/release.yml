@@ -140,12 +140,14 @@ jobs:
           RECONCILIATION_DEPLOY_HOOK: ${{ secrets.RENDER_STAGING_RECONCILIATION_DEPLOY_HOOK }}
           RQ_DEPLOY_HOOK: ${{ secrets.RENDER_STAGING_RQ_DEPLOY_HOOK }}
           COMMUNICATIONS_DEPLOY_HOOK: ${{ secrets.RENDER_STAGING_COMMUNICATIONS_DEPLOY_HOOK }}
+          NOTIFICATION_CONSUMER_DEPLOY_HOOK: ${{ secrets.RENDER_STAGING_NOTIFICATION_CONSUMER_DEPLOY_HOOK }}
           SCHEDULER_DEPLOY_HOOK: ${{ secrets.RENDER_STAGING_SCHEDULER_DEPLOY_HOOK }}
           HEALTH_URL: ${{ secrets.STAGING_HEALTH_URL }}
           API_SERVICE_ID: ${{ vars.RENDER_STAGING_API_SERVICE_ID }}
           RECONCILIATION_SERVICE_ID: ${{ vars.RENDER_STAGING_RECONCILIATION_SERVICE_ID }}
           RQ_SERVICE_ID: ${{ vars.RENDER_STAGING_RQ_SERVICE_ID }}
           COMMUNICATIONS_SERVICE_ID: ${{ vars.RENDER_STAGING_COMMUNICATIONS_SERVICE_ID }}
+          NOTIFICATION_CONSUMER_SERVICE_ID: ${{ vars.RENDER_STAGING_NOTIFICATION_CONSUMER_SERVICE_ID }}
           SCHEDULER_SERVICE_ID: ${{ vars.RENDER_STAGING_SCHEDULER_SERVICE_ID }}
         shell: bash
         run: |
@@ -154,9 +156,9 @@ jobs:
           for name in DATABASE_URL JWT_SECRET_KEY PROVIDER_ENCRYPTION_KEY \
             PESAGUARD_PAYLOAD_ENCRYPTION_KEY RENDER_API_KEY API_DEPLOY_HOOK \
             RECONCILIATION_DEPLOY_HOOK RQ_DEPLOY_HOOK COMMUNICATIONS_DEPLOY_HOOK \
-            SCHEDULER_DEPLOY_HOOK HEALTH_URL API_SERVICE_ID \
+            NOTIFICATION_CONSUMER_DEPLOY_HOOK SCHEDULER_DEPLOY_HOOK HEALTH_URL API_SERVICE_ID \
             RECONCILIATION_SERVICE_ID RQ_SERVICE_ID COMMUNICATIONS_SERVICE_ID \
-            SCHEDULER_SERVICE_ID; do
+            NOTIFICATION_CONSUMER_SERVICE_ID SCHEDULER_SERVICE_ID; do
             if [[ -z "${!name}" ]]; then
               echo "::error title=Missing staging configuration::$name is required in the staging GitHub environment"
               missing=1
@@ -206,6 +208,7 @@ jobs:
           RECONCILIATION_DEPLOY_HOOK: ${{ secrets.RENDER_STAGING_RECONCILIATION_DEPLOY_HOOK }}
           RQ_DEPLOY_HOOK: ${{ secrets.RENDER_STAGING_RQ_DEPLOY_HOOK }}
           COMMUNICATIONS_DEPLOY_HOOK: ${{ secrets.RENDER_STAGING_COMMUNICATIONS_DEPLOY_HOOK }}
+          NOTIFICATION_CONSUMER_DEPLOY_HOOK: ${{ secrets.RENDER_STAGING_NOTIFICATION_CONSUMER_DEPLOY_HOOK }}
           SCHEDULER_DEPLOY_HOOK: ${{ secrets.RENDER_STAGING_SCHEDULER_DEPLOY_HOOK }}
         shell: bash
         run: |
@@ -229,6 +232,7 @@ jobs:
           deploy_one reconciliation "$RECONCILIATION_DEPLOY_HOOK"
           deploy_one rq "$RQ_DEPLOY_HOOK"
           deploy_one communications "$COMMUNICATIONS_DEPLOY_HOOK"
+          deploy_one notification_consumer "$NOTIFICATION_CONSUMER_DEPLOY_HOOK"
           deploy_one scheduler "$SCHEDULER_DEPLOY_HOOK"
       - name: Wait for every Render service deployment to become live
         env:
@@ -237,11 +241,13 @@ jobs:
           RECONCILIATION_SERVICE_ID: ${{ vars.RENDER_STAGING_RECONCILIATION_SERVICE_ID }}
           RQ_SERVICE_ID: ${{ vars.RENDER_STAGING_RQ_SERVICE_ID }}
           COMMUNICATIONS_SERVICE_ID: ${{ vars.RENDER_STAGING_COMMUNICATIONS_SERVICE_ID }}
+          NOTIFICATION_CONSUMER_SERVICE_ID: ${{ vars.RENDER_STAGING_NOTIFICATION_CONSUMER_SERVICE_ID }}
           SCHEDULER_SERVICE_ID: ${{ vars.RENDER_STAGING_SCHEDULER_SERVICE_ID }}
           API_DEPLOY_ID: ${{ steps.deploy.outputs.api_deploy_id }}
           RECONCILIATION_DEPLOY_ID: ${{ steps.deploy.outputs.reconciliation_deploy_id }}
           RQ_DEPLOY_ID: ${{ steps.deploy.outputs.rq_deploy_id }}
           COMMUNICATIONS_DEPLOY_ID: ${{ steps.deploy.outputs.communications_deploy_id }}
+          NOTIFICATION_CONSUMER_DEPLOY_ID: ${{ steps.deploy.outputs.notification_consumer_deploy_id }}
           SCHEDULER_DEPLOY_ID: ${{ steps.deploy.outputs.scheduler_deploy_id }}
         shell: bash
         run: |
@@ -279,6 +285,7 @@ jobs:
           wait_for_deploy reconciliation "$RECONCILIATION_SERVICE_ID" "$RECONCILIATION_DEPLOY_ID"
           wait_for_deploy rq "$RQ_SERVICE_ID" "$RQ_DEPLOY_ID"
           wait_for_deploy communications "$COMMUNICATIONS_SERVICE_ID" "$COMMUNICATIONS_DEPLOY_ID"
+          wait_for_deploy notification_consumer "$NOTIFICATION_CONSUMER_SERVICE_ID" "$NOTIFICATION_CONSUMER_DEPLOY_ID"
           wait_for_deploy scheduler "$SCHEDULER_SERVICE_ID" "$SCHEDULER_DEPLOY_ID"
       - name: Wait for API dependency readiness at this revision
         env:

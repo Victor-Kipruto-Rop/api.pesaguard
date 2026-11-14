@@ -11,6 +11,7 @@ import json
 import os
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 from typing import Any, Mapping
 
@@ -51,11 +52,12 @@ class PolicyDecision:
 
 # Default thresholds are tenant-overridable via tenant configuration.
 _DEFAULTS: dict[str, Any] = {
-    "high_value_threshold": 100_000.0,
-    "very_high_value_threshold": 500_000.0,
+    "digest_frequency": "daily",
+    "high_value_threshold": "100000.00",
+    "very_high_value_threshold": "500000.00",
     "currency": "KES",
-    "reconciliation_analyst_max": 1_000.0,
-    "reconciliation_manager_max": 100_000.0,
+    "reconciliation_analyst_max": "1000.00",
+    "reconciliation_manager_max": "100000.00",
     "fraud_critical_score": 85,
     "fraud_high_score": 60,
     "fraud_medium_score": 35,
@@ -100,22 +102,24 @@ def risk_class_for_score(score: float | None, config: Mapping[str, Any]) -> Risk
     return RiskClass.LOW
 
 
-def _amount(context: Mapping[str, Any]) -> float | None:
+def _amount(context: Mapping[str, Any]) -> Decimal | None:
     for key in ("amount", "value", "trans_amount"):
         value = context.get(key)
         if value is None:
             continue
         try:
-            return abs(float(value))
-        except (TypeError, ValueError):
+            amount = abs(Decimal(str(value)))
+            if amount.is_finite():
+                return amount
+        except (InvalidOperation, TypeError, ValueError):
             continue
     return None
 
 
 def _reconciliation_escalation(context: Mapping[str, Any], config: Mapping[str, Any]) -> PolicyDecision:
-    difference = abs(_amount(context) or 0.0)
-    analyst_max = float(config["reconciliation_analyst_max"])
-    manager_max = float(config["reconciliation_manager_max"])
+    difference = _amount(context) or Decimal("0")
+    analyst_max = Decimal(str(config["reconciliation_analyst_max"]))
+    manager_max = Decimal(str(config["reconciliation_manager_max"]))
     if difference <= analyst_max:
         return PolicyDecision(
             channels=(CommunicationChannel.EMAIL,),
@@ -180,7 +184,8 @@ class NotificationPolicyEngine:
         context = dict(context or {})
         handler = getattr(self, f"_decide_{event.replace('.', '_')}", None)
         if handler is None:
-            return PolicyDecision((CommunicationChannel.EMAIL,), CommunicationPriority.NORMAL)
+            # Unknown event types must fail closed rather than send unsolicited email.
+            return PolicyDecision((), CommunicationPriority.LOW, reasons=("unsupported_event_fail_closed",))
         decision = handler(tenant_id, context, config)
         return self._apply_quiet_hours(decision, config, customer_preference)
 
@@ -219,9 +224,33 @@ class NotificationPolicyEngine:
 
     # -- individual event policies -------------------------------------------
 
+    def _decide_transaction_received(self, tenant_id: str, context: Mapping[str, Any], config: Mapping[str, Any]) -> PolicyDecision:
+        """Routine provider-reported transactions are digested; high-value ones alert immediately."""
+        amount = _amount(context)
+        if amount is not None and amount >= Decimal(str(config["high_value_threshold"])):
+            return PolicyDecision(
+                channels=(CommunicationChannel.SMS, CommunicationChannel.EMAIL),
+                priority=CommunicationPriority.HIGH,
+                template="transaction.high_value_provider_reported",
+                fallback_channels=(CommunicationChannel.EMAIL,),
+                reasons=("high_value_provider_reported_transaction",),
+            )
+        if config.get("digest_frequency") == "realtime":
+            return PolicyDecision(
+                channels=(CommunicationChannel.SMS, CommunicationChannel.EMAIL),
+                priority=CommunicationPriority.NORMAL,
+                template="transaction.realtime",
+                reasons=("tenant_realtime_transaction_notifications",),
+            )
+        return PolicyDecision(
+            channels=(),
+            priority=CommunicationPriority.LOW,
+            reasons=("routine_transaction_digest_only",),
+        )
+
     def _decide_transaction_completed(self, tenant_id: str, context: Mapping[str, Any], config: Mapping[str, Any]) -> PolicyDecision:
         amount = _amount(context)
-        if amount is not None and amount >= float(config["very_high_value_threshold"]):
+        if amount is not None and amount >= Decimal(str(config["very_high_value_threshold"])):
             return PolicyDecision(
                 channels=(CommunicationChannel.SMS, CommunicationChannel.EMAIL, CommunicationChannel.VOICE),
                 priority=CommunicationPriority.HIGH,
@@ -229,7 +258,7 @@ class NotificationPolicyEngine:
                 fallback_channels=(CommunicationChannel.EMAIL,),
                 reasons=("very_high_value_transaction",),
             )
-        if amount is not None and amount >= float(config["high_value_threshold"]):
+        if amount is not None and amount >= Decimal(str(config["high_value_threshold"])):
             return PolicyDecision(
                 channels=(CommunicationChannel.SMS, CommunicationChannel.EMAIL, CommunicationChannel.VOICE),
                 priority=CommunicationPriority.HIGH,

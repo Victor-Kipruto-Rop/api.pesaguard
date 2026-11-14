@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
+from decimal import Decimal
 from typing import Any, Mapping
 import uuid
 
@@ -9,6 +10,21 @@ from topics import TOPIC_COMMUNICATION_AUDIT, TOPIC_NOTIFICATION_EVENTS, TOPIC_N
 NOTIFICATION_EVENT_TOPIC = TOPIC_NOTIFICATION_EVENTS
 NOTIFICATION_STATUS_TOPIC = TOPIC_NOTIFICATION_STATUS
 COMMUNICATION_AUDIT_TOPIC = TOPIC_COMMUNICATION_AUDIT
+
+def _json_safe(value: Any) -> Any:
+    """Normalize financial and timestamp values before publishing JSON events."""
+    if isinstance(value, Decimal):
+        return format(value, "f")
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, Mapping):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_json_safe(item) for item in value]
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return str(value)
+
 
 SUPPORTED_NOTIFICATION_EVENTS = frozenset({
     "transaction.received",
@@ -54,7 +70,7 @@ def build_notification_event(
         "event_id": normalized_event_id,
         "tenant_id": tenant_id.strip(),
         "recipient": recipient.strip() if isinstance(recipient, str) and recipient.strip() else None,
-        "context": dict(context or {}),
+        "context": _json_safe(dict(context or {})),
         "correlation_id": correlation_id,
         "trace_id": trace_id,
         "occurred_at": datetime.now(timezone.utc).isoformat(),
@@ -112,12 +128,14 @@ def publish_notification_event(payload: Mapping[str, Any], topic: str = NOTIFICA
         from ..producer import _producer_manager
 
         producer = _producer_manager.get_producer()
-        producer.send(
+        future = producer.send(
             topic,
             key=event_id.encode("utf-8"),
-            value={**dict(payload), "delivery_channel": "push"},
+            value=_json_safe({**dict(payload), "recipient_user_id": recipient, "delivery_channel": "multi"}),
             headers=[("tenant_id", tenant_id.encode("utf-8"))],
         )
+        # Do not report success until the broker acknowledges the durable write.
+        future.get(timeout=10)
         return True
     except Exception:
         logging.getLogger("pesaguard.communications").exception(
@@ -202,3 +220,37 @@ def publish_status_event(payload: Mapping[str, Any], topic: str = NOTIFICATION_S
         except Exception:
             pass
         return False
+
+def publish_tenant_notification_event(session, payload: Mapping[str, Any], topic: str = NOTIFICATION_EVENT_TOPIC) -> dict[str, Any]:
+    """Fan out one committed business event only to explicitly selected tenant users.
+
+    Call after the source business transaction commits. Per-recipient Kafka keys
+    and downstream idempotency keep retries safe without tenant-wide broadcasts.
+    """
+    tenant_id = str(payload.get("tenant_id") or "").strip()
+    event_id = str(payload.get("event_id") or "").strip()
+    if not tenant_id or not event_id or not payload.get("event"):
+        raise ValueError("tenant_id, event_id and event are required")
+    from .notification_engine import TenantNotificationSettings
+
+    settings = session.query(TenantNotificationSettings).filter_by(tenant_id=tenant_id).one_or_none()
+    if settings is None or not settings.enabled:
+        return {"status": "skipped", "reason": "tenant_notifications_disabled", "recipient_count": 0}
+    recipients = list(dict.fromkeys(
+        value.strip() for value in (settings.recipient_user_ids or [])
+        if isinstance(value, str) and value.strip()
+    ))
+    if not recipients:
+        return {"status": "skipped", "reason": "no_configured_recipients", "recipient_count": 0}
+    published = 0
+    for user_id in recipients:
+        recipient_event = {
+            **dict(payload),
+            "recipient": user_id,
+            "recipient_user_id": user_id,
+            "delivery_channel": "multi",
+        }
+        if not publish_notification_event(recipient_event, topic=topic):
+            raise RuntimeError(f"notification event publish failed for tenant recipient {user_id}")
+        published += 1
+    return {"status": "queued", "recipient_count": published}

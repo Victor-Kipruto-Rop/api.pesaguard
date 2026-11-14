@@ -172,7 +172,7 @@ The monitor automatically opens or updates an incident when the measured overall
 
 The existing Render workflow-scheduler worker owns the central monitor loop. It calls `POST /public/status/monitor` every 60 seconds using `PESAGUARD_STATUS_MONITOR_TOKEN`; this avoids creating a separate billable Cron Job. The GitHub Actions monitor workflow is manual-only as an emergency trigger and does not poll on a schedule.
 
-The Render staging Blueprint wraps the existing reconciliation, RQ transaction/webhook/background, communications and workflow-scheduler workers with `scripts/run_status_monitored_worker.py`. Each wrapper sends a heartbeat every 30 seconds. A heartbeat expires after 120 seconds; missing/stale workers are never presented as operational. The worker IDs are `transaction-processing`, `reconciliation`, `notifications-email`, `workflow-scheduler`, `background-processing` and `webhooks`. Only the IDs explicitly allowlisted by the API are accepted.
+The Render staging Blueprint wraps the reconciliation, RQ transaction/webhook/background, communications, dedicated notification event-consumer and workflow-scheduler workers with `scripts/run_status_monitored_worker.py`. Each wrapper sends a heartbeat every 30 seconds. A heartbeat expires after 120 seconds; missing/stale workers are never presented as operational. The worker IDs are `transaction-processing`, `reconciliation`, `notifications-email`, `notification-consumer`, `workflow-scheduler`, `background-processing` and `webhooks`. Only the IDs explicitly allowlisted by the API are accepted.
 
 External HTTP probes cover:
 - `https://api.pesaguard.co.ke/health` and the API's internal dependency readiness;

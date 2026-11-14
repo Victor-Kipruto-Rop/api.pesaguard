@@ -95,7 +95,7 @@ python -m pip install -r pesaguard_backend_pipeline/requirements-dev.txt
 $env:PYTHONPATH = "."
 $env:DATABASE_URL = "postgresql://pesaguard:pesaguard@localhost:5432/pesaguard_test"
 $env:REDIS_URL = "redis://localhost:6379/0"
-$env:DARAJA_SHARED_SECRET = "local-test-only-secret"
+$env:DARAJA_ALLOWED_IPS = "127.0.0.1"
 $env:JWT_SECRET_KEY = "local-test-jwt-secret-with-at-least-32-bytes"
 alembic -c pesaguard_backend_pipeline/alembic.ini upgrade head
 pytest -v --tb=short --durations=10

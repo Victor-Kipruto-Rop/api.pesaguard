@@ -13,7 +13,7 @@ x-observability-env: &observability-env
   PESAGUARD_SHARED_METRICS: ${PESAGUARD_SHARED_METRICS:-1}
   PROMETHEUS_MULTIPROC_DIR: /tmp/pesaguard-prometheus
   KAFKA_LAG_TOPICS: ${KAFKA_LAG_TOPICS:-pesaguard.transactions.raw,pesaguard.reconciliation.exceptions,pesaguard.notifications.requested}
-  KAFKA_LAG_GROUPS: ${KAFKA_LAG_GROUPS:-reconciliation,communications}
+  KAFKA_LAG_GROUPS: ${KAFKA_LAG_GROUPS:-reconciliation,communications,pesaguard-communications}
   PYTHONPATH: /app:/app/pesaguard_backend_pipeline
 
 services:
@@ -240,6 +240,7 @@ services:
       <<: [*residency-env, *observability-env]
       DATABASE_URL: ${DATABASE_URL_DOCKER:?DATABASE_URL_DOCKER must be set}
       KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS_DOCKER:?KAFKA_BOOTSTRAP_SERVERS_DOCKER must be set}
+      REDIS_URL: ${REDIS_URL_DOCKER:?REDIS_URL_DOCKER must be set}
       PESAGUARD_NOTIFICATION_TOPIC: ${PESAGUARD_NOTIFICATION_TOPIC:-pesaguard.notifications.requested}
       SENTRY_DSN: ${SENTRY_DSN:-}
       SENTRY_ENVIRONMENT: ${SENTRY_ENVIRONMENT:-production}
@@ -250,6 +251,65 @@ services:
     depends_on:
       - redpanda
       - postgres
+
+  notification_consumer:
+    build:
+      context: ../..
+      dockerfile: infra/docker/Dockerfile.worker
+    command: ["python", "../scripts/run_status_monitored_worker.py", "--service-id", "notification-consumer", "--", "python", "-m", "pesaguard_backend_pipeline.communications.consumer"]
+    env_file:
+      - ${PESAGUARD_COMPOSE_ENV_FILE:-../../.env}
+    environment:
+      <<: [*residency-env, *observability-env]
+      OTEL_SERVICE_NAME: pesaguard-notification-consumer
+      DATABASE_URL: ${DATABASE_URL_DOCKER:?DATABASE_URL_DOCKER must be set}
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS_DOCKER:?KAFKA_BOOTSTRAP_SERVERS_DOCKER must be set}
+      REDIS_URL: ${REDIS_URL_DOCKER:?REDIS_URL_DOCKER must be set}
+      PESAGUARD_NOTIFICATION_TOPIC: ${PESAGUARD_NOTIFICATION_TOPIC:-pesaguard.notifications.requested}
+      PESAGUARD_NOTIFICATION_TRANSACTION_TOPIC: ${PESAGUARD_NOTIFICATION_TRANSACTION_TOPIC:-pesaguard.transactions.raw}
+      PESAGUARD_NOTIFICATION_GROUP: ${PESAGUARD_NOTIFICATION_GROUP:-pesaguard-communications}
+      PESAGUARD_NOTIFICATION_AUTO_OFFSET_RESET: ${PESAGUARD_NOTIFICATION_AUTO_OFFSET_RESET:-latest}
+      SENTRY_DSN: ${SENTRY_DSN:-}
+      SENTRY_ENVIRONMENT: ${SENTRY_ENVIRONMENT:-production}
+      SENTRY_RELEASE: ${SENTRY_RELEASE:-}
+      SENTRY_TRACES_SAMPLE_RATE: ${SENTRY_TRACES_SAMPLE_RATE:-0.1}
+      SENTRY_PROFILES_SAMPLE_RATE: ${SENTRY_PROFILES_SAMPLE_RATE:-0.0}
+      SENTRY_SEND_DEFAULT_PII: ${SENTRY_SEND_DEFAULT_PII:-false}
+    depends_on:
+      - redpanda
+      - postgres
+      - redis
+    restart: unless-stopped
+
+
+  notification_consumer:
+    build:
+      context: ../..
+      dockerfile: infra/docker/Dockerfile.worker
+    command: ["python", "../scripts/run_status_monitored_worker.py", "--service-id", "notification-consumer", "--", "python", "-m", "pesaguard_backend_pipeline.communications.consumer"]
+    env_file:
+      - ${PESAGUARD_COMPOSE_ENV_FILE:-../../.env}
+    environment:
+      <<: [*residency-env, *observability-env]
+      OTEL_SERVICE_NAME: pesaguard-notification-consumer
+      DATABASE_URL: ${DATABASE_URL_DOCKER:?DATABASE_URL_DOCKER must be set}
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS_DOCKER:?KAFKA_BOOTSTRAP_SERVERS_DOCKER must be set}
+      REDIS_URL: ${REDIS_URL_DOCKER:?REDIS_URL_DOCKER must be set}
+      PESAGUARD_NOTIFICATION_TOPIC: ${PESAGUARD_NOTIFICATION_TOPIC:-pesaguard.notifications.requested}
+      PESAGUARD_NOTIFICATION_GROUP: ${PESAGUARD_NOTIFICATION_GROUP:-pesaguard-communications}
+      PESAGUARD_NOTIFICATION_AUTO_OFFSET_RESET: ${PESAGUARD_NOTIFICATION_AUTO_OFFSET_RESET:-earliest}
+      SENTRY_DSN: ${SENTRY_DSN:-}
+      SENTRY_ENVIRONMENT: ${SENTRY_ENVIRONMENT:-production}
+      SENTRY_RELEASE: ${SENTRY_RELEASE:-}
+      SENTRY_TRACES_SAMPLE_RATE: ${SENTRY_TRACES_SAMPLE_RATE:-0.1}
+      SENTRY_PROFILES_SAMPLE_RATE: ${SENTRY_PROFILES_SAMPLE_RATE:-0.0}
+      SENTRY_SEND_DEFAULT_PII: ${SENTRY_SEND_DEFAULT_PII:-false}
+    depends_on:
+      - redpanda
+      - postgres
+      - redis
+    restart: unless-stopped
+
 
 volumes:
   pgdata:
