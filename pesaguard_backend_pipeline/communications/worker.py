@@ -167,7 +167,10 @@ def _enqueue_policy_webhook_event(session: Session, event: dict[str, Any], event
     from .outbox import enqueue_notification
 
     settings = session.query(TenantNotificationSettings).filter_by(tenant_id=tenant_id).one_or_none()
-    if settings is None or not settings.enabled or not settings.channels_enabled.get("webhook", False):
+    priority = CommunicationPriority.CRITICAL if event_name.startswith(("fraud.", "security.")) else CommunicationPriority.HIGH if event_name in {"transaction.failed", "transaction.mismatch", "reconciliation.exception_created"} else CommunicationPriority.NORMAL
+    if settings is None:
+        return None
+    if priority != CommunicationPriority.CRITICAL and (not settings.enabled or not settings.channels_enabled.get("webhook", False)):
         return None
     subscribers = session.query(WebhookConfig).filter_by(tenant_id=tenant_id, active=True).all()
     if not any(event_name in (subscription.event_types or []) for subscription in subscribers):
@@ -187,7 +190,6 @@ def _enqueue_policy_webhook_event(session: Session, event: dict[str, Any], event
         "data": safe_context,
     }
     now = datetime.now(timezone.utc)
-    priority = CommunicationPriority.CRITICAL if event_name.startswith(("fraud.", "security.")) else CommunicationPriority.HIGH if event_name in {"transaction.failed", "transaction.mismatch", "reconciliation.exception_created"} else CommunicationPriority.NORMAL
     notification = CommunicationNotification(
         id=f"comm_{uuid.uuid4().hex}", tenant_id=tenant_id, channel=CommunicationChannel.WEBHOOK.value,
         recipient="tenant", message=json.dumps(payload, separators=(",", ":"), default=str),
