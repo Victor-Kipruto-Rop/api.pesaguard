@@ -335,7 +335,7 @@ def process_outbox_once(
     use_configured_provider_factory = provider_factory is None
     provider_factory = provider_factory or build_sms_provider
     worker_id = worker_id or f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
-    entries = claim_entries(session, worker_id=worker_id, limit=limit)
+    entries = claim_entries(session, worker_id=worker_id, limit=limit, lease_seconds=240)
     provider_failures: dict[str, int] = {}
     for entry in entries:
         notification = session.query(CommunicationNotification).filter_by(id=entry.notification_id).one()
