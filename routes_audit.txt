@@ -208,3 +208,8 @@ PUT /escalation-rules/<rule_id> -> write:escalation_rules
 PUT /webhooks/<webhook_id> -> manage:webhooks
 GET /api/v1/reconciliation/results -> read:transactions
 GET /api/v1/fraud/assessments -> read:transactions
+GET /api/v1/search -> session
+GET /api/v1/notifications -> session
+GET /api/v1/notifications/unread-count -> session
+PATCH /api/v1/notifications/<notification_id>/read -> session
+POST /api/v1/notifications/read-all -> session
