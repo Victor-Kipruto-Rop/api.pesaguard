@@ -186,6 +186,28 @@ def test_workflow_notification_queues_email_and_policy_approved_textbee_sms(inbo
     assert item["deliveries"]["email"]["status"] == "queued"
     assert item["deliveries"]["sms"]["status"] == "queued"
 
+
+def test_policy_approved_kafka_event_is_mirrored_into_in_app_inbox(inbox_client):
+    _, SessionLocal, _ = inbox_client
+    from pesaguard_backend_pipeline.communications.worker import _enqueue_dashboard_in_app_event
+    with SessionLocal() as session:
+        session.add(UserIdentity(
+            user_id="user-a", tenant_id="tenant-a", external_id="idp:user-a",
+            email="operator@example.test", email_verified=True, status="ACTIVE",
+        ))
+        session.commit()
+        event = {
+            "tenant_id": "tenant-a",
+            "recipient_user_id": "user-a",
+            "event": "fraud.confirmed",
+            "event_id": "fraud-event-001",
+            "context": {"title": "Fraud alert", "summary": "A confirmed fraud event needs review."},
+        }
+        assert _enqueue_dashboard_in_app_event(session, event, "fraud-event-001") is True
+        session.commit()
+        assert _enqueue_dashboard_in_app_event(session, event, "fraud-event-001") is False
+        assert session.query(UserNotification).filter_by(tenant_id="tenant-a", user_id="user-a").count() == 1
+
 def test_identity_endpoint_exposes_verified_permission_context(inbox_client):
     client, _, _ = inbox_client
     response = client.get("/api/v1/iam/identity")
