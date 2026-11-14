@@ -870,6 +870,7 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
                         continue
                     normalized_events = [dict(source_event)]
 
+                channel_failures = []
                 for event in normalized_events:
                     event = dict(event)
                     event_id = str(event.get("event_id") or event.get("id") or
@@ -938,6 +939,7 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
                             logger.warning("Digest event rejected for tenant=%s event_id=%s", tenant_id, event_id)
 
                     delivery_refs: dict[str, dict[str, Any]] = {}
+                    failed_channels = []
                     event_name = str(event.get("event") or "")
                     push_event_types = {
                         "transaction.received": "transaction_received",
@@ -974,32 +976,62 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
                                 "security_alert": ("Security alert", "A security event requires your attention. Open PesaGuard to review."),
                                 "integration_unavailable": ("M-Pesa connection issue", "The M-Pesa integration is unavailable. Check PesaGuard for status."),
                             }[push_event_type]
-                            NotificationService(session, build_default_provider_for_channel(CommunicationChannel.PUSH)).enqueue(NotificationRequest(
-                                tenant_id=tenant_id,
-                                recipient=user_id,
-                                message=title_body[1],
-                                channel=CommunicationChannel.PUSH,
-                                priority=CommunicationPriority.HIGH if push_event_type in {"security_alert", "integration_unavailable", "reconciliation_exception"} else CommunicationPriority.NORMAL,
-                                idempotency_key=f"fcm:{event_id}:{user_id}",
-                                variables={"event_type": push_event_type, "event_id": event_id},
-                                correlation_id=event.get("correlation_id"),
-                                trace_id=event.get("trace_id"),
-                            ))
+                            try:
+                                NotificationService(session, build_default_provider_for_channel(CommunicationChannel.PUSH)).enqueue(NotificationRequest(
+                                    tenant_id=tenant_id,
+                                    recipient=user_id,
+                                    message=title_body[1],
+                                    channel=CommunicationChannel.PUSH,
+                                    priority=CommunicationPriority.HIGH if push_event_type in {"security_alert", "integration_unavailable", "reconciliation_exception"} else CommunicationPriority.NORMAL,
+                                    idempotency_key=f"fcm:{event_id}:{user_id}",
+                                    variables={"event_type": push_event_type, "event_id": event_id},
+                                    correlation_id=event.get("correlation_id"),
+                                    trace_id=event.get("trace_id"),
+                                ))
+                            except Exception as exc:
+                                failed_channels.append(f"push:{type(exc).__name__}")
                     if delivery_channel != "push":
                         channel_event_id = f"{event_id}:{user_id}" if user_id else event_id
                         if delivery_channel in {None, "", "sms", "textbee", "africas_talking", "multi", "all"}:
-                            sms_id = _enqueue_policy_sms_event(session, {**event, "event_id": channel_event_id}, provider_factory)
-                            if sms_id:
-                                delivery_refs["sms"] = {"status": "queued", "notification_id": sms_id}
+                            try:
+                                sms_id = _enqueue_policy_sms_event(session, {**event, "event_id": channel_event_id}, provider_factory)
+                                if sms_id:
+                                    delivery_refs["sms"] = {"status": "queued", "notification_id": sms_id}
+                            except Exception as exc:
+                                failed_channels.append(f"sms:{type(exc).__name__}")
+                                delivery_refs["sms"] = {"status": "failed", "reason": "enqueue_failed"}
                         if delivery_channel in {None, "", "email", "multi", "all"}:
-                            email_id = _enqueue_policy_email_event(session, {**event, "event_id": channel_event_id})
-                            if email_id:
-                                delivery_refs["email"] = {"status": "queued", "notification_id": email_id}
+                            try:
+                                email_id = _enqueue_policy_email_event(session, {**event, "event_id": channel_event_id})
+                                if email_id:
+                                    delivery_refs["email"] = {"status": "queued", "notification_id": email_id}
+                            except Exception as exc:
+                                failed_channels.append(f"email:{type(exc).__name__}")
+                                delivery_refs["email"] = {"status": "failed", "reason": "enqueue_failed"}
                         if delivery_channel in {None, "", "webhook", "multi", "all"}:
-                            webhook_id = _enqueue_policy_webhook_event(session, {**event, "event_id": event_id}, event_id)
-                            if webhook_id:
-                                delivery_refs["webhook"] = {"status": "queued", "notification_id": webhook_id}
+                            try:
+                                webhook_id = _enqueue_policy_webhook_event(session, {**event, "event_id": event_id}, event_id)
+                                if webhook_id:
+                                    delivery_refs["webhook"] = {"status": "queued", "notification_id": webhook_id}
+                            except Exception as exc:
+                                failed_channels.append(f"webhook:{type(exc).__name__}")
+                                delivery_refs["webhook"] = {"status": "failed", "reason": "enqueue_failed"}
                     _enqueue_dashboard_in_app_event(session, event, event_id, delivery_refs=delivery_refs)
+                    if failed_channels:
+                        channel_failures.append({
+                            "event": {**event, "event_id": event_id},
+                            "channels": failed_channels,
+                        })
+                if channel_failures:
+                    first_event = channel_failures[0]["event"]
+                    _persist_notification_event_dead_letter(
+                        session, message,
+                        {"failed_deliveries": channel_failures},
+                        error_code="CHANNEL_ENQUEUE_FAILED",
+                        error_detail="One or more notification channels could not be enqueued; correct configuration and replay the notification.",
+                        tenant_id=tenant_id,
+                        event_id=str(first_event.get("event_id") or event_id),
+                    )
                 session.commit()
                 _commit_notification_offset(consumer, message)
             except Exception:
