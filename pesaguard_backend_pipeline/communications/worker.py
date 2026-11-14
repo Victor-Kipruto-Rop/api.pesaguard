@@ -54,7 +54,7 @@ def _enqueue_policy_sms_event(session: Session, event: dict[str, Any], provider_
         configured_currency = str(tenant_settings.currency if tenant_settings else "KES").upper()
         event_currency = str(context.get("currency") or configured_currency).upper()
         threshold = Decimal(str(tenant_settings.high_value_threshold if tenant_settings else _tenant_defaults(None)["high_value_threshold"]))
-        if amount is None or event_currency != configured_currency or amount < threshold:
+        if amount is None or event_currency != configured_currency or (amount < threshold and not (tenant_settings and tenant_settings.digest_frequency == "realtime")):
             return False
     # Never trust tenant policy overrides embedded in a Kafka event payload.
     # The default server-side policy is fail-closed for routine transactions.
@@ -62,6 +62,7 @@ def _enqueue_policy_sms_event(session: Session, event: dict[str, Any], provider_
     tenant_settings = session.query(TenantNotificationSettings).filter_by(tenant_id=tenant_id).one_or_none()
     policy_config = {
         "high_value_threshold": str(tenant_settings.high_value_threshold),
+        "digest_frequency": tenant_settings.digest_frequency,
         "quiet_hours_start": tenant_settings.quiet_hours_start,
         "quiet_hours_end": tenant_settings.quiet_hours_end,
         "quiet_hours_timezone": tenant_settings.timezone,
@@ -119,6 +120,7 @@ def _enqueue_policy_email_event(session: Session, event: dict[str, Any]) -> str 
     tenant_settings = session.query(TenantNotificationSettings).filter_by(tenant_id=tenant_id).one_or_none()
     policy_config = {
         "high_value_threshold": str(tenant_settings.high_value_threshold),
+        "digest_frequency": tenant_settings.digest_frequency,
         "quiet_hours_start": tenant_settings.quiet_hours_start,
         "quiet_hours_end": tenant_settings.quiet_hours_end,
         "quiet_hours_timezone": tenant_settings.timezone,
