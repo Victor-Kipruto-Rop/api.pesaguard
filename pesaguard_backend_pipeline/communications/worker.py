@@ -293,6 +293,7 @@ def _enqueue_dashboard_in_app_event(session: Session, event: dict[str, Any], eve
                 "in_app": {"status": "unread"},
                 "email": (delivery_refs or {}).get("email", {"status": "not_eligible"}),
                 "sms": (delivery_refs or {}).get("sms", {"status": "not_eligible"}),
+                "webhook": (delivery_refs or {}).get("webhook", {"status": "not_eligible"}),
             },
         },
         notification_id=stable_id,
