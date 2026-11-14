@@ -464,6 +464,8 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
         session = session_factory()
         try:
             event = message.value
+            event_id = str(event.get("event_id") or event.get("id") or
+                            f"{message.topic}:{message.partition}:{message.offset}")
             if event.get("recipient") or event.get("recipient_user_id") or event.get("user_id"):
                 from .application.notification_service import NotificationService
                 event_name = str(event.get("event") or "")
@@ -481,8 +483,6 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
                     "provider.failed": "integration_unavailable",
                 }
                 push_event_type = push_event_types.get(event_name)
-                event_id = str(event.get("event_id") or event.get("id") or
-                                f"{message.topic}:{message.partition}:{message.offset}")
                 if event.get("delivery_channel") == "push" and push_event_type:
                     from .core.enums import CommunicationChannel
                     from .providers.factory import build_default_provider_for_channel
