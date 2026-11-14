@@ -675,6 +675,7 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
                             event_type=event_name_for_digest, amount=amount_decimal, currency=currency,
                             outcome="failed" if event_name_for_digest in {"transaction.failed", "transaction.mismatch"} else "success",
                             payload={"transaction_id": event.get("transaction_id") or event.get("resource_id")},
+                            occurred_at=_event_occurred_at(event, event_context),
                         )
                 except (ValueError, TypeError, ArithmeticError):
                     logger.warning("Digest event rejected for tenant=%s event_id=%s", tenant_id, event_id)
