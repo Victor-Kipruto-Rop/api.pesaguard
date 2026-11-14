@@ -30,7 +30,7 @@ PUBLIC_SERVICE_IDS = {
     "public-website", "tenant-dashboard", "developer-platform", "documentation", "status-site",
     "developer-api", "authentication-access", "organization-onboarding", "risk-fraud", "reports-exports",
     "transaction-ingestion", "transaction-processing", "reconciliation", "notifications-email",
-    "background-processing", "workflow-scheduler", "webhooks",
+    "notification-consumer", "background-processing", "workflow-scheduler", "webhooks",
     "all",
 }
 
