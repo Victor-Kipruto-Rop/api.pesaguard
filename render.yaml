@@ -196,7 +196,7 @@ projects:
               - key: RESEND_WEBHOOK_SECRET
                 sync: false
               - key: PESAGUARD_SMS_PROVIDER
-                sync: false
+                value: textbee
               - key: TEXTBEE_BASE_URL
                 value: https://api.textbee.dev/api/v1
               - key: TEXTBEE_API_KEY
@@ -345,7 +345,7 @@ projects:
               - key: RESEND_REPLY_TO
                 sync: false
               - key: PESAGUARD_SMS_PROVIDER
-                sync: false
+                value: textbee
               - key: TEXTBEE_BASE_URL
                 value: https://api.textbee.dev/api/v1
               - key: TEXTBEE_API_KEY
