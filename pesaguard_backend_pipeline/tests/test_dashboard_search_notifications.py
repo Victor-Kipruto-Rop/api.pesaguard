@@ -162,6 +162,7 @@ def test_workflow_notification_queues_email_and_policy_approved_textbee_sms(inbo
             provider_device_id="device-a", inbox_number="+254700000000",
             enabled=1, is_default=1,
         ))
+        session.commit()
         session.add(TenantWorkflowRecord(
             id="wf-fraud-a", tenant_id="tenant-a", domain="fraud_investigation",
             status="confirmed", title="High-risk activity confirmed", payload={"risk_score": 99},
