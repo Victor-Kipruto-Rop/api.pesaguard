@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 import time
 from .core.enums import CommunicationChannel, CommunicationPriority
 from .core.error_categories import ProviderErrorCategory, category_for_exception, is_retryable
-from .core.interfaces import NotificationRequest
+from .core.interfaces import NotificationRequest, ProviderMessage
 from .core.state_machine import transition
 from .core.exceptions import CommunicationError, PermanentCommunicationError
 from .cost import build_cost
@@ -155,6 +155,53 @@ _MAX_ATTEMPTS_DEFAULT = 5
 
 
 
+def _enqueue_policy_webhook_event(session: Session, event: dict[str, Any], event_id: str) -> str | None:
+    """Queue an outbound webhook fan-out through the communications outbox."""
+    tenant_id = str(event.get("tenant_id") or "").strip()
+    event_name = str(event.get("event") or "").strip()
+    if not tenant_id or not event_name or not event_id:
+        return None
+    from models import WebhookConfig
+    from .notification_engine import TenantNotificationSettings
+    from .models import CommunicationNotification
+    from .outbox import enqueue_notification
+
+    settings = session.query(TenantNotificationSettings).filter_by(tenant_id=tenant_id).one_or_none()
+    if settings is None or not settings.enabled or not settings.channels_enabled.get("webhook", False):
+        return None
+    subscribers = session.query(WebhookConfig).filter_by(tenant_id=tenant_id, active=True).all()
+    if not any(event_name in (subscription.event_types or []) for subscription in subscribers):
+        return None
+    idempotency_key = f"{event_id}:webhook"[:255]
+    existing = session.query(CommunicationNotification).filter_by(tenant_id=tenant_id, idempotency_key=idempotency_key).one_or_none()
+    if existing is not None:
+        return existing.id
+    context = event.get("context") if isinstance(event.get("context"), dict) else {}
+    safe_context = {
+        key: context[key] for key in ("title", "summary", "amount", "currency", "status", "transaction_id", "resource_id")
+        if key in context and isinstance(context[key], (str, int, float, bool, type(None)))
+    }
+    payload = {
+        "id": event_id, "tenant_id": tenant_id, "event": event_name,
+        "occurred_at": str(event.get("occurred_at") or datetime.now(timezone.utc).isoformat()),
+        "data": safe_context,
+    }
+    now = datetime.now(timezone.utc)
+    priority = CommunicationPriority.CRITICAL if event_name.startswith(("fraud.", "security.")) else CommunicationPriority.HIGH if event_name in {"transaction.failed", "transaction.mismatch", "reconciliation.exception_created"} else CommunicationPriority.NORMAL
+    notification = CommunicationNotification(
+        id=f"comm_{uuid.uuid4().hex}", tenant_id=tenant_id, channel=CommunicationChannel.WEBHOOK.value,
+        recipient="tenant", message=json.dumps(payload, separators=(",", ":"), default=str),
+        priority=priority.value, status="queued", idempotency_key=idempotency_key, provider="pesaguard_webhook",
+        correlation_id=event.get("correlation_id"), trace_id=event.get("trace_id"),
+        metadata_json={"purpose": "transactional", "event": event_name, "event_id": event_id, "payload": payload},
+        queued_at=now, created_at=now, updated_at=now,
+    )
+    session.add(notification)
+    session.flush()
+    enqueue_notification(session, notification)
+    return notification.id
+
+
 def _enqueue_dashboard_in_app_event(session: Session, event: dict[str, Any], event_id: str, *, delivery_refs: dict[str, dict[str, Any]] | None = None) -> bool:
     """Mirror policy-approved operational events into the authenticated user's inbox."""
     tenant_id = str(event.get("tenant_id") or "").strip()
@@ -254,11 +301,11 @@ def _enqueue_dashboard_in_app_event(session: Session, event: dict[str, Any], eve
 
 def _tenant_quota_decision(session: Session, notification: CommunicationNotification):
     """Apply a shared Redis quota before contacting an external provider."""
-    if notification.channel not in {"email", "sms"}:
+    if notification.channel not in {"email", "sms", "webhook"}:
         return {"allowed": True, "reason": "not_rate_limited"}
     from .notification_engine import RedisTenantRateLimiter, TenantNotificationSettings
     settings = session.query(TenantNotificationSettings).filter_by(tenant_id=notification.tenant_id).one_or_none()
-    default_limit = 12 if notification.channel == "email" else 30
+    default_limit = {"email": 12, "sms": 30, "webhook": 120}[notification.channel]
     limit = int(getattr(settings, f"{notification.channel}_hourly_limit", default_limit))
     try:
         import redis
@@ -316,7 +363,9 @@ def process_outbox_once(
         session.add(attempt)
         try:
             channel = CommunicationChannel(notification.channel)
-            if channel is CommunicationChannel.PUSH:
+            if channel is CommunicationChannel.WEBHOOK:
+                provider = None
+            elif channel is CommunicationChannel.PUSH:
                 from .providers.factory import build_default_provider_for_channel
                 provider = build_default_provider_for_channel(channel)
             elif use_configured_provider_factory and channel is CommunicationChannel.EMAIL:
@@ -366,7 +415,19 @@ def process_outbox_once(
                 correlation_id=notification.correlation_id,
                 trace_id=notification.trace_id,
             )
-            result = provider.send(request)
+            if channel is CommunicationChannel.WEBHOOK:
+                from webhook_manager import WebhookManager
+                webhook_result = WebhookManager(session).trigger_event(
+                    notification.tenant_id, str(variables.get("event") or ""), dict(variables.get("payload") or {}),
+                )
+                if not webhook_result.get("webhooks_triggered"):
+                    raise PermanentCommunicationError("No active tenant webhook subscribes to this event", code="WEBHOOK_SUBSCRIBER_NOT_FOUND")
+                result = ProviderMessage(
+                    "pesaguard_webhook", f"webhook-event:{variables.get('event_id') or notification.id}",
+                    "accepted", webhook_result,
+                )
+            else:
+                result = provider.send(request)
             digest_id = variables.get("digest_id")
             if digest_id and result.status in {"accepted", "submitted", "sent", "delivered"}:
                 from .notification_engine import NotificationDigest
@@ -664,6 +725,10 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
                         email_id = _enqueue_policy_email_event(session, {**event, "event_id": event_id})
                         if email_id:
                             delivery_refs["email"] = {"status": "queued", "notification_id": email_id}
+                    if delivery_channel in {None, "", "webhook", "multi", "all"}:
+                        webhook_id = _enqueue_policy_webhook_event(session, {**event, "event_id": event_id}, event_id)
+                        if webhook_id:
+                            delivery_refs["webhook"] = {"status": "queued", "notification_id": webhook_id}
             _enqueue_dashboard_in_app_event(session, event, event_id, delivery_refs=delivery_refs)
             session.commit()
             consumer.commit()
