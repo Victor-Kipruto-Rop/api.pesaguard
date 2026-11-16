@@ -357,42 +357,42 @@ def test_provider_configuration_rejects_non_finite_unknown_and_oversized_values(
     non_finite = client.post(
         "/providers",
         headers=headers,
-        json={"name": "Invalid", "provider_type": "payment", "credentials": {"api_key": float("nan")}},
+        json={"name": "Invalid", "provider_type": "mpesa", "credentials": {"api_key": float("nan")}},
     )
     assert non_finite.status_code == 400
 
     unknown = client.post(
         "/providers",
         headers=headers,
-        json={"name": "Invalid", "provider_type": "payment", "credentials": {"unexpected": "value"}},
+        json={"name": "Invalid", "provider_type": "mpesa", "credentials": {"unexpected": "value"}},
     )
     assert unknown.status_code == 400
 
     nested_unknown = client.post(
         "/providers",
         headers=headers,
-        json={"name": "Invalid", "provider_type": "payment", "api_configuration": {"headers": {"X-Unexpected": "value"}}},
+        json={"name": "Invalid", "provider_type": "mpesa", "api_configuration": {"headers": {"X-Unexpected": "value"}}},
     )
     assert nested_unknown.status_code == 400
 
     unrestricted_metadata = client.post(
         "/providers",
         headers=headers,
-        json={"name": "Invalid", "provider_type": "payment", "metadata": {"unexpected": "value"}},
+        json={"name": "Invalid", "provider_type": "mpesa", "metadata": {"unexpected": "value"}},
     )
     assert unrestricted_metadata.status_code == 400
 
     unrestricted_webhook = client.post(
         "/providers",
         headers=headers,
-        json={"name": "Invalid", "provider_type": "payment", "webhook_configuration": {"unexpected": "value"}},
+        json={"name": "Invalid", "provider_type": "mpesa", "webhook_configuration": {"unexpected": "value"}},
     )
     assert unrestricted_webhook.status_code == 400
 
     oversized = client.post(
         "/providers",
         headers=headers,
-        json={"name": "Invalid", "provider_type": "payment", "metadata": {"description": "x" * 33000}},
+        json={"name": "Invalid", "provider_type": "mpesa", "metadata": {"description": "x" * 33000}},
     )
     assert oversized.status_code == 400
     assert app_module._valid_nested_mapping({"value": float("inf")}) is False
@@ -412,7 +412,7 @@ def test_provider_validation_rejects_unknown_types_and_non_string_status(dashboa
     invalid_status = client.post(
         "/providers",
         headers=headers,
-        json={"name": "Invalid", "provider_type": "payment", "status": {"value": "active"}},
+        json={"name": "Invalid", "provider_type": "mpesa", "status": {"value": "active"}},
     )
     assert invalid_status.status_code == 400
 
@@ -422,7 +422,7 @@ def test_provider_credentials_are_encrypted_at_rest_and_decrypted_for_outbound_u
     response = client.post(
         "/providers",
         headers={"Authorization": f"Bearer {dashboard_auth_token}"},
-        json={"name": "Encrypted", "provider_type": "payment", "credentials": {"api_key": "secret-value"}},
+        json={"name": "Encrypted", "provider_type": "mpesa", "credentials": {"api_key": "secret-value"}},
     )
     assert response.status_code == 201
     provider_id = response.get_json()["id"]
@@ -717,3 +717,17 @@ def test_mpesa_connection_failure_keeps_provider_inactive(dashboard_app, dashboa
     provider = client.get(f"/providers/{provider_id}", headers=headers).get_json()
     assert provider["status"] == "inactive"
     assert provider["connection_status"] == "error"
+
+
+def test_provider_registration_rejects_non_mpesa_provider_types(dashboard_app, dashboard_auth_token):
+    client, _ = dashboard_app
+    headers = {"Authorization": f"Bearer {dashboard_auth_token}"}
+
+    for provider_type in ("payment", "safaricom", "airtel-money", "bank", "pos", "equitel"):
+        response = client.post(
+            "/providers",
+            headers=headers,
+            json={"name": "Unsupported provider", "provider_type": provider_type},
+        )
+        assert response.status_code == 400
+        assert response.get_json()["error"] == "invalid_request"

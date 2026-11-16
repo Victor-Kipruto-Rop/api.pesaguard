@@ -111,7 +111,7 @@ class ProviderManagementService:
             "updated_at": provider.updated_at.isoformat() if provider.updated_at else None,
         }
 
-    def register(self, tenant_id: str, name: str, provider_type: str = "payment", **configuration: Any) -> Dict[str, Any]:
+    def register(self, tenant_id: str, name: str, provider_type: str = "mpesa", **configuration: Any) -> Dict[str, Any]:
         if not str(tenant_id or "").strip():
             raise ValueError("Tenant ID is required")
         if not str(name or "").strip():
@@ -122,7 +122,7 @@ class ProviderManagementService:
                 id=f"provider_{uuid.uuid4().hex[:12]}",
                 tenant_id=str(tenant_id),
                 name=str(name).strip(),
-                provider_type=str(provider_type or "payment"),
+                provider_type=str(provider_type or "mpesa"),
                 status=str(configuration.get("status") or ("inactive" if str(provider_type).strip().lower() == "mpesa" else "active")),
                 credentials=self._protect_configuration(dict(configuration.get("credentials") or {}), protect_all=True),
                 api_configuration=self._protect_configuration(dict(configuration.get("api_configuration") or {})),

@@ -630,7 +630,7 @@ def _validate_filter(name: str, value: str, allowed: set[str]):
 
 _LOCALE_PATTERN = re.compile(r"^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$")
 _PROVIDER_ID_PATTERN = re.compile(r"^provider_[0-9a-f]{12}$")
-_PROVIDER_TYPES = {"payment", "mpesa"}
+_PROVIDER_TYPES = {"mpesa"}
 _PROVIDER_STATUSES = {"active", "inactive", "disabled", "maintenance"}
 _CONNECTION_STATUSES = {"unknown", "connected", "disconnected", "error"}
 _HEALTH_STATUSES = {"unknown", "healthy", "degraded", "unhealthy"}
@@ -933,7 +933,7 @@ def providers():
         provider = provider_management.register(
             tenant_id,
             payload.get("name"),
-            payload.get("provider_type", "payment"),
+            payload.get("provider_type", "mpesa"),
             credentials=payload.get("credentials"),
             api_configuration=payload.get("api_configuration"),
             account_configuration=payload.get("account_configuration"),
