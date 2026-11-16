@@ -49,3 +49,14 @@ def test_transaction_request_rejects_nonpositive_and_subcent_amounts():
             pass
         else:
             raise AssertionError(f"invalid amount {amount!r} must be rejected")
+
+def test_transaction_request_rejects_non_mpesa_provider_rails():
+    for provider in ("safaricom", "airtel-money", "bank", "pos", "equitel"):
+        payload = _request()
+        payload["provider"] = provider
+        try:
+            validate_transaction_create(payload)
+        except ApiContractError as exc:
+            assert "provider" in str(exc)
+        else:
+            raise AssertionError(f"out-of-scope provider {provider!r} must be rejected")

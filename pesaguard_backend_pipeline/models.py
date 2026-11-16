@@ -1512,7 +1512,7 @@ class PaymentProvider(Base):
     id = Column(String, primary_key=True)
     tenant_id = Column(String, nullable=False, default="default", index=True)
     name = Column(String, nullable=False)
-    provider_type = Column(String, nullable=False, default="payment")
+    provider_type = Column(String, nullable=False, default="mpesa")
     status = Column(String, nullable=False, default="active")
     credentials = Column(JSON, nullable=False, default=dict)
     api_configuration = Column(JSON, nullable=False, default=dict)

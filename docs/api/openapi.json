@@ -1105,7 +1105,11 @@
             ]
           },
           "provider": {
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "mpesa"
+            ],
+            "description": "The only payment-provider integration currently supported by the public API: Safaricom Daraja M-Pesa."
           },
           "TransAmount": {
             "type": "string",

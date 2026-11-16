@@ -43,6 +43,21 @@ def _create(client, tenant_id: str, transaction_id: str, idempotency_key: str):
     )
 
 
+@pytest.mark.parametrize("provider", ["safaricom", "airtel-money", "bank", "pos", "equitel"])
+def test_public_transaction_api_rejects_non_mpesa_provider_rails(dashboard_api, provider):
+    payload = _transaction_payload(f"out-of-scope-{provider}")
+    payload["provider"] = provider
+
+    response = dashboard_api.app.test_client().post(
+        "/api/v1/transactions",
+        headers={"Idempotency-Key": f"out-of-scope-key-{provider}", "X-Tenant-ID": "tenant-a"},
+        json=payload,
+    )
+
+    assert response.status_code == 400
+    assert response.json["error"] == "invalid_request"
+
+
 def test_canonical_asgi_mount_exposes_transaction_endpoint(dashboard_api, monkeypatch):
     from fastapi.testclient import TestClient
 
