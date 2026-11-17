@@ -280,8 +280,15 @@ def provision_topics(bootstrap_servers: Optional[str] = None) -> bool:
     Returns:
         True if all topics were provisioned or already exist, False on failure.
     """
-    servers = bootstrap_servers or os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
+    from kafka_config import KafkaConfigurationError, kafka_client_config
 
+    try:
+        client_config = kafka_client_config(bootstrap_servers)
+    except KafkaConfigurationError as exc:
+        logger.warning("Kafka topics were not provisioned (%s).", exc.diagnostic)
+        return False
+
+    servers = ",".join(client_config["bootstrap_servers"])
     try:
         try:
             from kafka.admin import KafkaAdminClient, NewTopic
@@ -294,7 +301,7 @@ def provision_topics(bootstrap_servers: Optional[str] = None) -> bool:
                 return False
 
         admin_client = KafkaAdminClient(
-            bootstrap_servers=servers,
+            **client_config,
             client_id="pesaguard-topic-provisioner",
             request_timeout_ms=10000,
         )

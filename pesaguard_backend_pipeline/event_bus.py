@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterable, Optional
 
 from contract_versioning import validate_contract_version
+from kafka_config import kafka_client_config
 
 EVENT_TYPES = frozenset({
     "transaction.created",
@@ -105,7 +106,7 @@ def query_broker_lag(
     from kafka import KafkaConsumer, TopicPartition
 
     consumer = KafkaConsumer(
-        bootstrap_servers=str(bootstrap_servers).split(","),
+        **kafka_client_config(bootstrap_servers),
         enable_auto_commit=False,
         request_timeout_ms=int(timeout_ms),
         consumer_timeout_ms=int(timeout_ms),
@@ -152,7 +153,7 @@ def admin_client_lag(
         return None
 
     consumer = KafkaConsumer(
-        bootstrap_servers=str(bootstrap_servers).split(","),
+        **kafka_client_config(bootstrap_servers),
         enable_auto_commit=False,
         request_timeout_ms=int(timeout_ms),
         consumer_timeout_ms=int(timeout_ms),
@@ -160,7 +161,7 @@ def admin_client_lag(
     result: Dict[str, Dict[str, int]] = {}
     try:
         admin = KafkaAdminClient(
-            bootstrap_servers=str(bootstrap_servers).split(","),
+            **kafka_client_config(bootstrap_servers),
             client_id="pesaguard-lag-poll",
             request_timeout_ms=int(timeout_ms),
         )
@@ -213,7 +214,7 @@ def queue_depth(
     from kafka import KafkaConsumer, TopicPartition
 
     consumer = KafkaConsumer(
-        bootstrap_servers=str(bootstrap_servers).split(","),
+        **kafka_client_config(bootstrap_servers),
         enable_auto_commit=False,
         request_timeout_ms=int(timeout_ms),
         consumer_timeout_ms=int(timeout_ms),

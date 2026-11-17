@@ -8,6 +8,7 @@ import os
 from typing import Any
 
 from kafka import KafkaConsumer, KafkaProducer, TopicPartition
+from kafka_config import kafka_client_config
 
 
 def replay(
@@ -19,16 +20,16 @@ def replay(
     tenant_id: str | None = None,
     provider_account_id: str | None = None,
 ) -> dict[str, Any]:
-    bootstrap = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
+    client_config = kafka_client_config()
     consumer = KafkaConsumer(
-        bootstrap_servers=[bootstrap],
+        **client_config,
         enable_auto_commit=False,
         auto_offset_reset="none",
         consumer_timeout_ms=1000,
         value_deserializer=lambda value: json.loads(value.decode("utf-8")),
     )
     producer = KafkaProducer(
-        bootstrap_servers=[bootstrap],
+        **client_config,
         acks="all",
         value_serializer=lambda value: json.dumps(value, ensure_ascii=False).encode("utf-8"),
     )

@@ -80,6 +80,22 @@ def test_production_reports_ok_when_required_dependencies_are_healthy(monkeypatc
         "status": "ok",
         "daraja": {"status": "ok"},
     })
+    monkeypatch.setattr(health, "check_worker_heartbeats", lambda: {
+        "status": "not_configured",
+        "workers": {
+            "status": "not_configured",
+            "classification": "not_configured",
+            "required": False,
+        },
+    })
+    monkeypatch.setattr(health, "check_observability", lambda: {
+        "status": "not_configured",
+        "observability": {
+            "status": "not_configured",
+            "classification": "not_configured",
+            "required": False,
+        },
+    })
 
     assert health.build_health_payload()["status"] == "ok"
 

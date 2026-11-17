@@ -78,7 +78,17 @@ The default Compose project starts PostgreSQL, Redis, Redpanda, Alembic migratio
 
 The root `.gitlab-ci.yml` defines the GitLab test, Compose validation and full Docker smoke-test pipeline. Import or mirror this repository into GitLab and enable a Docker-in-Docker-capable runner to execute it. See [Local Docker testing](docs/operations/LOCAL_DOCKER_TESTING.md) for the complete service list, commands, integration boundaries and pass criteria.
 
-The Docker container health checks are process-liveness checks. The API's `/health` endpoint separately reports PostgreSQL, Redis, Kafka/Redpanda and Daraja dependency readiness. CI uses synthetic local secrets and expects Daraja to report `degraded` because it has no Safaricom credentials. A real local end-to-end Daraja test requires your own sandbox consumer key and secret. No production credentials or real payments should be used.
+The Docker container health checks are process-liveness checks. `GET /livez` and
+`GET /health/live` never contact dependencies. `GET /readyz`, `/health`, and
+`/health/ready` check required PostgreSQL, Redis, and Kafka/Redpanda dependencies
+and return 503 when any required dependency is unavailable. Responses expose
+dependency classifications but not hosts or diagnostics. A separately
+authenticated, read-only `GET /internal/health` provides bounded diagnostics;
+configure its dedicated `PESAGUARD_HEALTH_MONITOR_TOKEN` (minimum 32 characters)
+only in approved server-side secret stores. CI uses synthetic local secrets and
+expects Daraja to report `not_configured` when it has no Safaricom credentials.
+A real local end-to-end Daraja test requires your own sandbox consumer key and
+secret. No production credentials or real payments should be used.
 
 The KRA/BRS registry path is separate: the API repository currently supports a read-only lookup against imported records in the PesaGuard datasource service. It does not directly call KRA or validate a PIN against KRA. Run the separate `pesaguard-datasource` repository locally and configure `PESAGUARD_DATASOURCE_BASE_URL=http://host.docker.internal:8000` plus its local API key in this repository's ignored `.env` if you want to test that registry lookup. Do not describe that as a live KRA integration.
 

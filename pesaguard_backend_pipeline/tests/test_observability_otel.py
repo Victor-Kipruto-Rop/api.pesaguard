@@ -117,7 +117,46 @@ def test_otel_status_reports_configuration_without_exposing_endpoint(monkeypatch
     secret_endpoint = "https://collector.example.invalid/v1/traces?token=do-not-log"
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", secret_endpoint)
     monkeypatch.setenv("OTEL_SERVICE_NAME", "pesaguard-api")
+    monkeypatch.setattr(observability, "_otel_exporter_attached", True)
+
     status = observability.otel_status()
+
     assert status["endpoint_configured"] is True
+    assert status["classification"] == "degraded"
     assert status["service_name"] == "pesaguard-api"
     assert secret_endpoint not in repr(status)
+
+
+def test_otel_status_marks_missing_endpoint_not_configured(monkeypatch):
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
+
+    assert observability.otel_status()["classification"] == "not_configured"
+
+
+def test_otel_endpoint_validation_rejects_credentials_and_query_secrets():
+    assert observability._otel_endpoint_diagnostic(
+        "https://collector.example.invalid/v1/traces"
+    ) is None
+    assert observability._otel_endpoint_diagnostic(
+        "https://user:password@collector.example.invalid/v1/traces"
+    ) == "endpoint_invalid"
+    assert observability._otel_endpoint_diagnostic(
+        "https://collector.example.invalid/v1/traces?token=secret"
+    ) == "endpoint_invalid"
+
+
+def test_opentelemetry_shutdown_flushes_and_closes_provider(monkeypatch):
+    calls = []
+
+    class FakeProvider:
+        def force_flush(self, timeout_millis):
+            calls.append(("flush", timeout_millis))
+
+        def shutdown(self):
+            calls.append(("shutdown", None))
+
+    monkeypatch.setattr(observability, "_otel_provider", FakeProvider())
+
+    observability.shutdown_opentelemetry()
+
+    assert calls == [("flush", 5000), ("shutdown", None)]

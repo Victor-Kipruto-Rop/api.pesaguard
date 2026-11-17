@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import hmac
 import os
 from typing import Any, Dict
 
 try:
-    from fastapi import FastAPI
+    from fastapi import FastAPI, Header
     from a2wsgi import WSGIMiddleware
     from fastapi.responses import JSONResponse, Response
 except ImportError as exc:  # pragma: no cover - exercised in dependency installation
@@ -46,6 +47,7 @@ app = FastAPI(
     ],
     contact={"name": "PesaGuard API Support", "url": "https://pesaguard.co.ke"},
 )
+app.openapi_version = "3.0.3"
 
 # Instrument the production ASGI entry point, not only the legacy Flask webhook.
 # Export is enabled only when OTEL_EXPORTER_OTLP_ENDPOINT is configured.
@@ -79,6 +81,7 @@ def root() -> Dict[str, str]:
 
 @app.get(
     "/livez",
+    include_in_schema=True,
     tags=["System"],
     summary="Liveness probe",
     description=(
@@ -87,17 +90,26 @@ def root() -> Dict[str, str]:
     ),
     responses={200: {"description": "The API process is alive."}},
 )
-def livez() -> Dict[str, str]:
+@app.get(
+    "/health/live",
+    include_in_schema=True,
+    tags=["System"],
+    summary="Liveness probe alias",
+    description="Alias for /livez. Checks only whether the API process is serving.",
+    responses={200: {"description": "The API process is alive."}},
+)
+def livez() -> JSONResponse:
     """Liveness probe: the process is up and serving. Checks no dependencies.
 
     Used by the container HEALTHCHECK, which runs often and must not depend on
     Kafka, Redis or Safaricom being reachable.
     """
-    return {"status": "alive"}
+    return JSONResponse({"status": "alive"}, headers={"Cache-Control": "no-store"})
 
 
 @app.get(
     "/health",
+    include_in_schema=True,
     tags=["System"],
     summary="Dependency readiness probe",
     description=(
@@ -111,10 +123,84 @@ def livez() -> Dict[str, str]:
         503: {"description": "A required dependency is unavailable or degraded."},
     },
 )
+@app.get(
+    "/readyz",
+    include_in_schema=True,
+    tags=["System"],
+    summary="Readiness probe alias",
+    description="Alias for /health. Checks required service dependencies.",
+    responses={
+        200: {"description": "All required dependencies are healthy."},
+        503: {"description": "A required dependency is unavailable or degraded."},
+    },
+)
+@app.get(
+    "/health/ready",
+    include_in_schema=True,
+    tags=["System"],
+    summary="Readiness probe alias",
+    description="Alias for /health. Checks required service dependencies.",
+    responses={
+        200: {"description": "All required dependencies are healthy."},
+        503: {"description": "A required dependency is unavailable or degraded."},
+    },
+)
 def health() -> JSONResponse:
     """Expose sanitized dependency states and signal non-ready states to probes."""
     payload = sanitize_health_payload(build_health_payload())
-    return JSONResponse(payload, status_code=200 if payload.get("status") == "ok" else 503)
+    return JSONResponse(
+        payload,
+        status_code=200 if payload.get("ready") is True else 503,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get(
+    "/internal/health",
+    tags=["System"],
+    summary="Authenticated monitoring diagnostics",
+    description=(
+        "Read-only dependency diagnostics for approved monitoring services. "
+        "Requires a dedicated PESAGUARD_HEALTH_MONITOR_TOKEN bearer token; "
+        "never returns connection strings, credentials, or raw exception text."
+    ),
+    responses={
+        200: {"description": "Required dependencies are ready."},
+        401: {"description": "The monitoring token is missing or invalid."},
+        503: {"description": "Monitoring is not configured or a required dependency is unavailable."},
+    },
+)
+def internal_health(authorization: str | None = Header(default=None)) -> JSONResponse:
+    """Return bounded internal diagnostics only to a dedicated read-only monitor."""
+    expected = (os.getenv("PESAGUARD_HEALTH_MONITOR_TOKEN") or "").strip()
+    if len(expected) < 32:
+        return JSONResponse(
+            {"error": "monitoring_not_configured"},
+            status_code=503,
+            headers={"Cache-Control": "no-store"},
+        )
+    supplied = authorization or ""
+    scheme, separator, token = supplied.partition(" ")
+    if (
+        not separator
+        or scheme.lower() != "bearer"
+        or not hmac.compare_digest(token.strip(), expected)
+    ):
+        return JSONResponse(
+            {"error": "unauthorized"},
+            status_code=401,
+            headers={
+                "Cache-Control": "no-store",
+                "WWW-Authenticate": "Bearer",
+            },
+        )
+
+    payload = build_health_payload()
+    return JSONResponse(
+        payload,
+        status_code=200 if payload.get("ready") is True else 503,
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 class _RestoreMountPrefix:

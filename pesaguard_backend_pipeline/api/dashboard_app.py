@@ -1979,10 +1979,10 @@ def handle_internal_error(error: Exception) -> Response:
 
 @app.route("/health", methods=["GET"])
 def health():
-    payload = build_health_payload()
-    payload = sanitize_health_payload(payload)
-    status_code = 200 if payload.get("status") == "ok" else 503
-    return jsonify(payload), status_code
+    payload = sanitize_health_payload(build_health_payload())
+    response = jsonify(payload)
+    response.headers["Cache-Control"] = "no-store"
+    return response, 200 if payload.get("ready") else 503
 
 
 @app.route("/v1/settings", methods=["GET"])

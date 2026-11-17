@@ -24,6 +24,30 @@ Compose `env_file`, never through an image layer.
 - Existing JWT validation remains in place. Do not use example secrets in service.
 - The test conftest disables deployment-file loading. Do not run tests from a
   shell containing production credentials or production connection URLs.
+- Kafka clients require an explicit `KAFKA_BOOTSTRAP_SERVERS`; they do not
+  silently connect to localhost. `KAFKA_SECURITY_PROTOCOL` supports
+  `PLAINTEXT`, `SSL`, `SASL_PLAINTEXT`, and `SASL_SSL`; production rejects
+  non-TLS protocols. Production defaults to `SASL_SSL`, so configure the broker's
+  SASL mechanism and credentials, or explicitly select `SSL` for a TLS-only
+  broker. `KAFKA_SASL_MECHANISM` accepts `PLAIN`, `SCRAM-SHA-256`, or
+  `SCRAM-SHA-512`. Optional TLS settings are
+  `KAFKA_SSL_CA_LOCATION`, `KAFKA_SSL_CERTIFICATE_LOCATION`,
+  `KAFKA_SSL_KEY_LOCATION`, and `KAFKA_SSL_KEY_PASSWORD`; client certificate
+  and key paths must be supplied together.
+- Health probes use `PESAGUARD_HEALTH_CHECK_TIMEOUT_SECONDS` (0.05–10 seconds,
+  default 3) and `PESAGUARD_HEALTH_CACHE_SECONDS` (0–30 seconds, default 5).
+  `PESAGUARD_HEALTH_REQUIRE_KAFKA` and `PESAGUARD_HEALTH_REQUIRE_REDIS`
+  default to required in production/staging; Daraja and worker heartbeats are
+  optional unless `PESAGUARD_HEALTH_REQUIRE_DARAJA` or
+  `PESAGUARD_HEALTH_REQUIRE_WORKERS` is set to `1`.
+- `PESAGUARD_HEALTH_MONITOR_TOKEN` is a dedicated high-entropy secret of at
+  least 32 characters for read-only `GET /internal/health` diagnostics. It is
+  separate from the status operator, scheduler and worker-heartbeat tokens.
+- `PESAGUARD_DATABASE_SSLMODE` optionally sets a PostgreSQL SSL mode when the
+  connection URL does not already specify one. Production and staging default
+  to `require`; supported explicit values are `disable`, `allow`, `prefer`,
+  `require`, `verify-ca`, and `verify-full`. Confirm the managed database's
+  supported SSL modes before overriding the deployment default.
 
 Use `c:\Users\kipru\pesaguard\.env.example` as the configuration template.
 Keep real secrets only in the ignored local file or your deployment secret store.
@@ -52,8 +76,8 @@ dependency; deploy them with the backend, not as a copied standalone Python file
 Loading a key does not implement its feature. Settings for integrations that have
 no backend consumer remain unused; this change does not add AWS Secrets Manager,
 new payment adapters, or change financial matching, retention, or authentication
-rules. Existing non-secret local-service defaults and provider protocol constants
-remain where not specifically changed.
+rules. Kafka service clients use the shared validated transport configuration;
+local broker addresses belong only in the explicitly selected local environment.
 
 The local deployment file still requires operator review: replace unresolved
 placeholders, remove duplicate keys, confirm Redis/S3 formats, confirm CORS origins

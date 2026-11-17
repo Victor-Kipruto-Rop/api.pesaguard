@@ -13,6 +13,19 @@ The Compose file binds the host listener to `127.0.0.1` only. Do not change this
 
 The Compose services that use Kafka explicitly receive `KAFKA_BOOTSTRAP_SERVERS_DOCKER`. The host-side `.env.example` value for `KAFKA_BOOTSTRAP_SERVERS` is `localhost:19092`. Keep the two values distinct.
 
+All application Kafka producers, consumers, topic administration and readiness
+checks use the same validated client configuration. `KAFKA_BOOTSTRAP_SERVERS`
+must contain one or more comma-separated `host:port` entries; clients no longer
+fall back to `localhost:9092`. `KAFKA_SECURITY_PROTOCOL` supports `PLAINTEXT`,
+`SSL`, `SASL_PLAINTEXT` and `SASL_SSL`. Production rejects plaintext and defaults
+to `SASL_SSL`; set `SSL` only when the production broker uses TLS without SASL.
+For SASL, provide `KAFKA_SASL_MECHANISM` (`PLAIN`, `SCRAM-SHA-256` or
+`SCRAM-SHA-512`), `KAFKA_SASL_USERNAME` and `KAFKA_SASL_PASSWORD`. Optional
+certificate settings are `KAFKA_SSL_CA_LOCATION`,
+`KAFKA_SSL_CERTIFICATE_LOCATION`, `KAFKA_SSL_KEY_LOCATION` and
+`KAFKA_SSL_KEY_PASSWORD`. Never put production addresses or credentials in
+`.env.example`, source control or support output.
+
 ### Apply locally
 
 From the repository root in PowerShell:
@@ -47,7 +60,12 @@ A Render service cannot resolve the Docker-only name `redpanda` on your Windows 
 
 Do not set Render's `KAFKA_BOOTSTRAP_SERVERS` to either local address. Do not expose the development listener publicly. Production must use a separately deployed, reachable Kafka/Redpanda cluster or a managed Kafka provider, with TLS and the provider's required SASL/authentication settings. Configure the production bootstrap address and credentials only in the Render environment settings; never commit them to this repository.
 
-Until a production broker is provisioned, the current production Kafka connectivity failure is expected. Do not mask it by marking Kafka optional if reconciliation streaming depends on it. Keep `/livez` as the process liveness check and `/health` as dependency readiness.
+Until a production broker is provisioned, the current production Kafka
+connectivity failure is expected. Do not mask it by marking Kafka optional if
+reconciliation streaming depends on it. `/health` probes broker metadata using
+an administrative, read-only client and confirms the configured transaction
+topic exists; it does not publish or create topics. Keep `/livez` as the process
+liveness check and use `/readyz` (or `/health/ready`) for readiness.
 
 ## Safety notes
 

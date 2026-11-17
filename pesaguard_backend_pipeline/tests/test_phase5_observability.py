@@ -1,6 +1,9 @@
 import json
 import logging
 from pathlib import Path
+from types import SimpleNamespace
+
+import metrics
 
 from event_bus import build_event, consumer_lag_registry
 from event_consumer import ConsumerGroup, EventConsumer
@@ -85,6 +88,40 @@ def test_data_quality_metrics_accept_dimension_scores():
     })
     record_data_quality(result)
     assert result.dimension_scores["validity"] == 1.0
+
+
+def test_data_quality_metrics_skip_unmeasured_dimensions(monkeypatch):
+    observed = {"checks": [], "scores": []}
+
+    class Metric:
+        def __init__(self, target):
+            self.target = target
+
+        def labels(self, **labels):
+            self.labels_value = labels
+            return self
+
+        def inc(self):
+            observed["checks"].append(self.labels_value["dimension"])
+
+        def set(self, score):
+            observed["scores"].append((self.labels_value["dimension"], score))
+
+    monkeypatch.setattr(metrics, "HAS_PROMETHEUS_CLIENT", True)
+    monkeypatch.setattr(metrics, "_dq_checks", Metric("checks"))
+    monkeypatch.setattr(metrics, "_dq_scores", Metric("scores"))
+    result = SimpleNamespace(
+        tenant_id="tenant-observability",
+        status="fail",
+        dimension_scores={"completeness": 0.0, "accuracy": None},
+    )
+
+    metrics.record_data_quality(result)
+
+    assert observed == {
+        "checks": ["completeness"],
+        "scores": [("completeness", 0.0)],
+    }
 
 
 def test_phase5_alert_rules_cover_required_failure_domains():

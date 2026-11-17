@@ -381,10 +381,11 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
     provider_factory = provider_factory or build_sms_provider
     """Consume notification Kafka events when kafka-python-ng is installed."""
     from kafka import KafkaConsumer
+    from kafka_config import kafka_client_config
 
     consumer = KafkaConsumer(
         os.getenv("PESAGUARD_NOTIFICATION_TOPIC", "pesaguard.notifications.requested"),
-        bootstrap_servers=os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092"),
+        **kafka_client_config(),
         group_id=os.getenv("PESAGUARD_NOTIFICATION_GROUP", "pesaguard-communications"),
         enable_auto_commit=False,
         value_deserializer=lambda value: json.loads(value.decode("utf-8")),

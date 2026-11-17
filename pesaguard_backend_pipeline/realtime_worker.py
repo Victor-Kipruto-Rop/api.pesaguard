@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Callable, Dict
 
 from event_bus import EventEnvelope
+from kafka_config import kafka_client_config
 from producer import publish_versioned_event  # noqa: F401
 from realtime_pipeline import RealtimeTransactionPipeline
 from topics import TOPIC_TRANSACTIONS_ENRICHED, TOPIC_TRANSACTIONS_NORMALIZED, TOPIC_TRANSACTIONS_RAW, TOPIC_TRANSACTIONS_VALIDATED
@@ -41,21 +42,25 @@ def run_stage(stage_name: str, *, bootstrap_servers: str | None = None) -> None:
     stage = STAGES.get(stage_name)
     if stage is None:
         raise ValueError(f"unknown real-time stage: {stage_name}")
-    servers = bootstrap_servers or os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
+    client_config = kafka_client_config(bootstrap_servers)
     consumer = KafkaConsumer(
         stage.input_topic,
-        bootstrap_servers=servers,
+        **client_config,
         group_id=stage.consumer_group,
         enable_auto_commit=False,
         value_deserializer=lambda value: json.loads(value.decode("utf-8")),
         max_poll_records=int(os.getenv("PESAGUARD_STAGE_MAX_POLL_RECORDS", "100")),
     )
-    producer = KafkaProducer(
-        bootstrap_servers=servers,
-        acks="all",
-        enable_idempotence=True,
-        value_serializer=lambda value: json.dumps(value, ensure_ascii=False).encode("utf-8"),
-    )
+    try:
+        producer = KafkaProducer(
+            **client_config,
+            acks="all",
+            enable_idempotence=True,
+            value_serializer=lambda value: json.dumps(value, ensure_ascii=False).encode("utf-8"),
+        )
+    except Exception:
+        consumer.close()
+        raise
     pipeline = RealtimeTransactionPipeline(publisher=lambda event: publish_versioned_event(event, producer=producer))
     handler: Callable[[EventEnvelope], EventEnvelope] = getattr(pipeline, stage.handler_name)
     logger.info("Starting real-time stage=%s topic=%s group=%s", stage.name, stage.input_topic, stage.consumer_group)

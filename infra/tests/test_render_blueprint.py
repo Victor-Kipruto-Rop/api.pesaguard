@@ -86,6 +86,8 @@ def test_render_blueprint_is_staging_only_and_has_explicit_resource_plans():
     assert runtime_values["PESAGUARD_ENVIRONMENT"]["value"] == "staging"
     assert runtime_values["JWT_SECRET_KEY"]["generateValue"] is True
     assert runtime_values["PESAGUARD_PAYLOAD_ENCRYPTION_KEY"]["generateValue"] is True
+    assert runtime_values["PESAGUARD_HEALTH_MONITOR_TOKEN"]["generateValue"] is True
+    assert runtime_values["PESAGUARD_DATABASE_SSLMODE"]["value"] == "require"
 
 
 def test_render_blueprint_uses_internal_references_for_runtime_dependencies():
@@ -107,3 +109,19 @@ def test_render_blueprint_uses_internal_references_for_runtime_dependencies():
         assert env["REDIS_URL"]["fromService"]["name"] == "pesaguard-staging-redis"
         assert env["KAFKA_BOOTSTRAP_SERVERS"]["fromService"]["name"] == "pesaguard-staging-redpanda"
         assert env["PESAGUARD_API_URL"]["fromService"]["name"] == "pesaguard-staging-api"
+
+
+def test_render_worker_commands_use_registered_heartbeat_ids_and_image_paths():
+    data = yaml.safe_load(BLUEPRINT.read_text(encoding="utf-8"))
+    services = {
+        service["name"]: service
+        for service in data["projects"][0]["environments"][0]["services"]
+    }
+
+    rq_command = services["pesaguard-staging-rq"]["dockerCommand"]
+    communications_command = services["pesaguard-staging-communications"]["dockerCommand"]
+
+    assert "--service-id webhooks" in rq_command
+    assert "webhook-ingestion" not in rq_command
+    assert "--service-id notifications-email" in communications_command
+    assert "python scripts/run_status_monitored_worker.py" in communications_command

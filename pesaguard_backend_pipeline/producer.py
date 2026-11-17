@@ -16,10 +16,11 @@ import time
 from typing import Any, Dict, Optional, Callable, List
 
 from partitioning import event_partition_key
+from kafka_config import kafka_client_config
 
 logger = logging.getLogger("pesaguard.producer")
 
-KAFKA_BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
+KAFKA_BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "").strip()
 PRODUCER_SEND_TIMEOUT_SECONDS = int(os.getenv("PESAGUARD_PRODUCER_SEND_TIMEOUT_SECONDS", "10"))
 ENABLE_DLQ_FALLBACK = os.getenv("PESAGUARD_PRODUCER_ENABLE_DLQ_FALLBACK", "1") == "1"
 
@@ -128,27 +129,29 @@ class _ProducerManager:
                 from kafka import KafkaProducer
             except ImportError as exc:
                 raise ImportError(
-                    "Kafka producer package 'kafka-python' is not installed. "
-                    "Install 'kafka-python' or configure fallback mode."
+                    "Kafka producer package 'kafka-python-ng' is not installed."
                 ) from exc
 
             try:
                 producer_kwargs = {
-                    "bootstrap_servers": KAFKA_BOOTSTRAP_SERVERS,
+                    **kafka_client_config(),
                     "value_serializer": lambda v: json.dumps(v, ensure_ascii=False).encode("utf-8"),
                     "retries": 5,
                     "acks": "all",
                     "compression_type": "gzip",
                     "max_in_flight_requests_per_connection": 1,
                     "request_timeout_ms": PRODUCER_SEND_TIMEOUT_SECONDS * 1000,
+                    "api_version_auto_timeout_ms": min(PRODUCER_SEND_TIMEOUT_SECONDS * 1000, 5000),
+                    "max_block_ms": PRODUCER_SEND_TIMEOUT_SECONDS * 1000,
                     "batch_size": 16384,
                     "linger_ms": 10,
+                    "enable_idempotence": True,
                 }
                 self._producer = KafkaProducer(**producer_kwargs)
-                logger.info("Kafka producer successfully initialized connecting to %s with idempotence-compatible settings.", KAFKA_BOOTSTRAP_SERVERS)
+                logger.info("Kafka producer initialized with idempotent delivery settings.")
                 return self._producer
             except Exception as exc:
-                logger.exception("Failed to initialize Kafka producer connecting to %s: %s", KAFKA_BOOTSTRAP_SERVERS, exc)
+                logger.error("Kafka producer initialization failed (%s).", type(exc).__name__)
                 raise
 
     def reset_producer(self) -> None:

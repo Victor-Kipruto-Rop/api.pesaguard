@@ -13,6 +13,7 @@ import logging
 import os
 import secrets
 import time
+import atexit
 from urllib.parse import urlparse
 from contextlib import contextmanager
 from pathlib import Path
@@ -24,6 +25,11 @@ _otel_tracer = None
 _otel_initialized = False
 _otel_instrumented = False
 _otel_exporter_attached = False
+_otel_provider = None
+_otel_exporter_diagnostic = "endpoint_not_configured"
+_otel_shutdown_registered = False
+_sentry_initialized = False
+_sentry_classification = "not_configured"
 
 
 def _try_import_first(*module_names: str) -> Any:
@@ -70,6 +76,7 @@ def init_opentelemetry(app: Any = None, engine: Any = None) -> bool:
     Configure OTEL_EXPORTER_OTLP_ENDPOINT to enable actual remote trace export.
     """
     global _otel_tracer, _otel_initialized, _otel_instrumented, _otel_exporter_attached
+    global _otel_provider, _otel_exporter_diagnostic, _otel_shutdown_registered
     if _otel_initialized:
         if app is not None:
             _otel_instrumented = _instrument_application(app) or _otel_instrumented
@@ -83,6 +90,11 @@ def init_opentelemetry(app: Any = None, engine: Any = None) -> bool:
     sdk_export = _try_import_first("opentelemetry.sdk.trace.export")
     if trace_api is None or sdk_trace is None:
         _otel_initialized = True
+        _otel_exporter_diagnostic = (
+            "sdk_unavailable"
+            if (os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT") or "").strip()
+            else "endpoint_not_configured"
+        )
         logger.info("OTel SDK unavailable; using structured trace fallback.")
         return False
 
@@ -131,22 +143,41 @@ def init_opentelemetry(app: Any = None, engine: Any = None) -> bool:
         endpoint = (os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT") or "").strip()
         protocol = (os.getenv("OTEL_EXPORTER_OTLP_PROTOCOL") or "grpc").strip().lower()
         if endpoint and sdk_export is not None:
-            if protocol in {"http/protobuf", "http"}:
-                exporter_module = _try_import_first("opentelemetry.exporter.otlp.proto.http.trace_exporter")
+            endpoint_error = _otel_endpoint_diagnostic(endpoint)
+            if endpoint_error:
+                _otel_exporter_diagnostic = endpoint_error
+                logger.warning("OTLP exporter is disabled because its endpoint configuration is invalid (%s).", endpoint_error)
+            elif protocol not in {"grpc", "http/protobuf", "http"}:
+                _otel_exporter_diagnostic = "protocol_invalid"
+                logger.warning("OTLP exporter is disabled because its protocol is unsupported.")
+            elif _normalized_environment() == "production" and not endpoint.lower().startswith("https://"):
+                _otel_exporter_diagnostic = "production_endpoint_requires_tls"
+                logger.warning("OTLP exporter is disabled because production telemetry requires HTTPS.")
             else:
-                exporter_module = _try_import_first("opentelemetry.exporter.otlp.proto.grpc.trace_exporter")
-            exporter_cls = getattr(exporter_module, "OTLPSpanExporter", None) if exporter_module else None
-            batch_cls = getattr(sdk_export, "BatchSpanProcessor", None)
-            if exporter_cls is not None and batch_cls is not None:
-                try:
-                    timeout = float(os.getenv("OTEL_EXPORTER_OTLP_TIMEOUT", "5"))
-                    exporter = exporter_cls(endpoint=endpoint, timeout=max(1.0, timeout))
-                    provider.add_span_processor(batch_cls(exporter))
-                    _otel_exporter_attached = True
-                except Exception:
-                    logger.warning("OTLP exporter could not be configured; spans will not be exported.", exc_info=True)
+                exporter_module_name = (
+                    "opentelemetry.exporter.otlp.proto.http.trace_exporter"
+                    if protocol in {"http/protobuf", "http"}
+                    else "opentelemetry.exporter.otlp.proto.grpc.trace_exporter"
+                )
+                exporter_module = _try_import_first(exporter_module_name)
+                exporter_cls = getattr(exporter_module, "OTLPSpanExporter", None) if exporter_module else None
+                batch_cls = getattr(sdk_export, "BatchSpanProcessor", None)
+                if exporter_cls is None or batch_cls is None:
+                    _otel_exporter_diagnostic = "exporter_sdk_unavailable"
+                    logger.warning("OTLP exporter is disabled because the configured exporter is unavailable.")
+                else:
+                    try:
+                        timeout = float(os.getenv("OTEL_EXPORTER_OTLP_TIMEOUT", "5"))
+                        exporter = exporter_cls(endpoint=endpoint, timeout=max(1.0, timeout))
+                        provider.add_span_processor(batch_cls(exporter))
+                        _otel_exporter_attached = True
+                        _otel_exporter_diagnostic = "configured_delivery_unverified"
+                    except Exception as exc:
+                        _otel_exporter_diagnostic = "exporter_initialization_failed"
+                        logger.warning("OTLP exporter initialization failed (%s).", type(exc).__name__)
         else:
-            logger.info("OTel SDK active without an OTLP endpoint; spans are not exported.")
+            _otel_exporter_diagnostic = "endpoint_not_configured" if not endpoint else "exporter_sdk_unavailable"
+            logger.info("OTel SDK active without an OTLP exporter; spans are not exported.")
 
         try:
             trace_api.set_tracer_provider(provider)
@@ -154,6 +185,10 @@ def init_opentelemetry(app: Any = None, engine: Any = None) -> bool:
             # A provider may already have been installed by a host integration.
             logger.debug("OTel tracer provider was already configured.", exc_info=True)
         _otel_tracer = trace_api.get_tracer(service_name)
+        _otel_provider = provider
+        if not _otel_shutdown_registered:
+            atexit.register(shutdown_opentelemetry)
+            _otel_shutdown_registered = True
 
         done = _instrument_application(app)
         integrations = (
@@ -203,20 +238,69 @@ def init_opentelemetry(app: Any = None, engine: Any = None) -> bool:
             service_name, _otel_exporter_attached, _otel_instrumented, protocol,
         )
         return True
-    except Exception:
+    except Exception as exc:
         _otel_initialized = True
-        logger.exception("OTel initialization failed; using structured trace fallback.")
+        _otel_exporter_diagnostic = "sdk_initialization_failed"
+        logger.warning(
+            "OTel initialization failed (%s); using structured trace fallback.",
+            type(exc).__name__,
+        )
         return _otel_tracer is not None
+
+
+def _otel_endpoint_diagnostic(endpoint: str) -> str | None:
+    """Validate an exporter URL without logging its host, query, or credentials."""
+    try:
+        parsed = urlparse(endpoint)
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+        ):
+            return "endpoint_invalid"
+        return None
+    except ValueError:
+        return "endpoint_invalid"
+
+
+def shutdown_opentelemetry() -> None:
+    """Flush telemetry and release exporter resources during graceful shutdown."""
+    provider = _otel_provider
+    if provider is None:
+        return
+    force_flush = getattr(provider, "force_flush", None)
+    shutdown = getattr(provider, "shutdown", None)
+    if not callable(force_flush) and not callable(shutdown):
+        return
+    try:
+        if callable(force_flush):
+            force_flush(timeout_millis=5000)
+        if callable(shutdown):
+            shutdown()
+    except Exception as exc:
+        logger.warning("OpenTelemetry exporter did not shut down cleanly (%s).", type(exc).__name__)
 
 
 def otel_status() -> Dict[str, Any]:
     """Return safe runtime diagnostics without exposing exporter credentials."""
+    endpoint_configured = bool((os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT") or "").strip())
+    if not endpoint_configured:
+        classification = "not_configured"
+    elif _otel_exporter_attached:
+        classification = "degraded"
+    else:
+        classification = "failed"
     return {
+        "classification": classification,
         "sdk_initialized": _otel_initialized,
         "sdk_available": _otel_tracer is not None,
         "instrumentation_active": _otel_instrumented,
         "exporter_configured": _otel_exporter_attached,
-        "endpoint_configured": bool((os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT") or "").strip()),
+        "endpoint_configured": endpoint_configured,
+        "diagnostic": _otel_exporter_diagnostic,
         "service_name": os.getenv("OTEL_SERVICE_NAME", "pesaguard"),
         "protocol": os.getenv("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc"),
     }
@@ -498,6 +582,7 @@ def _normalized_environment() -> str:
     raw = (
         os.getenv("SENTRY_ENVIRONMENT")
         or os.getenv("FLASK_ENV")
+        or os.getenv("PESAGUARD_ENVIRONMENT")
         or os.getenv("PESAGUARD_ENV")
         or "development"
     ).lower()
@@ -506,7 +591,13 @@ def _normalized_environment() -> str:
 
 def _release_name() -> str:
     """Prefer a CI release or git SHA; otherwise return project-local development label."""
-    return os.getenv("SENTRY_RELEASE") or os.getenv("GIT_SHA") or "pesaguard@local"
+    return (
+        os.getenv("SENTRY_RELEASE")
+        or os.getenv("PESAGUARD_BUILD_REVISION")
+        or os.getenv("RENDER_GIT_COMMIT")
+        or os.getenv("GIT_SHA")
+        or "pesaguard@local"
+    )
 
 
 def _sample_rate(name: str, default: str) -> float:
@@ -525,14 +616,41 @@ def init_sentry(service: str = "webhook", provider: str = "mpesa") -> bool:
     Returns True when Sentry is configured and initialized successfully,
     False when no SENTRY_DSN is supplied or the runtime dependency is absent.
     """
+    global _sentry_initialized, _sentry_classification
     dsn = (os.getenv("SENTRY_DSN") or "").strip()
-    if not dsn or not sentry_sdk or not FlaskIntegration or not LoggingIntegration:
-        logger.info("Sentry initialization skipped because SENTRY_DSN is not configured or sentry-sdk is unavailable.")
+    if not dsn:
+        _sentry_initialized = False
+        _sentry_classification = "not_configured"
+        message = "Sentry reporting is disabled because SENTRY_DSN is not configured."
+        if _normalized_environment() in {"production", "staging"}:
+            logger.warning(message)
+        else:
+            logger.info(message)
+        return False
+    if not sentry_sdk or not FlaskIntegration or not LoggingIntegration:
+        _sentry_initialized = False
+        _sentry_classification = "failed"
+        logger.warning("Sentry reporting is unavailable because its SDK integration is not installed.")
         return False
     parsed_dsn = urlparse(dsn)
-    if parsed_dsn.scheme not in {"http", "https"} or not parsed_dsn.netloc or not parsed_dsn.path.strip("/"):
-        # Do not echo the DSN: it contains a project key and should never reach logs.
-        logger.error("Sentry initialization skipped because SENTRY_DSN is malformed; configure a valid Sentry project DSN.")
+    project_id = parsed_dsn.path.strip("/").split("/")[-1]
+    if (
+        parsed_dsn.scheme not in {"http", "https"}
+        or not parsed_dsn.hostname
+        or not parsed_dsn.username
+        or parsed_dsn.password is not None
+        or not project_id.isdigit()
+        or parsed_dsn.query
+        or parsed_dsn.fragment
+    ):
+        _sentry_initialized = False
+        _sentry_classification = "failed"
+        logger.warning("Sentry reporting is disabled because SENTRY_DSN is malformed; configure a valid project DSN.")
+        return False
+    if _normalized_environment() == "production" and parsed_dsn.scheme != "https":
+        _sentry_initialized = False
+        _sentry_classification = "failed"
+        logger.warning("Sentry reporting is disabled because production DSNs must use HTTPS.")
         return False
 
     try:
@@ -552,11 +670,30 @@ def init_sentry(service: str = "webhook", provider: str = "mpesa") -> bool:
         sentry_sdk.set_tag("provider", provider)
         sentry_sdk.set_tag("environment", _normalized_environment())
         sentry_sdk.set_tag("component", "backend")
+        _sentry_initialized = True
+        _sentry_classification = "healthy"
         logger.info("Sentry initialized for PesaGuard with environment=%s service=%s provider=%s", _normalized_environment(), service, provider)
         return True
     except Exception as exc:
-        logger.warning("Sentry initialization failed gracefully: %s", exc)
+        _sentry_initialized = False
+        _sentry_classification = "failed"
+        logger.warning("Sentry initialization failed gracefully (%s).", type(exc).__name__)
         return False
+
+
+def sentry_status() -> Dict[str, Any]:
+    """Report Sentry initialization without returning its DSN or authentication key."""
+    configured = bool((os.getenv("SENTRY_DSN") or "").strip())
+    classification = _sentry_classification
+    if configured and not _sentry_initialized and classification == "not_configured":
+        classification = "failed"
+    return {
+        "classification": classification,
+        "configured": configured,
+        "initialized": _sentry_initialized,
+        "environment": _normalized_environment(),
+        "release": _release_name(),
+    }
 
 
 def add_sentry_context(operation: str, **context: Any) -> None:

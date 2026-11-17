@@ -56,7 +56,7 @@ configure_logging()
 logger = logging.getLogger("pesaguard.reconciliation")
 
 # Kafka & Service Settings
-KAFKA_BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
+KAFKA_BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "").strip()
 TOPIC_RAW = os.getenv("KAFKA_TOPIC_TRANSACTIONS", "pesaguard.transactions.raw")
 TOPIC_MATCHED = os.getenv("KAFKA_TOPIC_MATCHED", "pesaguard.reconciliation.completed")
 TOPIC_DISCREPANCIES = os.getenv("KAFKA_TOPIC_DISCREPANCIES", "pesaguard.reconciliation.exceptions")
@@ -779,11 +779,14 @@ def run():
         logger.error("Kafka client dependencies unavailable. Reconciliation job exiting.")
         sys.exit(1)
 
+    from kafka_config import kafka_client_config
+
+    client_config = kafka_client_config()
     logger.info("Initializing Reconciliation Job consumer on topic='%s'...", TOPIC_RAW)
 
     consumer = KafkaConsumer(
         TOPIC_RAW,
-        bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS,
+        **client_config,
         value_deserializer=lambda v: json.loads(v.decode("utf-8")),
         group_id="pesaguard-reconciliation-v2",
         auto_offset_reset="earliest",
@@ -792,10 +795,11 @@ def run():
     )
 
     producer = KafkaProducer(
-        bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS,
+        **client_config,
         value_serializer=lambda v: json.dumps(v, ensure_ascii=False).encode("utf-8"),
         retries=3,
         acks="all",
+        enable_idempotence=True,
     )
 
     connector_registry = ConnectorRegistry.from_env()

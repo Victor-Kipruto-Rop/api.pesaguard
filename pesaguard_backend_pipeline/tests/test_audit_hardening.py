@@ -152,8 +152,16 @@ def test_health_route_redacts_dependency_error_details(audit_dashboard_client, m
 
     assert response.status_code == 503
     assert response.get_json()["checks"] == {
-        "database": {"status": "failed"},
-        "redis": {"status": "ok"},
+        "database": {
+            "status": "failed",
+            "classification": "failed",
+            "required": False,
+        },
+        "redis": {
+            "status": "ok",
+            "classification": "healthy",
+            "required": False,
+        },
     }
     assert b"secret" not in response.data
     assert b"db.internal" not in response.data
@@ -200,5 +208,5 @@ def test_canonical_asgi_entrypoint_serves_auth_and_dashboard_contract(monkeypatc
     assert session_response.status_code == 401
     assert contract_response.status_code == 200
     assert contract_response.json()["openapi"] == "3.0.3"
+    assert contract_response.json()["info"]["title"] == "PesaGuard API"
     assert docs_response.status_code == 200
-    assert b"PesaGuard Dashboard API" in docs_response.content

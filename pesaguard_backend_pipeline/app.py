@@ -19,7 +19,7 @@ from otel_tracing import extract_trace_context
 
 from background_tasks import enqueue_transaction_outbox_drain
 from event_store import EventStore, ProcessResult, provider_account_id
-from health import build_health_payload
+from health import build_health_payload, sanitize_health_payload
 from idempotency import derive_idempotency_key
 from logging_utils import bind_observability_context, clear_observability_context, configure_logging, get_correlation_id, get_observability_context, set_correlation_id
 from metrics import build_metrics_payload, record_http_request, record_business_metric, record_pipeline_event, record_security_event
@@ -353,14 +353,17 @@ def _verify_daraja_signature(request_body: bytes, signature: str) -> None:
 @app.route("/livez", methods=["GET"])
 def livez():
     """Process liveness only; dependency readiness is reported separately by /health."""
-    return jsonify({"status": "alive"}), 200
+    response = jsonify({"status": "alive"})
+    response.headers["Cache-Control"] = "no-store"
+    return response, 200
 
 
 @app.route("/health", methods=["GET"])
 def health():
-    payload = build_health_payload()
-    status_code = 200 if payload.get("status") == "ok" else 503
-    return jsonify(payload), status_code
+    payload = sanitize_health_payload(build_health_payload())
+    response = jsonify(payload)
+    response.headers["Cache-Control"] = "no-store"
+    return response, 200 if payload.get("ready") else 503
 
 
 @app.route("/webhook/mpesa/confirmation", methods=["POST"])

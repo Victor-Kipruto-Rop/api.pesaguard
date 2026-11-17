@@ -22,6 +22,19 @@ def webhook_client(monkeypatch):
 
         webhook_app = importlib.reload(webhook_app)
         webhook_app.app.config.update(TESTING=True)
+        webhook_app.event_store._ensure_ready()
+        from models import PaymentProvider
+
+        with webhook_app.event_store.Session() as session:
+            session.add(PaymentProvider(
+                id="test-mpesa-provider",
+                tenant_id="tenant-a",
+                name="Safaricom M-Pesa",
+                provider_type="mpesa",
+                status="active",
+                account_configuration={"shortcode": "123456"},
+            ))
+            session.commit()
         with webhook_app.app.test_client() as client:
             yield client
         try:
@@ -157,6 +170,7 @@ def test_webhook_accepts_valid_source_and_replays_are_ignored(webhook_client):
         "TransTime": "20240101120000",
         "TransAmount": "10",
         "BusinessShortCode": "123456",
+        "BillRefNumber": "invoice-123",
         "MSISDN": "254700000000",
     }
 
@@ -166,6 +180,7 @@ def test_webhook_accepts_valid_source_and_replays_are_ignored(webhook_client):
         headers={"X-Daraja-Shared-Secret": "test-secret"},
     )
     assert first_response.status_code == 200
+    assert "quarantined" not in first_response.get_json()["ResultDesc"].lower()
 
     duplicate_response = webhook_client.post(
         "/webhook/mpesa/confirmation",
@@ -197,6 +212,7 @@ def test_webhook_verifies_daraja_signature(
         "TransTime": "20240101120000",
         "TransAmount": "10",
         "BusinessShortCode": "123456",
+        "BillRefNumber": "invoice-signature",
         "MSISDN": "254700000000",
     }
     body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
@@ -228,6 +244,34 @@ def test_webhook_health_returns_ok_when_services_available(webhook_client, monke
     response = webhook_client.get("/health")
     assert response.status_code in (200, 503)
     assert "status" in response.json
+
+
+def test_legacy_webhook_health_is_sanitized_and_uses_readiness_flag(webhook_client, monkeypatch):
+    import app as webhook_app
+
+    monkeypatch.setattr(webhook_app, "build_health_payload", lambda: {
+        "status": "degraded",
+        "ready": True,
+        "checks": {
+            "database": {
+                "status": "failed",
+                "classification": "failed",
+                "required": False,
+                "diagnostic": "password=must-not-be-published",
+            },
+        },
+    })
+
+    response = webhook_client.get("/health")
+
+    assert response.status_code == 200
+    assert response.headers["Cache-Control"] == "no-store"
+    assert "must-not-be-published" not in response.get_data(as_text=True)
+    assert response.get_json()["checks"]["database"] == {
+        "status": "failed",
+        "classification": "failed",
+        "required": False,
+    }
 
 
 def test_webhook_liveness_does_not_check_dependencies(webhook_client, monkeypatch):
@@ -292,17 +336,19 @@ def test_public_status_is_sanitized_and_allows_the_status_site(dashboard_client,
     assert payload["verified"] is True
     assert payload["overall"]["status"] == "outage"
     assert payload["generatedAt"].endswith("Z")
-    assert {service["id"]: service["status"] for service in payload["services"]} == {
-        "api": "degraded",
-        "database": "operational",
-        "kafka": "outage",
-        "redis": "operational",
-        "daraja": "degraded",
-        "public-website": "operational",
-        "dashboard-site": "operational",
-        "documentation-site": "operational",
-        "status-site": "operational",
+    service_statuses = {
+        service["id"]: service["status"]
+        for service in payload["services"]
     }
+    assert service_statuses["core-api"] == "degraded"
+    assert service_statuses["database"] == "operational"
+    assert service_statuses["kafka"] == "outage"
+    assert service_statuses["redis"] == "operational"
+    assert service_statuses["daraja"] == "degraded"
+    assert service_statuses["public-website"] == "operational"
+    assert service_statuses["dashboard-site"] == "operational"
+    assert service_statuses["documentation-site"] == "operational"
+    assert service_statuses["status-site"] == "operational"
 
 
 def test_public_status_cors_preflight_accepts_status_site(dashboard_client, monkeypatch):
@@ -364,41 +410,50 @@ def test_status_site_cors_survives_an_explicit_allowlist(dashboard_client, monke
     assert protected_preflight.status_code == 403
 
 
-def test_check_kafka_connectivity_returns_failed_when_kafka_dependency_is_missing(monkeypatch):
-    monkeypatch.setitem(sys.modules, "kafka", types.ModuleType("kafka"))
+def test_check_kafka_connectivity_reports_missing_configuration(monkeypatch):
+    monkeypatch.delenv("KAFKA_BOOTSTRAP_SERVERS", raising=False)
     import health as health_module
     importlib.reload(health_module)
 
     result = health_module.check_kafka_connectivity()
-    assert result["status"] == "failed"
-    assert result["kafka"]["status"] == "failed"
-    assert "kafka-python not installed" in result["kafka"]["error"]
+    assert result["status"] == "not_configured"
+    assert result["kafka"]["classification"] == "not_configured"
 
 
 def test_check_kafka_connectivity_returns_failed_when_connection_fails(monkeypatch):
-    class FakeProducer:
+    class FakeAdmin:
         def __init__(self, *args, **kwargs):
             pass
 
-        def bootstrap_connected(self):
-            return False
+        def list_topics(self):
+            raise ConnectionError("broker unavailable")
 
-        def close(self, timeout=None):
+        def close(self):
             pass
 
-    kafka_module = types.ModuleType("kafka")
-    kafka_module.KafkaProducer = FakeProducer
-    monkeypatch.setitem(sys.modules, "kafka", kafka_module)
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "development")
+    monkeypatch.setenv("KAFKA_BOOTSTRAP_SERVERS", "broker.example.invalid:9092")
+    monkeypatch.setenv("KAFKA_SECURITY_PROTOCOL", "PLAINTEXT")
+    monkeypatch.setitem(
+        sys.modules,
+        "kafka.admin",
+        types.SimpleNamespace(KafkaAdminClient=FakeAdmin),
+    )
     import health as health_module
     importlib.reload(health_module)
+    monkeypatch.setattr(health_module, "kafka_client_config", lambda: {
+        "bootstrap_servers": ["broker.example.invalid:9092"],
+        "security_protocol": "PLAINTEXT",
+    })
 
     result = health_module.check_kafka_connectivity()
     assert result["status"] == "failed"
-    assert result["kafka"]["status"] == "failed"
-    assert "unable to connect to Kafka brokers" in result["kafka"]["error"]
+    assert result["kafka"]["classification"] == "failed"
+    assert result["kafka"]["diagnostic"] == "connection_failed"
 
 
 def test_check_redis_connectivity_returns_failed_when_dependency_is_missing(monkeypatch):
+    monkeypatch.setenv("REDIS_URL", "redis://redis.example.invalid:6379/0")
     original_import = builtins.__import__
 
     def fake_import(name, globals=None, locals=None, fromlist=(), level=0):
@@ -412,8 +467,8 @@ def test_check_redis_connectivity_returns_failed_when_dependency_is_missing(monk
 
     result = health_module.check_redis_connectivity()
     assert result["status"] == "failed"
-    assert result["redis"]["status"] == "failed"
-    assert "redis package not installed" in result["redis"]["error"]
+    assert result["redis"]["classification"] == "failed"
+    assert result["redis"]["diagnostic"] == "client_library_unavailable"
 
 
 def test_check_redis_connectivity_returns_failed_when_ping_fails(monkeypatch):
@@ -429,8 +484,8 @@ def test_check_redis_connectivity_returns_failed_when_ping_fails(monkeypatch):
 
     result = health_module.check_redis_connectivity()
     assert result["status"] == "failed"
-    assert result["redis"]["status"] == "failed"
-    assert "unable to reach redis" in result["redis"]["error"].lower()
+    assert result["redis"]["classification"] == "failed"
+    assert result["redis"]["diagnostic"] == "connection_failed"
 
 
 def test_enqueue_transaction_event_returns_failed_when_rq_dependency_is_missing(monkeypatch):
@@ -503,5 +558,5 @@ def test_check_database_connection_returns_failed_for_invalid_database_path(monk
 
         result = health_module.check_database_connection()
         assert result["status"] == "failed"
-        assert result["database"]["status"] == "failed"
-        assert "unable to open database file" in result["database"]["error"] or "unable to open database file" in result["database"]["error"].lower()
+        assert result["database"]["classification"] == "failed"
+        assert result["database"]["diagnostic"] == "connection_failed"

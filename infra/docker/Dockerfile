@@ -44,8 +44,8 @@ USER pesaguard
 EXPOSE 5001
 
 # Liveness only: /livez checks no dependencies, so a Kafka, Redis or Safaricom
-# outage never marks the container unhealthy. Readiness, including the database,
-# is /health (503 when the database is unreachable).
+# outage never marks the container unhealthy. /readyz (also /health and
+# /health/ready) checks required dependencies.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
     CMD ["python", "-c", "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:%s/livez' % os.getenv('PORT', '5001'), timeout=4)"]
 

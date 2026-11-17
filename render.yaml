@@ -25,6 +25,14 @@ projects:
                 value: "1"
               - key: PESAGUARD_HEALTH_REQUIRE_REDIS
                 value: "1"
+              - key: PESAGUARD_HEALTH_CHECK_TIMEOUT_SECONDS
+                value: "3"
+              - key: PESAGUARD_HEALTH_CACHE_SECONDS
+                value: "5"
+              - key: PESAGUARD_HEALTH_MONITOR_TOKEN
+                generateValue: true
+              - key: PESAGUARD_DATABASE_SSLMODE
+                value: require
               - key: PESAGUARD_API_MAX_BODY_BYTES
                 value: "1048576"
               - key: PESAGUARD_WEBHOOK_MAX_BODY_BYTES
@@ -45,6 +53,8 @@ projects:
                 value: "60"
               - key: PESAGUARD_STATUS_HEARTBEAT_TOKEN
                 generateValue: true
+              - key: KAFKA_SECURITY_PROTOCOL
+                value: PLAINTEXT
               - key: PESAGUARD_EVENT_STATE_PREFIX
                 value: pesaguard:event-delivery
               - key: PESAGUARD_NOTIFICATION_TOPIC
@@ -268,7 +278,7 @@ projects:
             region: oregon
             plan: starter
             maxShutdownDelaySeconds: 120
-            dockerCommand: python scripts/run_status_monitored_worker.py --service-id transaction-processing --service-id background-processing --service-id webhook-ingestion -- /bin/sh pesaguard_backend_pipeline/worker_entrypoint.sh
+            dockerCommand: python scripts/run_status_monitored_worker.py --service-id transaction-processing --service-id background-processing --service-id webhooks -- /bin/sh pesaguard_backend_pipeline/worker_entrypoint.sh
             envVars:
               - fromGroup: pesaguard-staging-runtime
               - key: DATABASE_URL
@@ -309,7 +319,7 @@ projects:
             region: oregon
             plan: starter
             maxShutdownDelaySeconds: 120
-            dockerCommand: python ../scripts/run_status_monitored_worker.py --service-id notification-delivery -- python -m pesaguard_backend_pipeline.communications.worker
+            dockerCommand: python scripts/run_status_monitored_worker.py --service-id notifications-email -- python -m pesaguard_backend_pipeline.communications.worker
             envVars:
               - fromGroup: pesaguard-staging-runtime
               - key: DATABASE_URL

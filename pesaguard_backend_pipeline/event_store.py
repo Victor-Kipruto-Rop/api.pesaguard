@@ -479,6 +479,18 @@ class EventStore:
                         provenance_payload = (
                             dict(original_payload) if isinstance(original_payload, dict) else dict(payload)
                         )
+                        for field in (
+                            "TransID",
+                            "TransAmount",
+                            "Currency",
+                            "TransactionType",
+                            "TransTime",
+                            "MSISDN",
+                            "BusinessShortCode",
+                            "BillRefNumber",
+                        ):
+                            if provenance_payload.get(field) in (None, "") and payload.get(field) not in (None, ""):
+                                provenance_payload[field] = payload[field]
                         if isinstance(original_payload, dict) and "tenant_id" in original_payload:
                             provenance_payload["TenantID"] = original_payload["tenant_id"]
                         provenance_payload["tenant_id"] = tenant_id
