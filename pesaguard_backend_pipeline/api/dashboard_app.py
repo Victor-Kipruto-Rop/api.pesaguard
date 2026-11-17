@@ -117,6 +117,7 @@ DEFAULT_CORS_ALLOWED_ORIGINS = ",".join((
     "https://developers.pesaguard.co.ke",
     "https://status.pesaguard.co.ke",
 ))
+STATUS_SITE_ORIGIN = "https://status.pesaguard.co.ke"
 DEFAULT_CORS_ALLOWED_HEADERS = (
     "Authorization, Content-Type, Idempotency-Key, traceparent, "
     "X-Correlation-ID, X-Request-ID"
@@ -1153,6 +1154,15 @@ def _ensure_test_tables() -> None:
 _ensure_test_tables()
 
 
+def _is_cors_origin_allowed(
+    origin: Optional[str], allowed_origins: set[str], path: str
+) -> bool:
+    is_public_status_route = path == "/public/status" or path.startswith("/public/status/")
+    return origin in allowed_origins or (
+        origin == STATUS_SITE_ORIGIN and is_public_status_route
+    )
+
+
 @app.before_request
 def enforce_api_security():
     """Enforce payload size checks, strict IP security, distributed rate limiting, and RBAC."""
@@ -1164,7 +1174,7 @@ def enforce_api_security():
             if origin.strip() and origin.strip() != "*"
         }
         origin = request.headers.get("Origin")
-        if origin and origin not in allowed_origins:
+        if origin and not _is_cors_origin_allowed(origin, allowed_origins, request.path):
             return jsonify({"error": "cors_origin_denied", "message": "Origin is not allowed."}), 403
         return None
 
@@ -1920,7 +1930,7 @@ def _inject_security_headers(response: Response) -> Response:
         vary = response.headers.get("Vary", "")
         if "Origin" not in {item.strip() for item in vary.split(",") if item.strip()}:
             response.headers["Vary"] = f"{vary}, Origin".strip(", ")
-    if origin in allowed_origins:
+    if _is_cors_origin_allowed(origin, allowed_origins, request.path):
         response.headers["Access-Control-Allow-Origin"] = origin
         response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
         response.headers["Access-Control-Allow-Headers"] = DEFAULT_CORS_ALLOWED_HEADERS

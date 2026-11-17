@@ -328,6 +328,42 @@ def test_public_status_cors_preflight_accepts_status_site(dashboard_client, monk
         assert "Content-Type" in response.headers["Access-Control-Allow-Headers"]
 
 
+def test_status_site_cors_survives_an_explicit_allowlist(dashboard_client, monkeypatch):
+    client, dashboard_app = dashboard_client
+    monkeypatch.setenv("PESAGUARD_CORS_ALLOWED_ORIGINS", "https://api.pesaguard.co.ke")
+    import public_status
+
+    monkeypatch.setattr(public_status, "_site_services", lambda: [])
+    monkeypatch.setattr(dashboard_app, "build_health_payload", lambda: {"status": "ok", "checks": {}})
+
+    preflight = client.options(
+        "/public/status/subscriptions",
+        headers={
+            "Origin": "https://status.pesaguard.co.ke",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type",
+        },
+    )
+    assert preflight.status_code == 200
+    assert preflight.headers["Access-Control-Allow-Origin"] == "https://status.pesaguard.co.ke"
+
+    response = client.get(
+        "/public/status",
+        headers={"Origin": "https://status.pesaguard.co.ke"},
+    )
+    assert response.status_code == 200
+    assert response.headers["Access-Control-Allow-Origin"] == "https://status.pesaguard.co.ke"
+
+    protected_preflight = client.options(
+        "/health",
+        headers={
+            "Origin": "https://status.pesaguard.co.ke",
+            "Access-Control-Request-Method": "GET",
+        },
+    )
+    assert protected_preflight.status_code == 403
+
+
 def test_check_kafka_connectivity_returns_failed_when_kafka_dependency_is_missing(monkeypatch):
     monkeypatch.setitem(sys.modules, "kafka", types.ModuleType("kafka"))
     import health as health_module
