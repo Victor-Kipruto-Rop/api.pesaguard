@@ -113,6 +113,7 @@ Operational, security, database, testing, and recovery procedures are under docs
 The status website uses these public API routes:
 
 - GET /public/status publishes API/dependency health and HTTP reachability for the public website, dashboard, docs, and status site.
+- GET /public/status/history, /public/status/incidents, and /public/status/maintenance return explicit feed contracts; each remains unverified until its data source is connected.
 - POST /public/status/subscriptions starts a double-opt-in subscription.
 - POST /public/status/subscriptions/confirm confirms the email address.
 - POST /public/status/subscriptions/unsubscribe removes a subscription using its signed link.
@@ -120,29 +121,31 @@ The status website uses these public API routes:
 
 ### Production prerequisites
 
-1. Before merging the backend change, configure the production runtime: SMTP_HOST, SMTP_PORT, SMTP_FROM_EMAIL, TLS (SMTP_USE_TLS or SMTP_USE_SSL), and both SMTP_USERNAME/SMTP_PASSWORD when the provider requires authentication. The mail transport requires TLS.
+1. Before deploying public status subscriptions, configure `RESEND_API_KEY` and `RESEND_FROM_EMAIL` with a sender verified in Resend. The API key must be stored as a deployment secret. This Resend transport is dedicated to public status confirmation and status-change emails; other PesaGuard email flows retain their existing mail transport.
 2. Keep the existing production JWT_SECRET_KEY configured; it signs unsubscribe links. Do not rotate it solely for this feature.
 3. Set PESAGUARD_STATUS_MONITOR_TOKEN to a newly generated random value of at least 32 characters in the backend runtime and set the same value as the GitHub Actions repository secret. Never commit the token or expose it in logs.
-4. Set PESAGUARD_CORS_ALLOWED_ORIGINS to include https://api.pesaguard.co.ke, https://app.pesaguard.co.ke, and https://status.pesaguard.co.ke. An explicit value replaces defaults; retain every other origin required by connected clients. The tenant dashboard calls the public status endpoint from the browser, so omitting the app origin will cause browser CORS failures.
-5. Back up the database, then run migrations from the backend checkout root with production DATABASE_URL configured, before deploying the code:
+4. Set `PESAGUARD_CORS_ALLOWED_ORIGINS` to include `https://api.pesaguard.co.ke`, `https://app.pesaguard.co.ke`, and `https://status.pesaguard.co.ke`. An explicit value replaces defaults; retain every other origin required by connected clients. The status origin is also permitted specifically for `/public/status` routes when omitted from that list. Local status development should allow the `localhost` and `127.0.0.1` origins on ports 4174 and 4175; the API adds these automatically only in development/test when no explicit allowlist is configured.
+5. Keep the production `REDIS_URL` rate-limiter dependency reachable. Production requests fail closed with HTTP 503 when distributed rate limiting is unavailable.
+6. Back up the database, then run migrations from the backend checkout root with production DATABASE_URL configured, before deploying the code:
 
    ```powershell
    python -m alembic upgrade head
    ```
 
    This creates public_status_subscriptions as well as any other pending schema changes. The release workflow validates migrations against CI but does not apply them to production.
-6. Confirm the protected production GitHub environment has RENDER_PRODUCTION_DEPLOY_HOOK and PRODUCTION_HEALTH_URL configured. Merge the reviewed change to main only after these prerequisites are ready; the release workflow builds and deploys on main.
-7. The .github/workflows/public-status-monitor.yml workflow runs on the default branch every five minutes and can also be manually dispatched.
+7. Confirm the protected production GitHub environment has RENDER_PRODUCTION_DEPLOY_HOOK and PRODUCTION_HEALTH_URL configured. Merge the reviewed change to main only after these prerequisites are ready; the release workflow builds and deploys on main.
+8. The .github/workflows/public-status-monitor.yml workflow runs on the default branch every five minutes and can also be manually dispatched.
 
 ### Production smoke checks
 
 After deployment, verify:
 
 1. GET https://api.pesaguard.co.ke/public/status returns a valid verified payload and the expected service IDs. HTTP 503 can carry a real degraded/outage payload; inspect the payload as well as the HTTP code.
-2. A browser request from the status-site origin passes CORS preflight for the status GET and subscription POST.
-3. A controlled test address receives the opt-in email, confirms successfully, and can unsubscribe. Avoid using real subscribers for the test.
-4. A manual monitor workflow run succeeds. Its first run establishes a status baseline; it does not send a change notification.
-5. Remove the test subscription and test data and review sanitized logs.
+2. The history, incident, and maintenance endpoints return their documented contracts. They may report `verified: false` until real data sources are configured; clients must continue to label those feeds unavailable.
+3. A browser request from the status-site origin passes CORS preflight for status, history, incident, maintenance GETs, and subscription POST.
+4. A controlled test address receives the Resend opt-in email, confirms successfully, and can unsubscribe. Avoid using real subscribers for the test.
+5. A manual monitor workflow run succeeds. Its first run establishes a status baseline; it does not send a change notification.
+6. Remove the test subscription and test data and review sanitized logs.
 
 Email notifications are poll-based: a change can take up to five minutes to trigger a message, and an incident that begins and recovers between polls may not be observed. Production delivery is unverified until these checks pass against the deployed service.
 

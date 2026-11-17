@@ -19,7 +19,6 @@ from flask import Blueprint, current_app, jsonify, request
 import requests
 from sqlalchemy.exc import IntegrityError
 
-from email_service import EmailService
 from models import PublicStatusSubscription
 
 STATUS_SITE_URL = "https://status.pesaguard.co.ke/"
@@ -35,6 +34,7 @@ _SITE_CACHE_SECONDS = 30
 _site_cache_lock = Lock()
 _site_cache: dict[str, Any] = {"checked_at": 0.0, "services": []}
 _site_probe_pool = ThreadPoolExecutor(max_workers=len(SITE_PROBES), thread_name_prefix="status-site-probe")
+RESEND_API_URL = "https://api.resend.com/emails"
 
 
 def _probe_site(service_id: str, name: str, url: str) -> dict[str, str]:
@@ -190,16 +190,45 @@ def build_public_status_payload(health: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _status_email_configuration_error() -> str | None:
+    if not os.getenv("RESEND_API_KEY", "").strip():
+        return "RESEND_API_KEY is required for public status email delivery."
+    if not os.getenv("RESEND_FROM_EMAIL", "").strip():
+        return "RESEND_FROM_EMAIL is required for public status email delivery."
+    return None
+
+
 def _deliver_email(recipient: str, subject: str, text: str, html: str) -> tuple[bool, str | None]:
-    """Send one email using the existing TLS-configured SMTP service."""
+    """Send one status email through the Resend transactional email API."""
+    configuration_error = _status_email_configuration_error()
+    if configuration_error:
+        current_app.logger.error("%s", configuration_error)
+        return False, configuration_error
+
     try:
-        mailer = EmailService(max_workers=1)
-        configuration_error = mailer.configuration_error()
-        if configuration_error:
-            return False, configuration_error
-        sent, error = mailer.send_email(recipient, subject, html, text)
-        return sent, error
-    except Exception:
+        response = requests.post(
+            RESEND_API_URL,
+            headers={
+                "Authorization": f"Bearer {os.environ['RESEND_API_KEY'].strip()}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "from": os.environ["RESEND_FROM_EMAIL"].strip(),
+                "to": [recipient],
+                "subject": subject,
+                "text": text,
+                "html": html,
+            },
+            timeout=(3, 10),
+        )
+        if not 200 <= response.status_code < 300:
+            current_app.logger.error(
+                "Resend rejected a public status email with HTTP %s.",
+                response.status_code,
+            )
+            return False, f"Resend returned HTTP {response.status_code}"
+        return True, None
+    except requests.RequestException:
         current_app.logger.exception("Public status email delivery failed.")
         return False, "email delivery failed"
 
@@ -232,6 +261,45 @@ def create_public_status_blueprint(
         code = 200 if payload["overall"]["status"] == "operational" else 503
         return jsonify(payload), code
 
+    @blueprint.get("/public/status/history")
+    def public_status_history():
+        return jsonify({
+            "version": "1.0.0",
+            "generatedAt": None,
+            "lastUpdated": None,
+            "dataSource": "not configured",
+            "verified": False,
+            "note": "Verified public status history is not configured.",
+            "overall": None,
+            "periods": {},
+            "periodCoverage": {},
+            "services": [],
+            "history": [],
+            "recentDowntime": [],
+        }), 200
+
+    @blueprint.get("/public/status/incidents")
+    def public_status_incidents():
+        return jsonify({
+            "version": "1.0.0",
+            "generatedAt": None,
+            "dataSource": "not configured",
+            "verified": False,
+            "note": "Public incident publishing is not configured.",
+            "incidents": [],
+        }), 200
+
+    @blueprint.get("/public/status/maintenance")
+    def public_status_maintenance():
+        return jsonify({
+            "version": "1.0.0",
+            "generatedAt": None,
+            "dataSource": "not configured",
+            "verified": False,
+            "note": "Public maintenance scheduling is not configured.",
+            "maintenance": [],
+        }), 200
+
     @blueprint.post("/public/status/subscriptions")
     def subscribe():
         payload = request.get_json(silent=True)
@@ -240,9 +308,9 @@ def create_public_status_blueprint(
             return jsonify({"error": "invalid_email", "message": "Enter a valid email address."}), 400
         address = address.strip().lower()
 
-        mailer = EmailService(max_workers=1) if email_sender is None else None
-        if mailer is not None and mailer.configuration_error():
-            current_app.logger.error("Status subscriptions are disabled because SMTP is not configured.")
+        configuration_error = _status_email_configuration_error() if email_sender is None else None
+        if configuration_error:
+            current_app.logger.error("Status subscriptions are disabled: %s", configuration_error)
             return jsonify({
                 "error": "email_delivery_unavailable",
                 "message": "Email updates are temporarily unavailable. Please try again later.",

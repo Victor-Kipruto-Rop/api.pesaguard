@@ -94,6 +94,12 @@ DEFAULT_CORS_ALLOWED_ORIGINS = ",".join((
     "https://developers.pesaguard.co.ke",
     "https://status.pesaguard.co.ke",
 ))
+LOCAL_STATUS_ORIGINS = {
+    "http://localhost:4174",
+    "http://localhost:4175",
+    "http://127.0.0.1:4174",
+    "http://127.0.0.1:4175",
+}
 DEFAULT_CORS_ALLOWED_HEADERS = (
     "Authorization, Content-Type, Idempotency-Key, traceparent, "
     "X-Correlation-ID, X-Request-ID"
@@ -102,6 +108,29 @@ DEFAULT_CORS_EXPOSED_HEADERS = (
     "Retry-After, X-Correlation-ID, X-RateLimit-Limit, "
     "X-RateLimit-Remaining, X-RateLimit-Reset, X-Request-ID"
 )
+
+
+def _cors_allowed_origins() -> set[str]:
+    configured = os.getenv("PESAGUARD_CORS_ALLOWED_ORIGINS")
+    if configured is not None:
+        return {
+            origin.strip()
+            for origin in configured.split(",")
+            if origin.strip() and origin.strip() != "*"
+        }
+
+    origins = {origin.strip() for origin in DEFAULT_CORS_ALLOWED_ORIGINS.split(",") if origin.strip()}
+    if os.getenv("PESAGUARD_ENVIRONMENT", "").strip().lower() in {"development", "test"}:
+        origins.update(LOCAL_STATUS_ORIGINS)
+    return origins
+
+
+def _cors_origin_allowed(origin: str | None, path: str) -> bool:
+    if origin in _cors_allowed_origins():
+        return True
+    return origin == "https://status.pesaguard.co.ke" and path.startswith("/public/status")
+
+
 assert_auth_configuration()
 app.config["MAX_CONTENT_LENGTH"] = runtime_config.api_body_limit
 app.config["PESAGUARD_WEBHOOK_MAX_BODY_BYTES"] = runtime_config.webhook_body_limit
@@ -1125,14 +1154,8 @@ _ensure_test_tables()
 def enforce_api_security():
     """Enforce payload size checks, strict IP security, distributed rate limiting, and RBAC."""
     if request.method == "OPTIONS":
-        allowed_origins = {
-            origin.strip() for origin in os.getenv(
-                "PESAGUARD_CORS_ALLOWED_ORIGINS", DEFAULT_CORS_ALLOWED_ORIGINS
-            ).split(",")
-            if origin.strip() and origin.strip() != "*"
-        }
         origin = request.headers.get("Origin")
-        if origin and origin not in allowed_origins:
+        if origin and not _cors_origin_allowed(origin, request.path):
             return jsonify({"error": "cors_origin_denied", "message": "Origin is not allowed."}), 403
         return None
 
@@ -1868,19 +1891,12 @@ def suspend_developer_api_key(key_id: str):
 @app.after_request
 def _inject_security_headers(response: Response) -> Response:
     """Inject robust security and CORS headers into all API responses."""
-    allowed_origins = {
-        origin.strip()
-        for origin in os.getenv(
-            "PESAGUARD_CORS_ALLOWED_ORIGINS", DEFAULT_CORS_ALLOWED_ORIGINS
-        ).split(",")
-        if origin.strip() and origin.strip() != "*"
-    }
     origin = request.headers.get("Origin")
     if origin:
         vary = response.headers.get("Vary", "")
         if "Origin" not in {item.strip() for item in vary.split(",") if item.strip()}:
             response.headers["Vary"] = f"{vary}, Origin".strip(", ")
-    if origin in allowed_origins:
+    if _cors_origin_allowed(origin, request.path):
         response.headers["Access-Control-Allow-Origin"] = origin
         response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
         response.headers["Access-Control-Allow-Headers"] = DEFAULT_CORS_ALLOWED_HEADERS

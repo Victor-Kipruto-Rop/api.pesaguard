@@ -71,6 +71,22 @@ def test_public_status_lists_each_backend_check_and_deployed_site(public_status_
     assert payload["verified"] is True
 
 
+def test_unconfigured_public_feeds_return_explicit_unverified_contracts(public_status_client):
+    client, _, _, _ = public_status_client
+    history = client.get("/public/status/history").get_json()
+    incidents = client.get("/public/status/incidents").get_json()
+    maintenance = client.get("/public/status/maintenance").get_json()
+
+    assert history["verified"] is False
+    assert history["periods"] == {}
+    assert history["history"] == []
+    assert history["recentDowntime"] == []
+    assert incidents["verified"] is False
+    assert incidents["incidents"] == []
+    assert maintenance["verified"] is False
+    assert maintenance["maintenance"] == []
+
+
 def test_public_status_probe_urls_use_canonical_domains():
     assert public_status.STATUS_SITE_URL == "https://status.pesaguard.co.ke/"
     probe_urls = {url for _, _, url in public_status.SITE_PROBES}
@@ -151,6 +167,61 @@ def test_subscription_rejects_invalid_addresses_and_monitor_requires_secret(publ
         "/public/status/monitor",
         headers={"Authorization": "Bearer incorrect"},
     ).status_code == 401
+
+
+def test_resend_delivery_uses_configured_sender_and_reports_provider_failures(monkeypatch):
+    class Response:
+        def __init__(self, status_code):
+            self.status_code = status_code
+
+    requests_seen = []
+
+    def post(url, **kwargs):
+        requests_seen.append((url, kwargs))
+        return Response(200)
+
+    monkeypatch.setenv("RESEND_API_KEY", "re_test_status_api_key")
+    monkeypatch.setenv("RESEND_FROM_EMAIL", "PesaGuard Status <no-reply@pesaguard.co.ke>")
+    monkeypatch.setattr(public_status.requests, "post", post)
+    app = Flask(__name__)
+
+    with app.app_context():
+        sent, error = public_status._deliver_email(
+            "subscriber@example.com",
+            "PesaGuard status update",
+            "Status changed.",
+            "<p>Status changed.</p>",
+        )
+
+    assert sent is True
+    assert error is None
+    url, request = requests_seen[0]
+    assert url == public_status.RESEND_API_URL
+    assert request["headers"]["Authorization"] == "Bearer re_test_status_api_key"
+    assert request["json"] == {
+        "from": "PesaGuard Status <no-reply@pesaguard.co.ke>",
+        "to": ["subscriber@example.com"],
+        "subject": "PesaGuard status update",
+        "text": "Status changed.",
+        "html": "<p>Status changed.</p>",
+    }
+    assert request["timeout"] == (3, 10)
+
+    monkeypatch.setattr(public_status.requests, "post", lambda *_args, **_kwargs: Response(429))
+    with app.app_context():
+        sent, error = public_status._deliver_email(
+            "subscriber@example.com", "Subject", "Text", "<p>HTML</p>"
+        )
+    assert sent is False
+    assert error == "Resend returned HTTP 429"
+
+
+def test_resend_delivery_requires_api_key_and_verified_from_address(monkeypatch):
+    monkeypatch.delenv("RESEND_API_KEY", raising=False)
+    monkeypatch.delenv("RESEND_FROM_EMAIL", raising=False)
+    assert "RESEND_API_KEY" in public_status._status_email_configuration_error()
+    monkeypatch.setenv("RESEND_API_KEY", "re_test_status_api_key")
+    assert "RESEND_FROM_EMAIL" in public_status._status_email_configuration_error()
 
 
 def test_site_probe_timeout_is_reported_as_unknown_not_raised(monkeypatch):

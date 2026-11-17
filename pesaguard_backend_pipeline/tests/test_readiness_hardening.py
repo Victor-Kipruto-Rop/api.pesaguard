@@ -328,6 +328,63 @@ def test_public_status_cors_preflight_accepts_status_site(dashboard_client, monk
         assert "Content-Type" in response.headers["Access-Control-Allow-Headers"]
 
 
+def test_status_origin_remains_allowed_when_explicit_api_cors_list_omits_it(dashboard_client, monkeypatch):
+    client, dashboard_app = dashboard_client
+    monkeypatch.setenv("PESAGUARD_CORS_ALLOWED_ORIGINS", "https://api.pesaguard.co.ke")
+    import public_status
+
+    monkeypatch.setattr(public_status, "_site_services", lambda: [])
+    monkeypatch.setattr(dashboard_app, "build_health_payload", lambda: {"status": "ok", "checks": {}})
+
+    preflight = client.options(
+        "/public/status/subscriptions",
+        headers={
+            "Origin": "https://status.pesaguard.co.ke",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type",
+        },
+    )
+
+    assert preflight.status_code == 200
+    assert preflight.headers["Access-Control-Allow-Origin"] == "https://status.pesaguard.co.ke"
+
+    response = client.get(
+        "/public/status",
+        headers={"Origin": "https://status.pesaguard.co.ke"},
+    )
+    assert response.status_code == 200
+    assert response.headers["Access-Control-Allow-Origin"] == "https://status.pesaguard.co.ke"
+
+    protected_preflight = client.options(
+        "/health",
+        headers={
+            "Origin": "https://status.pesaguard.co.ke",
+            "Access-Control-Request-Method": "GET",
+        },
+    )
+    assert protected_preflight.status_code == 403
+
+
+def test_development_status_site_origins_are_allowed_without_widening_production(dashboard_client, monkeypatch):
+    from api import dashboard_app
+
+    client, _ = dashboard_client
+    monkeypatch.delenv("PESAGUARD_CORS_ALLOWED_ORIGINS", raising=False)
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "development")
+    response = client.options(
+        "/public/status",
+        headers={
+            "Origin": "http://localhost:4175",
+            "Access-Control-Request-Method": "GET",
+        },
+    )
+    assert response.status_code == 200
+    assert response.headers["Access-Control-Allow-Origin"] == "http://localhost:4175"
+
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "production")
+    assert "http://localhost:4175" not in dashboard_app._cors_allowed_origins()
+
+
 def test_check_kafka_connectivity_returns_failed_when_kafka_dependency_is_missing(monkeypatch):
     monkeypatch.setitem(sys.modules, "kafka", types.ModuleType("kafka"))
     import health as health_module

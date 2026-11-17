@@ -41,6 +41,10 @@ projects:
                 generateValue: true
               - key: PESAGUARD_STATUS_MONITOR_TOKEN
                 generateValue: true
+              - key: RESEND_API_KEY
+                sync: false
+              - key: RESEND_FROM_EMAIL
+                value: "PesaGuard Status <no-reply@pesaguard.co.ke>"
               - key: PESAGUARD_EVENT_STATE_PREFIX
                 value: pesaguard:event-delivery
               - key: PESAGUARD_NOTIFICATION_TOPIC
