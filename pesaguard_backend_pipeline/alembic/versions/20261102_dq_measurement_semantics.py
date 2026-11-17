@@ -44,7 +44,7 @@ def upgrade():
           "validity":"legacy_unverified","accuracy":"legacy_unverified",
           "timeliness":"legacy_unverified","consistency":"legacy_unverified",
           "uniqueness":"legacy_unverified"}'::json
-        WHERE dq_dimension_status = '{}'::json
+        WHERE dq_dimension_status::jsonb = '{}'::jsonb
         """
     )
 

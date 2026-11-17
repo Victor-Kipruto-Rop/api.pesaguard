@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from sqlalchemy import and_, create_engine, func
 from sqlalchemy.orm import sessionmaker
 
-from action_audit import ActionAuditRecord, persist_audit_event
+from pesaguard_backend_pipeline.action_audit import ActionAuditRecord, persist_audit_event
 from environment import required_env
 from models import Base, Discrepancy, ProcessedTransaction, Transaction
 from workflow_models import TenantWorkflowRecord
