@@ -789,10 +789,24 @@ def _incident_belongs_to_tenant(session, incident_id: str, tenant_id: str) -> Op
 
 @app.after_request
 def _inject_security_headers(response: Response) -> Response:
-    """Inject robust security and CORS headers into all API responses."""
-    response.headers["Access-Control-Allow-Origin"] = os.getenv("PESAGUARD_ALLOWED_ORIGIN", "")
+    """Inject security headers and exact-origin credentialed CORS for dashboard auth."""
+    origin = request.headers.get("Origin", "").strip()
+    configured_origins = {
+        item.strip().rstrip("/")
+        for item in os.getenv(
+            "PESAGUARD_CORS_ALLOWED_ORIGINS",
+            os.getenv("PESAGUARD_ALLOWED_ORIGIN", ""),
+        ).split(",")
+        if item.strip()
+    }
+    if origin and origin.rstrip("/") in configured_origins:
+        response.headers["Access-Control-Allow-Origin"] = origin
+        response.headers["Access-Control-Allow-Credentials"] = "true"
+        response.headers["Vary"] = "Origin"
     response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
-    response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+    response.headers["Access-Control-Allow-Headers"] = (
+        "Content-Type, Authorization, Idempotency-Key, X-Correlation-ID, X-Request-ID"
+    )
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["X-XSS-Protection"] = "1; mode=block"
@@ -2589,6 +2603,33 @@ def _verify_credentials(username: str, password: str) -> Optional[Dict[str, Any]
     return user
 
 
+def _set_refresh_cookie(response, refresh_token: str):
+    """Keep the rotating refresh credential in an HttpOnly host-only cookie."""
+    secure_cookie = runtime_environment() in {"production", "staging"} or bool(request.is_secure)
+    response.set_cookie(
+        "pesaguard_refresh",
+        refresh_token,
+        max_age=30 * 24 * 60 * 60,
+        httponly=True,
+        secure=secure_cookie,
+        samesite="Lax",
+        path="/",
+    )
+    return response
+
+
+def _clear_refresh_cookie(response):
+    secure_cookie = runtime_environment() in {"production", "staging"} or bool(request.is_secure)
+    response.delete_cookie(
+        "pesaguard_refresh",
+        path="/",
+        httponly=True,
+        secure=secure_cookie,
+        samesite="Lax",
+    )
+    return response
+
+
 @_idempotent_route("/auth/login", methods=["POST"])
 @rate_limit(max_requests_per_minute=30, tokens_per_request=1, endpoint_name="auth_login", fail_closed=True)
 def login():
@@ -2767,6 +2808,132 @@ def login():
             mfa_code = data.get("mfa_code") or data.get("totp_code") or data.get("recovery_code")
             if not mfa_code:
                 mfa_policy = _mfa_policy_for_tenant(user_record.tenant_id)
+                if mfa_policy.get("email_otp_for_login") and user_record.email and bool((user_record.attributes or {}).get("email_verified")):
+                    otp_session = SessionLocal()
+                    try:
+                        latest = otp_session.query(MFAChallenge).filter_by(
+                            tenant_id=user_record.tenant_id,
+                            user_id=user_record.id,
+                            challenge_type="login_email_otp",
+                            status="pending",
+                        ).order_by(MFAChallenge.created_at.desc()).first()
+                        if latest is not None and latest.created_at > _now_utc() - timedelta(seconds=30):
+                            resend_at = latest.created_at + timedelta(seconds=30)
+                            local_part, _, email_domain = user_record.email.partition("@")
+                            masked_email = (local_part[:1] + "***@" + email_domain) if email_domain else "***"
+                            return jsonify({
+                                "error": "LOGIN_EMAIL_MFA_REQUIRED",
+                                "message": "Enter the sign-in verification code sent to your email.",
+                                "loginChallengeId": latest.id,
+                                "loginChallengeTenantId": user_record.tenant_id,
+                                "loginChallengeExpiresAt": latest.expires_at.isoformat(),
+                                "loginChallengeResendAvailableAt": resend_at.isoformat(),
+                                "maskedLoginEmail": masked_email,
+                            }), 401
+                        otp_session.query(MFAChallenge).filter_by(
+                            tenant_id=user_record.tenant_id,
+                            user_id=user_record.id,
+                            challenge_type="login_email_otp",
+                            status="pending",
+                        ).update({MFAChallenge.status: "superseded"}, synchronize_session=False)
+                        code = f"{secrets.randbelow(1_000_000):06d}"
+                        challenge_id = f"login_email_{uuid.uuid4().hex[:16]}"
+                        expires_at = _now_utc() + timedelta(minutes=5)
+                        otp_session.add(MFAChallenge(
+                            id=challenge_id,
+                            user_id=user_record.id,
+                            tenant_id=user_record.tenant_id,
+                            code_hash=hashlib.sha256(code.encode("utf-8")).hexdigest(),
+                            challenge_type="login_email_otp",
+                            challenge_data={
+                                "device_id": device_id,
+                                "risk_result": risk_result,
+                                "location_info": location_info,
+                                "authorization_version": int(user_record.authorization_version or 0),
+                            },
+                            status="pending",
+                            expires_at=expires_at,
+                            attempts=0,
+                        ))
+                        otp_session.commit()
+                        local_part, _, email_domain = user_record.email.partition("@")
+                        masked_email = (local_part[:1] + "***@" + email_domain) if email_domain else "***"
+                        if runtime_environment() in {"production", "staging"}:
+                            delivered, delivery_error = email_service._send_email(
+                                user_record.email,
+                                "Your PesaGuard sign-in verification code",
+                                email_service.build_notice_html(
+                                    "Complete your PesaGuard sign-in",
+                                    f"Your sign-in verification code is {code}. It expires in 5 minutes.",
+                                ),
+                                f"Your PesaGuard sign-in verification code is {code}. It expires in 5 minutes.",
+                            )
+                            if not delivered:
+                                otp_session.query(MFAChallenge).filter_by(id=challenge_id).update({MFAChallenge.status: "delivery_failed"})
+                                otp_session.commit()
+                                logger.error("Login OTP delivery failed for challenge %s: %s", challenge_id, delivery_error)
+                                return _api_error("email_delivery_failed", "Unable to deliver the sign-in verification email.", 503)
+                        return jsonify({
+                            "error": "LOGIN_EMAIL_MFA_REQUIRED",
+                            "message": "Enter the sign-in verification code sent to your email.",
+                            "loginChallengeId": challenge_id,
+                            "loginChallengeTenantId": user_record.tenant_id,
+                            "loginChallengeExpiresAt": expires_at.isoformat(),
+                            "loginChallengeResendAvailableAt": (_now_utc() + timedelta(seconds=30)).isoformat(),
+                            "maskedLoginEmail": masked_email,
+                            **({"verification_code": code} if runtime_environment() not in {"production", "staging"} else {}),
+                        }), 401
+                    finally:
+                        otp_session.close()
+                has_active_totp = False
+                if "totp" in mfa_policy["allowed_factors"]:
+                    totp_session = SessionLocal()
+                    try:
+                        has_active_totp = totp_session.query(MFAFactor).filter_by(
+                            tenant_id=user_record.tenant_id,
+                            user_id=user_record.id,
+                            factor_type="totp",
+                        ).filter(MFAFactor.status.in_(("active", "locked"))).first() is not None
+                    finally:
+                        totp_session.close()
+                if has_active_totp:
+                    otp_session = SessionLocal()
+                    try:
+                        otp_session.query(MFAChallenge).filter_by(
+                            tenant_id=user_record.tenant_id,
+                            user_id=user_record.id,
+                            challenge_type="login_totp",
+                            status="pending",
+                        ).update({MFAChallenge.status: "superseded"}, synchronize_session=False)
+                        challenge_id = f"login_totp_{uuid.uuid4().hex[:16]}"
+                        expires_at = _now_utc() + timedelta(minutes=5)
+                        otp_session.add(MFAChallenge(
+                            id=challenge_id,
+                            user_id=user_record.id,
+                            tenant_id=user_record.tenant_id,
+                            code_hash=hashlib.sha256(challenge_id.encode("utf-8")).hexdigest(),
+                            challenge_type="login_totp",
+                            challenge_data={
+                                "device_id": device_id,
+                                "risk_result": risk_result,
+                                "location_info": location_info,
+                                "authorization_version": int(user_record.authorization_version or 0),
+                            },
+                            status="pending",
+                            expires_at=expires_at,
+                            attempts=0,
+                        ))
+                        otp_session.commit()
+                        return jsonify({
+                            "error": "LOGIN_EMAIL_MFA_REQUIRED",
+                            "message": "Enter the six-digit code from your authenticator app.",
+                            "loginChallengeId": challenge_id,
+                            "loginChallengeTenantId": user_record.tenant_id,
+                            "loginChallengeExpiresAt": expires_at.isoformat(),
+                            "maskedLoginEmail": "",
+                        }), 401
+                    finally:
+                        otp_session.close()
                 if "webauthn" in mfa_policy["allowed_factors"]:
                     session = SessionLocal()
                     try:
@@ -2854,7 +3021,7 @@ def login():
         )
         _authentication_audit(tenant_id, "login.succeeded", "success", user_id=user_record.id, identifier=str(username), reason="password_verified")
         principal = _build_local_jwt_user(user_record)
-        return jsonify({
+        response = jsonify({
             "token": access_token,
             "access_token": access_token,
             "refresh_token": refresh_token,
@@ -2879,7 +3046,9 @@ def login():
                 "level": risk_result["risk_level"],
                 "signals": risk_result["signals"],
             },
-        }), 200
+        })
+        _set_refresh_cookie(response, refresh_token)
+        return response, 200
 
     user = _verify_credentials(username, password)
     if not user:
@@ -2961,7 +3130,7 @@ def login():
 
     logger.info("Successful login for username=%s tenant_id=%s", username, user["tenant_id"])
     _authentication_audit(user["tenant_id"], "login.succeeded", "success", user_id=f"user_{username}", identifier=str(username), reason="password_verified")
-    return jsonify({
+    response = jsonify({
         "token": token,
         "access_token": token,
         "refresh_token": refresh_token,
@@ -2973,7 +3142,134 @@ def login():
         "roles": user.get("roles", ["operator"]),
         "permissions": AuthRBAC._get_permissions_for_roles(user.get("roles", ["operator"])),
         "expires_in": AuthRBAC.ACCESS_TOKEN_TTL_MINUTES * 60,
-    }), 200
+    })
+    _set_refresh_cookie(response, refresh_token)
+    return response, 200
+
+
+@_idempotent_route("/auth/login/email-otp/verify", methods=["POST"])
+@rate_limit(max_requests_per_minute=10, tokens_per_request=1, endpoint_name="auth_login_email_otp_verify", fail_closed=True)
+def verify_login_email_otp():
+    """Complete a password-verified login using a short-lived email MFA challenge."""
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return _api_error("invalid_request", "A JSON object is required.", 400)
+    challenge_id = str(payload.get("challenge_id") or "").strip()
+    tenant_id = str(payload.get("tenant_id") or "").strip()
+    code = str(payload.get("code") or "").strip()
+    if not challenge_id or not tenant_id or not re.fullmatch(r"\d{6}", code):
+        return _api_error("invalid_login_challenge", "The sign-in verification code is invalid or expired.", 401)
+
+    session = SessionLocal()
+    try:
+        challenge = session.query(MFAChallenge).filter(
+            MFAChallenge.id == challenge_id,
+            MFAChallenge.tenant_id == tenant_id,
+            MFAChallenge.challenge_type.in_(("login_email_otp", "login_totp")),
+        ).with_for_update().first()
+        if challenge is None or challenge.status != "pending" or _is_expired(challenge.expires_at) or challenge.attempts >= 5:
+            return _api_error("invalid_login_challenge", "The sign-in verification code is invalid or expired.", 401)
+        challenge.attempts += 1
+        account = session.query(UserAccount).filter_by(
+            id=challenge.user_id,
+            tenant_id=tenant_id,
+        ).with_for_update().first()
+        challenge_data = dict(challenge.challenge_data or {})
+        if (
+            account is None
+            or account.status != "active"
+            or not bool((account.attributes or {}).get("email_verified"))
+            or int(account.authorization_version or 0) != int(challenge_data.get("authorization_version", -1))
+        ):
+            challenge.status = "failed"
+            session.commit()
+            return _api_error("invalid_login_challenge", "The sign-in verification code is invalid or expired.", 401)
+        if challenge.challenge_type == "login_email_otp":
+            expected_hash = hashlib.sha256(code.encode("utf-8")).hexdigest()
+            code_valid = hmac.compare_digest(challenge.code_hash, expected_hash)
+        else:
+            code_valid = _verify_mfa_code(account, code)
+        if not code_valid:
+            if challenge.attempts >= 5:
+                challenge.status = "failed"
+            session.commit()
+            return _api_error("invalid_login_challenge", "The sign-in verification code is invalid or expired.", 401)
+        challenge.status = "verified"
+        session.commit()
+        user_record = account
+    finally:
+        session.close()
+
+    device_id = str(challenge_data.get("device_id") or uuid.uuid4().hex)
+    risk_result = challenge_data.get("risk_result") if isinstance(challenge_data.get("risk_result"), dict) else {}
+    location_info = challenge_data.get("location_info") if isinstance(challenge_data.get("location_info"), dict) else {}
+    _clear_login_failures(user_record)
+    with SessionLocal() as session:
+        db_user = session.query(UserAccount).filter_by(
+            id=user_record.id,
+            tenant_id=tenant_id,
+        ).with_for_update().first()
+        if db_user is None:
+            return _api_error("invalid_login_challenge", "The sign-in verification code is invalid or expired.", 401)
+        db_user.attributes = user_record.attributes
+        identity = _upsert_user_identity(
+            session,
+            db_user,
+            email_verified=True,
+        )
+        identity.last_login_at = _now_utc()
+        identity.last_activity_at = identity.last_login_at
+        session.commit()
+
+    access_token, refresh_token, session_id = _issue_refresh_and_access_tokens(
+        user_record,
+        device_id=device_id,
+        user_agent=request.headers.get("User-Agent"),
+        ip_address=request.remote_addr,
+    )
+    _create_session_record(
+        user_record,
+        session_id,
+        device_id,
+        request.headers.get("User-Agent"),
+        request.remote_addr,
+        authentication_method="password+email_otp" if challenge.challenge_type == "login_email_otp" else "password+totp",
+        mfa_verified=True,
+        location_info=location_info,
+        risk_result=risk_result,
+    )
+    principal = _build_local_jwt_user(user_record)
+    _authentication_audit(
+        tenant_id,
+        "login.succeeded",
+        "success",
+        user_id=user_record.id,
+        identifier=user_record.email,
+        reason="password_and_email_otp_verified" if challenge.challenge_type == "login_email_otp" else "password_and_totp_verified",
+    )
+    response = jsonify({
+        "token": access_token,
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+        "token_type": "Bearer",
+        "session_id": session_id,
+        "user": {
+            "id": principal.user_id,
+            "username": principal.username,
+            "tenant_id": principal.tenant_id,
+            "roles": principal.roles,
+            "permissions": principal.permissions,
+        },
+        "user_id": principal.user_id,
+        "username": principal.username,
+        "tenant_id": principal.tenant_id,
+        "roles": principal.roles,
+        "permissions": principal.permissions,
+        "expires_in": AuthRBAC.ACCESS_TOKEN_TTL_MINUTES * 60,
+        "device_id": device_id,
+    })
+    _set_refresh_cookie(response, refresh_token)
+    return response, 200
 
 
 @_idempotent_route("/auth/refresh", methods=["POST"])
@@ -2983,7 +3279,7 @@ def refresh_auth_tokens():
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict):
         return _api_error("invalid_request", "A JSON object is required.", 400)
-    token = payload.get("refresh_token")
+    token = payload.get("refresh_token") or request.cookies.get("pesaguard_refresh")
     if not isinstance(token, str) or not token.strip():
         return _api_error("invalid_request", "refresh_token is required.", 400)
 
@@ -3002,13 +3298,20 @@ def refresh_auth_tokens():
         username=user.username,
         tenant_id=user.tenant_id,
         roles=user.roles,
+        session_id=user.session_id,
     )
-    return jsonify({
+    response = jsonify({
         "access_token": access_token,
         "refresh_token": replacement_refresh_token,
         "token_type": "Bearer",
+        "user_id": user.user_id,
+        "username": user.username,
+        "tenant_id": user.tenant_id,
+        "session_id": user.session_id or "",
         "expires_in": AuthRBAC.ACCESS_TOKEN_TTL_MINUTES * 60,
-    }), 200
+    })
+    _set_refresh_cookie(response, replacement_refresh_token)
+    return response, 200
 
 
 @_idempotent_route("/auth/register", methods=["POST"])
@@ -3077,15 +3380,20 @@ def verify_email():
         request.remote_addr,
         authentication_method="email_verification",
     )
-    return jsonify({
+    response = jsonify({
         "status": "verified",
         "user_id": user_record.id,
+        "username": verified_account.username,
         "email": email,
         "tenant_id": tenant_id,
         "access_token": access_token,
         "refresh_token": refresh_token,
         "session_id": session_id,
-    }), 200
+        "device_id": str(data.get("device_id") or ""),
+        "expires_in": AuthRBAC.ACCESS_TOKEN_TTL_MINUTES * 60,
+    })
+    _set_refresh_cookie(response, refresh_token)
+    return response, 200
 
 
 @_idempotent_route("/auth/verify-email/resend", methods=["POST"])
@@ -3759,7 +4067,11 @@ def logout_current_session():
     session_id = str((request.get_json(silent=True) or {}).get("session_id") or "").strip()
     if not session_id:
         return _api_error("invalid_request", "session_id is required.", 400)
-    return revoke_session_route(session_id)
+    result = revoke_session_route(session_id)
+    response = result[0] if isinstance(result, tuple) else result
+    if hasattr(response, "delete_cookie"):
+        _clear_refresh_cookie(response)
+    return result
 
 
 @_idempotent_route("/auth/logout-all", methods=["POST"])
@@ -7304,6 +7616,88 @@ def bulk_escalate_incidents():
         }), 200
     finally:
         session.close()
+
+
+# ======================================================================
+# KRA PIN verification for authenticated organization onboarding
+# ======================================================================
+
+@_idempotent_route("/auth/onboarding/kra-pin/verify", methods=["POST"])
+@require_auth()
+@rate_limit(max_requests_per_minute=5, tokens_per_request=1, endpoint_name="onboarding_kra_pin_verify", fail_closed=True)
+def verify_onboarding_kra_pin():
+    """Verify an organization KRA PIN using server-managed KRA credentials.
+
+    The submitted PIN is never logged or persisted in plaintext. Only its SHA-256
+    fingerprint, the verification outcome, and consent metadata are retained.
+    """
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return _api_error("invalid_request", "A JSON object is required.", 400)
+
+    tax_identifier = str(payload.get("tax_identifier") or "").strip().upper()
+    if not re.fullmatch(r"[AP]\d{9}[A-Z]", tax_identifier):
+        return _api_error("invalid_kra_pin_format", "Enter a valid KRA PIN: A or P, nine digits, and a final letter.", 422)
+    if payload.get("consent") is not True:
+        return _api_error("kra_verification_consent_required", "The taxpayer's consent is required before checking this PIN with KRA.", 400)
+
+    current_user = get_current_user()
+    user_id = str(getattr(current_user, "user_id", "") or "").strip()
+    tenant_id = str(getattr(current_user, "tenant_id", "") or "").strip()
+    if not user_id or not tenant_id:
+        return _api_error("authenticated_identity_required", "A valid authenticated user and tenant are required.", 401)
+
+    from pesaguard_backend_pipeline.kra_pin_service import KraServiceUnavailable, verify_kra_pin
+
+    try:
+        result = verify_kra_pin(tax_identifier)
+    except KraServiceUnavailable as exc:
+        logger.warning(
+            "KRA PIN verification unavailable for tenant %s and user %s: %s",
+            tenant_id,
+            user_id,
+            str(exc),
+        )
+        return _api_error(
+            "kra_service_unavailable",
+            "KRA verification is temporarily unavailable. Your PIN has not been marked invalid; try again later.",
+            503,
+        )
+
+    pin_fingerprint = hashlib.sha256(tax_identifier.encode("utf-8")).hexdigest()
+    verified_at = _now_utc().isoformat() if result.status == "verified" else None
+    session = SessionLocal()
+    try:
+        account = session.query(UserAccount).filter_by(id=user_id, tenant_id=tenant_id).with_for_update().first()
+        if account is None:
+            return _api_error("authenticated_identity_not_found", "The authenticated account could not be found.", 404)
+
+        attributes = dict(account.attributes or {})
+        attributes["kra_pin_verification"] = {
+            "pin_sha256": pin_fingerprint,
+            "status": result.status,
+            "verified_at": verified_at,
+            "consent_at": _now_utc().isoformat(),
+            "consent_by": user_id,
+            "provider": "kenya_revenue_authority",
+        }
+        account.attributes = attributes
+        session.commit()
+    except Exception:
+        session.rollback()
+        logger.exception("Could not persist KRA verification state for tenant %s and user %s", tenant_id, user_id)
+        return _api_error("kra_verification_persistence_failed", "KRA returned a result, but PesaGuard could not save the verification state. Try again.", 503)
+    finally:
+        session.close()
+
+    return jsonify({"status": result.status, "message": result.message}), 200
+
+
+# Register the authenticated onboarding endpoints on the same identity app so
+# both /auth/* and the canonical /api/v1/auth/* mount expose one contract.
+from pesaguard_backend_pipeline.onboarding_routes import create_onboarding_blueprint  # noqa: E402
+
+app.register_blueprint(create_onboarding_blueprint(SessionLocal), url_prefix="/auth")
 
 
 if __name__ == "__main__":

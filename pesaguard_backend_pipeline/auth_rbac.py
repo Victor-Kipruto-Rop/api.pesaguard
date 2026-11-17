@@ -1176,6 +1176,7 @@ class AuthRBAC:
             tenant_id=tenant_id,
             roles=normalized_roles,
             permissions=trusted_permissions,
+            session_id=payload.get("session_id"),
         )
 
     @classmethod
@@ -1223,6 +1224,8 @@ class AuthRBAC:
             return None
         family_id = payload["family_id"]
         jti = payload["jti"]
+        token_device_id = payload.get("device_id")
+        effective_device_id = device_id or (str(token_device_id) if token_device_id else None)
         _ensure_revocation_store_ready()
         session = _RevocationSession()
         now = datetime.now(timezone.utc)
@@ -1232,7 +1235,7 @@ class AuthRBAC:
                 session.rollback()
                 cls._revoke_refresh_family(family_id, "refresh token reuse detected")
                 return None
-            if record.device_id and record.device_id != device_id:
+            if record.device_id and record.device_id != effective_device_id:
                 session.rollback()
                 cls._revoke_refresh_family(family_id, "refresh token device mismatch")
                 return None
@@ -1249,7 +1252,7 @@ class AuthRBAC:
             roles=user.roles,
             session_id=payload.get("session_id"),
             family_id=family_id,
-            device_id=device_id or record.device_id,
+            device_id=effective_device_id or record.device_id,
             user_agent=user_agent or record.user_agent,
             ip_address=ip_address or record.ip_address,
         )

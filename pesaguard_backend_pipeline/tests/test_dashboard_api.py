@@ -335,7 +335,7 @@ def test_provider_creation_uses_tenant_context_and_redacts_configuration(dashboa
         headers={"Authorization": f"Bearer {dashboard_auth_token}"},
         json={
             "name": "  Safaricom  ",
-            "provider_type": "  mpesa ",
+            "provider_type": "  payment ",
             "status": "inactive",
             "credentials": {"api_key": "secret-value"},
             "supported_currencies": [" KES "],
@@ -344,7 +344,7 @@ def test_provider_creation_uses_tenant_context_and_redacts_configuration(dashboa
     assert response.status_code == 201
     provider = response.get_json()
     assert provider["name"] == "Safaricom"
-    assert provider["provider_type"] == "mpesa"
+    assert provider["provider_type"] == "payment"
     assert provider["status"] == "inactive"
     assert provider["credentials"] == {"configured": True}
     assert provider["supported_currencies"] == ["KES"]
@@ -396,20 +396,6 @@ def test_provider_configuration_rejects_non_finite_unknown_and_oversized_values(
     )
     assert oversized.status_code == 400
     assert app_module._valid_nested_mapping({"value": float("inf")}) is False
-
-
-def test_provider_registration_rejects_non_mpesa_provider_types(dashboard_app, dashboard_auth_token):
-    client, _ = dashboard_app
-    headers = {"Authorization": f"Bearer {dashboard_auth_token}"}
-
-    for provider_type in ("payment", "safaricom", "airtel-money", "bank", "pos", "equitel"):
-        response = client.post(
-            "/providers",
-            headers=headers,
-            json={"name": "Unsupported provider", "provider_type": provider_type},
-        )
-        assert response.status_code == 400
-        assert response.get_json()["error"] == "invalid_request"
 
 
 def test_provider_validation_rejects_unknown_types_and_non_string_status(dashboard_app, dashboard_auth_token):
@@ -579,3 +565,169 @@ def test_dashboard_returns_503_not_429_when_distributed_limiter_is_unavailable(
     assert response.status_code == 503
     assert response.get_json()["error"] == "rate_limiter_unavailable"
     assert response.headers["Retry-After"] == "1"
+
+
+def test_mpesa_provider_requires_server_side_daraja_verification(dashboard_app, dashboard_auth_token):
+    client, _ = dashboard_app
+    headers = {"Authorization": f"Bearer {dashboard_auth_token}"}
+    created = client.post(
+        "/providers",
+        headers=headers,
+        json={
+            "name": "M-Pesa",
+            "provider_type": "mpesa",
+            "status": "active",
+            "account_configuration": {
+                "shortcode": "123456",
+                "shortcode_type": "paybill",
+                "business_identifier_name": "Example SACCO",
+            },
+            "api_configuration": {"register_callbacks": True},
+        },
+    )
+    assert created.status_code == 201
+    provider = created.get_json()
+    assert provider["status"] == "inactive"
+
+    patched = client.patch(
+        f"/providers/{provider['id']}",
+        headers=headers,
+        json={"status": "active"},
+    )
+    assert patched.status_code == 200
+    assert patched.get_json()["status"] == "inactive"
+
+
+def test_mpesa_connection_registers_callbacks_only_after_daraja_accepts(dashboard_app, dashboard_auth_token, monkeypatch):
+    client, app_module = dashboard_app
+    headers = {"Authorization": f"Bearer {dashboard_auth_token}"}
+    monkeypatch.setenv("DARAJA_CONSUMER_KEY", "test-consumer-key")
+    monkeypatch.setenv("DARAJA_CONSUMER_SECRET", "test-consumer-secret")
+    monkeypatch.setenv("DARAJA_BASE_URL", "https://sandbox.safaricom.co.ke")
+    monkeypatch.setenv("PESAGUARD_API_URL", "https://api.example.test")
+
+    class FakeOAuth:
+        def __init__(self, client_id, client_secret, base_url):
+            assert client_id == "test-consumer-key"
+            assert client_secret == "test-consumer-secret"
+            assert base_url == "https://sandbox.safaricom.co.ke"
+
+        def get_access_token(self):
+            return "test-access-token"
+
+    class FakeResponse:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            return {"ResponseCode": "0", "ResponseDescription": "Success"}
+
+    captured = {}
+    def fake_post(url, headers, json, timeout):
+        captured.update({"url": url, "headers": headers, "json": json, "timeout": timeout})
+        return FakeResponse()
+
+    monkeypatch.setattr(app_module, "DarajaOAuth", FakeOAuth)
+    monkeypatch.setattr(app_module.requests, "post", fake_post)
+
+    created = client.post(
+        "/providers",
+        headers=headers,
+        json={
+            "name": "M-Pesa",
+            "provider_type": "mpesa",
+            "status": "active",
+            "account_configuration": {
+                "shortcode": "123456",
+                "shortcode_type": "paybill",
+                "business_identifier_name": "Example SACCO",
+            },
+            "api_configuration": {"register_callbacks": True},
+        },
+    )
+    assert created.status_code == 201
+    provider_id = created.get_json()["id"]
+    assert created.get_json()["status"] == "inactive"
+
+    connected = client.post(
+        f"/providers/{provider_id}/test-connection",
+        headers=headers,
+        json={},
+    )
+    assert connected.status_code == 200
+    result = connected.get_json()
+    assert result["status"] == "active"
+    assert result["connection_status"] == "connected"
+    assert result["health_details"]["callback_status"] == "registered"
+    assert captured["url"] == "https://sandbox.safaricom.co.ke/mpesa/c2b/v1/registerurl"
+    assert captured["headers"]["Authorization"] == "Bearer test-access-token"
+    assert captured["json"]["ShortCode"] == "123456"
+    assert captured["json"]["ConfirmationURL"] == "https://api.example.test/webhook/mpesa/confirmation"
+    assert captured["json"]["ValidationURL"] == "https://api.example.test/webhook/mpesa/validation"
+
+
+def test_mpesa_connection_failure_keeps_provider_inactive(dashboard_app, dashboard_auth_token, monkeypatch):
+    client, app_module = dashboard_app
+    headers = {"Authorization": f"Bearer {dashboard_auth_token}"}
+    monkeypatch.setenv("DARAJA_CONSUMER_KEY", "test-consumer-key")
+    monkeypatch.setenv("DARAJA_CONSUMER_SECRET", "test-consumer-secret")
+    monkeypatch.setenv("DARAJA_BASE_URL", "https://sandbox.safaricom.co.ke")
+    monkeypatch.setenv("PESAGUARD_API_URL", "https://api.example.test")
+
+    class FakeOAuth:
+        def __init__(self, **kwargs):
+            pass
+
+        def get_access_token(self):
+            return "test-access-token"
+
+    class RejectedResponse:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            return {"ResponseCode": "1", "ResponseDescription": "Rejected"}
+
+    monkeypatch.setattr(app_module, "DarajaOAuth", FakeOAuth)
+    monkeypatch.setattr(app_module.requests, "post", lambda *args, **kwargs: RejectedResponse())
+
+    created = client.post(
+        "/providers",
+        headers=headers,
+        json={
+            "name": "M-Pesa",
+            "provider_type": "mpesa",
+            "account_configuration": {
+                "shortcode": "123456",
+                "shortcode_type": "paybill",
+                "business_identifier_name": "Example SACCO",
+            },
+            "api_configuration": {"register_callbacks": True},
+        },
+    )
+    assert created.status_code == 201
+    provider_id = created.get_json()["id"]
+    connected = client.post(
+        f"/providers/{provider_id}/test-connection",
+        headers=headers,
+        json={},
+    )
+    assert connected.status_code == 502
+    assert connected.get_json()["error"] == "mpesa_provider_unavailable"
+    provider = client.get(f"/providers/{provider_id}", headers=headers).get_json()
+    assert provider["status"] == "inactive"
+    assert provider["connection_status"] == "error"
+
+
+def test_provider_registration_rejects_non_mpesa_provider_types(dashboard_app, dashboard_auth_token):
+    client, _ = dashboard_app
+    headers = {"Authorization": f"Bearer {dashboard_auth_token}"}
+
+    for provider_type in ("payment", "safaricom", "airtel-money", "bank", "pos", "equitel"):
+        response = client.post(
+            "/providers",
+            headers=headers,
+            json={"name": "Unsupported provider", "provider_type": provider_type},
+        )
+        assert response.status_code == 400
+        assert response.get_json()["error"] == "invalid_request"

@@ -24,6 +24,7 @@ import re
 from typing import Any, Dict, List, Optional
 
 from flask import Flask, Response, g, has_request_context, jsonify, request, send_file
+import requests
 from werkzeug.exceptions import BadRequest, HTTPException
 
 from action_audit import ActionAuditRecord, AuditOutboxEntry, Base as AuditBase, persist_audit_event
@@ -51,6 +52,7 @@ from models import Base, DeadLetter, Discrepancy, DiscrepancyFilterPreset, Impor
 import workflow_models  # noqa: F401
 from workflow_api import create_workflow_blueprint
 from provider_management_service import ProviderManagementService
+from shared.daraja.oauth import DarajaOAuth
 from rate_limiter import ENABLE_REDIS_RATE_LIMITING, RateLimiter
 from runtime_config import RuntimeConfig
 from security_helpers import get_client_ip, is_allowed_source, is_payload_within_limit
@@ -645,11 +647,12 @@ _ALLOWED_PROVIDER_CONFIG_KEYS = {
     },
     "api_configuration": {
         "base_url", "endpoint", "host", "port", "timeout", "verify_tls",
-        "api_version", "region", "sandbox",
+        "api_version", "region", "sandbox", "register_callbacks",
     },
     "account_configuration": {
         "account_id", "account_name", "country", "currency", "paybill",
-        "shortcode", "till_number", "merchant_id",
+        "shortcode", "shortcode_type", "business_identifier_name",
+        "till_number", "merchant_id",
     },
     "metadata": {"description", "environment", "owner", "tags"},
     "webhook_configuration": {"url", "events", "timeout", "verify_tls", "secret", "signing_secret"},
@@ -938,7 +941,9 @@ def providers():
             supported_currencies=payload.get("supported_currencies"),
             capabilities=payload.get("capabilities"),
             webhook_configuration=payload.get("webhook_configuration"),
-            status=payload.get("status"),
+            # M-Pesa sources must never become active from a client-supplied status.
+            # Activation is reserved for a successful server-side Daraja verification.
+            status="inactive" if payload.get("provider_type") == "mpesa" else payload.get("status"),
         )
     except ValueError as error:
         logger.info("Provider registration rejected: %s", error)
@@ -979,6 +984,13 @@ def provider_detail(provider_id: str):
     error, payload = _validate_provider_payload(payload, partial=True)
     if error:
         return error
+    existing_provider = provider_management.get(tenant_id, provider_id)
+    if existing_provider is None:
+        return jsonify({"error": "not_found", "message": "Provider not found."}), 404
+    if str(existing_provider.get("provider_type") or "").lower() == "mpesa":
+        # Prevent clients from bypassing the Daraja connection check by PATCHing status.
+        payload.pop("status", None)
+        payload["status"] = "inactive"
     try:
         provider = provider_management.update(tenant_id, provider_id, payload)
     except Exception:
@@ -987,6 +999,113 @@ def provider_detail(provider_id: str):
     if provider is None:
         return jsonify({"error": "not_found", "message": "Provider not found."}), 404
     return jsonify(_public_provider(provider)), 200
+
+
+@app.route("/providers/<provider_id>/test-connection", methods=["POST"])
+@require_auth("manage:providers")
+def test_provider_connection(provider_id: str):
+    """Verify PesaGuard-managed Daraja credentials and register tenant callback URLs.
+
+    Tenant users supply only their own Paybill/Till identity. Daraja app credentials
+    remain server-side and are never accepted from the browser or provider payload.
+    """
+    error = _validate_provider_id(provider_id)
+    if error:
+        return error
+    tenant_id = _current_tenant_id()
+    if not tenant_id:
+        return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+
+    provider = provider_management.get(tenant_id, provider_id)
+    if provider is None:
+        return jsonify({"error": "not_found", "message": "Provider not found."}), 404
+    if str(provider.get("provider_type") or "").lower() != "mpesa":
+        return jsonify({"error": "invalid_provider_type", "message": "Only M-Pesa providers can use this connection check."}), 400
+
+    try:
+        with provider_management.outbound_configuration(tenant_id, provider_id) as configuration:
+            account = configuration.get("account_configuration") or {}
+            api_configuration = configuration.get("api_configuration") or {}
+            shortcode = str(account.get("shortcode") or account.get("paybill") or account.get("till_number") or "").strip()
+            shortcode_type = str(account.get("shortcode_type") or "").strip().lower()
+            register_callbacks = api_configuration.get("register_callbacks") is True
+
+            if not shortcode.isascii() or not shortcode.isdigit() or not 5 <= len(shortcode) <= 7:
+                return jsonify({"error": "invalid_mpesa_shortcode", "message": "Enter a valid 5–7 digit Paybill or Till shortcode before testing."}), 400
+            if shortcode_type not in {"paybill", "till"}:
+                return jsonify({"error": "invalid_mpesa_shortcode_type", "message": "Choose Paybill or Buy Goods / Till."}), 400
+            if not register_callbacks:
+                return jsonify({"error": "callback_registration_consent_required", "message": "Confirm callback registration before connecting M-Pesa."}), 400
+
+            consumer_key = os.getenv("DARAJA_CONSUMER_KEY", "").strip()
+            consumer_secret = os.getenv("DARAJA_CONSUMER_SECRET", "").strip()
+            base_url = os.getenv("DARAJA_BASE_URL", "https://sandbox.safaricom.co.ke").strip().rstrip("/")
+            if not consumer_key or not consumer_secret:
+                raise RuntimeError("daraja_credentials_not_configured")
+            if base_url not in {"https://sandbox.safaricom.co.ke", "https://api.safaricom.co.ke"}:
+                raise RuntimeError("daraja_environment_not_supported")
+
+            oauth = DarajaOAuth(client_id=consumer_key, client_secret=consumer_secret, base_url=base_url)
+            access_token = oauth.get_access_token()
+            public_api_url = str(os.getenv("PESAGUARD_API_URL") or PUBLIC_API_URL or "").strip().rstrip("/")
+            if not public_api_url.startswith("https://"):
+                raise RuntimeError("public_callback_url_not_configured")
+
+            response = requests.post(
+                base_url + "/mpesa/c2b/v1/registerurl",
+                headers={"Authorization": "Bearer " + access_token, "Content-Type": "application/json"},
+                json={
+                    "ShortCode": shortcode,
+                    "ResponseType": "Completed",
+                    "ConfirmationURL": public_api_url + "/webhook/mpesa/confirmation",
+                    "ValidationURL": public_api_url + "/webhook/mpesa/validation",
+                },
+                timeout=15,
+            )
+            if response.status_code != 200:
+                raise RuntimeError("daraja_callback_registration_rejected")
+            response_body = response.json()
+            if str(response_body.get("ResponseCode", "")) != "0":
+                raise RuntimeError("daraja_callback_registration_rejected")
+
+            environment = "sandbox" if "sandbox." in base_url else "production"
+            details = {
+                "check": "daraja_oauth_and_callback_registration",
+                "environment": environment,
+                "callback_status": "registered",
+                "reason_code": None,
+                "shortcode_last_four": shortcode[-4:],
+                "registered_at": datetime.now(timezone.utc).isoformat(),
+            }
+            provider_management.update(tenant_id, provider_id, {"status": "active"})
+            provider_management.update_connection(tenant_id, provider_id, "connected", details)
+            result = provider_management.update_health(tenant_id, provider_id, "healthy", details)
+            return jsonify(_public_provider(result or provider_management.get(tenant_id, provider_id))), 200
+    except Exception as exc:
+        reason = str(exc) if str(exc) in {
+            "daraja_credentials_not_configured",
+            "daraja_environment_not_supported",
+            "public_callback_url_not_configured",
+            "daraja_callback_registration_rejected",
+        } else "daraja_provider_unavailable"
+        details = {
+            "check": "daraja_connection",
+            "callback_status": "not_registered",
+            "reason_code": reason,
+            "environment": "sandbox" if "sandbox." in os.getenv("DARAJA_BASE_URL", "") else "production",
+        }
+        try:
+            provider_management.update(tenant_id, provider_id, {"status": "inactive"})
+            provider_management.update_connection(tenant_id, provider_id, "error", details)
+            provider_management.update_health(tenant_id, provider_id, "degraded", details)
+        except Exception:
+            logger.exception("Failed to persist Daraja connection failure for provider %s", provider_id)
+        logger.warning("Daraja connection test failed for tenant-scoped provider %s: %s", provider_id, reason)
+        return jsonify({
+            "error": "mpesa_provider_unavailable",
+            "message": "PesaGuard could not verify Daraja and register the callback URLs. Check the saved shortcode and ask your administrator to verify the Daraja environment and credentials.",
+            "reason_code": reason,
+        }), 502
 
 
 @app.route("/providers/<provider_id>/connection", methods=["POST"])
