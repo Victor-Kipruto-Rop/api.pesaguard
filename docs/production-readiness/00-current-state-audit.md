@@ -8,13 +8,13 @@ Repositories inspected:
 ## Repository and release state
 
 ### Backend
-- Backend public-submission implementation is isolated on `feat/public-site-production-readiness`, tracked by draft PR #134. Latest reviewed head at this audit: `d51e419e0c5a8500551012987215cd5d2d6606de`.
+- Backend public-submission implementation is isolated on `feat/public-site-production-readiness`, tracked by draft PR #134. Latest reviewed feature-branch head at this audit: `1d5c0b641d86124019ff63733daee21303e0f785`; the current PR head also includes subsequent documentation reconciliation commits.
 - PR #134 is open, draft, and unmerged. The branch is reported mergeable, but automated verification has not run successfully.
 - The implementation adds `POST /contact`, `POST /sales/enquiries`, `POST /sales/demo-requests`, and `POST /support/tickets`.
 - Submissions are normalized and persisted in PostgreSQL with a unique idempotency constraint. Internal and requester notification intents are queued in the existing communications outbox within the same database transaction.
 - The four public POST routes and their OPTIONS preflights are exempted from bearer authentication. CORS, payload limits, correlation IDs and distributed rate limiting remain enabled.
 - Migration `20261119_public_submissions` merges the two observed migration heads. The Alembic graph test is committed but has not executed successfully.
-- GitHub Actions run #853 (`44409210729`) for the latest head completed as `startup_failure`; the run reports `path: BuildFailed`, an empty workflow name, and zero jobs. This is not a test failure and is not evidence of passing tests.
+- GitHub Actions runs #866 and #867 for the latest code head both completed as `startup_failure`; both report zero jobs. Earlier run #853 showed `path: BuildFailed` and an empty workflow name. These are workflow startup failures, not test assertion failures and not evidence of passing tests.
 - Test fixture cleanup and notification assertions were scoped to the records belonging to the public-submission tests to avoid deleting or counting unrelated communications rows in a shared test database.
 
 ### Public website
