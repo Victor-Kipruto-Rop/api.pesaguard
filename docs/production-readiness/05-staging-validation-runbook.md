@@ -1,6 +1,6 @@
 # Staging verification runbook: public website submissions
 
-Status: RUNBOOK AND GUARDED SMOKE TEST IMPLEMENTED; EXECUTION BLOCKED UNTIL STAGING API IS UPDATED
+Status: RUNBOOK AND GUARDED SMOKE TEST IMPLEMENTED; EXECUTION BLOCKED UNTIL STAGING ENVIRONMENT IS RECONCILED
 
 ## What the smoke test verifies
 
@@ -14,30 +14,31 @@ Status: RUNBOOK AND GUARDED SMOKE TEST IMPLEMENTED; EXECUTION BLOCKED UNTIL STAG
 
 The script uses synthetic organization and message values. It sends real notification emails, so use only a mailbox controlled by the operator.
 
+## Verified current staging state
+
+- Render service `pesaguard-api-staging` exists at `https://pesaguard-api-staging.onrender.com`, but deploys from `fix/onboarding-daraja-integration`, has auto-deploy disabled, and is not currently on the public-submissions branch.
+- The existing staging PostgreSQL is Free and expires 2026-12-07. The hosted Render query connection cannot access it because the database IP allowlist is empty. Do not open it to all IPs to work around this.
+- No dedicated PesaGuard staging Key Value/Redis instance or communications worker appears in the current Render workspace inventory. The existing datasource Redis is a separate project's resource and must not be reused.
+- The staging Render Blueprint in the API repository declares a larger staging stack with paid services. A Blueprint declaration is not evidence that those services exist or have been applied.
+
 ## Required staging configuration
 
-On the staging API service:
-- `PESAGUARD_PUBLIC_SUBMISSIONS_NOTIFY_EMAIL`: internal operations mailbox approved for staging test notifications.
-- Existing staging `DATABASE_URL`.
-- Existing staging Redis `REDIS_URL` and any required event-state Redis configuration.
-- `PESAGUARD_CORS_ALLOWED_ORIGINS` must include `https://pesaguard.co.ke`.
-- The existing communications outbox tables and the public submissions migration must be applied.
-
-On the staging communications worker:
-- `DATABASE_URL` must point to the same staging PostgreSQL database as the API.
-- `RESEND_API_KEY` and `RESEND_FROM_EMAIL` must be set using Render secrets.
-- The sender domain must be verified in Resend.
-- Worker must run the existing `python -m pesaguard_backend_pipeline.communications.worker` entrypoint.
-- Worker and API must use the same staging database; never point either at production during this test.
-
-The staging Render Blueprint now declares `PESAGUARD_PUBLIC_SUBMISSIONS_NOTIFY_EMAIL` as an unsynchronized secret input on the API service. Supply it in Render; do not commit an email address or Resend key.
+Before deployment:
+1. Resolve the staging API branch. Use a dedicated staging release branch containing the reviewed API code; do not point the staging service at a developer's onboarding branch without reconciling its intended code.
+2. Confirm the exact staging PostgreSQL instance and use the same database URL on API and worker.
+3. Provision or identify a dedicated PesaGuard staging Redis instance and configure `REDIS_URL` and any event-state Redis URL.
+4. Configure `PESAGUARD_PUBLIC_SUBMISSIONS_NOTIFY_EMAIL` as an operator-controlled internal mailbox.
+5. Configure `PESAGUARD_CORS_ALLOWED_ORIGINS` to include `https://pesaguard.co.ke`.
+6. Apply the migration only after a database backup and a verified migration plan.
+7. Deploy the communications worker against the same staging database.
+8. Configure `RESEND_API_KEY` and `RESEND_FROM_EMAIL` using Render secrets and verify the sender domain in Resend.
 
 ## Run
 
 From a checked-out API repository branch after the API and migration are deployed to staging:
 
 ```bash
-export PESAGUARD_STAGING_API_URL="https://<staging-api-host>"
+export PESAGUARD_STAGING_API_URL="https://pesaguard-api-staging.onrender.com"
 export PESAGUARD_STAGING_TEST_EMAIL="<operator-controlled-test-mailbox>"
 export PESAGUARD_CONFIRM_STAGING_SUBMISSIONS=YES
 python scripts/verify_public_submissions_staging.py
@@ -59,11 +60,12 @@ The HTTP smoke test does not itself prove delivery. Verify worker logs and Resen
 
 ## Current blockers
 
-- GitHub Actions workflow startup currently fails before jobs are created; test status is therefore not green.
+- GitHub Actions run #853 failed at startup before any jobs were created. Test status is not green.
 - The API feature branch has not been merged or deployed to staging.
-- The new migration has not been applied.
+- The existing staging API service is on a different branch.
+- The staging database has not been inspected or migrated; the hosted query connection is blocked by its empty IP allowlist.
+- A dedicated PesaGuard staging Redis and communications worker are absent from the verified Render inventory.
 - The staging internal notification recipient and Resend sender/credentials have not been verified.
-- The Render staging Blueprint is configuration source; do not assume it has been synchronized or that its resources exist merely because the YAML declares them.
 
 ## Rollback
 
