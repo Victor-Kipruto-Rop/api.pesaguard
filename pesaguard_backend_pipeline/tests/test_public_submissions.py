@@ -65,7 +65,7 @@ def test_idempotent_replay_returns_original_reference():
     payload = {
         "full_name": "Test Contact",
         "work_email": "contact@example.test",
-        "subject": "Integration question",
+        "subject": "General enquiry",
         "message": "I would like to understand the reconciliation workflow.",
     }
     first = _post("/contact", payload, key)
