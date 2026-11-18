@@ -14,7 +14,7 @@ Repositories inspected:
 - Submissions are normalized and persisted in PostgreSQL with a unique idempotency constraint. Internal and requester notification intents are queued in the existing communications outbox within the same database transaction.
 - The four public POST routes and their OPTIONS preflights are exempted from bearer authentication. CORS, payload limits, correlation IDs and distributed rate limiting remain enabled.
 - Migration `20261119_public_submissions` merges the two observed migration heads. The Alembic graph test is committed but has not executed successfully.
-- GitHub Actions runs #866 and #867 for the latest code head both completed as `startup_failure`; both report zero jobs. Earlier run #853 showed `path: BuildFailed` and an empty workflow name. These are workflow startup failures, not test assertion failures and not evidence of passing tests.
+- GitHub Actions runs #879 (push) and #880 (pull_request) completed as `startup_failure` with zero jobs, empty workflow names and `path: BuildFailed`. Earlier runs #866 and #867 showed the same startup pattern. These are workflow startup failures, not test assertion failures and not evidence of passing tests.
 - Test fixture cleanup and notification assertions were scoped to the records belonging to the public-submission tests to avoid deleting or counting unrelated communications rows in a shared test database.
 
 ### Public website
