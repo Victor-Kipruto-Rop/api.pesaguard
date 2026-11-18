@@ -92,7 +92,7 @@ def _normalize(submission_type: str, payload: dict[str, Any]) -> dict[str, Any]:
         normalized = {
             **common,
             "subject": _string(payload, "subject", required=True, maximum=120),
-            "message": _string(payload, "message", required=True, maximum=5000),
+            "message": _string(payload, "message", required=True, maximum=10000),
         }
         if len(normalized["message"]) < 10:
             raise ValueError("message must contain at least 10 characters")
