@@ -53,3 +53,7 @@ Do not disable fail-closed rate limiting or remove transaction messaging as a wo
 ## Approval boundaries
 
 No paid infrastructure, production migration, production DNS mutation, or production deployment is authorized by this audit. Production resources and external DNS must remain unchanged until their respective approvals are recorded.
+
+
+## Billing provisioning attempt
+A Render provisioning attempt for a dedicated production PostgreSQL database (0.5 CPU / 1 GB RAM, 5 GB disk), a 256 MB production Key Value instance and a separate 256 MB staging Key Value instance was rejected with HTTP 402 because payment information is missing. The Render inventory was rechecked and confirmed unchanged: no new resources were created. The owner must add a valid payment method at https://dashboard.render.com/billing. Published starting prices at audit time are $19/month for the selected PostgreSQL compute plan, with $1.20/month for 4 GB beyond the included 1 GB storage, and $10/month for each 256 MB Key Value instance. This is an indicative subtotal of $40.20/month for those three proposed resources, excluding any other services, bandwidth, taxes or workspace charges. The resources were not created and no charges were incurred.
