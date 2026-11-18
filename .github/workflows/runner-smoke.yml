@@ -1,0 +1,28 @@
+name: PesaGuard Actions Runner Diagnostic
+
+on:
+  push:
+    branches:
+      - "feat/**"
+  pull_request:
+    branches:
+      - main
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  runner-smoke:
+    name: Verify GitHub-hosted runner startup
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Confirm runner execution
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf 'GitHub Actions runner started successfully.\n'
+          printf 'Event: %s\n' "$GITHUB_EVENT_NAME"
+          printf 'Ref: %s\n' "$GITHUB_REF"
+          printf 'SHA: %s\n' "$GITHUB_SHA"
