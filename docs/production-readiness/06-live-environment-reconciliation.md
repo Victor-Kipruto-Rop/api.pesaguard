@@ -17,7 +17,7 @@ This document reconciles the intended deployment design with the current Render 
 | Communications worker | Not found | Outbox delivery cannot be assumed |
 | Public website service | Not found | Merged Blueprint has not been applied |
 
-The existing Key Value resource named `pesaguard-datasource-staging-redis` belongs to the datasource project. Do not attach it to PesaGuard.
+The existing Key Value resource named `pesaguard-datasource-staging-redis` belongs to the datasource project. Do not attach it to PesaGuard. A request to create a second Free Key Value instance was rejected because the workspace already has one Free-tier instance. A dedicated PesaGuard Redis therefore needs an approved paid plan or a separate dedicated Redis deployment.
 
 ## GitHub state
 
