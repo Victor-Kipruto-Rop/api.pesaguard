@@ -105,6 +105,8 @@ def _normalize(submission_type: str, payload: dict[str, Any]) -> dict[str, Any]:
             not isinstance(item, str) or not item.strip() or len(item) > 100 for item in interests
         ):
             raise ValueError("areas_of_interest must be a list of up to 12 short strings")
+        if not interests:
+            raise ValueError("Choose at least one area of interest")
         return {
             **common,
             "job_title": _string(payload, "job_title", maximum=120),
