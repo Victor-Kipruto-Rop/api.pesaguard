@@ -36,7 +36,7 @@ Workspace: `tea-cu8bg1lsvqrc73b8o2vg`.
 ### Existing data services
 - Staging PostgreSQL `dpg-dbn6nce7bikc73ah72kg-a` is available, PostgreSQL 18, Free plan, Oregon, and expires 2026-12-07.
 - The Render query connection cannot inspect this database because its IP allowlist is empty and the hosted Render connector has no allowlistable source IP. The database was not modified to allow unrestricted access.
-- The only listed Key Value instance matching a PesaGuard-related search is `pesaguard-datasource-staging-redis` (`red-dbefqmpsrm7s73c10df0`), which belongs to the datasource project. It must not be reused as PesaGuard's Redis.
+- The only listed Key Value instance matching a PesaGuard-related search is `pesaguard-datasource-staging-redis` (`red-dbefqmpsrm7s73c10df0`), which belongs to the datasource project. It must not be reused as PesaGuard's Redis. A second Free Key Value creation was rejected because the workspace already has one Free-tier Key Value instance.
 - No dedicated PesaGuard staging Redis, production Redis, production PostgreSQL, public website service, or communications worker appears in the current workspace inventory.
 
 ### Production API log evidence
