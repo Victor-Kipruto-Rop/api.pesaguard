@@ -65,6 +65,7 @@ from sqlalchemy.pool import NullPool, StaticPool
 from tenant_org_routes import bp as tenant_org_bp
 from tenant_settings import TenantSettingsStore
 from transaction_routes import create_transaction_blueprint
+from pesaguard_backend_pipeline.public_submissions import create_public_submissions_blueprint
 
 configure_logging()
 logger = logging.getLogger("pesaguard.dashboard")
@@ -498,6 +499,7 @@ class _SessionLocalCompat:
 
 
 SessionLocal = _SessionLocalCompat()
+app.register_blueprint(create_public_submissions_blueprint(SessionLocal))
 configure_revocation_store(primary_engine, sessionmaker(bind=primary_engine, expire_on_commit=False))
 provider_management = ProviderManagementService(SessionLocal)
 transaction_event_store = EventStore(database_url=DATABASE_URL)
@@ -1195,6 +1197,9 @@ def enforce_api_security():
             return jsonify({"error": "not_found", "message": "Documentation is disabled."}), 404
 
     is_resend_webhook_request = request.path == "/webhooks/resend"
+    is_public_submission_request = request.method == "POST" and request.path in {
+        "/contact", "/sales/enquiries", "/sales/demo-requests", "/support/tickets",
+    }
     is_textbee_webhook_request = request.path == "/webhooks/textbee"
     is_communications_console_request = request.path in {"/communications", "/communications/", "/communications/app.js"}
     is_webhook_request = (
@@ -1300,6 +1305,7 @@ def enforce_api_security():
         _api_auth_required()
         and not request.path.startswith("/public/status")
         and not is_resend_webhook_request
+        and not is_public_submission_request
         and not is_textbee_webhook_request
         and not is_communications_console_request
         and not internal_key_sync
