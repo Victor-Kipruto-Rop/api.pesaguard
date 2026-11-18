@@ -1197,9 +1197,10 @@ def enforce_api_security():
             return jsonify({"error": "not_found", "message": "Documentation is disabled."}), 404
 
     is_resend_webhook_request = request.path == "/webhooks/resend"
-    is_public_submission_request = request.method == "POST" and request.path in {
-        "/contact", "/sales/enquiries", "/sales/demo-requests", "/support/tickets",
-    }
+    is_public_submission_request = (
+        request.method in {"POST", "OPTIONS"}
+        and request.path in {"/contact", "/sales/enquiries", "/sales/demo-requests", "/support/tickets"}
+    )
     is_textbee_webhook_request = request.path == "/webhooks/textbee"
     is_communications_console_request = request.path in {"/communications", "/communications/", "/communications/app.js"}
     is_webhook_request = (
