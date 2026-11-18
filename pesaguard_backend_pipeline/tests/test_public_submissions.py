@@ -43,7 +43,7 @@ def test_contact_submission_persists_and_queues_notifications():
         "full_name": "Test Contact",
         "work_email": "contact@example.test",
         "organization": "Example SACCO",
-        "subject": "Integration question",
+        "subject": "M-Pesa integration",
         "message": "I would like to understand the reconciliation workflow.",
     })
     assert response.status_code == 201
@@ -80,13 +80,13 @@ def test_reusing_idempotency_key_with_different_payload_conflicts():
     first = _post("/contact", {
         "full_name": "Test Contact",
         "work_email": "contact@example.test",
-        "subject": "First subject",
+        "subject": "General enquiry",
         "message": "This is the first valid message.",
     }, key)
     second = _post("/contact", {
         "full_name": "Test Contact",
         "work_email": "contact@example.test",
-        "subject": "Changed subject",
+        "subject": "Product information",
         "message": "This is a different valid message.",
     }, key)
     assert first.status_code == 201
