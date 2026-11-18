@@ -48,6 +48,7 @@ if project_root not in sys.path:
 
 from pesaguard_backend_pipeline.models import Base
 from pesaguard_backend_pipeline.communications import models as communications_models  # noqa: F401
+from pesaguard_backend_pipeline import public_submissions as public_submissions_models  # noqa: F401
 
 target_metadata = Base.metadata
 
