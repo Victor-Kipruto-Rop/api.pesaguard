@@ -8,9 +8,9 @@ Statuses: NOT_STARTED, IN_PROGRESS, BLOCKED, IMPLEMENTED, TESTING, VERIFIED, DEP
 |---|---|---|---|---|---|
 | AUD-01 | 0 | Inspect backend and website repositories | Both | VERIFIED | Current-state audit recorded in 00-current-state-audit.md |
 | AUD-02 | 0 | Verify Render resource inventory | Render | VERIFIED | Production API and staging resources inspected; no dedicated production DB/Redis/site/worker found |
-| API-01 | 1 | Implement four public submission endpoints | api.pesaguard | IN_PROGRESS | Endpoint module, migration and contract tests added; dashboard security registration still required |
-| API-02 | 1 | Register public endpoints and exempt only these routes from auth | api.pesaguard | NOT_STARTED | Preserve CORS, body limits and distributed rate limiting |
-| API-03 | 1 | Verify persistence, idempotency and outbox transaction | api.pesaguard | TESTING | Run targeted pytest suite and fix issues |
+| API-01 | 1 | Implement four public submission endpoints | api.pesaguard | IMPLEMENTED | Routes, persistence, idempotency and outbox enqueue implemented; see PR #134 and 01-public-submission-endpoints.md |
+| API-02 | 1 | Register public endpoints and exempt only these routes from auth | api.pesaguard | IMPLEMENTED | Dashboard registers blueprint and exempts only four exact POST paths; global rate limiting remains active |
+| API-03 | 1 | Verify persistence, idempotency and outbox transaction | api.pesaguard | BLOCKED | Tests added; GitHub Actions runs ended startup_failure with zero jobs. Rerun CI and staging tests before merge |
 | DB-01 | 2 | Merge current Alembic heads and add submissions migration | api.pesaguard | IMPLEMENTED | Migration down_revision includes both observed heads; validate complete graph before applying |
 | DB-02 | 2 | Provision production PostgreSQL and backups | Render | BLOCKED | Requires paid resource authorization |
 | RED-01 | 3 | Provision dedicated production Redis | Render | BLOCKED | Existing listed Redis is for datasource staging; requires cost approval and service wiring |
