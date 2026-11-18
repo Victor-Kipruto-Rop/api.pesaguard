@@ -19,7 +19,7 @@ from .models import Base
 
 logger = logging.getLogger(__name__)
 
-_EMAIL = re.compile(r"^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$")
+_EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _IDEMPOTENCY = re.compile(r"^[A-Za-z0-9._:-]{8,255}$")
 _SUBMISSION_TYPES = {"contact", "sales_enquiry", "demo_request", "support_ticket"}
 
@@ -168,7 +168,7 @@ def _queue_notifications(session, submission: PublicSubmission) -> None:
     service.enqueue(NotificationRequest(
         tenant_id="pesaguard-public-website",
         recipient=internal_recipient,
-        message="\\n".join(summary),
+        message="\n".join(summary),
         channel=CommunicationChannel.EMAIL,
         priority=CommunicationPriority.HIGH,
         idempotency_key=f"public-submission:{submission.reference}:internal",
