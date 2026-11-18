@@ -19,12 +19,46 @@ def public_submission_tables(monkeypatch):
     )
     CommunicationNotification.__table__.create(bind=dashboard_app.primary_engine, checkfirst=True)
     CommunicationOutboxEntry.__table__.create(bind=dashboard_app.primary_engine, checkfirst=True)
-    yield
     session = dashboard_app.SessionLocal(read_only=False)
     try:
-        session.query(CommunicationOutboxEntry).delete()
-        session.query(CommunicationNotification).delete()
-        session.query(PublicSubmission).delete()
+        existing_notification_ids = {
+            row[0] for row in session.query(CommunicationNotification.id).all()
+        }
+        existing_submission_ids = {
+            row[0] for row in session.query(PublicSubmission.id).all()
+        }
+    finally:
+        session.close()
+
+    yield
+
+    # Remove only records created by this fixture. The test database is shared
+    # with other backend tests, so deleting whole communications tables would
+    # make this suite order-dependent and could erase unrelated test data.
+    session = dashboard_app.SessionLocal(read_only=False)
+    try:
+        created_notification_ids = [
+            row[0]
+            for row in session.query(CommunicationNotification.id).all()
+            if row[0] not in existing_notification_ids
+        ]
+        if created_notification_ids:
+            session.query(CommunicationOutboxEntry).filter(
+                CommunicationOutboxEntry.notification_id.in_(created_notification_ids)
+            ).delete(synchronize_session=False)
+            session.query(CommunicationNotification).filter(
+                CommunicationNotification.id.in_(created_notification_ids)
+            ).delete(synchronize_session=False)
+
+        created_submission_ids = [
+            row[0]
+            for row in session.query(PublicSubmission.id).all()
+            if row[0] not in existing_submission_ids
+        ]
+        if created_submission_ids:
+            session.query(PublicSubmission).filter(
+                PublicSubmission.id.in_(created_submission_ids)
+            ).delete(synchronize_session=False)
         session.commit()
     finally:
         session.close()
