@@ -90,7 +90,7 @@ def test_contact_submission_persists_and_queues_notifications():
         assert record.payload["work_email"] == "contact@example.test"
         notification_ids = [
             row[0]
-            for row in session.query(CommunicationNotification.idempotency_key).filter(
+            for row in session.query(CommunicationNotification.id).filter(
                 CommunicationNotification.idempotency_key.in_([
                     f"public-submission:{record.reference}:internal",
                     f"public-submission:{record.reference}:receipt",
