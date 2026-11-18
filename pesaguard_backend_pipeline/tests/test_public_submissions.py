@@ -104,6 +104,48 @@ def test_invalid_public_submissions_are_rejected(path, payload):
     assert response.status_code == 400
 
 
+@pytest.mark.parametrize("path,payload", [
+    ("/sales/enquiries", {
+        "full_name": "Sales Contact",
+        "work_email": "sales@example.test",
+        "organization": "Example SACCO",
+        "areas_of_interest": ["Transaction reconciliation"],
+    }),
+    ("/sales/demo-requests", {
+        "full_name": "Demo Contact",
+        "work_email": "demo@example.test",
+        "organization": "Example Merchant",
+        "areas_of_interest": ["M-Pesa integration"],
+    }),
+    ("/support/tickets", {
+        "full_name": "Support Contact",
+        "work_email": "support@example.test",
+        "issue_category": "technical",
+        "subject": "Integration issue",
+        "message": "We need help investigating an integration issue.",
+    }),
+])
+def test_sales_demo_and_support_submissions_are_accepted(path, payload):
+    response = _post(path, payload)
+    assert response.status_code == 201
+    assert response.json["status"] == "received"
+    session = dashboard_app.SessionLocal(read_only=False)
+    try:
+        record = session.query(PublicSubmission).filter_by(reference=response.json["reference"]).one()
+        assert record.payload["work_email"] == payload["work_email"]
+    finally:
+        session.close()
+
+
+def test_public_submission_rejects_non_json_content():
+    response = dashboard_app.app.test_client().post(
+        "/contact",
+        data="not-json",
+        headers={"Content-Type": "text/plain", "Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert response.status_code == 415
+
+
 def test_public_submission_requires_idempotency_key():
     response = dashboard_app.app.test_client().post(
         "/contact",
