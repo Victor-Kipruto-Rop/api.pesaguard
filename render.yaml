@@ -191,6 +191,8 @@ projects:
                 sync: false
               - key: RESEND_FROM_EMAIL
                 sync: false
+              - key: PESAGUARD_PUBLIC_SUBMISSIONS_NOTIFY_EMAIL
+                sync: false
               - key: RESEND_REPLY_TO
                 sync: false
               - key: RESEND_WEBHOOK_SECRET
