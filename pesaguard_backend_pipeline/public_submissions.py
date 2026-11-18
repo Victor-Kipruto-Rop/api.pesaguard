@@ -85,6 +85,8 @@ def _normalize(submission_type: str, payload: dict[str, Any]) -> dict[str, Any]:
         "work_email": _string(payload, "work_email", required=True, maximum=254).lower(),
         "organization": _string(payload, "organization", maximum=160),
     }
+    if len(common["full_name"]) < 2:
+        raise ValueError("full_name must contain at least 2 characters")
     if not _EMAIL.fullmatch(common["work_email"]):
         raise ValueError("work_email must be a valid email address")
 
@@ -99,6 +101,8 @@ def _normalize(submission_type: str, payload: dict[str, Any]) -> dict[str, Any]:
         return normalized
 
     if submission_type in {"sales_enquiry", "demo_request"}:
+        if not common["organization"]:
+            raise ValueError("organization is required")
         interests = payload.get("areas_of_interest", [])
         if interests is None:
             interests = []
@@ -111,27 +115,31 @@ def _normalize(submission_type: str, payload: dict[str, Any]) -> dict[str, Any]:
         return {
             **common,
             "job_title": _string(payload, "job_title", maximum=120),
-            "organization_type": _string(payload, "organization_type", maximum=80),
+            "organization_type": _string(payload, "organization_type", required=True, maximum=80),
             "organization_size": _string(payload, "organization_size", maximum=80),
             "estimated_transaction_volume": _string(payload, "estimated_transaction_volume", maximum=100),
             "branch_count": _string(payload, "branch_count", maximum=40),
             "areas_of_interest": list(dict.fromkeys(item.strip() for item in interests)),
-            "additional_information": _string(payload, "additional_information", maximum=5000),
+            "additional_information": _string(payload, "additional_information", maximum=10000),
             "marketing_consent": payload.get("marketing_consent") is True,
         }
 
     if submission_type == "support_ticket":
+        if not common["organization"]:
+            raise ValueError("organization is required")
         normalized = {
             **common,
             "tenant_reference": _string(payload, "tenant_reference", maximum=128),
             "issue_category": _string(payload, "issue_category", required=True, maximum=80),
             "priority": _string(payload, "priority", maximum=24) or "normal",
             "subject": _string(payload, "subject", required=True, maximum=160),
-            "message": _string(payload, "message", required=True, maximum=5000),
+            "message": _string(payload, "message", required=True, maximum=10000),
             "external_reference": _string(payload, "external_reference", maximum=160),
         }
-        if normalized["priority"].lower() not in {"low", "normal", "high", "urgent"}:
+        if normalized["priority"].lower() not in {"low", "normal", "high", "critical"}:
             raise ValueError("priority is invalid")
+        if len(normalized["subject"]) < 3:
+            raise ValueError("subject must contain at least 3 characters")
         if len(normalized["message"]) < 10:
             raise ValueError("message must contain at least 10 characters")
         normalized["priority"] = normalized["priority"].lower()
