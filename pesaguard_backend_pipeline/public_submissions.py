@@ -10,7 +10,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from flask import Blueprint, current_app, jsonify, request
+from flask import Blueprint, jsonify, request
 from sqlalchemy import CheckConstraint, Column, DateTime, Index, JSON, String, UniqueConstraint
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
@@ -145,7 +145,7 @@ def _queue_notifications(session, submission: PublicSubmission) -> None:
     from .communications.core.enums import CommunicationChannel, CommunicationPriority
     from .communications.core.interfaces import NotificationRequest
 
-    internal_recipient = str(__import__("os").environ.get("PESAGUARD_PUBLIC_SUBMISSIONS_NOTIFY_EMAIL", "")).strip()
+    internal_recipient = os.environ.get("PESAGUARD_PUBLIC_SUBMISSIONS_NOTIFY_EMAIL", "").strip()
     if not internal_recipient:
         raise RuntimeError("PESAGUARD_PUBLIC_SUBMISSIONS_NOTIFY_EMAIL is not configured")
 
