@@ -15,16 +15,16 @@ This document reconciles the intended deployment design with the current Render 
 | PesaGuard production Redis | Not found | Production rate limiter currently fails closed |
 | PesaGuard production PostgreSQL | Not found | Do not run production migrations |
 | Communications worker | Not found | Outbox delivery cannot be assumed |
-| Public website service | Not found | Merged Blueprint has not been applied |
+| Public website service | Not found | PR #31 merged the Blueprint branch fix; paid Starter Blueprint still has not been applied |
 
 The existing Key Value resource named `pesaguard-datasource-staging-redis` belongs to the datasource project. Do not attach it to PesaGuard. A request to create a second Free Key Value instance was rejected because the workspace already has one Free-tier instance. A dedicated PesaGuard Redis therefore needs an approved paid plan or a separate dedicated Redis deployment.
 
 ## GitHub state
 
-- API PR #134 remains draft and unmerged. Latest reviewed head: `d51e419e0c5a8500551012987215cd5d2d6606de`.
-- Workflow run #853 (`44409210729`) completed as `startup_failure`; `jobs_url` returned zero jobs. This is a workflow startup problem, not a failed assertion or a passing test.
+- API PR #134 remains draft and unmerged. Latest reviewed code commit: `1d5c0b641d86124019ff63733daee21303e0f785`; the PR also contains subsequent documentation commits.
+- Workflow runs #866 (`44409940652`) and #867 (`44409953553`) both completed as `startup_failure`; each `jobs_url` returned zero jobs. This is a workflow startup problem, not a failed assertion or a passing test.
 - Public website PR #30 was merged to main at `f46fc9f7328a28612a1aa5e632e1fc2bb3ef653f`.
-- Public website PR #31 is a draft follow-up correcting the Render Blueprint branch from the merged feature branch to main.
+- Public website PR #31 was merged at `cf1efda2dafd8f2751433810bd345878c49543c5`, correcting the Render Blueprint branch to `main`.
 
 ## Production log evidence
 
