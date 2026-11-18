@@ -172,6 +172,23 @@ def test_honeypot_submission_is_rejected_without_persistence():
     assert response.json["error"] == "invalid_request"
 
 
+def test_public_form_cors_preflight_is_allowed_without_bearer_auth(monkeypatch):
+    origin = "https://pesaguard.co.ke"
+    monkeypatch.setenv("PESAGUARD_CORS_ALLOWED_ORIGINS", origin)
+    response = dashboard_app.app.test_client().options(
+        "/contact",
+        headers={
+            "Origin": origin,
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type,idempotency-key",
+        },
+    )
+    assert response.status_code in (200, 204)
+    assert response.headers.get("Access-Control-Allow-Origin") == origin
+    assert "POST" in response.headers.get("Access-Control-Allow-Methods", "")
+    assert "Idempotency-Key" in response.headers.get("Access-Control-Allow-Headers", "")
+
+
 def test_public_submission_requires_idempotency_key():
     response = dashboard_app.app.test_client().post(
         "/contact",
