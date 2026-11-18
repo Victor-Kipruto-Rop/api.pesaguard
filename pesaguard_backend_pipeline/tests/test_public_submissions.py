@@ -109,18 +109,22 @@ def test_invalid_public_submissions_are_rejected(path, payload):
         "full_name": "Sales Contact",
         "work_email": "sales@example.test",
         "organization": "Example SACCO",
+        "organization_type": "SACCO",
         "areas_of_interest": ["Transaction reconciliation"],
     }),
     ("/sales/demo-requests", {
         "full_name": "Demo Contact",
         "work_email": "demo@example.test",
         "organization": "Example Merchant",
+        "organization_type": "Merchant",
         "areas_of_interest": ["M-Pesa integration"],
     }),
     ("/support/tickets", {
         "full_name": "Support Contact",
         "work_email": "support@example.test",
-        "issue_category": "technical",
+        "organization": "Example SACCO",
+        "issue_category": "API and webhooks",
+        "priority": "critical",
         "subject": "Integration issue",
         "message": "We need help investigating an integration issue.",
     }),
@@ -144,6 +148,28 @@ def test_public_submission_rejects_non_json_content():
         headers={"Content-Type": "text/plain", "Idempotency-Key": str(uuid.uuid4())},
     )
     assert response.status_code == 415
+
+
+def test_contact_accepts_message_at_website_maximum_length():
+    response = _post("/contact", {
+        "full_name": "Long Message Contact",
+        "work_email": "long@example.test",
+        "subject": "General enquiry",
+        "message": "x" * 10000,
+    })
+    assert response.status_code == 201
+
+
+def test_honeypot_submission_is_rejected_without_persistence():
+    response = _post("/contact", {
+        "full_name": "Bot Contact",
+        "work_email": "bot@example.test",
+        "subject": "General enquiry",
+        "message": "This is a sufficiently long message.",
+        "website": "https://spam.invalid",
+    })
+    assert response.status_code == 400
+    assert response.json["error"] == "invalid_request"
 
 
 def test_public_submission_requires_idempotency_key():
