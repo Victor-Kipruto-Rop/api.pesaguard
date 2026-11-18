@@ -88,8 +88,19 @@ def test_contact_submission_persists_and_queues_notifications():
     try:
         record = session.query(PublicSubmission).filter_by(reference=response.json["reference"]).one()
         assert record.payload["work_email"] == "contact@example.test"
-        assert session.query(CommunicationNotification).count() == 2
-        assert session.query(CommunicationOutboxEntry).count() == 2
+        notification_ids = [
+            row[0]
+            for row in session.query(CommunicationNotification.idempotency_key).filter(
+                CommunicationNotification.idempotency_key.in_([
+                    f"public-submission:{record.reference}:internal",
+                    f"public-submission:{record.reference}:receipt",
+                ])
+            ).all()
+        ]
+        assert len(notification_ids) == 2
+        assert session.query(CommunicationOutboxEntry).filter(
+            CommunicationOutboxEntry.notification_id.in_(notification_ids)
+        ).count() == 2
     finally:
         session.close()
 
