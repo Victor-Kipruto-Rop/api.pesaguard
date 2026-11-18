@@ -1,0 +1,117 @@
+"""Contract tests for public website submissions."""
+
+import os
+import uuid
+
+import pytest
+
+from pesaguard_backend_pipeline.api import dashboard_app
+from pesaguard_backend_pipeline.public_submissions import PublicSubmission
+
+
+@pytest.fixture(autouse=True)
+def public_submission_tables(monkeypatch):
+    monkeypatch.setenv("PESAGUARD_PUBLIC_SUBMISSIONS_NOTIFY_EMAIL", "ops@example.test")
+    PublicSubmission.__table__.create(bind=dashboard_app.primary_engine, checkfirst=True)
+    from pesaguard_backend_pipeline.communications.models import (
+        CommunicationNotification,
+        CommunicationOutboxEntry,
+    )
+    CommunicationNotification.__table__.create(bind=dashboard_app.primary_engine, checkfirst=True)
+    CommunicationOutboxEntry.__table__.create(bind=dashboard_app.primary_engine, checkfirst=True)
+    yield
+    session = dashboard_app.SessionLocal(read_only=False)
+    try:
+        session.query(CommunicationOutboxEntry).delete()
+        session.query(CommunicationNotification).delete()
+        session.query(PublicSubmission).delete()
+        session.commit()
+    finally:
+        session.close()
+
+
+def _post(path, payload, key=None):
+    return dashboard_app.app.test_client().post(
+        path,
+        json=payload,
+        headers={"Idempotency-Key": key or str(uuid.uuid4())},
+    )
+
+
+def test_contact_submission_persists_and_queues_notifications():
+    response = _post("/contact", {
+        "full_name": "Test Contact",
+        "work_email": "contact@example.test",
+        "organization": "Example SACCO",
+        "subject": "Integration question",
+        "message": "I would like to understand the reconciliation workflow.",
+    })
+    assert response.status_code == 201
+    assert response.json["status"] == "received"
+    assert response.json["reference"].startswith("PG-")
+
+    session = dashboard_app.SessionLocal(read_only=False)
+    try:
+        record = session.query(PublicSubmission).filter_by(reference=response.json["reference"]).one()
+        assert record.payload["work_email"] == "contact@example.test"
+        assert session.query(CommunicationNotification).count() == 2
+        assert session.query(CommunicationOutboxEntry).count() == 2
+    finally:
+        session.close()
+
+
+def test_idempotent_replay_returns_original_reference():
+    key = str(uuid.uuid4())
+    payload = {
+        "full_name": "Test Contact",
+        "work_email": "contact@example.test",
+        "subject": "Integration question",
+        "message": "I would like to understand the reconciliation workflow.",
+    }
+    first = _post("/contact", payload, key)
+    replay = _post("/contact", payload, key)
+    assert first.status_code == 201
+    assert replay.status_code == 200
+    assert replay.json["reference"] == first.json["reference"]
+
+
+def test_reusing_idempotency_key_with_different_payload_conflicts():
+    key = str(uuid.uuid4())
+    first = _post("/contact", {
+        "full_name": "Test Contact",
+        "work_email": "contact@example.test",
+        "subject": "First subject",
+        "message": "This is the first valid message.",
+    }, key)
+    second = _post("/contact", {
+        "full_name": "Test Contact",
+        "work_email": "contact@example.test",
+        "subject": "Changed subject",
+        "message": "This is a different valid message.",
+    }, key)
+    assert first.status_code == 201
+    assert second.status_code == 409
+
+
+@pytest.mark.parametrize("path,payload", [
+    ("/contact", {"full_name": "A", "work_email": "bad", "subject": "Question", "message": "Long enough message"}),
+    ("/sales/enquiries", {"full_name": "Test", "work_email": "test@example.test"}),
+    ("/sales/demo-requests", {"full_name": "Test", "work_email": "test@example.test"}),
+    ("/support/tickets", {"full_name": "Test", "work_email": "test@example.test"}),
+])
+def test_invalid_public_submissions_are_rejected(path, payload):
+    response = _post(path, payload)
+    assert response.status_code == 400
+
+
+def test_public_submission_requires_idempotency_key():
+    response = dashboard_app.app.test_client().post(
+        "/contact",
+        json={
+            "full_name": "Test Contact",
+            "work_email": "contact@example.test",
+            "subject": "Question",
+            "message": "A sufficiently long message.",
+        },
+    )
+    assert response.status_code == 400
