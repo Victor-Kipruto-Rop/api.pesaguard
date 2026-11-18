@@ -51,16 +51,28 @@ class ResendEmailProvider(ProviderAdapter):
         action_url = variables.get("action_url")
         action = ""
         if isinstance(action_url, str) and len(action_url) <= 2048:
-            parsed_action = urlsplit(action_url)
-            host = (parsed_action.hostname or "").lower()
+            try:
+                parsed_action = urlsplit(action_url)
+                host = (parsed_action.hostname or "").lower()
+                has_credentials = bool(parsed_action.username or parsed_action.password)
+            except ValueError:
+                parsed_action = None
+                host = ""
+                has_credentials = True
+
             allowed_host = host == "pesaguard.co.ke" or host.endswith(".pesaguard.co.ke")
-            if parsed_action.scheme == "https" and allowed_host and not parsed_action.username and not parsed_action.password:
+            if (
+                parsed_action is not None
+                and parsed_action.scheme == "https"
+                and allowed_host
+                and not has_credentials
+            ):
                 label = html.escape(str(variables.get("action_label") or "Open PesaGuard"))
-            action = (
-                '<p style="margin:28px 0 0"><a href="' + html.escape(action_url, quote=True)
-                + '" style="display:inline-block;background:#16865b;color:#fff;text-decoration:none;'
-                + 'padding:12px 18px;border-radius:8px;font-weight:600">' + label + "</a></p>"
-            )
+                action = (
+                    '<p style="margin:28px 0 0"><a href="' + html.escape(action_url, quote=True)
+                    + '" style="display:inline-block;background:#16865b;color:#fff;text-decoration:none;'
+                    + 'padding:12px 18px;border-radius:8px;font-weight:600">' + label + "</a></p>"
+                )
         return (
             '<!doctype html><html><body style="margin:0;background:#f4f7f5;font-family:Arial,sans-serif;color:#17231c">'
             '<div style="max-width:600px;margin:32px auto;background:#fff;border:1px solid #e5ece7;'
