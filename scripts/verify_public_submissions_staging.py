@@ -44,6 +44,11 @@ def request(path: str, *, payload: dict | None = None, key: str | None = None):
     headers = {"Origin": origin}
     data = None
     method = "OPTIONS" if payload is None else "POST"
+    if method == "OPTIONS":
+        headers.update({
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type,idempotency-key",
+        })
     if payload is not None:
         headers.update({"Content-Type": "application/json", "Idempotency-Key": key or str(uuid.uuid4())})
         data = json.dumps(payload).encode("utf-8")
