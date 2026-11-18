@@ -22,7 +22,7 @@ The existing Key Value resource named `pesaguard-datasource-staging-redis` belon
 ## GitHub state
 
 - API PR #134 remains draft and unmerged. Latest reviewed code commit: `1d5c0b641d86124019ff63733daee21303e0f785`; the PR also contains subsequent documentation commits.
-- Workflow runs #866 (`44409940652`) and #867 (`44409953553`) both completed as `startup_failure`; each `jobs_url` returned zero jobs. This is a workflow startup problem, not a failed assertion or a passing test.
+- Workflow runs #879 (`44410241673`, push) and #880 (`44410251314`, pull_request) both completed as `startup_failure`; each `jobs_url` returned zero jobs, an empty workflow name and `path: BuildFailed`. Earlier runs #866 and #867 had the same result. This is a workflow startup problem, not a failed assertion or a passing test.
 - Public website PR #30 was merged to main at `f46fc9f7328a28612a1aa5e632e1fc2bb3ef653f`.
 - Public website PR #31 was merged at `cf1efda2dafd8f2751433810bd345878c49543c5`, correcting the Render Blueprint branch to `main`.
 
