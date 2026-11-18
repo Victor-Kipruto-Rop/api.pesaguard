@@ -8,13 +8,13 @@ Repositories inspected:
 ## Verified repository state
 
 ### Backend
-- Default branch is `main`; production-readiness branch `feat/public-site-production-readiness` currently points at commit `caddc86006f634b74829f07904f0501e3c97ce1c`.
+- Default branch is `main`; backend implementation is isolated on `feat/public-site-production-readiness` and tracked by draft PR #134. Consult the PR for the current head commit.
 - The canonical ASGI app mounts the Flask dashboard app and has `/livez` and dependency-aware `/health` endpoints.
 - The Flask app already has a distributed rate limiter, CORS handling, correlation IDs, SQLAlchemy primary database sessions and communications outbox infrastructure.
 - The four public website submission paths were not found in the inspected backend source: `POST /contact`, `POST /sales/enquiries`, `POST /sales/demo-requests`, and `POST /support/tickets`.
 - The existing communications package includes a durable notification/outbox model, notification service, Resend provider and worker processing code. Reuse these components.
 - Existing migration history includes two branch heads at the point inspected: `20261113_textbee_two_way_sms` and `20261106_status_resend_events`. A new migration must merge both heads rather than silently selecting one.
-- The global Flask request security hook applies payload-size checks, auth and distributed rate limiting. Public form routes need an explicit authentication exemption while retaining rate limiting and CORS.
+- The global Flask request security hook applies payload-size checks, auth and distributed rate limiting. The feature branch now exempts only the four public POST routes and their OPTIONS preflights while retaining rate limiting and CORS.
 - Existing production logs previously recorded Redis rate-limiter unavailability and Redpanda DNS failures. These must be resolved at the infrastructure/configuration layer, not hidden by removing checks.
 
 ### Public website
