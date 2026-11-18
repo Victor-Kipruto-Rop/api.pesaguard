@@ -10,11 +10,13 @@ if PACKAGE_ROOT not in sys.path:
 
 # Load deployment values before compatibility imports read configuration.
 from . import environment as _environment
+
 sys.modules.setdefault("environment", _environment)
 
 # Provide stable top-level module aliases so the package and the legacy
 # top-level imports resolve to the same module objects during tests and local runs.
 for module_name in [
+    "models",
     "action_audit",
     "auth_rbac",
     "event_store",
@@ -22,7 +24,6 @@ for module_name in [
     "health",
     "init_db",
     "logging_utils",
-    "models",
     "observability",
     "producer",
     "rate_limiter",

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
@@ -31,6 +32,7 @@ SITE_PROBES = (
     ("status-site", "Status website", STATUS_SITE_URL),
 )
 _SITE_CACHE_SECONDS = 30
+_logger = logging.getLogger(__name__)
 _site_cache_lock = Lock()
 _site_cache: dict[str, Any] = {"checked_at": 0.0, "services": []}
 _site_probe_pool = ThreadPoolExecutor(max_workers=len(SITE_PROBES), thread_name_prefix="status-site-probe")
@@ -192,45 +194,89 @@ def build_public_status_payload(health: dict[str, Any]) -> dict[str, Any]:
 
 def _status_email_configuration_error() -> str | None:
     if not os.getenv("RESEND_API_KEY", "").strip():
-        return "RESEND_API_KEY is required for public status email delivery."
+        return "RESEND_API_KEY is required for public email delivery."
     if not os.getenv("RESEND_FROM_EMAIL", "").strip():
-        return "RESEND_FROM_EMAIL is required for public status email delivery."
+        return "RESEND_FROM_EMAIL is required for public email delivery."
     return None
 
 
-def _deliver_email(recipient: str, subject: str, text: str, html: str) -> tuple[bool, str | None]:
-    """Send one status email through the Resend transactional email API."""
+def _deliver_email(
+    recipient: str,
+    subject: str,
+    text: str,
+    html: str,
+    *,
+    reply_to: str | None = None,
+    idempotency_key: str | None = None,
+    purpose: str = "public status",
+) -> tuple[bool, str | None]:
+    delivered, error, _provider_message_id = _deliver_email_with_id(
+        recipient,
+        subject,
+        text,
+        html,
+        reply_to=reply_to,
+        idempotency_key=idempotency_key,
+        purpose=purpose,
+    )
+    return delivered, error
+
+
+def _deliver_email_with_id(
+    recipient: str,
+    subject: str,
+    text: str,
+    html: str,
+    *,
+    reply_to: str | None = None,
+    idempotency_key: str | None = None,
+    purpose: str = "public status",
+) -> tuple[bool, str | None, str | None]:
+    """Send a public transactional email through the configured Resend account."""
     configuration_error = _status_email_configuration_error()
     if configuration_error:
-        current_app.logger.error("%s", configuration_error)
-        return False, configuration_error
+        _logger.error("%s", configuration_error)
+        return False, configuration_error, None
+
+    headers = {
+        "Authorization": f"Bearer {os.environ['RESEND_API_KEY'].strip()}",
+        "Content-Type": "application/json",
+    }
+    if idempotency_key:
+        headers["Idempotency-Key"] = idempotency_key
+    payload = {
+        "from": os.environ["RESEND_FROM_EMAIL"].strip(),
+        "to": [recipient],
+        "subject": subject,
+        "text": text,
+        "html": html,
+    }
+    if reply_to:
+        payload["reply_to"] = reply_to
 
     try:
         response = requests.post(
             RESEND_API_URL,
-            headers={
-                "Authorization": f"Bearer {os.environ['RESEND_API_KEY'].strip()}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "from": os.environ["RESEND_FROM_EMAIL"].strip(),
-                "to": [recipient],
-                "subject": subject,
-                "text": text,
-                "html": html,
-            },
+            headers=headers,
+            json=payload,
             timeout=(3, 10),
         )
         if not 200 <= response.status_code < 300:
-            current_app.logger.error(
-                "Resend rejected a public status email with HTTP %s.",
+            _logger.error(
+                "Resend rejected a %s email with HTTP %s.",
+                purpose,
                 response.status_code,
             )
-            return False, f"Resend returned HTTP {response.status_code}"
-        return True, None
+            return False, f"Resend returned HTTP {response.status_code}", None
+        try:
+            response_body = response.json()
+        except ValueError:
+            response_body = {}
+        provider_message_id = response_body.get("id") if isinstance(response_body, dict) else None
+        return True, None, str(provider_message_id) if provider_message_id else None
     except requests.RequestException:
-        current_app.logger.exception("Public status email delivery failed.")
-        return False, "email delivery failed"
+        _logger.exception("Resend delivery failed for %s email.", purpose)
+        return False, "email delivery failed", None
 
 
 def _fingerprint(payload: dict[str, Any]) -> str:

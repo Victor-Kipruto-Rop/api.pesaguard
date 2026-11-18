@@ -1,29 +1,35 @@
 from __future__ import annotations
 
-from environment import required_env
-
 import json
 import logging
 import os
-import socket
-import uuid
 import random
-from datetime import datetime, timezone
-from typing import Any, Callable
+import socket
+import time
+import uuid
+from collections.abc import Callable
+from datetime import UTC, datetime
+from typing import Any
 
+from environment import required_env
 from sqlalchemy.orm import Session
 
-import time
 from .core.enums import CommunicationChannel, CommunicationPriority
-from .core.error_categories import ProviderErrorCategory, category_for_exception, is_retryable
+from .core.error_categories import (
+    category_for_exception,
+    is_retryable,
+)
+from .core.exceptions import CommunicationError
 from .core.interfaces import NotificationRequest
 from .core.state_machine import transition
-from .core.exceptions import CommunicationError
 from .cost import build_cost
 from .incidents import report_incident, sla_breach
 from .models import CommunicationAttempt, CommunicationNotification
 from .outbox import claim_entries, complete_entry, fail_entry
-from .providers.factory import build_africas_talking_provider
+from .providers.factory import (
+    build_africas_talking_provider,
+    build_resend_email_provider,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +52,7 @@ def process_outbox_once(
         notification = session.query(CommunicationNotification).filter_by(id=entry.notification_id).one()
         notification.status = transition(notification.status, "processing")
         _report_sla_breach_if_needed(session, notification)
-        started_at = datetime.now(timezone.utc)
+        started_at = datetime.now(UTC)
         attempt = CommunicationAttempt(
             id=f"attempt_{uuid.uuid4().hex}",
             notification_id=notification.id,
@@ -62,6 +68,8 @@ def process_outbox_once(
             if channel is CommunicationChannel.PUSH:
                 from .providers.factory import build_default_provider_for_channel
                 provider = build_default_provider_for_channel(channel)
+            elif channel is CommunicationChannel.EMAIL and notification.provider == "resend":
+                provider = build_resend_email_provider()
             else:
                 provider = provider_factory()
             request = NotificationRequest(
@@ -78,18 +86,19 @@ def process_outbox_once(
                 trace_id=notification.trace_id,
             )
             result = provider.send(request)
-            latency_ms = int((datetime.now(timezone.utc) - started_at).total_seconds() * 1000)
+            latency_ms = int((datetime.now(UTC) - started_at).total_seconds() * 1000)
             notification.provider = result.provider
             notification.provider_message_id = result.provider_message_id
             notification.status = transition(notification.status, result.status)
             if notification.submitted_at is None and notification.status in {"accepted", "submitted", "sent"}:
-                notification.submitted_at = datetime.now(timezone.utc)
+                notification.submitted_at = datetime.now(UTC)
             attempt.status = result.status
             attempt.provider = result.provider
             attempt.provider_message_id = result.provider_message_id
             attempt.latency_ms = latency_ms
-            attempt.completed_at = datetime.now(timezone.utc)
+            attempt.completed_at = datetime.now(UTC)
             complete_entry(session, entry, worker_id=worker_id)
+            _mark_public_contact_delivery(session, notification)
             if publish_events:
                 _publish_transition(notification, result.provider, result.provider_message_id)
         except CommunicationError as exc:
@@ -105,6 +114,58 @@ def process_outbox_once(
     return len(entries)
 
 
+def _mark_public_contact_delivery(session: Session, notification: CommunicationNotification) -> None:
+    metadata = notification.metadata_json or {}
+    enquiry_id = metadata.get("contact_enquiry_id")
+    purpose = metadata.get("purpose")
+    if notification.tenant_id != "pesaguard-public-contact" or not enquiry_id:
+        return
+
+    from models import PublicContactEnquiry, PublicContactMessage
+
+    enquiry = session.query(PublicContactEnquiry).filter_by(id=enquiry_id).one_or_none()
+    if enquiry is None:
+        logger.warning("Contact enquiry %s no longer exists for notification %s.", enquiry_id, notification.id)
+        return
+    if purpose == "public_contact_team":
+        enquiry.notification_sent = True
+    elif purpose == "public_contact_acknowledgement":
+        enquiry.acknowledgement_sent = True
+    message_id = metadata.get("contact_message_id")
+    if message_id:
+        message = session.query(PublicContactMessage).filter_by(
+            id=message_id,
+            enquiry_id=enquiry.id,
+        ).one_or_none()
+        if message is not None:
+            message.email_delivery_status = "accepted"
+            message.email_provider = notification.provider
+            message.email_message_id = notification.provider_message_id
+
+
+def _mark_public_contact_delivery_failure(
+    session: Session,
+    notification: CommunicationNotification,
+    *,
+    will_retry: bool,
+) -> None:
+    metadata = notification.metadata_json or {}
+    enquiry_id = metadata.get("contact_enquiry_id")
+    message_id = metadata.get("contact_message_id")
+    if notification.tenant_id != "pesaguard-public-contact" or not enquiry_id or not message_id:
+        return
+
+    from models import PublicContactMessage
+
+    message = session.query(PublicContactMessage).filter_by(
+        id=message_id,
+        enquiry_id=enquiry_id,
+    ).one_or_none()
+    if message is not None:
+        message.email_delivery_status = "retrying" if will_retry else "failed"
+        message.email_provider = notification.provider
+
+
 def _handle_send_failure(
     session: Session,
     *,
@@ -118,7 +179,7 @@ def _handle_send_failure(
     provider_failures: dict[str, int],
 ) -> None:
     category = category_for_exception(exc)
-    latency_ms = int((datetime.now(timezone.utc) - started_at).total_seconds() * 1000)
+    latency_ms = int((datetime.now(UTC) - started_at).total_seconds() * 1000)
     max_attempts = entry.max_attempts or _MAX_ATTEMPTS_DEFAULT
     will_retry = bool(exc.retryable and is_retryable(category) and entry.attempt_count < max_attempts)
     attempt.status = "retrying" if will_retry else "dead_letter"
@@ -126,7 +187,7 @@ def _handle_send_failure(
     attempt.error_category = category.value
     attempt.error_detail = str(exc)
     attempt.latency_ms = latency_ms
-    attempt.completed_at = datetime.now(timezone.utc)
+    attempt.completed_at = datetime.now(UTC)
     provider_name = attempt.provider or "unknown"
     provider_failures[provider_name] = provider_failures.get(provider_name, 0) + 1
     failure_count = provider_failures[provider_name]
@@ -138,8 +199,13 @@ def _handle_send_failure(
         retry_delay_seconds=_retry_delay(entry.attempt_count),
         retryable=will_retry,
     )
+    _mark_public_contact_delivery_failure(
+        session,
+        notification,
+        will_retry=will_retry,
+    )
     if notification.failed_at is None and not will_retry:
-        notification.failed_at = datetime.now(timezone.utc)
+        notification.failed_at = datetime.now(UTC)
     if publish_events:
         _publish_transition(notification, provider_name, notification.provider_message_id)
     if failure_count >= _PROVIDER_FAILURE_THRESHOLD:

@@ -1,0 +1,30 @@
+"""Expand public contact subject storage to match the API contract."""
+
+import sqlalchemy as sa
+from alembic import op
+
+
+revision = "20261123_expand_public_contact_subject"
+down_revision = "20261122_sales_support_workflows"
+branch_labels = None
+depends_on = None
+
+
+def upgrade() -> None:
+    op.alter_column(
+        "public_contact_enquiries",
+        "subject",
+        existing_type=sa.String(length=80),
+        type_=sa.String(length=160),
+        existing_nullable=False,
+    )
+
+
+def downgrade() -> None:
+    op.alter_column(
+        "public_contact_enquiries",
+        "subject",
+        existing_type=sa.String(length=160),
+        type_=sa.String(length=80),
+        existing_nullable=False,
+    )

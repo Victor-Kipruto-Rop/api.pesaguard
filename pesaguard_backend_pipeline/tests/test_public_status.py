@@ -3,14 +3,13 @@ from __future__ import annotations
 import re
 from concurrent.futures import TimeoutError as FutureTimeoutError
 
+import public_status
 import pytest
 from flask import Flask
+from models import Base, PublicStatusSubscription
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
-
-from models import Base, PublicStatusSubscription
-import public_status
 
 
 @pytest.fixture()
@@ -173,6 +172,9 @@ def test_resend_delivery_uses_configured_sender_and_reports_provider_failures(mo
     class Response:
         def __init__(self, status_code):
             self.status_code = status_code
+
+        def json(self):
+            return {"id": "resend-status-message"}
 
     requests_seen = []
 

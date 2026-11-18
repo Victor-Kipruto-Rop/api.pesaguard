@@ -14,6 +14,12 @@ def build_africas_talking_provider(client: Any | None = None) -> AfricasTalkingP
     return AfricasTalkingProvider(client)
 
 
+def build_resend_email_provider():
+    from .resend import ResendEmailProvider
+
+    return ResendEmailProvider()
+
+
 def build_default_provider_for_channel(
     channel: CommunicationChannel,
     client: Any | None = None,
@@ -32,6 +38,8 @@ def build_default_provider_for_channel(
 
         return FirebaseMessagingProvider()
     if channel is CommunicationChannel.EMAIL:
+        if kwargs.get("provider") == "resend":
+            return build_resend_email_provider()
         from .smtp import SmtpEmailProvider
 
         from_email = kwargs.get("from_email") or kwargs.get("sender") or ""

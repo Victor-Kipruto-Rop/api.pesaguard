@@ -2,39 +2,49 @@
 
 from __future__ import annotations
 
-from environment import required_env, runtime_environment
-
 import csv
 import hashlib
-import hmac
 import io
 import ipaddress
 import json
 import logging
 import math
 import os
+import re
 import threading
 import time
 import uuid
-from pathlib import Path
-from datetime import datetime, timedelta, timezone
-from email.utils import parsedate_to_datetime
 from collections import Counter
-import re
-from typing import Any, Dict, List, Optional
+from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+from typing import Any
 
-from flask import Flask, Response, g, has_request_context, jsonify, request, send_file
-from werkzeug.exceptions import BadRequest, HTTPException
-
-from action_audit import ActionAuditRecord, AuditOutboxEntry, Base as AuditBase, persist_audit_event
-from auth_rbac import AuthenticationUnavailable, AuthRBAC, TENANT_ID_PATTERN, assert_auth_configuration, auth_required, configure_revocation_store, developer_scope_tenant_id, get_current_user, parse_bearer_token, require_auth
+# Register durable workflow models on the shared SQLAlchemy metadata before migration/test setup.
+import workflow_models  # noqa: F401
+from action_audit import ActionAuditRecord, AuditOutboxEntry, persist_audit_event
+from action_audit import Base as AuditBase
+from auth_rbac import (
+    TENANT_ID_PATTERN,
+    AuthenticationUnavailable,
+    AuthRBAC,
+    assert_auth_configuration,
+    auth_required,
+    configure_revocation_store,
+    developer_scope_tenant_id,
+    get_current_user,
+    parse_bearer_token,
+    require_auth,
+)
 from batch_ingestion import BatchImportError, BatchImportService
 from data_catalog import CatalogError, load_catalog
+from environment import required_env, runtime_environment
 from event_store import EventStore
-from export_routes import bp as export_bp, sanitize_csv_cell
-from ingestion import IngestionService
+from export_routes import bp as export_bp
+from export_routes import sanitize_csv_cell
+from flask import Flask, Response, g, has_request_context, jsonify, request, send_file
 from health import build_health_payload, sanitize_health_payload
-from public_status import create_public_status_blueprint
+from ingestion import IngestionService
 from logging_utils import (
     bind_observability_context,
     clear_observability_context,
@@ -44,26 +54,48 @@ from logging_utils import (
     set_correlation_id,
 )
 from metrics import build_metrics_payload, record_security_event
+from models import (
+    Base,
+    DeadLetter,
+    Discrepancy,
+    DiscrepancyFilterPreset,
+    ImportJob,
+    LineageRecord,
+    MerchantMetric,
+    Transaction,
+    UserAccount,
+)
+from observability import build_traceparent, new_span_id, new_trace_id
+from otel_tracing import extract_trace_context
 from prometheus_auth import prometheus_token_matches
-from models import Base, DeadLetter, Discrepancy, DiscrepancyFilterPreset, ImportJob, LineageRecord, MerchantMetric, Transaction, UserAccount
-# Register durable workflow models on the shared SQLAlchemy metadata before migration/test setup.
-import workflow_models  # noqa: F401
-from workflow_api import create_workflow_blueprint
 from provider_management_service import ProviderManagementService
+from public_contact import create_public_contact_blueprint
+from public_contact_admin import create_public_contact_admin_blueprint
+from public_contact_webhooks import create_public_contact_webhook_blueprint
+from public_sales_support import create_public_sales_support_blueprint
+from public_status import create_public_status_blueprint
 from rate_limiter import ENABLE_REDIS_RATE_LIMITING, RateLimiter
 from runtime_config import RuntimeConfig
 from security_helpers import get_client_ip, is_allowed_source, is_payload_within_limit
-from observability import build_traceparent, new_span_id, new_trace_id
-from otel_tracing import extract_trace_context
 from sqlalchemy import create_engine, func, text
-from sqlalchemy.exc import DBAPIError, DisconnectionError, IntegrityError, InterfaceError, InvalidRequestError, OperationalError, SQLAlchemyError
+from sqlalchemy.exc import (
+    DBAPIError,
+    DisconnectionError,
+    IntegrityError,
+    InterfaceError,
+    InvalidRequestError,
+    OperationalError,
+    SQLAlchemyError,
+)
 from sqlalchemy.orm import Session, sessionmaker
-from sqlalchemy.sql.selectable import SelectBase
-from sqlalchemy.sql.elements import TextClause
 from sqlalchemy.pool import NullPool, StaticPool
+from sqlalchemy.sql.elements import TextClause
+from sqlalchemy.sql.selectable import SelectBase
 from tenant_org_routes import bp as tenant_org_bp
 from tenant_settings import TenantSettingsStore
 from transaction_routes import create_transaction_blueprint
+from werkzeug.exceptions import BadRequest, HTTPException
+from workflow_api import create_workflow_blueprint
 
 configure_logging()
 logger = logging.getLogger("pesaguard.dashboard")
@@ -89,6 +121,7 @@ runtime_config = RuntimeConfig.from_env()
 PUBLIC_API_URL = runtime_config.public_api_url
 DEFAULT_CORS_ALLOWED_ORIGINS = ",".join((
     PUBLIC_API_URL,
+    "https://pesaguard.co.ke",
     "https://app.pesaguard.co.ke",
     "https://docs.pesaguard.co.ke",
     "https://developers.pesaguard.co.ke",
@@ -127,6 +160,14 @@ def _cors_allowed_origins() -> set[str]:
 
 def _cors_origin_allowed(origin: str | None, path: str) -> bool:
     if origin in _cors_allowed_origins():
+        return True
+    if origin == "https://pesaguard.co.ke" and path in {
+        "/contact",
+        "/public/contact",
+        "/sales/enquiries",
+        "/sales/demo-requests",
+        "/support/tickets",
+    }:
         return True
     return origin == "https://status.pesaguard.co.ke" and path.startswith("/public/status")
 
@@ -257,7 +298,10 @@ workflow_session_factory = sessionmaker(bind=primary_engine, expire_on_commit=Fa
 app.register_blueprint(create_workflow_blueprint(workflow_session_factory))
 
 # Read-only, tenant-scoped registry evidence lookup (server-to-server only).
-from pesaguard_backend_pipeline.registry_datasource_routes import create_registry_datasource_blueprint
+from pesaguard_backend_pipeline.registry_datasource_routes import (
+    create_registry_datasource_blueprint,
+)
+
 app.register_blueprint(create_registry_datasource_blueprint(workflow_session_factory))
 
 if READ_REPLICA_DATABASE_URL and READ_REPLICA_DATABASE_URL.startswith("sqlite"):
@@ -459,7 +503,7 @@ class _ReplicaFallbackSession(_ReadOnlySession):
             return super().connection(bind_arguments=bind_arguments, execution_options=execution_options)
 
 
-def _resolve_engine(read_only: Optional[bool] = None):
+def _resolve_engine(read_only: bool | None = None):
     """Dynamically route database queries between primary and read-replica engines."""
     if read_only is True:
         return replica_engine if _replica_health.is_available(replica_engine) else primary_engine
@@ -485,7 +529,7 @@ def _resolve_engine(read_only: Optional[bool] = None):
 class _SessionLocalCompat:
     """Compatibility session factory for read/write routing and legacy callers."""
 
-    def __call__(self, read_only: Optional[bool] = None, **kwargs):
+    def __call__(self, read_only: bool | None = None, **kwargs):
         # SQLAlchemy 2.x does not accept a read_only argument on session creation.
         # Older code paths still pass this flag, so we silently consume it while
         # preserving the active engine routing policy for read-only workloads.
@@ -508,9 +552,13 @@ provider_management = ProviderManagementService(SessionLocal)
 transaction_event_store = EventStore(database_url=DATABASE_URL)
 batch_import_service = BatchImportService(IngestionService(transaction_event_store))
 data_catalog = load_catalog()
+from pesaguard_backend_pipeline.communications.operations_routes import (
+    create_operations_blueprint,
+)
+from pesaguard_backend_pipeline.communications.product_routes import (
+    create_product_blueprint,
+)
 from pesaguard_backend_pipeline.communications.routes import create_webhook_blueprint
-from pesaguard_backend_pipeline.communications.product_routes import create_product_blueprint
-from pesaguard_backend_pipeline.communications.operations_routes import create_operations_blueprint
 
 app.register_blueprint(
     create_webhook_blueprint(
@@ -536,9 +584,19 @@ app.register_blueprint(
 app.register_blueprint(
     create_public_status_blueprint(SessionLocal, lambda: build_health_payload())
 )
+app.register_blueprint(create_public_contact_blueprint(SessionLocal))
+app.register_blueprint(create_public_sales_support_blueprint(SessionLocal))
+app.register_blueprint(create_public_contact_webhook_blueprint(SessionLocal))
+app.register_blueprint(
+    create_public_contact_admin_blueprint(
+        SessionLocal,
+        require_auth_fn=require_auth,
+        current_user_fn=get_current_user,
+    )
+)
 
 
-def _open_session(read_only: Optional[bool] = None):
+def _open_session(read_only: bool | None = None):
     """Return a SQLAlchemy session using the active read/write routing policy."""
     try:
         return SessionLocal(read_only=read_only)
@@ -586,7 +644,7 @@ def _bind_developer_key_query_scope(session: Session) -> None:
         execute_state.statement = statement
 
 
-def _current_tenant_id() -> Optional[str]:
+def _current_tenant_id() -> str | None:
     """Retrieve the active tenant ID from the verified security context."""
     user = get_current_user()
     if user:
@@ -609,7 +667,7 @@ def _json_object():
     return payload, None
 
 
-def _validate_fields(payload: Dict[str, Any], schema: Dict[str, tuple[type, bool]]):
+def _validate_fields(payload: dict[str, Any], schema: dict[str, tuple[type, bool]]):
     for field, (expected_type, required) in schema.items():
         if field not in payload:
             if required:
@@ -629,7 +687,7 @@ def _request_is_https() -> bool:
     return forwarded_proto == "https"
 
 
-def _bearer_token(header: str) -> Optional[str]:
+def _bearer_token(header: str) -> str | None:
     return parse_bearer_token(header)
 
 
@@ -693,7 +751,7 @@ def _validate_locale(value: Any, field: str = "preferred_locale"):
     return None
 
 
-def _public_provider(provider: Dict[str, Any]) -> Dict[str, Any]:
+def _public_provider(provider: dict[str, Any]) -> dict[str, Any]:
     result = dict(provider)
     for field in ("credentials", "webhook_configuration", "api_configuration", "account_configuration"):
         if field in result:
@@ -713,7 +771,7 @@ def _validate_locale_overrides(value: Any):
     return None
 
 
-def _validate_provider_payload(payload: Dict[str, Any], partial: bool = False):
+def _validate_provider_payload(payload: dict[str, Any], partial: bool = False):
     normalized_payload = dict(payload)
     try:
         if len(json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8")) > _PROVIDER_CONFIG_MAX_BYTES:
@@ -768,7 +826,7 @@ def _validate_provider_payload(payload: Dict[str, Any], partial: bool = False):
     return None, normalized_payload
 
 
-def _valid_nested_mapping(value: Any, depth: int = 0, allowed_keys: Optional[set[str]] = None) -> bool:
+def _valid_nested_mapping(value: Any, depth: int = 0, allowed_keys: set[str] | None = None) -> bool:
     if depth == 0:
         try:
             if len(json.dumps(value, separators=(",", ":"), allow_nan=False).encode("utf-8")) > _PROVIDER_CONFIG_MAX_BYTES:
@@ -800,7 +858,7 @@ def _validate_provider_id(provider_id: str):
     return None
 
 
-def _load_tenant_user(user_id: str, tenant_id: str) -> Optional[UserAccount]:
+def _load_tenant_user(user_id: str, tenant_id: str) -> UserAccount | None:
     session = SessionLocal(read_only=False)
     try:
         return session.query(UserAccount).filter_by(id=user_id, tenant_id=tenant_id).first()
@@ -808,7 +866,7 @@ def _load_tenant_user(user_id: str, tenant_id: str) -> Optional[UserAccount]:
         session.close()
 
 
-def _tenant_scoped_get(session, model, record_id: str, tenant_id: Optional[str]):
+def _tenant_scoped_get(session, model, record_id: str, tenant_id: str | None):
     """Fetch a database record ensuring absolute tenant isolation (IDOR protection)."""
     if not tenant_id:
         logger.warning("Tenant-scoped lookup rejected without tenant context: record=%s", record_id)
@@ -1274,7 +1332,16 @@ def enforce_api_security():
     )
     if (
         _api_auth_required()
-        and not request.path.startswith("/public/status")
+        and not (
+            request.path.startswith("/public/status")
+            or request.path in {
+                "/public/contact",
+                "/contact",
+                "/sales/enquiries",
+                "/sales/demo-requests",
+                "/support/tickets",
+            }
+        )
         and not internal_key_sync
         and not internal_tenant_resolve
         and not internal_key_lifecycle
@@ -1375,7 +1442,7 @@ def resolve_developer_platform_tenant():
     return jsonify({"tenant_id": tenant_id}), 200
 
 
-def _validated_internal_idempotency_key() -> Optional[str]:
+def _validated_internal_idempotency_key() -> str | None:
     value = request.headers.get("Idempotency-Key", "")
     if (
         not value
@@ -1465,7 +1532,7 @@ def sync_developer_api_key():
                 raise _InvalidDeveloperApiKeySyncPayload("invalid_expiry") from None
             if expires_at.tzinfo is None:
                 raise _InvalidDeveloperApiKeySyncPayload("invalid_expiry")
-            expires_at = expires_at.astimezone(timezone.utc)
+            expires_at = expires_at.astimezone(UTC)
         try:
             normalized_scopes = AuthRBAC.normalize_machine_scopes(scopes)
         except (TypeError, ValueError):
@@ -1486,7 +1553,7 @@ def sync_developer_api_key():
         return jsonify({"error": error.code, "message": error.message}), error.status_code
 
     requested_status = status
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     if status == "ACTIVE" and expires_at is not None and expires_at <= now:
         status = "EXPIRED"
     canonical_request = json.dumps(
@@ -1555,7 +1622,7 @@ def sync_developer_api_key():
             record = ApiKeyRecord(
                 id=key_id,
                 tenant_id=tenant_id,
-                key_hash=key_hash or hashlib.sha256(f"revoked:{key_id}".encode("utf-8")).hexdigest(),
+                key_hash=key_hash or hashlib.sha256(f"revoked:{key_id}".encode()).hexdigest(),
                 key_prefix=key_prefix,
                 role="admin",
                 scopes=normalized_scopes,
@@ -1738,7 +1805,7 @@ def _apply_developer_api_key_lifecycle(key_id: str, operation: str):
         if service_jwt_claims is not None
         else SERVICE_JWT_SUBJECT
     )
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     session = _open_session(read_only=False)
     try:
         from models import ApiKeyLifecycleIdempotencyRecord, ApiKeyRecord
@@ -1908,7 +1975,22 @@ def _inject_security_headers(response: Response) -> Response:
     response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
     if request.path == "/docs":
         response.headers["Content-Security-Policy"] = "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; connect-src 'self'"
-    if request.path.startswith(("/v1/", "/tenant/", "/tenants/", "/providers", "/metrics", "/discrepancies", "/incidents", "/public/status")):
+    if request.path.startswith((
+        "/v1/",
+        "/tenant/",
+        "/tenants/",
+        "/providers",
+        "/metrics",
+        "/discrepancies",
+        "/incidents",
+        "/public/status",
+        "/public/contact",
+    )) or request.path in {
+        "/contact",
+        "/sales/enquiries",
+        "/sales/demo-requests",
+        "/support/tickets",
+    }:
         response.headers["Cache-Control"] = "no-store"
     if _request_is_https():
         response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
@@ -2055,7 +2137,7 @@ def _authenticated_metrics():
     tenant_id = _current_tenant_id()
     session = _open_session()
     try:
-        one_minute_ago = datetime.now(timezone.utc) - timedelta(minutes=1)
+        one_minute_ago = datetime.now(UTC) - timedelta(minutes=1)
         transactions_per_minute = session.query(Transaction).filter(Transaction.created_at >= one_minute_ago).count()
         query = session.query(Discrepancy)
         if tenant_id is not None:
@@ -2068,8 +2150,8 @@ def _authenticated_metrics():
         severity_breakdown = Counter({severity or "unknown": count for severity, count in severity_rows})
         status_breakdown = Counter({status or "unknown": count for status, count in status_rows})
 
-        today = datetime.now(timezone.utc).date()
-        trend_start = datetime.combine(today - timedelta(days=6), datetime.min.time(), tzinfo=timezone.utc)
+        today = datetime.now(UTC).date()
+        trend_start = datetime.combine(today - timedelta(days=6), datetime.min.time(), tzinfo=UTC)
         trend_rows_query = session.query(
             func.date(Discrepancy.detected_at), func.count(Discrepancy.id)
         ).filter(Discrepancy.detected_at >= trend_start)
@@ -2323,7 +2405,7 @@ def operations_outbox():
             )
             .scalar()
         )
-        lag_seconds = max(0, int((datetime.now(timezone.utc) - oldest_pending).total_seconds())) if oldest_pending else 0
+        lag_seconds = max(0, int((datetime.now(UTC) - oldest_pending).total_seconds())) if oldest_pending else 0
         return jsonify({
             "tenant_id": tenant_id,
             "pending": counts.get("pending", 0),
@@ -2358,7 +2440,7 @@ def replay_dead_letter(dead_letter_id: str):
         entry.attempts = (entry.attempts or 0) + 1
         entry.replay_status = "queued"
         entry.replayed_by = actor_id
-        entry.replayed_at = datetime.now(timezone.utc)
+        entry.replayed_at = datetime.now(UTC)
         entry.replay_reason = replay_reason
         persist_audit_event(session, ActionAuditRecord(
             tenant_id=tenant_id,
@@ -2374,15 +2456,19 @@ def replay_dead_letter(dead_letter_id: str):
         ))
         session.commit()
         try:
-            from background_tasks import REDIS_URL, RQ_QUEUE_NAME, replay_dead_letter_job
             import redis
             import rq
+            from background_tasks import (
+                REDIS_URL,
+                RQ_QUEUE_NAME,
+                replay_dead_letter_job,
+            )
             queue = rq.Queue(name=RQ_QUEUE_NAME, connection=redis.from_url(REDIS_URL, socket_connect_timeout=5, socket_timeout=5))
             job = queue.enqueue(replay_dead_letter_job, entry.id, tenant_id, job_timeout=60)
             enqueue_result = {"status": "queued", "job_id": job.id}
             if enqueue_result.get("status") == "failed":
                 return jsonify({"id": entry.id, "status": entry.replay_status, "attempts": entry.attempts, "queue": enqueue_result}), 503
-        except Exception as exc:
+        except Exception:
             logger.exception("Dead-letter replay enqueue failed for id=%s", entry.id)
             failed_session = _open_session()
             try:
@@ -2402,13 +2488,13 @@ def replay_dead_letter(dead_letter_id: str):
         session.close()
 
 
-def _normalize_datetime(value: Any) -> Optional[datetime]:
+def _normalize_datetime(value: Any) -> datetime | None:
     if value is None:
         return None
     if isinstance(value, datetime):
         if value.tzinfo is None:
-            return value.replace(tzinfo=timezone.utc)
-        return value.astimezone(timezone.utc)
+            return value.replace(tzinfo=UTC)
+        return value.astimezone(UTC)
     if isinstance(value, str):
         try:
             parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -2418,17 +2504,17 @@ def _normalize_datetime(value: Any) -> Optional[datetime]:
             except (TypeError, ValueError, OverflowError):
                 return None
         if parsed.tzinfo is None:
-            return parsed.replace(tzinfo=timezone.utc)
-        return parsed.astimezone(timezone.utc)
+            return parsed.replace(tzinfo=UTC)
+        return parsed.astimezone(UTC)
     return None
 
 
-def _build_sla_context(item: Discrepancy) -> Dict[str, Any]:
+def _build_sla_context(item: Discrepancy) -> dict[str, Any]:
     detected_at = _normalize_datetime(item.detected_at)
     if not detected_at:
         return {"sla_status": "on_track", "sla_remaining_minutes": None}
 
-    elapsed = max(0, int((datetime.now(timezone.utc) - detected_at).total_seconds() // 60))
+    elapsed = max(0, int((datetime.now(UTC) - detected_at).total_seconds() // 60))
     remaining = max(SLA_WINDOW_MINUTES - elapsed, 0)
 
     if item.resolved:
@@ -2655,7 +2741,7 @@ def resolve_discrepancy(discrepancy_id: str):
         current_user = get_current_user()
         actor = getattr(current_user, "user_id", None) or getattr(current_user, "username", None) or "system"
         discrepancy.resolved = True
-        discrepancy.resolved_at = datetime.now(timezone.utc)
+        discrepancy.resolved_at = datetime.now(UTC)
         discrepancy.resolution_note = payload.get("note", discrepancy.resolution_note)
 
         persist_audit_event(session, ActionAuditRecord(
@@ -2697,11 +2783,11 @@ def bulk_resolve_discrepancies():
                 skipped_ids.append(discrepancy_id)
                 continue
             discrepancy.resolved = True
-            discrepancy.resolved_at = datetime.now(timezone.utc)
+            discrepancy.resolved_at = datetime.now(UTC)
             discrepancy.resolution_note = note
             discrepancy.timeline = discrepancy.timeline or []
             discrepancy.timeline.append({
-                "ts": datetime.now(timezone.utc).isoformat(),
+                "ts": datetime.now(UTC).isoformat(),
                 "event": "bulk_resolved",
                 "message": note,
             })
@@ -2746,7 +2832,7 @@ def save_notes(discrepancy_id: str):
             discrepancy.notes = (discrepancy.notes + f"\n- {note}") if discrepancy.notes else f"- {note}"
             discrepancy.timeline = discrepancy.timeline or []
             discrepancy.timeline.append({
-                "ts": datetime.now(timezone.utc).isoformat(),
+                "ts": datetime.now(UTC).isoformat(),
                 "event": "note_added",
                 "message": note,
             })
@@ -2777,7 +2863,7 @@ def assign_discrepancy(discrepancy_id: str):
         discrepancy.assignee = assignee
         discrepancy.timeline = discrepancy.timeline or []
         discrepancy.timeline.append({
-            "ts": datetime.now(timezone.utc).isoformat(),
+            "ts": datetime.now(UTC).isoformat(),
             "event": "assigned",
             "message": f"Assigned to {assignee}" if assignee else "Assignment cleared",
         })
@@ -2872,7 +2958,7 @@ def analytics_operator_stats():
             query = query.filter(Discrepancy.tenant_id == tenant_id)
         discrepancies = query.all()
 
-        operator_data: Dict[str, Dict[str, Any]] = {}
+        operator_data: dict[str, dict[str, Any]] = {}
         for item in discrepancies:
             assignee = item.assignee or "Unassigned"
             data = operator_data.setdefault(assignee, {
@@ -2967,7 +3053,7 @@ def export_discrepancies_csv():
             buffer,
             mimetype="text/csv",
             as_attachment=True,
-            download_name=f"pesaguard_incidents_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}.csv",
+            download_name=f"pesaguard_incidents_{datetime.now(UTC).strftime('%Y%m%d_%H%M%S')}.csv",
         )
     finally:
         session.close()
@@ -2979,7 +3065,7 @@ def analytics_incident_trends():
     tenant_id = _current_tenant_id()
     session = _open_session()
     try:
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
 
         def _scoped(q):
             return q.filter(Discrepancy.tenant_id == tenant_id) if tenant_id is not None else q
@@ -3028,7 +3114,7 @@ def auto_escalate_incidents():
     tenant_id = _current_tenant_id()
     session = _open_session()
     try:
-        threshold = datetime.now(timezone.utc) - timedelta(minutes=escalation_minutes)
+        threshold = datetime.now(UTC) - timedelta(minutes=escalation_minutes)
         query = session.query(Discrepancy).filter(
             Discrepancy.severity == "critical",
             Discrepancy.resolved.is_(False),
@@ -3044,7 +3130,7 @@ def auto_escalate_incidents():
                 incident.assignee = "On-Call Lead"
                 incident.timeline = incident.timeline or []
                 incident.timeline.append({
-                    "ts": datetime.now(timezone.utc).isoformat(),
+                    "ts": datetime.now(UTC).isoformat(),
                     "event": "auto_escalated",
                     "message": f"Auto-escalated after {escalation_minutes} minutes (critical SLA breach)",
                 })
@@ -3158,7 +3244,7 @@ def tenant_dashboard_overview():
             .all()
         )
 
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         recent_cutoff = now - timedelta(days=30)
         recent_transactions = transaction_scope.filter(Transaction.created_at >= recent_cutoff).count()
         recent_discrepancies = discrepancy_scope.filter(Discrepancy.detected_at >= recent_cutoff).count()
@@ -3200,7 +3286,7 @@ def reconciliation_report():
     tenant_id = _current_tenant_id()
     session = _open_session()
     try:
-        cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+        cutoff = datetime.now(UTC) - timedelta(days=days)
         query = session.query(Discrepancy).filter(Discrepancy.detected_at >= cutoff)
         if tenant_id is not None:
             query = query.filter(Discrepancy.tenant_id == tenant_id)
@@ -3210,8 +3296,8 @@ def reconciliation_report():
         resolved = sum(1 for item in all_items if item.resolved)
         open_count = total - resolved
 
-        by_severity: Dict[str, int] = {}
-        by_status: Dict[str, int] = {}
+        by_severity: dict[str, int] = {}
+        by_status: dict[str, int] = {}
         for item in all_items:
             by_severity[item.severity or "unknown"] = by_severity.get(item.severity or "unknown", 0) + 1
             by_status[item.status or "unknown"] = by_status.get(item.status or "unknown", 0) + 1
@@ -3224,7 +3310,7 @@ def reconciliation_report():
 
         return jsonify({
             "report_period_days": days,
-            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "generated_at": datetime.now(UTC).isoformat(),
             "summary": {
                 "total_incidents": total,
                 "resolved": resolved,
@@ -3270,7 +3356,7 @@ def bulk_assign_incidents():
             incident.assignee = assignee
             incident.timeline = incident.timeline or []
             incident.timeline.append({
-                "ts": datetime.now(timezone.utc).isoformat(),
+                "ts": datetime.now(UTC).isoformat(),
                 "event": "bulk_assigned",
                 "message": f"Bulk assigned to {assignee}: {note}",
             })

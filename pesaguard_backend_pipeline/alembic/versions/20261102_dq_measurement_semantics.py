@@ -4,7 +4,7 @@ from alembic import op
 import sqlalchemy as sa
 
 revision = "20261102_dq_measurement_semantics"
-down_revision = ("20261018_tenant_workflows", "20261007_api_key_sync_idem")
+down_revision = ("20261018_create_transaction_provenances", "20261007_api_key_sync_idem")
 branch_labels = None
 depends_on = None
 
@@ -44,7 +44,7 @@ def upgrade():
           "validity":"legacy_unverified","accuracy":"legacy_unverified",
           "timeliness":"legacy_unverified","consistency":"legacy_unverified",
           "uniqueness":"legacy_unverified"}'::json
-        WHERE dq_dimension_status = '{}'::json
+        WHERE dq_dimension_status::jsonb = '{}'::jsonb
         """
     )
 

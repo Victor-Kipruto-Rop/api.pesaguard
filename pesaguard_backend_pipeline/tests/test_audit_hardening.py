@@ -122,6 +122,58 @@ def test_dashboard_cors_allows_expected_app_origin_and_headers(audit_dashboard_c
     assert "retry-after" in exposed_headers
 
 
+def test_public_sales_and_support_preflight_allow_only_the_public_site_origin(
+    audit_dashboard_client,
+    monkeypatch,
+):
+    client, _ = audit_dashboard_client
+    monkeypatch.setenv("PESAGUARD_CORS_ALLOWED_ORIGINS", "https://app.pesaguard.co.ke")
+    for path in ("/sales/enquiries", "/sales/demo-requests", "/support/tickets"):
+        response = client.options(
+            path,
+            headers={
+                "Origin": "https://pesaguard.co.ke",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "content-type,idempotency-key",
+            },
+        )
+        assert response.status_code == 200
+        assert response.headers["Access-Control-Allow-Origin"] == "https://pesaguard.co.ke"
+
+        rejected = client.options(
+            path,
+            headers={
+                "Origin": "https://attacker.example",
+                "Access-Control-Request-Method": "POST",
+            },
+        )
+        assert rejected.status_code == 403
+        assert rejected.get_json()["error"] == "cors_origin_denied"
+
+
+def test_public_sales_and_support_posts_do_not_require_admin_auth(
+    audit_dashboard_client,
+    monkeypatch,
+):
+    client, _ = audit_dashboard_client
+    monkeypatch.setenv("PESAGUARD_CORS_ALLOWED_ORIGINS", "https://app.pesaguard.co.ke")
+    import rate_limiter
+
+    class AllowRateLimit:
+        def is_allowed(self, *_args):
+            return True, {}
+
+    monkeypatch.setattr(rate_limiter, "_redis_limiter", AllowRateLimit())
+    for path in ("/sales/enquiries", "/support/tickets"):
+        response = client.post(
+            path,
+            json={},
+            headers={"Idempotency-Key": "7ef536e1-b4e2-4619-b1fb-5cf126fb7c64"},
+        )
+        assert response.status_code == 400
+        assert response.get_json()["error"] == "validation_failed"
+
+
 def test_dashboard_rejects_unapproved_cors_origin(audit_dashboard_client, monkeypatch):
     client, _ = audit_dashboard_client
     monkeypatch.setenv("PESAGUARD_CORS_ALLOWED_ORIGINS", "https://app.pesaguard.co.ke")
@@ -199,6 +251,6 @@ def test_canonical_asgi_entrypoint_serves_auth_and_dashboard_contract(monkeypatc
     assert versioned_refresh_response.status_code in {400, 401}
     assert session_response.status_code == 401
     assert contract_response.status_code == 200
-    assert contract_response.json()["openapi"] == "3.0.3"
+    assert contract_response.json()["openapi"] == "3.1.0"
     assert docs_response.status_code == 200
-    assert b"PesaGuard Dashboard API" in docs_response.content
+    assert b"PesaGuard API" in docs_response.content

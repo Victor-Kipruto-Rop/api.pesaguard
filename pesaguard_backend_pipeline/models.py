@@ -1638,3 +1638,226 @@ class PasswordlessChallenge(Base):
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
     expires_at = Column(DateTime(timezone=True), nullable=False)
     attempts = Column(Integer, nullable=False, default=0)
+
+
+class PublicContactEnquiry(Base):
+    """Public website contact requests and their delivery state."""
+
+    __tablename__ = "public_contact_enquiries"
+    __table_args__ = (
+        UniqueConstraint("idempotency_key", name="uq_public_contact_idempotency"),
+        CheckConstraint("length(full_name) > 0", name="ck_public_contact_full_name_nonempty"),
+        CheckConstraint("length(work_email) > 0", name="ck_public_contact_email_nonempty"),
+        CheckConstraint("length(message) >= 10", name="ck_public_contact_message_min_length"),
+        CheckConstraint(
+            "enquiry_type IN ('contact', 'sales', 'support')",
+            name="ck_public_contact_enquiry_type",
+        ),
+        CheckConstraint(
+            "status IN ('new', 'open', 'assigned', 'in_progress', 'waiting_for_customer', 'resolved', 'closed')",
+            name="ck_public_contact_status",
+        ),
+        CheckConstraint(
+            "priority IN ('low', 'normal', 'high', 'urgent', 'critical')",
+            name="ck_public_contact_priority",
+        ),
+        CheckConstraint(
+            "sales_stage IS NULL OR sales_stage IN "
+            "('new_lead', 'qualified', 'demo_scheduled', 'proposal_sent', 'negotiation', 'won', 'lost')",
+            name="ck_public_contact_sales_stage",
+        ),
+        CheckConstraint("escalation_level >= 0", name="ck_public_contact_escalation_level"),
+        Index("ix_public_contact_created_at", "created_at"),
+        Index("ix_public_contact_type_created", "enquiry_type", "created_at"),
+        Index("ix_public_contact_sales_stage_created", "sales_stage", "created_at"),
+        Index("ix_public_contact_support_sla", "status", "sla_due_at"),
+    )
+
+    id = Column(String(36), primary_key=True)
+    reference_number = Column(String(32), nullable=False, unique=True)
+    idempotency_key = Column(String(36), nullable=False)
+    payload_fingerprint = Column(String(64), nullable=False)
+    idempotency_client_fingerprint = Column(String(64), nullable=True)
+    enquiry_type = Column(String(16), nullable=False, default="contact", server_default="contact")
+    source = Column(String(32), nullable=False, default="website", server_default="website")
+    sales_stage = Column(String(32), nullable=True)
+    details_json = Column(JSON, nullable=False, default=dict)
+    full_name = Column(String(150), nullable=False)
+    work_email = Column(String(254), nullable=False)
+    organization = Column(String(200), nullable=True)
+    subject = Column(String(160), nullable=False)
+    message = Column(Text, nullable=False)
+    status = Column(String(32), nullable=False, default="new", server_default="new")
+    priority = Column(String(16), nullable=False, default="normal", server_default="normal")
+    assigned_to = Column(String(128), nullable=True)
+    is_read = Column(Boolean, nullable=False, default=False, server_default="false")
+    notification_sent = Column(Boolean, nullable=False, default=False, server_default="false")
+    acknowledgement_sent = Column(Boolean, nullable=False, default=False, server_default="false")
+    first_response_at = Column(DateTime(timezone=True), nullable=True)
+    resolved_at = Column(DateTime(timezone=True), nullable=True)
+    closed_at = Column(DateTime(timezone=True), nullable=True)
+    sla_due_at = Column(DateTime(timezone=True), nullable=True)
+    escalation_level = Column(Integer, nullable=False, default=0, server_default="0")
+    next_follow_up_at = Column(DateTime(timezone=True), nullable=True)
+    demo_scheduled_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    updated_at = Column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+
+
+class PublicContactMessage(Base):
+    """Immutable customer-facing messages belonging to a public enquiry."""
+
+    __tablename__ = "public_contact_messages"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["enquiry_id"],
+            ["public_contact_enquiries.id"],
+            ondelete="CASCADE",
+            name="fk_public_contact_message_enquiry",
+        ),
+        UniqueConstraint(
+            "enquiry_id",
+            "idempotency_key",
+            name="uq_public_contact_message_idempotency",
+        ),
+        CheckConstraint(
+            "sender_type IN ('customer', 'administrator', 'system')",
+            name="ck_public_contact_message_sender_type",
+        ),
+        CheckConstraint(
+            "direction IN ('inbound', 'outbound')",
+            name="ck_public_contact_message_direction",
+        ),
+        Index(
+            "ix_public_contact_messages_enquiry_created",
+            "enquiry_id",
+            "created_at",
+        ),
+    )
+
+    id = Column(String(36), primary_key=True)
+    enquiry_id = Column(String(36), nullable=False)
+    idempotency_key = Column(String(255), nullable=False)
+    sender_type = Column(String(20), nullable=False)
+    sender_id = Column(String(128), nullable=True)
+    message = Column(Text, nullable=False)
+    direction = Column(String(16), nullable=False)
+    message_type = Column(String(32), nullable=False, default="reply", server_default="reply")
+    email_delivery_status = Column(
+        String(24),
+        nullable=False,
+        default="not_applicable",
+        server_default="not_applicable",
+    )
+    email_provider = Column(String(64), nullable=True)
+    email_message_id = Column(String(255), nullable=True)
+    in_reply_to = Column(String(255), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    updated_at = Column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+
+
+class PublicContactInternalNote(Base):
+    """Private administrator-only notes for a public enquiry."""
+
+    __tablename__ = "public_contact_internal_notes"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["enquiry_id"],
+            ["public_contact_enquiries.id"],
+            ondelete="CASCADE",
+            name="fk_public_contact_note_enquiry",
+        ),
+        Index(
+            "ix_public_contact_notes_enquiry_created",
+            "enquiry_id",
+            "created_at",
+        ),
+    )
+
+    id = Column(String(36), primary_key=True)
+    enquiry_id = Column(String(36), nullable=False)
+    administrator_id = Column(String(128), nullable=False)
+    note = Column(Text, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+
+
+class PublicContactActivity(Base):
+    """Durable administrative activity for Sales leads and Support tickets."""
+
+    __tablename__ = "public_contact_activities"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["enquiry_id"],
+            ["public_contact_enquiries.id"],
+            ondelete="CASCADE",
+            name="fk_public_contact_activity_enquiry",
+        ),
+        CheckConstraint(
+            "activity_type IN ('call', 'email', 'meeting', 'note', 'follow_up', "
+            "'demo_scheduled', 'support_escalated', 'support_resolved')",
+            name="ck_public_contact_activity_type",
+        ),
+        Index(
+            "ix_public_contact_activities_enquiry_created",
+            "enquiry_id",
+            "created_at",
+        ),
+    )
+
+    id = Column(String(36), primary_key=True)
+    enquiry_id = Column(String(36), nullable=False)
+    administrator_id = Column(String(128), nullable=False)
+    activity_type = Column(String(32), nullable=False)
+    summary = Column(String(2000), nullable=False)
+    scheduled_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+
+
+class PublicContactEmailEvent(Base):
+    """Verified provider delivery events associated with a contact conversation."""
+
+    __tablename__ = "public_contact_email_events"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["enquiry_id"],
+            ["public_contact_enquiries.id"],
+            ondelete="CASCADE",
+            name="fk_public_contact_email_event_enquiry",
+        ),
+        ForeignKeyConstraint(
+            ["message_id"],
+            ["public_contact_messages.id"],
+            ondelete="SET NULL",
+            name="fk_public_contact_email_event_message",
+        ),
+        UniqueConstraint(
+            "provider",
+            "provider_event_id",
+            name="uq_public_contact_email_event_provider_id",
+        ),
+        Index(
+            "ix_public_contact_email_events_enquiry_time",
+            "enquiry_id",
+            "event_timestamp",
+        ),
+    )
+
+    id = Column(String(36), primary_key=True)
+    enquiry_id = Column(String(36), nullable=False)
+    message_id = Column(String(36), nullable=True)
+    provider = Column(String(64), nullable=False)
+    provider_event_id = Column(String(255), nullable=False)
+    event_type = Column(String(32), nullable=False)
+    event_timestamp = Column(DateTime(timezone=True), nullable=False)
+    event_metadata = Column(JSON, nullable=False, default=dict, server_default="{}")
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
