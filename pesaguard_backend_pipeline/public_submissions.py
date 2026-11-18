@@ -22,6 +22,31 @@ logger = logging.getLogger(__name__)
 _EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _IDEMPOTENCY = re.compile(r"^[A-Za-z0-9._:-]{8,255}$")
 _SUBMISSION_TYPES = {"contact", "sales_enquiry", "demo_request", "support_ticket"}
+_CONTACT_SUBJECTS = {
+    "General enquiry", "Product information", "Technical question",
+    "M-Pesa integration", "Partnership", "Security and compliance", "Other",
+}
+_ORGANIZATION_TYPES = {
+    "SACCO", "Merchant", "Fintech", "Financial institution", "Enterprise", "Other",
+}
+_ORGANIZATION_SIZES = {
+    "1–10 employees", "11–50 employees", "51–200 employees",
+    "201–500 employees", "More than 500 employees",
+}
+_TRANSACTION_VOLUMES = {
+    "Up to 1,000 per month", "1,001–10,000 per month",
+    "10,001–100,000 per month", "More than 100,000 per month", "Not sure",
+}
+_SALES_INTERESTS = {
+    "Transaction reconciliation", "Fraud and anomaly detection", "M-Pesa integration",
+    "Data quality and reporting", "Developer API", "Product demonstration",
+    "Enterprise partnership",
+}
+_SUPPORT_CATEGORIES = {
+    "Login and account access", "M-Pesa integration", "Transaction reconciliation",
+    "Missing transactions", "Data discrepancies", "Reports", "API and webhooks",
+    "Notifications and email", "Security", "Other",
+}
 
 
 class PublicSubmission(Base):
@@ -96,6 +121,8 @@ def _normalize(submission_type: str, payload: dict[str, Any]) -> dict[str, Any]:
             "subject": _string(payload, "subject", required=True, maximum=120),
             "message": _string(payload, "message", required=True, maximum=10000),
         }
+        if normalized["subject"] not in _CONTACT_SUBJECTS:
+            raise ValueError("subject is invalid")
         if len(normalized["message"]) < 10:
             raise ValueError("message must contain at least 10 characters")
         return normalized
@@ -112,13 +139,27 @@ def _normalize(submission_type: str, payload: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("areas_of_interest must be a list of up to 12 short strings")
         if not interests:
             raise ValueError("Choose at least one area of interest")
+        if any(item.strip() not in _SALES_INTERESTS for item in interests):
+            raise ValueError("areas_of_interest contains an unsupported selection")
+        organization_type = _string(payload, "organization_type", required=True, maximum=80)
+        organization_size = _string(payload, "organization_size", maximum=80)
+        transaction_volume = _string(payload, "estimated_transaction_volume", maximum=100)
+        if organization_type not in _ORGANIZATION_TYPES:
+            raise ValueError("organization_type is invalid")
+        if organization_size and organization_size not in _ORGANIZATION_SIZES:
+            raise ValueError("organization_size is invalid")
+        if transaction_volume and transaction_volume not in _TRANSACTION_VOLUMES:
+            raise ValueError("estimated_transaction_volume is invalid")
+        branch_count = _string(payload, "branch_count", maximum=40)
+        if branch_count and (not branch_count.isdigit() or int(branch_count) > 100000):
+            raise ValueError("branch_count must be a whole number between 0 and 100000")
         return {
             **common,
             "job_title": _string(payload, "job_title", maximum=120),
-            "organization_type": _string(payload, "organization_type", required=True, maximum=80),
-            "organization_size": _string(payload, "organization_size", maximum=80),
-            "estimated_transaction_volume": _string(payload, "estimated_transaction_volume", maximum=100),
-            "branch_count": _string(payload, "branch_count", maximum=40),
+            "organization_type": organization_type,
+            "organization_size": organization_size,
+            "estimated_transaction_volume": transaction_volume,
+            "branch_count": branch_count,
             "areas_of_interest": list(dict.fromkeys(item.strip() for item in interests)),
             "additional_information": _string(payload, "additional_information", maximum=10000),
             "marketing_consent": payload.get("marketing_consent") is True,
@@ -138,6 +179,8 @@ def _normalize(submission_type: str, payload: dict[str, Any]) -> dict[str, Any]:
         }
         if normalized["priority"].lower() not in {"low", "normal", "high", "critical"}:
             raise ValueError("priority is invalid")
+        if normalized["issue_category"] not in _SUPPORT_CATEGORIES:
+            raise ValueError("issue_category is invalid")
         if len(normalized["subject"]) < 3:
             raise ValueError("subject must contain at least 3 characters")
         if len(normalized["message"]) < 10:
