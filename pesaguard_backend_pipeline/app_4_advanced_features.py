@@ -924,7 +924,22 @@ def _incident_belongs_to_tenant(session, incident_id: str, tenant_id: str) -> Op
 @app.after_request
 def _inject_security_headers(response: Response) -> Response:
     """Inject robust security and CORS headers into all API responses."""
-    response.headers["Access-Control-Allow-Origin"] = os.getenv("PESAGUARD_ALLOWED_ORIGIN", "")
+    origin = request.headers.get("Origin", "").strip()
+    configured_origins = {
+        item.strip()
+        for item in os.getenv(
+            "PESAGUARD_CORS_ALLOWED_ORIGINS",
+            "https://pesaguard.co.ke,https://app.pesaguard.co.ke,https://docs.pesaguard.co.ke,"
+            "https://developers.pesaguard.co.ke,https://status.pesaguard.co.ke",
+        ).split(",")
+        if item.strip()
+    }
+    legacy_origin = os.getenv("PESAGUARD_ALLOWED_ORIGIN", "").strip()
+    if legacy_origin:
+        configured_origins.add(legacy_origin)
+    if origin in configured_origins:
+        response.headers["Access-Control-Allow-Origin"] = origin
+        response.headers["Vary"] = "Origin"
     response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
     response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
     response.headers["X-Content-Type-Options"] = "nosniff"

@@ -67,6 +67,25 @@ def test_webauthn_production_requires_explicit_https_origin(monkeypatch):
             advanced_features._webauthn_settings()
 
 
+def test_auth_preflight_allows_production_app_origin(client, monkeypatch):
+    monkeypatch.setenv(
+        "PESAGUARD_CORS_ALLOWED_ORIGINS",
+        "https://app.pesaguard.co.ke",
+    )
+
+    response = client.options(
+        "/auth/login",
+        headers={
+            "Origin": "https://app.pesaguard.co.ke",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.headers["Access-Control-Allow-Origin"] == "https://app.pesaguard.co.ke"
+
+
 def test_webauthn_uses_configured_origin_and_rp_id(monkeypatch):
     monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "production")
     monkeypatch.setenv("PESAGUARD_WEBAUTHN_ORIGIN", "https://developers.example.com")
