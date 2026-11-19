@@ -84,6 +84,46 @@ def test_auth_preflight_allows_production_app_origin(client, monkeypatch):
 
     assert response.status_code == 200
     assert response.headers["Access-Control-Allow-Origin"] == "https://app.pesaguard.co.ke"
+    assert response.headers["Access-Control-Allow-Credentials"] == "true"
+
+
+def test_refresh_cookie_is_http_only_secure_and_shared_by_production_subdomains(monkeypatch):
+    monkeypatch.delenv("PESAGUARD_COOKIE_DOMAIN", raising=False)
+    monkeypatch.delenv("PESAGUARD_REFRESH_COOKIE_SECURE", raising=False)
+
+    with app.test_request_context("/", base_url="https://api.pesaguard.co.ke"):
+        response = app.response_class()
+        advanced_features._set_auth_refresh_cookie(response, "rotated-refresh-token")
+
+    cookie = response.headers["Set-Cookie"]
+    assert "pesaguard_refresh_token=rotated-refresh-token" in cookie
+    assert "Domain=pesaguard.co.ke" in cookie
+    assert "Path=/api/v1/auth" in cookie
+    assert "HttpOnly" in cookie
+    assert "Secure" in cookie
+    assert "SameSite=Lax" in cookie
+
+
+def test_refresh_cookie_is_host_only_and_not_secure_on_local_http(monkeypatch):
+    monkeypatch.delenv("PESAGUARD_COOKIE_DOMAIN", raising=False)
+    monkeypatch.delenv("PESAGUARD_REFRESH_COOKIE_SECURE", raising=False)
+
+    with app.test_request_context("/", base_url="http://127.0.0.1:5001"):
+        response = app.response_class()
+        advanced_features._set_auth_refresh_cookie(response, "local-refresh-token")
+
+    cookie = response.headers["Set-Cookie"]
+    assert "Domain=" not in cookie
+    assert "Secure" not in cookie
+    assert "HttpOnly" in cookie
+    assert "SameSite=Lax" in cookie
+
+
+def test_refresh_without_a_token_is_classified_as_an_expired_session(client):
+    response = client.post("/auth/refresh", json={})
+
+    assert response.status_code == 401
+    assert response.get_json()["error"]["code"] == "session_expired"
 
 
 def test_webauthn_uses_configured_origin_and_rp_id(monkeypatch):

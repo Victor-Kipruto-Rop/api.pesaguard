@@ -134,6 +134,7 @@ def test_dashboard_cors_allows_expected_app_origin_and_headers(audit_dashboard_c
 
     assert response.status_code == 200
     assert response.headers["Access-Control-Allow-Origin"] == "https://app.pesaguard.co.ke"
+    assert response.headers["Access-Control-Allow-Credentials"] == "true"
     allowed_headers = response.headers["Access-Control-Allow-Headers"].lower()
     assert "idempotency-key" in allowed_headers
     assert "x-request-id" in allowed_headers

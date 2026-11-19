@@ -921,6 +921,46 @@ def _incident_belongs_to_tenant(session, incident_id: str, tenant_id: str) -> Op
     )
 
 
+def _auth_refresh_cookie_options() -> Dict[str, Any]:
+    host = request.host.split(":", 1)[0].strip("[]").lower()
+    local_hosts = {"localhost", "127.0.0.1", "::1"}
+    configured_domain = os.getenv("PESAGUARD_COOKIE_DOMAIN")
+    default_domain = ".pesaguard.co.ke" if host == "pesaguard.co.ke" or host.endswith(".pesaguard.co.ke") else ""
+    domain = (configured_domain if configured_domain is not None else default_domain).strip() or None
+    configured_secure = os.getenv("PESAGUARD_REFRESH_COOKIE_SECURE")
+    secure = (
+        configured_secure.strip().lower() in {"1", "true", "yes", "on"}
+        if configured_secure is not None
+        else request.is_secure or (host not in local_hosts and bool(host))
+    )
+    return {
+        "domain": domain,
+        "httponly": True,
+        "secure": secure,
+        "samesite": "Lax",
+        "path": os.getenv("PESAGUARD_REFRESH_COOKIE_PATH", "/api/v1/auth").strip() or "/api/v1/auth",
+        "max_age": 30 * 24 * 60 * 60,
+    }
+
+
+def _set_auth_refresh_cookie(response: Response, token: str) -> None:
+    cookie_name = os.getenv("PESAGUARD_REFRESH_COOKIE_NAME", "pesaguard_refresh_token").strip()
+    response.set_cookie(cookie_name or "pesaguard_refresh_token", token, **_auth_refresh_cookie_options())
+
+
+def _delete_auth_refresh_cookie(response: Response) -> None:
+    cookie_name = os.getenv("PESAGUARD_REFRESH_COOKIE_NAME", "pesaguard_refresh_token").strip()
+    options = _auth_refresh_cookie_options()
+    response.delete_cookie(
+        cookie_name or "pesaguard_refresh_token",
+        domain=options["domain"],
+        path=options["path"],
+        secure=options["secure"],
+        httponly=options["httponly"],
+        samesite=options["samesite"],
+    )
+
+
 @app.after_request
 def _inject_security_headers(response: Response) -> Response:
     """Inject robust security and CORS headers into all API responses."""
@@ -939,13 +979,28 @@ def _inject_security_headers(response: Response) -> Response:
         configured_origins.add(legacy_origin)
     if origin in configured_origins:
         response.headers["Access-Control-Allow-Origin"] = origin
-        response.headers["Vary"] = "Origin"
-    response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
-    response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+        vary = {item.strip() for item in response.headers.get("Vary", "").split(",") if item.strip()}
+        vary.add("Origin")
+        response.headers["Vary"] = ", ".join(sorted(vary))
+        response.headers["Access-Control-Allow-Credentials"] = "true"
+    response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
+    response.headers["Access-Control-Allow-Headers"] = (
+        "Accept, Content-Type, Authorization, Idempotency-Key, X-Request-ID, X-Correlation-ID"
+    )
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["X-XSS-Protection"] = "1; mode=block"
     response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    request_path = request.path.rstrip("/")
+    if request_path.endswith("/auth/logout") and response.status_code < 400:
+        _delete_auth_refresh_cookie(response)
+    elif "/auth/" in request_path and response.is_json:
+        payload = response.get_json(silent=True)
+        if isinstance(payload, dict) and isinstance(payload.get("data"), dict):
+            payload = payload["data"]
+        refresh_token = payload.get("refresh_token") if isinstance(payload, dict) else None
+        if isinstance(refresh_token, str) and refresh_token.strip():
+            _set_auth_refresh_cookie(response, refresh_token.strip())
     return response
 
 
@@ -3260,11 +3315,16 @@ def login():
 def refresh_auth_tokens():
     """Rotate a single-use refresh token and return its replacement token pair."""
     payload = request.get_json(silent=True)
+    if payload is None:
+        payload = {}
     if not isinstance(payload, dict):
         return _api_error("invalid_request", "A JSON object is required.", 400)
-    token = payload.get("refresh_token")
+    token = payload.get("refresh_token") or request.cookies.get(
+        os.getenv("PESAGUARD_REFRESH_COOKIE_NAME", "pesaguard_refresh_token").strip()
+        or "pesaguard_refresh_token"
+    )
     if not isinstance(token, str) or not token.strip():
-        return _api_error("invalid_request", "refresh_token is required.", 400)
+        return _api_error("session_expired", "Your session expired. Verify your email to continue.", 401)
 
     rotated = AuthRBAC.rotate_refresh_token(
         token.strip(),
@@ -3273,7 +3333,7 @@ def refresh_auth_tokens():
         ip_address=request.remote_addr,
     )
     if rotated is None:
-        return _api_error("SESSION_EXPIRED", "Your session expired. Verify your email to continue.", 401)
+        return _api_error("session_expired", "Your session expired. Verify your email to continue.", 401)
 
     user, replacement_refresh_token = rotated
     with SessionLocal() as lookup_session:
@@ -3297,6 +3357,10 @@ def refresh_auth_tokens():
         "refresh_token": replacement_refresh_token,
         "token_type": "Bearer",
         "expires_in": AuthRBAC.ACCESS_TOKEN_TTL_MINUTES * 60,
+        "session_id": user.session_id,
+        "user_id": user.user_id,
+        "username": user.username,
+        "tenant_id": user.tenant_id,
         "email_verified": email_verified,
         "onboarding_completed": onboarding_completed,
     }), 200
