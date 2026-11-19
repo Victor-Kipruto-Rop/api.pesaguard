@@ -45,6 +45,7 @@ from export_routes import sanitize_csv_cell
 from flask import Flask, Response, g, has_request_context, jsonify, request, send_file
 from health import build_health_payload, sanitize_health_payload
 from ingestion import IngestionService
+from public_status_operations import create_public_status_operations_blueprint
 from logging_utils import (
     bind_observability_context,
     clear_observability_context,
@@ -116,6 +117,27 @@ def _env_int(name: str, default: int) -> int:
     return value
 
 app = Flask(__name__)
+
+# Same-origin communications console: access tokens remain in browser memory,
+# and the UI calls the authenticated API on this host without cross-origin setup.
+_COMMUNICATIONS_UI_DIR = Path(__file__).resolve().parents[1] / "frontend" / "communications"
+
+
+@app.get("/communications")
+@app.get("/communications/")
+def communications_console():
+    index_file = _COMMUNICATIONS_UI_DIR / "index.html"
+    if not index_file.is_file():
+        return jsonify({"error": "communications_console_unavailable"}), 404
+    return send_file(index_file, mimetype="text/html")
+
+
+@app.get("/communications/app.js")
+def communications_console_script():
+    script_file = _COMMUNICATIONS_UI_DIR / "app.js"
+    if not script_file.is_file():
+        return jsonify({"error": "communications_console_unavailable"}), 404
+    return send_file(script_file, mimetype="application/javascript")
 app.register_blueprint(tenant_org_bp)
 runtime_config = RuntimeConfig.from_env()
 PUBLIC_API_URL = runtime_config.public_api_url
@@ -133,6 +155,7 @@ LOCAL_STATUS_ORIGINS = {
     "http://127.0.0.1:4174",
     "http://127.0.0.1:4175",
 }
+STATUS_SITE_ORIGIN = "https://status.pesaguard.co.ke"
 DEFAULT_CORS_ALLOWED_HEADERS = (
     "Authorization, Content-Type, Idempotency-Key, traceparent, "
     "X-Correlation-ID, X-Request-ID"
@@ -558,6 +581,7 @@ from pesaguard_backend_pipeline.communications.operations_routes import (
 from pesaguard_backend_pipeline.communications.product_routes import (
     create_product_blueprint,
 )
+from pesaguard_backend_pipeline.communications.textbee_routes import create_textbee_blueprint
 from pesaguard_backend_pipeline.communications.routes import create_webhook_blueprint
 
 app.register_blueprint(
@@ -582,6 +606,13 @@ app.register_blueprint(
     )
 )
 app.register_blueprint(
+    create_textbee_blueprint(
+        SessionLocal,
+        require_auth_fn=require_auth,
+        current_user_fn=get_current_user,
+    )
+)
+app.register_blueprint(
     create_public_status_blueprint(SessionLocal, lambda: build_health_payload())
 )
 app.register_blueprint(create_public_contact_blueprint(SessionLocal))
@@ -594,6 +625,7 @@ app.register_blueprint(
         current_user_fn=get_current_user,
     )
 )
+app.register_blueprint(create_public_status_operations_blueprint(SessionLocal))
 
 
 def _open_session(read_only: bool | None = None):
@@ -1233,16 +1265,21 @@ def enforce_api_security():
         if not _api_auth_required():
             return jsonify({"error": "not_found", "message": "Documentation is disabled."}), 404
 
+    is_resend_webhook_request = request.path == "/webhooks/resend"
+    is_textbee_webhook_request = request.path == "/webhooks/textbee"
+    is_communications_console_request = request.path in {"/communications", "/communications/", "/communications/app.js"}
     is_webhook_request = (
         request.path in {"/webhook", "/webhook/", "/webhook/mpesa/confirmation", "/webhook/mpesa/validation"}
         or request.path.startswith("/webhook/")
+        or is_resend_webhook_request
+        or is_textbee_webhook_request
     )
     body_limit = runtime_config.webhook_body_limit if is_webhook_request else runtime_config.api_body_limit
     if not is_payload_within_limit(request, max_body_bytes=body_limit):
         return jsonify({"error": "request_too_large", "message": "Payload exceeds maximum allowed size."}), 413
 
     client_ip = get_client_ip(request)
-    if is_webhook_request and not is_allowed_source(client_ip, request):
+    if is_webhook_request and not is_resend_webhook_request and not is_textbee_webhook_request and not is_allowed_source(client_ip, request):
         record_security_event()
         logger.warning("Rejected API request from unauthorized source IP: %s", client_ip)
         return jsonify({"error": "forbidden_source", "message": "Access denied from this source."}), 403
@@ -1341,6 +1378,9 @@ def enforce_api_security():
                 "/sales/demo-requests",
                 "/support/tickets",
             }
+            or is_resend_webhook_request
+            or is_textbee_webhook_request
+            or is_communications_console_request
         )
         and not internal_key_sync
         and not internal_tenant_resolve

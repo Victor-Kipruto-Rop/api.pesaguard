@@ -439,7 +439,6 @@ def test_status_origin_remains_allowed_when_explicit_api_cors_list_omits_it(dash
             "Access-Control-Request-Headers": "content-type",
         },
     )
-
     assert preflight.status_code == 200
     assert preflight.headers["Access-Control-Allow-Origin"] == "https://status.pesaguard.co.ke"
 
@@ -478,8 +477,6 @@ def test_development_status_site_origins_are_allowed_without_widening_production
 
     monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "production")
     assert "http://localhost:4175" not in dashboard_app._cors_allowed_origins()
-
-
 def test_check_kafka_connectivity_returns_failed_when_kafka_dependency_is_missing(monkeypatch):
     monkeypatch.setitem(sys.modules, "kafka", types.ModuleType("kafka"))
     import health as health_module

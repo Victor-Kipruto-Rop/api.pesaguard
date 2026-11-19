@@ -9,9 +9,11 @@ import logging
 import os
 import hashlib
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+import requests
 from email_branding import escape_email_value, render_branded_email
 from environment import load_backend_env
 from localization_utils import format_ke_currency, format_ke_datetime, normalise_locale
@@ -29,8 +31,12 @@ logger = logging.getLogger("pesaguard.email")
 class EmailService:
     """Compatibility facade for configured transactional email delivery."""
 
-    def __init__(self):
+    def __init__(self, max_workers: int = 5):
         load_backend_env()
+        self._executor = ThreadPoolExecutor(
+            max_workers=max_workers,
+            thread_name_prefix="pesaguard_email_compat",
+        )
 
     def send_reconciliation_report(
         self,
@@ -211,8 +217,8 @@ class EmailService:
 
             return smtp_configuration_error()
         if provider == "resend":
-            if not os.getenv("RESEND_API_KEY", "").strip():
-                return "RESEND_API_KEY is required for transactional email delivery."
+            if not os.getenv("RESEND_API_KEY", "").strip() or not os.getenv("RESEND_FROM_EMAIL", "").strip():
+                return "Resend configuration missing: RESEND_API_KEY and RESEND_FROM_EMAIL are required."
             return None
         return "PESAGUARD_EMAIL_PROVIDER must be smtp or resend."
 
@@ -222,6 +228,10 @@ class EmailService:
         subject: str,
         html_content: str,
         text_content: Optional[str] = None,
+        *,
+        idempotency_key: Optional[str] = None,
+        headers: Optional[Dict[str, str]] = None,
+        tags: Optional[List[Dict[str, str]]] = None,
     ) -> tuple[bool, Optional[str]]:
         """Send a general transactional email through the configured provider."""
         if 'data-pesaguard-email-shell="1"' not in html_content:
@@ -231,7 +241,15 @@ class EmailService:
                 html_content,
                 "en",
             )
-        return self._send_email(recipient_email, subject, html_content, text_content)
+        return self._send_email(
+            recipient_email,
+            subject,
+            html_content,
+            text_content,
+            idempotency_key=idempotency_key,
+            headers=headers,
+            tags=tags,
+        )
 
     @staticmethod
     def _email_text(value: Any) -> str:
@@ -261,20 +279,37 @@ class EmailService:
         text_content: Optional[str] = None,
         *,
         template_type: str = "application_email",
+        idempotency_key: Optional[str] = None,
+        headers: Optional[Dict[str, str]] = None,
+        tags: Optional[List[Dict[str, str]]] = None,
     ) -> tuple[bool, Optional[str]]:
         """Synchronously send through the centralized provider."""
         fingerprint = hashlib.sha256(
             "\0".join((recipient_email.lower(), subject, text_content or "", html_content)).encode("utf-8")
         ).hexdigest()
+        provider = os.getenv("PESAGUARD_EMAIL_PROVIDER", "smtp").strip().lower()
+        configured_sender = (
+            os.getenv("RESEND_FROM_EMAIL", "").strip()
+            if provider == "resend"
+            else None
+        )
         result = send_transactional_email(
             to=recipient_email,
             subject=subject,
             text=text_content or "",
             markup=html_content,
             template_type=template_type,
-            idempotency_key=f"{template_type.lower().replace('_', '-')}-{fingerprint}",
+            idempotency_key=idempotency_key or f"{template_type.lower().replace('_', '-')}-{fingerprint}",
+            from_email=configured_sender,
+            reply_to=os.getenv("RESEND_REPLY_TO") if provider == "resend" else None,
+            headers=headers,
+            tags=tags,
         )
-        return result.ok, result.error_code
+        if result.ok:
+            return True, result.message_id
+        if provider == "resend":
+            return False, "Resend email submission failed"
+        return False, result.error_reason or result.error_code
 
     def _build_reconciliation_html(self, data: Dict[str, Any], locale: str) -> str:
         if locale == "sw":

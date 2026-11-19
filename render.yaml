@@ -45,6 +45,10 @@ projects:
                 sync: false
               - key: RESEND_FROM_EMAIL
                 value: "PesaGuard Status <no-reply@pesaguard.co.ke>"
+              - key: PESAGUARD_STATUS_MONITOR_INTERVAL_SECONDS
+                value: "60"
+              - key: PESAGUARD_STATUS_HEARTBEAT_TOKEN
+                generateValue: true
               - key: PESAGUARD_EVENT_STATE_PREFIX
                 value: pesaguard:event-delivery
               - key: PESAGUARD_NOTIFICATION_TOPIC
@@ -153,6 +157,8 @@ projects:
             maxShutdownDelaySeconds: 120
             envVars:
               - fromGroup: pesaguard-staging-runtime
+              - key: PESAGUARD_STATUS_OPERATIONS_TOKEN
+                generateValue: true
               - key: DATABASE_URL
                 fromDatabase:
                   name: pesaguard-staging-postgres
@@ -183,6 +189,23 @@ projects:
                 sync: false
               - key: PESAGUARD_TRUSTED_PROXY_COUNT
                 sync: false
+              - key: PESAGUARD_STATUS_DEVELOPER_API_URL
+                sync: false
+              - key: PESAGUARD_STATUS_DEVELOPER_API_BASE_URL
+                sync: false
+              - key: PESAGUARD_EMAIL_PROVIDER
+                value: resend
+              - key: RESEND_REPLY_TO
+                sync: false
+              - key: RESEND_WEBHOOK_SECRET
+                sync: false
+              - key: PESAGUARD_SMS_PROVIDER
+                sync: false
+              - key: TEXTBEE_BASE_URL
+                value: https://api.textbee.dev/api/v1
+              - key: TEXTBEE_API_KEY
+                sync: false
+              - key: TEXTBEE_WEBHOOK_SECRET
               - key: DARAJA_BASE_URL
                 value: https://sandbox.safaricom.co.ke
               - key: DARAJA_CONSUMER_KEY
@@ -207,7 +230,7 @@ projects:
             region: oregon
             plan: starter
             maxShutdownDelaySeconds: 120
-            dockerCommand: python pesaguard_backend_pipeline/reconciliation_job.py
+            dockerCommand: python scripts/run_status_monitored_worker.py --service-id reconciliation -- python pesaguard_backend_pipeline/reconciliation_job.py
             envVars:
               - fromGroup: pesaguard-staging-runtime
               - key: DATABASE_URL
@@ -248,7 +271,7 @@ projects:
             region: oregon
             plan: starter
             maxShutdownDelaySeconds: 120
-            dockerCommand: /bin/sh pesaguard_backend_pipeline/worker_entrypoint.sh
+            dockerCommand: python scripts/run_status_monitored_worker.py --service-id transaction-processing --service-id background-processing --service-id webhook-ingestion -- /bin/sh pesaguard_backend_pipeline/worker_entrypoint.sh
             envVars:
               - fromGroup: pesaguard-staging-runtime
               - key: DATABASE_URL
@@ -289,7 +312,7 @@ projects:
             region: oregon
             plan: starter
             maxShutdownDelaySeconds: 120
-            dockerCommand: python -m pesaguard_backend_pipeline.communications.worker
+            dockerCommand: python ../scripts/run_status_monitored_worker.py --service-id notification-delivery -- python -m pesaguard_backend_pipeline.communications.worker
             envVars:
               - fromGroup: pesaguard-staging-runtime
               - key: DATABASE_URL
@@ -316,6 +339,20 @@ projects:
                   type: web
                   name: pesaguard-staging-api
                   envVarKey: PESAGUARD_API_URL
+              - key: PESAGUARD_EMAIL_PROVIDER
+                value: resend
+              - key: RESEND_API_KEY
+                sync: false
+              - key: RESEND_FROM_EMAIL
+                sync: false
+              - key: RESEND_REPLY_TO
+                sync: false
+              - key: PESAGUARD_SMS_PROVIDER
+                sync: false
+              - key: TEXTBEE_BASE_URL
+                value: https://api.textbee.dev/api/v1
+              - key: TEXTBEE_API_KEY
+                sync: false
               - key: OTEL_SERVICE_NAME
                 value: pesaguard-communications-worker
 
@@ -330,7 +367,7 @@ projects:
             region: oregon
             plan: starter
             maxShutdownDelaySeconds: 120
-            dockerCommand: python pesaguard_backend_pipeline/workflow_scheduler.py
+            dockerCommand: python scripts/run_status_monitored_worker.py --service-id workflow-scheduler -- python pesaguard_backend_pipeline/workflow_scheduler.py
             envVars:
               - fromGroup: pesaguard-staging-runtime
               - key: DATABASE_URL

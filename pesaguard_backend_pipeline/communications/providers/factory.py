@@ -15,10 +15,31 @@ def build_africas_talking_provider(client: Any | None = None) -> AfricasTalkingP
     return AfricasTalkingProvider(client)
 
 
-def build_resend_email_provider():
+def build_textbee_provider(client: Any | None = None):
+    from .textbee import TextbeeProvider
+
+    return TextbeeProvider(http=client) if client is not None else TextbeeProvider()
+
+
+def build_sms_provider(client: Any | None = None, provider: str | None = None):
+    """Resolve the configured SMS provider without changing the outbox contract."""
+    selected = (
+        provider
+        or os.getenv("PESAGUARD_SMS_PROVIDER")
+        or os.getenv("SMS_PROVIDER")
+        or "africas_talking"
+    ).strip().lower()
+    if selected in {"textbee", "textbee_dev"}:
+        return build_textbee_provider(client)
+    if selected in {"africas_talking", "africastalking", "at"}:
+        return build_africas_talking_provider(client)
+    raise RuntimeError(f"unsupported SMS provider configuration: {selected!r}")
+
+
+def build_resend_email_provider(client: Any | None = None):
     from .resend import ResendEmailProvider
 
-    return ResendEmailProvider()
+    return ResendEmailProvider(http=client) if client is not None else ResendEmailProvider()
 
 
 def build_smtp_email_provider():
@@ -38,7 +59,7 @@ def build_default_provider_for_channel(
 ):
     """Build the configured provider adapter for a communication channel."""
     if channel is CommunicationChannel.SMS:
-        return build_africas_talking_provider(client)
+        return build_sms_provider(client, provider=kwargs.get("provider"))
     if channel is CommunicationChannel.PUSH:
         from .firebase_messaging import FirebaseMessagingProvider
 
@@ -48,7 +69,7 @@ def build_default_provider_for_channel(
         if provider == "smtp":
             return build_smtp_email_provider()
         if provider == "resend":
-            return build_resend_email_provider()
+            return build_resend_email_provider(client)
         raise ValueError(f"unsupported email provider: {provider}")
     if client is None:
         raise RuntimeError(f"no default provider configured for channel {channel.value!r}; provide a gateway client")

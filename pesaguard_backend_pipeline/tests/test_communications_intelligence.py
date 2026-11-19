@@ -174,10 +174,34 @@ def test_policy_engine_decides_channels_priorities_and_escalations():
     engine = NotificationPolicyEngine()
 
     small = engine.decide("transaction.completed", tenant_id="tenant-a", context={"amount": 1500})
-    assert small.channels == (CommunicationChannel.SMS,) and small.priority is CommunicationPriority.NORMAL
+    assert small.channels == ()
+    assert small.priority is CommunicationPriority.LOW
+    assert "routine_transaction_recorded_without_notification" in small.reasons
+
+    tenant_opt_in = engine.decide(
+        "transaction.completed", tenant_id="tenant-a",
+        tenant_config={"notify_routine_transactions": True},
+        context={"amount": 1500},
+    )
+    assert tenant_opt_in.channels == (CommunicationChannel.SMS,)
+    assert tenant_opt_in.priority is CommunicationPriority.NORMAL
 
     high_value = engine.decide("transaction.completed", tenant_id="tenant-a", context={"amount": 250_000})
-    assert CommunicationChannel.VOICE in high_value.channels and high_value.priority is CommunicationPriority.HIGH
+    assert CommunicationChannel.SMS in high_value.channels
+    assert CommunicationChannel.EMAIL in high_value.channels
+    assert high_value.priority is CommunicationPriority.HIGH
+    assert CommunicationChannel.VOICE not in high_value.channels
+
+    for routine_event in ("transaction.received", "transaction.pending"):
+        decision = engine.decide(routine_event, tenant_id="tenant-a", context={})
+        assert decision.channels == ()
+
+    very_high_value = engine.decide("transaction.completed", tenant_id="tenant-a", context={"amount": 500_000})
+    assert CommunicationChannel.VOICE in very_high_value.channels
+
+    mfa = engine.decide("security.mfa_required", tenant_id="tenant-a", context={})
+    assert mfa.channels == (CommunicationChannel.SMS, CommunicationChannel.EMAIL)
+    assert mfa.priority is CommunicationPriority.CRITICAL
 
     confirmed = engine.decide("fraud.confirmed", tenant_id="tenant-a", context={"risk_score": 92})
     assert confirmed.priority is CommunicationPriority.CRITICAL and confirmed.create_incident is True
@@ -429,3 +453,202 @@ def test_saved_filters_and_quotas_persist_per_tenant():
     assert db.query(CommunicationSavedFilter).filter_by(tenant_id="tenant-a").count() == 1
     assert db.query(CommunicationSavedFilter).filter_by(name="Failed SMS today").count() == 2
     assert db.query(CommunicationTenantQuota).filter_by(tenant_id="tenant-a", scope="sms_daily").one().limit_value == 10000
+
+def test_notification_event_worker_uses_policy_to_suppress_routine_sms():
+    from pesaguard_backend_pipeline.communications.worker import _enqueue_policy_sms_event
+
+    db = session()
+    provider = StubProvider("textbee")
+    routine = {
+        "event": "transaction.completed",
+        "event_id": "routine-transaction-1",
+        "tenant_id": "tenant-a",
+        "recipient": "+254700000001",
+        "tenant_config": {"notify_routine_transactions": True},
+        "context": {"amount": 1500, "message": "Routine transaction"},
+    }
+    assert _enqueue_policy_sms_event(db, routine, lambda: provider) is False
+    assert db.query(CommunicationNotification).count() == 0
+
+    ingestion = {**routine, "event": "transaction.received", "event_id": "received-event-1"}
+    assert _enqueue_policy_sms_event(db, ingestion, lambda: provider) is False
+    assert db.query(CommunicationNotification).count() == 0
+
+    high_value = {
+        **routine,
+        "event_id": "high-value-transaction-1",
+        "context": {"amount": 250_000, "message": "High-value transaction"},
+    }
+    assert _enqueue_policy_sms_event(db, high_value, lambda: provider) is True
+    notification = db.query(CommunicationNotification).one()
+    assert notification.message == "High-value transaction"
+    assert notification.priority == "high"
+    assert notification.provider == "textbee"
+    db.close()
+
+
+def test_resend_delivery_events_update_email_outbox_and_never_regress(monkeypatch):
+    from pesaguard_backend_pipeline.communications.webhooks import process_resend_delivery_event
+
+    db = session()
+    notification = CommunicationNotification(
+        id="email-notification-1",
+        tenant_id="tenant-a",
+        channel="email",
+        recipient="member@example.com",
+        message="Report ready",
+        priority="normal",
+        status="accepted",
+        idempotency_key="email-idempotency-1",
+        provider="resend",
+        provider_message_id="re_email_1",
+        metadata_json={},
+    )
+    db.add(notification)
+    db.flush()
+
+    delivered_payload = {"type": "email.delivered", "data": {"email_id": "re_email_1", "to": ["member@example.com"]}}
+    delivered = process_resend_delivery_event(
+        db, provider_event_id="svix-delivered-1", event_type="email.delivered",
+        payload=delivered_payload, raw_body=b'{"type":"email.delivered"}',
+    )
+    assert delivered["status"] == "processed"
+    assert notification.status == "delivered"
+    assert notification.delivered_at is not None
+
+    late_sent = process_resend_delivery_event(
+        db, provider_event_id="svix-sent-late", event_type="email.sent",
+        payload={"type": "email.sent", "data": {"email_id": "re_email_1"}},
+        raw_body=b'{"type":"email.sent"}',
+    )
+    assert late_sent["status"] == "processed"
+    assert notification.status == "delivered"
+
+    duplicate = process_resend_delivery_event(
+        db, provider_event_id="svix-delivered-1", event_type="email.delivered",
+        payload=delivered_payload, raw_body=b'{"type":"email.delivered"}',
+    )
+    assert duplicate["status"] == "duplicate"
+
+    complaint = process_resend_delivery_event(
+        db, provider_event_id="svix-complaint-1", event_type="email.complained",
+        payload={"type": "email.complained", "data": {"email_id": "re_email_1"}},
+        raw_body=b'{"type":"email.complained"}',
+    )
+    assert complaint["status"] == "processed"
+    assert notification.status == "complained"
+    db.close()
+
+
+def test_resend_delivery_event_for_unknown_message_is_retained_for_replay():
+    from pesaguard_backend_pipeline.communications.webhooks import process_resend_delivery_event
+
+    db = session()
+    result = process_resend_delivery_event(
+        db, provider_event_id="svix-unknown-1", event_type="email.delivered",
+        payload={"type": "email.delivered", "data": {"email_id": "re_not_yet_persisted"}},
+        raw_body=b'{"type":"email.delivered"}',
+    )
+    assert result["status"] == "pending_review"
+    stored = db.query(CommunicationWebhookEvent).filter_by(provider="resend", provider_event_id="svix-unknown-1").one()
+    assert stored.processing_status == "unprocessed"
+    db.close()
+
+
+def test_notification_worker_enqueues_policy_approved_resend_email(monkeypatch):
+    import pesaguard_backend_pipeline.communications.worker as worker
+
+    db = session()
+    provider = StubProvider("resend")
+    provider.supported_channels = frozenset({CommunicationChannel.EMAIL})
+    monkeypatch.setattr(worker, "build_resend_email_provider", lambda: provider)
+    event = {
+        "event": "transaction.completed",
+        "event_id": "high-value-email-1",
+        "tenant_id": "tenant-a",
+        "recipient_email": "finance@example.com",
+        "context": {
+            "amount": 250_000,
+            "subject": "High-value transaction",
+            "message": "A high-value transaction requires your attention.",
+        },
+    }
+    assert worker._enqueue_policy_email_event(db, event) is True
+    notification = db.query(CommunicationNotification).filter_by(channel="email").one()
+    assert notification.provider == "resend"
+    assert notification.recipient == "finance@example.com"
+    assert notification.metadata_json["subject"] == "High-value transaction"
+    assert notification.idempotency_key == "high-value-email-1:email:finance@example.com"
+    db.close()
+
+
+def test_terminal_sms_failure_queues_resend_email_fallback(monkeypatch):
+    import pesaguard_backend_pipeline.communications.worker as worker
+    from pesaguard_backend_pipeline.communications.application.notification_service import NotificationService
+
+    db = session()
+    email_provider = StubProvider("resend")
+    email_provider.supported_channels = frozenset({CommunicationChannel.EMAIL})
+    monkeypatch.setattr(worker, "build_resend_email_provider", lambda: email_provider)
+
+    sms_notification = NotificationService(db, StubProvider("africas_talking")).enqueue(NotificationRequest(
+        tenant_id="tenant-a",
+        recipient="+254700000001",
+        message="Transaction failed.",
+        channel=CommunicationChannel.SMS,
+        priority=CommunicationPriority.HIGH,
+        idempotency_key="failed-sms-with-email-fallback",
+        template_id="transaction.failure_notice",
+        variables={
+            "policy_fallback_channels": ["email"],
+            "fallback_email_recipient": "finance@example.com",
+            "fallback_email_subject": "Transaction failure",
+            "fallback_email_message": "A transaction failed and requires your review.",
+        },
+    ))
+    db.commit()
+
+    class PermanentSmsFailure(StubProvider):
+        def send(self, request):
+            raise PermanentCommunicationError("SMS recipient rejected", code="INVALID_RECIPIENT")
+
+    worker.process_outbox_once(
+        db,
+        provider_factory=lambda: PermanentSmsFailure("africas_talking"),
+        worker_id="email-fallback-test",
+        publish_events=False,
+    )
+    db.commit()
+    fallback = db.query(CommunicationNotification).filter_by(channel="email").one()
+    assert fallback.provider == "resend"
+    assert fallback.recipient == "finance@example.com"
+    assert fallback.status == "queued"
+    assert fallback.idempotency_key == f"{sms_notification.id}:fallback:email"
+    db.close()
+
+
+def test_unmatched_resend_webhook_can_be_replayed_after_notification_is_persisted():
+    from pesaguard_backend_pipeline.communications.webhooks import process_resend_delivery_event
+
+    db = session()
+    payload = {"type": "email.delivered", "data": {"email_id": "re_email_late"}}
+    result = process_resend_delivery_event(
+        db, provider_event_id="svix-late-1", event_type="email.delivered",
+        payload=payload, raw_body=b'{"type":"email.delivered"}',
+    )
+    assert result["status"] == "pending_review"
+    event = db.query(CommunicationWebhookEvent).filter_by(provider="resend", provider_event_id="svix-late-1").one()
+    notification = CommunicationNotification(
+        id="email-late-notification", tenant_id="tenant-a", channel="email",
+        recipient="member@example.com", message="Report ready", priority="normal",
+        status="accepted", idempotency_key="email-late-1", provider="resend",
+        provider_message_id="re_email_late", metadata_json={},
+    )
+    db.add(notification)
+    db.flush()
+
+    replay = replay_webhook_event(db, event.id, provider="resend")
+    assert replay["status"] == "processed"
+    assert notification.status == "delivered"
+    assert event.processing_status == "processed"
+    db.close()

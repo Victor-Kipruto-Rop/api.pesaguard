@@ -169,6 +169,8 @@ def _send(
     idempotency_key: str,
     from_email: str | None = None,
     reply_to: str | None = None,
+    headers: dict[str, str] | None = None,
+    tags: list[dict[str, str]] | None = None,
     provider_send: Callable | None = None,
 ) -> MailResult:
     sender = from_email or sender_address(purpose)
@@ -194,6 +196,8 @@ def _send(
                 "reply_to": reply_to or reply_to_address(),
                 "purpose": purpose_name,
                 "from_email": sender,
+                **({"headers": headers} if headers else {}),
+                **({"tags": tags} if tags else {}),
             },
         ))
     except CommunicationError as exc:
@@ -363,6 +367,8 @@ def send_transactional_email(
     idempotency_key: str,
     from_email: str | None = None,
     reply_to: str | None = None,
+    headers: dict[str, str] | None = None,
+    tags: list[dict[str, str]] | None = None,
 ) -> MailResult:
     return _send(
         to=to,
@@ -373,6 +379,8 @@ def send_transactional_email(
         idempotency_key=idempotency_key,
         from_email=from_email,
         reply_to=reply_to,
+        headers=headers,
+        tags=tags,
     )
 
 

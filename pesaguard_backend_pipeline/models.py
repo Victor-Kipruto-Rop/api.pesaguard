@@ -685,8 +685,113 @@ class PublicStatusSubscription(Base):
     confirmation_expires_at = Column(DateTime(timezone=True), nullable=True)
     confirmed = Column(Boolean, nullable=False, default=False, server_default="false")
     last_status_fingerprint = Column(String(64), nullable=True)
+    last_status_snapshot = Column(JSON, nullable=True)
+    last_provider_message_id = Column(String(255), nullable=True)
+    notification_preferences = Column(JSON, nullable=False, default=lambda: {"service_status": True, "incidents": True, "maintenance": True}, server_default='{"service_status": true, "incidents": true, "maintenance": true}')
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
     confirmed_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class PublicStatusEmailWebhookEvent(Base):
+    """Deduplicated Resend delivery lifecycle events; stores no email body content."""
+
+    __tablename__ = "public_status_email_webhook_events"
+    __table_args__ = (
+        Index("ix_public_status_email_webhook_email", "provider_email_id"),
+        Index("ix_public_status_email_webhook_received", "received_at"),
+    )
+
+    provider_event_id = Column(String(128), primary_key=True)
+    event_type = Column(String(64), nullable=False)
+    provider_email_id = Column(String(128), nullable=True)
+    recipient_hash = Column(String(64), nullable=True)
+    occurred_at = Column(DateTime(timezone=True), nullable=True)
+    received_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+
+
+class PublicStatusSnapshot(Base):
+    """Append-only health samples used for public uptime and incident evidence."""
+
+    __tablename__ = "public_status_snapshots"
+    __table_args__ = (
+        Index("ix_public_status_snapshots_checked_at", "checked_at"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    checked_at = Column(DateTime(timezone=True), nullable=False)
+    overall_status = Column(String(24), nullable=False)
+    services = Column(JSON, nullable=False)
+    fingerprint = Column(String(64), nullable=False)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+
+
+
+class PublicStatusIncident(Base):
+    """Public incident record with an append-only operator update timeline."""
+
+    __tablename__ = "public_status_incidents"
+    __table_args__ = (
+        Index("ix_public_status_incidents_public_status", "is_public", "status", "created_at"),
+        Index("ix_public_status_incidents_source_status", "source", "status"),
+    )
+
+    id = Column(String(32), primary_key=True)
+    title = Column(String(180), nullable=False)
+    description = Column(Text, nullable=False)
+    severity = Column(String(16), nullable=False, default="major", server_default="major")
+    status = Column(String(24), nullable=False, default="investigating", server_default="investigating")
+    services = Column(JSON, nullable=False, default=list)
+    timeline = Column(JSON, nullable=False, default=list)
+    audit_log = Column(JSON, nullable=False, default=list)
+    source = Column(String(32), nullable=False, default="operator", server_default="operator")
+    fingerprint = Column(String(64), nullable=True)
+    is_public = Column(Boolean, nullable=False, default=True, server_default="true")
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    resolved_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class PublicStatusMaintenance(Base):
+    """Publicly visible planned maintenance windows and their update timeline."""
+
+    __tablename__ = "public_status_maintenance"
+    __table_args__ = (
+        Index("ix_public_status_maintenance_public_status_start", "is_public", "status", "scheduled_start"),
+    )
+
+    id = Column(String(32), primary_key=True)
+    title = Column(String(180), nullable=False)
+    description = Column(Text, nullable=False)
+    status = Column(String(24), nullable=False, default="scheduled", server_default="scheduled")
+    services = Column(JSON, nullable=False, default=list)
+    timeline = Column(JSON, nullable=False, default=list)
+    audit_log = Column(JSON, nullable=False, default=list)
+    scheduled_start = Column(DateTime(timezone=True), nullable=False)
+    scheduled_end = Column(DateTime(timezone=True), nullable=False)
+    expected_duration = Column(String(64), nullable=True)
+    is_public = Column(Boolean, nullable=False, default=True, server_default="true")
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+
+
+class PublicStatusHeartbeat(Base):
+    """Latest authenticated heartbeat for a monitored worker/service instance."""
+
+    __tablename__ = "public_status_heartbeats"
+    __table_args__ = (
+        UniqueConstraint("service_id", "instance_id", name="uq_public_status_heartbeat_service_instance"),
+        Index("ix_public_status_heartbeat_seen", "last_seen_at"),
+    )
+
+    id = Column(String(32), primary_key=True)
+    service_id = Column(String(96), nullable=False)
+    service_name = Column(String(160), nullable=False)
+    instance_id = Column(String(96), nullable=False, default="default", server_default="default")
+    status = Column(String(24), nullable=False)
+    latency_ms = Column(Integer, nullable=True)
+    environment = Column(String(32), nullable=True)
+    last_seen_at = Column(DateTime(timezone=True), nullable=False)
+    updated_at = Column(DateTime(timezone=True), nullable=False)
 
 
 class DeadLetter(Base):

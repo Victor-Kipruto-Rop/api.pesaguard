@@ -13,6 +13,7 @@ class WorkflowSchedulerImportTests(unittest.TestCase):
         environment["PYTHONPATH"] = os.pathsep.join(
             (str(repository_root), str(pipeline_root))
         )
+        environment["DATABASE_URL"] = "sqlite://"
 
         for module_name in ("workflow_scheduler", "reconciliation_job"):
             with self.subTest(module=module_name):
