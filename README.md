@@ -104,47 +104,154 @@ A release must satisfy all of the following:
 
 Do not commit .env or production credentials. Generate secrets outside Git and provide them through the deployment environment.
 
+## Transactional email
+
+- Registration and verification email uses an awaited Resend-first mailer with authenticated SMTP backup. A Resend acceptance (message id and no error) ends delivery; only a Resend failure/unavailable configuration triggers SMTP, using the same OTP and deterministic idempotency key. Configure `RESEND_API_KEY`, verified `pesaguard.co.ke` senders, `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_FROM_NAME`, and `SMTP_FROM_EMAIL` (the authenticated Google account or an authorized alias). Use SSL or STARTTLS (`SMTP_USE_TLS`, with `SMTP_STARTTLS` retained as a compatibility alias) and set `SMTP_USE_SSL` appropriately. Configure event senders (`RESEND_FROM_OTP`, `RESEND_FROM_WELCOME`, `RESEND_FROM_SECURITY`, `RESEND_FROM_ONBOARDING`, `RESEND_FROM_ALERTS`, `RESEND_FROM_BILLING`, `RESEND_FROM_SUPPORT`, and `RESEND_REPLY_TO`). `OTP_HMAC_SECRET` is also required. Keep credentials in the deployment secret store.
+- OTP challenges store only a salted HMAC, expire after five minutes, allow five attempts, and use a persisted `last_sent_at` timestamp for the 60-second cooldown. Apply migrations with `python -m alembic upgrade head`.
+- Login alerts include trusted proxy IP and country data when `PESAGUARD_TRUSTED_PROXY_COUNT` and `PESAGUARD_TRUST_GEO_HEADERS` are correctly configured; untrusted or unavailable geo data is reported as `Unknown`.
+- Run `python3 scripts/diagnose_mail.py --diagnose` in the API runtime to report loaded mail settings and verify SMTP connectivity/authentication without printing secrets. `python3 scripts/diagnose_mail.py --send-live` explicitly sends one test verification email to `kiprutovictor39@gmail.com`; the displayed result confirms provider acceptance, not inbox arrival. The separately gated 21-event runner remains available for full delivery checks.
+
 ## Documentation
 
 Operational, security, database, testing, and recovery procedures are under docs/ and infra/README.md.
 
-## Public status service and email subscriptions
+## Public contact form
 
-The status website uses these public API routes:
+- `POST /contact` (also available at the legacy `POST /public/contact`) stores each enquiry with a unique public reference and queues a team notification plus submitter acknowledgement in the existing transactional communications outbox. The communications worker delivers queued messages through Resend; worker acceptance is not proof of final delivery.
+- Requests require a UUID `Idempotency-Key`; retries are bound to an HMAC fingerprint of the trusted visitor IP and normalized email address, and Resend idempotency keys prevent repeat deliveries. `PESAGUARD_CONTACT_IDEMPOTENCY_SECRET` may be set for a dedicated HMAC key of at least 32 bytes; otherwise the existing `JWT_SECRET_KEY` is used.
+- The endpoint allows up to five accepted submissions per rolling hour for each visitor IP and email address, with a separate distributed burst limit of 30 requests per minute. Invalid submissions and honeypot hits do not consume the hourly allowance.
+- The exact `https://pesaguard.co.ke` origin is allowed only on public enquiry submission routes, even when `PESAGUARD_CORS_ALLOWED_ORIGINS` is explicitly set. Other origins remain subject to the configured allowlist.
+- A confirmed contact response includes a stable `PG-<year>-<reference>` value. Sales and Support receive type-prefixed references. Apply all migrations through `20261122_sales_support_workflows` before deploying these routes.
+- Messages are limited to 10,000 characters and JSON request bodies to 32 KiB. Server-side validation enforces the required fields, email format, and allowed subject values.
+- Configure `PESAGUARD_CONTACT_RECIPIENT` with the contact-team inbox, `PESAGUARD_SALES_RECIPIENT` with the sales-team inbox, and `PESAGUARD_SUPPORT_RECIPIENT` with the support-team inbox. Their `CONTACT_NOTIFICATION_EMAIL`, `SALES_NOTIFICATION_EMAIL`, `SUPPORT_NOTIFICATION_EMAIL`, and `SECURITY_NOTIFICATION_EMAIL` aliases are also supported. Security-related Contact selections require a separately configured security recipient. Configure the existing `RESEND_API_KEY` and a verified `@pesaguard.co.ke` sender; team notifications link to the authenticated PesaGuard contact inbox. Never expose email credentials to the website.
+- Configure `PESAGUARD_TRUSTED_PROXY_COUNT` to match the trusted ingress chain so the visitor-IP allowance uses the real client address. Do not trust forwarded headers from untrusted proxies. The hourly and burst limits fail closed if shared Redis is unavailable, including in staging.
+- `POST /api/v1/webhooks/resend` verifies Resend/Svix signatures, rejects stale events, stores delivery events idempotently, and updates notification status. Configure `RESEND_WEBHOOK_SECRET` from a Resend webhook subscribed to delivery events.
+- Administrative routes under `/api/v1/admin/contact` require both `manage:all_tenants` and a `platform-admin` user principal.
+- The authenticated enquiry list supports `page`, `page_size`, `type`, `status`, `priority`, `assigned_to` (including `unassigned`), `unread`, `search`, `date_from`, `date_to`, `email_status`, `sort`, and `order`. Supported sort fields are `created_at`, `updated_at`, `priority`, `status`, and `reference`.
+- Resend `email.received` events are fetched using the server-side `RESEND_API_KEY`, threaded by the per-enquiry `Reply-To` alias or a matching `In-Reply-To` header, and persisted in the existing conversation tables. Customer senders must match the email address on the enquiry. Unmatched messages are quarantined in the communications webhook inbox; matched replies notify the assigned active platform administrator when configured, otherwise the relevant contact, Sales, Support, or Security recipient.
+- To enable inbound replies, configure a Resend receiving domain (including its MX records), set `PESAGUARD_CONTACT_INBOUND_DOMAIN` to that domain, and subscribe the authenticated `POST /api/v1/webhooks/resend` endpoint to both `email.received` and outbound delivery events. Reply routing is inactive until the receiving domain and webhook events are configured.
+- Run `python -m alembic upgrade head` before deploying this endpoint so the contact reference, conversation, and idempotency-fingerprint schema is present. The release workflow validates migrations but does not apply them to production.
+- Contact records currently have no automated retention/deletion rule; agree and implement an approved retention period before treating the personal-data lifecycle as complete. Support-role-specific inbox permissions are also not configured; access remains limited to platform administrators.
 
-- GET /public/status publishes API/dependency health and HTTP reachability for the public website, dashboard, docs, and status site.
-- POST /public/status/subscriptions starts a double-opt-in subscription.
-- POST /public/status/subscriptions/confirm confirms the email address.
-- POST /public/status/subscriptions/unsubscribe removes a subscription using its signed link.
-- POST /public/status/monitor sends change notifications to confirmed subscribers. The scheduled GitHub Actions workflow calls this endpoint with a bearer token.
+## Public Sales and Support intake
+
+- `POST /sales/enquiries` and `POST /sales/demo-requests` create typed Sales enquiries in the same PostgreSQL source and transactional email outbox as Contact. Demo requests are marked with source `request_demo`; a lead moves to `demo_scheduled` only when an administrator schedules a demonstration.
+- `POST /support/tickets` creates a typed Support enquiry with its category, requested priority, and safe customer-provided references. Customer-supplied tenant references are stored as text only and are never used to grant tenant access.
+- These routes require a UUID `Idempotency-Key`, use the trusted client IP and normalized email for independent five-per-hour rolling limits, and fail closed when Redis or required recipient configuration is unavailable.
+- Sales fields are persisted in the typed details column, and the Sales stage is stored separately. Authenticated administrators can schedule demos and record calls, emails, meetings, notes, and follow-ups at `/api/v1/admin/contact/enquiries/{id}/schedule-demo` and `/sales-activities`. Activities, demo dates, and follow-up dates are persisted and audited.
+- Contact and Sales use configurable first-response targets (`PESAGUARD_CONTACT_SLA_MINUTES` and `PESAGUARD_SALES_SLA_MINUTES`, each defaulting to 480 business minutes); Support defaults to 8 business hours for low/normal, 2 hours for high, and 30 minutes for critical. Business time defaults to Africa/Nairobi, Monday-Friday, 09:00-17:00. Configure `PESAGUARD_SLA_TIMEZONE`, `PESAGUARD_BUSINESS_DAYS`, `PESAGUARD_BUSINESS_START_TIME`, `PESAGUARD_BUSINESS_END_TIME`, `PESAGUARD_BUSINESS_HOLIDAYS` (comma-separated ISO dates), and `PESAGUARD_SUPPORT_SLA_{LOW,NORMAL,HIGH,CRITICAL}_MINUTES` as needed. Invalid calendar configuration blocks new submissions with a safe service-unavailable response.
+- The existing workflow scheduler checks overdue unanswered enquiries and transactionally queues one idempotent email alert to the assigned active platform administrator, falling back to the configured enquiry team. The inbox exposes per-type overdue counts; reply timing starts only after a signed Resend delivery event confirms delivery. Administrators can escalate a Support ticket at `/api/v1/admin/contact/enquiries/{id}/escalate` (priority is raised, activity audited, and a support email is queued transactionally) or resolve it at `/resolve`. Configure `PESAGUARD_WORKFLOW_SCHEDULER_INTERVAL_SECONDS` for the worker cadence; on-call escalation policy must still be configured operationally.
+- Administrative access currently remains restricted to platform administrators with `manage:all_tenants`.
+- Public website requests may originate only from the exact site origin on the public submission routes; browser requests to administrative routes remain subject to authentication and the ordinary CORS allowlist.
+- Apply all migrations with `python -m alembic upgrade head`; the release workflow does not apply migrations in production. Verify sales/support mailbox routing and Resend delivery in staging before production configuration.
+- Secure file uploads and malware scanning, and specialist Sales/Support RBAC remain unimplemented. No production deployment or live email delivery was independently verified by this intake extension.
+
+## Public status, incidents, maintenance and worker monitoring
+
+The central status API is the authoritative source for current health, persisted uptime, public incidents and planned maintenance. The static site at `https://status.pesaguard.co.ke` reads these routes directly; its local JSON files are unverified offline fallbacks only.
+
+### Public read-only routes
+
+- `GET /public/status` returns current API/dependency health, external HTTP reachability, worker heartbeat state, active public incidents and active/upcoming maintenance.
+- `GET /public/status/history` returns persisted monitoring samples, time-weighted uptime, per-period measured coverage (`periodCoverage`), service-specific daily history and observed outage intervals. Unknown periods, maintenance and gaps longer than ten minutes are excluded. Uptime percentages are withheld until at least 80% of the requested period has measured coverage; daily percentages require 50%.
+- `GET /public/status/incidents` returns the public incident timeline, including resolved incidents and public updates.
+- `GET /public/status/maintenance` returns public scheduled, in-progress, completed and cancelled maintenance windows.
+- `POST /public/status/subscriptions`, `/confirm`, and `/unsubscribe` implement double-opt-in status email subscriptions.
+- `GET/POST /public/status/subscriptions/preferences` reads and updates the three subscriber-selected categories using a signed, subscriber-specific management token.
+- `POST /webhooks/resend` verifies Resend/Svix signatures against the raw request body, rejects stale/replayed messages, records provider events and suppresses confirmed status subscriptions after a complaint, suppression or hard bounce.
+
+
+### Status email delivery and notification templates
+
+The status subscriber pipeline uses the shared `EmailService`. Set `PESAGUARD_EMAIL_PROVIDER=resend` to use Resend; SMTP remains available only when explicitly selected. Resend configuration is server-side only:
+
+- `RESEND_API_KEY`: private API key with email-send permissions.
+- `RESEND_FROM_EMAIL`: sender identity verified in Resend for `pesaguard.co.ke`.
+- `RESEND_REPLY_TO`: optional monitored support address.
+- `RESEND_WEBHOOK_SECRET`: the `whsec_...` signing secret for the webhook endpoint.
+- `PESAGUARD_EMAIL_PROVIDER=resend`.
+
+The status site never receives or stores provider credentials. Subscription is double opt-in; email addresses are normalized and hashed for lookup; only confirmed subscribers receive status updates. Each subscriber can independently enable service-state, incident and maintenance notifications. Preferences are read or changed with a signed link, and every message includes both a visible unsubscribe link and RFC 8058 one-click unsubscribe headers.
+
+The status email templates live in `pesaguard_backend_pipeline/status_email_templates.py` and use the same PesaGuard light email shell. Separate event templates cover:
+- subscription confirmation;
+- service status changes;
+- incident opened, updated and resolved;
+- maintenance scheduled, started, completed and cancelled;
+- notification preference and unsubscribe notices (available for future account lifecycle messaging).
+
+Every template contains a plain-text alternative, escaped user-controlled content, a concise preheader, and a status-page action link. Resend submissions use a stable idempotency key per subscriber and status fingerprint. Provider responses are not logged; only provider message IDs are stored.
+
+The configured webhook endpoint is `https://api.pesaguard.co.ke/webhooks/resend`. Register it in Resend with these events: `email.sent`, `email.delivered`, `email.delivery_delayed`, `email.bounced`, `email.complained`, `email.failed`, and `email.suppressed`. Copy its signing secret into `RESEND_WEBHOOK_SECRET`. The webhook checks the `svix-id`, `svix-timestamp`, and `svix-signature` headers using the raw request bytes, applies a five-minute replay window, and deduplicates event IDs. Complaints, provider suppression and hard bounces disable the affected status subscription; soft bounces are recorded without automatically suppressing it.
+
+The webhook deliberately does not treat a successful Resend API submission as proof of inbox delivery. Delivery, bounce and complaint events are the authoritative provider feedback. Monitor the Resend dashboard and application logs for delivery failures.
+
+### Authenticated operator and service routes
+
+These routes are not browser-public. Use a dedicated high-entropy token of at least 32 characters in the `Authorization: Bearer` header. Every write must also include `X-Operator-Reason` (8-1,000 characters); `X-Operator-Id` identifies the operator. Operator identity, reason, action and timestamp are stored in a private audit log and are never returned by public routes.
+
+- `GET /internal/status/incidents` and `GET /internal/status/maintenance` return operator inventories including private audit history.
+- `POST /internal/status/incidents` creates an incident.
+- `PATCH /internal/status/incidents/{id}` edits incident title, summary, severity, state, affected services and visibility.
+- `POST /internal/status/incidents/{id}/updates` appends a timestamped incident update and can transition the lifecycle.
+- `POST /internal/status/maintenance` schedules a maintenance window with timezone-aware start/end timestamps and affected service IDs.
+- `PATCH /internal/status/maintenance/{id}` reschedules or edits a maintenance window, changes its state and visibility.
+- `POST /internal/status/maintenance/{id}/updates` appends a timestamped maintenance update.
+- `POST /internal/status/heartbeat` accepts an authenticated heartbeat for an allowlisted worker service and instance.
+
+Use separate secrets:
+- `PESAGUARD_STATUS_OPERATIONS_TOKEN` for incident and maintenance operator actions.
+- `PESAGUARD_STATUS_HEARTBEAT_TOKEN` for approved service heartbeats.
+- `PESAGUARD_STATUS_MONITOR_TOKEN` for the central monitor scheduler.
+
+The monitor automatically opens or updates an incident when the measured overall service state becomes degraded/outage, and resolves the monitor-owned incident when measured services recover. Manual incidents remain operator-owned. Incident and maintenance changes are included in the status-change fingerprint, so confirmed subscribers receive email updates for those lifecycle changes as well as service-health changes. Automated monitor transitions are recorded in the private audit history with the `status-monitor` actor.
+
+### Continuous monitoring architecture
+
+The existing Render workflow-scheduler worker owns the central monitor loop. It calls `POST /public/status/monitor` every 60 seconds using `PESAGUARD_STATUS_MONITOR_TOKEN`; this avoids creating a separate billable Cron Job. The GitHub Actions monitor workflow is manual-only as an emergency trigger and does not poll on a schedule.
+
+The Render staging Blueprint wraps the existing reconciliation, RQ transaction/webhook/background, communications and workflow-scheduler workers with `scripts/run_status_monitored_worker.py`. Each wrapper sends a heartbeat every 30 seconds. A heartbeat expires after 120 seconds; missing/stale workers are never presented as operational. The worker IDs are `transaction-processing`, `reconciliation`, `notifications-email`, `workflow-scheduler`, `background-processing` and `webhooks`. Only the IDs explicitly allowlisted by the API are accepted.
+
+External HTTP probes cover:
+- `https://api.pesaguard.co.ke/health` and the API's internal dependency readiness;
+- `https://pesaguard.co.ke/`;
+- `https://app.pesaguard.co.ke/`;
+- `https://developers.pesaguard.co.ke/`;
+- `https://docs.pesaguard.co.ke/`;
+- `https://status.pesaguard.co.ke/`.
+
+The API also reports database, Redis, Kafka-compatible broker and Safaricom Daraja health. A website HTTP probe confirms reachability, not every feature inside that website. Services without a direct heartbeat or health check remain unknown.
+
+The 23-row public service catalog separates:
+- core API and infrastructure (core-api, database, redis, kafka, daraja);
+- API response availability/latency and public website surfaces (api-performance, public-website, tenant-dashboard, developer-platform, documentation, status-site);
+- authenticated process heartbeats (transaction-processing, reconciliation, notifications-email, background-processing, workflow-scheduler, webhooks);
+- business capabilities that remain unknown until dedicated probes are wired (developer-api, authentication-access, organization-onboarding, risk-fraud, reports-exports, transaction-ingestion).
+ When the exact developer backend origin is configured in `PESAGUARD_STATUS_DEVELOPER_API_BASE_URL`, the central API also reads the developer portal's public `/api/v1/status/incidents` and `/api/v1/platform/status` routes. This merges its public incident history and runtime maintenance mode into the central status pages and subscriber notifications; it never copies private operator notes. The optional `PESAGUARD_STATUS_DEVELOPER_API_URL` can override the inferred `/health/ready` probe path.
 
 ### Production prerequisites
 
-1. Before merging the backend change, configure the production runtime: SMTP_HOST, SMTP_PORT, SMTP_FROM_EMAIL, TLS (SMTP_USE_TLS or SMTP_USE_SSL), and both SMTP_USERNAME/SMTP_PASSWORD when the provider requires authentication. The mail transport requires TLS.
-2. Keep the existing production JWT_SECRET_KEY configured; it signs unsubscribe links. Do not rotate it solely for this feature.
-3. Set PESAGUARD_STATUS_MONITOR_TOKEN to a newly generated random value of at least 32 characters in the backend runtime and set the same value as the GitHub Actions repository secret. Never commit the token or expose it in logs.
-4. Set PESAGUARD_CORS_ALLOWED_ORIGINS to include https://api.pesaguard.co.ke, https://app.pesaguard.co.ke, and https://status.pesaguard.co.ke. An explicit value replaces defaults; retain every other origin required by connected clients. The tenant dashboard calls the public status endpoint from the browser, so omitting the app origin will cause browser CORS failures.
-5. Back up the database, then run migrations from the backend checkout root with production DATABASE_URL configured, before deploying the code:
-
-   ```powershell
-   python -m alembic upgrade head
-   ```
-
-   This creates public_status_subscriptions as well as any other pending schema changes. The release workflow validates migrations against CI but does not apply them to production.
-6. Confirm the protected production GitHub environment has RENDER_PRODUCTION_DEPLOY_HOOK and PRODUCTION_HEALTH_URL configured. Merge the reviewed change to main only after these prerequisites are ready; the release workflow builds and deploys on main.
-7. The .github/workflows/public-status-monitor.yml workflow runs on the default branch every five minutes and can also be manually dispatched.
+1. In Resend, verify the `pesaguard.co.ke` sending domain and publish the exact SPF/DKIM records shown for that domain. Create a server-side API key with email-send permission. On the production API service set `PESAGUARD_EMAIL_PROVIDER=resend`, `RESEND_API_KEY`, `RESEND_FROM_EMAIL` (an address under the verified domain), optional `RESEND_REPLY_TO`, and `RESEND_WEBHOOK_SECRET`. Keep the existing production `JWT_SECRET_KEY`; it signs status unsubscribe and preference links. Never place Resend credentials on Cloudflare Pages.
+2. Generate and configure three independent random secrets (each at least 32 characters): `PESAGUARD_STATUS_MONITOR_TOKEN`, `PESAGUARD_STATUS_OPERATIONS_TOKEN`, and `PESAGUARD_STATUS_HEARTBEAT_TOKEN`. Configure the monitor token on the API and workflow-scheduler worker, and the heartbeat token on the API and monitored workers. Configure the operations token on the API service and copy it into the trusted Operations CLI secret store; do not share it with worker containers. Never commit or log these values.
+3. Set `PESAGUARD_STATUS_MONITOR_INTERVAL_SECONDS=60` on the workflow-scheduler worker.
+4. The developer portal's frontend API client is configured to use `https://api.pesaguard.co.ke`; the staging Blueprint now uses that same API origin for its public `/api/v1/status/incidents` and `/api/v1/platform/status` integration. Confirm that the production reverse proxy routes those Spring Boot paths and `/health/ready` to the developer-platform backend before enabling the same value in production. Set `PESAGUARD_STATUS_DEVELOPER_API_URL` only if its readiness route differs from `/health/ready`.
+5. Set `PESAGUARD_CORS_ALLOWED_ORIGINS` to include `https://api.pesaguard.co.ke`, `https://pesaguard.co.ke`, `https://app.pesaguard.co.ke`, `https://developers.pesaguard.co.ke`, `https://docs.pesaguard.co.ke`, and `https://status.pesaguard.co.ke`. An explicit value replaces defaults, so preserve any other origins used by connected clients. The status-site origin is also allowed on `/public/status` and its subroutes when omitted from this list, but this exception does not apply to other API routes.
+6. Back up production PostgreSQL, then run `python -m alembic upgrade head` from the backend checkout before deploying. This includes public status history, incident/maintenance, worker heartbeat, subscription preferences and Resend webhook event migrations. Do not apply migrations to production until the backup and change window are approved.
+7. Update the production worker start commands to use the same monitored wrapper as staging, with their matching service IDs. Keep the API web service's own `/livez` health check.
+8. In Resend, configure the webhook URL `https://api.pesaguard.co.ke/webhooks/resend` with `email.sent`, `email.delivered`, `email.delivery_delayed`, `email.bounced`, `email.complained`, `email.failed`, and `email.suppressed`; copy its signing secret to `RESEND_WEBHOOK_SECRET` on the API service and send a test event.
+9. Configure the Cloudflare Pages project `status-pesaguard`, bind `status.pesaguard.co.ke`, and verify DNS, TLS, CORS and API route availability before the status-site cutover.
 
 ### Production smoke checks
 
-After deployment, verify:
+1. `GET https://api.pesaguard.co.ke/public/status` returns a verified payload containing the API edge, all configured website probes, dependencies and worker services. HTTP 503 can legitimately carry an outage payload.
+2. `GET /public/status/history`, `/public/status/incidents` and `/public/status/maintenance` return their documented contracts.
+3. A worker heartbeat returns HTTP 202 and becomes stale/outage after its 120-second expiry if heartbeats stop.
+4. Create a controlled incident and maintenance window through the internal routes; confirm they appear on the public status pages and are included in subscriber change emails.
+5. Confirm the workflow-scheduler worker records a sample every 60 seconds and that historical percentages remain unavailable until coverage thresholds are reached.
+6. Test status email double opt-in, category preferences, incident/maintenance notifications, RFC 8058 one-click unsubscribe and browser unsubscribe with a controlled address.
+7. Send a Resend test webhook and verify signature acceptance, duplicate-event idempotency, delivery-event recording and hard-bounce/complaint suppression. Review sanitized logs and remove test records.
 
-1. GET https://api.pesaguard.co.ke/public/status returns a valid verified payload and the expected service IDs. HTTP 503 can carry a real degraded/outage payload; inspect the payload as well as the HTTP code.
-2. A browser request from the status-site origin passes CORS preflight for the status GET and subscription POST.
-3. A controlled test address receives the opt-in email, confirms successfully, and can unsubscribe. Avoid using real subscribers for the test.
-4. A manual monitor workflow run succeeds. Its first run establishes a status baseline; it does not send a change notification.
-5. Remove the test subscription and test data and review sanitized logs.
-
-Email notifications are poll-based: a change can take up to five minutes to trigger a message, and an incident that begins and recovers between polls may not be observed. Production delivery is unverified until these checks pass against the deployed service.
+The monitor loop, public endpoints and worker instrumentation are committed source changes; production deployment, migration application, secret configuration, domain cutover and live verification remain deployment steps.
 
 ## Conflicting provider replay protection
 
@@ -175,3 +282,12 @@ The additive transaction lifecycle algorithm checks reversal/original linkage, t
 ## Advanced analytics primitives
 
 The new advanced_reconciliation_algorithms.py module provides seasonal amount assessment and distribution-shift detection. These are advisory-only helpers, not enabled in the live matching/risk decision path. See docs/algorithms/ADVANCED_RECONCILIATION_ALGORITHMS.md for scope, safety boundaries, and test commands. Production activation requires tenant-scoped history, finance-reviewed holdout evaluation, false-positive analysis, monitoring, and an approved rollout.
+
+
+### Transactional email notifications (Resend)
+
+The communications outbox uses Resend for tenant email notifications. The authenticated endpoint `POST /api/v1/communications/email` persists messages to the durable outbox; the communications worker submits them and the signed `POST /webhooks/resend` endpoint updates delivery lifecycle state. Resend acceptance is not treated as inbox delivery. Configure the API key and sender on both API and communications worker, and configure the webhook secret on the API only.
+
+Recommended sender identities are `notifications@pesaguard.co.ke` with replies directed to a monitored `support@pesaguard.co.ke` mailbox. Verify the domain and DNS records in Resend before enabling sends.
+
+See [Resend email notifications setup and operations](docs/integrations/communications/RESEND_EMAIL_NOTIFICATIONS.md).

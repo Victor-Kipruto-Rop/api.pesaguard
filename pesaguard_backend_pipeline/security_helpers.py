@@ -48,6 +48,12 @@ def get_client_ip(request: Request) -> str:
                     return str(ipaddress.ip_address(candidate))
                 except ValueError:
                     logger.warning("Ignoring invalid trusted-proxy client address")
+        real_ip = request.headers.get("X-Real-IP")
+        if real_ip:
+            try:
+                return str(ipaddress.ip_address(real_ip.strip()))
+            except ValueError:
+                logger.warning("Ignoring invalid trusted-proxy X-Real-IP address")
 
     return request.remote_addr or ""
 
@@ -75,7 +81,9 @@ def is_payload_within_limit(request: Request, max_body_bytes: int | None = None)
     if content_length is not None:
         return content_length <= max_body_bytes
 
-    body = request.get_data(cache=False, as_text=False)
+    # Cache the body so downstream webhook handlers can still verify its
+    # signature against the exact raw bytes when Content-Length is absent.
+    body = request.get_data(cache=True, as_text=False)
     return len(body or b"") <= max_body_bytes
 
 

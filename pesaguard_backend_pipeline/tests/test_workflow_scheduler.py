@@ -6,7 +6,8 @@ from sqlalchemy.orm import sessionmaker
 from action_audit import Base as AuditBase
 from models import Base, ProcessedTransaction, Transaction
 from workflow_models import TenantWorkflowRecord
-from workflow_scheduler import process_queued_reconciliation_runs, run_due_workflows
+from workflow_scheduler import process_queued_reconciliation_runs, run_due_workflows, run_public_status_monitor
+import workflow_scheduler
 
 
 def test_due_reconciliation_schedule_queues_request_without_claiming_completion(tmp_path):
@@ -257,3 +258,29 @@ def test_queued_run_processes_only_pending_transactions_for_its_tenant(tmp_path,
         assert run.status == "completed"
         assert run.payload["progress"]["transactions_attempted"] == 1
     engine.dispose()
+
+
+def test_workflow_scheduler_posts_status_monitor_with_dedicated_token(monkeypatch):
+    monkeypatch.setenv("PESAGUARD_STATUS_MONITOR_TOKEN", "monitor-token-with-at-least-32-characters")
+    monkeypatch.setenv("PESAGUARD_API_URL", "https://api.pesaguard.co.ke/")
+    calls = []
+
+    class Response:
+        status_code = 200
+        def raise_for_status(self):
+            return None
+
+    def fake_post(url, headers, timeout):
+        calls.append((url, headers, timeout))
+        return Response()
+
+    monkeypatch.setattr(workflow_scheduler.requests, "post", fake_post)
+    assert run_public_status_monitor() is True
+    assert calls[0][0] == "https://api.pesaguard.co.ke/public/status/monitor"
+    assert calls[0][1]["Authorization"] == "Bearer monitor-token-with-at-least-32-characters"
+    assert calls[0][2] == (3, 20)
+
+
+def test_workflow_scheduler_skips_status_monitor_without_token(monkeypatch):
+    monkeypatch.delenv("PESAGUARD_STATUS_MONITOR_TOKEN", raising=False)
+    assert run_public_status_monitor() is False

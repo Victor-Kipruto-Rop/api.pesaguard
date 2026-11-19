@@ -2,11 +2,7 @@ from email_service import EmailService
 
 
 def _service() -> EmailService:
-    return EmailService(
-        smtp_server="smtp.example.invalid",
-        from_email="no-reply@pesaguard.co.ke",
-        use_tls=True,
-    )
+    return EmailService()
 
 
 def test_reconciliation_email_uses_branded_responsive_layout():

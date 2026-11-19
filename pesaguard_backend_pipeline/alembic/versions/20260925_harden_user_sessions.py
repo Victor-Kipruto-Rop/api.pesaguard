@@ -5,7 +5,7 @@ import sqlalchemy as sa
 
 
 revision = "20260925_harden_user_sessions"
-down_revision = "20260925_add_password_policies"
+down_revision = "20260925_create_user_sessions"
 branch_labels = None
 depends_on = None
 

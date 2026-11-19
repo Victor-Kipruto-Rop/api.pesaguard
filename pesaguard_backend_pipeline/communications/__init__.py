@@ -18,11 +18,9 @@ from .providers.email import (
     EmailProviderHealth,
     EmailProviderRegistry,
     EmailRouter,
-    MailgunEmailProvider,
-    MockEmailProvider,
-    SendGridEmailProvider,
-    SesEmailProvider,
 )
+from .providers.resend import ResendEmailProvider
+from .providers.smtp import SMTPEmailProvider
 
 __all__ = [
     "CommunicationChannel",
@@ -41,10 +39,8 @@ __all__ = [
     "EmailProviderHealth",
     "EmailProviderRegistry",
     "EmailRouter",
-    "MailgunEmailProvider",
-    "MockEmailProvider",
-    "SendGridEmailProvider",
-    "SesEmailProvider",
+    "ResendEmailProvider",
+    "SMTPEmailProvider",
     "fraud_notification_event",
     "reconciliation_notification_event",
     "security_notification_event",

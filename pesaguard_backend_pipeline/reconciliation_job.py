@@ -34,7 +34,7 @@ except ImportError:
     KafkaProducer = None  # type: ignore[assignment]
     HAS_KAFKA = False
 
-from action_audit import ActionAuditRecord, persist_audit_event
+from pesaguard_backend_pipeline.action_audit import ActionAuditRecord, persist_audit_event
 from anomaly_rules import check_for_anomalies
 from base_connector import ConnectorRegistry
 from event_store import EventStore, ProcessResult, provider_account_id

@@ -1,16 +1,28 @@
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
+import json
+import time
 import re
 from concurrent.futures import TimeoutError as FutureTimeoutError
 
 import pytest
 from flask import Flask
 from sqlalchemy import create_engine
+from sqlalchemy.schema import CreateTable
 from sqlalchemy.orm import sessionmaker
+from datetime import datetime, timedelta, timezone
 from sqlalchemy.pool import StaticPool
 
-from models import Base, PublicStatusSubscription
+from pesaguard_backend_pipeline.communications.models import (
+    CommunicationNotification,
+    CommunicationWebhookEvent,
+)
+from models import Base, PublicStatusEmailWebhookEvent, PublicStatusHeartbeat, PublicStatusIncident, PublicStatusMaintenance, PublicStatusSnapshot, PublicStatusSubscription
 import public_status
+import public_status_operations
 
 
 @pytest.fixture()
@@ -22,7 +34,17 @@ def public_status_client(monkeypatch):
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
-    Base.metadata.create_all(engine, tables=[PublicStatusSubscription.__table__])
+    Base.metadata.create_all(engine, tables=[
+        PublicStatusSubscription.__table__,
+        PublicStatusSnapshot.__table__,
+        PublicStatusIncident.__table__,
+        PublicStatusMaintenance.__table__,
+        PublicStatusHeartbeat.__table__,
+        PublicStatusEmailWebhookEvent.__table__,
+    ])
+    with engine.begin() as connection:
+        connection.execute(CreateTable(CommunicationWebhookEvent.__table__))
+        connection.execute(CreateTable(CommunicationNotification.__table__))
     session_factory = sessionmaker(bind=engine, expire_on_commit=False)
     health = {
         "status": "ok",
@@ -34,9 +56,11 @@ def public_status_client(monkeypatch):
         },
     }
     monkeypatch.setattr(public_status, "_site_services", lambda: [
+        {"id": "api-performance", "name": "Public API endpoint", "status": "operational"},
         {"id": "public-website", "name": "Public website", "status": "operational"},
-        {"id": "dashboard-site", "name": "Dashboard", "status": "operational"},
-        {"id": "documentation-site", "name": "Documentation", "status": "operational"},
+        {"id": "tenant-dashboard", "name": "Dashboard", "status": "operational"},
+        {"id": "developer-platform", "name": "Developer platform", "status": "operational"},
+        {"id": "documentation", "name": "Documentation", "status": "operational"},
         {"id": "status-site", "name": "Status website", "status": "operational"},
     ])
     deliveries = []
@@ -51,6 +75,9 @@ def public_status_client(monkeypatch):
         lambda: health,
         email_sender=send_email,
     ))
+    app.register_blueprint(
+        public_status_operations.create_public_status_operations_blueprint(session_factory)
+    )
     with app.test_client() as client:
         yield client, health, deliveries, session_factory
     engine.dispose()
@@ -64,18 +91,33 @@ def test_public_status_lists_each_backend_check_and_deployed_site(public_status_
     payload = response.get_json()
     ids = {service["id"] for service in payload["services"]}
     assert ids == {
-        "api", "database", "kafka", "redis", "daraja",
-        "public-website", "dashboard-site", "documentation-site", "status-site",
+        "core-api", "database", "kafka", "redis", "daraja", "api-performance",
+        "public-website", "tenant-dashboard", "developer-platform", "documentation", "status-site",
+        "developer-api", "authentication-access", "organization-onboarding",
+        "risk-fraud", "reports-exports", "transaction-ingestion",
+        "transaction-processing", "reconciliation", "notifications-email",
+        "background-processing", "workflow-scheduler", "webhooks",
     }
-    assert all(service["status"] == "operational" for service in payload["services"])
+    heartbeat_ids = {
+        "transaction-processing", "reconciliation", "notifications-email",
+        "background-processing", "workflow-scheduler", "webhooks",
+    }
+    unknown_capabilities = {
+        "developer-api", "authentication-access", "organization-onboarding",
+        "risk-fraud", "reports-exports", "transaction-ingestion",
+    }
+    assert all(service["status"] == "operational" for service in payload["services"] if service["id"] not in heartbeat_ids | unknown_capabilities)
+    assert all(service["status"] == "unknown" for service in payload["services"] if service["id"] in heartbeat_ids | unknown_capabilities)
     assert payload["verified"] is True
 
 
 def test_public_status_probe_urls_use_canonical_domains():
     assert public_status.STATUS_SITE_URL == "https://status.pesaguard.co.ke/"
     probe_urls = {url for _, _, url in public_status.SITE_PROBES}
+    assert "https://api.pesaguard.co.ke/livez" in probe_urls
     assert "https://pesaguard.co.ke/" in probe_urls
     assert "https://app.pesaguard.co.ke/" in probe_urls
+    assert "https://developers.pesaguard.co.ke/" in probe_urls
     assert "https://docs.pesaguard.co.ke/" in probe_urls
     assert "https://status.pesaguard.co.ke/" in probe_urls
     assert not any("victorkipruto.com" in url for url in probe_urls)
@@ -101,7 +143,7 @@ def test_email_subscribe_confirm_monitor_change_and_unsubscribe(public_status_cl
     assert response.get_json()["message"].startswith("Check your email")
     assert len(deliveries) == 1
     assert deliveries[0]["recipient"] == "updates@example.com"
-    confirmation_token = re.search(r"\?confirm=([A-Za-z0-9_-]+)", deliveries[0]["text"]).group(1)
+    confirmation_token = re.search(r"[#?]confirm=([A-Za-z0-9_-]+)", deliveries[0]["text"]).group(1)
 
     confirmed = client.post(
         "/public/status/subscriptions/confirm",
@@ -125,7 +167,7 @@ def test_email_subscribe_confirm_monitor_change_and_unsubscribe(public_status_cl
     assert changed.status_code == 200
     assert changed.get_json()["emails_sent"] == 1
     assert len(deliveries) == 2
-    assert "Event processing: outage" in deliveries[-1]["text"]
+    assert "event processing: outage" in deliveries[-1]["text"].lower()
     assert "unsubscribe=" in deliveries[-1]["text"]
 
     unchanged = client.post("/public/status/monitor", headers=monitor_headers)
@@ -133,7 +175,7 @@ def test_email_subscribe_confirm_monitor_change_and_unsubscribe(public_status_cl
     assert unchanged.get_json()["emails_sent"] == 0
     assert len(deliveries) == 2
 
-    unsubscribe_token = re.search(r"\?unsubscribe=([A-Fa-f0-9.]+)", deliveries[-1]["text"]).group(1)
+    unsubscribe_token = re.search(r"[#?]unsubscribe=([A-Fa-f0-9.]+)", deliveries[-1]["text"]).group(1)
     removed = client.post(
         "/public/status/subscriptions/unsubscribe",
         json={"token": unsubscribe_token},
@@ -151,6 +193,82 @@ def test_subscription_rejects_invalid_addresses_and_monitor_requires_secret(publ
         "/public/status/monitor",
         headers={"Authorization": "Bearer incorrect"},
     ).status_code == 401
+
+
+
+def test_monitor_persists_snapshots_and_public_history_endpoint_is_read_only(public_status_client):
+    client, health, _, session_factory = public_status_client
+    headers = {"Authorization": "Bearer monitor-token-that-is-long-enough"}
+
+    monitored = client.post("/public/status/monitor", headers=headers)
+    assert monitored.status_code == 200
+    with session_factory() as session:
+        assert session.query(PublicStatusSnapshot).count() == 1
+
+    response = client.get("/public/status/history")
+    assert response.status_code == 200
+    payload = response.get_json()
+    assert "no-store" in response.headers.get("Cache-Control", "")
+    assert payload["verified"] is True
+    assert payload["dataSource"] == "PesaGuard API public status monitor"
+    assert payload["periods"]["24h"] is None
+    assert all(item["uptime"] is None for item in payload["history"])
+    assert isinstance(payload["services"], list)
+    assert isinstance(payload["recentDowntime"], list)
+
+
+def test_history_endpoint_calculates_percentages_only_with_sufficient_coverage(public_status_client):
+    client, health, _, session_factory = public_status_client
+    current = datetime.now(timezone.utc)
+    service_payload = public_status.build_public_status_payload(health)["services"]
+    with session_factory() as session:
+        for index in range(289):
+            checked_at = current - timedelta(hours=24) + timedelta(minutes=5 * index)
+            session.add(PublicStatusSnapshot(
+                checked_at=checked_at,
+                overall_status="operational",
+                services=service_payload,
+                fingerprint="a" * 64,
+            ))
+        session.commit()
+
+    response = client.get("/public/status/history")
+    assert response.status_code == 200
+    payload = response.get_json()
+    assert payload["verified"] is True
+    assert payload["periods"]["24h"] == "100.00%"
+    assert payload["periodCoverage"]["24h"] >= 99.9
+    assert payload["periodCoverage"]["7d"] < 20
+    assert payload["periods"]["7d"] is None
+    assert payload["services"]
+    assert payload["services"][0]["periods"]["24h"] == "100.00%"
+    assert payload["services"][0]["periodCoverage"]["24h"] >= 99.9
+    assert any("serviceId" in item for item in payload["history"])
+    assert any("serviceId" not in item for item in payload["history"])
+
+
+def test_history_does_not_bridge_monitoring_gaps(public_status_client):
+    client, health, _, session_factory = public_status_client
+    current = datetime.now(timezone.utc)
+    services = public_status.build_public_status_payload(health)["services"]
+    with session_factory() as session:
+        session.add(PublicStatusSnapshot(
+            checked_at=current - timedelta(hours=2),
+            overall_status="operational",
+            services=services,
+            fingerprint="b" * 64,
+        ))
+        session.add(PublicStatusSnapshot(
+            checked_at=current,
+            overall_status="operational",
+            services=services,
+            fingerprint="b" * 64,
+        ))
+        session.commit()
+
+    payload = client.get("/public/status/history").get_json()
+    assert payload["periods"]["24h"] is None
+    assert payload["periods"]["7d"] is None
 
 
 def test_site_probe_timeout_is_reported_as_unknown_not_raised(monkeypatch):
@@ -174,3 +292,492 @@ def test_site_probe_timeout_is_reported_as_unknown_not_raised(monkeypatch):
         "status": "unknown",
         "description": "The public HTTP reachability check timed out.",
     }]
+
+
+def test_public_incident_and_maintenance_endpoints_require_operations_token(public_status_client, monkeypatch):
+    client, _, _, session_factory = public_status_client
+    monkeypatch.setenv("PESAGUARD_STATUS_OPERATIONS_TOKEN", "status-operations-secret-that-is-long-enough")
+
+    unauthorized = client.post("/internal/status/incidents", json={})
+    assert unauthorized.status_code == 401
+
+    headers = {
+        "Authorization": "Bearer status-operations-secret-that-is-long-enough",
+        "X-Operator-Id": "test-operator",
+        "X-Operator-Reason": "Validate the status operations integration in automated tests.",
+    }
+    incident = client.post("/internal/status/incidents", headers=headers, json={
+        "title": "Daraja connectivity disruption",
+        "description": "OAuth requests are failing.",
+        "severity": "major",
+        "status": "investigating",
+        "services": ["daraja", "core-api"],
+    })
+    assert incident.status_code == 201
+    incident_id = incident.get_json()["incident"]["id"]
+
+    public_incidents = client.get("/public/status/incidents")
+    assert public_incidents.status_code == 200
+    assert public_incidents.get_json()["verified"] is True
+    assert public_incidents.get_json()["incidents"][0]["id"] == incident_id
+    assert "auditLog" not in public_incidents.get_json()["incidents"][0]
+    private_incidents = client.get("/internal/status/incidents", headers=headers)
+    assert private_incidents.status_code == 200
+    assert private_incidents.get_json()["incidents"][0]["auditLog"][0]["reason"]
+
+    update = client.post(f"/internal/status/incidents/{incident_id}/updates", headers=headers, json={
+        "status": "resolved",
+        "message": "Daraja OAuth connectivity has recovered.",
+    })
+    assert update.status_code == 200
+    assert update.get_json()["incident"]["status"] == "resolved"
+
+    maintenance = client.post("/internal/status/maintenance", headers=headers, json={
+        "title": "Database maintenance",
+        "description": "PostgreSQL maintenance window.",
+        "services": ["database", "core-api"],
+        "scheduledStart": "2026-11-08T01:00:00Z",
+        "scheduledEnd": "2026-11-08T02:00:00Z",
+        "expectedDuration": "1 hour",
+    })
+    assert maintenance.status_code == 201
+    maintenance_id = maintenance.get_json()["maintenance"]["id"]
+
+    public_maintenance = client.get("/public/status/maintenance")
+    assert public_maintenance.status_code == 200
+    assert public_maintenance.get_json()["maintenance"][0]["id"] == maintenance_id
+    assert "auditLog" not in public_maintenance.get_json()["maintenance"][0]
+    private_maintenance = client.get("/internal/status/maintenance", headers=headers)
+    assert private_maintenance.status_code == 200
+    assert private_maintenance.get_json()["maintenance"][0]["auditLog"][0]["reason"]
+
+    update = client.post(f"/internal/status/maintenance/{maintenance_id}/updates", headers=headers, json={
+        "status": "cancelled",
+        "message": "Maintenance postponed.",
+    })
+    assert update.status_code == 200
+    assert update.get_json()["maintenance"]["status"] == "cancelled"
+
+
+def test_monitor_automatically_opens_and_resolves_incident(public_status_client):
+    client, health, _, session_factory = public_status_client
+    headers = {"Authorization": "Bearer monitor-token-that-is-long-enough"}
+
+    health["status"] = "degraded"
+    health["checks"]["kafka"]["status"] = "failed"
+    response = client.post("/public/status/monitor", headers=headers)
+    assert response.status_code == 200
+    with session_factory() as session:
+        incident = session.query(PublicStatusIncident).filter_by(source="monitor").one()
+        assert incident.status == "investigating"
+        incident_id = incident.id
+
+    health["status"] = "ok"
+    health["checks"]["kafka"]["status"] = "ok"
+    response = client.post("/public/status/monitor", headers=headers)
+    assert response.status_code == 200
+    with session_factory() as session:
+        incident = session.get(PublicStatusIncident, incident_id)
+        assert incident.status == "resolved"
+        assert incident.resolved_at is not None
+
+
+
+
+def test_authenticated_worker_heartbeat_is_published_and_expires(public_status_client, monkeypatch):
+    client, _, _, session_factory = public_status_client
+    monkeypatch.setenv("PESAGUARD_STATUS_HEARTBEAT_TOKEN", "heartbeat-secret-that-is-at-least-32-characters")
+    headers = {"Authorization": "Bearer heartbeat-secret-that-is-at-least-32-characters"}
+
+    response = client.post("/internal/status/heartbeat", headers=headers, json={
+        "serviceId": "reconciliation",
+        "instanceId": "worker-01",
+        "status": "operational",
+        "latencyMs": 42,
+        "environment": "production",
+    })
+    assert response.status_code == 202
+
+    status = client.get("/public/status")
+    service = next(item for item in status.get_json()["services"] if item["id"] == "reconciliation")
+    assert service["status"] == "operational"
+    assert service["latencyMs"] == 42
+    assert service["instancesReporting"] == 1
+
+    with session_factory() as session:
+        record = session.query(PublicStatusHeartbeat).filter_by(service_id="reconciliation").one()
+        record.last_seen_at = datetime.now(timezone.utc) - timedelta(minutes=5)
+        session.commit()
+
+    status = client.get("/public/status")
+    service = next(item for item in status.get_json()["services"] if item["id"] == "reconciliation")
+    assert service["status"] == "outage"
+
+
+
+
+def test_incident_and_maintenance_changes_notify_confirmed_status_subscribers(public_status_client, monkeypatch):
+    client, _, deliveries, _ = public_status_client
+    monkeypatch.setenv("PESAGUARD_STATUS_OPERATIONS_TOKEN", "status-operations-secret-that-is-long-enough")
+    headers = {
+        "Authorization": "Bearer status-operations-secret-that-is-long-enough",
+        "X-Operator-Id": "test-operator",
+        "X-Operator-Reason": "Validate status notifications in automated tests.",
+    }
+    monitor_headers = {"Authorization": "Bearer monitor-token-that-is-long-enough"}
+
+    response = client.post("/public/status/subscriptions", json={"email": "ops@example.com"})
+    assert response.status_code == 202
+    token = re.search(r"[#?]confirm=([A-Za-z0-9_-]+)", deliveries[-1]["text"]).group(1)
+    assert client.post("/public/status/subscriptions/confirm", json={"token": token}).status_code == 200
+
+    assert client.post("/public/status/monitor", headers=monitor_headers).status_code == 200
+    baseline_email_count = len(deliveries)
+
+    incident = client.post("/internal/status/incidents", headers=headers, json={
+        "title": "Developer portal incident",
+        "description": "Developer portal requests are degraded.",
+        "severity": "major",
+        "services": ["developer-platform"],
+    })
+    assert incident.status_code == 201
+    incident_id = incident.get_json()["incident"]["id"]
+    assert client.post("/public/status/monitor", headers=monitor_headers).status_code == 200
+    assert len(deliveries) == baseline_email_count + 1
+    assert "Developer portal incident" in deliveries[-1]["text"]
+
+    resolved = client.patch(f"/internal/status/incidents/{incident_id}", headers=headers, json={
+        "status": "resolved",
+        "message": "The developer portal has recovered.",
+    })
+    assert resolved.status_code == 200
+    assert client.post("/public/status/monitor", headers=monitor_headers).status_code == 200
+    assert "resolved" in deliveries[-1]["text"]
+    assert "Developer portal incident" in deliveries[-1]["text"]
+
+    maintenance = client.post("/internal/status/maintenance", headers=headers, json={
+        "title": "API database maintenance",
+        "description": "Planned database upgrade.",
+        "services": ["database", "core-api"],
+        "scheduledStart": "2026-11-08T01:00:00Z",
+        "scheduledEnd": "2026-11-08T02:00:00Z",
+    })
+    assert maintenance.status_code == 201
+    maintenance_id = maintenance.get_json()["maintenance"]["id"]
+    assert client.post("/public/status/monitor", headers=monitor_headers).status_code == 200
+    assert "API database maintenance" in deliveries[-1]["text"]
+
+    cancelled = client.patch(f"/internal/status/maintenance/{maintenance_id}", headers=headers, json={
+        "status": "cancelled",
+        "message": "The window has been postponed.",
+    })
+    assert cancelled.status_code == 200
+    assert client.post("/public/status/monitor", headers=monitor_headers).status_code == 200
+    assert "cancelled" in deliveries[-1]["text"]
+
+
+def test_maintenance_window_auto_completes_after_scheduled_end(public_status_client, monkeypatch):
+    client, _, _, session_factory = public_status_client
+    monkeypatch.setenv("PESAGUARD_STATUS_OPERATIONS_TOKEN", "status-operations-secret-that-is-long-enough")
+    headers = {
+        "Authorization": "Bearer status-operations-secret-that-is-long-enough",
+        "X-Operator-Id": "test-operator",
+        "X-Operator-Reason": "Validate status notifications in automated tests.",
+    }
+    response = client.post("/internal/status/maintenance", headers=headers, json={
+        "title": "Past database maintenance",
+        "description": "This window is already over.",
+        "services": ["database"],
+        "scheduledStart": "2026-11-05T01:00:00Z",
+        "scheduledEnd": "2026-11-05T02:00:00Z",
+    })
+    assert response.status_code == 201
+    maintenance_id = response.get_json()["maintenance"]["id"]
+
+    response = client.get("/public/status/maintenance")
+    assert response.status_code == 200
+    item = next(value for value in response.get_json()["maintenance"] if value["id"] == maintenance_id)
+    assert item["status"] == "completed"
+    with session_factory() as session:
+        record = session.get(PublicStatusMaintenance, maintenance_id)
+        assert record.status == "completed"
+        assert record.timeline[-1]["status"] == "completed"
+
+
+
+
+def test_developer_platform_incidents_and_maintenance_merge_into_central_status(public_status_client, monkeypatch):
+    client, _, _, _ = public_status_client
+    monkeypatch.setenv("PESAGUARD_STATUS_DEVELOPER_API_BASE_URL", "https://developers.pesaguard.co.ke")
+    public_status_operations._DEVELOPER_SOURCE_CACHE.update({
+        "checked_at": 0.0, "status": "not_configured", "incidents": [], "maintenance": None,
+    })
+
+    class Response:
+        def __init__(self, payload):
+            self.payload = payload
+        def raise_for_status(self):
+            return None
+        def json(self):
+            return self.payload
+
+    def fake_get(url, **kwargs):
+        if url.endswith("/api/v1/status/incidents"):
+            return Response({"data": [{
+                "id": "dev-incident-1",
+                "title": "Developer API latency",
+                "severity": "MAJOR",
+                "status": "INVESTIGATING",
+                "affectedServices": ["API"],
+                "summary": "Developer API latency is elevated.",
+                "startedAt": "2026-11-06T10:00:00Z",
+                "resolvedAt": None,
+                "updates": [{
+                    "id": "update-1",
+                    "message": "Investigation started.",
+                    "createdAt": "2026-11-06T10:05:00Z",
+                }],
+            }]})
+        return Response({"data": {
+            "overallStatus": "MAINTENANCE",
+            "components": [
+                {"service": "API", "status": "OPERATIONAL"},
+                {"service": "DASHBOARD", "status": "UNKNOWN"},
+                {"service": "AUTHENTICATION", "status": "UNKNOWN"},
+                {"service": "WEBHOOKS", "status": "UNKNOWN"},
+            ],
+            "maintenanceMode": True,
+            "maintenanceMessage": "Developer platform database maintenance.",
+            "maintenanceStartsAt": "2026-11-06T10:00:00Z",
+            "estimatedRecoveryAt": "2026-11-06T11:00:00Z",
+        }})
+
+    monkeypatch.setattr(public_status_operations.requests, "get", fake_get)
+    status = client.get("/public/status").get_json()
+    assert status["externalSources"]["developerPlatform"] == "connected"
+    assert any(item["id"] == "developer-platform-dev-incident-1" for item in status["activeIncidents"])
+    assert any(item["id"] == "developer-platform-runtime-maintenance" for item in status["activeMaintenance"])
+
+    incidents = client.get("/public/status/incidents").get_json()
+    assert incidents["sourceStatus"] == "connected"
+    assert any(item["title"] == "Developer API latency" for item in incidents["incidents"])
+
+    maintenance = client.get("/public/status/maintenance").get_json()
+    assert maintenance["sourceStatus"] == "connected"
+    assert any(item["title"] == "Developer platform maintenance" for item in maintenance["maintenance"])
+
+
+
+
+def test_subscription_preferences_are_saved_and_retrieved(public_status_client):
+    client, _, deliveries, session_factory = public_status_client
+    response = client.post("/public/status/subscriptions", json={
+        "email": "prefs@example.com",
+        "preferences": {"service_status": False, "incidents": True, "maintenance": False},
+    })
+    assert response.status_code == 202
+    with session_factory() as session:
+        subscription = session.query(PublicStatusSubscription).one()
+        token = public_status._unsubscribe_token(subscription.id)
+        assert subscription.notification_preferences == {
+            "service_status": False, "incidents": True, "maintenance": False,
+        }
+    confirmed = re.search(r"[#?]confirm=([A-Za-z0-9_-]+)", deliveries[0]["text"]).group(1)
+    assert client.post("/public/status/subscriptions/confirm", json={"token": confirmed}).status_code == 200
+    current = client.get("/public/status/subscriptions/preferences", query_string={"token": token})
+    assert current.status_code == 200
+    assert current.get_json()["preferences"]["incidents"] is True
+    updated = client.post("/public/status/subscriptions/preferences", json={
+        "token": token,
+        "preferences": {"service_status": True, "incidents": False, "maintenance": True},
+    })
+    assert updated.status_code == 200
+    assert client.post("/public/status/subscriptions/preferences", json={
+        "token": token, "preferences": {"service_status": False, "incidents": False, "maintenance": False},
+    }).status_code == 400
+
+
+def test_resend_webhook_signature_deduplicates_and_suppresses_complaints(public_status_client, monkeypatch):
+    client, _, _, session_factory = public_status_client
+    signing_key = b"status-webhook-test-secret"
+    webhook_secret = "whsec_" + base64.b64encode(signing_key).decode("ascii")
+    monkeypatch.setenv("RESEND_WEBHOOK_SECRET", webhook_secret)
+    with session_factory() as session:
+        subscription = PublicStatusSubscription(
+            id="a" * 32, email="complaint@example.com",
+            email_hash=public_status._digest("complaint@example.com"),
+            confirmed=True, last_provider_message_id="re_test_email_123",
+        )
+        session.add(subscription)
+        session.commit()
+
+    body = json.dumps({
+        "type": "email.complained",
+        "data": {"email_id": "re_test_email_123", "to": ["complaint@example.com"]},
+    }, separators=(",", ":")).encode()
+    message_id = "msg_resend_test_1"
+    timestamp = str(int(time.time()))
+    signed = message_id.encode() + b"." + timestamp.encode() + b"." + body
+    signature = base64.b64encode(hmac.new(signing_key, signed, hashlib.sha256).digest()).decode()
+    headers = {
+        "svix-id": message_id,
+        "svix-timestamp": timestamp,
+        "svix-signature": "v1," + signature,
+        "Content-Type": "application/json",
+    }
+    response = client.post("/webhooks/resend", data=body, headers=headers)
+    assert response.status_code == 200
+    assert response.get_json()["status"] == "accepted"
+    duplicate = client.post("/webhooks/resend", data=body, headers=headers)
+    assert duplicate.status_code == 200
+    assert duplicate.get_json()["status"] == "duplicate"
+    with session_factory() as session:
+        subscription = session.get(PublicStatusSubscription, "a" * 32)
+        assert subscription.confirmed is False
+        assert session.query(PublicStatusEmailWebhookEvent).count() == 1
+
+
+def test_resend_webhook_rejects_invalid_and_stale_signatures(public_status_client, monkeypatch):
+    client, _, _, _ = public_status_client
+    signing_key = b"status-webhook-test-secret"
+    monkeypatch.setenv("RESEND_WEBHOOK_SECRET", "whsec_" + base64.b64encode(signing_key).decode("ascii"))
+    body = b'{"type":"email.delivered","data":{"email_id":"re_test"}}'
+    response = client.post("/webhooks/resend", data=body, headers={
+        "svix-id": "msg-invalid", "svix-timestamp": str(int(time.time())),
+        "svix-signature": "v1,not-a-valid-signature",
+    })
+    assert response.status_code == 400
+    stale = client.post("/webhooks/resend", data=body, headers={
+        "svix-id": "msg-stale", "svix-timestamp": str(int(time.time()) - 600),
+        "svix-signature": "v1,not-a-valid-signature",
+    })
+    assert stale.status_code == 400
+
+
+def test_resend_webhook_requires_signing_secret(public_status_client, monkeypatch):
+    client, _, _, _ = public_status_client
+    monkeypatch.delenv("RESEND_WEBHOOK_SECRET", raising=False)
+    assert client.post("/webhooks/resend", data=b"{}").status_code == 503
+
+
+
+def test_rfc8058_one_click_unsubscribe_uses_api_query_token(public_status_client):
+    client, _, _, session_factory = public_status_client
+    with session_factory() as session:
+        subscription = PublicStatusSubscription(
+            id="b" * 32, email="oneclick@example.com",
+            email_hash=public_status._digest("oneclick@example.com"), confirmed=True,
+        )
+        session.add(subscription)
+        session.commit()
+        token = public_status._unsubscribe_token(subscription.id)
+    response = client.post(
+        "/public/status/subscriptions/unsubscribe",
+        query_string={"token": token},
+        data="List-Unsubscribe=One-Click",
+        content_type="application/x-www-form-urlencoded",
+    )
+    assert response.status_code == 200
+    with session_factory() as session:
+        assert session.get(PublicStatusSubscription, "b" * 32) is None
+
+
+def test_status_email_uses_api_one_click_unsubscribe_header(monkeypatch):
+    captured = {}
+
+    class FakeMailer:
+        def __init__(self, max_workers=1):
+            pass
+        def configuration_error(self):
+            return None
+        def send_email(self, recipient, subject, html, text, **kwargs):
+            captured.update(kwargs)
+            return True, "provider-message-id"
+
+    monkeypatch.setattr(public_status, "EmailService", FakeMailer)
+    app = Flask(__name__)
+    with app.app_context():
+        success, provider_id = public_status._deliver_email(
+            "subscriber@example.com",
+            "PesaGuard status update",
+            "Update",
+            "<p>Update</p>",
+            idempotency_key="stable-key",
+            unsubscribe_url="https://status.pesaguard.co.ke/?unsubscribe=abc123.def456",
+            event_type="incident_update",
+        )
+    assert success is True
+    assert provider_id == "provider-message-id"
+    assert captured["headers"]["List-Unsubscribe"] == (
+        "<https://api.pesaguard.co.ke/public/status/subscriptions/unsubscribe?token=abc123.def456>"
+    )
+    assert captured["headers"]["List-Unsubscribe-Post"] == "List-Unsubscribe=One-Click"
+
+
+def test_status_event_detection_returns_all_changed_categories():
+    previous = {
+        "overall": "operational",
+        "services": {"api": "operational"},
+        "incidents": {},
+        "maintenance": {},
+    }
+    current = {
+        "overall": "degraded",
+        "services": {"api": "degraded"},
+        "incidents": {"incident-1": "investigating"},
+        "maintenance": {"maintenance-1": "scheduled"},
+    }
+    payload = {
+        "recentIncidents": [{"id": "incident-1", "title": "Callback delay", "status": "investigating"}],
+        "recentMaintenance": [{"id": "maintenance-1", "title": "Database maintenance", "status": "scheduled"}],
+    }
+    events = public_status._status_events(previous, current, payload)
+    assert {category for _, category, _ in events} == {"service_status", "incidents", "maintenance"}
+    assert {event for event, _, _ in events} == {
+        "service_status_change", "incident_opened", "maintenance_scheduled",
+    }
+
+
+
+def test_developer_api_probe_uses_only_a_configured_pesaguard_or_render_origin(monkeypatch):
+    monkeypatch.setenv("PESAGUARD_STATUS_DEVELOPER_API_BASE_URL", "https://developers.pesaguard.co.ke")
+    monkeypatch.delenv("PESAGUARD_STATUS_DEVELOPER_API_URL", raising=False)
+    monkeypatch.setitem(public_status._site_cache, "checked_at", 0.0)
+    monkeypatch.setitem(public_status._site_cache, "services", [])
+    observed = []
+
+    def fake_probe(service_id, name, url):
+        observed.append((service_id, url))
+        return {"id": service_id, "name": name, "status": "operational"}
+
+    monkeypatch.setattr(public_status, "_probe_site", fake_probe)
+    services = public_status._site_services()
+    assert any(item["id"] == "developer-api" for item in services)
+    assert ("developer-api", "https://developers.pesaguard.co.ke/health/ready") in observed
+
+
+
+
+def test_status_event_detection_notifies_new_timeline_updates_without_state_change():
+    previous = {
+        "overall": "operational", "services": {"api": "operational"},
+        "incidents": {"incident-1": "investigating"},
+        "incident_updates": {"incident-1": "2026-11-06T10:00:00Z"},
+        "maintenance": {"maintenance-1": "scheduled"},
+        "maintenance_updates": {"maintenance-1": "2026-11-06T10:00:00Z"},
+    }
+    current = {
+        "overall": "operational", "services": {"api": "operational"},
+        "incidents": {"incident-1": "investigating"},
+        "incident_updates": {"incident-1": "2026-11-06T10:05:00Z"},
+        "maintenance": {"maintenance-1": "scheduled"},
+        "maintenance_updates": {"maintenance-1": "2026-11-06T10:06:00Z"},
+    }
+    payload = {
+        "recentIncidents": [{"id": "incident-1", "status": "investigating", "updated": "2026-11-06T10:05:00Z"}],
+        "recentMaintenance": [{"id": "maintenance-1", "status": "scheduled", "updated": "2026-11-06T10:06:00Z"}],
+    }
+    events = public_status._status_events(previous, current, payload)
+    assert {(event, category) for event, category, _ in events} == {
+        ("incident_update", "incidents"), ("maintenance_update", "maintenance"),
+    }

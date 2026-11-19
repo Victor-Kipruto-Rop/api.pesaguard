@@ -21,6 +21,7 @@ _TRANSITIONS: dict[NotificationStatus, frozenset[NotificationStatus]] = {
     }),
     NotificationStatus.ACCEPTED: frozenset({
         NotificationStatus.SUBMITTED,
+        NotificationStatus.SENT,
         NotificationStatus.DELIVERED,
         NotificationStatus.OPENED,
         NotificationStatus.CLICKED,
@@ -30,6 +31,7 @@ _TRANSITIONS: dict[NotificationStatus, frozenset[NotificationStatus]] = {
         NotificationStatus.EXPIRED,
     }),
     NotificationStatus.SUBMITTED: frozenset({
+        NotificationStatus.SENT,
         NotificationStatus.DELIVERED,
         NotificationStatus.OPENED,
         NotificationStatus.CLICKED,

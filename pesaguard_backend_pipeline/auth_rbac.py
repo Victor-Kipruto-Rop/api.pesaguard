@@ -405,6 +405,8 @@ class User:
         session_id: Optional[str] = None,
         principal_type: str = "user",
         api_key_ip_allowlist: Optional[List[str]] = None,
+        email_verified: Optional[bool] = None,
+        onboarding_completed: Optional[bool] = None,
     ):
         self.user_id = user_id
         self.username = username
@@ -415,6 +417,8 @@ class User:
         self.session_id = session_id
         self.principal_type = principal_type
         self.api_key_ip_allowlist = api_key_ip_allowlist or []
+        self.email_verified = email_verified
+        self.onboarding_completed = onboarding_completed
 
 
 class IdentityAccessService:
@@ -858,6 +862,8 @@ class AuthRBAC:
         roles: List[str],
         session_id: Optional[str] = None,
         organization_id: Optional[str] = None,
+        email_verified: Optional[bool] = None,
+        onboarding_completed: Optional[bool] = None,
     ) -> str:
         """Generate a short-lived access JWT with explicit security claims and minimal payload data."""
         if runtime_environment() in {"production", "staging"} and not (
@@ -888,6 +894,10 @@ class AuthRBAC:
         }
         if organization_id:
             payload["organization_id"] = str(organization_id)
+        if email_verified is not None:
+            payload["email_verified"] = bool(email_verified)
+        if onboarding_completed is not None:
+            payload["onboarding_completed"] = bool(onboarding_completed)
         if session_id:
             payload["session_id"] = str(session_id)
         if username:
@@ -910,6 +920,8 @@ class AuthRBAC:
         device_id: Optional[str] = None,
         user_agent: Optional[str] = None,
         ip_address: Optional[str] = None,
+        email_verified: Optional[bool] = None,
+        onboarding_completed: Optional[bool] = None,
     ) -> str:
         """Generate and persist a refresh token in a revocable token family."""
         if not _valid_tenant_id(tenant_id):
@@ -936,6 +948,10 @@ class AuthRBAC:
             "iat": now,
             "exp": expires_at,
         }
+        if email_verified is not None:
+            payload["email_verified"] = bool(email_verified)
+        if onboarding_completed is not None:
+            payload["onboarding_completed"] = bool(onboarding_completed)
         if session_id:
             payload["session_id"] = str(session_id)
         if device_id:
@@ -1069,6 +1085,8 @@ class AuthRBAC:
             permissions=trusted_permissions,
             organization_id=payload.get("organization_id"),
             session_id=payload.get("session_id"),
+            email_verified=payload.get("email_verified"),
+            onboarding_completed=payload.get("onboarding_completed"),
         )
         principal.permissions = sorted(
             set(principal.permissions).union(cls._assigned_role_permissions(principal))
@@ -1252,6 +1270,8 @@ class AuthRBAC:
             device_id=device_id or record.device_id,
             user_agent=user_agent or record.user_agent,
             ip_address=ip_address or record.ip_address,
+            email_verified=payload.get("email_verified"),
+            onboarding_completed=payload.get("onboarding_completed"),
         )
         return user, replacement
 
@@ -1700,6 +1720,21 @@ class AuthRBAC:
 
 def require_auth(required_permission: Optional[str] = None):
     """Route decorator enforcing JWT bearer token authentication and permission checks."""
+    def is_allowed_before_onboarding(path: str) -> bool:
+        normalized_path = path.rstrip("/")
+        allowed_prefixes = (
+            "/auth/onboarding",
+            "/api/v1/auth/onboarding",
+            "/auth/mfa",
+            "/api/v1/auth/mfa",
+            "/auth/webauthn",
+            "/api/v1/auth/webauthn",
+        )
+        return any(
+            normalized_path == prefix or normalized_path.startswith(prefix + "/")
+            for prefix in allowed_prefixes
+        )
+
     def decorator(f):
         @wraps(f)
         def decorated_function(*args, **kwargs):
@@ -1721,7 +1756,13 @@ def require_auth(required_permission: Optional[str] = None):
                 if not authentication_required:
                     return f(*args, **kwargs)
                 _record_security_event()
-                return jsonify({"error": "missing_auth_header", "message": "Authorization header is required."}), 401
+                return jsonify({
+                    "error": "SESSION_EXPIRED",
+                    "code": "SESSION_EXPIRED",
+                    "message": "Your session expired or is missing. Verify your email to continue.",
+                    "next": "/verify-email",
+                    "stepUpRequired": True,
+                }), 401
 
             else:
                 user = getattr(g, "user", None)
@@ -1729,7 +1770,13 @@ def require_auth(required_permission: Optional[str] = None):
                     token = parse_bearer_token(auth_header)
                     if token is None:
                         _record_security_event()
-                        return jsonify({"error": "invalid_auth_header", "message": "Malformed Authorization header format."}), 401
+                        return jsonify({
+                            "error": "SESSION_EXPIRED",
+                            "code": "SESSION_EXPIRED",
+                            "message": "Your session expired or is invalid. Verify your email to continue.",
+                            "next": "/verify-email",
+                            "stepUpRequired": True,
+                        }), 401
                     try:
                         user = AuthRBAC.verify_token(token)
                     except AuthenticationUnavailable:
@@ -1740,7 +1787,33 @@ def require_auth(required_permission: Optional[str] = None):
                         }), 503
             if not user:
                 _record_security_event()
-                return jsonify({"error": "invalid_token", "message": "Token is invalid, expired, or revoked."}), 401
+                return jsonify({"error": "SESSION_EXPIRED", "message": "Authentication is required again to continue."}), 401
+
+            if (
+                getattr(user, "principal_type", "user") == "user"
+                and getattr(user, "email_verified", None) is False
+            ):
+                _record_security_event()
+                return jsonify({
+                    "error": "email_verification_required",
+                    "code": "EMAIL_VERIFICATION_REQUIRED",
+                    "message": "Verify your email address before continuing.",
+                    "next": "/verify-email",
+                    "stepUpRequired": True,
+                }), 403
+
+            if (
+                getattr(user, "principal_type", "user") == "user"
+                and getattr(user, "onboarding_completed", None) is False
+                and not is_allowed_before_onboarding(request.path)
+            ):
+                _record_security_event()
+                return jsonify({
+                    "error": "ONBOARDING_REQUIRED",
+                    "code": "ONBOARDING_REQUIRED",
+                    "message": "Complete onboarding before accessing this resource.",
+                    "next": "/onboarding",
+                }), 403
 
             if getattr(user, "principal_type", "") == "developer_api_key" and user.api_key_ip_allowlist:
                 try:

@@ -1,18 +1,33 @@
 name: Communications Pipeline
 
 on:
+  workflow_dispatch:
   push:
     branches: [ main, staging ]
     paths:
+      - '.github/workflows/communications.yml'
       - 'pesaguard_backend_pipeline/communications/**'
+      - 'scripts/setup_textbee_webhook.py'
+      - 'docs/integrations/communications/TEXTBEE_TWO_WAY_SMS.md'
+      - 'docs/integrations/communications/RESEND_EMAIL_NOTIFICATIONS.md'
+      - 'pesaguard_backend_pipeline/public_status.py'
+      - 'render.yaml'
+      - '.env.example'
+      - '.env.staging.example'
+      - 'pesaguard_backend_pipeline/tests/test_resend_provider.py'
       - 'pesaguard_backend_pipeline/tests/test_communications*.py'
       - 'pesaguard_backend_pipeline/alembic/versions/20260908_add_communication*.py'
+      - 'pesaguard_backend_pipeline/alembic/versions/20261113_textbee_two_way_sms.py'
   pull_request:
     branches: [ main, staging ]
     paths:
+      - '.github/workflows/communications.yml'
       - 'pesaguard_backend_pipeline/communications/**'
+      - 'scripts/setup_textbee_webhook.py'
+      - 'docs/integrations/communications/TEXTBEE_TWO_WAY_SMS.md'
       - 'pesaguard_backend_pipeline/tests/test_communications*.py'
       - 'pesaguard_backend_pipeline/alembic/versions/20260908_add_communication*.py'
+      - 'pesaguard_backend_pipeline/alembic/versions/20261113_textbee_two_way_sms.py'
 
 jobs:
   communications-gates:
@@ -68,7 +83,8 @@ jobs:
       - name: Lint check (compile)
         run: |
           python -m compileall -q pesaguard_backend_pipeline/communications/
-          python -m compileall -q pesaguard_backend_pipeline/test_communications*.py
+          python -m compileall -q pesaguard_backend_pipeline/tests/test_communications*.py
+          python -m compileall -q pesaguard_backend_pipeline/tests/test_resend_provider.py
 
       - name: Migration validation
         env:
@@ -83,16 +99,19 @@ jobs:
           PESAGUARD_COMMUNICATION_RETRY_BASE_SECONDS: 1
           PESAGUARD_COMMUNICATION_RETRY_JITTER: 0
         run: |
-          pytest pesaguard_backend_pipeline/test_communications.py -v --tb=short
-          pytest pesaguard_backend_pipeline/test_communications_product.py -v --tb=short
-          pytest pesaguard_backend_pipeline/test_communications_resilience.py -v --tb=short
-          pytest pesaguard_backend_pipeline/test_communications_intelligence.py -v --tb=short
+          pytest pesaguard_backend_pipeline/tests/test_communications.py -v --tb=short
+          pytest pesaguard_backend_pipeline/tests/test_communications_product.py -v --tb=short
+          pytest pesaguard_backend_pipeline/tests/test_communications_resilience.py -v --tb=short
+          pytest pesaguard_backend_pipeline/tests/test_communications_intelligence.py -v --tb=short
+          pytest pesaguard_backend_pipeline/tests/test_communications_textbee.py -v --tb=short
+          pytest pesaguard_backend_pipeline/tests/test_resend_provider.py -v --tb=short
 
       - name: Run chaos/resilience tests
         env:
           PYTHONPATH: .
         run: |
-          pytest pesaguard_backend_pipeline/test_communications_chaos.py -v --tb=short
+          pytest pesaguard_backend_pipeline/tests/test_communications_chaos.py -v --tb=short
+          pytest pesaguard_backend_pipeline/tests/test_communications_load.py -v --tb=short
 
       - name: Security scan (bandit)
         run: |

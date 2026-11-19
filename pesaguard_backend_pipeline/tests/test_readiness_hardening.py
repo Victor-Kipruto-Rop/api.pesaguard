@@ -17,11 +17,31 @@ def webhook_client(monkeypatch):
         monkeypatch.setenv("DARAJA_ALLOWED_IPS", "127.0.0.1")
         monkeypatch.setenv("DARAJA_SHARED_SECRET", "test-secret")
         monkeypatch.setenv("TENANT_ID", "tenant-a")
-        monkeypatch.setenv("PESAGUARD_WEBHOOK_MAX_BODY_BYTES", "256")
+        monkeypatch.setenv("PESAGUARD_WEBHOOK_MAX_BODY_BYTES", "1024")
         import app as webhook_app
 
         webhook_app = importlib.reload(webhook_app)
         webhook_app.app.config.update(TESTING=True)
+        from models import PaymentProvider
+
+        webhook_app.event_store._ensure_ready()
+        with webhook_app.event_store.Session() as session:
+            session.add(PaymentProvider(
+                id="provider-tenant-a-123456",
+                tenant_id="tenant-a",
+                name="M-Pesa",
+                provider_type="payment",
+                status="active",
+                account_configuration={"shortcode": "123456"},
+                credentials={},
+                api_configuration={},
+                provider_metadata={},
+                supported_currencies=["KES"],
+                capabilities=["c2b"],
+                webhook_configuration={},
+                health_details={},
+            ))
+            session.commit()
         with webhook_app.app.test_client() as client:
             yield client
         try:
@@ -78,7 +98,7 @@ def dashboard_client(monkeypatch):
 def test_webhook_rejects_oversized_payload_and_bad_source(webhook_client):
     response = webhook_client.post(
         "/webhook/mpesa/confirmation",
-        data=b"{" + b"a" * 300 + b"}",
+        data=b"{" + b"a" * 1025 + b"}",
         content_type="application/json",
     )
     assert response.status_code == 413
@@ -158,6 +178,10 @@ def test_webhook_accepts_valid_source_and_replays_are_ignored(webhook_client):
         "TransAmount": "10",
         "BusinessShortCode": "123456",
         "MSISDN": "254700000000",
+        "Provider": "mpesa",
+        "Currency": "KES",
+        "BillRefNumber": "test-ref-abc-123",
+        "schema_version": "1.0",
     }
 
     first_response = webhook_client.post(
@@ -198,6 +222,10 @@ def test_webhook_verifies_daraja_signature(
         "TransAmount": "10",
         "BusinessShortCode": "123456",
         "MSISDN": "254700000000",
+        "Provider": "mpesa",
+        "Currency": "KES",
+        "BillRefNumber": f"test-ref-{signature}",
+        "schema_version": "1.0",
     }
     body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     daraja_signature = (
@@ -328,6 +356,127 @@ def test_public_status_cors_preflight_accepts_status_site(dashboard_client, monk
         assert "Content-Type" in response.headers["Access-Control-Allow-Headers"]
 
 
+def test_public_contact_cors_preflight_accepts_public_website(dashboard_client, monkeypatch):
+    client, app_module = dashboard_client
+    monkeypatch.delenv("PESAGUARD_CORS_ALLOWED_ORIGINS", raising=False)
+    monkeypatch.setattr(
+        app_module.api_rate_limiter,
+        "is_allowed",
+        lambda *_args, **_kwargs: (True, {}),
+    )
+    import rate_limiter
+
+    monkeypatch.setattr(rate_limiter, "ENABLE_REDIS_RATE_LIMITING", False)
+
+    response = client.options(
+        "/public/contact",
+        headers={
+            "Origin": "https://pesaguard.co.ke",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type,idempotency-key",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.headers["Access-Control-Allow-Origin"] == "https://pesaguard.co.ke"
+    assert "POST" in response.headers["Access-Control-Allow-Methods"]
+    assert "Idempotency-Key" in response.headers["Access-Control-Allow-Headers"]
+
+    submitted = client.post(
+        "/public/contact",
+        json={},
+        headers={"Origin": "https://pesaguard.co.ke"},
+    )
+    assert submitted.status_code == 400
+    assert submitted.get_json()["error"] == "invalid_idempotency_key"
+
+
+def test_public_contact_cors_keeps_public_site_when_explicit_list_omits_it(
+    dashboard_client, monkeypatch
+):
+    client, _ = dashboard_client
+    monkeypatch.setenv(
+        "PESAGUARD_CORS_ALLOWED_ORIGINS",
+        "https://app.pesaguard.co.ke",
+    )
+
+    response = client.options(
+        "/contact",
+        headers={
+            "Origin": "https://pesaguard.co.ke",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type,idempotency-key",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.headers["Access-Control-Allow-Origin"] == "https://pesaguard.co.ke"
+    assert "Idempotency-Key" in response.headers["Access-Control-Allow-Headers"]
+
+    unrelated = client.options(
+        "/health",
+        headers={
+            "Origin": "https://pesaguard.co.ke",
+            "Access-Control-Request-Method": "GET",
+        },
+    )
+    assert unrelated.status_code == 403
+
+
+def test_status_origin_remains_allowed_when_explicit_api_cors_list_omits_it(dashboard_client, monkeypatch):
+    client, dashboard_app = dashboard_client
+    monkeypatch.setenv("PESAGUARD_CORS_ALLOWED_ORIGINS", "https://api.pesaguard.co.ke")
+    import public_status
+
+    monkeypatch.setattr(public_status, "_site_services", lambda: [])
+    monkeypatch.setattr(dashboard_app, "build_health_payload", lambda: {"status": "ok", "checks": {}})
+
+    preflight = client.options(
+        "/public/status/subscriptions",
+        headers={
+            "Origin": "https://status.pesaguard.co.ke",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type",
+        },
+    )
+    assert preflight.status_code == 200
+    assert preflight.headers["Access-Control-Allow-Origin"] == "https://status.pesaguard.co.ke"
+
+    response = client.get(
+        "/public/status",
+        headers={"Origin": "https://status.pesaguard.co.ke"},
+    )
+    assert response.status_code == 200
+    assert response.headers["Access-Control-Allow-Origin"] == "https://status.pesaguard.co.ke"
+
+    protected_preflight = client.options(
+        "/health",
+        headers={
+            "Origin": "https://status.pesaguard.co.ke",
+            "Access-Control-Request-Method": "GET",
+        },
+    )
+    assert protected_preflight.status_code == 403
+
+
+def test_development_status_site_origins_are_allowed_without_widening_production(dashboard_client, monkeypatch):
+    from api import dashboard_app
+
+    client, _ = dashboard_client
+    monkeypatch.delenv("PESAGUARD_CORS_ALLOWED_ORIGINS", raising=False)
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "development")
+    response = client.options(
+        "/public/status",
+        headers={
+            "Origin": "http://localhost:4175",
+            "Access-Control-Request-Method": "GET",
+        },
+    )
+    assert response.status_code == 200
+    assert response.headers["Access-Control-Allow-Origin"] == "http://localhost:4175"
+
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "production")
+    assert "http://localhost:4175" not in dashboard_app._cors_allowed_origins()
 def test_check_kafka_connectivity_returns_failed_when_kafka_dependency_is_missing(monkeypatch):
     monkeypatch.setitem(sys.modules, "kafka", types.ModuleType("kafka"))
     import health as health_module

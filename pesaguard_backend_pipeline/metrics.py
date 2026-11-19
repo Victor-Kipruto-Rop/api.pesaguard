@@ -308,7 +308,8 @@ def record_data_quality(result: Any) -> None:
         return
     for dimension, score in scores.items():
         _dq_checks.labels(dimension=dimension, status=status, tenant_id=tenant).inc()
-        _dq_scores.labels(dimension=dimension, tenant_id=tenant).set(float(score))
+        if score is not None:
+            _dq_scores.labels(dimension=dimension, tenant_id=tenant).set(float(score))
 
 
 def record_security_event(amount: int = 1) -> None:

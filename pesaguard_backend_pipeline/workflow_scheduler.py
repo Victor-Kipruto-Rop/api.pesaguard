@@ -1,16 +1,19 @@
-"""Durable dispatcher for scheduled reconciliation requests and report summaries.
+"""Durable dispatcher for scheduled workflows and contact response SLA alerts.
 
 The dispatcher is intentionally conservative: scheduled reconciliation creates a
 queued workflow request for the reconciliation worker; it does not claim a run
 has completed. Scheduled report summaries read persisted, tenant-scoped records
-and store the bounded result in a report-run record. Neither path moves money.
+and store the bounded result in a report-run record. Contact alerts are queued
+transactionally through the communications outbox.
 """
 from __future__ import annotations
 
 import hashlib
+import html
 import logging
 import os
 import time
+import requests
 from calendar import monthrange
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -19,10 +22,44 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from sqlalchemy import and_, create_engine, func
 from sqlalchemy.orm import sessionmaker
 
-from action_audit import ActionAuditRecord, persist_audit_event
 from environment import required_env
-from models import Base, Discrepancy, ProcessedTransaction, Transaction
+from models import (
+    Base,
+    Discrepancy,
+    ProcessedTransaction,
+    PublicContactEnquiry,
+    Transaction,
+    UserAccount,
+)
+from public_contact import (
+    CONTACT_ADMIN_URL,
+    EMAIL_PATTERN,
+    configured_contact_recipient,
+)
+from sqlalchemy import and_, create_engine, func
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import sessionmaker
 from workflow_models import TenantWorkflowRecord
+
+from pesaguard_backend_pipeline.action_audit import (
+    ActionAuditRecord,
+    persist_audit_event,
+)
+from pesaguard_backend_pipeline.communications.application.email_service import (
+    EmailService,
+)
+from pesaguard_backend_pipeline.communications.core.enums import (
+    CommunicationChannel,
+    CommunicationPriority,
+)
+from pesaguard_backend_pipeline.communications.core.exceptions import CommunicationError
+from pesaguard_backend_pipeline.communications.core.interfaces import (
+    NotificationRequest,
+)
+from pesaguard_backend_pipeline.communications.models import CommunicationNotification
+from pesaguard_backend_pipeline.communications.providers.factory import (
+    build_default_provider_for_channel,
+)
 
 logger = logging.getLogger("pesaguard.workflow_scheduler")
 CADENCES = {"hourly", "daily", "weekly", "monthly"}
@@ -504,6 +541,165 @@ def process_queued_reconciliation_runs(
         session.close()
 
 
+def queue_contact_sla_breach_notifications(
+    session_factory,
+    *,
+    now: datetime | None = None,
+    limit: int = MAX_BATCH,
+) -> dict[str, int]:
+    """Queue one durable notification for each overdue, unanswered enquiry."""
+    instant = _as_utc(now or datetime.now(timezone.utc))
+    stats = {
+        "scanned": 0,
+        "queued": 0,
+        "already_queued": 0,
+        "unconfigured": 0,
+        "failed": 0,
+    }
+    session = session_factory()
+    try:
+        enquiries = (
+            session.query(PublicContactEnquiry)
+            .filter(
+                PublicContactEnquiry.sla_due_at.is_not(None),
+                PublicContactEnquiry.sla_due_at <= instant,
+                PublicContactEnquiry.first_response_at.is_(None),
+                PublicContactEnquiry.status.notin_(("resolved", "closed")),
+            )
+            .order_by(PublicContactEnquiry.sla_due_at.asc(), PublicContactEnquiry.id.asc())
+            .with_for_update(skip_locked=True)
+            .limit(max(1, min(500, int(limit))))
+            .all()
+        )
+        provider = build_default_provider_for_channel(CommunicationChannel.EMAIL)
+        for enquiry in enquiries:
+            stats["scanned"] += 1
+            due_at = _as_utc(enquiry.sla_due_at)
+            idempotency_key = f"contact-sla-breach:{enquiry.id}:{due_at.isoformat()}"
+            existing = session.query(CommunicationNotification).filter_by(
+                tenant_id="pesaguard-public-contact",
+                idempotency_key=idempotency_key,
+            ).one_or_none()
+            if existing is not None:
+                stats["already_queued"] += 1
+                continue
+
+            recipient = configured_contact_recipient(
+                enquiry.enquiry_type,
+                subject=enquiry.subject,
+            )
+            if enquiry.assigned_to:
+                assigned = session.query(UserAccount).filter_by(
+                    id=enquiry.assigned_to,
+                    status="active",
+                ).one_or_none()
+                if (
+                    assigned is not None
+                    and "platform-admin" in set(assigned.roles or [])
+                    and "manage:all_tenants" in set(assigned.permissions or [])
+                    and isinstance(assigned.email, str)
+                    and EMAIL_PATTERN.fullmatch(assigned.email)
+                ):
+                    recipient = assigned.email
+            if not recipient or not EMAIL_PATTERN.fullmatch(recipient):
+                stats["unconfigured"] += 1
+                continue
+
+            dashboard_url = html.escape(CONTACT_ADMIN_URL, quote=True)
+            reference = html.escape(enquiry.reference_number)
+            enquiry_label = html.escape(enquiry.enquiry_type.title())
+            priority = html.escape(enquiry.priority)
+            due_label = html.escape(due_at.isoformat())
+            subject = f"PesaGuard response SLA exceeded: {enquiry.reference_number}"
+            message = (
+                f"The first-response target has been exceeded for {enquiry.enquiry_type} "
+                f"enquiry {enquiry.reference_number}.\n"
+                f"Priority: {enquiry.priority}\nDue: {due_at.isoformat()}\n"
+                f"Open the contact inbox: {CONTACT_ADMIN_URL}"
+            )
+            notification_id = "contact-sla-" + hashlib.sha256(
+                idempotency_key.encode("utf-8"),
+            ).hexdigest()[:32]
+            try:
+                EmailService(session, provider=provider).enqueue(NotificationRequest(
+                    tenant_id="pesaguard-public-contact",
+                    recipient=recipient,
+                    message=message,
+                    channel=CommunicationChannel.EMAIL,
+                    priority=(
+                        CommunicationPriority.CRITICAL
+                        if enquiry.enquiry_type == "support" and enquiry.priority == "critical"
+                        else CommunicationPriority.HIGH
+                    ),
+                    notification_id=notification_id,
+                    idempotency_key=idempotency_key,
+                    variables={
+                        "subject": subject,
+                        "html": (
+                            "<p>The first-response target has been exceeded for "
+                            f"{enquiry_label} enquiry <strong>{reference}</strong>.</p>"
+                            f"<p><strong>Priority:</strong> {priority}<br>"
+                            f"<strong>Due:</strong> {due_label}</p>"
+                            f'<p><a href="{dashboard_url}">Open the contact inbox</a></p>'
+                        ),
+                        "purpose": "public_contact_sla_breach",
+                        "contact_enquiry_id": enquiry.id,
+                    },
+                ))
+                audit = ActionAuditRecord(
+                    tenant_id="pesaguard-public-contact",
+                    actor="workflow_scheduler",
+                    actor_id="workflow_scheduler",
+                    actor_type="system",
+                    action="contact.sla_breach_notification_queued",
+                    category="operations",
+                    outcome="success",
+                    resource_type="public_contact_enquiry",
+                    resource_id=enquiry.id,
+                    idempotency_key=f"contact-sla-audit:{idempotency_key}",
+                    details={
+                        "enquiry_type": enquiry.enquiry_type,
+                        "priority": enquiry.priority,
+                        "sla_due_at": due_at.isoformat(),
+                        "notification_id": notification_id,
+                    },
+                )
+                persist_audit_event(session, audit, event_type=audit.action)
+                session.commit()
+                stats["queued"] += 1
+            except (CommunicationError, SQLAlchemyError, ValueError) as error:
+                session.rollback()
+                stats["failed"] += 1
+                logger.error(
+                    "Contact SLA notification could not be queued (%s).",
+                    type(error).__name__,
+                )
+        return stats
+    finally:
+        session.close()
+
+
+def run_public_status_monitor() -> bool:
+    """Collect a central status sample and deliver incident/maintenance change notifications."""
+    token = os.getenv("PESAGUARD_STATUS_MONITOR_TOKEN", "")
+    if len(token) < 32:
+        logger.warning("Public status monitoring is not configured: monitor token is missing.")
+        return False
+    api_url = os.getenv("PESAGUARD_API_URL", "https://api.pesaguard.co.ke").rstrip("/")
+    try:
+        response = requests.post(
+            f"{api_url}/public/status/monitor",
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=(3, 20),
+        )
+        response.raise_for_status()
+        logger.info("Public status monitor completed: http_status=%s", response.status_code)
+        return True
+    except requests.RequestException as exc:
+        logger.warning("Public status monitor failed: error_type=%s", type(exc).__name__)
+        return False
+
+
 def main() -> None:
     import logging as _logging
 
@@ -513,12 +709,24 @@ def main() -> None:
     Base.metadata  # ensure model metadata is loaded before the worker starts
     session_factory = sessionmaker(bind=engine, expire_on_commit=False)
     interval = max(5, int(os.getenv("PESAGUARD_WORKFLOW_SCHEDULER_INTERVAL_SECONDS", "30")))
-    logger.info("Workflow scheduler started; interval=%s seconds", interval)
+    status_interval = max(30, int(os.getenv("PESAGUARD_STATUS_MONITOR_INTERVAL_SECONDS", "60")))
+    last_status_check = 0.0
+    logger.info("Workflow scheduler started; interval=%s seconds; status_monitor_interval=%s seconds", interval, status_interval)
     try:
         while True:
             due_stats = run_due_workflows(session_factory)
             run_stats = process_queued_reconciliation_runs(session_factory)
-            logger.info("Workflow scheduler cycle: schedules=%s reconciliation_runs=%s", due_stats, run_stats)
+            sla_stats = queue_contact_sla_breach_notifications(session_factory)
+            now = time.monotonic()
+            if now - last_status_check >= status_interval:
+                run_public_status_monitor()
+                last_status_check = time.monotonic()
+            logger.info(
+                "Workflow scheduler cycle: schedules=%s reconciliation_runs=%s contact_sla=%s",
+                due_stats,
+                run_stats,
+                sla_stats,
+            )
             time.sleep(interval)
     except KeyboardInterrupt:
         logger.info("Workflow scheduler stopping.")

@@ -285,7 +285,7 @@ services:
     build:
       context: ../..
       dockerfile: infra/docker/Dockerfile
-    command: ["python", "pesaguard_backend_pipeline/workflow_scheduler.py"]
+    command: ["python", "scripts/run_status_monitored_worker.py", "--service-id", "workflow-scheduler", "--", "python", "pesaguard_backend_pipeline/workflow_scheduler.py"]
     healthcheck:
       test: ["CMD", "python", "-c", "from health import check_database_connection; import sys; sys.exit(0 if check_database_connection().get('status') == 'ok' else 1)"]
       interval: 30s
@@ -298,6 +298,8 @@ services:
       <<: [*residency-env, *observability-env]
       OTEL_SERVICE_NAME: pesaguard-workflow-scheduler
       DATABASE_URL: ${DATABASE_URL_DOCKER:?DATABASE_URL_DOCKER must be set}
+      PESAGUARD_API_URL: ${PESAGUARD_API_URL_DOCKER:-http://dashboard_api:5001}
+      PESAGUARD_STATUS_MONITOR_INTERVAL_SECONDS: ${PESAGUARD_STATUS_MONITOR_INTERVAL_SECONDS:-60}
       PESAGUARD_WORKFLOW_SCHEDULER_INTERVAL_SECONDS: ${PESAGUARD_WORKFLOW_SCHEDULER_INTERVAL_SECONDS:-30}
       PESAGUARD_WORKFLOW_SCHEDULER_BATCH: ${PESAGUARD_WORKFLOW_SCHEDULER_BATCH:-100}
       SENTRY_DSN: ${SENTRY_DSN:-}
@@ -314,7 +316,7 @@ services:
     build:
       context: ../..
       dockerfile: infra/docker/Dockerfile
-    command: ["/bin/sh", "pesaguard_backend_pipeline/worker_entrypoint.sh"]
+    command: ["python", "scripts/run_status_monitored_worker.py", "--service-id", "transaction-processing", "--service-id", "background-processing", "--service-id", "webhooks", "--", "/bin/sh", "pesaguard_backend_pipeline/worker_entrypoint.sh"]
     healthcheck:
       test: ["CMD", "python", "-c", "from health import check_database_connection, check_redis_connectivity; import sys; checks=(check_database_connection(), check_redis_connectivity()); sys.exit(0 if all(c.get('status') == 'ok' for c in checks) else 1)"]
       interval: 30s
@@ -329,6 +331,7 @@ services:
       DATABASE_URL: ${DATABASE_URL_DOCKER:?DATABASE_URL_DOCKER must be set}
       KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS_DOCKER:?KAFKA_BOOTSTRAP_SERVERS_DOCKER must be set}
       REDIS_URL: ${REDIS_URL_DOCKER:?REDIS_URL_DOCKER must be set}
+      PESAGUARD_API_URL: ${PESAGUARD_API_URL_DOCKER:-http://dashboard_api:5001}
       RQ_QUEUE_NAME: ${RQ_QUEUE_NAME:-transaction_events}
       SENTRY_DSN: ${SENTRY_DSN:-}
       SENTRY_ENVIRONMENT: ${SENTRY_ENVIRONMENT:-development}
@@ -350,7 +353,7 @@ services:
     build:
       context: ../..
       dockerfile: infra/docker/Dockerfile.worker
-    command: ["python", "-m", "pesaguard_backend_pipeline.communications.worker"]
+    command: ["python", "../scripts/run_status_monitored_worker.py", "--service-id", "notifications-email", "--", "python", "-m", "pesaguard_backend_pipeline.communications.worker"]
     healthcheck:
       test: ["CMD", "python", "-c", "from health import check_database_connection, check_redis_connectivity, check_kafka_connectivity; import sys; checks=(check_database_connection(), check_redis_connectivity(), check_kafka_connectivity()); sys.exit(0 if all(c.get('status') == 'ok' for c in checks) else 1)"]
       interval: 30s
@@ -364,6 +367,7 @@ services:
       OTEL_SERVICE_NAME: pesaguard-communications-worker
       DATABASE_URL: ${DATABASE_URL_DOCKER:?DATABASE_URL_DOCKER must be set}
       REDIS_URL: ${REDIS_URL_DOCKER:?REDIS_URL_DOCKER must be set}
+      PESAGUARD_API_URL: ${PESAGUARD_API_URL_DOCKER:-http://dashboard_api:5001}
       KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS_DOCKER:?KAFKA_BOOTSTRAP_SERVERS_DOCKER must be set}
       PESAGUARD_NOTIFICATION_TOPIC: ${PESAGUARD_NOTIFICATION_TOPIC:-pesaguard.notifications.requested}
       SENTRY_DSN: ${SENTRY_DSN:-}

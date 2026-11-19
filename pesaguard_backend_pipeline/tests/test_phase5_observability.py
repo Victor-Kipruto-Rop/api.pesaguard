@@ -1,6 +1,7 @@
 import json
 import logging
 from pathlib import Path
+from types import SimpleNamespace
 
 from event_bus import build_event, consumer_lag_registry
 from event_consumer import ConsumerGroup, EventConsumer
@@ -84,6 +85,11 @@ def test_data_quality_metrics_accept_dimension_scores():
         "schema_version": "1.0",
     })
     record_data_quality(result)
+    record_data_quality(SimpleNamespace(
+        tenant_id="tenant-observability",
+        status="not_measured",
+        dimension_scores={"uniqueness": None},
+    ))
     assert result.dimension_scores["validity"] == 1.0
 
 

@@ -218,8 +218,8 @@ def test_versioned_auth_aliases_are_registered(dashboard_api):
 
     assert login.status_code == 401
     assert login.json()["error"] in {"invalid_credentials", "mfa_required"}
-    assert refresh.status_code == 400
-    assert refresh.json()["error"]["code"] == "invalid_request"
+    assert refresh.status_code == 401
+    assert refresh.json()["error"]["code"].lower() == "session_expired"
 
 def test_dashboard_overview_returns_persisted_metrics_for_current_tenant_only(dashboard_api, monkeypatch):
     dashboard = dashboard_api

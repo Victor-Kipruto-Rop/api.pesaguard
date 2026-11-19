@@ -14,8 +14,8 @@ import time
 from functools import wraps
 from typing import Any, Dict, Optional, Tuple
 
-from flask import Response, g, jsonify, request
 from environment import runtime_environment
+from flask import Response, g, jsonify, request
 from security_helpers import get_client_ip
 
 logger = logging.getLogger("pesaguard.rate_limiter")
@@ -37,6 +37,41 @@ if count > max_values then
     count = redis.call('SCARD', key)
 end
 redis.call('EXPIRE', key, ttl)
+return count
+"""
+
+_REDIS_RESERVE_DISTINCT_LUA = """
+local key = KEYS[1]
+local now = tonumber(ARGV[1])
+local window = tonumber(ARGV[2])
+local value = ARGV[3]
+local limit = tonumber(ARGV[4])
+
+redis.call('ZREMRANGEBYSCORE', key, '-inf', now - window)
+if redis.call('ZSCORE', key, value) then
+    return {1, redis.call('ZCARD', key), 0, 0}
+end
+
+local count = redis.call('ZCARD', key)
+if count >= limit then
+    local oldest = redis.call('ZRANGE', key, 0, 0, 'WITHSCORES')
+    local retry_after = math.max(1, math.ceil(tonumber(oldest[2]) + window - now))
+    return {0, count, retry_after, 0}
+end
+
+redis.call('ZADD', key, now, value)
+redis.call('EXPIRE', key, window)
+return {1, count + 1, 0, 1}
+"""
+
+_REDIS_RELEASE_DISTINCT_LUA = """
+local key = KEYS[1]
+local value = ARGV[1]
+redis.call('ZREM', key, value)
+local count = redis.call('ZCARD', key)
+if count == 0 then
+    redis.call('DEL', key)
+end
 return count
 """
 
@@ -90,6 +125,7 @@ class TokenBucketRateLimiter:
     def __init__(self, default_max_per_minute: int = 30):
         self.buckets: Dict[str, Tuple[float, float]] = {}
         self.distinct_values: Dict[str, Tuple[set[str], float, int]] = {}
+        self.distinct_reservations: Dict[str, Tuple[Dict[str, float], int]] = {}
         self.max_tokens_per_minute = default_max_per_minute
         self.refill_rate = default_max_per_minute / 60.0
         self._lock = threading.Lock()
@@ -113,6 +149,16 @@ class TokenBucketRateLimiter:
         ]
         for key in stale_distinct_keys:
             del self.distinct_values[key]
+        for key, (values, window_seconds) in list(self.distinct_reservations.items()):
+            active_values = {
+                value: created_at
+                for value, created_at in values.items()
+                if current_time - created_at < window_seconds
+            }
+            if active_values:
+                self.distinct_reservations[key] = (active_values, window_seconds)
+            else:
+                del self.distinct_reservations[key]
 
     def is_allowed(self, client_id: str, endpoint: str, tokens_required: int = 1) -> Tuple[bool, Dict[str, Any]]:
         """Evaluate token availability for a request."""
@@ -174,10 +220,55 @@ class TokenBucketRateLimiter:
             self.distinct_values[key] = (values, now, window_seconds)
             return len(values)
 
+    def reserve_distinct(
+        self,
+        client_id: str,
+        endpoint: str,
+        value: str,
+        window_seconds: int,
+        max_values: int,
+    ) -> tuple[bool, int, int, bool]:
+        """Reserve one distinct value in a rolling window."""
+        key = f"{client_id}:{endpoint}"
+        now = time.time()
+        with self._lock:
+            self._evict_stale_buckets(now)
+            current = self.distinct_reservations.get(key)
+            reservations = current[0] if current else {}
+            reservations = {
+                reserved_value: created_at
+                for reserved_value, created_at in reservations.items()
+                if now - created_at < window_seconds
+            }
+            self.distinct_reservations[key] = (reservations, window_seconds)
+            if value in reservations:
+                return True, len(reservations), 0, False
+            if len(reservations) >= max_values:
+                oldest = min(reservations.values())
+                retry_after = max(1, int(oldest + window_seconds - now + 0.999))
+                return False, len(reservations), retry_after, False
+            reservations[value] = now
+            return True, len(reservations), 0, True
+
+    def release_distinct(self, client_id: str, endpoint: str, value: str) -> None:
+        """Release a rolling-window reservation when its submission was not accepted."""
+        key = f"{client_id}:{endpoint}"
+        with self._lock:
+            current = self.distinct_reservations.get(key)
+            if current is None:
+                return
+            reservations, window_seconds = current
+            reservations.pop(value, None)
+            if not reservations:
+                self.distinct_reservations.pop(key, None)
+            else:
+                self.distinct_reservations[key] = (reservations, window_seconds)
+
     def reset(self, client_id: str, endpoint: str) -> None:
         """Clear one in-memory bucket, for example after an authorized unlock."""
         key = f"{client_id}:{endpoint}"
         with self._lock:
+            self.distinct_reservations.pop(key, None)
             self.buckets.pop(key, None)
 
 
@@ -282,13 +373,51 @@ class RedisRateLimiter:
             self._invalidate_client(client)
             raise
 
+    def reserve_distinct(
+        self,
+        client_id: str,
+        endpoint: str,
+        value: str,
+        window_seconds: int,
+        max_values: int,
+    ) -> tuple[bool, int, int, bool]:
+        """Atomically reserve a distinct value in a rolling Redis window."""
+        key = f"pesaguard:ratelimit:rolling:{client_id}:{endpoint}"
+        now = time.time()
+        client = self._get_client()
+        try:
+            result = client.eval(
+                _REDIS_RESERVE_DISTINCT_LUA,
+                1,
+                key,
+                now,
+                window_seconds,
+                value,
+                max_values,
+            )
+        except Exception:
+            self._invalidate_client(client)
+            raise
+        return bool(result[0]), int(result[1]), int(result[2]), bool(result[3])
+
+    def release_distinct(self, client_id: str, endpoint: str, value: str) -> None:
+        """Release a rolling-window reservation after a failed database write."""
+        key = f"pesaguard:ratelimit:rolling:{client_id}:{endpoint}"
+        client = self._get_client()
+        try:
+            client.eval(_REDIS_RELEASE_DISTINCT_LUA, 1, key, value)
+        except Exception:
+            self._invalidate_client(client)
+            raise
+
     def reset(self, client_id: str, endpoint: str) -> None:
         """Delete a distributed token bucket during an authorized account unlock."""
         bucket_key = f"pesaguard:ratelimit:{client_id}:{endpoint}"
         distinct_key = f"pesaguard:ratelimit:distinct:{client_id}:{endpoint}"
+        rolling_key = f"pesaguard:ratelimit:rolling:{client_id}:{endpoint}"
         client = self._get_client()
         try:
-            client.delete(bucket_key, distinct_key)
+            client.delete(bucket_key, distinct_key, rolling_key)
         except Exception:
             self._invalidate_client(client)
             raise
@@ -359,6 +488,45 @@ class RateLimiter:
                         _record_auth_limiter_unavailable()
                         raise RuntimeError("Distributed rate limiter is unavailable") from exc
         return self._memory.record_distinct(client_id, endpoint, value, window_seconds)
+
+    def reserve_distinct(
+        self,
+        client_id: str,
+        endpoint: str,
+        value: str,
+        window_seconds: int,
+        max_values: int,
+    ) -> tuple[bool, int, int, bool]:
+        """Reserve a distinct value using Redis in production or the allowed local fallback."""
+        if self.fail_closed and (not ENABLE_REDIS_RATE_LIMITING or self._redis is None):
+            _record_auth_limiter_unavailable()
+            raise RuntimeError("Distributed rate limiter is unavailable")
+        if ENABLE_REDIS_RATE_LIMITING and self._redis:
+            try:
+                return self._redis.reserve_distinct(
+                    client_id, endpoint, value, window_seconds, max_values
+                )
+            except Exception as exc:
+                logger.warning("Redis rolling-window limiter failed: %s", exc)
+                if self.fail_closed:
+                    _record_auth_limiter_unavailable()
+                    raise RuntimeError("Distributed rate limiter is unavailable") from exc
+        return self._memory.reserve_distinct(
+            client_id, endpoint, value, window_seconds, max_values
+        )
+
+    def release_distinct(self, client_id: str, endpoint: str, value: str) -> None:
+        """Release a distinct rolling-window reservation in the configured store."""
+        if ENABLE_REDIS_RATE_LIMITING and self._redis:
+            try:
+                self._redis.release_distinct(client_id, endpoint, value)
+                return
+            except Exception as exc:
+                logger.warning("Redis rolling-window reservation release failed: %s", exc)
+                if self.fail_closed:
+                    _record_auth_limiter_unavailable()
+                    raise RuntimeError("Distributed rate limiter is unavailable") from exc
+        self._memory.release_distinct(client_id, endpoint, value)
 
     def reset(self, client_id: str, endpoint: str) -> None:
         """Clear a client bucket in configured stores."""
@@ -440,7 +608,7 @@ def rate_limit(
                     )
                 except Exception as exc:
                     logger.warning("Redis rate limiter unavailable, falling back to memory bucket: %s", exc)
-                    if require_distributed_limiter:
+                    if require_distributed_limiter and production:
                         try:
                             from metrics import record_security_event
                             record_security_event()

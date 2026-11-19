@@ -7,11 +7,8 @@ from .email import (
     EmailProviderHealth,
     EmailProviderRegistry,
     EmailRouter,
-    MailgunEmailProvider,
-    MockEmailProvider,
-    SendGridEmailProvider,
-    SesEmailProvider,
 )
+from .smtp import SMTPEmailProvider
 
 __all__ = [
     "EmailProviderAnalytics",
@@ -20,8 +17,5 @@ __all__ = [
     "EmailProviderHealth",
     "EmailProviderRegistry",
     "EmailRouter",
-    "MailgunEmailProvider",
-    "MockEmailProvider",
-    "SendGridEmailProvider",
-    "SesEmailProvider",
+    "SMTPEmailProvider",
 ]

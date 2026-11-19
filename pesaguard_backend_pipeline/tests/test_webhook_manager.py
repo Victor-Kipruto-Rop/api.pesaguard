@@ -80,6 +80,48 @@ def test_webhook_url_rejects_malformed_port():
     ) == "url_invalid_port"
 
 
+def test_permanently_failed_webhook_sends_alert_from_alerts_sender(monkeypatch):
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine)()
+    sent = []
+    monkeypatch.setattr(webhook_manager, "_validate_webhook_url", lambda url: None)
+    monkeypatch.setattr(
+        webhook_manager,
+        "post_json_pinned",
+        lambda *args, **kwargs: SimpleNamespace(status_code=503, text="", is_redirect=False),
+    )
+    monkeypatch.setattr(
+        webhook_manager,
+        "send_webhook_failure_email",
+        lambda **kwargs: sent.append(kwargs) or SimpleNamespace(ok=True, error_code=None),
+    )
+
+    manager = webhook_manager.WebhookManager(session)
+    registration = manager.register_webhook(
+        tenant_id="tenant-a",
+        url="https://hooks.example.test/events",
+        event_types=["payment.reconciled"],
+        retry_attempts=1,
+        timeout_seconds=2,
+    )
+    delivery = manager.trigger_event(
+        "tenant-a",
+        "payment.reconciled",
+        {"transaction_id": "tx-2"},
+    )["deliveries"][0]
+
+    assert delivery["status"] == "failed"
+    assert len(sent) == 1
+    assert sent[0]["to"] == "support@pesaguard.co.ke"
+    assert sent[0]["webhook_id"] == registration["id"]
+    assert sent[0]["attempts"] == 1
+    assert sent[0]["event_id"] == delivery["id"]
+
+    session.close()
+    engine.dispose()
+
+
 
 def test_pinned_transport_connects_to_resolved_ip_and_preserves_tls_hostname(monkeypatch):
     import webhook_transport

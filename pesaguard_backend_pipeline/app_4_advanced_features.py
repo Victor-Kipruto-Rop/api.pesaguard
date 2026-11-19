@@ -48,6 +48,7 @@ from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatc
 from flask import Flask, Response, jsonify, request, g
 from sqlalchemy import create_engine
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 from werkzeug.exceptions import HTTPException
@@ -70,7 +71,6 @@ from pesaguard_backend_pipeline.models import (
     DeviceIdentity,
     PasswordCredential,
     PasswordHistory,
-    PasswordResetState,
     PasswordPolicy,
     EmailNotification,
     Organization,
@@ -97,6 +97,22 @@ from pesaguard_backend_pipeline.models import (
 )
 from pesaguard_backend_pipeline.tenant_settings import TenantSettingsStore
 from pesaguard_backend_pipeline.data_protection import encrypt_value, decrypt_value
+from pesaguard_backend_pipeline.communications.domain import issue_otp, verify_otp, OtpRateLimited
+from pesaguard_backend_pipeline.communications.models import CommunicationOtpChallenge
+from pesaguard_backend_pipeline.communications.mailer import (
+    MailResult,
+    send_account_notice_email,
+    send_credentials_changed_email,
+    send_excess_otp_attempts_email,
+    send_login_security_otp_email,
+    send_new_login_detected_email,
+    send_password_changed_email,
+    send_password_reset_otp_email,
+    send_resend_otp_email,
+    send_verification_otp_email,
+    send_welcome_onboarding_email,
+)
+from pesaguard_backend_pipeline.security_helpers import get_client_ip
 
 configure_logging = lambda: None  # Import from logging_utils if available
 logger = logging.getLogger("pesaguard.advanced_features")
@@ -222,16 +238,7 @@ def _provider_trust_policy_for_tenant(tenant_id: Optional[str] = None) -> Dict[s
         "provider_family": provider_family,
     }
 
-    if provider_family == "microsoft_entra":
-        tenant_hint = str(tenant_id or os.getenv("TENANT_ID") or "").strip()
-        issuer_template = "https://login.microsoftonline.com/{tenant}/v2.0"
-        if tenant_hint:
-            policy["allowed_issuers"].append(issuer_template.format(tenant=tenant_hint))
-        else:
-            policy["allowed_issuers"].append("https://login.microsoftonline.com/")
-        policy["allowed_jwks_hosts"].append("login.microsoftonline.com")
-        policy["pin_jwks"] = True
-    elif provider_family == "okta":
+    if provider_family == "okta":
         issuer_hint = env_issuer or "https://{tenant}.okta.com/oauth2/default"
         if "{tenant}" in issuer_hint and tenant_key and tenant_key != "default":
             issuer_hint = issuer_hint.format(tenant=tenant_key)
@@ -517,6 +524,133 @@ def _trusted_location_from_request() -> Dict[str, Any]:
     return location
 
 
+def _login_alert_country() -> str:
+    if os.getenv("PESAGUARD_TRUST_GEO_HEADERS", "0").strip().lower() not in {"1", "true", "yes"}:
+        return "Unknown"
+    for header in ("CF-IPCountry", "X-Vercel-IP-Country", "X-Geo-Country"):
+        country = request.headers.get(header, "").strip().upper()
+        if re.fullmatch(r"[A-Z]{2}", country) and country != "XX":
+            return country
+    return "Unknown"
+
+
+def _login_alert_device(user_agent: Optional[str]) -> str:
+    browser, operating_system = _browser_and_os(user_agent)
+    user_agent_lower = (user_agent or "").lower()
+    if "iphone" in user_agent_lower:
+        operating_system = "iPhone"
+    elif "ipad" in user_agent_lower:
+        operating_system = "iPad"
+    if browser != "Unknown browser":
+        return f"{browser} on {operating_system}" if operating_system != "Unknown OS" else browser
+    if operating_system in {"iOS", "iPadOS", "Android"}:
+        return f"{operating_system} device"
+    if operating_system != "Unknown OS":
+        return f"{operating_system} Workstation"
+    return "Unknown device"
+
+
+def _send_login_detected_alert_for_email(user_id: str, email: Optional[str], login_session_id: str) -> None:
+    email = str(email or "").strip()
+    if not email:
+        return
+    ip_address = get_client_ip(request) or "Unknown"
+    try:
+        ip_address = str(ipaddress.ip_address(ip_address))
+    except ValueError:
+        ip_address = "Unknown"
+    result = send_new_login_detected_email(
+        to=email,
+        user_id=user_id,
+        login_event_id=login_session_id,
+        ip_address=ip_address,
+        country=_login_alert_country(),
+        device=_login_alert_device(request.headers.get("User-Agent")),
+    )
+    if not result.ok:
+        logger.error(
+            "New login alert delivery failed (user_id=%s, session_id=%s, error_code=%s).",
+            user_id,
+            login_session_id,
+            result.error_code or "EMAIL_DELIVERY_FAILED",
+        )
+
+
+def _send_login_detected_alert(user_record: UserAccount, login_session_id: str) -> None:
+    _send_login_detected_alert_for_email(user_record.id, user_record.email, login_session_id)
+
+
+def _send_password_changed_alert(user_id: str, email: Optional[str], event_id: str) -> None:
+    email = str(email or "").strip()
+    if not email:
+        return
+    result = send_password_changed_email(to=email, user_id=user_id, event_id=event_id)
+    if not result.ok:
+        logger.error(
+            "Password change alert delivery failed (user_id=%s, event_id=%s, error_code=%s).",
+            user_id,
+            event_id,
+            result.error_code or "EMAIL_DELIVERY_FAILED",
+        )
+
+
+def _send_excess_otp_attempt_alert(
+    user_id: str,
+    email: Optional[str],
+    challenge_id: str,
+    purpose: str,
+) -> None:
+    email = str(email or "").strip()
+    if not email:
+        return
+    result = send_excess_otp_attempts_email(
+        to=email,
+        user_id=user_id,
+        challenge_id=challenge_id,
+        purpose=purpose,
+    )
+    if not result.ok:
+        logger.error(
+            "Excess OTP attempts alert delivery failed (user_id=%s, challenge_id=%s, error_code=%s).",
+            user_id,
+            challenge_id,
+            result.error_code or "EMAIL_DELIVERY_FAILED",
+        )
+
+
+def _send_credentials_changed_alert(
+    user_id: str,
+    tenant_id: str,
+    event_id: str,
+    credential_label: str,
+) -> None:
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(
+            id=user_id,
+            tenant_id=tenant_id,
+        ).first()
+        email = account.email if account is not None else None
+    if not email:
+        logger.warning(
+            "Credential change alert skipped because the account email is unavailable (user_id=%s).",
+            user_id,
+        )
+        return
+    result = send_credentials_changed_email(
+        to=email,
+        user_id=user_id,
+        event_id=event_id,
+        credential_label=credential_label,
+    )
+    if not result.ok:
+        logger.error(
+            "Credential change alert delivery failed (user_id=%s, event_id=%s, error_code=%s).",
+            user_id,
+            event_id,
+            result.error_code or "EMAIL_DELIVERY_FAILED",
+        )
+
+
 def _distance_km(first: Dict[str, Any], second: Dict[str, Any]) -> Optional[float]:
     try:
         lat1, lon1 = math.radians(float(first["latitude"])), math.radians(float(first["longitude"]))
@@ -787,16 +921,86 @@ def _incident_belongs_to_tenant(session, incident_id: str, tenant_id: str) -> Op
     )
 
 
+def _auth_refresh_cookie_options() -> Dict[str, Any]:
+    host = request.host.split(":", 1)[0].strip("[]").lower()
+    local_hosts = {"localhost", "127.0.0.1", "::1"}
+    configured_domain = os.getenv("PESAGUARD_COOKIE_DOMAIN")
+    default_domain = ".pesaguard.co.ke" if host == "pesaguard.co.ke" or host.endswith(".pesaguard.co.ke") else ""
+    domain = (configured_domain if configured_domain is not None else default_domain).strip() or None
+    configured_secure = os.getenv("PESAGUARD_REFRESH_COOKIE_SECURE")
+    secure = (
+        configured_secure.strip().lower() in {"1", "true", "yes", "on"}
+        if configured_secure is not None
+        else request.is_secure or (host not in local_hosts and bool(host))
+    )
+    return {
+        "domain": domain,
+        "httponly": True,
+        "secure": secure,
+        "samesite": "Lax",
+        "path": os.getenv("PESAGUARD_REFRESH_COOKIE_PATH", "/api/v1/auth").strip() or "/api/v1/auth",
+        "max_age": 30 * 24 * 60 * 60,
+    }
+
+
+def _set_auth_refresh_cookie(response: Response, token: str) -> None:
+    cookie_name = os.getenv("PESAGUARD_REFRESH_COOKIE_NAME", "pesaguard_refresh_token").strip()
+    response.set_cookie(cookie_name or "pesaguard_refresh_token", token, **_auth_refresh_cookie_options())
+
+
+def _delete_auth_refresh_cookie(response: Response) -> None:
+    cookie_name = os.getenv("PESAGUARD_REFRESH_COOKIE_NAME", "pesaguard_refresh_token").strip()
+    options = _auth_refresh_cookie_options()
+    response.delete_cookie(
+        cookie_name or "pesaguard_refresh_token",
+        domain=options["domain"],
+        path=options["path"],
+        secure=options["secure"],
+        httponly=options["httponly"],
+        samesite=options["samesite"],
+    )
+
+
 @app.after_request
 def _inject_security_headers(response: Response) -> Response:
     """Inject robust security and CORS headers into all API responses."""
-    response.headers["Access-Control-Allow-Origin"] = os.getenv("PESAGUARD_ALLOWED_ORIGIN", "")
-    response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
-    response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+    origin = request.headers.get("Origin", "").strip()
+    configured_origins = {
+        item.strip()
+        for item in os.getenv(
+            "PESAGUARD_CORS_ALLOWED_ORIGINS",
+            "https://pesaguard.co.ke,https://app.pesaguard.co.ke,https://docs.pesaguard.co.ke,"
+            "https://developers.pesaguard.co.ke,https://status.pesaguard.co.ke",
+        ).split(",")
+        if item.strip()
+    }
+    legacy_origin = os.getenv("PESAGUARD_ALLOWED_ORIGIN", "").strip()
+    if legacy_origin:
+        configured_origins.add(legacy_origin)
+    if origin in configured_origins:
+        response.headers["Access-Control-Allow-Origin"] = origin
+        vary = {item.strip() for item in response.headers.get("Vary", "").split(",") if item.strip()}
+        vary.add("Origin")
+        response.headers["Vary"] = ", ".join(sorted(vary))
+        response.headers["Access-Control-Allow-Credentials"] = "true"
+    response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
+    response.headers["Access-Control-Allow-Headers"] = (
+        "Accept, Content-Type, Authorization, Idempotency-Key, X-Request-ID, X-Correlation-ID"
+    )
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["X-XSS-Protection"] = "1; mode=block"
     response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    request_path = request.path.rstrip("/")
+    if request_path.endswith("/auth/logout") and response.status_code < 400:
+        _delete_auth_refresh_cookie(response)
+    elif "/auth/" in request_path and response.is_json:
+        payload = response.get_json(silent=True)
+        if isinstance(payload, dict) and isinstance(payload.get("data"), dict):
+            payload = payload["data"]
+        refresh_token = payload.get("refresh_token") if isinstance(payload, dict) else None
+        if isinstance(refresh_token, str) and refresh_token.strip():
+            _set_auth_refresh_cookie(response, refresh_token.strip())
     return response
 
 
@@ -860,8 +1064,9 @@ def _argon2_verify_password(password_hash: str, password: str) -> bool:
         return False
 
 
-def _password_reset_token_hash(token: str) -> str:
-    return hmac.new(os.getenv("JWT_SECRET_KEY", "").encode("utf-8"), token.encode("utf-8"), hashlib.sha256).hexdigest()
+def _password_reset_token_hash(token: str, user_id: str = "") -> str:
+    message = f"password_reset:{user_id}:{token}".encode("utf-8")
+    return hmac.new(os.getenv("JWT_SECRET_KEY", "").encode("utf-8"), message, hashlib.sha256).hexdigest()
 
 
 def _active_password_credential(session, user_id: str, tenant_id: str) -> Optional[PasswordCredential]:
@@ -1111,6 +1316,7 @@ def _persist_email_verification(user_record: UserAccount, token: Optional[str] =
         "expires_at": (_now_utc() + timedelta(minutes=30)).isoformat(),
     }
     attrs["email_verified"] = False
+    attrs.setdefault("onboarding_completed", False)
     user_record.attributes = attrs
     return generated
 
@@ -1127,27 +1333,46 @@ def _normalize_registration_email(value: Any) -> Optional[str]:
     return normalized
 
 
+def _mask_email(email: Optional[str]) -> Optional[str]:
+    if not email or "@" not in email:
+        return None
+    local, domain = email.rsplit("@", 1)
+    if len(local) <= 3:
+        masked = f"{local[:1]}***"
+    else:
+        masked = f"{local[:2]}***{local[-1:]}"
+    return f"{masked}@{domain}"
+
+
 def _is_production_environment() -> bool:
     return runtime_environment() == "production"
 
 
-def _deliver_verification_email(tenant_id: str, user_id: str, email: Optional[str], token: str) -> bool:
-    """Deliver verification through the configured notification service in production."""
+def _deliver_verification_email(
+    tenant_id: str,
+    user_id: str,
+    email: Optional[str],
+    token: str,
+    *,
+    is_resend: bool = False,
+) -> MailResult:
+    """Deliver a verification code through the centralized Resend mailer."""
     subject = "Verify your PesaGuard account"
-    body = f"Use this verification token to activate your account: {token}"
-    delivered = False
-    error = None
-    if not _is_production_environment():
-        status = "skipped"
-        error = "development delivery disabled"
-    elif not email or not email_service.smtp_server:
-        status = "failed"
-        error = "verification email delivery is not configured"
-    else:
-        delivered, error = email_service._send_email(
-            email, subject, email_service.build_notice_html(subject, body), body
-        )
-        status = "sent" if delivered else "failed"
+    if not email:
+        return MailResult(False, error_code="EMAIL_DELIVERY_FAILED", error_reason="MISSING_RECIPIENT")
+    with SessionLocal() as lookup:
+        active_challenge = lookup.query(CommunicationOtpChallenge).filter_by(
+            tenant_id=tenant_id,
+            recipient=email,
+            purpose="email_verification",
+        ).order_by(CommunicationOtpChallenge.created_at.desc()).first()
+        otp_window_id = active_challenge.id if active_challenge is not None else uuid.uuid4().hex
+
+    mailer = send_resend_otp_email if is_resend else send_verification_otp_email
+    result = mailer(to=email, code=token, expires_in_minutes=5, user_id=user_id, otp_window_id=otp_window_id)
+    delivered = result.ok
+    error = result.error_code
+    status = "sent" if delivered else "failed"
 
     session = SessionLocal()
     try:
@@ -1158,11 +1383,24 @@ def _deliver_verification_email(tenant_id: str, user_id: str, email: Optional[st
             report_type="email_verification",
             subject=subject,
             status=status,
-            content_hash=hashlib.sha256(f"verification:{email or ''}".encode("utf-8")).hexdigest(),
+            content_hash=hashlib.sha256(f"verification:{email}".encode("utf-8")).hexdigest(),
             error_message=error,
             sent_at=_now_utc() if delivered else None,
             created_at=_now_utc(),
         ))
+        challenge = session.query(CommunicationOtpChallenge).filter_by(
+            tenant_id=tenant_id,
+            recipient=email,
+            purpose="email_verification",
+        ).order_by(CommunicationOtpChallenge.created_at.desc()).first()
+        if challenge is not None:
+            context = dict(challenge.context_json or {})
+            context["delivery_status"] = "SENT" if delivered else "FAILED"
+            if delivered:
+                context.pop("delivery_failed", None)
+            else:
+                context["delivery_failed"] = True
+            challenge.context_json = context
         if not delivered and status == "failed":
             session.query(PasswordlessChallenge).filter_by(
                 user_id=user_id,
@@ -1172,28 +1410,74 @@ def _deliver_verification_email(tenant_id: str, user_id: str, email: Optional[st
         session.commit()
     finally:
         session.close()
-    if error and status == "failed":
-        logger.error("Verification email delivery failed: %s", error)
-    return delivered or status == "skipped"
+    return result
 
 
-def _deliver_password_reset_email(tenant_id: str, user_id: str, email: Optional[str], token: str) -> bool:
-    """Persist reset-email delivery and revoke the reset state when delivery fails."""
-    subject = "Reset your PesaGuard password"
-    body = f"Use this password-reset token within 20 minutes: {token}"
-    delivered = False
-    error = None
-    if not _is_production_environment():
-        status = "skipped"
-        error = "development delivery disabled"
-    elif not email or not email_service.smtp_server:
-        status = "failed"
-        error = "password reset email delivery is not configured"
-    else:
-        delivered, error = email_service._send_email(
-            email, subject, email_service.build_notice_html(subject, body), body
+def _send_welcome_email_once(user_record: UserAccount) -> None:
+    session = SessionLocal()
+    try:
+        stored = session.get(UserAccount, user_record.id)
+        if stored is None:
+            logger.error("Welcome email skipped because the account disappeared (user_id=%s).", user_record.id)
+            return
+        attributes = dict(stored.attributes or {})
+        if attributes.get("welcome_email_sent_at"):
+            return
+        identity = session.get(UserIdentity, stored.id)
+        full_name = (
+            (identity.display_name if identity else None)
+            or " ".join(filter(None, (
+                identity.first_name if identity else None,
+                identity.last_name if identity else None,
+            )))
+            or stored.username
+            or "there"
         )
-        status = "sent" if delivered else "failed"
+        result = send_welcome_onboarding_email(
+            to=stored.email or "",
+            full_name=full_name,
+            dashboard_url=os.getenv("PESAGUARD_APP_URL", "https://app.pesaguard.co.ke") + "/onboarding",
+            user_id=stored.id,
+        )
+        if result.ok:
+            attributes["welcome_email_sent_at"] = _now_utc().isoformat()
+            stored.attributes = attributes
+            session.commit()
+            user_record.attributes = attributes
+        else:
+            logger.error(
+                "Welcome email delivery failed (user_id=%s, error_code=%s).",
+                stored.id,
+                result.error_code or "EMAIL_DELIVERY_FAILED",
+            )
+    except SQLAlchemyError:
+        session.rollback()
+        logger.exception("Welcome email state persistence failed (user_id=%s).", user_record.id)
+    finally:
+        session.close()
+
+
+def _deliver_password_reset_email(
+    tenant_id: str,
+    user_id: str,
+    email: Optional[str],
+    token: str,
+    otp_window_id: str,
+) -> bool:
+    """Persist reset-email delivery status without storing the one-time code."""
+    subject = "Reset your PesaGuard password"
+    if not email:
+        return False
+    result = send_password_reset_otp_email(
+        to=email,
+        code=token,
+        expires_in_minutes=5,
+        user_id=user_id,
+        otp_window_id=otp_window_id,
+    )
+    delivered = result.ok
+    error = result.error_code
+    status = "sent" if delivered else "failed"
     session = SessionLocal()
     try:
         session.add(EmailNotification(
@@ -1209,11 +1493,11 @@ def _deliver_password_reset_email(tenant_id: str, user_id: str, email: Optional[
             created_at=_now_utc(),
         ))
         if status == "failed":
-            session.query(PasswordResetState).filter_by(
-                user_id=user_id,
-                tenant_id=tenant_id,
-                status="PENDING",
-            ).update({PasswordResetState.status: "REVOKED"}, synchronize_session=False)
+            challenge = session.get(CommunicationOtpChallenge, otp_window_id)
+            if challenge is not None:
+                context = dict(challenge.context_json or {})
+                context["delivery_failed"] = True
+                challenge.context_json = context
         session.commit()
     finally:
         session.close()
@@ -1223,8 +1507,29 @@ def _deliver_password_reset_email(tenant_id: str, user_id: str, email: Optional[
 
 
 def _create_email_verification_state(session, account: UserAccount) -> str:
-    """Issue a hashed, expiring, single-active email verification challenge."""
-    token = secrets.token_urlsafe(32)
+    """Issue a hashed 6-digit OTP with a 5-minute expiry and resend cooldown."""
+    latest = session.query(CommunicationOtpChallenge).filter_by(
+        tenant_id=account.tenant_id,
+        recipient=account.email or "",
+        purpose="email_verification",
+    ).order_by(CommunicationOtpChallenge.created_at.desc()).first()
+    latest_context = dict(latest.context_json or {}) if latest is not None else {}
+    retry_after_delivery_failure = bool(
+        latest_context.get("delivery_failed") or latest_context.get("delivery_status") == "FAILED"
+    )
+    try:
+        _, token = issue_otp(
+            session,
+            tenant_id=account.tenant_id,
+            recipient=account.email or "",
+            purpose="email_verification",
+            ttl_seconds=300,
+            ip_address=request.remote_addr if request else None,
+            context={"user_id": account.id, "delivery_status": "PENDING"},
+            allow_immediate_retry=retry_after_delivery_failure,
+        )
+    except OtpRateLimited as exc:
+        raise
     session.query(PasswordlessChallenge).filter_by(
         user_id=account.id,
         tenant_id=account.tenant_id,
@@ -1234,15 +1539,15 @@ def _create_email_verification_state(session, account: UserAccount) -> str:
         id=f"email_verify_{uuid.uuid4().hex[:16]}",
         user_id=account.id,
         tenant_id=account.tenant_id,
-        token_hash=_password_reset_token_hash(token),
+        token_hash=_password_reset_token_hash(token, account.id),
         status="pending",
         created_at=_now_utc(),
-        expires_at=_now_utc() + timedelta(minutes=30),
+        expires_at=_now_utc() + timedelta(minutes=5),
         attempts=0,
     ))
     attrs = dict(account.attributes or {})
     attrs["email_verified"] = False
-    attrs["email_verification_expires_at"] = (_now_utc() + timedelta(minutes=30)).isoformat()
+    attrs["email_verification_expires_at"] = (_now_utc() + timedelta(minutes=5)).isoformat()
     attrs.pop("email_verification", None)
     account.attributes = attrs
     return token
@@ -1294,15 +1599,40 @@ def _register_local_user(data: Dict[str, Any]) -> Dict[str, Any]:
                 _registration_audit(session, existing, "registration.duplicate", "denied")
                 session.commit()
                 return {"status": "accepted"}
-
-            verification_token = _create_email_verification_state(session, existing)
+            try:
+                verification_token = _create_email_verification_state(session, existing)
+            except OtpRateLimited as exc:
+                existing.status = "pending_verification"
+                session.commit()
+                return {
+                    "status": "verification_resent",
+                    "delivery_status": "FAILED",
+                    "cooldown_seconds": exc.retry_after_seconds,
+                    "error_reason": "COOLDOWN_ACTIVE",
+                    "user": {
+                        "id": existing.id,
+                        "username": existing.username,
+                        "email": existing.email,
+                        "tenant_id": existing.tenant_id,
+                        "roles": existing.roles,
+                        "status": existing.status,
+                    },
+                }
             existing.status = "pending_verification"
             _upsert_user_identity(session, existing, email_verified=False, first_name=first_name, last_name=last_name, display_name=display_name, phone=phone)
             _registration_audit(session, existing, "registration.verification_resent")
             session.commit()
-            _deliver_verification_email(existing.tenant_id, existing.id, existing.email, verification_token)
+            delivery_result = _deliver_verification_email(
+                existing.tenant_id, existing.id, existing.email, verification_token, is_resend=True,
+            )
+            delivered = delivery_result.ok
             result = {
                 "status": "verification_resent",
+                "delivery_status": "SENT" if delivered else "FAILED",
+                "cooldown_seconds": 60 if delivered else 0,
+                "provider": getattr(delivery_result, "provider", "unknown") if delivered else "none",
+                "fallback_used": bool(getattr(delivery_result, "fallback_used", False)),
+                **({"error_reason": delivery_result.error_reason or delivery_result.error_code} if not delivered else {}),
                 "user": {
                     "id": existing.id,
                     "username": existing.username,
@@ -1329,6 +1659,7 @@ def _register_local_user(data: Dict[str, Any]) -> Dict[str, Any]:
             permissions=AuthRBAC._get_permissions_for_roles(["operator"]),
             attributes={
                 "email_verified": False,
+                "onboarding_completed": False,
                 "failed_login_count": 0,
                 "password_expires_at": (_now_utc() + timedelta(days=int(os.getenv("PESAGUARD_PASSWORD_EXPIRY_DAYS", "90")))).isoformat(),
             },
@@ -1350,8 +1681,16 @@ def _register_local_user(data: Dict[str, Any]) -> Dict[str, Any]:
         )
         _registration_audit(session, account, "registration.created")
         session.commit()
-        _deliver_verification_email(account.tenant_id, account.id, account.email, verification_token)
+        delivery_result = _deliver_verification_email(
+            account.tenant_id, account.id, account.email, verification_token,
+        )
+        delivered = delivery_result.ok
         result = {
+            "delivery_status": "SENT" if delivered else "FAILED",
+            "cooldown_seconds": 60 if delivered else 0,
+            "provider": getattr(delivery_result, "provider", "unknown") if delivered else "none",
+            "fallback_used": bool(getattr(delivery_result, "fallback_used", False)),
+            **({"error_reason": delivery_result.error_reason or delivery_result.error_code} if not delivered else {}),
             "user": {
                 "id": account.id,
                 "username": account.username,
@@ -1370,40 +1709,6 @@ def _register_local_user(data: Dict[str, Any]) -> Dict[str, Any]:
         return {"error": "registration_failed", "message": "User registration failed due to an internal error."}
     finally:
         session.close()
-
-
-def _verify_local_email(user_record: UserAccount, token: str) -> bool:
-    attrs = dict(user_record.attributes or {})
-    with SessionLocal() as session:
-        challenge = session.query(PasswordlessChallenge).filter_by(
-            user_id=user_record.id,
-            tenant_id=user_record.tenant_id,
-            status="pending",
-        ).order_by(PasswordlessChallenge.created_at.desc()).first()
-        if challenge is None:
-            return False
-        if _is_expired(challenge.expires_at):
-            challenge.status = "expired"
-            session.commit()
-            return False
-        if challenge.attempts >= 5:
-            challenge.status = "failed"
-            session.commit()
-            return False
-        challenge.attempts += 1
-        if not hmac.compare_digest(challenge.token_hash, _password_reset_token_hash(token)):
-            challenge.status = "failed" if challenge.attempts >= 5 else "pending"
-            session.commit()
-            return False
-        challenge.status = "verified"
-        session.commit()
-    attrs["email_verified"] = True
-    attrs.pop("email_verification", None)
-    attrs.pop("email_verification_expires_at", None)
-    user_record.attributes = attrs
-    if user_record.status == "pending_verification":
-        user_record.status = "active"
-    return True
 
 
 def _login_protection_int(name: str, default: int, *, maximum: int = 1_000_000) -> int:
@@ -1762,14 +2067,16 @@ def _notify_password_expiration(user_record: UserAccount, expires_at: datetime) 
             return
         delivered = False
         error = None
-        if email_service.smtp_server:
-            body = f"Your PesaGuard password expires on {expires_at.isoformat()}. Change it before expiration."
-            subject = "PesaGuard password expiration notice"
-            delivered, error = email_service._send_email(
-                user_record.email, subject, email_service.build_notice_html(subject, body), body
-            )
-        else:
-            error = "email delivery is not configured"
+        body = f"Your PesaGuard password expires on {expires_at.isoformat()}. Change it before expiration."
+        subject = "PesaGuard password expiration notice"
+        mail_result = send_account_notice_email(
+            to=user_record.email,
+            subject=subject,
+            text=body,
+            template_type="password_expiration",
+            idempotency_key=f"password-expiration-{user_record.id}-{now.date().isoformat()}",
+        )
+        delivered, error = mail_result.ok, mail_result.error_code
         session.add(EmailNotification(
             id=f"email_{uuid.uuid4().hex[:12]}",
             tenant_id=user_record.tenant_id,
@@ -2101,12 +2408,17 @@ def _revoke_user_sessions(user_id: str, tenant_id: str, reason: str) -> None:
 def _issue_refresh_and_access_tokens(user_record: UserAccount, device_id: Optional[str] = None, user_agent: Optional[str] = None, ip_address: Optional[str] = None):
     session_id = f"sess_{uuid.uuid4().hex[:12]}"
     roles = list(user_record.roles or []) or ["operator"]
+    attrs = dict(user_record.attributes or {})
+    email_verified = bool(attrs.get("email_verified", False))
+    onboarding_completed = bool(attrs.get("onboarding_completed", False))
     access_token = AuthRBAC.generate_token(
         user_id=user_record.id,
         username=user_record.username,
         tenant_id=user_record.tenant_id,
         roles=roles,
         session_id=session_id,
+        email_verified=email_verified,
+        onboarding_completed=onboarding_completed,
     )
     refresh_token = AuthRBAC.generate_refresh_token(
         user_id=user_record.id,
@@ -2117,6 +2429,8 @@ def _issue_refresh_and_access_tokens(user_record: UserAccount, device_id: Option
         device_id=device_id,
         user_agent=user_agent,
         ip_address=ip_address,
+        email_verified=email_verified,
+        onboarding_completed=onboarding_completed,
     )
     return access_token, refresh_token, session_id
 
@@ -2170,6 +2484,8 @@ def _create_session_record(
             session_metadata={
                 "source": "local-password",
                 "device_id": device_id,
+                "email_verified": bool((user_record.attributes or {}).get("email_verified", False)),
+                "onboarding_completed": bool((user_record.attributes or {}).get("onboarding_completed", False)),
                 "risk": {
                     "score": (risk_result or {}).get("risk_score", 0),
                     "level": (risk_result or {}).get("risk_level", "low"),
@@ -2500,6 +2816,7 @@ def _authentication_audit(
     """Persist authentication telemetry without storing credentials or raw identifiers."""
     session = SessionLocal()
     try:
+        normalized_outcome = outcome if outcome in {"denied", "failure", "partial", "success"} else "failure"
         details = {
             "identifier_hash": _password_reset_token_hash(identifier or ""),
             "reason": reason or "unspecified",
@@ -2511,7 +2828,7 @@ def _authentication_audit(
             actor_type="user" if actor_id or user_id else "anonymous",
             action=action,
             category="authentication",
-            outcome=outcome,
+            outcome=normalized_outcome,
             resource_type="user_identity" if user_id else "authentication",
             resource_id=user_id,
             actor_authentication_method="password" if action.startswith("login") else None,
@@ -2608,7 +2925,7 @@ def login():
         ).hexdigest()
     location_info = _trusted_location_from_request()
 
-    if _is_production_environment() and not ENABLE_REDIS_RATE_LIMITING:
+    if runtime_environment() == "production" and not ENABLE_REDIS_RATE_LIMITING:
         _authentication_audit(tenant_id, "login.failed", "unavailable", identifier=str(username or ""), reason="distributed_rate_limiter_not_configured")
         return jsonify({
             "error": "rate_limiter_unavailable",
@@ -2626,10 +2943,6 @@ def login():
         if user_record.status in {"suspended", "deactivated", "deleted"}:
             _authentication_audit(tenant_id, "login.failed", "denied", user_id=user_record.id, identifier=str(username), reason="account_unavailable")
             return jsonify({"error": "invalid_credentials", "message": "Invalid email or password."}), 401
-        if user_record.status == "pending_verification":
-            _authentication_audit(tenant_id, "login.failed", "denied", user_id=user_record.id, identifier=str(username), reason="email_not_verified")
-            return jsonify({"error": "invalid_credentials", "message": "Invalid email or password."}), 401
-
         lock_deadline = _check_account_lockout(user_record)
         if lock_deadline is not None:
             _authentication_audit(tenant_id, "login.failed", "denied", user_id=user_record.id, identifier=str(username), reason="account_locked")
@@ -2725,6 +3038,20 @@ def login():
             response = jsonify({"error": "invalid_credentials", "message": "Invalid username or password."})
             response.headers["Retry-After"] = str(max(1, int(failure_state.get("progressive_delay_seconds", 1) or 1)))
             return response, 401
+
+        if user_record.status == "pending_verification" or not bool((user_record.attributes or {}).get("email_verified", False)):
+            _authentication_audit(
+                tenant_id,
+                "login.verification_required",
+                "success",
+                user_id=user_record.id,
+                identifier=str(username),
+                reason="email_not_verified",
+            )
+            return jsonify({
+                "error": "email_verification_required",
+                "message": "Verify your email address to continue.",
+            }), 403
 
         risk_result, revoked_device = _assess_login_risk(
             user_record,
@@ -2852,6 +3179,7 @@ def login():
             location_info=location_info,
             risk_result=risk_result,
         )
+        _send_login_detected_alert(user_record, session_id)
         _authentication_audit(tenant_id, "login.succeeded", "success", user_id=user_record.id, identifier=str(username), reason="password_verified")
         principal = _build_local_jwt_user(user_record)
         return jsonify({
@@ -2866,10 +3194,14 @@ def login():
                 "tenant_id": principal.tenant_id,
                 "roles": principal.roles,
                 "permissions": principal.permissions,
+                "email_verified": bool((user_record.attributes or {}).get("email_verified", False)),
+                "onboarding_completed": bool((user_record.attributes or {}).get("onboarding_completed", False)),
             },
             "user_id": principal.user_id,
             "username": principal.username,
             "tenant_id": principal.tenant_id,
+            "email_verified": bool((user_record.attributes or {}).get("email_verified", False)),
+            "onboarding_completed": bool((user_record.attributes or {}).get("onboarding_completed", False)),
             "roles": principal.roles,
             "permissions": principal.permissions,
             "expires_in": AuthRBAC.ACCESS_TOKEN_TTL_MINUTES * 60,
@@ -2959,6 +3291,8 @@ def login():
         ip_address=request.remote_addr,
     )
 
+    legacy_email = user.get("email") or (username if "@" in str(username) else None)
+    _send_login_detected_alert_for_email(user_id, legacy_email, session_id)
     logger.info("Successful login for username=%s tenant_id=%s", username, user["tenant_id"])
     _authentication_audit(user["tenant_id"], "login.succeeded", "success", user_id=f"user_{username}", identifier=str(username), reason="password_verified")
     return jsonify({
@@ -2981,11 +3315,16 @@ def login():
 def refresh_auth_tokens():
     """Rotate a single-use refresh token and return its replacement token pair."""
     payload = request.get_json(silent=True)
+    if payload is None:
+        payload = {}
     if not isinstance(payload, dict):
         return _api_error("invalid_request", "A JSON object is required.", 400)
-    token = payload.get("refresh_token")
+    token = payload.get("refresh_token") or request.cookies.get(
+        os.getenv("PESAGUARD_REFRESH_COOKIE_NAME", "pesaguard_refresh_token").strip()
+        or "pesaguard_refresh_token"
+    )
     if not isinstance(token, str) or not token.strip():
-        return _api_error("invalid_request", "refresh_token is required.", 400)
+        return _api_error("session_expired", "Your session expired. Verify your email to continue.", 401)
 
     rotated = AuthRBAC.rotate_refresh_token(
         token.strip(),
@@ -2994,20 +3333,36 @@ def refresh_auth_tokens():
         ip_address=request.remote_addr,
     )
     if rotated is None:
-        return _api_error("invalid_grant", "Refresh token is invalid, expired, revoked, or already used.", 401)
+        return _api_error("session_expired", "Your session expired. Verify your email to continue.", 401)
 
     user, replacement_refresh_token = rotated
+    with SessionLocal() as lookup_session:
+        account = lookup_session.query(UserAccount).filter_by(
+            id=user.user_id,
+            tenant_id=user.tenant_id,
+        ).first()
+    lifecycle = dict(account.attributes or {}) if account is not None else {}
+    email_verified = bool(lifecycle.get("email_verified", False))
+    onboarding_completed = bool(lifecycle.get("onboarding_completed", False))
     access_token = AuthRBAC.generate_token(
         user_id=user.user_id,
         username=user.username,
         tenant_id=user.tenant_id,
         roles=user.roles,
+        email_verified=email_verified,
+        onboarding_completed=onboarding_completed,
     )
     return jsonify({
         "access_token": access_token,
         "refresh_token": replacement_refresh_token,
         "token_type": "Bearer",
         "expires_in": AuthRBAC.ACCESS_TOKEN_TTL_MINUTES * 60,
+        "session_id": user.session_id,
+        "user_id": user.user_id,
+        "username": user.username,
+        "tenant_id": user.tenant_id,
+        "email_verified": email_verified,
+        "onboarding_completed": onboarding_completed,
     }), 200
 
 
@@ -3017,11 +3372,45 @@ def register_user():
     """Create a new local user account with password and email verification rules."""
     data = request.json or {}
     result = _register_local_user(data)
-    if result.get("status") in {"accepted", "verification_resent"}:
+    if result.get("status") == "accepted":
         return jsonify({"status": "accepted"}), 202
+    if result.get("status") == "verification_resent":
+        email = _normalize_registration_email((request.json or {}).get("email"))
+        return jsonify({
+            "ok": True,
+            "status": "accepted",
+            "nextStep": "/verify-email",
+            "masked_email": _mask_email(email) if email else None,
+            "maskedEmail": _mask_email(email) if email else None,
+            "cooldown_seconds": result.get("cooldown_seconds", 60),
+            "delivery_status": result.get("delivery_status", "SENT"),
+            "deliveryStatus": result.get("delivery_status", "SENT"),
+            "cooldownSeconds": result.get("cooldown_seconds", 60),
+            "provider": result.get("provider", "none"),
+            "fallbackUsed": result.get("fallback_used", False),
+            **({"error_reason": result["error_reason"]} if result.get("error_reason") else {}),
+            **({"errorReason": result["error_reason"]} if result.get("error_reason") else {}),
+            **({"failureReason": result["error_reason"]} if result.get("error_reason") else {}),
+        }), 202
     if "error" in result:
         return jsonify(result), 400
-    return jsonify({"status": "success", **result}), 201
+    email = _normalize_registration_email((request.json or {}).get("email"))
+    return jsonify({
+        "ok": True,
+        "status": "success",
+        **result,
+        "nextStep": "/verify-email",
+        "masked_email": _mask_email(email) if email else None,
+        "maskedEmail": _mask_email(email) if email else None,
+        "cooldown_seconds": result.get("cooldown_seconds", 60),
+        "delivery_status": result.get("delivery_status", "SENT"),
+        "deliveryStatus": result.get("delivery_status", "SENT"),
+        "cooldownSeconds": result.get("cooldown_seconds", 60),
+        "provider": result.get("provider", "none"),
+        "fallbackUsed": result.get("fallback_used", False),
+        **({"errorReason": result["error_reason"]} if result.get("error_reason") else {}),
+        **({"failureReason": result["error_reason"]} if result.get("error_reason") else {}),
+    }), 201
 
 
 @_idempotent_route("/auth/verify-email", methods=["POST"])
@@ -3040,11 +3429,72 @@ def verify_email():
     if user_record is None:
         return jsonify({"error": "invalid_verification_token", "message": "The verification token is invalid or expired."}), 400
 
-    if not _verify_local_email(user_record, token):
-        return jsonify({"error": "invalid_verification_token", "message": "The verification token is invalid or expired."}), 400
+    challenge = SessionLocal()
+    verification_state = "invalid"
+    remaining_attempts = 0
+    excess_attempt_challenge_id = None
+    try:
+        stored_challenge = challenge.query(CommunicationOtpChallenge).filter_by(
+            tenant_id=tenant_id,
+            recipient=email,
+            purpose="email_verification",
+        ).order_by(CommunicationOtpChallenge.created_at.desc()).first()
+        if stored_challenge is not None:
+            now = _now_utc()
+            expires_at = stored_challenge.expires_at
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=timezone.utc)
+            if expires_at <= now:
+                verification_state = "expired"
+            elif stored_challenge.attempts >= stored_challenge.max_attempts:
+                verification_state = "max_attempts"
+            else:
+                attempts_before_verification = stored_challenge.attempts
+                if verify_otp(challenge, stored_challenge, token, now=now):
+                    verification_state = "verified"
+                else:
+                    remaining_attempts = max(
+                        0,
+                        stored_challenge.max_attempts - stored_challenge.attempts,
+                    )
+                    verification_state = "max_attempts" if remaining_attempts == 0 else "invalid"
+                    if remaining_attempts == 0 and attempts_before_verification < stored_challenge.max_attempts:
+                        excess_attempt_challenge_id = stored_challenge.id
+        challenge.commit()
+    finally:
+        challenge.close()
+
+    if excess_attempt_challenge_id:
+        _send_excess_otp_attempt_alert(
+            user_record.id,
+            email,
+            excess_attempt_challenge_id,
+            "email verification",
+        )
+
+    if verification_state == "expired":
+        return jsonify({"error": "OTP_EXPIRED", "message": "This verification code has expired. Request a new code."}), 400
+    if verification_state == "max_attempts":
+        return jsonify({"error": "OTP_MAX_ATTEMPTS", "message": "Too many incorrect attempts. Request a new verification code."}), 423
+    if verification_state != "verified":
+        return jsonify({
+            "error": "OTP_INVALID",
+            "remaining_attempts": remaining_attempts,
+            "message": f"Incorrect verification code. Check the 6 digits and try again ({remaining_attempts} attempts left).",
+        }), 400
+
+    verified_attributes = dict(user_record.attributes or {})
+    verified_attributes["email_verified"] = True
+    verified_attributes.setdefault("onboarding_completed", False)
+    verified_attributes.pop("email_verification", None)
+    verified_attributes.pop("email_verification_expires_at", None)
+    user_record.attributes = verified_attributes
+    if user_record.status == "pending_verification":
+        user_record.status = "active"
 
     session = SessionLocal()
     verified_account = None
+    verified_full_name = None
     try:
         stored = session.get(UserAccount, user_record.id)
         if stored is not None:
@@ -3058,11 +3508,19 @@ def verify_email():
             )
             session.commit()
             verified_account = stored
+            identity = session.get(UserIdentity, stored.id)
+            if identity is not None:
+                verified_full_name = (
+                    identity.display_name
+                    or " ".join(filter(None, (identity.first_name, identity.last_name)))
+                    or None
+                )
     finally:
         session.close()
 
     if verified_account is None:
         return _api_error("user_not_found", "User account could not be activated.", 404)
+    _send_welcome_email_once(verified_account)
     access_token, refresh_token, session_id = _issue_refresh_and_access_tokens(
         verified_account,
         device_id=data.get("device_id"),
@@ -3077,15 +3535,152 @@ def verify_email():
         request.remote_addr,
         authentication_method="email_verification",
     )
+    onboarding_completed = bool(
+        (verified_account.attributes or {}).get("onboarding_completed", False)
+    )
+    redirect_to = "/dashboard" if onboarding_completed else "/onboarding"
+    missing_session_fields = [
+        name
+        for name, value in (
+            ("access_token", access_token),
+            ("refresh_token", refresh_token),
+            ("session_id", session_id),
+            ("user.id", verified_account.id),
+            ("user.email", verified_account.email),
+        )
+        if not value
+    ]
+    if missing_session_fields:
+        logger.error(
+            "Email verification session validation failed (missing_fields=%s, user_id=%s).",
+            ",".join(missing_session_fields),
+            verified_account.id,
+        )
+        return _api_error(
+            "session_creation_failed",
+            "The verified account session could not be completed.",
+            500,
+        )
     return jsonify({
-        "status": "verified",
+        "ok": True,
+        "status": "VERIFIED",
+        "redirectTo": redirect_to,
+        "redirect_to": redirect_to,
+        "email_verified": True,
+        "onboarding_completed": onboarding_completed,
         "user_id": user_record.id,
         "email": email,
         "tenant_id": tenant_id,
+        "username": verified_account.username,
+        "user": {
+            "id": verified_account.id,
+            "email": verified_account.email,
+            "username": verified_account.username,
+            "fullName": verified_full_name,
+            "emailVerified": True,
+            "email_verified": True,
+            "onboardingCompleted": onboarding_completed,
+            "onboarding_completed": onboarding_completed,
+        },
         "access_token": access_token,
         "refresh_token": refresh_token,
         "session_id": session_id,
+        "expires_in": AuthRBAC.ACCESS_TOKEN_TTL_MINUTES * 60,
     }), 200
+
+
+@_idempotent_route("/auth/onboarding", methods=["GET"])
+@require_auth()
+def get_onboarding_status():
+    """Return the initial onboarding contract for an authenticated user."""
+    principal = getattr(g, "user", None)
+    user_id = str(getattr(principal, "user_id", "") or "").strip()
+    tenant_id = str(getattr(principal, "tenant_id", "default") or "default").strip() or "default"
+    if not user_id:
+        return _api_error("user_not_found", "Authenticated user could not be resolved.", 404)
+
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(id=user_id, tenant_id=tenant_id).first()
+        if account is None:
+            return _api_error("user_not_found", "Authenticated user could not be resolved.", 404)
+        identity = session.get(UserIdentity, account.id)
+        attributes = dict(account.attributes or {})
+        onboarding_completed = bool(attributes.get("onboarding_completed", False))
+        display_name = (
+            (identity.display_name if identity else None)
+            or " ".join(filter(None, (identity.first_name, identity.last_name))) if identity else None
+        ) or account.username
+        onboarding_data = {
+            "organization_name": "",
+            "organization_description": "",
+            "legal_registered_name": "",
+            "organization_type": "",
+            "organization_type_other": "",
+            "industry": "",
+            "industry_other": "",
+            "registration_status": "In progress",
+            "registration_number": "",
+            "incorporation_date": "",
+            "registration_country": "Kenya",
+            "registration_authority": "",
+            "tax_identifier": "",
+            "verification_people": [],
+            "ownership_records": [],
+            "authorized_representatives": [],
+            "license_sector": "not_applicable",
+            "employee_count": "",
+            "branch_count": "",
+            "business_size": "",
+            "finance_user_count": "",
+            "country": "Kenya",
+            "region": "",
+            "city": "",
+            "physical_address": "",
+            "postal_address": "",
+            "postal_code": "",
+            "business_email": account.email,
+            "contact_phone": "",
+            "business_website": "",
+            "organization_logo": "",
+            "primary_contact_name": display_name,
+            "primary_contact_title": "",
+            "primary_contact_email": account.email,
+            "primary_contact_phone": "",
+            "preferred_display_name": display_name,
+            "workspace_name": "",
+            "workspace_slug": "",
+            "default_currency": "KES",
+            "time_zone": "Africa/Nairobi",
+            "use_cases": [],
+            "monthly_volume": "",
+            "reconciliation_method": "",
+            "terms_accepted": False,
+            "payment_source": "",
+            "record_source": "",
+            "selected_source_ids": [],
+            "selected_service_ids": [],
+            "financial_source_configurations": {},
+            "mpesa_configuration_draft": {
+                "shortcode": "",
+                "shortcode_type": "",
+                "business_identifier_name": "",
+                "register_callbacks": False,
+            },
+            "reconciliation_draft": None,
+        }
+        return jsonify({
+            "onboarding_required": not onboarding_completed,
+            "current_step": "complete" if onboarding_completed else "organization",
+            "data": onboarding_data,
+            "supported_currencies": ["KES"],
+            "supported_time_zones": ["Africa/Nairobi", "UTC"],
+            "organization_id": attributes.get("organization_id"),
+            "user": {
+                "display_name": display_name,
+                "email": account.email,
+                "email_verified": bool(attributes.get("email_verified", False)),
+            },
+        }), 200
 
 
 @_idempotent_route("/auth/verify-email/resend", methods=["POST"])
@@ -3095,7 +3690,14 @@ def resend_verification_email():
     data = request.json or {}
     email = _normalize_registration_email(data.get("email"))
     tenant_id = str(data.get("tenant_id") or "default").strip() or "default"
-    response = {"status": "accepted"}
+    response = {
+        "ok": True,
+        "status": "accepted",
+        "delivery_status": "FAILED",
+        "cooldown_seconds": 0,
+        "error_reason": "UNAVAILABLE",
+        "provider": "none",
+    }
     if not email:
         return jsonify(response), 202
 
@@ -3104,16 +3706,393 @@ def resend_verification_email():
         account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).first()
         if account is None or account.status not in {"pending_verification", "locked"}:
             session.commit()
-            return jsonify(response), 202
-        token = _create_email_verification_state(session, account)
+            return jsonify({**response, "ok": True, "provider": "none"}), 202
+        try:
+            token = _create_email_verification_state(session, account)
+        except OtpRateLimited as exc:
+            session.rollback()
+            error_code = "COOLDOWN_ACTIVE" if exc.reason == "resend_cooldown" else "RESEND_RATE_LIMITED"
+            return jsonify({
+                "error": error_code,
+                "code": error_code,
+                "retryAfterSeconds": exc.retry_after_seconds,
+                "retry_after_seconds": exc.retry_after_seconds,
+                "message": f"Please wait {exc.retry_after_seconds}s before requesting another verification code.",
+            }), 429
         account.status = "pending_verification"
         _upsert_user_identity(session, account, email_verified=False)
         _registration_audit(session, account, "registration.verification_resent")
         session.commit()
-        _deliver_verification_email(account.tenant_id, account.id, account.email, token)
+        delivery_result = _deliver_verification_email(
+            account.tenant_id, account.id, account.email, token, is_resend=True,
+        )
+        if not delivery_result.ok:
+            return jsonify({
+                "ok": True,
+                "status": "RESENT",
+                "delivery_status": "FAILED",
+                "deliveryStatus": "FAILED",
+                "provider": "none",
+                "fallbackUsed": bool(getattr(delivery_result, "fallback_used", False)),
+                "cooldown_seconds": 0,
+                "cooldownSeconds": 0,
+                "masked_email": _mask_email(account.email),
+                "maskedEmail": _mask_email(account.email),
+                "error_reason": delivery_result.error_reason or delivery_result.error_code or "EMAIL_DELIVERY_FAILED",
+                "errorReason": delivery_result.error_reason or delivery_result.error_code or "EMAIL_DELIVERY_FAILED",
+                "failureReason": delivery_result.error_reason or delivery_result.error_code or "EMAIL_DELIVERY_FAILED",
+            }), 202
         if not _is_production_environment():
             response["verification_token"] = token
-        return jsonify(response), 202
+        return jsonify({
+            "ok": True,
+            "status": "RESENT",
+            "delivery_status": "SENT",
+            "deliveryStatus": "SENT",
+            "provider": getattr(delivery_result, "provider", "unknown"),
+            "fallbackUsed": bool(getattr(delivery_result, "fallback_used", False)),
+            "masked_email": _mask_email(account.email),
+            "maskedEmail": _mask_email(account.email),
+            "cooldown_seconds": 60,
+            "cooldownSeconds": 60,
+            **({"verification_token": token} if not _is_production_environment() else {}),
+        }), 202
+    finally:
+        session.close()
+
+
+def _validated_post_otp_path(value: Any) -> Optional[str]:
+    if not isinstance(value, str) or not value.startswith("/") or value.startswith("//") or "\\" in value:
+        return None
+    if any(ord(character) < 32 for character in value):
+        return None
+    parsed = urlparse(value)
+    if parsed.scheme or parsed.netloc or not parsed.path.startswith("/") or parsed.path.startswith("//"):
+        return None
+    return parsed.path + (f"?{parsed.query}" if parsed.query else "")
+
+
+def _session_step_up_challenge(
+    session,
+    account: UserAccount,
+    *,
+    next_path: Optional[str],
+    allow_immediate_retry: bool = False,
+) -> tuple[CommunicationOtpChallenge, str, str]:
+    email_verified = bool((account.attributes or {}).get("email_verified", False))
+    if not email_verified:
+        code = _create_email_verification_state(session, account)
+        challenge = session.query(CommunicationOtpChallenge).filter_by(
+            tenant_id=account.tenant_id,
+            recipient=account.email or "",
+            purpose="email_verification",
+        ).order_by(CommunicationOtpChallenge.created_at.desc()).first()
+        if challenge is None:
+            raise RuntimeError("Email verification challenge was not persisted.")
+        return challenge, code, "email_verification"
+
+    challenge, code = issue_otp(
+        session,
+        tenant_id=account.tenant_id,
+        recipient=account.email or "",
+        purpose="session_step_up",
+        ttl_seconds=300,
+        ip_address=request.remote_addr,
+        context={
+            "user_id": account.id,
+            "next_path": next_path,
+        },
+        allow_immediate_retry=allow_immediate_retry,
+    )
+    return challenge, code, "session_step_up"
+
+
+def _deliver_session_step_up(
+    account: UserAccount,
+    challenge: CommunicationOtpChallenge,
+    code: str,
+    purpose: str,
+    *,
+    is_resend: bool = False,
+) -> bool:
+    if purpose == "email_verification":
+        return _deliver_verification_email(
+            account.tenant_id,
+            account.id,
+            account.email,
+            code,
+            is_resend=is_resend,
+        ).ok
+    result = send_login_security_otp_email(
+        to=account.email or "",
+        code=code,
+        ip_address=request.remote_addr or "unknown",
+        device=request.headers.get("User-Agent", "Unknown device")[:160],
+        user_id=account.id,
+        otp_window_id=challenge.id,
+        expires_in_minutes=5,
+    )
+    return bool(result.ok)
+
+
+@_idempotent_route("/auth/session-step-up", methods=["POST"])
+@rate_limit(max_requests_per_minute=5, tokens_per_request=1, endpoint_name="auth_session_step_up")
+def request_session_step_up():
+    """Issue a short-lived email OTP after an authenticated browser session expires."""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return _api_error("invalid_request", "A JSON object is required.", 400)
+    identifier = str(data.get("identifier") or "").strip()
+    requested_tenant_id = str(data.get("tenant_id") or "").strip() or None
+    next_path = _validated_post_otp_path(data.get("next"))
+    generic_response = {
+        "status": "accepted",
+        "masked_email": None,
+        "cooldown_seconds": 0,
+        "delivery_status": "FAILED",
+    }
+    account = _resolve_local_user(identifier, requested_tenant_id)
+    if account is None or not account.email or account.status in {"locked", "suspended", "deactivated", "deleted"}:
+        return jsonify(generic_response), 202
+    tenant_id = account.tenant_id
+
+    session = SessionLocal()
+    try:
+        stored = session.get(UserAccount, account.id)
+        if stored is None:
+            return jsonify(generic_response), 202
+        try:
+            challenge, code, purpose = _session_step_up_challenge(
+                session,
+                stored,
+                next_path=next_path,
+            )
+        except OtpRateLimited as exc:
+            session.rollback()
+            purpose = "email_verification" if not bool((stored.attributes or {}).get("email_verified", False)) else "session_step_up"
+            active_challenge = session.query(CommunicationOtpChallenge).filter_by(
+                tenant_id=tenant_id,
+                recipient=stored.email or "",
+                purpose=purpose,
+                consumed_at=None,
+            ).order_by(CommunicationOtpChallenge.created_at.desc()).first()
+            if (
+                exc.reason == "resend_cooldown"
+                and active_challenge is not None
+                and not (active_challenge.context_json or {}).get("delivery_failed")
+                and not _is_expired(active_challenge.expires_at)
+            ):
+                return jsonify({
+                    "status": "accepted",
+                    "masked_email": _mask_email(stored.email),
+                    "tenant_id": tenant_id,
+                    "cooldown_seconds": exc.retry_after_seconds,
+                    "delivery_status": "SENT",
+                }), 202
+            return jsonify({
+                "error": "COOLDOWN_ACTIVE" if exc.reason == "resend_cooldown" else "RESEND_RATE_LIMITED",
+                "code": "COOLDOWN_ACTIVE" if exc.reason == "resend_cooldown" else "RESEND_RATE_LIMITED",
+                "retryAfterSeconds": exc.retry_after_seconds,
+                "retry_after_seconds": exc.retry_after_seconds,
+                "message": f"Please wait {exc.retry_after_seconds}s before requesting another verification code.",
+            }), 429
+        session.commit()
+        delivered = _deliver_session_step_up(stored, challenge, code, purpose)
+        if not delivered:
+            challenge.context_json = {**(challenge.context_json or {}), "delivery_failed": True}
+            session.commit()
+            return jsonify({
+                "status": "accepted",
+                "masked_email": _mask_email(stored.email),
+                "tenant_id": tenant_id,
+                "cooldown_seconds": 0,
+                "delivery_status": "FAILED",
+            }), 202
+        return jsonify({
+            "status": "accepted",
+            "masked_email": _mask_email(stored.email),
+            "tenant_id": tenant_id,
+            "cooldown_seconds": 60,
+            "delivery_status": "SENT",
+        }), 202
+    finally:
+        session.close()
+
+
+@_idempotent_route("/auth/session-step-up/resend", methods=["POST"])
+@rate_limit(max_requests_per_minute=3, tokens_per_request=1, endpoint_name="auth_session_step_up_resend")
+def resend_session_step_up():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return _api_error("invalid_request", "A JSON object is required.", 400)
+    identifier = str(data.get("identifier") or "").strip()
+    tenant_id = str(data.get("tenant_id") or "default").strip() or "default"
+    generic_response = {
+        "status": "accepted",
+        "masked_email": None,
+        "cooldown_seconds": 60,
+        "delivery_status": "SENT",
+    }
+    account = _resolve_local_user(identifier, tenant_id)
+    if account is None or not account.email or account.status in {"locked", "suspended", "deactivated", "deleted"}:
+        return jsonify(generic_response), 202
+
+    session = SessionLocal()
+    try:
+        stored = session.get(UserAccount, account.id)
+        if stored is None:
+            return jsonify(generic_response), 202
+        purpose = "email_verification" if not bool((stored.attributes or {}).get("email_verified", False)) else "session_step_up"
+        latest = session.query(CommunicationOtpChallenge).filter_by(
+            tenant_id=tenant_id,
+            recipient=stored.email or "",
+            purpose=purpose,
+        ).order_by(CommunicationOtpChallenge.created_at.desc()).first()
+        allow_retry = bool(latest and (latest.context_json or {}).get("delivery_failed"))
+        preserved_next_path = _validated_post_otp_path((latest.context_json or {}).get("next_path")) if latest else None
+        try:
+            challenge, code, purpose = _session_step_up_challenge(
+                session,
+                stored,
+                next_path=preserved_next_path,
+                allow_immediate_retry=allow_retry,
+            )
+        except OtpRateLimited as exc:
+            session.rollback()
+            return jsonify({
+                "error": "COOLDOWN_ACTIVE",
+                "code": "COOLDOWN_ACTIVE",
+                "retryAfterSeconds": exc.retry_after_seconds,
+                "retry_after_seconds": exc.retry_after_seconds,
+                "message": f"Please wait {exc.retry_after_seconds}s before requesting another verification code.",
+            }), 429
+        session.commit()
+        delivered = _deliver_session_step_up(stored, challenge, code, purpose, is_resend=True)
+        if not delivered:
+            challenge.context_json = {**(challenge.context_json or {}), "delivery_failed": True}
+            session.commit()
+            return jsonify({
+                "status": "accepted",
+                "masked_email": _mask_email(stored.email),
+                "tenant_id": tenant_id,
+                "cooldown_seconds": 0,
+                "delivery_status": "FAILED",
+            }), 202
+        return jsonify({
+            "status": "accepted",
+            "masked_email": _mask_email(stored.email),
+            "tenant_id": tenant_id,
+            "cooldown_seconds": 60,
+            "delivery_status": "SENT",
+        }), 202
+    finally:
+        session.close()
+
+
+@_idempotent_route("/auth/session-step-up/verify", methods=["POST"])
+@rate_limit(max_requests_per_minute=10, tokens_per_request=1, endpoint_name="auth_session_step_up_verify")
+def verify_session_step_up():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return _api_error("invalid_request", "A JSON object is required.", 400)
+    identifier = str(data.get("identifier") or "").strip()
+    tenant_id = str(data.get("tenant_id") or "default").strip() or "default"
+    code = str(data.get("code") or "").strip()
+    if not re.fullmatch(r"\d{6}", code):
+        return _api_error("OTP_INVALID", "Enter the 6-digit verification code.", 400, {"remaining_attempts": 5})
+    account = _resolve_local_user(identifier, tenant_id)
+    if account is None:
+        return _api_error("OTP_INVALID", "The verification code is incorrect or has expired.", 400, {"remaining_attempts": 0})
+
+    session = SessionLocal()
+    try:
+        stored = session.get(UserAccount, account.id)
+        if stored is None:
+            return _api_error("OTP_INVALID", "The verification code is incorrect or has expired.", 400, {"remaining_attempts": 0})
+        purpose = "email_verification" if not bool((stored.attributes or {}).get("email_verified", False)) else "session_step_up"
+        challenge = session.query(CommunicationOtpChallenge).filter_by(
+            tenant_id=tenant_id,
+            recipient=stored.email or "",
+            purpose=purpose,
+        ).order_by(CommunicationOtpChallenge.created_at.desc()).first()
+        if challenge is None:
+            return _api_error("OTP_EXPIRED", "Request a new verification code to continue.", 400)
+
+        now = _now_utc()
+        expires_at = challenge.expires_at
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        if expires_at <= now or challenge.consumed_at:
+            return _api_error("OTP_EXPIRED", "This verification code has expired. Request a new one to continue.", 400)
+        if challenge.attempts >= challenge.max_attempts:
+            return _api_error("OTP_MAX_ATTEMPTS", "Too many incorrect attempts. Request a new verification code to continue.", 423)
+
+        attempts_before_verification = challenge.attempts
+        if not verify_otp(session, challenge, code):
+            remaining = max(0, challenge.max_attempts - challenge.attempts)
+            session.commit()
+            if remaining == 0 and attempts_before_verification < challenge.max_attempts:
+                _send_excess_otp_attempt_alert(
+                    stored.id,
+                    stored.email,
+                    challenge.id,
+                    purpose.replace("_", " "),
+                )
+            return _api_error(
+                "OTP_MAX_ATTEMPTS" if remaining == 0 else "OTP_INVALID",
+                "Too many incorrect attempts. Request a new verification code to continue."
+                if remaining == 0 else "The verification code is incorrect.",
+                423 if remaining == 0 else 400,
+                {"remaining_attempts": remaining},
+            )
+
+        attrs = dict(stored.attributes or {})
+        if purpose == "email_verification":
+            attrs["email_verified"] = True
+            attrs["email_verified_at"] = now.isoformat()
+            stored.attributes = attrs
+            _upsert_user_identity(session, stored, email_verified=True, email_verified_at=now)
+        session.commit()
+        if purpose == "email_verification":
+            _send_welcome_email_once(stored)
+
+        access_token, refresh_token, session_id = _issue_refresh_and_access_tokens(
+            stored,
+            device_id=data.get("device_id"),
+            user_agent=request.headers.get("User-Agent"),
+            ip_address=request.remote_addr,
+        )
+        _create_session_record(
+            stored,
+            session_id,
+            data.get("device_id"),
+            request.headers.get("User-Agent"),
+            request.remote_addr,
+            authentication_method="session_step_up",
+            mfa_verified=True,
+        )
+        if purpose == "session_step_up":
+            _send_login_detected_alert(stored, session_id)
+        attrs = dict(stored.attributes or {})
+        onboarding_completed = bool(attrs.get("onboarding_completed", False))
+        challenged_next = (challenge.context_json or {}).get("next_path")
+        requested_next = _validated_post_otp_path(challenged_next) or _validated_post_otp_path(data.get("next"))
+        fallback = "/dashboard" if onboarding_completed else "/onboarding"
+        redirect_to = (requested_next if onboarding_completed else "/onboarding") or fallback
+        return jsonify({
+            "status": "VERIFIED",
+            "redirectTo": redirect_to,
+            "email_verified": bool(attrs.get("email_verified", False)),
+            "onboarding_completed": onboarding_completed,
+            "user_id": stored.id,
+            "username": stored.username,
+            "email": stored.email,
+            "tenant_id": stored.tenant_id,
+            "access_token": access_token,
+            "refresh_token": refresh_token,
+            "session_id": session_id,
+            "expires_in": AuthRBAC.ACCESS_TOKEN_TTL_MINUTES * 60,
+        }), 200
     finally:
         session.close()
 
@@ -3121,7 +4100,7 @@ def resend_verification_email():
 @_idempotent_route("/auth/password-reset/request", methods=["POST"])
 @rate_limit(max_requests_per_minute=5, tokens_per_request=1, endpoint_name="auth_password_reset_request")
 def password_reset_request():
-    """Issue a password-reset token for a known local user email."""
+    """Issue a five-minute password-reset OTP for a known local user email."""
     data = request.json or {}
     email = _normalize_registration_email(data.get("email"))
     tenant_id = str(data.get("tenant_id") or "default").strip() or "default"
@@ -3133,35 +4112,50 @@ def password_reset_request():
         _authentication_audit(tenant_id, "password.reset.requested", "success", identifier=email, reason="unknown_account_generic_response")
         return jsonify({"status": "accepted"}), 200
 
-    token = secrets.token_urlsafe(24)
-    expires_at = _now_utc() + timedelta(minutes=20)
-    attrs = dict(user_record.attributes or {})
-    attrs["password_reset_expires_at"] = expires_at.isoformat()
-    user_record.attributes = attrs
-
     session = SessionLocal()
     try:
         stored = session.get(UserAccount, user_record.id)
-        if stored is not None:
-            stored.attributes = attrs
-            session.query(PasswordResetState).filter_by(
-                user_id=user_record.id,
+        if stored is None:
+            return jsonify({"status": "accepted"}), 200
+        latest = session.query(CommunicationOtpChallenge).filter_by(
+            tenant_id=tenant_id,
+            recipient=email,
+            purpose="password_reset",
+        ).order_by(CommunicationOtpChallenge.created_at.desc()).first()
+        allow_immediate_retry = bool(
+            latest is not None and (latest.context_json or {}).get("delivery_failed")
+        )
+        try:
+            challenge, token = issue_otp(
+                session,
                 tenant_id=tenant_id,
-                status="PENDING",
-            ).update({PasswordResetState.status: "REVOKED"}, synchronize_session=False)
-            session.add(PasswordResetState(
-                reset_id=f"reset_{uuid.uuid4().hex[:16]}",
-                user_id=user_record.id,
-                tenant_id=tenant_id,
-                token_hash=_password_reset_token_hash(token),
-                status="PENDING",
-                requested_at=_now_utc(),
-                expires_at=expires_at,
-                attempts=0,
-            ))
-            session.commit()
-            _authentication_audit(tenant_id, "password.reset.requested", "success", user_id=user_record.id, identifier=email, reason="reset_state_created")
-            _deliver_password_reset_email(tenant_id, user_record.id, stored.email, token)
+                recipient=email,
+                purpose="password_reset",
+                ttl_seconds=300,
+                ip_address=get_client_ip(request),
+                context={"user_id": stored.id},
+                allow_immediate_retry=allow_immediate_retry,
+            )
+        except OtpRateLimited as exc:
+            session.rollback()
+            error_code = "COOLDOWN_ACTIVE" if exc.reason == "resend_cooldown" else "RESEND_RATE_LIMITED"
+            return jsonify({
+                "error": error_code,
+                "code": error_code,
+                "retryAfterSeconds": exc.retry_after_seconds,
+                "retry_after_seconds": exc.retry_after_seconds,
+                "message": f"Please wait {exc.retry_after_seconds}s before requesting another password reset code.",
+            }), 429
+        session.commit()
+        _authentication_audit(
+            tenant_id,
+            "password.reset.requested",
+            "success",
+            user_id=stored.id,
+            identifier=email,
+            reason="reset_otp_created",
+        )
+        _deliver_password_reset_email(tenant_id, stored.id, stored.email, token, challenge.id)
     finally:
         session.close()
 
@@ -3174,7 +4168,7 @@ def password_reset_request():
 @_idempotent_route("/auth/password-reset/confirm", methods=["POST"])
 @rate_limit(max_requests_per_minute=10, tokens_per_request=1, endpoint_name="auth_password_reset_confirm")
 def password_reset_confirm():
-    """Use a valid reset token to rotate the user's password."""
+    """Use a valid reset OTP to rotate the user's password."""
     data = request.json or {}
     email = _normalize_registration_email(data.get("email"))
     tenant_id = str(data.get("tenant_id") or "default").strip() or "default"
@@ -3193,36 +4187,47 @@ def password_reset_confirm():
         return jsonify({"error": "invalid_reset_token", "message": "The reset token is invalid or expired."}), 400
 
     attrs = dict(user_record.attributes or {})
-    reset_state = None
+    reset_challenge_id = ""
     with SessionLocal() as lookup_session:
-        reset_state = lookup_session.query(PasswordResetState).filter_by(
-            user_id=user_record.id,
+        challenge = lookup_session.query(CommunicationOtpChallenge).filter_by(
             tenant_id=tenant_id,
-            status="PENDING",
-        ).order_by(PasswordResetState.requested_at.desc()).first()
-        if reset_state is None:
+            recipient=email,
+            purpose="password_reset",
+        ).order_by(CommunicationOtpChallenge.created_at.desc()).first()
+        if challenge is None:
             _authentication_audit(tenant_id, "password.reset.failed", "failure", user_id=user_record.id, identifier=email, reason="no_pending_reset")
-            return jsonify({"error": "invalid_reset_token", "message": "The reset token is invalid or expired."}), 400
-        if _is_expired(reset_state.expires_at):
-            reset_state.status = "EXPIRED"
-            lookup_session.commit()
+            return jsonify({"error": "OTP_EXPIRED", "code": "OTP_EXPIRED", "message": "Request a new password reset code."}), 400
+        if _is_expired(challenge.expires_at) or challenge.consumed_at:
             _authentication_audit(tenant_id, "password.reset.failed", "failure", user_id=user_record.id, identifier=email, reason="expired_reset_token")
-            return jsonify({"error": "invalid_reset_token", "message": "The reset token is invalid or expired."}), 400
-        if reset_state.attempts >= 5:
-            reset_state.status = "REVOKED"
-            lookup_session.commit()
-            return jsonify({"error": "invalid_reset_token", "message": "The reset token is invalid or expired."}), 400
-        reset_state.attempts += 1
-        if not hmac.compare_digest(reset_state.token_hash, _password_reset_token_hash(token)):
-            if reset_state.attempts >= 5:
-                reset_state.status = "REVOKED"
+            return jsonify({"error": "OTP_EXPIRED", "code": "OTP_EXPIRED", "message": "This password reset code has expired. Request a new one."}), 400
+        if challenge.attempts >= challenge.max_attempts:
+            return jsonify({
+                "error": "OTP_MAX_ATTEMPTS",
+                "code": "OTP_MAX_ATTEMPTS",
+                "message": "Too many incorrect attempts. Request a new password reset code.",
+            }), 423
+        reset_challenge_id = challenge.id
+        if not verify_otp(lookup_session, challenge, token, now=_now_utc()):
+            remaining = max(0, challenge.max_attempts - challenge.attempts)
             lookup_session.commit()
             _authentication_audit(tenant_id, "password.reset.failed", "failure", user_id=user_record.id, identifier=email, reason="invalid_reset_token")
-            return jsonify({"error": "invalid_reset_token", "message": "The reset token is invalid or expired."}), 400
+            if remaining == 0:
+                _send_excess_otp_attempt_alert(
+                    user_record.id,
+                    email,
+                    challenge.id,
+                    "password reset",
+                )
+            return jsonify({
+                "error": "OTP_MAX_ATTEMPTS" if remaining == 0 else "OTP_INVALID",
+                "code": "OTP_MAX_ATTEMPTS" if remaining == 0 else "OTP_INVALID",
+                "remaining_attempts": remaining,
+                "message": "Too many incorrect attempts. Request a new password reset code."
+                if remaining == 0 else f"Incorrect code. Please check the 6 digits and try again ({remaining} attempts left).",
+            }), 423 if remaining == 0 else 400
+        lookup_session.commit()
 
     was_locked = user_record.status == "locked" or bool(attrs.get("locked_until"))
-    attrs.pop("password_reset", None)
-    attrs.pop("password_reset_expires_at", None)
     _clear_login_failures(user_record)
     attrs = dict(user_record.attributes or {})
     attrs["password_expires_at"] = (_now_utc() + timedelta(days=int(os.getenv("PESAGUARD_PASSWORD_EXPIRY_DAYS", "90")))).isoformat()
@@ -3242,22 +4247,7 @@ def password_reset_confirm():
     try:
         stored = session.get(UserAccount, user_record.id)
         if stored is not None:
-            consumed = session.query(PasswordResetState).filter_by(
-                reset_id=reset_state.reset_id if reset_state is not None else None,
-                user_id=user_record.id,
-                tenant_id=tenant_id,
-                status="PENDING",
-            ).update({
-                PasswordResetState.status: "USED",
-                PasswordResetState.consumed_at: _now_utc(),
-            }, synchronize_session=False)
-            if consumed != 1:
-                session.rollback()
-                _authentication_audit(
-                    tenant_id, "password.reset.failed", "failure",
-                    user_id=user_record.id, identifier=email, reason="reset_already_consumed",
-                )
-                return jsonify({"error": "invalid_reset_token", "message": "The reset token is invalid or expired."}), 400
+
             try:
                 _rotate_password_credential(session, stored, new_password, "password reset")
             except ValueError as exc:
@@ -3297,6 +4287,7 @@ def password_reset_confirm():
     finally:
         session.close()
 
+    _send_password_changed_alert(user_record.id, user_record.email, reset_challenge_id)
     _authentication_audit(tenant_id, "password.reset.completed", "success", user_id=user_record.id, identifier=email, reason="credential_rotated")
     if was_locked:
         _authentication_audit(
@@ -3358,6 +4349,11 @@ def change_password():
         session.commit()
     finally:
         session.close()
+    _send_password_changed_alert(
+        current_user.user_id,
+        account.email,
+        f"user-password-change-{uuid.uuid4().hex}",
+    )
     _revoke_user_sessions(current_user.user_id, current_user.tenant_id, "password changed")
     _authentication_audit(current_user.tenant_id, "password.change.succeeded", "success", user_id=current_user.user_id, reason="user_initiated")
     return _api_success({"status": "password_changed", "reauthentication_required": True}, 200)
@@ -3402,6 +4398,11 @@ def admin_password_reset(user_id: str):
         session.commit()
     finally:
         session.close()
+    _send_password_changed_alert(
+        user_id,
+        account.email,
+        f"administrator-password-reset-{uuid.uuid4().hex}",
+    )
     _revoke_user_sessions(user_id, current_user.tenant_id, "administrator password reset")
     _authentication_audit(current_user.tenant_id, "password.admin_reset", "success", user_id=user_id, reason="administrator_initiated")
     return _api_success({"status": "password_reset", "user_id": user_id, "reauthentication_required": True}, 200)
@@ -3445,6 +4446,11 @@ def emergency_credential_rotation(user_id: str):
         session.commit()
     finally:
         session.close()
+    _send_password_changed_alert(
+        user_id,
+        account.email,
+        f"emergency-password-rotation-{uuid.uuid4().hex}",
+    )
     _revoke_user_sessions(user_id, current_user.tenant_id, "emergency credential rotation")
     _authentication_audit(current_user.tenant_id, "password.emergency_rotation", "success", user_id=user_id, reason="security_emergency")
     return _api_success({"status": "emergency_rotation_complete", "user_id": user_id, "reauthentication_required": True}, 200)
@@ -5191,6 +6197,12 @@ def issue_api_key_route():
             details={"scopes": scopes, "expires_at": expires_at.isoformat() if expires_at else None},
         ))
         session.commit()
+        _send_credentials_changed_alert(
+            get_current_user().user_id,
+            tenant_id,
+            record.id,
+            "API key",
+        )
         return _api_success({"api_key": key_value, "tenant_id": tenant_id, "role": record.role, "scopes": scopes, "expires_at": expires_at.isoformat() if expires_at else None}, 201)
     finally:
         session.close()
@@ -5222,6 +6234,12 @@ def revoke_api_key_route(key_id: str):
             details={},
         ))
         session.commit()
+        _send_credentials_changed_alert(
+            get_current_user().user_id,
+            record.tenant_id,
+            record.id,
+            "API key",
+        )
         return _api_success({"id": record.id, "status": "revoked"}, 200)
     finally:
         session.close()
@@ -5269,6 +6287,12 @@ def rotate_api_key_route(key_id: str):
             details={"rotated_from_id": old_record.id},
         ))
         session.commit()
+        _send_credentials_changed_alert(
+            current_user.user_id,
+            current_user.tenant_id,
+            replacement.id,
+            "API key",
+        )
         return _api_success({
             "api_key": replacement_value,
             "id": replacement.id,
@@ -5845,6 +6869,7 @@ def verify_webauthn_login_route():
         location_info=location_info,
         risk_result=risk_result,
     )
+    _send_login_detected_alert(user_record, session_id)
     _authentication_audit(
         user_record.tenant_id,
         "login.succeeded",
@@ -5862,12 +6887,16 @@ def verify_webauthn_login_route():
             "id": principal.user_id,
             "username": principal.username,
             "tenant_id": principal.tenant_id,
+            "email_verified": bool((user_record.attributes or {}).get("email_verified", False)),
+            "onboarding_completed": bool((user_record.attributes or {}).get("onboarding_completed", False)),
             "roles": principal.roles,
             "permissions": principal.permissions,
         },
         "user_id": principal.user_id,
         "username": principal.username,
         "tenant_id": principal.tenant_id,
+        "email_verified": bool((user_record.attributes or {}).get("email_verified", False)),
+        "onboarding_completed": bool((user_record.attributes or {}).get("onboarding_completed", False)),
         "roles": principal.roles,
         "permissions": principal.permissions,
         "expires_in": AuthRBAC.ACCESS_TOKEN_TTL_MINUTES * 60,
@@ -6395,17 +7424,16 @@ def request_mfa_email_verification_route():
         ))
         session.commit()
         if _is_production_environment():
-            if not email_service.smtp_server:
-                return _api_error("email_unavailable", "Email delivery is not configured.", 503)
-            delivered, delivery_error = email_service._send_email(
-                account.email,
-                "PesaGuard MFA verification code",
-                email_service.build_notice_html(
-                    "PesaGuard MFA verification code",
-                    f"Your PesaGuard verification code is {code}. It expires in 10 minutes.",
-                ),
-                f"Your PesaGuard verification code is {code}. It expires in 10 minutes.",
+            mail_result = send_login_security_otp_email(
+                to=account.email,
+                code=code,
+                ip_address=request.remote_addr or "unknown",
+                device=request.headers.get("User-Agent", "Unknown device")[:160],
+                user_id=account.id,
+                otp_window_id=challenge_id,
+                expires_in_minutes=10,
             )
+            delivered, delivery_error = mail_result.ok, mail_result.error_code
             if not delivered:
                 session.query(MFAChallenge).filter_by(id=challenge_id).update({MFAChallenge.status: "delivery_failed"})
                 session.commit()
@@ -6472,13 +7500,16 @@ def request_mfa_reset_route():
         ))
         session.commit()
         if _is_production_environment():
-            if not email_service.smtp_server:
-                return _api_error("email_unavailable", "Email delivery is not configured.", 503)
-            subject = "PesaGuard MFA reset verification"
-            body = f"Your MFA reset code is {code}."
-            delivered, delivery_error = email_service._send_email(
-                account.email, subject, email_service.build_notice_html(subject, body), body
+            mail_result = send_login_security_otp_email(
+                to=account.email,
+                code=code,
+                ip_address=request.remote_addr or "unknown",
+                device="MFA reset",
+                user_id=account.id,
+                otp_window_id=challenge_id,
+                expires_in_minutes=15,
             )
+            delivered, delivery_error = mail_result.ok, mail_result.error_code
             if not delivered:
                 session.query(MFAChallenge).filter_by(id=challenge_id).update({MFAChallenge.status: "delivery_failed"})
                 session.commit()
@@ -6706,6 +7737,12 @@ def create_webhook():
             actor=getattr(current_user, "user_id", "system"),
             action="create_webhook",
             details={"webhook_id": result.get("id"), "url": data.get("url"), "event_types": result.get("event_types")},
+        )
+        _send_credentials_changed_alert(
+            current_user.user_id,
+            tenant_id,
+            str(result["id"]),
+            "Webhook signing secret",
         )
         return jsonify(result), 201
     finally:

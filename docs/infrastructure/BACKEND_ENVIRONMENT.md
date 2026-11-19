@@ -69,54 +69,70 @@ remove them from existing logs or previously built images.
 
 ## Transactional and alert email
 
-`EmailService` uses Python's SMTP transport, not an email-provider HTTP API.
-Configure these keys in the ignored deployment file:
+Authentication verification email is sent through the centralized mailer:
+Resend is primary and authenticated SMTP is attempted only if Resend is
+unavailable or rejects the send. Both attempts use the same OTP and
+idempotency key. Configure both transports in the deployment secret store:
 
 ```dotenv
+PESAGUARD_EMAIL_PROVIDER=resend
+RESEND_API_KEY=
+RESEND_VERIFIED_DOMAINS=pesaguard.co.ke
+RESEND_FROM_OTP="PesaGuard Verification <otp@pesaguard.co.ke>"
+RESEND_REPLY_TO=support@pesaguard.co.ke
 SMTP_HOST=
 SMTP_PORT=587
 SMTP_USERNAME=
 SMTP_PASSWORD=
-SMTP_FROM_EMAIL=
 SMTP_FROM_NAME=PesaGuard
-SMTP_USE_TLS=true
+SMTP_FROM_EMAIL=support@pesaguard.co.ke
 SMTP_USE_SSL=false
+SMTP_USE_TLS=true
+SMTP_STARTTLS=true
+SMTP_TIMEOUT_SECONDS=10
+SMTP_REPLY_TO=support@pesaguard.co.ke
+OTP_HMAC_SECRET=
+RESEND_FROM_WELCOME="PesaGuard <welcome@pesaguard.co.ke>"
+RESEND_FROM_SECURITY="PesaGuard Security <security@pesaguard.co.ke>"
+RESEND_FROM_ONBOARDING="PesaGuard Compliance <onboarding@pesaguard.co.ke>"
+RESEND_FROM_ALERTS="PesaGuard Alerts <alerts@pesaguard.co.ke>"
+RESEND_FROM_BILLING="PesaGuard Billing <billing@pesaguard.co.ke>"
+RESEND_FROM_SUPPORT="PesaGuard Support <support@pesaguard.co.ke>"
+RESEND_REPLY_TO=support@pesaguard.co.ke
 ```
 
-Supply the real host, authorized sender, and credentials from your SMTP provider.
-For implicit TLS (usually port 465), set `SMTP_USE_TLS=false` and
-`SMTP_USE_SSL=true`. Certificate and hostname verification are enabled in both
-modes. Plaintext delivery is rejected. Both credential fields must be supplied
-for authenticated SMTP; an unauthenticated TLS relay may leave both empty.
-Missing host/sender fails delivery without opening a connection. Invalid ports,
-boolean values, or conflicting TLS modes fail service initialization.
+Set `SMTP_FROM_EMAIL` to the authenticated Google account or an authorized
+alias; `SMTP_FROM_NAME` controls its display name. `SMTP_USE_TLS` controls
+STARTTLS and takes precedence over the legacy `SMTP_STARTTLS` setting. Verify
+the Resend domain and sender identities in Resend and never expose its API key
+to the website. Run `python3 scripts/diagnose_mail.py --diagnose` inside the
+API runtime to inspect sanitized runtime configuration and verify SMTP; add
+`--send-live` only when explicitly authorizing one test email to
+`kiprutovictor39@gmail.com`. OTP challenges store salted HMAC-SHA256 hashes, expire after five
+minutes, allow five attempts, and enforce a 60-second resend cooldown using
+persisted `last_sent_at`. Apply migrations with `python -m alembic upgrade head`.
 
-Explicit constructor arguments take precedence, then canonical `SMTP_*` keys,
-then legacy `EMAIL_*` keys (`EMAIL_FROM` for the sender). `SMTP_SERVER` is the
-last host fallback. Explicitly empty values do not fall back. Remove duplicate
-aliases when migrating: a canonical key in the deployment file takes precedence
-over a differently named legacy key, even in the process environment.
-SMTP credentials are never embedded in source. `EMAIL_PROVIDER` is not a selector.
+For active-process diagnostics, `GET /health/mail-config` is available only in
+development/test unless `PESAGUARD_MAIL_DIAGNOSTICS_TOKEN` is configured. In
+that case, send it in the `X-PesaGuard-Mail-Diagnostics-Token` header. The
+response reports sender/configuration presence, an SMTP verification result,
+and the latest sanitized Resend/SMTP errors from registration or resend in the
+current API process. It never returns keys, passwords, raw recipients, or OTPs.
 
-### Manual checks
+The gated 21-event live check sends to `kiprutovictor39@gmail.com`. SMTP mode
+loads the selected sender and SMTP credentials from the backend environment:
 
-The manual utility loads the same configuration as `EmailService`. Importing it
-or collecting it with pytest does not load credentials or connect to SMTP.
-
-```powershell
-python 'c:\Users\kipru\pesaguard\pesaguard_backend_pipeline\tests\test_smtp.py' --check-only
-python 'c:\Users\kipru\pesaguard\pesaguard_backend_pipeline\tests\test_smtp.py' --send --to 'kiprutovictor39@gmail.com'
+```bash
+python3 scripts/verify_resend_live.py --provider smtp --send-live
 ```
 
-`--check-only` validates configuration without networking. Sending requires an
-explicit recipient and makes one attempt, with no automatic retry. Failure exits
-nonzero. Success means SMTP acceptance, not confirmed inbox delivery. Diagnostics
-report the stage and exception type, never credentials or raw provider responses.
-
-On 2026-09-17 the Windows TCP check to `smtp.gmail.com:587` resolved DNS but failed
-to connect. Local configuration validation passed; live SMTP authentication and
-delivery remain unverified. Check outbound network policy with your administrator;
-do not disable TLS or firewall protections to work around this blocker.
+To test the explicit Resend API instead, use
+`python3 scripts/verify_resend_live.py --provider resend --send-live`; it
+requires a valid `RESEND_API_KEY` and a verified sender domain. Both modes are
+gated by `--send-live`, fix the destination in code, print a per-event message
+ID or sanitized provider error, and exit nonzero if any send fails. Do not run
+against an unintended provider account or with credentials outside the approved
+secret store.
 
 The report, daily-summary, account-security, and public status subscription
 messages use an inline-styled, table-based PesaGuard email layout with a
@@ -125,9 +141,8 @@ and escape provider-supplied values before rendering HTML. The layout uses an
 in-message wordmark and requires no externally hosted images. Email-client
 rendering still needs a real inbox/client review before production sign-off.
 
-This configures transactional mail in the feature applications. The separate
-discrepancy alert notifier still uses `ALERT_SMTP_HOST`,
-`ALERT_SMTP_PORT`, `ALERT_SMTP_USER`, `ALERT_SMTP_PASS`, `ALERT_EMAIL_FROM`, and
-`ALERT_EMAIL_RECIPIENTS`. The communications gateway abstraction is separate and
-is not wired to this SMTP service by this change. Mock transport tests do not
-verify live delivery, provider configuration, or recipient inbox placement.
+Discrepancy alerts use the same mailer and the `alerts@pesaguard.co.ke`
+sender. Set `PESAGUARD_ALERT_EMAIL_RECIPIENTS` for permanent webhook-failure
+alerts; `ALERT_EMAIL_RECIPIENTS` remains supported for discrepancy notifications.
+Automated tests mock the transport; they do not prove live delivery or inbox
+placement.

@@ -8,14 +8,15 @@ from .application.email_service import EmailService
 from .application.notification_service import NotificationService
 from .core.enums import CommunicationChannel, CommunicationPriority
 from .core.interfaces import NotificationRequest
-from .providers.email import EmailProviderConfig
-from .providers.factory import build_africas_talking_provider
+from .providers.factory import build_sms_provider, build_default_provider_for_channel
+from .models import CommunicationSmsDevice
+from .mailer import reply_to_address, sender_address
 from .webhooks import process_delivery_webhook
 
 
 def create_webhook_blueprint(
     session_factory,
-    provider_factory=build_africas_talking_provider,
+    provider_factory=build_sms_provider,
     require_auth_fn=None,
     current_user_fn=None,
     email_provider_factory=None,
@@ -41,9 +42,36 @@ def create_webhook_blueprint(
         session = session_factory()
         try:
             priority = CommunicationPriority(str(payload.get("priority", "normal")).lower())
+            provider = provider_factory()
+            variables = dict(payload.get("variables") or {})
+            if provider.name == "textbee":
+                device_query = session.query(CommunicationSmsDevice).filter_by(
+                    tenant_id=tenant_id, provider="textbee", enabled=1
+                )
+                requested_device_id = variables.get("deviceId")
+                if requested_device_id:
+                    devices = device_query.filter_by(
+                        provider_device_id=str(requested_device_id)
+                    ).limit(2).all()
+                else:
+                    devices = device_query.filter_by(is_default=1).limit(2).all()
+                    if not devices:
+                        devices = device_query.limit(2).all()
+                if len(devices) != 1:
+                    session.rollback()
+                    return jsonify({
+                        "error": {
+                            "code": "TEXTBEE_DEVICE_NOT_CONFIGURED",
+                            "message": "Register one default Textbee device for this tenant or select a mapped device.",
+                        }
+                    }), 409
+                variables["deviceId"] = devices[0].provider_device_id
+                variables.pop("simSubscriptionId", None)
+                if devices[0].sim_subscription_id is not None:
+                    variables["simSubscriptionId"] = devices[0].sim_subscription_id
             notification = NotificationService(
                 session,
-                provider_factory(),
+                provider,
             ).enqueue(
                 NotificationRequest(
                     tenant_id=tenant_id,
@@ -53,7 +81,7 @@ def create_webhook_blueprint(
                     priority=priority,
                     idempotency_key=idempotency_key,
                     template_id=payload.get("template_id"),
-                    variables=payload.get("variables") or {},
+                    variables=variables,
                     correlation_id=request.headers.get("X-Correlation-ID"),
                     trace_id=request.headers.get("X-Trace-ID"),
                 )
@@ -81,23 +109,53 @@ def create_webhook_blueprint(
         recipient = payload.get("recipient")
         message = payload.get("message")
         idempotency_key = payload.get("idempotency_key") or request.headers.get("Idempotency-Key")
-        if not tenant_id or not isinstance(recipient, str) or not isinstance(message, str) or not isinstance(idempotency_key, str):
-            return jsonify({"error": {"code": "INVALID_REQUEST", "message": "recipient, message, and idempotency_key are required."}}), 400
+        if (
+            not tenant_id
+            or not isinstance(recipient, str)
+            or len(recipient) > 254
+            or not isinstance(message, str)
+            or not message.strip()
+            or len(message) > 12000
+            or not isinstance(idempotency_key, str)
+            or not idempotency_key.strip()
+            or len(idempotency_key) > 255
+        ):
+            return jsonify({"error": {"code": "INVALID_REQUEST", "message": "recipient, message (1-12000 characters), and a valid idempotency_key are required."}}), 400
 
         session = session_factory()
         try:
             priority = CommunicationPriority(str(payload.get("priority", "normal")).lower())
-            provider = email_provider_factory() if email_provider_factory is not None else None
-            config = EmailProviderConfig(
-                provider=str(payload.get("provider", "smtp_email")).lower(),
-                from_email=str(payload.get("from_email") or "no-reply@pesaguard.co.ke"),
+            provider = (
+                email_provider_factory()
+                if email_provider_factory is not None
+                else build_default_provider_for_channel(CommunicationChannel.EMAIL)
             )
-            email_service = EmailService(
-                session,
-                gateway_client=None,
-                config=config,
-                provider=provider,
-            )
+            if getattr(provider, "name", None) not in {"resend", "smtp"}:
+                raise RuntimeError("Application email delivery requires the configured SMTP or Resend provider.")
+            variables = payload.get("variables") or {}
+            if not isinstance(variables, dict):
+                return jsonify({"error": {"code": "INVALID_REQUEST", "message": "variables must be an object."}}), 400
+            # Sender identity and provider are deployment-controlled.
+            variables = {
+                key: value
+                for key, value in variables.items()
+                if key not in {"html", "from", "from_email", "reply_to", "headers", "action_url"}
+            }
+            subject = payload.get("subject") or variables.get("subject") or "PesaGuard account notification"
+            if not isinstance(subject, str) or not subject.strip() or len(subject) > 200:
+                return jsonify({"error": {"code": "INVALID_REQUEST", "message": "subject must contain 1 to 200 characters."}}), 400
+            sender = sender_address("application_email")
+            variables.update({
+                "subject": subject.strip(),
+                "from_email": sender,
+                "reply_to": reply_to_address(),
+                "purpose": "application_email",
+                "tags": [
+                    {"name": "product", "value": "pesaguard"},
+                    {"name": "channel", "value": "communications"},
+                ],
+            })
+            email_service = EmailService(session, provider=provider)
             notification = email_service.enqueue(
                 NotificationRequest(
                     tenant_id=tenant_id,
@@ -107,7 +165,7 @@ def create_webhook_blueprint(
                     priority=priority,
                     idempotency_key=idempotency_key,
                     template_id=payload.get("template_id"),
-                    variables=payload.get("variables") or {},
+                    variables=variables,
                     correlation_id=request.headers.get("X-Correlation-ID"),
                     trace_id=request.headers.get("X-Trace-ID"),
                 )

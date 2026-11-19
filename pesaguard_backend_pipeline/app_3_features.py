@@ -23,12 +23,13 @@ from action_audit import ActionAuditEntry
 from auth_rbac import AuthRBAC, get_current_user, require_auth, require_tenant_access
 from email_service import EmailService
 from escalation_engine import EscalationEngine
-from models import Base, DeadLetter, Discrepancy, Report
+from models import Base, DeadLetter, Discrepancy, Report, UserAccount
 from on_call_service import OnCallService
 from rate_limiter import get_rate_limit_status, rate_limit
 from search_engine import AdvancedSearchEngine
 from tenant_settings import TenantSettingsStore
 from webhook_manager import WebhookManager
+from communications.mailer import send_credentials_changed_email
 
 configure_logging = lambda: None  # Import from logging_utils if available
 logger = logging.getLogger("pesaguard.advanced_features")
@@ -284,6 +285,24 @@ def create_webhook():
             action="create_webhook",
             details={"webhook_id": result.get("id"), "url": data.get("url"), "event_types": result.get("event_types")},
         )
+        account = session.query(UserAccount).filter_by(
+            id=getattr(current_user, "user_id", None),
+            tenant_id=tenant_id,
+        ).first()
+        if account is not None and account.email:
+            notification = send_credentials_changed_email(
+                to=account.email,
+                user_id=account.id,
+                event_id=str(result["id"]),
+                credential_label="Webhook signing secret",
+            )
+            if not notification.ok:
+                logger.error(
+                    "Webhook credential alert delivery failed (user_id=%s, webhook_id=%s, error_code=%s).",
+                    account.id,
+                    result["id"],
+                    notification.error_code or "EMAIL_DELIVERY_FAILED",
+                )
         return jsonify(result), 201
     finally:
         session.close()

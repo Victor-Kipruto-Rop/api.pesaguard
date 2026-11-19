@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from rate_limiter import (
+    _MAX_DISTINCT_VALUES_PER_BUCKET,
     RedisRateLimiter,
     TokenBucketRateLimiter,
-    _MAX_DISTINCT_VALUES_PER_BUCKET,
 )
 
 
@@ -13,10 +13,11 @@ class _RedisClient:
     def __init__(self):
         self.eval_calls = []
         self.delete_calls = []
+        self.eval_result = 1
 
     def eval(self, script, numkeys, *args):
         self.eval_calls.append((script, numkeys, args))
-        return 1
+        return self.eval_result
 
     def delete(self, *keys):
         self.delete_calls.append(keys)
@@ -59,8 +60,45 @@ def test_reset_clears_bucket_and_distinct_attempt_state():
         (
             "pesaguard:ratelimit:tenant-a:user-1:login",
             "pesaguard:ratelimit:distinct:tenant-a:user-1:login",
+            "pesaguard:ratelimit:rolling:tenant-a:user-1:login",
         )
     ]
+
+
+def test_rolling_window_reservations_use_atomic_sorted_set_keys():
+    client = _RedisClient()
+    client.eval_result = [1, 1, 0, 1]
+    limiter = RedisRateLimiter("redis://unused")
+    limiter._get_client = lambda: client
+
+    reservation = limiter.reserve_distinct(
+        "contact-ip:192.0.2.1",
+        "public_contact_ip",
+        "submission-key",
+        window_seconds=3600,
+        max_values=5,
+    )
+
+    assert reservation == (True, 1, 0, True)
+    script, numkeys, args = client.eval_calls[0]
+    assert numkeys == 1
+    assert args[0] == (
+        "pesaguard:ratelimit:rolling:contact-ip:192.0.2.1:public_contact_ip"
+    )
+    assert args[2:] == (3600, "submission-key", 5)
+    assert "ZREMRANGEBYSCORE" in script
+    assert "ZADD" in script
+    assert "EXPIRE" in script
+
+    limiter.release_distinct(
+        "contact-ip:192.0.2.1",
+        "public_contact_ip",
+        "submission-key",
+    )
+    assert client.eval_calls[1][2] == (
+        "pesaguard:ratelimit:rolling:contact-ip:192.0.2.1:public_contact_ip",
+        "submission-key",
+    )
 
 
 def test_in_memory_distinct_attempt_tracking_has_a_hard_cap(monkeypatch):
