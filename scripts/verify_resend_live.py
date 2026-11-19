@@ -14,9 +14,8 @@ from pathlib import Path
 BACKEND_ROOT = Path(__file__).resolve().parents[1] / "pesaguard_backend_pipeline"
 sys.path.insert(0, str(BACKEND_ROOT))
 
-from environment import load_backend_env  # noqa: E402
-from communications import mailer  # noqa: E402
-
+from communications import mailer
+from environment import load_backend_env
 
 RECIPIENT = "kiprutovictor39@gmail.com"
 
@@ -270,6 +269,7 @@ def main(argv: list[str] | None = None) -> int:
 
     load_backend_env()
     os.environ["PESAGUARD_EMAIL_PROVIDER"] = args.provider
+    os.environ["PESAGUARD_EMAIL_DIAGNOSTIC_PROVIDER"] = args.provider
     if args.provider == "smtp":
         from communications.providers.smtp import smtp_configuration_error
 

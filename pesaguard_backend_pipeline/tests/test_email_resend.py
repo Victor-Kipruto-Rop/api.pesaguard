@@ -11,15 +11,19 @@ def _stub_mailer_provider(monkeypatch, mailer, deliver):
         def send(self, request):
             return deliver(request)
 
-    monkeypatch.setattr(mailer, "build_default_provider_for_channel", lambda _channel: Provider())
+    monkeypatch.setattr(mailer, "build_resend_email_provider", lambda **_kwargs: Provider())
+    monkeypatch.setattr(mailer, "build_smtp_email_provider", lambda: Provider())
 
 
 def test_email_service_uses_shared_transport_and_deterministic_idempotency(monkeypatch):
     captured = []
+    monkeypatch.delenv("RESEND_FROM_EMAIL", raising=False)
+    monkeypatch.delenv("RESEND_FROM_SUPPORT", raising=False)
+    monkeypatch.setenv("PESAGUARD_EMAIL_PROVIDER", "smtp")
 
     def deliver(**kwargs):
         captured.append(kwargs)
-        return type("MailResult", (), {"ok": True, "error_code": None})()
+        return type("MailResult", (), {"ok": True, "error_code": None, "message_id": None})()
 
     monkeypatch.setattr(email_module, "send_transactional_email", deliver)
     service = email_module.EmailService()
@@ -37,8 +41,8 @@ def test_email_service_uses_shared_transport_and_deterministic_idempotency(monke
     assert "Your workspace is ready." in request["markup"]
     assert request["template_type"] == "application_email"
     assert request["idempotency_key"].startswith("application-email-")
-    assert "from_email" not in request
-    assert "reply_to" not in request
+    assert request["from_email"] is None
+    assert request["reply_to"] is None
 
 
 def test_otp_mailer_uses_window_scoped_idempotency_and_never_logs_code(monkeypatch, caplog):
@@ -196,7 +200,7 @@ def test_resend_provider_sends_configured_sender_and_idempotency(monkeypatch):
 
         @staticmethod
         def json():
-            return {"id": "resend-message-9"}
+            return {"data": {"id": "resend-message-9"}, "error": None}
 
     def post(url, **kwargs):
         captured["url"] = url
@@ -274,3 +278,260 @@ def test_resend_provider_logs_provider_error_without_otp_or_recipient(monkeypatc
     assert "403" in caplog.text
     assert "483921" not in caplog.text
     assert "alex@example.test" not in caplog.text
+
+
+def test_resend_provider_rejects_embedded_error_even_with_data_id(monkeypatch, caplog):
+    from communications.core.enums import CommunicationChannel
+    from communications.core.exceptions import PermanentCommunicationError
+    from communications.core.interfaces import NotificationRequest
+    from communications.providers.resend import ResendEmailProvider
+
+    monkeypatch.setenv("RESEND_API_KEY", "re_test_provider_key_123")
+
+    class Response:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            return {
+                "data": {"id": "resend-message-10"},
+                "error": {
+                    "name": "validation_error",
+                    "statusCode": 400,
+                    "message": "Code 483921 could not be sent to alex@example.test.",
+                },
+            }
+
+    monkeypatch.setattr(
+        "communications.providers.resend.requests.post",
+        lambda *_args, **_kwargs: Response(),
+    )
+    request = NotificationRequest(
+        tenant_id="test",
+        recipient="alex@example.test",
+        message="Code 483921",
+        channel=CommunicationChannel.EMAIL,
+        idempotency_key="verify/user-1/window-1",
+        variables={
+            "from_email": "otp@pesaguard.co.ke",
+            "purpose": "EMAIL_VERIFY",
+        },
+    )
+
+    with caplog.at_level("ERROR"), pytest.raises(PermanentCommunicationError):
+        ResendEmailProvider().send(request)
+
+    assert "errorCode=PROVIDER_REJECTED" in caplog.text
+    assert "errorName=validation_error" in caplog.text
+    assert "statusCode=400" in caplog.text
+    assert "483921" not in caplog.text
+    assert "alex@example.test" not in caplog.text
+
+
+def test_resend_success_does_not_attempt_smtp(monkeypatch):
+    from communications import mailer
+    from communications.core.interfaces import ProviderMessage
+
+    calls = []
+
+    class Resend:
+        def send(self, request):
+            calls.append(("resend", request))
+            return ProviderMessage("resend", "resend-1", "accepted")
+
+    monkeypatch.setenv("RESEND_API_KEY", "re_test_key")
+    monkeypatch.setattr(mailer, "build_resend_email_provider", lambda **_kwargs: Resend())
+    monkeypatch.setattr(
+        mailer,
+        "build_smtp_email_provider",
+        lambda: pytest.fail("SMTP must not be called after Resend succeeds"),
+    )
+
+    result = mailer.send_verification_otp_email(
+        to="alex@example.test",
+        code="483921",
+        expires_in_minutes=5,
+        user_id="user-7",
+        otp_window_id="window-success",
+    )
+
+    assert result.ok is True
+    assert result.provider == "resend"
+    assert result.fallback_used is False
+    assert [name for name, _request in calls] == ["resend"]
+
+
+def test_explicit_smtp_diagnostic_bypasses_resend(monkeypatch):
+    from communications import mailer
+    from communications.core.interfaces import ProviderMessage
+
+    calls = []
+
+    class SMTP:
+        def send(self, request):
+            calls.append(request)
+            return ProviderMessage("smtp", "smtp-diagnostic-1", "accepted")
+
+    monkeypatch.setenv("PESAGUARD_EMAIL_DIAGNOSTIC_PROVIDER", "smtp")
+    monkeypatch.setenv("RESEND_API_KEY", "re_test_key")
+    monkeypatch.setattr(
+        mailer,
+        "build_resend_email_provider",
+        lambda **_kwargs: pytest.fail("explicit SMTP diagnostics must bypass Resend"),
+    )
+    monkeypatch.setattr(mailer, "build_smtp_email_provider", lambda: SMTP())
+
+    result = mailer.send_verification_otp_email(
+        to="alex@example.test",
+        code="483921",
+        expires_in_minutes=5,
+        user_id="user-7",
+        otp_window_id="window-smtp-diagnostic",
+    )
+
+    assert result.ok is True
+    assert result.provider == "smtp"
+    assert result.fallback_used is False
+    assert len(calls) == 1
+
+
+def test_resend_failure_uses_smtp_with_same_otp_and_idempotency_key(monkeypatch, caplog):
+    from communications import mailer
+    from communications.core.exceptions import PermanentCommunicationError
+    from communications.core.interfaces import ProviderMessage
+
+    requests = []
+
+    class Resend:
+        def send(self, request):
+            requests.append(("resend", request))
+            raise PermanentCommunicationError(
+                "Resend rejected code 483921 for alex@example.test",
+                code="PROVIDER_REJECTED",
+            )
+
+    class SMTP:
+        def send(self, request):
+            requests.append(("smtp", request))
+            return ProviderMessage("smtp", "smtp-1", "accepted")
+
+    monkeypatch.setenv("RESEND_API_KEY", "re_test_key")
+    monkeypatch.setenv("SMTP_PASSWORD", "smtp-private-password")
+    monkeypatch.setattr(mailer, "build_resend_email_provider", lambda **_kwargs: Resend())
+    monkeypatch.setattr(mailer, "build_smtp_email_provider", lambda: SMTP())
+
+    result = mailer.send_verification_otp_email(
+        to="alex@example.test",
+        code="483921",
+        expires_in_minutes=5,
+        user_id="user-7",
+        otp_window_id="window-fallback",
+    )
+
+    assert result.ok is True
+    assert result.provider == "smtp"
+    assert result.fallback_used is True
+    assert requests[0][0] == "resend"
+    assert requests[1][0] == "smtp"
+    assert requests[0][1] is requests[1][1]
+    assert requests[0][1].idempotency_key == "otp-email-verify-user-7-window-fallback"
+    assert "483921" in requests[0][1].message
+    assert "step=resend_primary" in caplog.text
+    assert "alex@example.test" not in caplog.text
+    assert "483921" not in caplog.text
+    assert "smtp-private-password" not in caplog.text
+
+
+def test_missing_resend_and_smtp_failure_returns_sanitized_failure(monkeypatch, caplog):
+    from communications import mailer
+    from communications.core.exceptions import TransientCommunicationError
+
+    class SMTP:
+        def send(self, request):
+            raise TransientCommunicationError(
+                "SMTP connection failed while handling 483921 for alex@example.test",
+                code="SMTP_DELIVERY_FAILED",
+            )
+
+    monkeypatch.delenv("RESEND_API_KEY", raising=False)
+    monkeypatch.setenv("SMTP_PASSWORD", "smtp-private-password")
+    monkeypatch.setattr(
+        mailer,
+        "build_smtp_email_provider",
+        lambda: SMTP(),
+    )
+
+    result = mailer.send_verification_otp_email(
+        to="alex@example.test",
+        code="483921",
+        expires_in_minutes=5,
+        user_id="user-7",
+        otp_window_id="window-failure",
+    )
+
+    assert result.ok is False
+    assert result.provider == "none"
+    assert result.fallback_used is True
+    assert "PROVIDER_NOT_CONFIGURED" in result.error_reason
+    assert "SMTP_DELIVERY_FAILED" in result.error_reason
+    assert "alex@example.test" not in caplog.text
+    assert "483921" not in caplog.text
+    assert "smtp-private-password" not in caplog.text
+    assert "step=smtp_fallback" in caplog.text
+
+
+def test_last_auth_delivery_errors_preserve_sanitized_provider_details(monkeypatch):
+    from communications import mailer
+    from communications.core.exceptions import (
+        PermanentCommunicationError,
+        TransientCommunicationError,
+    )
+
+    monkeypatch.setitem(mailer._LAST_AUTH_DELIVERY_ERRORS, "resend", None)
+    monkeypatch.setitem(mailer._LAST_AUTH_DELIVERY_ERRORS, "smtp", None)
+
+    class Resend:
+        def send(self, _request):
+            raise PermanentCommunicationError(
+                "Resend rejected the email",
+                code="PROVIDER_NOT_CONFIGURED",
+                status_code=403,
+                error_name="validation_error",
+                provider_message="Code 483921 for alex@example.test; token re_private_key.",
+            )
+
+    class SMTP:
+        def send(self, _request):
+            raise TransientCommunicationError(
+                "SMTP connection failed",
+                code="SMTP_DELIVERY_FAILED",
+                error_name="OSError",
+                provider_message="[Errno 101] Network is unreachable; SMTP password smtp-private-password.",
+            )
+
+    monkeypatch.setenv("RESEND_API_KEY", "re_private_key")
+    monkeypatch.setenv("SMTP_PASSWORD", "smtp-private-password")
+    monkeypatch.setattr(mailer, "build_resend_email_provider", lambda **_kwargs: Resend())
+    monkeypatch.setattr(mailer, "build_smtp_email_provider", lambda: SMTP())
+
+    result = mailer.send_verification_otp_email(
+        to="alex@example.test",
+        code="483921",
+        expires_in_minutes=5,
+        user_id="user-7",
+        otp_window_id="window-diagnostics",
+    )
+
+    errors = mailer.last_auth_delivery_errors()
+    assert result.ok is False
+    assert errors["resend"]["errorCode"] == "PROVIDER_NOT_CONFIGURED"
+    assert errors["resend"]["errorName"] == "validation_error"
+    assert errors["resend"]["statusCode"] == 403
+    assert "Code [redacted]" in errors["resend"]["message"]
+    assert "alex@example.test" not in str(errors)
+    assert "re_private_key" not in str(errors)
+    assert "smtp-private-password" not in str(errors)
+    assert errors["smtp"]["errorCode"] == "SMTP_DELIVERY_FAILED"
+    assert errors["smtp"]["errorName"] == "OSError"
+    assert errors["smtp"]["statusCode"] is None
+    assert "Network is unreachable" in errors["smtp"]["message"]

@@ -1318,21 +1318,25 @@ def _deliver_verification_email(
             sent_at=_now_utc() if delivered else None,
             created_at=_now_utc(),
         ))
+        challenge = session.query(CommunicationOtpChallenge).filter_by(
+            tenant_id=tenant_id,
+            recipient=email,
+            purpose="email_verification",
+        ).order_by(CommunicationOtpChallenge.created_at.desc()).first()
+        if challenge is not None:
+            context = dict(challenge.context_json or {})
+            context["delivery_status"] = "SENT" if delivered else "FAILED"
+            if delivered:
+                context.pop("delivery_failed", None)
+            else:
+                context["delivery_failed"] = True
+            challenge.context_json = context
         if not delivered and status == "failed":
             session.query(PasswordlessChallenge).filter_by(
                 user_id=user_id,
                 tenant_id=tenant_id,
                 status="pending",
             ).update({PasswordlessChallenge.status: "delivery_failed"}, synchronize_session=False)
-            challenge = session.query(CommunicationOtpChallenge).filter_by(
-                tenant_id=tenant_id,
-                recipient=email,
-                purpose="email_verification",
-            ).order_by(CommunicationOtpChallenge.created_at.desc()).first()
-            if challenge is not None:
-                context = dict(challenge.context_json or {})
-                context["delivery_failed"] = True
-                challenge.context_json = context
         session.commit()
     finally:
         session.close()
@@ -1439,8 +1443,9 @@ def _create_email_verification_state(session, account: UserAccount) -> str:
         recipient=account.email or "",
         purpose="email_verification",
     ).order_by(CommunicationOtpChallenge.created_at.desc()).first()
+    latest_context = dict(latest.context_json or {}) if latest is not None else {}
     retry_after_delivery_failure = bool(
-        latest is not None and (latest.context_json or {}).get("delivery_failed")
+        latest_context.get("delivery_failed") or latest_context.get("delivery_status") == "FAILED"
     )
     try:
         _, token = issue_otp(
@@ -1450,7 +1455,7 @@ def _create_email_verification_state(session, account: UserAccount) -> str:
             purpose="email_verification",
             ttl_seconds=300,
             ip_address=request.remote_addr if request else None,
-            context={"user_id": account.id},
+            context={"user_id": account.id, "delivery_status": "PENDING"},
             allow_immediate_retry=retry_after_delivery_failure,
         )
     except OtpRateLimited as exc:
@@ -1555,6 +1560,8 @@ def _register_local_user(data: Dict[str, Any]) -> Dict[str, Any]:
                 "status": "verification_resent",
                 "delivery_status": "SENT" if delivered else "FAILED",
                 "cooldown_seconds": 60 if delivered else 0,
+                "provider": getattr(delivery_result, "provider", "unknown") if delivered else "none",
+                "fallback_used": bool(getattr(delivery_result, "fallback_used", False)),
                 **({"error_reason": delivery_result.error_reason or delivery_result.error_code} if not delivered else {}),
                 "user": {
                     "id": existing.id,
@@ -1611,6 +1618,8 @@ def _register_local_user(data: Dict[str, Any]) -> Dict[str, Any]:
         result = {
             "delivery_status": "SENT" if delivered else "FAILED",
             "cooldown_seconds": 60 if delivered else 0,
+            "provider": getattr(delivery_result, "provider", "unknown") if delivered else "none",
+            "fallback_used": bool(getattr(delivery_result, "fallback_used", False)),
             **({"error_reason": delivery_result.error_reason or delivery_result.error_code} if not delivered else {}),
             "user": {
                 "id": account.id,
@@ -3289,6 +3298,7 @@ def register_user():
     if result.get("status") == "verification_resent":
         email = _normalize_registration_email((request.json or {}).get("email"))
         return jsonify({
+            "ok": True,
             "status": "accepted",
             "nextStep": "/verify-email",
             "masked_email": _mask_email(email) if email else None,
@@ -3297,13 +3307,17 @@ def register_user():
             "delivery_status": result.get("delivery_status", "SENT"),
             "deliveryStatus": result.get("delivery_status", "SENT"),
             "cooldownSeconds": result.get("cooldown_seconds", 60),
+            "provider": result.get("provider", "none"),
+            "fallbackUsed": result.get("fallback_used", False),
             **({"error_reason": result["error_reason"]} if result.get("error_reason") else {}),
             **({"errorReason": result["error_reason"]} if result.get("error_reason") else {}),
+            **({"failureReason": result["error_reason"]} if result.get("error_reason") else {}),
         }), 202
     if "error" in result:
         return jsonify(result), 400
     email = _normalize_registration_email((request.json or {}).get("email"))
     return jsonify({
+        "ok": True,
         "status": "success",
         **result,
         "nextStep": "/verify-email",
@@ -3313,7 +3327,10 @@ def register_user():
         "delivery_status": result.get("delivery_status", "SENT"),
         "deliveryStatus": result.get("delivery_status", "SENT"),
         "cooldownSeconds": result.get("cooldown_seconds", 60),
+        "provider": result.get("provider", "none"),
+        "fallbackUsed": result.get("fallback_used", False),
         **({"errorReason": result["error_reason"]} if result.get("error_reason") else {}),
+        **({"failureReason": result["error_reason"]} if result.get("error_reason") else {}),
     }), 201
 
 
@@ -3398,6 +3415,7 @@ def verify_email():
 
     session = SessionLocal()
     verified_account = None
+    verified_full_name = None
     try:
         stored = session.get(UserAccount, user_record.id)
         if stored is not None:
@@ -3411,6 +3429,13 @@ def verify_email():
             )
             session.commit()
             verified_account = stored
+            identity = session.get(UserIdentity, stored.id)
+            if identity is not None:
+                verified_full_name = (
+                    identity.display_name
+                    or " ".join(filter(None, (identity.first_name, identity.last_name)))
+                    or None
+                )
     finally:
         session.close()
 
@@ -3431,17 +3456,57 @@ def verify_email():
         request.remote_addr,
         authentication_method="email_verification",
     )
+    onboarding_completed = bool(
+        (verified_account.attributes or {}).get("onboarding_completed", False)
+    )
+    redirect_to = "/dashboard" if onboarding_completed else "/onboarding"
+    missing_session_fields = [
+        name
+        for name, value in (
+            ("access_token", access_token),
+            ("refresh_token", refresh_token),
+            ("session_id", session_id),
+            ("user.id", verified_account.id),
+            ("user.email", verified_account.email),
+        )
+        if not value
+    ]
+    if missing_session_fields:
+        logger.error(
+            "Email verification session validation failed (missing_fields=%s, user_id=%s).",
+            ",".join(missing_session_fields),
+            verified_account.id,
+        )
+        return _api_error(
+            "session_creation_failed",
+            "The verified account session could not be completed.",
+            500,
+        )
     return jsonify({
+        "ok": True,
         "status": "VERIFIED",
-        "redirectTo": "/onboarding",
+        "redirectTo": redirect_to,
+        "redirect_to": redirect_to,
         "email_verified": True,
-        "onboarding_completed": bool((verified_account.attributes or {}).get("onboarding_completed", False)),
+        "onboarding_completed": onboarding_completed,
         "user_id": user_record.id,
         "email": email,
         "tenant_id": tenant_id,
+        "username": verified_account.username,
+        "user": {
+            "id": verified_account.id,
+            "email": verified_account.email,
+            "username": verified_account.username,
+            "fullName": verified_full_name,
+            "emailVerified": True,
+            "email_verified": True,
+            "onboardingCompleted": onboarding_completed,
+            "onboarding_completed": onboarding_completed,
+        },
         "access_token": access_token,
         "refresh_token": refresh_token,
         "session_id": session_id,
+        "expires_in": AuthRBAC.ACCESS_TOKEN_TTL_MINUTES * 60,
     }), 200
 
 
@@ -3453,10 +3518,12 @@ def resend_verification_email():
     email = _normalize_registration_email(data.get("email"))
     tenant_id = str(data.get("tenant_id") or "default").strip() or "default"
     response = {
+        "ok": True,
         "status": "accepted",
         "delivery_status": "FAILED",
         "cooldown_seconds": 0,
         "error_reason": "UNAVAILABLE",
+        "provider": "none",
     }
     if not email:
         return jsonify(response), 202
@@ -3466,7 +3533,7 @@ def resend_verification_email():
         account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).first()
         if account is None or account.status not in {"pending_verification", "locked"}:
             session.commit()
-            return jsonify(response), 202
+            return jsonify({**response, "ok": True, "provider": "none"}), 202
         try:
             token = _create_email_verification_state(session, account)
         except OtpRateLimited as exc:
@@ -3488,22 +3555,29 @@ def resend_verification_email():
         )
         if not delivery_result.ok:
             return jsonify({
+                "ok": True,
                 "status": "RESENT",
                 "delivery_status": "FAILED",
                 "deliveryStatus": "FAILED",
+                "provider": "none",
+                "fallbackUsed": bool(getattr(delivery_result, "fallback_used", False)),
                 "cooldown_seconds": 0,
                 "cooldownSeconds": 0,
                 "masked_email": _mask_email(account.email),
                 "maskedEmail": _mask_email(account.email),
                 "error_reason": delivery_result.error_reason or delivery_result.error_code or "EMAIL_DELIVERY_FAILED",
                 "errorReason": delivery_result.error_reason or delivery_result.error_code or "EMAIL_DELIVERY_FAILED",
+                "failureReason": delivery_result.error_reason or delivery_result.error_code or "EMAIL_DELIVERY_FAILED",
             }), 202
         if not _is_production_environment():
             response["verification_token"] = token
         return jsonify({
+            "ok": True,
             "status": "RESENT",
             "delivery_status": "SENT",
             "deliveryStatus": "SENT",
+            "provider": getattr(delivery_result, "provider", "unknown"),
+            "fallbackUsed": bool(getattr(delivery_result, "fallback_used", False)),
             "masked_email": _mask_email(account.email),
             "maskedEmail": _mask_email(account.email),
             "cooldown_seconds": 60,

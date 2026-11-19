@@ -36,10 +36,19 @@ def build_sms_provider(client: Any | None = None, provider: str | None = None):
     raise RuntimeError(f"unsupported SMS provider configuration: {selected!r}")
 
 
-def build_resend_email_provider(client: Any | None = None):
+def build_resend_email_provider(
+    client: Any | None = None,
+    *,
+    from_email: str | None = None,
+    reply_to: str | None = None,
+):
     from .resend import ResendEmailProvider
 
-    return ResendEmailProvider(http=client) if client is not None else ResendEmailProvider()
+    return ResendEmailProvider(
+        http=client,
+        from_email=from_email,
+        reply_to=reply_to,
+    )
 
 
 def build_smtp_email_provider():

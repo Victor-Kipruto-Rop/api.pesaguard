@@ -5,8 +5,8 @@ import logging
 import os
 import re
 from email.utils import parseaddr
-from urllib.parse import urlsplit
 from typing import Any
+from urllib.parse import urlsplit
 
 import requests
 
@@ -35,12 +35,6 @@ class ResendEmailProvider(ProviderAdapter):
         self.timeout = timeout
         if not self.api_key.startswith("re_"):
             raise PermanentCommunicationError("Resend API key is not configured", code="PROVIDER_NOT_CONFIGURED")
-        _sender_name, sender_address = parseaddr(self.from_email)
-        if (
-            not _EMAIL_PATTERN.fullmatch(sender_address)
-            or sender_address.rsplit("@", 1)[-1].lower() != "pesaguard.co.ke"
-        ):
-            raise PermanentCommunicationError("A verified Resend sender address is required", code="PROVIDER_NOT_CONFIGURED")
 
     def validate_recipient(self, channel: CommunicationChannel, recipient: str) -> str:
         normalized = super().validate_recipient(channel, recipient).strip().lower()
@@ -145,53 +139,152 @@ class ResendEmailProvider(ProviderAdapter):
         try:
             response = self.http.post(self.endpoint, json=payload, headers=request_headers, timeout=self.timeout)
         except requests.Timeout as exc:
+            message = _safe_error_message(str(exc) or "Resend request timed out.")
             _logger.error(
-                "Resend transport failed (event=%s, sender=%s, recipient=%s, error_type=%s).",
+                "Email delivery diagnostic (event=%s, step=resend_primary, provider=resend, "
+                "errorCode=PROVIDER_TIMEOUT, errorName=%s, statusCode=None, sender=%s, "
+                "recipient=%s, message=%s).",
                 variables.get("purpose", "transactional"),
+                type(exc).__name__,
                 sender_address,
                 _mask_recipient(recipient),
-                type(exc).__name__,
+                message,
             )
-            raise TransientCommunicationError("Resend request timed out; retry uses the same idempotency key", code="PROVIDER_TIMEOUT") from exc
+            raise TransientCommunicationError(
+                "Resend request timed out; retry uses the same idempotency key",
+                code="PROVIDER_TIMEOUT",
+                error_name=type(exc).__name__,
+                provider_message=message,
+            ) from exc
         except requests.RequestException as exc:
+            message = _safe_error_message(str(exc) or "Resend network request failed.")
             _logger.error(
-                "Resend transport failed (event=%s, sender=%s, recipient=%s, error_type=%s).",
+                "Email delivery diagnostic (event=%s, step=resend_primary, provider=resend, "
+                "errorCode=PROVIDER_REQUEST_ERROR, errorName=%s, statusCode=None, sender=%s, "
+                "recipient=%s, message=%s).",
                 variables.get("purpose", "transactional"),
+                type(exc).__name__,
                 sender_address,
                 _mask_recipient(recipient),
-                type(exc).__name__,
+                message,
             )
-            raise TransientCommunicationError("Resend network request failed", code="PROVIDER_REQUEST_ERROR") from exc
+            raise TransientCommunicationError(
+                "Resend network request failed",
+                code="PROVIDER_REQUEST_ERROR",
+                error_name=type(exc).__name__,
+                provider_message=message,
+            ) from exc
         status = int(response.status_code)
         try:
             body = response.json()
         except ValueError:
             body = {}
+        details = body if isinstance(body, dict) else {}
+        nested_data = details.get("data") if isinstance(details.get("data"), dict) else {}
+        provider_id = details.get("id") or nested_data.get("id")
+        provider_error = details.get("error")
         if status < 200 or status >= 300:
-            details = body if isinstance(body, dict) else {}
-            error_name = str(details.get("name") or details.get("type") or "ResendError")[:100]
-            provider_status = details.get("statusCode") or status
-            message = _safe_error_message(str(details.get("message") or "Resend rejected the email."))
+            error_details = provider_error if isinstance(provider_error, dict) else details
+            error_name = str(error_details.get("name") or error_details.get("type") or "ResendError")[:100]
+            try:
+                provider_status = int(error_details.get("statusCode") or details.get("statusCode") or status)
+            except (TypeError, ValueError):
+                provider_status = status
+            message = _safe_error_message(
+                str(error_details.get("message") or "Resend rejected the email.")
+            )
+            error_code = (
+                "PROVIDER_RATE_LIMITED" if provider_status == 429
+                else "PROVIDER_UNAVAILABLE" if provider_status >= 500
+                else "PROVIDER_NOT_CONFIGURED" if provider_status in {401, 403}
+                else "PROVIDER_REJECTED"
+            )
             _logger.error(
-                "Resend rejected email (event=%s, sender=%s, recipient=%s, error_name=%s, status=%s, message=%s).",
+                "Email delivery diagnostic (event=%s, step=resend_primary, provider=resend, "
+                "errorCode=%s, errorName=%s, statusCode=%s, sender=%s, recipient=%s, message=%s).",
                 variables.get("purpose", "transactional"),
-                sender_address,
-                _mask_recipient(recipient),
+                error_code,
                 error_name,
                 provider_status,
+                sender_address,
+                _mask_recipient(recipient),
                 message,
             )
-        if status == 429:
-            raise TransientCommunicationError("Resend rate limit reached", code="PROVIDER_RATE_LIMITED")
-        if status >= 500:
-            raise TransientCommunicationError("Resend service is temporarily unavailable", code="PROVIDER_UNAVAILABLE")
-        if status in {401, 403}:
-            raise PermanentCommunicationError("Resend credentials or sender permissions were rejected", code="PROVIDER_NOT_CONFIGURED")
-        if status < 200 or status >= 300:
-            raise PermanentCommunicationError("Resend rejected the email request", code="PROVIDER_REJECTED")
-        provider_id = body.get("id") if isinstance(body, dict) else None
+            error = (
+                TransientCommunicationError
+                if error_code in {"PROVIDER_RATE_LIMITED", "PROVIDER_UNAVAILABLE"}
+                else PermanentCommunicationError
+            )
+            raise error(
+                "Resend rejected the email request",
+                code=error_code,
+                status_code=provider_status,
+                error_name=error_name,
+                provider_message=message,
+            )
+        if provider_error and 200 <= status < 300:
+            if isinstance(provider_error, dict):
+                provider_error_name = str(provider_error.get("name") or provider_error.get("type") or "ResendError")[:100]
+                provider_error_message = _safe_error_message(
+                    str(provider_error.get("message") or "Resend rejected the email.")
+                )
+                provider_error_status = provider_error.get("statusCode") or status
+            else:
+                provider_error_name = "ResendError"
+                provider_error_message = _safe_error_message(str(provider_error))
+                provider_error_status = status
+            try:
+                provider_error_status = int(provider_error_status)
+            except (TypeError, ValueError):
+                provider_error_status = status
+            provider_error_code = (
+                "PROVIDER_RATE_LIMITED" if provider_error_status == 429
+                else "PROVIDER_UNAVAILABLE" if provider_error_status >= 500
+                else "PROVIDER_NOT_CONFIGURED" if provider_error_status in {401, 403}
+                else "PROVIDER_REJECTED"
+            )
+            _logger.error(
+                "Email delivery diagnostic (event=%s, step=resend_primary, provider=resend, "
+                "errorCode=%s, errorName=%s, statusCode=%s, sender=%s, "
+                "recipient=%s, message=%s).",
+                variables.get("purpose", "transactional"),
+                provider_error_code,
+                provider_error_name,
+                provider_error_status,
+                sender_address,
+                _mask_recipient(recipient),
+                provider_error_message,
+            )
+            error = (
+                TransientCommunicationError
+                if provider_error_code in {"PROVIDER_RATE_LIMITED", "PROVIDER_UNAVAILABLE"}
+                else PermanentCommunicationError
+            )
+            raise error(
+                "Resend returned an error for the email request",
+                code=provider_error_code,
+                status_code=provider_error_status,
+                error_name=provider_error_name,
+                provider_message=provider_error_message,
+            )
         if not isinstance(provider_id, str) or not provider_id:
-            raise TransientCommunicationError("Resend response did not include a message ID", code="PROVIDER_UNAVAILABLE")
+            _logger.error(
+                "Email delivery diagnostic (event=%s, step=resend_primary, provider=resend, "
+                "errorCode=PROVIDER_RESPONSE_INVALID, errorName=MissingMessageId, statusCode=%s, "
+                "sender=%s, recipient=%s, message=%s).",
+                variables.get("purpose", "transactional"),
+                status,
+                sender_address,
+                _mask_recipient(recipient),
+                "Resend response did not contain a message id.",
+            )
+            raise TransientCommunicationError(
+                "Resend response did not include a message ID",
+                code="PROVIDER_RESPONSE_INVALID",
+                status_code=status,
+                error_name="MissingMessageId",
+                provider_message="Resend response did not contain a message id.",
+            )
         _logger.info(
             "Resend accepted email (event=%s, sender=%s, recipient=%s, message_id=%s).",
             variables.get("purpose", "transactional"),

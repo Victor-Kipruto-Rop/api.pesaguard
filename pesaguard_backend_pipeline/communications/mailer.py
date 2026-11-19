@@ -4,14 +4,16 @@ import html
 import logging
 import os
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from enum import Enum
-from typing import Callable
+from threading import Lock
 
 from .core.enums import CommunicationChannel
 from .core.exceptions import CommunicationError
 from .core.interfaces import NotificationRequest
-from .providers.factory import build_default_provider_for_channel
+from .providers.factory import build_resend_email_provider, build_smtp_email_provider
 
 logger = logging.getLogger("pesaguard.communications.mailer")
 
@@ -74,6 +76,17 @@ DEFAULT_SENDERS = {
     ),
 }
 DEFAULT_REPLY_TO = "support@pesaguard.co.ke"
+_AUTH_DELIVERY_EVENTS = {
+    EmailEvent.EMAIL_VERIFY.value,
+    EmailEvent.RESEND_OTP.value,
+    "verification_otp",
+    "verification_otp_resend",
+}
+_LAST_AUTH_DELIVERY_ERRORS: dict[str, dict[str, object] | None] = {
+    "resend": None,
+    "smtp": None,
+}
+_AUTH_DELIVERY_ERRORS_LOCK = Lock()
 
 _EVENT_SENDER_TYPES = {
     EmailEvent.EMAIL_VERIFY.value: "otp",
@@ -126,6 +139,8 @@ class MailResult:
     error_code: str | None = None
     retryable: bool = False
     error_reason: str | None = None
+    provider: str = "unknown"
+    fallback_used: bool = False
 
 
 def mask_recipient(email: str) -> str:
@@ -134,6 +149,15 @@ def mask_recipient(email: str) -> str:
         return "unknown"
     visible = f"{local[:2]}***{local[-1:]}" if len(local) > 3 else f"{local[:1]}***"
     return f"{visible}@{domain}"
+
+
+def last_auth_delivery_errors() -> dict[str, dict[str, object] | None]:
+    """Return sanitized last provider failures for registration and OTP resend."""
+    with _AUTH_DELIVERY_ERRORS_LOCK:
+        return {
+            provider: dict(record) if record is not None else None
+            for provider, record in _LAST_AUTH_DELIVERY_ERRORS.items()
+        }
 
 
 def sender_address(template_type: str | EmailEvent = "system") -> str:
@@ -182,78 +206,228 @@ def _send(
             retryable=False,
             error_reason="Email idempotency keys must contain 1 to 256 characters.",
         )
-    try:
-        provider = provider_send or build_default_provider_for_channel(CommunicationChannel.EMAIL).send
-        result = provider(NotificationRequest(
-            tenant_id="system",
-            recipient=to,
-            message=text,
-            channel=CommunicationChannel.EMAIL,
-            idempotency_key=idempotency_key,
-            variables={
-                "subject": subject,
-                "html": markup,
-                "reply_to": reply_to or reply_to_address(),
-                "purpose": purpose_name,
-                "from_email": sender,
-                **({"headers": headers} if headers else {}),
-                **({"tags": tags} if tags else {}),
-            },
-        ))
-    except CommunicationError as exc:
-        error_reason = _safe_delivery_error(str(exc))
-        logger.error(
-            "Transactional email delivery failed (event=%s, sender=%s, recipient=%s, error_code=%s, error=%s).",
-            purpose_name,
-            sender,
-            mask_recipient(to),
-            exc.code,
-            error_reason,
+    request = NotificationRequest(
+        tenant_id="system",
+        recipient=to,
+        message=text,
+        channel=CommunicationChannel.EMAIL,
+        idempotency_key=idempotency_key,
+        variables={
+            "subject": subject,
+            "html": markup,
+            "reply_to": reply_to or reply_to_address(),
+            "purpose": purpose_name,
+            "from_email": sender,
+            **({"headers": headers} if headers else {}),
+            **({"tags": tags} if tags else {}),
+        },
+    )
+    resend_error: Exception | None = None
+    diagnostic_provider = os.getenv("PESAGUARD_EMAIL_DIAGNOSTIC_PROVIDER", "").strip().lower()
+    if diagnostic_provider not in {"", "resend", "smtp"}:
+        return MailResult(
+            False,
+            error_code="INVALID_DIAGNOSTIC_PROVIDER",
+            error_reason="PESAGUARD_EMAIL_DIAGNOSTIC_PROVIDER must be resend or smtp.",
+        )
+    resend_configured = (
+        diagnostic_provider != "smtp"
+        and (bool(os.getenv("RESEND_API_KEY", "").strip()) or provider_send is not None)
+    )
+    if diagnostic_provider != "smtp" and not resend_configured:
+        resend_error = CommunicationError(
+            "Resend API key is not configured",
+            code="PROVIDER_NOT_CONFIGURED",
+        )
+        _log_delivery_failure(
+            purpose_name, "resend_primary", "resend", to, resend_error,
+            fallback_message="RESEND_API_KEY is not configured.",
+        )
+    elif diagnostic_provider != "smtp":
+        try:
+            resend_provider = (
+                provider_send
+                if provider_send is not None
+                else build_resend_email_provider(from_email=sender, reply_to=reply_to or reply_to_address()).send
+            )
+            result = resend_provider(request)
+            message_id = _provider_message_id(result)
+            provider_error = getattr(result, "error", None)
+            if provider_error or not message_id:
+                provider_error_name = "MissingMessageId"
+                provider_status = None
+                if isinstance(provider_error, dict):
+                    provider_error_name = str(
+                        provider_error.get("name") or provider_error.get("type") or "ResendError"
+                    )[:100]
+                    provider_message = str(
+                        provider_error.get("message") or "Resend rejected the email."
+                    )
+                    try:
+                        provider_status = int(provider_error.get("statusCode"))
+                    except (TypeError, ValueError):
+                        provider_status = None
+                elif provider_error:
+                    provider_error_name = type(provider_error).__name__
+                    provider_message = str(provider_error)
+                    provider_status = getattr(provider_error, "status_code", None)
+                else:
+                    provider_message = "Resend response did not include a message id."
+                reason = _safe_delivery_error(provider_message)
+                error_code = (
+                    "PROVIDER_RATE_LIMITED" if provider_status == 429
+                    else "PROVIDER_UNAVAILABLE" if provider_status is not None and provider_status >= 500
+                    else "PROVIDER_NOT_CONFIGURED" if provider_status in {401, 403}
+                    else "PROVIDER_REJECTED" if provider_error
+                    else "PROVIDER_RESPONSE_INVALID"
+                )
+                resend_error = CommunicationError(
+                    reason,
+                    code=error_code,
+                    status_code=provider_status,
+                    error_name=provider_error_name,
+                    provider_message=reason,
+                )
+                _log_delivery_failure(purpose_name, "resend_primary", "resend", to, resend_error)
+            else:
+                logger.info(
+                    "Transactional email accepted (event=%s, step=resend_primary, provider=resend, "
+                    "sender=%s, recipient=%s, message_id=%s).",
+                    purpose_name,
+                    sender,
+                    mask_recipient(to),
+                    message_id,
+                )
+                return MailResult(True, message_id=message_id, provider="resend")
+        except Exception as exc:  # noqa: BLE001 - any Resend exception must trigger logged SMTP failover
+            resend_error = exc
+            _log_delivery_failure(purpose_name, "resend_primary", "resend", to, exc)
+
+    if diagnostic_provider == "resend":
+        failure = resend_error or CommunicationError(
+            "Resend failed without a provider error",
+            code="PROVIDER_UNAVAILABLE",
         )
         return MailResult(
             False,
             error_code="EMAIL_DELIVERY_FAILED",
-            retryable=exc.retryable,
-            error_reason=error_reason,
-        )
-    except Exception as exc:
-        logger.error(
-            "Transactional email delivery failed (event=%s, sender=%s, recipient=%s, error_type=%s).",
-            purpose_name,
-            sender,
-            mask_recipient(to),
-            type(exc).__name__,
-        )
-        return MailResult(
-            False,
-            error_code="EMAIL_DELIVERY_FAILED",
-            retryable=True,
-            error_reason="EMAIL_PROVIDER_ERROR",
+            retryable=bool(getattr(failure, "retryable", False)),
+            error_reason=_safe_delivery_error(f"Resend {getattr(failure, 'code', 'PROVIDER_UNAVAILABLE')}: {failure}"),
+            provider="none",
+            fallback_used=False,
         )
 
+    try:
+        smtp_provider = build_smtp_email_provider().send
+        result = smtp_provider(request)
+        message_id = _provider_message_id(result)
+        provider_error = getattr(result, "error", None)
+        if provider_error or not message_id:
+            raise CommunicationError(
+                _safe_delivery_error(str(provider_error))
+                if provider_error
+                else "SMTP response did not include a message id.",
+                code="PROVIDER_RESPONSE_INVALID" if not provider_error else "SMTP_DELIVERY_FAILED",
+            )
+        logger.info(
+            "Transactional email accepted (event=%s, step=%s, provider=smtp, "
+            "sender=%s, recipient=%s, message_id=%s).",
+            purpose_name,
+            "smtp_diagnostic" if diagnostic_provider == "smtp" else "smtp_fallback",
+            os.getenv("SMTP_FROM_EMAIL", "configured SMTP sender"),
+            mask_recipient(to),
+            message_id,
+        )
+        return MailResult(
+            True,
+            message_id=message_id,
+            provider="smtp",
+            fallback_used=diagnostic_provider != "smtp",
+        )
+    except Exception as exc:  # noqa: BLE001 - any SMTP exception must be logged and surfaced as failure
+        step = "smtp_diagnostic" if diagnostic_provider == "smtp" else "smtp_fallback"
+        _log_delivery_failure(purpose_name, step, "smtp", to, exc)
+        if diagnostic_provider == "smtp":
+            return MailResult(
+                False,
+                error_code=getattr(exc, "code", "SMTP_DELIVERY_FAILED"),
+                retryable=bool(getattr(exc, "retryable", False)),
+                error_reason=_safe_delivery_error(str(exc)),
+                provider="none",
+                fallback_used=False,
+            )
+        resend_code = getattr(resend_error, "code", "PROVIDER_UNAVAILABLE")
+        smtp_code = getattr(exc, "code", "SMTP_DELIVERY_FAILED")
+        resend_reason = _safe_delivery_error(str(resend_error or "Resend unavailable"))
+        smtp_reason = _safe_delivery_error(str(exc))
+        combined_reason = (
+            f"Resend {resend_code}: {resend_reason}; "
+            f"SMTP {smtp_code}: {smtp_reason}"
+        )
+        return MailResult(
+            False,
+            error_code="EMAIL_DELIVERY_FAILED",
+            retryable=bool(getattr(resend_error, "retryable", False) or getattr(exc, "retryable", False)),
+            error_reason=_safe_delivery_error(combined_reason),
+            provider="none",
+            fallback_used=True,
+        )
+
+
+def _provider_message_id(result: object) -> str | None:
     message_id = getattr(result, "provider_message_id", None)
     if not isinstance(message_id, str) or not message_id.strip():
-        logger.error(
-            "Transactional email provider omitted message id (event=%s, sender=%s, recipient=%s).",
-            purpose_name,
-            sender,
-            mask_recipient(to),
-        )
-        return MailResult(
-            False,
-            error_code="EMAIL_DELIVERY_FAILED",
-            retryable=True,
-            error_reason="Email provider response did not include a message id.",
-        )
+        raw_response = getattr(result, "raw_response", None)
+        if isinstance(raw_response, dict):
+            message_id = raw_response.get("id")
+    return message_id.strip() if isinstance(message_id, str) and message_id.strip() else None
 
-    logger.info(
-        "Transactional email accepted (event=%s, sender=%s, recipient=%s, message_id=%s).",
-        purpose_name,
-        sender,
-        mask_recipient(to),
-        message_id,
+
+def _log_delivery_failure(
+    event: str,
+    step: str,
+    provider: str,
+    recipient: str,
+    error: Exception,
+    *,
+    fallback_message: str | None = None,
+) -> None:
+    cause = error.__cause__
+    error_code = getattr(error, "code", "EMAIL_PROVIDER_EXCEPTION")
+    error_name = getattr(error, "error_name", None) or type(cause or error).__name__
+    status_code = getattr(error, "status_code", None)
+    if status_code is None:
+        status_code = getattr(cause, "status_code", None) or getattr(cause, "smtp_code", None)
+    message = _safe_delivery_error(
+        fallback_message
+        or getattr(error, "provider_message", None)
+        or str(cause or error)
     )
-    return MailResult(True, message_id=message_id)
+    masked_recipient = mask_recipient(recipient)
+    if event in _AUTH_DELIVERY_EVENTS and provider in _LAST_AUTH_DELIVERY_ERRORS:
+        with _AUTH_DELIVERY_ERRORS_LOCK:
+            _LAST_AUTH_DELIVERY_ERRORS[provider] = {
+                "event": event,
+                "step": step,
+                "errorCode": error_code,
+                "errorName": error_name,
+                "statusCode": status_code,
+                "recipient": masked_recipient,
+                "message": message,
+                "occurredAt": datetime.now(UTC).isoformat(),
+            }
+    logger.error(
+        "Email delivery diagnostic (event=%s, step=%s, provider=%s, errorCode=%s, "
+        "errorName=%s, statusCode=%s, recipient=%s, message=%s).",
+        event,
+        step,
+        provider,
+        error_code,
+        error_name,
+        status_code,
+        masked_recipient,
+        message,
+    )
 
 
 def _safe_delivery_error(message: str) -> str:
@@ -265,6 +439,10 @@ def _safe_delivery_error(message: str) -> str:
         flags=re.IGNORECASE,
     )
     safe_message = re.sub(r"\bre_[A-Za-z0-9_-]+\b", "[redacted API key]", safe_message)
+    for key in ("SMTP_PASSWORD", "RESEND_API_KEY"):
+        secret = os.getenv(key, "")
+        if secret:
+            safe_message = safe_message.replace(secret, "[redacted secret]")
     return re.sub(r"(?i)\bbearer\s+\S+", "Bearer [redacted]", safe_message)[:500]
 
 

@@ -52,6 +52,7 @@ def test_smtp_runner_selects_provider_and_reports_all_test_results(cli, monkeypa
     monkeypatch.setenv("SMTP_PORT", "587")
     monkeypatch.setenv("SMTP_USERNAME", "test-user")
     monkeypatch.setenv("SMTP_PASSWORD", "test-password")
+    monkeypatch.setenv("SMTP_FROM_EMAIL", "test-user@example.test")
     monkeypatch.setattr(
         cli,
         "_send_test_messages",
@@ -69,6 +70,7 @@ def test_smtp_runner_selects_provider_and_reports_all_test_results(cli, monkeypa
 
     output = capsys.readouterr().out
     assert cli.os.environ["PESAGUARD_EMAIL_PROVIDER"] == "smtp"
+    assert cli.os.environ["PESAGUARD_EMAIL_DIAGNOSTIC_PROVIDER"] == "smtp"
     assert "SMTP live delivery report for kiprutovictor39@gmail.com" in output
     assert "PASS messageId=smtp-message-id" in output
     assert "Summary: 1/1 delivered." in output

@@ -69,27 +69,29 @@ remove them from existing logs or previously built images.
 
 ## Transactional and alert email
 
-All application email is dispatched through the centralized mailer. SMTP is
-the default transport; Resend remains available when explicitly selected with
-`PESAGUARD_EMAIL_PROVIDER=resend`. Configure the selected transport in the
-deployment secret store:
+Authentication verification email is sent through the centralized mailer:
+Resend is primary and authenticated SMTP is attempted only if Resend is
+unavailable or rejects the send. Both attempts use the same OTP and
+idempotency key. Configure both transports in the deployment secret store:
 
 ```dotenv
-PESAGUARD_EMAIL_PROVIDER=smtp
+PESAGUARD_EMAIL_PROVIDER=resend
+RESEND_API_KEY=
+RESEND_VERIFIED_DOMAINS=pesaguard.co.ke
+RESEND_FROM_OTP="PesaGuard Verification <otp@pesaguard.co.ke>"
+RESEND_REPLY_TO=support@pesaguard.co.ke
 SMTP_HOST=
 SMTP_PORT=587
 SMTP_USERNAME=
 SMTP_PASSWORD=
+SMTP_FROM_NAME=PesaGuard
+SMTP_FROM_EMAIL=support@pesaguard.co.ke
 SMTP_USE_SSL=false
+SMTP_USE_TLS=true
 SMTP_STARTTLS=true
 SMTP_TIMEOUT_SECONDS=10
-SMTP_FROM_EMAIL="PesaGuard Support <support@pesaguard.co.ke>"
 SMTP_REPLY_TO=support@pesaguard.co.ke
-# Required only when PESAGUARD_EMAIL_PROVIDER=resend
-RESEND_API_KEY=
 OTP_HMAC_SECRET=
-RESEND_VERIFIED_DOMAINS=pesaguard.co.ke
-RESEND_FROM_OTP="PesaGuard Verification <otp@pesaguard.co.ke>"
 RESEND_FROM_WELCOME="PesaGuard <welcome@pesaguard.co.ke>"
 RESEND_FROM_SECURITY="PesaGuard Security <security@pesaguard.co.ke>"
 RESEND_FROM_ONBOARDING="PesaGuard Compliance <onboarding@pesaguard.co.ke>"
@@ -99,12 +101,23 @@ RESEND_FROM_SUPPORT="PesaGuard Support <support@pesaguard.co.ke>"
 RESEND_REPLY_TO=support@pesaguard.co.ke
 ```
 
-Configure `pesaguard.co.ke` and each sender identity with the SMTP provider
-before sending externally. When Resend is selected, verify the domain and
-sender identities in the Resend dashboard and never expose its API key to the
-website. OTP challenges store salted HMAC-SHA256 hashes, expire after five
+Set `SMTP_FROM_EMAIL` to the authenticated Google account or an authorized
+alias; `SMTP_FROM_NAME` controls its display name. `SMTP_USE_TLS` controls
+STARTTLS and takes precedence over the legacy `SMTP_STARTTLS` setting. Verify
+the Resend domain and sender identities in Resend and never expose its API key
+to the website. Run `python3 scripts/diagnose_mail.py --diagnose` inside the
+API runtime to inspect sanitized runtime configuration and verify SMTP; add
+`--send-live` only when explicitly authorizing one test email to
+`kiprutovictor39@gmail.com`. OTP challenges store salted HMAC-SHA256 hashes, expire after five
 minutes, allow five attempts, and enforce a 60-second resend cooldown using
 persisted `last_sent_at`. Apply migrations with `python -m alembic upgrade head`.
+
+For active-process diagnostics, `GET /health/mail-config` is available only in
+development/test unless `PESAGUARD_MAIL_DIAGNOSTICS_TOKEN` is configured. In
+that case, send it in the `X-PesaGuard-Mail-Diagnostics-Token` header. The
+response reports sender/configuration presence, an SMTP verification result,
+and the latest sanitized Resend/SMTP errors from registration or resend in the
+current API process. It never returns keys, passwords, raw recipients, or OTPs.
 
 The gated 21-event live check sends to `kiprutovictor39@gmail.com`. SMTP mode
 loads the selected sender and SMTP credentials from the backend environment:

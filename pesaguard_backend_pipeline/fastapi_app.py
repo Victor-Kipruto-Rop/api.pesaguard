@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import hmac
 import os
-from typing import Any, Dict
 
 try:
-    from fastapi import FastAPI
     from a2wsgi import WSGIMiddleware
+    from fastapi import FastAPI, Header, HTTPException
     from fastapi.responses import JSONResponse, Response
 except ImportError as exc:  # pragma: no cover - exercised in dependency installation
     raise RuntimeError("FastAPI control plane requires fastapi, uvicorn, and a2wsgi dependencies") from exc
 
 from .api.dashboard_app import create_app as create_dashboard_app
+from .communications.diagnostics import build_mail_config_diagnostics
+from .environment import runtime_environment
 from .health import build_health_payload, sanitize_health_payload
+
 try:
     # Shared top-level module used by legacy Flask entry points in Docker.
     from observability import init_opentelemetry
@@ -64,7 +67,7 @@ def root_head() -> Response:
     summary="API service information",
     description="Returns the service identity and links to its operational probes.",
 )
-def root() -> Dict[str, str]:
+def root() -> dict[str, str]:
     """Return service information at the public API base URL."""
     return {
         "service": "PesaGuard API",
@@ -87,7 +90,7 @@ def root() -> Dict[str, str]:
     ),
     responses={200: {"description": "The API process is alive."}},
 )
-def livez() -> Dict[str, str]:
+def livez() -> dict[str, str]:
     """Liveness probe: the process is up and serving. Checks no dependencies.
 
     Used by the container HEALTHCHECK, which runs often and must not depend on
@@ -117,6 +120,38 @@ def health() -> JSONResponse:
     return JSONResponse(payload, status_code=200 if payload.get("status") == "ok" else 503)
 
 
+@app.get(
+    "/health/mail-config",
+    tags=["System"],
+    summary="Sanitized mail configuration diagnostics",
+    description=(
+        "Reports mail-provider configuration and recent sanitized verification-email failures. "
+        "Available only in development/test unless a diagnostic token is configured."
+    ),
+)
+def mail_config_health(
+    diagnostics_token: str | None = Header(
+        default=None,
+        alias="X-PesaGuard-Mail-Diagnostics-Token",
+    ),
+) -> JSONResponse:
+    """Expose mail diagnostics only in local/test environments or with a token."""
+    expected_token = os.getenv("PESAGUARD_MAIL_DIAGNOSTICS_TOKEN", "").strip()
+    if expected_token:
+        authorized = bool(
+            diagnostics_token
+            and hmac.compare_digest(diagnostics_token, expected_token)
+        )
+    else:
+        authorized = runtime_environment() in {"development", "test"}
+    if not authorized:
+        raise HTTPException(status_code=404, detail="Not found")
+    return JSONResponse(
+        build_mail_config_diagnostics(verify_smtp=True),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 class _RestoreMountPrefix:
     """Preserve the mounted prefix for legacy Flask routes that include it."""
 
@@ -140,7 +175,7 @@ class _RestoreMountPrefix:
 
 # Authentication routes remain in their legacy Flask module; mount only their
 # path prefix so their existing request hooks and security decorators execute.
-from . import app_4_advanced_features as _advanced_features  # noqa: E402
+from . import app_4_advanced_features as _advanced_features
 
 app.mount(
     "/auth",
@@ -154,7 +189,7 @@ app.mount(
 # routes. Mount it explicitly: the dashboard Flask application does not define
 # the C2B callback handlers, and an unmounted gateway would silently make the
 # documented webhook URL unavailable in the canonical container.
-from . import app as _webhook_gateway  # noqa: E402
+from . import app as _webhook_gateway
 
 app.mount(
     "/webhook",

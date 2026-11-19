@@ -1,14 +1,21 @@
-import pytest
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from flask import g
 
 import app_4_advanced_features as advanced_features
-from app_4_advanced_features import app, SessionLocal, _totp_code
+import pytest
+from app_4_advanced_features import SessionLocal, _totp_code, app
 from auth_rbac import AuthRBAC, RefreshTokenRecord, User, require_auth
 from communications.models import CommunicationOtpChallenge
-from models import PasswordCredential, PasswordHistory, PasswordResetState, UserAccount, UserIdentity, UserSession
+from flask import g
+from models import (
+    PasswordCredential,
+    PasswordHistory,
+    PasswordResetState,
+    UserAccount,
+    UserIdentity,
+    UserSession,
+)
 
 
 @pytest.fixture
@@ -180,7 +187,13 @@ def test_registration_delivery_failure_is_reported_and_can_be_retried_immediatel
     monkeypatch.setattr(
         advanced_features,
         "send_resend_otp_email",
-        lambda **_kwargs: SimpleNamespace(ok=True, message_id="resend-success", error_code=None),
+        lambda **_kwargs: SimpleNamespace(
+            ok=True,
+            message_id="resend-success",
+            error_code=None,
+            provider="resend",
+            fallback_used=False,
+        ),
     )
 
     registration = client.post(
@@ -197,6 +210,8 @@ def test_registration_delivery_failure_is_reported_and_can_be_retried_immediatel
     assert registration_payload["delivery_status"] == "FAILED"
     assert registration_payload["cooldown_seconds"] == 0
     assert registration_payload["error_reason"] == "EMAIL_PROVIDER_ERROR"
+    assert registration_payload["provider"] == "none"
+    assert registration_payload["failureReason"] == "EMAIL_PROVIDER_ERROR"
 
     resent = client.post(
         "/auth/verify-email/resend",
@@ -205,6 +220,7 @@ def test_registration_delivery_failure_is_reported_and_can_be_retried_immediatel
     assert resent.status_code == 202
     assert resent.get_json()["delivery_status"] == "SENT"
     assert resent.get_json()["cooldown_seconds"] == 60
+    assert resent.get_json()["provider"] == "resend"
     _clean_user_email(email, tenant_id)
 
 
@@ -584,7 +600,7 @@ def test_password_reset_and_lockout(client, monkeypatch):
         json={"email": email, "token": registration["verification_token"], "tenant_id": tenant_id},
     ).status_code == 200
 
-    clock = [datetime.now(timezone.utc)]
+    clock = [datetime.now(UTC)]
     monkeypatch.setattr(advanced_features, "_now_utc", lambda: clock[0])
     failed_attempts = 0
     while failed_attempts < 5:
@@ -645,7 +661,7 @@ def test_expired_password_and_reset_revoke_existing_session(client):
     with SessionLocal() as session:
         account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
         credential = session.query(PasswordCredential).filter_by(user_id=account.id, tenant_id=tenant_id, status="ACTIVE").one()
-        credential.expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+        credential.expires_at = datetime.now(UTC) - timedelta(minutes=1)
         session.commit()
     expired = client.post("/auth/login", json={"username": email, "password": "OriginalPass123!", "tenant_id": tenant_id})
     assert expired.status_code == 403

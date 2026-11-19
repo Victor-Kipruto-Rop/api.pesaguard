@@ -12,8 +12,8 @@ import types
 import pytest
 
 pytest.importorskip("fastapi")
-from fastapi.testclient import TestClient  # noqa: E402
-from flask import Flask  # noqa: E402
+from fastapi.testclient import TestClient
+from flask import Flask
 
 MODULE = "pesaguard_backend_pipeline.fastapi_app"
 DASHBOARD = "pesaguard_backend_pipeline.api.dashboard_app"
@@ -79,6 +79,7 @@ def test_openapi_documentation_routes_are_enabled(control_plane):
     assert document["info"]["title"] == "PesaGuard API"
     assert "/livez" in document["paths"]
     assert "/health" in document["paths"]
+    assert "/health/mail-config" in document["paths"]
     assert "/" in document["paths"]
 
 
@@ -112,3 +113,46 @@ def test_root_head_returns_success_without_a_response_body(control_plane):
     response = TestClient(control_plane.app).head("/")
     assert response.status_code == 200
     assert response.content == b""
+
+
+def test_mail_config_diagnostics_are_available_in_development(control_plane, monkeypatch):
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "development")
+    monkeypatch.delenv("PESAGUARD_MAIL_DIAGNOSTICS_TOKEN", raising=False)
+    calls = []
+    report = {"hasResendApiKey": True, "lastProviderErrors": {"resend": None, "smtp": None}}
+    monkeypatch.setattr(
+        control_plane,
+        "build_mail_config_diagnostics",
+        lambda **kwargs: calls.append(kwargs) or report,
+    )
+
+    response = TestClient(control_plane.app).get("/health/mail-config")
+
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json() == report
+    assert calls == [{"verify_smtp": True}]
+
+
+def test_mail_config_diagnostics_require_token_outside_development(control_plane, monkeypatch):
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "production")
+    monkeypatch.setenv("PESAGUARD_MAIL_DIAGNOSTICS_TOKEN", "local-test-diagnostic-token")
+    monkeypatch.setattr(
+        control_plane,
+        "build_mail_config_diagnostics",
+        lambda **_kwargs: {"hasResendApiKey": True},
+    )
+    client = TestClient(control_plane.app)
+
+    assert client.get("/health/mail-config").status_code == 404
+    assert client.get(
+        "/health/mail-config",
+        headers={"X-PesaGuard-Mail-Diagnostics-Token": "wrong-token"},
+    ).status_code == 404
+    response = client.get(
+        "/health/mail-config",
+        headers={"X-PesaGuard-Mail-Diagnostics-Token": "local-test-diagnostic-token"},
+    )
+
+    assert response.status_code == 200
+    assert "local-test-diagnostic-token" not in response.text
