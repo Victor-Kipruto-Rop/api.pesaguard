@@ -3510,6 +3510,100 @@ def verify_email():
     }), 200
 
 
+@_idempotent_route("/auth/onboarding", methods=["GET"])
+@require_auth()
+def get_onboarding_status():
+    """Return the initial onboarding contract for an authenticated user."""
+    principal = getattr(g, "user", None)
+    user_id = str(getattr(principal, "user_id", "") or "").strip()
+    tenant_id = str(getattr(principal, "tenant_id", "default") or "default").strip() or "default"
+    if not user_id:
+        return _api_error("user_not_found", "Authenticated user could not be resolved.", 404)
+
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(id=user_id, tenant_id=tenant_id).first()
+        if account is None:
+            return _api_error("user_not_found", "Authenticated user could not be resolved.", 404)
+        identity = session.get(UserIdentity, account.id)
+        attributes = dict(account.attributes or {})
+        onboarding_completed = bool(attributes.get("onboarding_completed", False))
+        display_name = (
+            (identity.display_name if identity else None)
+            or " ".join(filter(None, (identity.first_name, identity.last_name))) if identity else None
+        ) or account.username
+        onboarding_data = {
+            "organization_name": "",
+            "organization_description": "",
+            "legal_registered_name": "",
+            "organization_type": "",
+            "organization_type_other": "",
+            "industry": "",
+            "industry_other": "",
+            "registration_status": "In progress",
+            "registration_number": "",
+            "incorporation_date": "",
+            "registration_country": "Kenya",
+            "registration_authority": "",
+            "tax_identifier": "",
+            "verification_people": [],
+            "ownership_records": [],
+            "authorized_representatives": [],
+            "license_sector": "not_applicable",
+            "employee_count": "",
+            "branch_count": "",
+            "business_size": "",
+            "finance_user_count": "",
+            "country": "Kenya",
+            "region": "",
+            "city": "",
+            "physical_address": "",
+            "postal_address": "",
+            "postal_code": "",
+            "business_email": account.email,
+            "contact_phone": "",
+            "business_website": "",
+            "organization_logo": "",
+            "primary_contact_name": display_name,
+            "primary_contact_title": "",
+            "primary_contact_email": account.email,
+            "primary_contact_phone": "",
+            "preferred_display_name": display_name,
+            "workspace_name": "",
+            "workspace_slug": "",
+            "default_currency": "KES",
+            "time_zone": "Africa/Nairobi",
+            "use_cases": [],
+            "monthly_volume": "",
+            "reconciliation_method": "",
+            "terms_accepted": False,
+            "payment_source": "",
+            "record_source": "",
+            "selected_source_ids": [],
+            "selected_service_ids": [],
+            "financial_source_configurations": {},
+            "mpesa_configuration_draft": {
+                "shortcode": "",
+                "shortcode_type": "",
+                "business_identifier_name": "",
+                "register_callbacks": False,
+            },
+            "reconciliation_draft": None,
+        }
+        return jsonify({
+            "onboarding_required": not onboarding_completed,
+            "current_step": "complete" if onboarding_completed else "organization",
+            "data": onboarding_data,
+            "supported_currencies": ["KES"],
+            "supported_time_zones": ["Africa/Nairobi", "UTC"],
+            "organization_id": attributes.get("organization_id"),
+            "user": {
+                "display_name": display_name,
+                "email": account.email,
+                "email_verified": bool(attributes.get("email_verified", False)),
+            },
+        }), 200
+
+
 @_idempotent_route("/auth/verify-email/resend", methods=["POST"])
 @rate_limit(max_requests_per_minute=3, tokens_per_request=1, endpoint_name="auth_verify_email_resend")
 def resend_verification_email():
