@@ -57,6 +57,27 @@ def test_invalid_forwarded_ip_falls_back_to_remote_addr(monkeypatch):
         assert get_client_ip(request) == "10.0.0.8"
 
 
+def test_real_ip_header_is_used_only_behind_a_trusted_proxy(monkeypatch):
+    from security_helpers import get_client_ip
+
+    app = Flask("real-ip-test")
+    monkeypatch.setenv("PESAGUARD_TRUSTED_PROXY_COUNT", "1")
+    with app.test_request_context(
+        "/",
+        headers={"X-Real-IP": "203.0.113.22"},
+        environ_base={"REMOTE_ADDR": "10.0.0.8"},
+    ):
+        assert get_client_ip(request) == "203.0.113.22"
+
+    monkeypatch.setenv("PESAGUARD_TRUSTED_PROXY_COUNT", "0")
+    with app.test_request_context(
+        "/",
+        headers={"X-Real-IP": "203.0.113.22"},
+        environ_base={"REMOTE_ADDR": "10.0.0.8"},
+    ):
+        assert get_client_ip(request) == "10.0.0.8"
+
+
 def test_production_rate_limit_fails_closed_without_redis(monkeypatch):
     import rate_limiter
 

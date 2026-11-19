@@ -1,10 +1,13 @@
 import pytest
 import uuid
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from flask import g
 
 import app_4_advanced_features as advanced_features
 from app_4_advanced_features import app, SessionLocal, _totp_code
-from auth_rbac import AuthRBAC, RefreshTokenRecord
+from auth_rbac import AuthRBAC, RefreshTokenRecord, User, require_auth
+from communications.models import CommunicationOtpChallenge
 from models import PasswordCredential, PasswordHistory, PasswordResetState, UserAccount, UserIdentity, UserSession
 
 
@@ -15,8 +18,34 @@ def client():
         yield client
 
 
+@pytest.fixture(autouse=True)
+def mock_transactional_email_delivery(monkeypatch):
+    def accepted(**_kwargs):
+        return SimpleNamespace(ok=True, message_id="mock-email", error_code=None, error_reason=None)
+
+    for limiter in advanced_features._LOGIN_PROTECTION_LIMITERS.values():
+        monkeypatch.setattr(limiter, "fail_closed", False)
+
+    for mailer_name in (
+        "send_verification_otp_email",
+        "send_resend_otp_email",
+        "send_password_reset_otp_email",
+        "send_login_security_otp_email",
+        "send_welcome_onboarding_email",
+        "send_new_login_detected_email",
+        "send_password_changed_email",
+        "send_credentials_changed_email",
+        "send_excess_otp_attempts_email",
+    ):
+        monkeypatch.setattr(advanced_features, mailer_name, accepted)
+
+
 def _clean_user_email(email: str, tenant_id: str = "test-tenant"):
     with SessionLocal() as session:
+        session.query(CommunicationOtpChallenge).filter_by(
+            recipient=email,
+            tenant_id=tenant_id,
+        ).delete(synchronize_session=False)
         session.query(UserIdentity).filter_by(email=email, tenant_id=tenant_id).delete(synchronize_session=False)
         session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).delete(synchronize_session=False)
         session.commit()
@@ -55,6 +84,46 @@ def test_webauthn_rejects_http_origin_in_production(monkeypatch):
             advanced_features._webauthn_settings()
 
 
+def test_uncompleted_user_is_limited_to_onboarding_endpoints():
+    @require_auth()
+    def protected_resource():
+        return {"ok": True}, 200
+
+    principal = User(
+        "onboarding-user",
+        "onboarding-user",
+        "test-tenant",
+        ["operator"],
+        [],
+        email_verified=True,
+        onboarding_completed=False,
+    )
+
+    with app.test_request_context("/api/v1/dashboard", headers={"Authorization": "Bearer test"}):
+        g.user = principal
+        denied_response, denied_status = protected_resource()
+    assert denied_status == 403
+    assert denied_response.get_json()["code"] == "ONBOARDING_REQUIRED"
+
+    with app.test_request_context(
+        "/api/v1/auth/onboarding/progress",
+        headers={"Authorization": "Bearer test"},
+    ):
+        g.user = principal
+        allowed_response, allowed_status = protected_resource()
+    assert allowed_status == 200
+    assert allowed_response == {"ok": True}
+
+    with app.test_request_context(
+        "/api/v1/auth/mfa/enroll",
+        headers={"Authorization": "Bearer test"},
+    ):
+        g.user = principal
+        allowed_response, allowed_status = protected_resource()
+    assert allowed_status == 200
+    assert allowed_response == {"ok": True}
+
+
 def test_register_verify_and_login(client):
     email = "newuser@example.com"
     tenant_id = "test-tenant"
@@ -75,6 +144,8 @@ def test_register_verify_and_login(client):
     assert response.status_code == 201, response.get_data(as_text=True)
     payload = response.get_json()
     assert payload["user"]["username"] == "newuser"
+    assert payload["nextStep"] == "/verify-email"
+    assert payload["deliveryStatus"] == "SENT"
     assert "verification_token" in payload
     verify_response = client.post(
         "/auth/verify-email",
@@ -92,6 +163,260 @@ def test_register_verify_and_login(client):
         assert identity.phone == "+254700000001"
         assert identity.status == "ACTIVE"
 
+
+def test_registration_delivery_failure_is_reported_and_can_be_retried_immediately(client, monkeypatch):
+    email = f"resend-retry-{uuid.uuid4().hex}@example.com"
+    tenant_id = f"resend-tenant-{uuid.uuid4().hex[:8]}"
+    _clean_user_email(email, tenant_id)
+    monkeypatch.setattr(
+        advanced_features,
+        "send_verification_otp_email",
+        lambda **_kwargs: SimpleNamespace(
+            ok=False,
+            error_code="EMAIL_DELIVERY_FAILED",
+            error_reason="EMAIL_PROVIDER_ERROR",
+        ),
+    )
+    monkeypatch.setattr(
+        advanced_features,
+        "send_resend_otp_email",
+        lambda **_kwargs: SimpleNamespace(ok=True, message_id="resend-success", error_code=None),
+    )
+
+    registration = client.post(
+        "/auth/register",
+        json={
+            "username": "resend-retry",
+            "email": email,
+            "password": "StrongPass123!",
+            "tenant_id": tenant_id,
+        },
+    )
+    assert registration.status_code == 201
+    registration_payload = registration.get_json()
+    assert registration_payload["delivery_status"] == "FAILED"
+    assert registration_payload["cooldown_seconds"] == 0
+    assert registration_payload["error_reason"] == "EMAIL_PROVIDER_ERROR"
+
+    resent = client.post(
+        "/auth/verify-email/resend",
+        json={"email": email, "tenant_id": tenant_id},
+    )
+    assert resent.status_code == 202
+    assert resent.get_json()["delivery_status"] == "SENT"
+    assert resent.get_json()["cooldown_seconds"] == 60
+    _clean_user_email(email, tenant_id)
+
+
+def test_verification_sends_welcome_once_and_login_alert_failure_does_not_block(client, monkeypatch):
+    email = f"login-alert-{uuid.uuid4().hex}@example.com"
+    username = f"login-alert-{uuid.uuid4().hex[:10]}"
+    tenant_id = f"login-alert-tenant-{uuid.uuid4().hex[:8]}"
+    _clean_user_email(email, tenant_id)
+    welcome_calls = []
+    login_alert_calls = []
+    monkeypatch.setattr(
+        advanced_features,
+        "send_verification_otp_email",
+        lambda **_kwargs: SimpleNamespace(ok=True, message_id="verification-message", error_code=None),
+    )
+    monkeypatch.setattr(
+        advanced_features,
+        "send_welcome_onboarding_email",
+        lambda **kwargs: welcome_calls.append(kwargs) or SimpleNamespace(ok=True, message_id="welcome-message"),
+    )
+    monkeypatch.setattr(
+        advanced_features,
+        "send_new_login_detected_email",
+        lambda **kwargs: login_alert_calls.append(kwargs) or SimpleNamespace(
+            ok=False,
+            error_code="EMAIL_DELIVERY_FAILED",
+        ),
+    )
+    monkeypatch.setenv("PESAGUARD_TRUSTED_PROXY_COUNT", "1")
+    monkeypatch.setenv("PESAGUARD_TRUST_GEO_HEADERS", "1")
+
+    registration = client.post(
+        "/auth/register",
+        json={
+            "username": username,
+            "email": email,
+            "password": "StrongPass123!",
+            "tenant_id": tenant_id,
+            "first_name": "Alex",
+            "last_name": "Example",
+            "display_name": "Alex Example",
+        },
+    )
+    assert registration.status_code == 201
+    token = registration.get_json()["verification_token"]
+    verified = client.post(
+        "/auth/verify-email",
+        json={"email": email, "token": token, "tenant_id": tenant_id},
+    )
+    assert verified.status_code == 200
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
+        assert account.attributes["welcome_email_sent_at"]
+        advanced_features._send_welcome_email_once(account)
+    assert len(welcome_calls) == 1
+    assert welcome_calls[0]["full_name"] == "Alex Example"
+    assert welcome_calls[0]["user_id"] == registration.get_json()["user"]["id"]
+
+    login = client.post(
+        "/auth/login",
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/124.0",
+            "X-Forwarded-For": "203.0.113.17",
+            "CF-IPCountry": "KE",
+        },
+        json={"username": username, "password": "StrongPass123!", "tenant_id": tenant_id},
+    )
+    assert login.status_code == 200
+    assert len(login_alert_calls) == 1
+    assert login_alert_calls[0]["ip_address"] == "203.0.113.17"
+    assert login_alert_calls[0]["country"] == "KE"
+    assert login_alert_calls[0]["device"] == "Chrome on Windows"
+    assert login_alert_calls[0]["login_event_id"] == login.get_json()["session_id"]
+    _clean_user_email(email, tenant_id)
+
+
+def test_email_verification_lockout_sends_one_security_alert(client, monkeypatch):
+    email = f"otp-lockout-{uuid.uuid4().hex}@example.com"
+    username = f"otp-lockout-{uuid.uuid4().hex[:10]}"
+    tenant_id = f"otp-lockout-tenant-{uuid.uuid4().hex[:8]}"
+    _clean_user_email(email, tenant_id)
+    alerts = []
+    monkeypatch.setattr(
+        advanced_features,
+        "send_verification_otp_email",
+        lambda **_kwargs: SimpleNamespace(
+            ok=True,
+            message_id="verification-message",
+            error_code=None,
+        ),
+    )
+    monkeypatch.setattr(
+        advanced_features,
+        "send_excess_otp_attempts_email",
+        lambda **kwargs: alerts.append(kwargs) or SimpleNamespace(ok=True, message_id="security-message"),
+    )
+
+    registration = client.post(
+        "/auth/register",
+        json={
+            "username": username,
+            "email": email,
+            "password": "StrongPass123!",
+            "tenant_id": tenant_id,
+        },
+    )
+    assert registration.status_code == 201
+    valid_code = registration.get_json()["verification_token"]
+    wrong_code = "000000" if valid_code != "000000" else "000001"
+
+    responses = [
+        client.post(
+            "/auth/verify-email",
+            json={"email": email, "token": wrong_code, "tenant_id": tenant_id},
+        )
+        for _ in range(5)
+    ]
+
+    assert [response.status_code for response in responses] == [400, 400, 400, 400, 423]
+    assert responses[-1].get_json()["error"] == "OTP_MAX_ATTEMPTS"
+    assert len(alerts) == 1
+    assert alerts[0]["to"] == email
+    assert alerts[0]["purpose"] == "email verification"
+    _clean_user_email(email, tenant_id)
+
+
+def test_login_alert_device_names_cover_mobile_and_linux_user_agents():
+    assert advanced_features._login_alert_device(
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) Version/17.0 Mobile Safari/604.1",
+    ) == "Safari on iPhone"
+    assert advanced_features._login_alert_device(
+        "Mozilla/5.0 (X11; Linux x86_64) Firefox/124.0",
+    ) == "Firefox on Linux"
+
+
+def test_session_expiry_step_up_issues_and_verifies_a_fresh_otp(client, monkeypatch):
+    email = "stepup-user@example.com"
+    username = "stepup-user"
+    tenant_id = "test-tenant"
+    _clean_user_email(email, tenant_id)
+
+    registration = client.post(
+        "/auth/register",
+        json={
+            "username": username,
+            "email": email,
+            "password": "StrongPass123!",
+            "tenant_id": tenant_id,
+            "first_name": "Stepup",
+            "last_name": "User",
+            "display_name": "Stepup User",
+            "phone": "+254700000002",
+        },
+    )
+    assert registration.status_code == 201
+    unverified_login = client.post(
+        "/auth/login",
+        json={"username": username, "password": "StrongPass123!", "tenant_id": tenant_id},
+    )
+    assert unverified_login.status_code == 403
+    assert unverified_login.get_json()["error"] == "email_verification_required"
+    verify_response = client.post(
+        "/auth/verify-email",
+        json={
+            "email": email,
+            "token": registration.get_json()["verification_token"],
+            "tenant_id": tenant_id,
+        },
+    )
+    assert verify_response.status_code == 200
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(username=username, tenant_id=tenant_id).one()
+        attrs = dict(account.attributes or {})
+        attrs["onboarding_completed"] = True
+        account.attributes = attrs
+        session.commit()
+
+    delivered_codes = []
+
+    def capture_login_code(**kwargs):
+        delivered_codes.append(kwargs["code"])
+        return SimpleNamespace(ok=True)
+
+    monkeypatch.setattr(advanced_features, "send_login_security_otp_email", capture_login_code)
+    challenge = client.post(
+        "/auth/session-step-up",
+        json={
+            "identifier": username,
+            "tenant_id": tenant_id,
+            "next": "/transactions?q=failed",
+        },
+    )
+    assert challenge.status_code == 202
+    assert challenge.get_json()["delivery_status"] == "SENT"
+    assert len(delivered_codes) == 1
+
+    invalid = client.post(
+        "/auth/session-step-up/verify",
+        json={"identifier": username, "tenant_id": tenant_id, "code": "000000"},
+    )
+    assert invalid.status_code == 400
+    assert invalid.get_json()["error"]["details"]["remaining_attempts"] == 4
+
+    verified = client.post(
+        "/auth/session-step-up/verify",
+        json={"identifier": username, "tenant_id": tenant_id, "code": delivered_codes[0]},
+    )
+    assert verified.status_code == 200
+    assert verified.get_json()["redirectTo"] == "/transactions?q=failed"
+    assert verified.get_json()["email_verified"] is True
+    assert verified.get_json()["onboarding_completed"] is True
+
     login_response = client.post(
         "/auth/login",
         json={"username": email, "password": "StrongPass123!", "tenant_id": tenant_id, "device_id": "device-verify"},
@@ -101,6 +426,8 @@ def test_register_verify_and_login(client):
     assert body["access_token"]
     assert body["refresh_token"]
     assert body["expires_in"] <= 15 * 60
+    assert body["email_verified"] is True
+    assert body["onboarding_completed"] is True
 
     with SessionLocal() as session:
         session_record = session.query(UserSession).filter_by(user_id=body["user"]["id"], tenant_id=tenant_id).first()
@@ -110,6 +437,93 @@ def test_register_verify_and_login(client):
         assert identity.last_activity_at is not None
 
     _clean_user_email(email, tenant_id)
+
+
+def test_session_step_up_attempt_limit_sends_security_alert(client, monkeypatch):
+    email = f"stepup-lockout-{uuid.uuid4().hex}@example.com"
+    username = f"stepup-lockout-{uuid.uuid4().hex[:12]}"
+    tenant_id = "stepup-lockout-tenant"
+    registration = client.post(
+        "/auth/register",
+        json={
+            "username": username,
+            "email": email,
+            "password": "StrongPass123!",
+            "tenant_id": tenant_id,
+        },
+    )
+    assert registration.status_code == 201
+    verified = client.post(
+        "/auth/verify-email",
+        json={
+            "email": email,
+            "token": registration.get_json()["verification_token"],
+            "tenant_id": tenant_id,
+        },
+    )
+    assert verified.status_code == 200
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(username=username, tenant_id=tenant_id).one()
+        attrs = dict(account.attributes or {})
+        attrs["onboarding_completed"] = True
+        account.attributes = attrs
+        session.commit()
+
+    delivered_codes = []
+    alerts = []
+    monkeypatch.setattr(
+        advanced_features,
+        "send_login_security_otp_email",
+        lambda **kwargs: delivered_codes.append(kwargs["code"]) or SimpleNamespace(ok=True),
+    )
+    monkeypatch.setattr(
+        advanced_features,
+        "send_excess_otp_attempts_email",
+        lambda **kwargs: alerts.append(kwargs) or SimpleNamespace(ok=True),
+    )
+    challenge = client.post(
+        "/auth/session-step-up",
+        json={"identifier": username, "tenant_id": tenant_id},
+    )
+    assert challenge.status_code == 202
+    assert len(delivered_codes) == 1
+
+    responses = [
+        client.post(
+            "/auth/session-step-up/verify",
+            json={"identifier": username, "tenant_id": tenant_id, "code": "000000"},
+        )
+        for _ in range(5)
+    ]
+
+    assert [response.status_code for response in responses] == [400, 400, 400, 400, 423]
+    assert len(alerts) == 1
+    assert alerts[0]["to"] == email
+    assert alerts[0]["purpose"] == "session step up"
+    _clean_user_email(email, tenant_id)
+
+
+def test_authenticated_api_routes_require_verified_email(client, monkeypatch):
+    principal = User(
+        user_id="pending-user",
+        username="pending-user",
+        tenant_id="test-tenant",
+        roles=["operator"],
+        permissions=[],
+        email_verified=False,
+        onboarding_completed=False,
+    )
+    monkeypatch.setattr(
+        AuthRBAC,
+        "verify_token",
+        classmethod(lambda _cls, _token: principal),
+    )
+
+    response = client.get("/auth/verify", headers={"Authorization": "Bearer pending-token"})
+
+    assert response.status_code == 403
+    assert response.get_json()["code"] == "EMAIL_VERIFICATION_REQUIRED"
+    assert response.get_json()["next"] == "/verify-email"
 
 
 def test_refresh_rotation_and_reuse_revoke_the_entire_family(client):

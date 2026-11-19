@@ -12,6 +12,7 @@ import hmac
 import ipaddress
 import json
 import logging
+import os
 import secrets
 import socket
 import time
@@ -27,6 +28,7 @@ from webhook_transport import post_json_pinned
 
 from models import WebhookConfig, WebhookDelivery
 from data_protection import decrypt_value, encrypt_value, protect_payload
+from communications.mailer import send_webhook_failure_email
 
 logger = logging.getLogger("pesaguard.webhooks")
 
@@ -268,6 +270,29 @@ class WebhookManager:
         self.session.add(delivery)
         self.session.commit()
         logger.error("Webhook delivery_id=%s permanently failed after %d attempts", delivery_id, max_attempts)
+        alert_recipients = {
+            recipient.strip()
+            for recipient in os.getenv(
+                "PESAGUARD_ALERT_EMAIL_RECIPIENTS",
+                "support@pesaguard.co.ke",
+            ).split(",")
+            if recipient.strip()
+        }
+        for recipient in sorted(alert_recipients):
+            result = send_webhook_failure_email(
+                to=recipient,
+                tenant_id=webhook.tenant_id,
+                event_id=delivery_id,
+                webhook_id=webhook.id,
+                attempts=max_attempts,
+                error_summary="The endpoint did not accept the event after the configured retries.",
+            )
+            if not result.ok:
+                logger.error(
+                    "Webhook failure alert delivery failed (delivery_id=%s, error_code=%s).",
+                    delivery_id,
+                    result.error_code or "EMAIL_DELIVERY_FAILED",
+                )
 
         return {
             "id": delivery_id,

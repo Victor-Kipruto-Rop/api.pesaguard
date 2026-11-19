@@ -17,10 +17,10 @@ from html.parser import HTMLParser
 from typing import Any
 
 import requests
-from communications.core.enums import NotificationStatus
+from communications.core.enums import CommunicationChannel, NotificationStatus
 from communications.core.state_machine import can_transition, transition
 from communications.models import CommunicationNotification, CommunicationWebhookEvent
-from communications.providers.resend import ResendEmailProvider
+from communications.providers.factory import build_default_provider_for_channel
 from flask import Blueprint, current_app, jsonify, request
 from models import (
     PublicContactEmailEvent,
@@ -382,7 +382,7 @@ def process_resend_inbound_contact_event(
         raise InboundEmailFetchError("PesaGuard contact recipient is not configured")
     _enqueue_contact_email(
         session,
-        ResendEmailProvider(),
+        build_default_provider_for_channel(CommunicationChannel.EMAIL),
         enquiry=enquiry,
         values={
             "full_name": enquiry.full_name,

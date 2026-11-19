@@ -28,7 +28,7 @@ from .models import CommunicationAttempt, CommunicationNotification
 from .outbox import claim_entries, complete_entry, fail_entry
 from .providers.factory import (
     build_africas_talking_provider,
-    build_resend_email_provider,
+    build_default_provider_for_channel,
 )
 
 logger = logging.getLogger(__name__)
@@ -66,10 +66,9 @@ def process_outbox_once(
         try:
             channel = CommunicationChannel(notification.channel)
             if channel is CommunicationChannel.PUSH:
-                from .providers.factory import build_default_provider_for_channel
                 provider = build_default_provider_for_channel(channel)
-            elif channel is CommunicationChannel.EMAIL and notification.provider == "resend":
-                provider = build_resend_email_provider()
+            elif channel is CommunicationChannel.EMAIL:
+                provider = build_default_provider_for_channel(channel)
             else:
                 provider = provider_factory()
             request = NotificationRequest(
@@ -324,10 +323,18 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
                         trace_id=event.get("trace_id"),
                     ))
                 elif event.get("delivery_channel") != "push":
-                    NotificationService(session, provider_factory()).enqueue(NotificationRequest(
+                    is_email = event.get("delivery_channel") == CommunicationChannel.EMAIL.value
+                    channel = CommunicationChannel.EMAIL if is_email else CommunicationChannel.SMS
+                    provider = (
+                        build_default_provider_for_channel(CommunicationChannel.EMAIL)
+                        if is_email
+                        else provider_factory()
+                    )
+                    NotificationService(session, provider).enqueue(NotificationRequest(
                         tenant_id=event["tenant_id"],
                         recipient=event["recipient"],
                         message=str(event.get("context", {}).get("message", event_name)),
+                        channel=channel,
                         idempotency_key=event_id,
                         correlation_id=event.get("correlation_id"),
                         trace_id=event.get("trace_id"),

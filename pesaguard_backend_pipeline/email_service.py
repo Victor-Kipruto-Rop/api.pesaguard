@@ -1,20 +1,15 @@
 """
 Enterprise-grade Email Notification and Reconciliation Reporting Service for PesaGuard.
-Supports asynchronous thread-pool SMTP delivery, localized multipart HTML/plain-text templates,
-and delivery audit logging.
+Uses the configured SMTP or Resend transport, localized multipart templates, and delivery audit logging.
 """
 
 from __future__ import annotations
 
 import logging
 import os
-import smtplib
-import ssl
+import hashlib
 import uuid
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-from email.mime.multipart import MIMEMultipart
-from email.mime.text import MIMEText
 from typing import Any, Dict, List, Optional
 
 from email_branding import escape_email_value, render_branded_email
@@ -23,56 +18,19 @@ from localization_utils import format_ke_currency, format_ke_datetime, normalise
 from models import EmailNotification
 from sqlalchemy.orm import Session
 
+try:
+    from pesaguard_backend_pipeline.communications.mailer import send_transactional_email
+except ImportError:
+    from communications.mailer import send_transactional_email
+
 logger = logging.getLogger("pesaguard.email")
 
 
 class EmailService:
-    """Handles async email dispatch for reconciliation reports, alerts, and summaries."""
+    """Compatibility facade for configured transactional email delivery."""
 
-    def __init__(
-        self,
-        smtp_server: Optional[str] = None,
-        smtp_port: Optional[int] = None,
-        from_email: Optional[str] = None,
-        from_name: Optional[str] = None,
-        username: Optional[str] = None,
-        password: Optional[str] = None,
-        use_tls: Optional[bool] = None,
-        use_ssl: Optional[bool] = None,
-        timeout: int = 10,
-        max_workers: int = 5,
-    ):
+    def __init__(self):
         load_backend_env()
-
-        def env_value(*names: str, default: str = "") -> str:
-            # Presence, not truthiness: an explicitly empty value must not fall back.
-            return next((os.environ[name] for name in names if name in os.environ), default)
-
-        def env_bool(name: str, legacy_name: str, default: bool) -> bool:
-            value = env_value(name, legacy_name, default=str(default)).strip().lower()
-            if value not in {"true", "false", "1", "0"}:
-                raise ValueError(f"{name} must be true or false")
-            return value in {"true", "1"}
-
-        self.smtp_server = smtp_server if smtp_server is not None else env_value("SMTP_HOST", "EMAIL_HOST", "SMTP_SERVER")
-        self.use_ssl = use_ssl if use_ssl is not None else env_bool("SMTP_USE_SSL", "EMAIL_USE_SSL", False)
-        self.use_tls = use_tls if use_tls is not None else env_bool("SMTP_USE_TLS", "EMAIL_USE_TLS", not self.use_ssl)
-        try:
-            self.smtp_port = int(smtp_port if smtp_port is not None else env_value(
-                "SMTP_PORT", "EMAIL_PORT", default="465" if self.use_ssl else "587",
-            ))
-        except (TypeError, ValueError):
-            raise ValueError("SMTP_PORT must be an integer") from None
-        if not 1 <= self.smtp_port <= 65535:
-            raise ValueError("SMTP_PORT must be between 1 and 65535")
-        if self.use_ssl and self.use_tls:
-            raise ValueError("Select either SMTP_USE_SSL or SMTP_USE_TLS, not both")
-        self.from_email = from_email if from_email is not None else env_value("SMTP_FROM_EMAIL", "EMAIL_FROM")
-        self.from_name = from_name if from_name is not None else env_value("SMTP_FROM_NAME", default="PesaGuard")
-        self.username = username if username is not None else env_value("SMTP_USERNAME", "EMAIL_USERNAME")
-        self.password = password if password is not None else env_value("SMTP_PASSWORD", "EMAIL_PASSWORD")
-        self.timeout = timeout
-        self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="pesaguard_email_worker")
 
     def send_reconciliation_report(
         self,
@@ -109,6 +67,7 @@ class EmailService:
             subject,
             html_content,
             text_content,
+            template_type="RECONCILIATION_REPORT",
         )
 
         if success:
@@ -117,7 +76,7 @@ class EmailService:
             logger.info("Sent reconciliation report to recipient=%s tenant_id=%s", recipient_email, tenant_id)
         else:
             email_record.status = "failed"
-            email_record.error_message = error_msg or "SMTP delivery failed"
+            email_record.error_message = error_msg or "Email delivery failed"
             logger.error("Failed sending reconciliation report to recipient=%s: %s", recipient_email, error_msg)
 
         session.add(email_record)
@@ -167,6 +126,7 @@ class EmailService:
             subject,
             html_content,
             text_content,
+            template_type="SYSTEM_ALERT",
         )
 
         if success:
@@ -175,7 +135,7 @@ class EmailService:
             logger.info("Sent escalation alert to recipient=%s tenant_id=%s", recipient_email, tenant_id)
         else:
             email_record.status = "failed"
-            email_record.error_message = error_msg or "SMTP delivery failed"
+            email_record.error_message = error_msg or "Email delivery failed"
             logger.error("Failed sending escalation alert to recipient=%s: %s", recipient_email, error_msg)
 
         session.add(email_record)
@@ -223,6 +183,7 @@ class EmailService:
             subject,
             html_content,
             text_content,
+            template_type="SYSTEM_ALERT",
         )
 
         if success:
@@ -230,7 +191,7 @@ class EmailService:
             email_record.sent_at = datetime.now(timezone.utc)
         else:
             email_record.status = "failed"
-            email_record.error_message = error_msg or "SMTP delivery failed"
+            email_record.error_message = error_msg or "Email delivery failed"
 
         session.add(email_record)
         session.commit()
@@ -243,24 +204,17 @@ class EmailService:
         }
 
     def configuration_error(self) -> Optional[str]:
-        """Validate delivery configuration without opening a connection."""
-        if not self.smtp_server.strip() or not self.from_email.strip():
-            return "SMTP configuration missing: SMTP_HOST and SMTP_FROM_EMAIL are required"
-        if bool(self.username) != bool(self.password):
-            return "SMTP credentials must include both username and password"
-        if not (self.use_tls or self.use_ssl):
-            # Mailpit is a local-only SMTP sink. Permit plaintext only when the
-            # application is explicitly in development/test and the SMTP host
-            # is a loopback endpoint or the Compose-local Mailpit service.
-            environment = os.getenv("PESAGUARD_ENVIRONMENT", "").strip().lower()
-            local_smtp_hosts = {"mailpit", "localhost", "127.0.0.1", "::1"}
-            local_development_smtp = (
-                environment in {"development", "test"}
-                and self.smtp_server.strip().lower() in local_smtp_hosts
-            )
-            if not local_development_smtp:
-                return "SMTP delivery requires TLS"
-        return None
+        """Validate the selected transport without opening a connection."""
+        provider = os.getenv("PESAGUARD_EMAIL_PROVIDER", "smtp").strip().lower()
+        if provider == "smtp":
+            from communications.providers.smtp import smtp_configuration_error
+
+            return smtp_configuration_error()
+        if provider == "resend":
+            if not os.getenv("RESEND_API_KEY", "").strip():
+                return "RESEND_API_KEY is required for transactional email delivery."
+            return None
+        return "PESAGUARD_EMAIL_PROVIDER must be smtp or resend."
 
     def send_email(
         self,
@@ -269,7 +223,7 @@ class EmailService:
         html_content: str,
         text_content: Optional[str] = None,
     ) -> tuple[bool, Optional[str]]:
-        """Send a general transactional email through the configured SMTP transport."""
+        """Send a general transactional email through the configured provider."""
         if 'data-pesaguard-email-shell="1"' not in html_content:
             html_content = self._branded_email(
                 subject,
@@ -305,52 +259,22 @@ class EmailService:
         subject: str,
         html_content: str,
         text_content: Optional[str] = None,
+        *,
+        template_type: str = "application_email",
     ) -> tuple[bool, Optional[str]]:
-        """Synchronous SMTP transport helper; never expose provider responses."""
-        error = self.configuration_error()
-        if error:
-            logger.error("%s", error)
-            return False, error
-        phase = "message_build"
-        try:
-            msg = MIMEMultipart("alternative")
-            msg["Subject"] = subject
-            msg["From"] = f"{self.from_name} <{self.from_email}>"
-            msg["To"] = recipient_email
-
-            if text_content:
-                msg.attach(MIMEText(text_content, "plain", "utf-8"))
-            msg.attach(MIMEText(html_content, "html", "utf-8"))
-
-            phase = "connection"
-            if self.use_ssl:
-                server = smtplib.SMTP_SSL(
-                    self.smtp_server, self.smtp_port, timeout=self.timeout,
-                    context=ssl.create_default_context(),
-                )
-            else:
-                server = smtplib.SMTP(self.smtp_server, self.smtp_port, timeout=self.timeout)
-
-            with server:
-                if self.use_tls and not self.use_ssl:
-                    phase = "starttls"
-                    server.starttls(context=ssl.create_default_context())
-                if self.username and self.password:
-                    phase = "authentication"
-                    server.login(self.username, self.password)
-                phase = "submission"
-                if server.send_message(msg):
-                    logger.error("SMTP recipients refused")
-                    return False, "SMTP recipients refused"
-
-            return True, None
-        except Exception as exc:
-            code = getattr(exc, "smtp_code", None)
-            logger.error(
-                "SMTP delivery failed phase=%s error_type=%s smtp_code=%s",
-                phase, type(exc).__name__, code if isinstance(code, int) else "unavailable",
-            )
-            return False, "SMTP delivery failed"
+        """Synchronously send through the centralized provider."""
+        fingerprint = hashlib.sha256(
+            "\0".join((recipient_email.lower(), subject, text_content or "", html_content)).encode("utf-8")
+        ).hexdigest()
+        result = send_transactional_email(
+            to=recipient_email,
+            subject=subject,
+            text=text_content or "",
+            markup=html_content,
+            template_type=template_type,
+            idempotency_key=f"{template_type.lower().replace('_', '-')}-{fingerprint}",
+        )
+        return result.ok, result.error_code
 
     def _build_reconciliation_html(self, data: Dict[str, Any], locale: str) -> str:
         if locale == "sw":

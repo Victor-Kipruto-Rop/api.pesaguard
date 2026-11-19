@@ -497,18 +497,21 @@ def test_outbox_worker_delivers_contact_emails_and_updates_delivery_state(
     monkeypatch,
 ):
     client, session_factory, _provider = public_contact_client
+    monkeypatch.setenv("PESAGUARD_EMAIL_PROVIDER", "resend")
     key = str(uuid.uuid4())
     assert post_contact(client, key, valid_payload()).status_code == 201
 
     delivered = []
 
-    def deliver(recipient, subject, text, markup, **options):
-        delivered.append((recipient, subject, text, markup, options))
-        return True, None, f"resend-{len(delivered)}"
+    def deliver(_self, request):
+        delivered.append(request)
+        from communications.core.interfaces import ProviderMessage
 
-    import public_status
+        return ProviderMessage("resend", f"resend-{len(delivered)}", "accepted")
 
-    monkeypatch.setattr(public_status, "_deliver_email_with_id", deliver)
+    from communications.providers.resend import ResendEmailProvider
+
+    monkeypatch.setattr(ResendEmailProvider, "send", deliver)
     from communications.worker import process_outbox_once
 
     session = session_factory()
@@ -526,9 +529,9 @@ def test_outbox_worker_delivers_contact_emails_and_updates_delivery_state(
         assert all(item.provider_message_id for item in notifications)
     finally:
         session.close()
-    assert {email[0] for email in delivered} == {"team@example.com", "contact@example.com"}
-    assert any(email[1] == "We received your message | PesaGuard" for email in delivered)
-    assert {email[4]["idempotency_key"] for email in delivered} == {
+    assert {email.recipient for email in delivered} == {"team@example.com", "contact@example.com"}
+    assert any(email.variables["subject"] == "We received your message | PesaGuard" for email in delivered)
+    assert {email.idempotency_key for email in delivered} == {
         f"{key}:team",
         f"{key}:ack",
     }
@@ -539,16 +542,17 @@ def test_resend_failure_keeps_enquiry_and_notifications_retryable(
     monkeypatch,
 ):
     client, session_factory, _provider = public_contact_client
+    monkeypatch.setenv("PESAGUARD_EMAIL_PROVIDER", "resend")
     key = str(uuid.uuid4())
     assert post_contact(client, key, valid_payload()).status_code == 201
 
-    import public_status
+    from communications.core.exceptions import TransientCommunicationError
+    from communications.providers.resend import ResendEmailProvider
 
-    monkeypatch.setattr(
-        public_status,
-        "_deliver_email_with_id",
-        lambda *_args, **_kwargs: (False, "email delivery failed", None),
-    )
+    def fail_delivery(_self, _request):
+        raise TransientCommunicationError("email delivery failed", code="PROVIDER_UNAVAILABLE")
+
+    monkeypatch.setattr(ResendEmailProvider, "send", fail_delivery)
     from communications.worker import process_outbox_once
 
     session = session_factory()
@@ -998,16 +1002,18 @@ def test_resend_webhook_updates_delivery_state_and_deduplicates(
     monkeypatch,
 ):
     client, session_factory, _provider = public_contact_client
+    monkeypatch.setenv("PESAGUARD_EMAIL_PROVIDER", "resend")
     assert post_contact(client, str(uuid.uuid4()), valid_payload()).status_code == 201
 
-    import public_status
+    from communications.core.interfaces import ProviderMessage
+    from communications.providers.resend import ResendEmailProvider
 
     provider_ids = iter(("resend-contact-1", "resend-contact-2"))
-    monkeypatch.setattr(
-        public_status,
-        "_deliver_email_with_id",
-        lambda *_args, **_kwargs: (True, None, next(provider_ids)),
-    )
+
+    def deliver(_self, _request):
+        return ProviderMessage("resend", next(provider_ids), "accepted")
+
+    monkeypatch.setattr(ResendEmailProvider, "send", deliver)
     from communications.worker import process_outbox_once
 
     session = session_factory()
@@ -1129,6 +1135,7 @@ def test_admin_reply_counts_as_first_response_only_after_delivery(
                 f"contact-reply:{enquiry_id}:%",
             ),
         ).one()
+        notification.provider = "resend"
         notification.provider_message_id = "admin-reply-provider-id"
         session.commit()
     finally:

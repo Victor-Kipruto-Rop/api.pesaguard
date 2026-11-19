@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -12,6 +13,7 @@ import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+from email.utils import parseaddr
 from threading import Lock
 from time import monotonic
 from typing import Any, Callable
@@ -36,7 +38,6 @@ _logger = logging.getLogger(__name__)
 _site_cache_lock = Lock()
 _site_cache: dict[str, Any] = {"checked_at": 0.0, "services": []}
 _site_probe_pool = ThreadPoolExecutor(max_workers=len(SITE_PROBES), thread_name_prefix="status-site-probe")
-RESEND_API_URL = "https://api.resend.com/emails"
 
 
 def _probe_site(service_id: str, name: str, url: str) -> dict[str, str]:
@@ -192,11 +193,57 @@ def build_public_status_payload(health: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _status_email_configuration_error() -> str | None:
-    if not os.getenv("RESEND_API_KEY", "").strip():
-        return "RESEND_API_KEY is required for public email delivery."
-    if not os.getenv("RESEND_FROM_EMAIL", "").strip():
-        return "RESEND_FROM_EMAIL is required for public email delivery."
+def _status_email_configuration_error(
+    from_email: str | None = None,
+    reply_to: str | None = None,
+    provider: str | None = None,
+) -> str | None:
+    provider_name = (provider or os.getenv("PESAGUARD_EMAIL_PROVIDER", "smtp")).strip().lower()
+    if provider_name == "smtp":
+        from communications.providers.smtp import smtp_configuration_error
+
+        configuration_error = smtp_configuration_error()
+        if configuration_error:
+            return configuration_error
+    elif provider_name == "resend":
+        api_key = os.getenv("RESEND_API_KEY", "").strip()
+        if not api_key:
+            return "RESEND_API_KEY is required for public email delivery."
+        if not api_key.startswith("re_") or len(api_key) < 12:
+            return "RESEND_API_KEY is malformed; configure a valid Resend API key."
+    else:
+        return "PESAGUARD_EMAIL_PROVIDER must be smtp or resend."
+
+    configured_sender = (
+        from_email
+        or os.getenv("RESEND_FROM_SUPPORT")
+        or os.getenv("RESEND_SUPPORT_FROM_EMAIL")
+        or os.getenv("RESEND_FROM_EMAIL", "")
+        or "PesaGuard Support <support@pesaguard.co.ke>"
+    ).strip()
+    if not configured_sender:
+        return "A sender address is required for public email delivery."
+    _display_name, address = parseaddr(configured_sender)
+    if not EMAIL_PATTERN.fullmatch(address):
+        return "The sender must be a valid email address or display-name address."
+    sender_domain = address.rsplit("@", 1)[-1].lower()
+    verified_domains = {
+        domain.strip().lower()
+        for domain in os.getenv(
+            "PESAGUARD_VERIFIED_EMAIL_DOMAINS",
+            os.getenv("RESEND_VERIFIED_DOMAINS", "pesaguard.co.ke"),
+        ).split(",")
+        if domain.strip()
+    }
+    if sender_domain != "pesaguard.co.ke" or sender_domain not in verified_domains:
+        return "The sender must use the configured pesaguard.co.ke domain."
+    configured_reply_to = (
+        reply_to
+        or os.getenv("RESEND_REPLY_TO", "support@pesaguard.co.ke")
+    ).strip()
+    _reply_name, reply_address = parseaddr(configured_reply_to)
+    if reply_address.lower() != "support@pesaguard.co.ke":
+        return "Email reply-to must be support@pesaguard.co.ke."
     return None
 
 
@@ -209,8 +256,9 @@ def _deliver_email(
     reply_to: str | None = None,
     idempotency_key: str | None = None,
     purpose: str = "public status",
+    from_email: str | None = None,
 ) -> tuple[bool, str | None]:
-    delivered, error, _provider_message_id = _deliver_email_with_id(
+    delivered, error, _message_id = _deliver_email_with_id(
         recipient,
         subject,
         text,
@@ -218,6 +266,7 @@ def _deliver_email(
         reply_to=reply_to,
         idempotency_key=idempotency_key,
         purpose=purpose,
+        from_email=from_email,
     )
     return delivered, error
 
@@ -231,52 +280,29 @@ def _deliver_email_with_id(
     reply_to: str | None = None,
     idempotency_key: str | None = None,
     purpose: str = "public status",
+    from_email: str | None = None,
 ) -> tuple[bool, str | None, str | None]:
-    """Send a public transactional email through the configured Resend account."""
-    configuration_error = _status_email_configuration_error()
+    """Deliver through the currently selected centralized email transport."""
+    configuration_error = _status_email_configuration_error(from_email, reply_to)
     if configuration_error:
-        _logger.error("%s", configuration_error)
+        _logger.error("Email configuration error (template=%s): %s", purpose, configuration_error)
         return False, configuration_error, None
+    if not idempotency_key or not 1 <= len(idempotency_key) <= 256:
+        return False, "An idempotency key containing 1 to 256 characters is required.", None
 
-    headers = {
-        "Authorization": f"Bearer {os.environ['RESEND_API_KEY'].strip()}",
-        "Content-Type": "application/json",
-    }
-    if idempotency_key:
-        headers["Idempotency-Key"] = idempotency_key
-    payload = {
-        "from": os.environ["RESEND_FROM_EMAIL"].strip(),
-        "to": [recipient],
-        "subject": subject,
-        "text": text,
-        "html": html,
-    }
-    if reply_to:
-        payload["reply_to"] = reply_to
+    from communications.mailer import send_transactional_email
 
-    try:
-        response = requests.post(
-            RESEND_API_URL,
-            headers=headers,
-            json=payload,
-            timeout=(3, 10),
-        )
-        if not 200 <= response.status_code < 300:
-            _logger.error(
-                "Resend rejected a %s email with HTTP %s.",
-                purpose,
-                response.status_code,
-            )
-            return False, f"Resend returned HTTP {response.status_code}", None
-        try:
-            response_body = response.json()
-        except ValueError:
-            response_body = {}
-        provider_message_id = response_body.get("id") if isinstance(response_body, dict) else None
-        return True, None, str(provider_message_id) if provider_message_id else None
-    except requests.RequestException:
-        _logger.exception("Resend delivery failed for %s email.", purpose)
-        return False, "email delivery failed", None
+    result = send_transactional_email(
+        to=recipient,
+        subject=subject,
+        text=text,
+        markup=html,
+        template_type=purpose,
+        idempotency_key=idempotency_key,
+        from_email=from_email,
+        reply_to=reply_to,
+    )
+    return result.ok, result.error_reason or result.error_code, result.message_id
 
 
 def _fingerprint(payload: dict[str, Any]) -> str:
@@ -298,7 +324,26 @@ def create_public_status_blueprint(
     email_sender: Callable[[str, str, str, str], tuple[bool, str | None]] | None = None,
 ) -> Blueprint:
     blueprint = Blueprint("public_status", __name__)
-    send_email = email_sender or _deliver_email
+
+    def deliver_status_email(
+        recipient: str,
+        subject: str,
+        text: str,
+        markup: str,
+        *,
+        idempotency_key: str,
+        purpose: str,
+    ) -> tuple[bool, str | None]:
+        if email_sender is not None:
+            return email_sender(recipient, subject, text, markup)
+        return _deliver_email(
+            recipient,
+            subject,
+            text,
+            markup,
+            idempotency_key=idempotency_key,
+            purpose=purpose,
+        )
 
     @blueprint.get("/public/status")
     def public_status():
@@ -396,7 +441,14 @@ def create_public_status_blueprint(
                 '<p>If you did not request this, ignore this email. You can also '
                 f'<a href="{unsubscribe_url}">remove this request</a>.</p>'
             )
-            sent, error = send_email(address, "Confirm PesaGuard status updates", text, html)
+            sent, error = deliver_status_email(
+                address,
+                "Confirm PesaGuard status updates",
+                text,
+                html,
+                idempotency_key=f"status-confirm/{subscription.id}/{_digest(token)[:24]}",
+                purpose="status_subscription_confirmation",
+            )
             if not sent:
                 current_app.logger.error("Status subscription confirmation email was not delivered: %s", error)
                 return jsonify({
@@ -521,11 +573,13 @@ def create_public_status_blueprint(
                         f"<ul>{html_services}</ul>"
                         f'<p><a href="{unsubscribe_url}">Unsubscribe from status emails</a></p>'
                     )
-                    sent, error = send_email(
+                    sent, error = deliver_status_email(
                         subscriber.email,
                         f"PesaGuard status update: {payload['overall']['label']}",
                         text,
                         html,
+                        idempotency_key=f"status-update/{subscriber.id}/{fingerprint}",
+                        purpose="status_change",
                     )
                     if sent:
                         subscriber.last_status_fingerprint = fingerprint

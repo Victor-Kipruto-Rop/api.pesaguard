@@ -4,11 +4,11 @@ import hashlib
 import hmac
 import os
 import secrets
-import string
 import uuid
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
+from environment import runtime_environment
 from sqlalchemy.orm import Session
 
 from .core.enums import CommunicationChannel
@@ -65,15 +65,17 @@ def is_allowed_now(preference: CommunicationPreference | None, *, now: datetime 
 
 
 def _otp_pepper() -> str:
-    pepper = os.getenv("PESAGUARD_OTP_HASH_PEPPER", "")
+    pepper = os.getenv("OTP_HMAC_SECRET", "").strip() or os.getenv("PESAGUARD_OTP_HASH_PEPPER", "").strip()
     if not pepper:
-        # Deterministic development fallback; production must configure a pepper.
+        if runtime_environment() in {"production", "staging"}:
+            raise RuntimeError("OTP_HMAC_SECRET is required in production and staging.")
         pepper = "pesaguard-dev-otp-pepper"
     return pepper
 
 
-def _hash_otp(code: str) -> str:
-    return hmac.new(_otp_pepper().encode("utf-8"), code.encode("utf-8"), hashlib.sha256).hexdigest()
+def _hash_otp(code: str, *, purpose: str, user_id: str, salt: str) -> str:
+    message = f"{purpose}:{user_id}:{salt}:{code}".encode("utf-8")
+    return hmac.new(_otp_pepper().encode("utf-8"), message, hashlib.sha256).hexdigest()
 
 
 def _env_int(name: str, default: int) -> int:
@@ -102,36 +104,32 @@ def issue_otp(
     ip_address: str | None = None,
     context: dict | None = None,
     risk_level: str = "normal",
+    allow_immediate_retry: bool = False,
     now: datetime | None = None,
 ) -> tuple[CommunicationOtpChallenge, str]:
-    """Issue a hardened OTP with cooldown, rate limits, and risk-based policy.
-
-    Risk-based policy: `normal` login -> 6 digits / default TTL; `elevated`
-    (suspicious login) -> shorter TTL, fewer attempts, longer cooldown.
-    """
+    """Issue a hardened six-digit OTP with a fixed expiry, cooldown, and attempt limit."""
     now = now or utc_now()
-    cooldown = _env_int("PESAGUARD_OTP_RESEND_COOLDOWN_SECONDS", 60)
+    cooldown = 60
     recipient_hourly = _env_int("PESAGUARD_OTP_RECIPIENT_HOURLY_LIMIT", 5)
     ip_hourly = _env_int("PESAGUARD_OTP_IP_HOURLY_LIMIT", 20)
-    if risk_level == "elevated":
-        cooldown = max(cooldown, _env_int("PESAGUARD_OTP_ELEVATED_COOLDOWN_SECONDS", 120))
-        ttl_seconds = min(ttl_seconds or 120, 120)
-        max_attempts = 3
-    else:
-        ttl_seconds = ttl_seconds or _env_int("PESAGUARD_OTP_TTL_SECONDS", 300)
-        max_attempts = _env_int("PESAGUARD_OTP_MAX_ATTEMPTS", 5)
+    ttl_seconds = 300
+    max_attempts = 5
 
     window_start = now - timedelta(hours=1)
 
     last = (
         session.query(CommunicationOtpChallenge)
-        .filter_by(tenant_id=tenant_id, recipient=recipient)
+        .filter_by(tenant_id=tenant_id, recipient=recipient, purpose=purpose)
         .order_by(CommunicationOtpChallenge.created_at.desc())
         .first()
     )
-    if last is not None and last.created_at:
-        last_created = last.created_at if last.created_at.tzinfo else last.created_at.replace(tzinfo=timezone.utc)
-        elapsed = (now - last_created).total_seconds()
+    last_sent_at = (
+        getattr(last, "last_sent_at", None) or getattr(last, "created_at", None)
+        if last is not None else None
+    )
+    if last_sent_at and not allow_immediate_retry:
+        last_sent_at = last_sent_at if last_sent_at.tzinfo else last_sent_at.replace(tzinfo=timezone.utc)
+        elapsed = (now - last_sent_at).total_seconds()
         if elapsed < cooldown:
             raise OtpRateLimited(
                 "otp resend cooldown is active for this recipient",
@@ -172,17 +170,27 @@ def issue_otp(
                 retry_after_seconds=3600,
             )
 
-    code = "".join(secrets.choice(string.digits) for _ in range(6))
+    code = f"{secrets.randbelow(900_000) + 100_000:06d}"
+    context_values = dict(context or {})
+    user_id = str(context_values.get("user_id") or recipient)
+    session.query(CommunicationOtpChallenge).filter(
+        CommunicationOtpChallenge.tenant_id == tenant_id,
+        CommunicationOtpChallenge.recipient == recipient,
+        CommunicationOtpChallenge.purpose == purpose,
+        CommunicationOtpChallenge.consumed_at.is_(None),
+    ).update({CommunicationOtpChallenge.consumed_at: now}, synchronize_session=False)
+    challenge_id = f"otp_{uuid.uuid4().hex}"
     challenge = CommunicationOtpChallenge(
-        id=f"otp_{uuid.uuid4().hex}",
+        id=challenge_id,
         tenant_id=tenant_id,
         recipient=recipient,
         purpose=purpose,
-        code_hash=_hash_otp(code),
+        code_hash=_hash_otp(code, purpose=purpose, user_id=user_id, salt=challenge_id),
         max_attempts=max_attempts,
         ip_address=ip_address,
-        context_json=dict(context or {}),
+        context_json=context_values,
         expires_at=now + timedelta(seconds=ttl_seconds),
+        last_sent_at=now,
         created_at=now,
     )
     session.add(challenge)
@@ -192,7 +200,10 @@ def issue_otp(
 
 def verify_otp(session: Session, challenge: CommunicationOtpChallenge, code: str, *, now: datetime | None = None) -> bool:
     now = now or utc_now()
-    if challenge.consumed_at or challenge.expires_at <= now or challenge.attempts >= challenge.max_attempts:
+    expires_at = challenge.expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    if challenge.consumed_at or expires_at <= now or challenge.attempts >= challenge.max_attempts:
         try:
             from metrics import record_security_event
             record_security_event()
@@ -200,8 +211,15 @@ def verify_otp(session: Session, challenge: CommunicationOtpChallenge, code: str
             pass
         return False
     challenge.attempts += 1
-    valid = hmac.compare_digest(challenge.code_hash, _hash_otp(code))
+    user_id = str((challenge.context_json or {}).get("user_id") or challenge.recipient)
+    valid = hmac.compare_digest(
+        challenge.code_hash,
+        _hash_otp(code, purpose=challenge.purpose, user_id=user_id, salt=challenge.id),
+    )
     if not valid:
+        if challenge.attempts >= challenge.max_attempts:
+            challenge.code_hash = ""
+            challenge.consumed_at = now
         try:
             from metrics import record_security_event
             record_security_event()

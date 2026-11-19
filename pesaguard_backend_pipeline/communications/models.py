@@ -245,6 +245,7 @@ class CommunicationOtpChallenge(Base):
     context_json = Column("context", JSON, nullable=False, default=dict, server_default="{}")
     expires_at = Column(DateTime(timezone=True), nullable=False)
     consumed_at = Column(DateTime(timezone=True), nullable=True)
+    last_sent_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, server_default="now()")
     created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, server_default="now()")
 
 

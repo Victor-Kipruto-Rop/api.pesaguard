@@ -53,8 +53,8 @@ from pesaguard_backend_pipeline.communications.core.interfaces import (
     NotificationRequest,
 )
 from pesaguard_backend_pipeline.communications.models import CommunicationNotification
-from pesaguard_backend_pipeline.communications.providers.resend import (
-    ResendEmailProvider,
+from pesaguard_backend_pipeline.communications.providers.factory import (
+    build_default_provider_for_channel,
 )
 
 logger = logging.getLogger("pesaguard.workflow_scheduler")
@@ -567,7 +567,7 @@ def queue_contact_sla_breach_notifications(
             .limit(max(1, min(500, int(limit))))
             .all()
         )
-        provider = ResendEmailProvider()
+        provider = build_default_provider_for_channel(CommunicationChannel.EMAIL)
         for enquiry in enquiries:
             stats["scanned"] += 1
             due_at = _as_utc(enquiry.sla_due_at)

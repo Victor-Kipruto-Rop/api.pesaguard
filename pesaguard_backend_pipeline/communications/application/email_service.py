@@ -47,6 +47,8 @@ class EmailService:
             registry=self.registry,
         )
         self.provider = provider or self.factory.create()
+        if getattr(self.provider, "name", None) not in {"smtp", "resend"}:
+            raise ValueError("Application email delivery requires the configured SMTP or Resend provider.")
         self.router = EmailRouter(
             {self.provider.name: self.provider},
             order={CommunicationChannel.EMAIL: [self.provider.name]},

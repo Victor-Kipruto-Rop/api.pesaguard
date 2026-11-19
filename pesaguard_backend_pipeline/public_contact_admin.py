@@ -14,7 +14,6 @@ from communications.core.enums import CommunicationChannel, CommunicationPriorit
 from communications.core.interfaces import NotificationRequest
 from communications.models import CommunicationNotification, CommunicationOutboxEntry
 from communications.outbox import replay_dead_letter
-from communications.providers.resend import ResendEmailProvider
 from flask import Blueprint, current_app, jsonify, request
 from models import (
     PublicContactActivity,
@@ -791,7 +790,7 @@ def create_public_contact_admin_blueprint(
                 f"<p><strong>Scheduled for:</strong> {escaped_when} (UTC)</p>"
                 f'<p><a href="{html.escape(CONTACT_ADMIN_URL, quote=True)}">Open the contact inbox</a></p>'
             )
-            service = EmailService(session, provider=ResendEmailProvider())
+            service = EmailService(session)
             service.enqueue(NotificationRequest(
                 tenant_id=CONTACT_TENANT_ID,
                 recipient=enquiry.work_email,
@@ -1010,7 +1009,7 @@ def create_public_contact_admin_blueprint(
                     ),
                 },
             )
-            EmailService(session, provider=ResendEmailProvider()).enqueue(notification_request)
+            EmailService(session).enqueue(notification_request)
             record_admin_action(
                 session,
                 administrator,
@@ -1244,7 +1243,7 @@ def create_public_contact_admin_blueprint(
                     "reply_to": contact_reply_address(enquiry.reference_number),
                 },
             )
-            EmailService(session, provider=ResendEmailProvider()).enqueue(notification_request)
+            EmailService(session).enqueue(notification_request)
             enquiry.status = "in_progress"
             record_admin_action(
                 session,

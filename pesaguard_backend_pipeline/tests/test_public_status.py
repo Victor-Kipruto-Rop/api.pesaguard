@@ -5,6 +5,8 @@ from concurrent.futures import TimeoutError as FutureTimeoutError
 
 import public_status
 import pytest
+from communications import mailer
+from communications.mailer import MailResult
 from flask import Flask
 from models import Base, PublicStatusSubscription
 from sqlalchemy import create_engine
@@ -168,62 +170,65 @@ def test_subscription_rejects_invalid_addresses_and_monitor_requires_secret(publ
     ).status_code == 401
 
 
-def test_resend_delivery_uses_configured_sender_and_reports_provider_failures(monkeypatch):
-    class Response:
-        def __init__(self, status_code):
-            self.status_code = status_code
-
-        def json(self):
-            return {"id": "resend-status-message"}
-
+def test_status_email_uses_configured_transport_and_provider_id(monkeypatch):
+    monkeypatch.setenv("PESAGUARD_EMAIL_PROVIDER", "smtp")
+    monkeypatch.setenv("SMTP_HOST", "smtp.example.com")
+    monkeypatch.setenv("SMTP_PORT", "587")
+    monkeypatch.setenv("SMTP_USERNAME", "pesaguard")
+    monkeypatch.setenv("SMTP_PASSWORD", "test-password")
+    monkeypatch.setenv("RESEND_FROM_SUPPORT", "PesaGuard Support <support@pesaguard.co.ke>")
     requests_seen = []
 
-    def post(url, **kwargs):
-        requests_seen.append((url, kwargs))
-        return Response(200)
+    def send_transactional_email(**kwargs):
+        requests_seen.append(kwargs)
+        return MailResult(True, message_id="smtp-status-message")
 
-    monkeypatch.setenv("RESEND_API_KEY", "re_test_status_api_key")
-    monkeypatch.setenv("RESEND_FROM_EMAIL", "PesaGuard Status <no-reply@pesaguard.co.ke>")
-    monkeypatch.setattr(public_status.requests, "post", post)
+    monkeypatch.setattr(mailer, "send_transactional_email", send_transactional_email)
     app = Flask(__name__)
 
     with app.app_context():
-        sent, error = public_status._deliver_email(
+        sent, error, message_id = public_status._deliver_email_with_id(
             "subscriber@example.com",
             "PesaGuard status update",
             "Status changed.",
             "<p>Status changed.</p>",
+            idempotency_key="status-update/subscriber-1/event-2",
         )
 
     assert sent is True
     assert error is None
-    url, request = requests_seen[0]
-    assert url == public_status.RESEND_API_URL
-    assert request["headers"]["Authorization"] == "Bearer re_test_status_api_key"
-    assert request["json"] == {
-        "from": "PesaGuard Status <no-reply@pesaguard.co.ke>",
-        "to": ["subscriber@example.com"],
+    assert message_id == "smtp-status-message"
+    assert requests_seen == [{
+        "to": "subscriber@example.com",
         "subject": "PesaGuard status update",
         "text": "Status changed.",
-        "html": "<p>Status changed.</p>",
-    }
-    assert request["timeout"] == (3, 10)
-
-    monkeypatch.setattr(public_status.requests, "post", lambda *_args, **_kwargs: Response(429))
-    with app.app_context():
-        sent, error = public_status._deliver_email(
-            "subscriber@example.com", "Subject", "Text", "<p>HTML</p>"
-        )
-    assert sent is False
-    assert error == "Resend returned HTTP 429"
+        "markup": "<p>Status changed.</p>",
+        "template_type": "public status",
+        "idempotency_key": "status-update/subscriber-1/event-2",
+        "from_email": None,
+        "reply_to": None,
+    }]
 
 
-def test_resend_delivery_requires_api_key_and_verified_from_address(monkeypatch):
+def test_explicit_resend_configuration_requires_api_key_and_verified_from_address(monkeypatch):
     monkeypatch.delenv("RESEND_API_KEY", raising=False)
     monkeypatch.delenv("RESEND_FROM_EMAIL", raising=False)
-    assert "RESEND_API_KEY" in public_status._status_email_configuration_error()
+    monkeypatch.delenv("RESEND_SUPPORT_FROM_EMAIL", raising=False)
+    monkeypatch.delenv("RESEND_FROM_SUPPORT", raising=False)
+    assert "RESEND_API_KEY" in public_status._status_email_configuration_error(provider="resend")
     monkeypatch.setenv("RESEND_API_KEY", "re_test_status_api_key")
-    assert "RESEND_FROM_EMAIL" in public_status._status_email_configuration_error()
+    assert public_status._status_email_configuration_error(provider="resend") is None
+    monkeypatch.setenv("RESEND_FROM_EMAIL", "PesaGuard <no-reply@unverified.example>")
+    assert "configured pesaguard.co.ke domain" in public_status._status_email_configuration_error(provider="resend")
+    monkeypatch.setenv("RESEND_VERIFIED_DOMAINS", "unverified.example")
+    assert "configured pesaguard.co.ke domain" in public_status._status_email_configuration_error(provider="resend")
+    monkeypatch.setenv("RESEND_VERIFIED_DOMAINS", "pesaguard.co.ke")
+    monkeypatch.setenv("RESEND_FROM_EMAIL", "PesaGuard <support@pesaguard.co.ke>")
+    assert public_status._status_email_configuration_error(provider="resend") is None
+    assert public_status._status_email_configuration_error(
+        "PesaGuard Verification <otp@pesaguard.co.ke>",
+        provider="resend",
+    ) is None
 
 
 def test_site_probe_timeout_is_reported_as_unknown_not_raised(monkeypatch):

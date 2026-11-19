@@ -10,8 +10,9 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
+from communications.core.enums import CommunicationChannel
 from communications.core.interfaces import CommunicationProvider
-from communications.providers.resend import ResendEmailProvider
+from communications.providers.factory import build_default_provider_for_channel
 from flask import Blueprint, current_app, jsonify, request
 from models import PublicContactEnquiry, PublicContactMessage
 from public_contact import (
@@ -227,7 +228,7 @@ def create_public_sales_support_blueprint(
     submission_limiter: RateLimiter | None = None,
 ) -> Blueprint:
     blueprint = Blueprint("public_sales_support", __name__)
-    provider = email_provider or ResendEmailProvider()
+    provider = email_provider or build_default_provider_for_channel(CommunicationChannel.EMAIL)
     hourly_limiter = submission_limiter or RateLimiter(
         default_max_per_minute=30,
         fail_closed=True,

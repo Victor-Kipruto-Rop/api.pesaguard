@@ -104,6 +104,13 @@ A release must satisfy all of the following:
 
 Do not commit .env or production credentials. Generate secrets outside Git and provide them through the deployment environment.
 
+## Transactional email
+
+- All application email uses the centralized mailer; SMTP is selected by default (`PESAGUARD_EMAIL_PROVIDER=smtp`), and Resend remains available when explicitly selected. Configure `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, and `SMTP_PASSWORD`, use SSL or STARTTLS, and configure event sender identities (`RESEND_FROM_OTP`, `RESEND_FROM_WELCOME`, `RESEND_FROM_SECURITY`, `RESEND_FROM_ONBOARDING`, `RESEND_FROM_ALERTS`, `RESEND_FROM_BILLING`, `RESEND_FROM_SUPPORT`, and `RESEND_REPLY_TO`). These sender variable names are retained for compatibility across transports. `OTP_HMAC_SECRET` is also required. If selecting Resend, configure `RESEND_API_KEY` and verify `pesaguard.co.ke` in Resend. See `.env.example`; keep credentials in the deployment secret store.
+- OTP challenges store only a salted HMAC, expire after five minutes, allow five attempts, and use a persisted `last_sent_at` timestamp for the 60-second cooldown. Apply migrations with `python -m alembic upgrade head`.
+- Login alerts include trusted proxy IP and country data when `PESAGUARD_TRUSTED_PROXY_COUNT` and `PESAGUARD_TRUST_GEO_HEADERS` are correctly configured; untrusted or unavailable geo data is reported as `Unknown`.
+- The explicitly authorized 21-event delivery runner targets only `kiprutovictor39@gmail.com`. To test the configured SMTP credentials in `.env`, run `python3 scripts/verify_resend_live.py --provider smtp --send-live`; for the explicit Resend API, run `python3 scripts/verify_resend_live.py --provider resend --send-live`. It prints a per-event message ID or sanitized error and returns nonzero if any email fails.
+
 ## Documentation
 
 Operational, security, database, testing, and recovery procedures are under docs/ and infra/README.md.
@@ -116,7 +123,7 @@ Operational, security, database, testing, and recovery procedures are under docs
 - The exact `https://pesaguard.co.ke` origin is allowed only on public enquiry submission routes, even when `PESAGUARD_CORS_ALLOWED_ORIGINS` is explicitly set. Other origins remain subject to the configured allowlist.
 - A confirmed contact response includes a stable `PG-<year>-<reference>` value. Sales and Support receive type-prefixed references. Apply all migrations through `20261122_sales_support_workflows` before deploying these routes.
 - Messages are limited to 10,000 characters and JSON request bodies to 32 KiB. Server-side validation enforces the required fields, email format, and allowed subject values.
-- Configure `PESAGUARD_CONTACT_RECIPIENT` with the contact-team inbox, `PESAGUARD_SALES_RECIPIENT` with the sales-team inbox, and `PESAGUARD_SUPPORT_RECIPIENT` with the support-team inbox. Their `CONTACT_NOTIFICATION_EMAIL`, `SALES_NOTIFICATION_EMAIL`, `SUPPORT_NOTIFICATION_EMAIL`, and `SECURITY_NOTIFICATION_EMAIL` aliases are also supported. Security-related Contact selections require a separately configured security recipient. Configure the existing `RESEND_API_KEY` and verified `RESEND_FROM_EMAIL`; team notifications link to the authenticated PesaGuard contact inbox. Never expose email credentials to the website.
+- Configure `PESAGUARD_CONTACT_RECIPIENT` with the contact-team inbox, `PESAGUARD_SALES_RECIPIENT` with the sales-team inbox, and `PESAGUARD_SUPPORT_RECIPIENT` with the support-team inbox. Their `CONTACT_NOTIFICATION_EMAIL`, `SALES_NOTIFICATION_EMAIL`, `SUPPORT_NOTIFICATION_EMAIL`, and `SECURITY_NOTIFICATION_EMAIL` aliases are also supported. Security-related Contact selections require a separately configured security recipient. Configure the existing `RESEND_API_KEY` and a verified `@pesaguard.co.ke` sender; team notifications link to the authenticated PesaGuard contact inbox. Never expose email credentials to the website.
 - Configure `PESAGUARD_TRUSTED_PROXY_COUNT` to match the trusted ingress chain so the visitor-IP allowance uses the real client address. Do not trust forwarded headers from untrusted proxies. The hourly and burst limits fail closed if shared Redis is unavailable, including in staging.
 - `POST /api/v1/webhooks/resend` verifies Resend/Svix signatures, rejects stale events, stores delivery events idempotently, and updates notification status. Configure `RESEND_WEBHOOK_SECRET` from a Resend webhook subscribed to delivery events.
 - Administrative routes under `/api/v1/admin/contact` require both `manage:all_tenants` and a `platform-admin` user principal.
@@ -152,7 +159,7 @@ The status website uses these public API routes:
 
 ### Production prerequisites
 
-1. Before deploying public contact or status email, configure `RESEND_API_KEY` and `RESEND_FROM_EMAIL` with a sender verified in Resend. The API key must be stored as a deployment secret. Contact also requires `PESAGUARD_CONTACT_RECIPIENT` and the communications outbox worker to be running. This Resend transport is shared by the public contact form and status notifications; other PesaGuard email flows retain their existing mail transport.
+1. Before deploying public contact, status, or authentication email, configure `RESEND_API_KEY` and the verified `@pesaguard.co.ke` sender identities described above. The API key must be stored as a deployment secret. Contact also requires `PESAGUARD_CONTACT_RECIPIENT` and the communications outbox worker to be running. Application email delivery is centralized on Resend.
 2. Keep the existing production JWT_SECRET_KEY configured; it signs unsubscribe links. Do not rotate it solely for this feature.
 3. Set PESAGUARD_STATUS_MONITOR_TOKEN to a newly generated random value of at least 32 characters in the backend runtime and set the same value as the GitHub Actions repository secret. Never commit the token or expose it in logs.
 4. Set `PESAGUARD_CORS_ALLOWED_ORIGINS` to include `https://api.pesaguard.co.ke`, `https://app.pesaguard.co.ke`, and `https://status.pesaguard.co.ke`. An explicit value replaces defaults; retain every other origin required by connected clients. The exact public website origin is permitted only on contact submission routes, and the status origin is permitted only on `/public/status` routes, even when omitted from the list. Local status development should allow the `localhost` and `127.0.0.1` origins on ports 4174 and 4175; the API adds these automatically only in development/test when no explicit allowlist is configured.
@@ -174,7 +181,7 @@ After deployment, verify:
 1. GET https://api.pesaguard.co.ke/public/status returns a valid verified payload and the expected service IDs. HTTP 503 can carry a real degraded/outage payload; inspect the payload as well as the HTTP code.
 2. The history, incident, and maintenance endpoints return their documented contracts. They may report `verified: false` until real data sources are configured; clients must continue to label those feeds unavailable.
 3. A browser request from the status-site origin passes CORS preflight for status, history, incident, maintenance GETs, and subscription POST.
-4. A controlled test address receives the Resend opt-in email, confirms successfully, and can unsubscribe. Avoid using real subscribers for the test.
+4. A controlled test address receives the status opt-in email through the configured transport, confirms successfully, and can unsubscribe. Avoid using real subscribers for the test.
 5. A manual monitor workflow run succeeds. Its first run establishes a status baseline; it does not send a change notification.
 6. Remove the test subscription and test data and review sanitized logs.
 

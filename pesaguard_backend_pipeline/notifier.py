@@ -1,7 +1,7 @@
 """
 Multi-channel alerting engine for PesaGuard discrepancy notifications.
 
-Supports Slack webhooks, Africa's Talking SMS, and SMTP Email dispatch with configurable
+Supports Slack webhooks, Africa's Talking SMS, and Resend Email dispatch with configurable
 exponential backoff retries, localized templates (English/Swahili), and structured logs.
 """
 
@@ -10,12 +10,11 @@ from __future__ import annotations
 import json
 import logging
 import os
-import smtplib
+import hashlib
 import time
 import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
-from email.message import EmailMessage
 from typing import Any, Dict, Optional
 
 try:
@@ -27,18 +26,13 @@ except ImportError:
 from alert_template_loader import load_alert_fields, render_message_template
 from email_branding import escape_email_value, render_branded_email
 from localization_utils import format_ke_currency, format_ke_datetime, normalise_locale
+from communications.mailer import send_transactional_email
 
 logger = logging.getLogger("pesaguard.alerting")
 
 # Environment configurations
 SLACK_WEBHOOK_URL = os.getenv("SLACK_WEBHOOK_URL", "")
 SMS_RECIPIENT = os.getenv("SMS_ALERT_RECIPIENT", "")
-EMAIL_FROM = os.getenv("ALERT_EMAIL_FROM", "no-reply@pesaguard.co.ke")
-SMTP_HOST = os.getenv("ALERT_SMTP_HOST")
-SMTP_PORT = int(os.getenv("ALERT_SMTP_PORT", "25"))
-SMTP_USER = os.getenv("ALERT_SMTP_USER")
-SMTP_PASS = os.getenv("ALERT_SMTP_PASS")
-
 # Retry configuration defaults
 SLACK_RETRIES = int(os.getenv("ALERT_SLACK_RETRIES", "2"))
 SMS_RETRIES = int(os.getenv("ALERT_SMS_RETRIES", "2"))
@@ -163,12 +157,12 @@ def send_sms_alert(discrepancy: Dict[str, Any], locale: str = "en", max_retries:
 
 
 def send_email_alert(discrepancy: Dict[str, Any], locale: str = "en", max_retries: int = EMAIL_RETRIES) -> bool:
-    """Send alert via SMTP with retries on network failures.
+    """Send alert via Resend.
 
     Args:
         discrepancy: Discrepancy anomaly dictionary
         locale: Message locale
-        max_retries: Maximum retry attempts
+        max_retries: Retained for call compatibility; delivery retries are managed by the mailer.
 
     Returns:
         True if delivered successfully, False otherwise
@@ -177,43 +171,29 @@ def send_email_alert(discrepancy: Dict[str, Any], locale: str = "en", max_retrie
     trans_id = discrepancy.get("trans_id", "unknown")
     tenant_id = discrepancy.get("tenant_id", "default")
 
-    if not recipients or not SMTP_HOST:
-        logger.debug("Email SMTP host or recipient configuration missing; skipping email dispatch.")
+    if not recipients:
+        logger.debug("Email alert recipient configuration missing; skipping email dispatch.")
         return False
 
     message_text = _format_alert_text(discrepancy, locale=locale)
-    msg = EmailMessage()
-    msg["Subject"] = f"PesaGuard Alert: {str(discrepancy.get('severity', 'alert')).upper()} - {trans_id}"
-    msg["From"] = EMAIL_FROM
-    msg["To"] = recipients
-    msg.set_content(message_text)
-    msg.add_alternative(_format_alert_html(discrepancy, locale=locale), subtype="html")
-
-    for attempt in range(max_retries + 1):
-        try:
-            with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=5) as s:
-                if SMTP_USER and SMTP_PASS:
-                    s.starttls()
-                    s.login(SMTP_USER, SMTP_PASS)
-                s.send_message(msg)
-            logger.info("Email alert sent successfully trans_id=%s recipients=%s", trans_id, recipients)
-            return True
-        except smtplib.SMTPException as e:
-            if attempt < max_retries:
-                backoff = RETRY_BACKOFF_SECONDS * (2 ** attempt)
-                logger.warning(
-                    "Email alert delivery failed (attempt %d/%d): %s. Retrying in %.1fs...",
-                    attempt + 1, max_retries + 1, e, backoff
-                )
-                time.sleep(backoff)
-            else:
-                logger.error("Email alert delivery failed after %d attempts: %s", max_retries + 1, e)
-                return False
-        except Exception as e:
-            logger.exception("Unexpected error sending email alert trans_id=%s: %s", trans_id, e)
-            return False
-
-    return False
+    subject = f"PesaGuard Alert: {str(discrepancy.get('severity', 'alert')).upper()} - {trans_id}"
+    body_html = _format_alert_html(discrepancy, locale=locale)
+    recipients_list = [address.strip() for address in recipients.split(",") if address.strip()]
+    fingerprint = hashlib.sha256(
+        f"{tenant_id}:{trans_id}:{subject}:{message_text}".encode("utf-8")
+    ).hexdigest()
+    all_sent = True
+    for recipient in recipients_list:
+        result = send_transactional_email(
+            to=recipient,
+            subject=subject,
+            text=message_text,
+            markup=body_html,
+            template_type="discrepancy_alert",
+            idempotency_key=f"discrepancy-alert-{fingerprint}-{hashlib.sha256(recipient.lower().encode()).hexdigest()[:12]}",
+        )
+        all_sent = all_sent and result.ok
+    return all_sent
 
 
 def _template_context(discrepancy: Dict[str, Any]) -> Dict[str, Any]:

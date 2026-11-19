@@ -48,6 +48,12 @@ def get_client_ip(request: Request) -> str:
                     return str(ipaddress.ip_address(candidate))
                 except ValueError:
                     logger.warning("Ignoring invalid trusted-proxy client address")
+        real_ip = request.headers.get("X-Real-IP")
+        if real_ip:
+            try:
+                return str(ipaddress.ip_address(real_ip.strip()))
+            except ValueError:
+                logger.warning("Ignoring invalid trusted-proxy X-Real-IP address")
 
     return request.remote_addr or ""
 

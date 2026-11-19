@@ -608,7 +608,7 @@ def rate_limit(
                     )
                 except Exception as exc:
                     logger.warning("Redis rate limiter unavailable, falling back to memory bucket: %s", exc)
-                    if require_distributed_limiter:
+                    if require_distributed_limiter and production:
                         try:
                             from metrics import record_security_event
                             record_security_event()

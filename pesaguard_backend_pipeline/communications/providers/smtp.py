@@ -1,6 +1,12 @@
 from __future__ import annotations
 
+import hashlib
+import os
 import re
+import smtplib
+import ssl
+from email.message import EmailMessage
+from email.utils import parseaddr
 from typing import Any
 
 from ..core.enums import CommunicationChannel
@@ -9,25 +15,43 @@ from ..core.interfaces import NotificationRequest, ProviderMessage
 from .base import ProviderAdapter
 
 _EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_PESAGUARD_SENDER_DOMAIN = "pesaguard.co.ke"
+_SUPPORT_REPLY_TO = "support@pesaguard.co.ke"
 
 
-class SmtpEmailProvider(ProviderAdapter):
-    """Email adapter over an injected SMTP gateway client.
+def smtp_configuration_error() -> str | None:
+    required = ("SMTP_HOST", "SMTP_PORT", "SMTP_USERNAME", "SMTP_PASSWORD")
+    missing = [name for name in required if not os.getenv(name, "").strip()]
+    if missing:
+        return "SMTP configuration is missing: " + ", ".join(missing) + "."
+    try:
+        port = int(os.getenv("SMTP_PORT", ""))
+    except ValueError:
+        return "SMTP_PORT must be an integer."
+    if not 1 <= port <= 65535:
+        return "SMTP_PORT must be between 1 and 65535."
+    use_ssl = os.getenv("SMTP_USE_SSL", "").strip().lower() in {"1", "true", "yes"}
+    starttls = os.getenv("SMTP_STARTTLS", "true").strip().lower() in {"1", "true", "yes"}
+    if not use_ssl and not starttls:
+        return "SMTP must use SSL or STARTTLS."
+    try:
+        timeout = float(os.getenv("SMTP_TIMEOUT_SECONDS", "10"))
+    except ValueError:
+        return "SMTP_TIMEOUT_SECONDS must be a positive number."
+    if timeout <= 0:
+        return "SMTP_TIMEOUT_SECONDS must be a positive number."
+    return None
 
-    The gateway client exposes `send_message(message: dict) -> dict` with a
-    `message_id` in the response, keeping transport details out of PesaGuard.
-    """
 
-    name = "smtp_email"
+class SMTPEmailProvider(ProviderAdapter):
+    """Authenticated TLS SMTP adapter for PesaGuard transactional email."""
+
+    name = "smtp"
     supported_channels = frozenset({CommunicationChannel.EMAIL})
 
-    def __init__(self, client: Any, *, from_email: str):
-        self.client = client
-        self.from_email = from_email
-
     def validate_recipient(self, channel: CommunicationChannel, recipient: str) -> str:
-        normalized = super().validate_recipient(channel, recipient).strip().lower()
-        if not _EMAIL_PATTERN.match(normalized):
+        normalized = super().validate_recipient(channel, recipient).lower()
+        if not _EMAIL_PATTERN.fullmatch(normalized):
             raise PermanentCommunicationError(
                 "recipient is not a valid email address",
                 code="INVALID_RECIPIENT",
@@ -36,29 +60,111 @@ class SmtpEmailProvider(ProviderAdapter):
 
     def _send(self, request: NotificationRequest) -> ProviderMessage:
         recipient = self.validate_recipient(request.channel, request.recipient)
-        subject = str((request.variables or {}).get("subject") or "PesaGuard notification")
-        message = {
-            "to": recipient,
-            "from_email": self.from_email,
-            "subject": subject,
-            "body": request.message,
-            "idempotency_key": request.idempotency_key,
-        }
+        configuration_error = smtp_configuration_error()
+        if configuration_error:
+            raise PermanentCommunicationError(
+                configuration_error,
+                code="SMTP_CONFIGURATION_ERROR",
+            )
+
+        variables: dict[str, Any] = dict(request.variables or {})
+        configured_sender = (
+            str(variables.get("from_email") or os.getenv("SMTP_FROM_EMAIL", "")).strip()
+            or "PesaGuard Support <support@pesaguard.co.ke>"
+        )
+        display_name, sender = parseaddr(configured_sender)
+        if (
+            not _EMAIL_PATTERN.fullmatch(sender)
+            or sender.rsplit("@", 1)[-1].lower() != _PESAGUARD_SENDER_DOMAIN
+        ):
+            raise PermanentCommunicationError(
+                "SMTP sender must use the pesaguard.co.ke domain",
+                code="INVALID_SENDER",
+            )
+
+        reply_to = (
+            str(variables.get("reply_to") or os.getenv("SMTP_REPLY_TO", _SUPPORT_REPLY_TO)).strip()
+        )
+        _reply_name, reply_address = parseaddr(reply_to)
+        if reply_address.lower() != _SUPPORT_REPLY_TO:
+            raise PermanentCommunicationError(
+                "SMTP reply-to must be support@pesaguard.co.ke",
+                code="INVALID_REPLY_TO",
+            )
+
+        message = EmailMessage()
+        message["From"] = f"{display_name} <{sender}>" if display_name else sender
+        message["To"] = recipient
+        message["Subject"] = str(variables.get("subject") or "PesaGuard notification")
+        message["Reply-To"] = _SUPPORT_REPLY_TO
+        key = request.idempotency_key or request.notification_id or recipient
+        message_id_hash = hashlib.sha256(key.encode("utf-8")).hexdigest()
+        message["Message-ID"] = f"<{message_id_hash}@{_PESAGUARD_SENDER_DOMAIN}>"
+        message["X-PesaGuard-Event"] = str(variables.get("purpose") or "transactional")
+        message.set_content(request.message)
+        markup = variables.get("html")
+        if isinstance(markup, str):
+            message.add_alternative(markup, subtype="html")
+
+        host = os.environ["SMTP_HOST"].strip()
+        port = int(os.environ["SMTP_PORT"])
+        username = os.environ["SMTP_USERNAME"]
+        password = os.environ["SMTP_PASSWORD"]
+        timeout = float(os.getenv("SMTP_TIMEOUT_SECONDS", "10"))
+        use_ssl = os.getenv("SMTP_USE_SSL", "").strip().lower() in {"1", "true", "yes"}
+        starttls = os.getenv("SMTP_STARTTLS", "true").strip().lower() in {"1", "true", "yes"}
+        context = ssl.create_default_context()
+
         try:
-            response = self.client.send_message(message)
-        except TimeoutError as exc:
-            raise TransientCommunicationError("email gateway timed out", code="PROVIDER_TIMEOUT") from exc
-        except ConnectionError as exc:
-            raise TransientCommunicationError("email gateway connection failed", code="PROVIDER_REQUEST_ERROR") from exc
-        except PermanentCommunicationError:
-            raise
-        except Exception as exc:
-            raise TransientCommunicationError("email gateway request failed", code="PROVIDER_REQUEST_ERROR") from exc
-        if not isinstance(response, dict) or not response.get("message_id"):
-            raise PermanentCommunicationError("email gateway rejected message", code="PROVIDER_REJECTED")
+            if use_ssl:
+                server_context = smtplib.SMTP_SSL(host, port, timeout=timeout, context=context)
+            else:
+                server_context = smtplib.SMTP(host, port, timeout=timeout)
+            with server_context as server:
+                if not use_ssl and starttls:
+                    server.ehlo()
+                    if not server.has_extn("starttls"):
+                        raise PermanentCommunicationError(
+                            "SMTP server does not support required STARTTLS",
+                            code="SMTP_STARTTLS_UNAVAILABLE",
+                        )
+                    server.starttls(context=context)
+                    server.ehlo()
+                server.login(username, password)
+                refused = server.send_message(message)
+                if refused:
+                    raise PermanentCommunicationError(
+                        "SMTP server refused one or more recipients",
+                        code="SMTP_RECIPIENT_REJECTED",
+                    )
+        except smtplib.SMTPAuthenticationError as exc:
+            raise PermanentCommunicationError(
+                "SMTP authentication failed",
+                code="SMTP_AUTHENTICATION_FAILED",
+            ) from exc
+        except smtplib.SMTPRecipientsRefused as exc:
+            raise PermanentCommunicationError(
+                "SMTP server refused the recipient",
+                code="SMTP_RECIPIENT_REJECTED",
+            ) from exc
+        except smtplib.SMTPResponseException as exc:
+            error = (
+                PermanentCommunicationError
+                if 500 <= int(getattr(exc, "smtp_code", 0)) < 600
+                else TransientCommunicationError
+            )
+            raise error(
+                "SMTP server rejected the message",
+                code="SMTP_MESSAGE_REJECTED",
+            ) from exc
+        except (smtplib.SMTPException, OSError, TimeoutError) as exc:
+            raise TransientCommunicationError(
+                "SMTP connection or delivery failed",
+                code="SMTP_DELIVERY_FAILED",
+            ) from exc
+
         return ProviderMessage(
             provider=self.name,
-            provider_message_id=str(response["message_id"]),
+            provider_message_id=f"{message_id_hash}@{_PESAGUARD_SENDER_DOMAIN}",
             status="accepted",
-            raw_response=response,
         )

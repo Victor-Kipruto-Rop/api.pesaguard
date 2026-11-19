@@ -1,7 +1,22 @@
+from types import SimpleNamespace
+
 import pytest
 
+import app_4_advanced_features as advanced_features
 from app_4_advanced_features import SessionLocal, app
+from communications.models import CommunicationOtpChallenge
 from models import PasswordCredential, PasswordHistory, PasswordResetState, UserAccount, UserIdentity
+
+
+@pytest.fixture(autouse=True)
+def mock_password_reset_email_delivery(monkeypatch):
+    for limiter in advanced_features._LOGIN_PROTECTION_LIMITERS.values():
+        monkeypatch.setattr(limiter, "fail_closed", False)
+    monkeypatch.setattr(
+        advanced_features,
+        "send_password_reset_otp_email",
+        lambda **_kwargs: SimpleNamespace(ok=True, message_id="mock-email", error_code=None),
+    )
 
 
 @pytest.fixture
@@ -19,15 +34,26 @@ def _clean(email: str, tenant_id: str = "credential-tenant"):
             session.query(PasswordResetState).filter(PasswordResetState.user_id.in_(user_ids)).delete(synchronize_session=False)
             session.query(PasswordHistory).filter(PasswordHistory.user_id.in_(user_ids)).delete(synchronize_session=False)
             session.query(PasswordCredential).filter(PasswordCredential.user_id.in_(user_ids)).delete(synchronize_session=False)
+        session.query(CommunicationOtpChallenge).filter_by(
+            recipient=email,
+            tenant_id=tenant_id,
+        ).delete(synchronize_session=False)
         session.query(UserIdentity).filter_by(email=email, tenant_id=tenant_id).delete(synchronize_session=False)
         session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).delete(synchronize_session=False)
         session.commit()
 
 
-def test_argon2id_credential_rotation_history_and_single_use_reset(client):
+def test_argon2id_credential_rotation_history_and_single_use_reset(client, monkeypatch):
     email = "credential-user@example.com"
     tenant_id = "credential-tenant"
     _clean(email, tenant_id)
+    password_change_alerts = []
+    monkeypatch.setattr(
+        advanced_features,
+        "send_password_changed_email",
+        lambda **kwargs: password_change_alerts.append(kwargs)
+        or SimpleNamespace(ok=True, message_id="password-change-message", error_code=None),
+    )
 
     registration = client.post(
         "/auth/register",
@@ -54,11 +80,27 @@ def test_argon2id_credential_rotation_history_and_single_use_reset(client):
     reset_request = client.post("/auth/password-reset/request", json={"email": email, "tenant_id": tenant_id})
     assert reset_request.status_code == 200
     reset_token = reset_request.get_json()["reset_token"]
+    with SessionLocal() as session:
+        reset_challenge = session.query(CommunicationOtpChallenge).filter_by(
+            tenant_id=tenant_id,
+            recipient=email,
+            purpose="password_reset",
+        ).one()
+        assert reset_challenge.code_hash != reset_token
+        assert 0 < (reset_challenge.expires_at - reset_challenge.created_at).total_seconds() <= 300
+
+    cooldown = client.post("/auth/password-reset/request", json={"email": email, "tenant_id": tenant_id})
+    assert cooldown.status_code == 429
+    assert cooldown.get_json()["code"] == "COOLDOWN_ACTIVE"
+
     reset_confirm = client.post(
         "/auth/password-reset/confirm",
         json={"email": email, "token": reset_token, "new_password": "RotatedPass45678!", "tenant_id": tenant_id},
     )
     assert reset_confirm.status_code == 200, reset_confirm.get_data(as_text=True)
+    assert len(password_change_alerts) == 1
+    assert password_change_alerts[0]["to"] == email
+    assert password_change_alerts[0]["event_id"] == reset_challenge.id
 
     reused = client.post(
         "/auth/password-reset/confirm",
@@ -71,11 +113,16 @@ def test_argon2id_credential_rotation_history_and_single_use_reset(client):
         active = session.query(PasswordCredential).filter_by(user_id=account.id, status="ACTIVE").one()
         revoked = session.query(PasswordCredential).filter_by(user_id=account.id, status="REVOKED").all()
         history = session.query(PasswordHistory).filter_by(user_id=account.id).all()
-        reset_state = session.query(PasswordResetState).filter_by(user_id=account.id).one()
+        reset_challenge = session.query(CommunicationOtpChallenge).filter_by(
+            tenant_id=tenant_id,
+            recipient=email,
+            purpose="password_reset",
+        ).one()
         assert active.algorithm == "argon2id"
         assert revoked
         assert history
-        assert reset_state.status == "USED"
+        assert reset_challenge.consumed_at is not None
+        assert reset_challenge.attempts == 1
 
     assert client.post(
         "/auth/login",

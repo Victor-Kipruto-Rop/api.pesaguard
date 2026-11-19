@@ -247,10 +247,20 @@ def test_otp_abuse_detection_flags_recipient_flood_and_ip_enumeration():
 # --- OTP hardening -----------------------------------------------------------------
 
 def test_otp_issue_verify_cooldown_and_attempt_limits():
+    from communications.domain import _hash_otp
+
     db = session()
     now = datetime.now(timezone.utc)
     challenge, code = issue_otp(db, tenant_id="tenant-a", recipient="+254700000002", purpose="login", now=now)
     assert challenge.max_attempts == 5 and challenge.code_hash != code
+    assert challenge.last_sent_at is not None
+    assert 100000 <= int(code) <= 999999
+    assert challenge.code_hash == _hash_otp(
+        code,
+        purpose="login",
+        user_id="+254700000002",
+        salt=challenge.id,
+    )
     assert verify_otp(db, challenge, "000000", now=now) is False
     assert verify_otp(db, challenge, code, now=now) is True
     assert verify_otp(db, challenge, code, now=now) is False  # consumed
@@ -260,6 +270,36 @@ def test_otp_issue_verify_cooldown_and_attempt_limits():
         assert exc.reason == "resend_cooldown"
     else:
         raise AssertionError("resend cooldown was not enforced")
+    replacement, _replacement_code = issue_otp(
+        db,
+        tenant_id="tenant-a",
+        recipient="+254700000002",
+        purpose="login",
+        now=now + timedelta(seconds=60),
+    )
+    assert replacement.id != challenge.id
+    assert replacement.attempts == 0
+    assert challenge.consumed_at is not None
+
+
+def test_otp_wipes_the_hash_after_five_failed_attempts():
+    db = session()
+    now = datetime.now(timezone.utc)
+    challenge, code = issue_otp(
+        db,
+        tenant_id="tenant-a",
+        recipient="+254700000000",
+        purpose="email_verification",
+        now=now,
+    )
+
+    for _ in range(5):
+        assert verify_otp(db, challenge, "000000", now=now) is False
+
+    assert challenge.attempts == 5
+    assert challenge.code_hash == ""
+    assert challenge.consumed_at is not None
+    assert verify_otp(db, challenge, code, now=now) is False
 
 
 # --- rate governor + flags -----------------------------------------------------------

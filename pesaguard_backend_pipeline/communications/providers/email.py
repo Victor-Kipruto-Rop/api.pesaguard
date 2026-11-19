@@ -1,93 +1,44 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from sqlalchemy.orm import Session
 
 from ..core.enums import CommunicationChannel
-from ..core.interfaces import CommunicationProvider, NotificationRequest, ProviderMessage
-from .factory import build_default_provider_for_channel
+from ..core.interfaces import (
+    CommunicationProvider,
+    NotificationRequest,
+    ProviderMessage,
+)
+from .factory import configured_email_provider_name
+from .resend import ResendEmailProvider
 from .router import ProviderRouter
-from .smtp import SmtpEmailProvider
-
-
-class _BaseCloudEmailProvider(SmtpEmailProvider):
-    """Enterprise cloud-email adapter shape that mirrors the repo's SMTP contract.
-
-    Providers such as SES, SendGrid, and Mailgun can share the same provider
-    envelope and validation semantics while offering a more explicit adapter name.
-    """
-
-    supported_channels = frozenset({CommunicationChannel.EMAIL})
-
-    def __init__(self, client: Any, *, from_email: str, provider_name: str):
-        super().__init__(client, from_email=from_email)
-        self.name = provider_name
-
-
-class SesEmailProvider(_BaseCloudEmailProvider):
-    name = "ses_email"
-
-    def __init__(self, client: Any, *, from_email: str = "no-reply@pesaguard.co.ke"):
-        super().__init__(client, from_email=from_email, provider_name=self.name)
-
-
-class SendGridEmailProvider(_BaseCloudEmailProvider):
-    name = "sendgrid_email"
-
-    def __init__(self, client: Any, *, from_email: str = "no-reply@pesaguard.co.ke"):
-        super().__init__(client, from_email=from_email, provider_name=self.name)
-
-
-class MailgunEmailProvider(_BaseCloudEmailProvider):
-    name = "mailgun_email"
-
-    def __init__(self, client: Any, *, from_email: str = "no-reply@pesaguard.co.ke"):
-        super().__init__(client, from_email=from_email, provider_name=self.name)
+from .smtp import SMTPEmailProvider
 
 
 class EmailProviderRegistry:
-    """Explicit registry that names the enterprise email providers in the repo.
-
-    It keeps the provider map stable, discoverable, and extension-friendly so
-    deployments can swap from SMTP to a mock provider or a future SES/SendGrid
-    gateway without changing the caller contract.
-    """
+    """Registry for supported authenticated transactional email transports."""
 
     def __init__(self):
         self._providers: dict[str, type[CommunicationProvider]] = {
-            "smtp_email": SmtpEmailProvider,
-            "smtp": SmtpEmailProvider,
-            "email_smtp": SmtpEmailProvider,
-            "ses_email": SesEmailProvider,
-            "ses": SesEmailProvider,
-            "sendgrid_email": SendGridEmailProvider,
-            "sendgrid": SendGridEmailProvider,
-            "mailgun_email": MailgunEmailProvider,
-            "mailgun": MailgunEmailProvider,
-            "mock_email": MockEmailProvider,
-            "mock": MockEmailProvider,
-            "email_mock": MockEmailProvider,
+            "resend": ResendEmailProvider,
+            "smtp": SMTPEmailProvider,
         }
-        self._aliases: dict[str, str] = {
-            "email": "smtp_email",
-            "smtp_email_provider": "smtp_email",
-            "smtp_provider": "smtp_email",
-            "mail_provider": "smtp_email",
-            "mock_email_provider": "mock_email",
-            "email_mock_provider": "mock_email",
-        }
+        self._aliases: dict[str, str] = {"email": configured_email_provider_name()}
 
     @staticmethod
     def _normalize(name: str) -> str:
         return name.strip().lower().replace("-", "_").replace(" ", "_")
 
     def register(self, name: str, provider_cls: type[CommunicationProvider]) -> None:
-        self._providers[self._normalize(name)] = provider_cls
+        normalized = self._normalize(name)
+        if self._providers.get(normalized) is not provider_cls:
+            raise ValueError("Only the configured SMTP and Resend transports are supported.")
 
     def register_alias(self, alias: str, provider_name: str) -> None:
-        self._aliases[self._normalize(alias)] = self._normalize(provider_name)
+        if self._normalize(alias) != "email" or self._normalize(provider_name) not in self._providers:
+            raise ValueError("Email aliases must point to the SMTP or Resend transport.")
 
     def get(self, name: str) -> type[CommunicationProvider]:
         normalized = self._normalize(name)
@@ -103,46 +54,6 @@ class EmailProviderRegistry:
         return sorted(self._aliases)
 
 
-class MockEmailProvider(SmtpEmailProvider):
-    """Deterministic mock SMTP-style provider for local and test delivery.
-
-    It adopts the same send contract and status envelope as the repository's
-    provider model, which enables deterministic tests without inventing a
-    separate disconnected application.
-    """
-
-    name = "mock_email"
-
-    def __init__(self, client: Any | None = None, *, from_email: str = "noreply@pesaguard.local"):
-        self.client = client or _MockEmailGateway()
-        self.from_email = from_email
-
-    def _send(self, request: NotificationRequest) -> ProviderMessage:
-        recipient = self.validate_recipient(request.channel, request.recipient)
-        subject = str((request.variables or {}).get("subject") or "PesaGuard notification")
-        message = {
-            "to": recipient,
-            "from_email": self.from_email,
-            "subject": subject,
-            "body": request.message,
-            "idempotency_key": request.idempotency_key,
-        }
-        response = self.client.send_message(message)
-        if not isinstance(response, dict) or not response.get("message_id"):
-            raise RuntimeError("mock email gateway rejected message")
-        return ProviderMessage(
-            provider=self.name,
-            provider_message_id=str(response.get("message_id")),
-            status="accepted",
-            raw_response=response,
-        )
-
-
-class _MockEmailGateway:
-    def send_message(self, message: dict[str, Any]) -> dict[str, Any]:
-        return {"message_id": "mock-sent-1", "status": "accepted", "to": message.get("to")}
-
-
 @dataclass(frozen=True)
 class EmailProviderConfig:
     """Configuration carrier for email provider selection.
@@ -152,8 +63,8 @@ class EmailProviderConfig:
     directly in a way that is discoverable for operators and tests.
     """
 
-    provider: str = "smtp_email"
-    from_email: str = "no-reply@pesaguard.co.ke"
+    provider: str = field(default_factory=configured_email_provider_name)
+    from_email: str = "PesaGuard Support <support@pesaguard.co.ke>"
     gateway_client: Any | None = None
 
 
@@ -166,17 +77,11 @@ class EmailProviderFactory:
         self.registry = registry or EmailProviderRegistry()
 
     def create(self) -> CommunicationProvider:
-        provider_name = self.registry._normalize(self.config.provider)
-        if provider_name not in self.registry.names():
-            raise ValueError(f"unsupported explicit email provider: {self.config.provider}")
-        provider_cls = self.registry.get(provider_name)
-        if provider_name in {"smtp_email", "smtp", "email_smtp", "ses_email", "ses", "sendgrid_email", "sendgrid", "mailgun_email", "mailgun"}:
-            if self.gateway_client is None:
-                raise RuntimeError("email provider requires an injected gateway client")
-            return provider_cls(self.gateway_client, from_email=self.config.from_email)
-        if provider_name in {"mock_email", "mock", "email_mock"}:
-            return provider_cls(self.gateway_client, from_email=self.config.from_email)
-        raise ValueError(f"unsupported explicit email provider: {self.config.provider}")
+        try:
+            provider_cls = self.registry.get(self.config.provider)
+        except ValueError as exc:
+            raise ValueError(f"Unsupported email provider: {self.config.provider}.") from exc
+        return provider_cls()
 
 
 class EmailRouter(ProviderRouter):
@@ -303,11 +208,13 @@ class EmailProviderHealth:
 
     def __init__(self, score: float = 100.0):
         self.score = score
+        self.provider = configured_email_provider_name()
         self.samples = 0
         self.failures = 0
         self.latencies_ms: list[int] = []
 
     def register_result(self, provider: str, failed: bool = False, latency_ms: int = 0) -> None:
+        self.provider = EmailProviderRegistry._normalize(provider)
         self.samples += 1
         if failed:
             self.failures += 1
@@ -319,7 +226,7 @@ class EmailProviderHealth:
 
     def snapshot(self) -> dict[str, Any]:
         return {
-            "provider": "smtp_email",
+            "provider": self.provider,
             "health_score": self.score,
             "status": "healthy" if self.score >= 90 else "degraded",
             "samples": self.samples,
