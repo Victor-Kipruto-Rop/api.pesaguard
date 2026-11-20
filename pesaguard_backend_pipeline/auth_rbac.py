@@ -680,8 +680,6 @@ class AuthRBAC:
             "manage:organizations",
             "manage:teams",
             "manage:departments",
-            "read:providers",
-            "manage:providers",
             "manage:billing",
             "read:usage",
             "read:settings",
@@ -690,8 +688,6 @@ class AuthRBAC:
         "org-manager": [
             "manage:teams",
             "manage:departments",
-            "read:providers",
-            "manage:providers",
             "read:usage",
             "read:settings",
         ],

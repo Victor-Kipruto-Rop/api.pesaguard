@@ -351,6 +351,40 @@ def test_provider_creation_uses_tenant_context_and_redacts_configuration(dashboa
     assert provider["supported_currencies"] == ["KES"]
 
 
+@pytest.mark.parametrize("role", ["org-admin", "org-manager"])
+def test_organization_scoped_role_cannot_read_tenant_wide_mpesa_configuration(
+    dashboard_app, dashboard_auth_token, role,
+):
+    client, app_module = dashboard_app
+    user_id = f"{role}-user"
+    seed_account(
+        app_module.SessionLocal,
+        user_id=user_id,
+        tenant_id="tenant-a",
+        roles=[role],
+    )
+    manager_token = AuthRBAC.generate_token(
+        user_id=user_id,
+        username=role,
+        tenant_id="tenant-a",
+        roles=[role],
+    )
+
+    denied = client.get(
+        "/api/v1/mpesa/configuration",
+        headers={"Authorization": f"Bearer {manager_token}"},
+    )
+    assert denied.status_code == 403
+    assert denied.get_json()["error"] == "insufficient_scope"
+
+    allowed = client.get(
+        "/api/v1/mpesa/configuration",
+        headers={"Authorization": f"Bearer {dashboard_auth_token}"},
+    )
+    assert allowed.status_code == 200
+    assert allowed.get_json()["isConfigured"] is False
+
+
 def test_provider_configuration_rejects_non_finite_unknown_and_oversized_values(dashboard_app, dashboard_auth_token):
     client, app_module = dashboard_app
     headers = {"Authorization": f"Bearer {dashboard_auth_token}"}

@@ -103,6 +103,18 @@ def test_role_grants_are_subset_of_registry():
     assert missing == set(), f"role grants missing from registry: {sorted(missing)}"
 
 
+def test_organization_scoped_roles_do_not_receive_tenant_wide_provider_access():
+    from auth_rbac import AuthRBAC
+
+    for role in ("org-admin", "org-manager"):
+        permissions = set(AuthRBAC._get_permissions_for_roles([role]))
+        assert "read:providers" not in permissions
+        assert "manage:providers" not in permissions
+
+    tenant_operator_permissions = set(AuthRBAC._get_permissions_for_roles(["operator"]))
+    assert {"read:providers", "manage:providers"} <= tenant_operator_permissions
+
+
 def test_machine_denied_scopes_never_issue():
     from auth_rbac import AuthRBAC
     for scope in ["manage:all_tenants", "manage:tenant_isolation"]:
