@@ -3688,10 +3688,13 @@ def check_registered_email():
         session.close()
 
 
-@_idempotent_route("/auth/sign-in/options", methods=["POST"])
+@_idempotent_route("/auth/sign-in/options", methods=["GET", "POST"])
 @rate_limit(max_requests_per_minute=30, tokens_per_request=1, endpoint_name="auth_sign_in_options")
 def sign_in_options():
     return jsonify({
+        "password_enabled": True,
+        "sso_providers": [],
+        "sso_exchange_available": False,
         "password": True,
         "mfa": True,
         "passkey": False,

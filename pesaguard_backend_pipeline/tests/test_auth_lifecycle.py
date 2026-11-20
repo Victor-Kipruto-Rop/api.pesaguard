@@ -94,6 +94,15 @@ def test_auth_preflight_allows_production_app_origin(client, monkeypatch):
     assert response.headers["Access-Control-Allow-Credentials"] == "true"
 
 
+def test_sign_in_options_supports_dashboard_get_contract(client):
+    response = client.get("/auth/sign-in/options")
+
+    assert response.status_code == 200
+    assert response.get_json()["password_enabled"] is True
+    assert response.get_json()["sso_providers"] == []
+    assert response.get_json()["sso_exchange_available"] is False
+
+
 def test_refresh_cookie_is_http_only_secure_and_shared_by_production_subdomains(monkeypatch):
     monkeypatch.delenv("PESAGUARD_COOKIE_DOMAIN", raising=False)
     monkeypatch.delenv("PESAGUARD_REFRESH_COOKIE_SECURE", raising=False)
