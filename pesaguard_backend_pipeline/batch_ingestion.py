@@ -10,14 +10,14 @@ import os
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, Mapping, Optional
+from typing import Any, BinaryIO, Dict, Iterator, Mapping, Optional
 
 from action_audit import ActionAuditRecord, persist_audit_event
 from ingestion import IngestionError, IngestionService
 from models import ImportJob
-from workflow_models import TenantWorkflowRecord
 from partitioning import raw_object_partition
-
+from sqlalchemy.exc import SQLAlchemyError
+from workflow_models import TenantWorkflowRecord
 
 SUPPORTED_FORMATS = {"csv", "json", "xlsx", "parquet"}
 MAX_IMPORT_BYTES = int(os.getenv("PESAGUARD_IMPORT_MAX_BYTES", str(50 * 1024 * 1024)))
@@ -38,18 +38,51 @@ class ObjectStorage:
     def __init__(self, root: Optional[str] = None):
         self.root = Path(root or os.getenv("PESAGUARD_IMPORT_OBJECT_STORAGE", "var/imports"))
 
-    def put(self, tenant_id: str, job_id: str, filename: str, content: bytes, *, source: str = "unknown", observed_at: Any = None) -> str:
+    def put(
+        self,
+        tenant_id: str,
+        job_id: str,
+        filename: str,
+        content: bytes | BinaryIO,
+        *,
+        source: str = "unknown",
+        observed_at: Any = None,
+    ) -> str:
         object_key = f"{raw_object_partition(tenant_id, source, observed_at)}/{job_id}/{filename}"
         destination = self.root / object_key
         destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_bytes(content)
+        temporary = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.tmp")
+        stream = io.BytesIO(content) if isinstance(content, bytes) else content
+        total_bytes = 0
+        try:
+            with temporary.open("xb") as target:
+                while True:
+                    chunk = stream.read(64 * 1024)
+                    if not chunk:
+                        break
+                    if not isinstance(chunk, bytes):
+                        raise BatchImportError("import file stream must be binary")
+                    total_bytes += len(chunk)
+                    if total_bytes > MAX_IMPORT_BYTES:
+                        raise BatchImportError("import file is empty or exceeds the size limit")
+                    target.write(chunk)
+            if total_bytes == 0:
+                raise BatchImportError("import file is empty or exceeds the size limit")
+            os.replace(temporary, destination)
+        finally:
+            temporary.unlink(missing_ok=True)
         return object_key
 
-    def get(self, object_key: str) -> bytes:
-        path = self.root / object_key
-        if not path.is_file():
+    def open(self, object_key: str) -> BinaryIO:
+        root = self.root.resolve()
+        path = (root / object_key).resolve()
+        if root not in path.parents or not path.is_file():
             raise BatchImportError("import object is not available")
-        return path.read_bytes()
+        return path.open("rb")
+
+    def get(self, object_key: str) -> bytes:
+        with self.open(object_key) as stream:
+            return stream.read()
 
 
 def _format_for(filename: str) -> str:
@@ -66,17 +99,18 @@ def _safe_filename(filename: str) -> str:
     return name
 
 
-def _records_from_bytes(filename: str, content: bytes) -> Iterator[Mapping[str, Any]]:
+def _records_from_stream(filename: str, content: BinaryIO) -> Iterator[Mapping[str, Any]]:
     file_format = _format_for(filename)
     if file_format == "csv":
-        reader = csv.DictReader(io.StringIO(content.decode("utf-8-sig")))
+        text_stream = io.TextIOWrapper(content, encoding="utf-8-sig", newline="")
+        reader = csv.DictReader(text_stream)
         if not reader.fieldnames:
             raise BatchImportError("CSV file must contain a header row")
         yield from reader
         return
     if file_format == "json":
         try:
-            document = json.loads(content.decode("utf-8"))
+            document = json.load(io.TextIOWrapper(content, encoding="utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise BatchImportError("JSON file is invalid") from exc
         records = document.get("records") if isinstance(document, dict) else document
@@ -92,7 +126,7 @@ def _records_from_bytes(filename: str, content: bytes) -> Iterator[Mapping[str, 
             from openpyxl import load_workbook
         except ImportError as exc:
             raise BatchImportError("XLSX imports require the openpyxl package") from exc
-        workbook = load_workbook(io.BytesIO(content), read_only=True, data_only=True)
+        workbook = load_workbook(content, read_only=True, data_only=True)
         try:
             sheet = workbook.active
             rows = sheet.iter_rows(values_only=True)
@@ -108,8 +142,12 @@ def _records_from_bytes(filename: str, content: bytes) -> Iterator[Mapping[str, 
         import pyarrow.parquet as parquet
     except ImportError as exc:
         raise BatchImportError("Parquet imports require the pyarrow package") from exc
-    table = parquet.read_table(io.BytesIO(content))
+    table = parquet.read_table(content)
     yield from table.to_pylist()
+
+
+def _records_from_bytes(filename: str, content: bytes) -> Iterator[Mapping[str, Any]]:
+    yield from _records_from_stream(filename, io.BytesIO(content))
 
 
 
@@ -196,13 +234,11 @@ class BatchImportService:
         tenant_id: str,
         source: str,
         filename: str,
-        content: bytes,
+        content: bytes | BinaryIO,
     ) -> ImportJob:
         tenant = str(tenant_id or "").strip()
         if not tenant:
             raise BatchImportError("tenant context is required")
-        if not content or len(content) > MAX_IMPORT_BYTES:
-            raise BatchImportError("import file is empty or exceeds the size limit")
         safe_name = _safe_filename(filename)
         file_format = _format_for(safe_name)
         provider = str(source or "").strip().lower()
@@ -220,17 +256,23 @@ class BatchImportService:
             status="queued",
         )
         session.add(job)
-        session.commit()
+        try:
+            session.commit()
+        except SQLAlchemyError:
+            session.rollback()
+            object_path = self.storage.root / object_key
+            object_path.unlink(missing_ok=True)
+            raise
         return job
 
     def process(self, session: Any, import_id: str, *, tenant_id: Optional[str] = None) -> ImportJob:
         query = session.query(ImportJob).filter(ImportJob.id == import_id)
         if tenant_id is not None:
             query = query.filter(ImportJob.tenant_id == tenant_id)
-        job = query.first()
+        job = query.with_for_update().first()
         if job is None:
             raise BatchImportError("import job not found")
-        if job.status == "completed":
+        if job.status != "queued":
             return job
         job.status = "running"
         job.started_at = datetime.now(timezone.utc)
@@ -246,27 +288,28 @@ class BatchImportService:
                 samples.append(max(1, int(job.records_received)))
 
         try:
-            records = _records_from_bytes(job.filename, self.storage.get(job.object_key))
-            for record in records:
-                if job.records_received >= MAX_IMPORT_RECORDS:
-                    raise BatchImportError("import exceeds the maximum record limit")
-                job.records_received += 1
-                try:
-                    result = self.ingestion_service.ingest(job.source, record, tenant_id=job.tenant_id)
-                    if result.result.value in {"stored", "duplicate"}:
-                        job.records_valid += 1
-                    else:
+            with self.storage.open(job.object_key) as content:
+                records = _records_from_stream(job.filename, content)
+                for record in records:
+                    if job.records_received >= MAX_IMPORT_RECORDS:
+                        raise BatchImportError("import exceeds the maximum record limit")
+                    job.records_received += 1
+                    try:
+                        result = self.ingestion_service.ingest(job.source, record, tenant_id=job.tenant_id)
+                        if result.result.value in {"stored", "duplicate"}:
+                            job.records_valid += 1
+                        else:
+                            job.records_failed += 1
+                            record_failure("IMPORT_PERSISTENCE_FAILED")
+                            if len(errors) < 20:
+                                errors.append({"record": job.records_received, "error": "transaction persistence failed"})
+                    except (IngestionError, ValueError, TypeError) as exc:
                         job.records_failed += 1
-                        record_failure("IMPORT_PERSISTENCE_FAILED")
+                        record_failure("IMPORT_RECORD_INVALID")
                         if len(errors) < 20:
-                            errors.append({"record": job.records_received, "error": "transaction persistence failed"})
-                except (IngestionError, ValueError, TypeError) as exc:
-                    job.records_failed += 1
-                    record_failure("IMPORT_RECORD_INVALID")
-                    if len(errors) < 20:
-                        errors.append({"record": job.records_received, "error": str(exc)[:500]})
-                if job.records_received % 100 == 0:
-                    session.commit()
+                            errors.append({"record": job.records_received, "error": str(exc)[:500]})
+                    if job.records_received % 100 == 0:
+                        session.commit()
             job.status = "completed" if job.records_failed == 0 else "failed"
         except Exception as exc:
             job.status = "failed"
@@ -282,9 +325,9 @@ class BatchImportService:
 
 def process_batch_import_job(import_id: str, database_url: Optional[str] = None) -> Dict[str, Any]:
     """Worker entry point for RQ/cron scheduled imports."""
+    from event_store import EventStore
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
-    from event_store import EventStore
 
     url = database_url or os.getenv("DATABASE_URL")
     if not url:
@@ -299,9 +342,9 @@ def process_batch_import_job(import_id: str, database_url: Optional[str] = None)
 
 def process_queued_imports(database_url: Optional[str] = None, limit: int = 10) -> Dict[str, Any]:
     """Bounded scheduler entry point for daily and historical import runs."""
+    from event_store import EventStore
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
-    from event_store import EventStore
 
     url = database_url or os.getenv("DATABASE_URL")
     if not url:

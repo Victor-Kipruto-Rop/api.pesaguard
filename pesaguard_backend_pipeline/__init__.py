@@ -41,24 +41,34 @@ for module_name in [
     sys.modules.setdefault(module_name, module)
 
 try:
-    _communications = importlib.import_module("pesaguard_backend_pipeline.communications")
-    sys.modules.setdefault("communications", _communications)
-    # communications/models.py tries "from models import Base" then
-    # "from pesaguard_backend_pipeline.models import Base" to land on one
-    # canonical Base either way it's reached -- but that only works if the
-    # module itself is loaded once. Aliasing the "communications" package
-    # above doesn't also alias its "models" submodule under the bare dotted
-    # key, so a later bare "import communications.models" (as most of the
-    # test suite uses) still re-executed this file's class bodies a second
-    # time, appending every Index() in __table_args__ a second time onto the
-    # same shared table (extend_existing=True stops the table/columns
-    # themselves from erroring on re-declaration, but not that). Alias the
-    # submodule explicitly, the same way the loop above does for every other
-    # module, and set it as an attribute too so `communications.models.X`
-    # attribute access (not just `from communications.models import X`) sees
-    # the same object.
-    _communications_models = importlib.import_module("pesaguard_backend_pipeline.communications.models")
-    sys.modules.setdefault("communications.models", _communications_models)
+    _communications = sys.modules.get("communications")
+    expected_communications_init = os.path.join(
+        PACKAGE_ROOT, "communications", "__init__.py"
+    )
+    if (
+        _communications is None
+        or os.path.realpath(getattr(_communications, "__file__", ""))
+        != os.path.realpath(expected_communications_init)
+    ):
+        _communications = importlib.import_module("pesaguard_backend_pipeline.communications")
+    sys.modules["communications"] = _communications
+    sys.modules["pesaguard_backend_pipeline.communications"] = _communications
+    setattr(sys.modules[__name__], "communications", _communications)
+
+    _communications_models = sys.modules.get("communications.models")
+    expected_communications_models = os.path.join(
+        PACKAGE_ROOT, "communications", "models.py"
+    )
+    if (
+        _communications_models is None
+        or os.path.realpath(getattr(_communications_models, "__file__", ""))
+        != os.path.realpath(expected_communications_models)
+    ):
+        _communications_models = importlib.import_module(
+            "pesaguard_backend_pipeline.communications.models"
+        )
+    sys.modules["communications.models"] = _communications_models
+    sys.modules["pesaguard_backend_pipeline.communications.models"] = _communications_models
     _communications.models = _communications_models
 except ImportError:
     pass

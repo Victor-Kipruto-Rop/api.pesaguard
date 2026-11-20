@@ -1,20 +1,23 @@
 import csv
 import io
 
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
-
 from action_audit import Base as AuditBase
 from batch_ingestion import BatchImportError, BatchImportService, ObjectStorage
 from event_store import ProcessResult
-from models import Base, ImportJob
+from models import Base
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
 from workflow_models import TenantWorkflowRecord
 
 
 class FakeIngestionService:
     adapters = {"bank": object(), "csv": object()}
 
+    def __init__(self):
+        self.calls = []
+
     def ingest(self, provider, payload, *, tenant_id):
+        self.calls.append((provider, payload, tenant_id))
         if payload.get("transaction_id") == "bad":
             raise ValueError("invalid transaction")
         return type("Result", (), {"result": ProcessResult.STORED})()
@@ -78,3 +81,70 @@ def test_submit_rejects_unsupported_formats_and_sources(tmp_path):
             assert "source" in str(exc)
         else:
             raise AssertionError("unsupported sources must be rejected")
+
+
+def test_submit_streams_file_in_bounded_chunks_and_rejects_pdf(tmp_path):
+    class RecordingStream(io.BytesIO):
+        def __init__(self, value):
+            super().__init__(value)
+            self.read_sizes = []
+
+        def read(self, size=-1):
+            self.read_sizes.append(size)
+            return super().read(size)
+
+    content = b"transaction_id,amount,account_id\n" + b"x,1.00,acct\n" * 10000
+    stream = RecordingStream(content)
+    engine = create_engine(f"sqlite:///{tmp_path / 'stream-imports.db'}")
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine, expire_on_commit=False)
+    service = BatchImportService(FakeIngestionService(), ObjectStorage(str(tmp_path / "objects")))
+
+    with Session() as session:
+        job = service.submit(
+            session,
+            tenant_id="tenant-a",
+            source="bank",
+            filename="statement.csv",
+            content=stream,
+        )
+        assert job.status == "queued"
+        assert stream.read_sizes
+        assert all(size == 64 * 1024 for size in stream.read_sizes)
+
+        try:
+            service.submit(
+                session,
+                tenant_id="tenant-a",
+                source="bank",
+                filename="statement.pdf",
+                content=b"%PDF",
+            )
+        except BatchImportError as exc:
+            assert "format" in str(exc)
+        else:
+            raise AssertionError("PDF files must be rejected as unsupported")
+
+
+def test_running_import_cannot_be_claimed_by_another_worker(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'running-imports.db'}")
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine, expire_on_commit=False)
+    ingestion = FakeIngestionService()
+    service = BatchImportService(ingestion, ObjectStorage(str(tmp_path / "objects")))
+
+    with Session() as session:
+        job = service.submit(
+            session,
+            tenant_id="tenant-a",
+            source="bank",
+            filename="statement.csv",
+            content=_csv_content(),
+        )
+        job.status = "running"
+        session.commit()
+
+        result = service.process(session, job.id, tenant_id="tenant-a")
+
+        assert result.status == "running"
+        assert ingestion.calls == []

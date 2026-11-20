@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import importlib
+import io
+from dataclasses import replace
 
 import pytest
 
@@ -224,7 +226,11 @@ def test_versioned_auth_aliases_are_registered(dashboard_api):
 def test_dashboard_overview_returns_persisted_metrics_for_current_tenant_only(dashboard_api, monkeypatch):
     dashboard = dashboard_api
     client = dashboard.app.test_client()
-    monkeypatch.setattr(dashboard.runtime_config, "tenant_id", "tenant-a")
+    monkeypatch.setattr(
+        dashboard,
+        "runtime_config",
+        replace(dashboard.runtime_config, tenant_id="tenant-a"),
+    )
 
     assert _create(client, "tenant-a", "overview-tx-a", "overview-key-a").status_code == 200
     assert _create(client, "tenant-b", "overview-tx-b", "overview-key-b").status_code == 200
@@ -340,6 +346,7 @@ def test_import_history_is_paginated_and_tenant_scoped(dashboard_api, monkeypatc
 
 def test_reconciliation_results_collection_is_paginated_filtered_and_tenant_scoped(dashboard_api):
     from datetime import datetime, timezone
+
     from models import ReconciliationMatch
 
     session = dashboard_api.transaction_event_store.Session()
@@ -385,6 +392,7 @@ def test_reconciliation_results_collection_is_paginated_filtered_and_tenant_scop
 
 def test_fraud_assessment_collection_is_tenant_scoped_and_filters_risk_level(dashboard_api):
     from datetime import datetime, timezone
+
     from models import FraudRiskAssessment
 
     session = dashboard_api.transaction_event_store.Session()
@@ -412,3 +420,43 @@ def test_fraud_assessment_collection_is_tenant_scoped_and_filters_risk_level(das
     invalid = client.get("/api/v1/fraud/assessments?status=EXTREME", headers={"X-Tenant-ID": "tenant-a"})
     assert invalid.status_code == 400
     assert invalid.get_json()["error"] == "invalid_status_filter"
+
+
+def test_import_route_accepts_a_streamed_upload_over_api_default_limit(dashboard_api, monkeypatch):
+    from types import SimpleNamespace
+
+    dashboard = dashboard_api
+    captured = {}
+
+    def submit(_session, *, tenant_id, source, filename, content):
+        captured.update(
+            tenant_id=tenant_id,
+            source=source,
+            filename=filename,
+            content=content.read(),
+        )
+        return SimpleNamespace(
+            id="import-streamed",
+            tenant_id=tenant_id,
+            source=source,
+            filename=filename,
+            status="queued",
+            records_received=0,
+            records_valid=0,
+            records_failed=0,
+        )
+
+    monkeypatch.setattr(dashboard, "get_current_user", lambda: SimpleNamespace(tenant_id="tenant-upload"))
+    monkeypatch.setattr("auth_rbac.get_current_user", lambda: SimpleNamespace(tenant_id="tenant-upload"))
+    monkeypatch.setattr(dashboard.batch_import_service, "submit", submit)
+    upload = b"x" * (1024 * 1024 + 1)
+
+    response = dashboard.app.test_client().post(
+        "/api/v1/imports",
+        data={"file": (io.BytesIO(upload), "statement.csv")},
+        content_type="multipart/form-data",
+    )
+
+    assert response.status_code == 202
+    assert captured["tenant_id"] == "tenant-upload"
+    assert captured["content"] == upload

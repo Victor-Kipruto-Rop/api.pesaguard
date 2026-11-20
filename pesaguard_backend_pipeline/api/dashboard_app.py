@@ -36,7 +36,7 @@ from auth_rbac import (
     parse_bearer_token,
     require_auth,
 )
-from batch_ingestion import BatchImportError, BatchImportService
+from batch_ingestion import MAX_IMPORT_BYTES, BatchImportError, BatchImportService
 from data_catalog import CatalogError, load_catalog
 from environment import required_env, runtime_environment
 from event_store import EventStore
@@ -45,7 +45,6 @@ from export_routes import sanitize_csv_cell
 from flask import Flask, Response, g, has_request_context, jsonify, request, send_file
 from health import build_health_payload, sanitize_health_payload
 from ingestion import IngestionService
-from public_status_operations import create_public_status_operations_blueprint
 from logging_utils import (
     bind_observability_context,
     clear_observability_context,
@@ -75,6 +74,7 @@ from public_contact_admin import create_public_contact_admin_blueprint
 from public_contact_webhooks import create_public_contact_webhook_blueprint
 from public_sales_support import create_public_sales_support_blueprint
 from public_status import create_public_status_blueprint
+from public_status_operations import create_public_status_operations_blueprint
 from rate_limiter import ENABLE_REDIS_RATE_LIMITING, RateLimiter
 from runtime_config import RuntimeConfig
 from security_helpers import get_client_ip, is_allowed_source, is_payload_within_limit
@@ -196,7 +196,11 @@ def _cors_origin_allowed(origin: str | None, path: str) -> bool:
 
 
 assert_auth_configuration()
-app.config["MAX_CONTENT_LENGTH"] = runtime_config.api_body_limit
+_IMPORT_MULTIPART_OVERHEAD_BYTES = 64 * 1024
+app.config["MAX_CONTENT_LENGTH"] = max(
+    runtime_config.api_body_limit,
+    MAX_IMPORT_BYTES + _IMPORT_MULTIPART_OVERHEAD_BYTES,
+)
 app.config["PESAGUARD_WEBHOOK_MAX_BODY_BYTES"] = runtime_config.webhook_body_limit
 app.config["JSON_SORT_KEYS"] = False
 
@@ -581,8 +585,10 @@ from pesaguard_backend_pipeline.communications.operations_routes import (
 from pesaguard_backend_pipeline.communications.product_routes import (
     create_product_blueprint,
 )
-from pesaguard_backend_pipeline.communications.textbee_routes import create_textbee_blueprint
 from pesaguard_backend_pipeline.communications.routes import create_webhook_blueprint
+from pesaguard_backend_pipeline.communications.textbee_routes import (
+    create_textbee_blueprint,
+)
 
 app.register_blueprint(
     create_webhook_blueprint(
@@ -1274,7 +1280,17 @@ def enforce_api_security():
         or is_resend_webhook_request
         or is_textbee_webhook_request
     )
-    body_limit = runtime_config.webhook_body_limit if is_webhook_request else runtime_config.api_body_limit
+    is_import_upload = request.method == "POST" and request.path == "/api/v1/imports"
+    body_limit = (
+        runtime_config.webhook_body_limit
+        if is_webhook_request
+        else MAX_IMPORT_BYTES + _IMPORT_MULTIPART_OVERHEAD_BYTES
+        if is_import_upload
+        else runtime_config.api_body_limit
+    )
+    request.max_content_length = body_limit
+    if is_import_upload and request.content_length is None:
+        return jsonify({"error": "content_length_required", "message": "Import uploads must include Content-Length."}), 411
     if not is_payload_within_limit(request, max_body_bytes=body_limit):
         return jsonify({"error": "request_too_large", "message": "Payload exceeds maximum allowed size."}), 413
 
@@ -2289,7 +2305,6 @@ def create_import():
     source = request.form.get("source", "bank").strip().lower()
     if uploaded is None or not uploaded.filename:
         return jsonify({"error": "file_required", "message": "Multipart field 'file' is required."}), 400
-    content = uploaded.read()
     session = _open_session()
     try:
         job = batch_import_service.submit(
@@ -2297,7 +2312,7 @@ def create_import():
             tenant_id=tenant_id,
             source=source,
             filename=uploaded.filename,
-            content=content,
+            content=uploaded.stream,
         )
         return jsonify({
             "import_id": job.id,

@@ -1,14 +1,18 @@
 import uuid
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
 from types import SimpleNamespace
 
 import app_4_advanced_features as advanced_features
 import pytest
 from app_4_advanced_features import SessionLocal, _totp_code, app
-from auth_rbac import AuthRBAC, RefreshTokenRecord, User, require_auth
+from auth_rbac import AuthRBAC, RefreshTokenRecord, RefreshTokenRotationInProgress, User, require_auth
 from communications.models import CommunicationOtpChallenge
 from flask import g
 from models import (
+    OnboardingEvidenceDocument,
+    Organization,
+    OrganizationMembership,
     PasswordCredential,
     PasswordHistory,
     PasswordResetState,
@@ -16,6 +20,8 @@ from models import (
     UserIdentity,
     UserSession,
 )
+
+TEST_PASSWORD = "Tamarind-Cobalt-451!Quartz"
 
 
 @pytest.fixture
@@ -60,6 +66,7 @@ def _clean_user_email(email: str, tenant_id: str = "test-tenant"):
 
 def test_webauthn_production_requires_explicit_https_origin(monkeypatch):
     monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "production")
+    monkeypatch.setenv("PESAGUARD_ENV", "production")
     monkeypatch.delenv("PESAGUARD_WEBAUTHN_ORIGIN", raising=False)
 
     with app.test_request_context(base_url="https://untrusted.example"):
@@ -128,6 +135,7 @@ def test_refresh_without_a_token_is_classified_as_an_expired_session(client):
 
 def test_webauthn_uses_configured_origin_and_rp_id(monkeypatch):
     monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "production")
+    monkeypatch.setenv("PESAGUARD_ENV", "production")
     monkeypatch.setenv("PESAGUARD_WEBAUTHN_ORIGIN", "https://developers.example.com")
     monkeypatch.setenv("PESAGUARD_WEBAUTHN_RP_ID", "example.com")
     monkeypatch.setenv("PESAGUARD_WEBAUTHN_RP_NAME", "PesaGuard Portal")
@@ -142,6 +150,7 @@ def test_webauthn_uses_configured_origin_and_rp_id(monkeypatch):
 
 def test_webauthn_rejects_http_origin_in_production(monkeypatch):
     monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "production")
+    monkeypatch.setenv("PESAGUARD_ENV", "production")
     monkeypatch.setenv("PESAGUARD_WEBAUTHN_ORIGIN", "http://developers.example.com")
     monkeypatch.setenv("PESAGUARD_WEBAUTHN_RP_ID", "example.com")
 
@@ -179,7 +188,6 @@ def test_uncompleted_user_is_limited_to_onboarding_endpoints():
         allowed_response, allowed_status = protected_resource()
     assert allowed_status == 200
     assert allowed_response == {"ok": True}
-
     with app.test_request_context(
         "/api/v1/auth/mfa/enroll",
         headers={"Authorization": "Bearer test"},
@@ -188,6 +196,338 @@ def test_uncompleted_user_is_limited_to_onboarding_endpoints():
         allowed_response, allowed_status = protected_resource()
     assert allowed_status == 200
     assert allowed_response == {"ok": True}
+
+
+def test_unverified_user_is_limited_to_verification_endpoints():
+    @require_auth()
+    def protected_resource():
+        return {"ok": True}, 200
+
+    principal = User(
+        "unverified-user",
+        "unverified-user",
+        "test-tenant",
+        ["operator"],
+        [],
+        email_verified=False,
+        onboarding_completed=False,
+    )
+    with app.test_request_context("/api/v1/dashboard", headers={"Authorization": "Bearer test"}):
+        g.user = principal
+        denied_response, denied_status = protected_resource()
+    assert denied_status == 403
+    assert denied_response.get_json()["code"] == "EMAIL_VERIFICATION_REQUIRED"
+
+
+def test_onboarding_progress_resumes_and_completion_is_idempotent(client, monkeypatch):
+    completion_emails = []
+    monkeypatch.setattr(
+        advanced_features,
+        "send_onboarding_completed_email",
+        lambda **kwargs: completion_emails.append(kwargs)
+        or SimpleNamespace(ok=True, message_id="completion-message", error_code=None),
+    )
+    email = f"onboarding-{uuid.uuid4().hex}@example.com"
+    tenant_id = f"onboarding-{uuid.uuid4().hex[:8]}"
+    username = f"onboarding-{uuid.uuid4().hex[:12]}"
+    registration = client.post(
+        "/auth/register",
+        json={
+            "username": username,
+            "email": email,
+            "password": TEST_PASSWORD,
+            "tenant_id": tenant_id,
+            "first_name": "Onboarding",
+            "last_name": "Tester",
+            "display_name": "Onboarding Tester",
+            "phone": "+254700000001",
+        },
+    )
+    assert registration.status_code == 201, registration.get_data(as_text=True)
+    verified = client.post(
+        "/auth/verify-email",
+        json={
+            "email": email,
+            "token": registration.get_json()["verification_token"],
+            "tenant_id": tenant_id,
+        },
+    )
+    assert verified.status_code == 200
+    login = client.post(
+        "/auth/login",
+        json={"username": email, "password": TEST_PASSWORD, "tenant_id": tenant_id},
+    )
+    assert login.status_code == 200
+    headers = {"Authorization": f"Bearer {login.get_json()['access_token']}"}
+
+    initial = client.get("/auth/onboarding", headers=headers)
+    assert initial.status_code == 200
+    assert initial.headers["Cache-Control"] == "no-store"
+    assert initial.get_json()["current_step"] == "organization"
+
+    invalid_document = client.post(
+        "/auth/onboarding/verification-documents",
+        headers=headers,
+        data={
+            "document_type": "certificate_of_incorporation",
+            "file": (BytesIO(b"not a PDF"), "certificate.pdf", "application/pdf"),
+        },
+    )
+    assert invalid_document.status_code == 400
+    assert invalid_document.get_json()["error"]["details"]["field"] == "file"
+    uploaded_document = client.post(
+        "/auth/onboarding/verification-documents",
+        headers=headers,
+        data={
+            "document_type": "certificate_of_incorporation",
+            "file": (
+                BytesIO(b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF"),
+                "certificate.pdf",
+                "application/pdf",
+            ),
+        },
+    )
+    assert uploaded_document.status_code == 201, uploaded_document.get_data(as_text=True)
+    evidence = client.get("/auth/onboarding/verification-documents", headers=headers).get_json()["documents"]
+    assert len(evidence) == 1
+    assert evidence[0]["storage_status"] == "stored"
+
+    invalid = client.post(
+        "/auth/onboarding/progress",
+        headers=headers,
+        json={
+            "current_step": "organization",
+            "data": {"organization_name": "Retained Name", "business_website": "javascript:alert(1)"},
+        },
+    )
+    assert invalid.status_code == 400
+    assert invalid.get_json()["error"]["details"]["field"] == "business_website"
+    unchanged = client.get("/auth/onboarding", headers=headers).get_json()
+    assert unchanged["data"]["organization_name"] == ""
+
+    saved_data = {
+        "organization_name": "Retained Name",
+        "organization_type": "SACCO",
+        "registration_number": "BR-10422",
+        "tax_identifier": "A123456789B",
+        "business_email": email,
+        "contact_phone": "+254700000001",
+        "business_website": "https://example.co.ke",
+        "workspace_name": "Retained Name",
+        "workspace_slug": f"workspace-{uuid.uuid4().hex[:8]}",
+        "terms_accepted": True,
+    }
+    saved = client.post(
+        "/auth/onboarding/progress",
+        headers=headers,
+        json={"current_step": "organization", "data": saved_data},
+    )
+    assert saved.status_code == 200, saved.get_data(as_text=True)
+    review_saved = client.post(
+        "/auth/onboarding/progress",
+        headers=headers,
+        json={"current_step": "review", "data": {"terms_accepted": True}},
+    )
+    assert review_saved.status_code == 200
+    resumed = client.get("/auth/onboarding", headers=headers).get_json()
+    assert resumed["current_step"] == "review"
+    assert resumed["data"]["organization_name"] == "Retained Name"
+    assert resumed["data"]["registration_number"] == "BR-10422"
+
+    user_id = login.get_json()["user"]["id"]
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(id=user_id, tenant_id=tenant_id).one()
+        attributes = dict(account.attributes or {})
+        attributes["organization_verification"] = {"status": "verified"}
+        account.attributes = attributes
+        session.commit()
+
+    completion_headers = {**headers, "Idempotency-Key": str(uuid.uuid4())}
+    first = client.post("/auth/onboarding/complete", headers=completion_headers, json={})
+    second = client.post("/auth/onboarding/complete", headers=completion_headers, json={})
+    assert first.status_code == 200, first.get_data(as_text=True)
+    assert second.status_code == 200
+    assert first.get_json()["organization_id"] == second.get_json()["organization_id"]
+    assert len(completion_emails) == 1
+    with SessionLocal() as session:
+        organizations = session.query(Organization).filter_by(
+            tenant_id=tenant_id, owner_user_id=user_id,
+        ).all()
+        memberships = session.query(OrganizationMembership).filter_by(
+            tenant_id=tenant_id, user_id=user_id,
+        ).all()
+        account = session.query(UserAccount).filter_by(id=user_id, tenant_id=tenant_id).one()
+        assert len(organizations) == 1
+        assert len(memberships) == 1
+        assert account.attributes["onboarding_completed"] is True
+        assert account.attributes["onboarding_current_step"] == "complete"
+    final = client.get("/auth/onboarding", headers=headers).get_json()
+    assert final["onboarding_required"] is False
+    assert final["current_step"] == "complete"
+    with SessionLocal() as session:
+        session.query(OnboardingEvidenceDocument).filter_by(user_id=user_id, tenant_id=tenant_id).delete()
+        session.query(OrganizationMembership).filter_by(user_id=user_id, tenant_id=tenant_id).delete()
+        session.query(Organization).filter_by(owner_user_id=user_id, tenant_id=tenant_id).delete()
+        session.query(UserSession).filter_by(user_id=user_id, tenant_id=tenant_id).delete()
+        session.query(UserIdentity).filter_by(email=email, tenant_id=tenant_id).delete()
+        session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).delete()
+        session.commit()
+
+
+def test_verification_review_submission_and_decision_are_idempotent(client, monkeypatch):
+    email = f"verification-review-{uuid.uuid4().hex}@example.com"
+    tenant_id = f"review-{uuid.uuid4().hex[:8]}"
+    username = f"review-{uuid.uuid4().hex[:12]}"
+    registration = client.post(
+        "/auth/register",
+        json={
+            "username": username,
+            "email": email,
+            "password": TEST_PASSWORD,
+            "tenant_id": tenant_id,
+            "first_name": "Review",
+            "last_name": "Tester",
+            "display_name": "Review Tester",
+            "phone": "+254700000002",
+        },
+    )
+    assert registration.status_code == 201, registration.get_data(as_text=True)
+    verified = client.post(
+        "/auth/verify-email",
+        json={
+            "email": email,
+            "token": registration.get_json()["verification_token"],
+            "tenant_id": tenant_id,
+        },
+    )
+    assert verified.status_code == 200
+    login = client.post(
+        "/auth/login",
+        json={"username": email, "password": TEST_PASSWORD, "tenant_id": tenant_id},
+    )
+    assert login.status_code == 200
+    user_id = login.get_json()["user"]["id"]
+    auth_headers = {"Authorization": f"Bearer {login.get_json()['access_token']}"}
+
+    progress = client.post(
+        "/auth/onboarding/progress",
+        headers=auth_headers,
+        json={
+            "current_step": "verification",
+            "data": {
+                "organization_name": "Review Test Organization",
+                "registration_number": "BR-10422",
+            },
+        },
+    )
+    assert progress.status_code == 200
+
+    evidence_content = b"%PDF-1.4\n%%EOF"
+    evidence_digest = advanced_features.hashlib.sha256(evidence_content).hexdigest()
+    with SessionLocal() as session:
+        for document_type in (
+            "certificate_of_incorporation",
+            "memorandum_articles",
+            "beneficial_ownership_disclosure",
+        ):
+            session.add(OnboardingEvidenceDocument(
+                id=f"review_doc_{uuid.uuid4().hex[:12]}",
+                tenant_id=tenant_id,
+                user_id=user_id,
+                document_type=document_type,
+                file_name=f"{document_type}.pdf",
+                content_type="application/pdf",
+                size_bytes=len(evidence_content),
+                content_sha256=evidence_digest,
+                encrypted_content=advanced_features.encrypt_value(
+                    advanced_features.base64.b64encode(evidence_content).decode("ascii"),
+                ),
+                storage_status="stored",
+            ))
+        session.commit()
+
+    first_submission = client.post("/auth/onboarding/verification/submit", headers=auth_headers)
+    retry_submission = client.post("/auth/onboarding/verification/submit", headers=auth_headers)
+    assert first_submission.status_code == 200
+    assert retry_submission.status_code == 200
+    job_id = first_submission.get_json()["job_id"]
+    assert first_submission.get_json()["status"] == "review_required"
+    assert retry_submission.get_json()["job_id"] == job_id
+
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(id=user_id, tenant_id=tenant_id).one()
+        attributes = dict(account.attributes or {})
+        attributes["onboarding_completed"] = True
+        account.attributes = attributes
+        session.commit()
+    reviewer_login = client.post(
+        "/auth/login",
+        json={"username": email, "password": TEST_PASSWORD, "tenant_id": tenant_id},
+    )
+    assert reviewer_login.status_code == 200
+    assert reviewer_login.get_json()["user"]["tenant_id"] == tenant_id
+    reviewer_headers = {
+        "Authorization": f"Bearer {reviewer_login.get_json()['access_token']}",
+    }
+    monkeypatch.setattr(
+        advanced_features.AuthRBAC,
+        "check_permission",
+        staticmethod(lambda *_args: True),
+    )
+
+    queue = client.get("/auth/review/onboarding-verification", headers=reviewer_headers)
+    assert queue.status_code == 200
+    assert [item["job_id"] for item in queue.get_json()["items"]] == [job_id]
+    detail = client.get(
+        f"/auth/review/onboarding-verification/{job_id}",
+        headers=reviewer_headers,
+    )
+    assert detail.status_code == 200
+    assert detail.get_json()["integrity_status"] == "passed"
+    assert len(detail.get_json()["documents"]) == 3
+
+    decision_headers = {
+        **reviewer_headers,
+        "Idempotency-Key": "review-decision-1",
+    }
+    decision_body = {"decision": "approve", "reason": "Evidence matches the submitted profile."}
+    decision = client.post(
+        f"/auth/review/onboarding-verification/{job_id}",
+        headers=decision_headers,
+        json=decision_body,
+    )
+    assert decision.status_code == 200, decision.get_data(as_text=True)
+    assert decision.get_json()["status"] == "verified", decision.get_data(as_text=True)
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(id=user_id, tenant_id=tenant_id).one()
+        assert account.attributes["organization_verification"]["status"] == "verified", (
+            account.attributes["organization_verification"]
+        )
+        assert account.attributes["organization_verification"]["review_decision"]["idempotency_key"] == "review-decision-1"
+    retry = client.post(
+        f"/auth/review/onboarding-verification/{job_id}",
+        headers=decision_headers,
+        json=decision_body,
+    )
+    reused_key = client.post(
+        f"/auth/review/onboarding-verification/{job_id}",
+        headers=decision_headers,
+        json={"decision": "reject", "reason": "Different decision."},
+    )
+    assert decision.status_code == 200
+    assert retry.status_code == 200
+    assert retry.get_json()["review_id"] == decision.get_json()["review_id"]
+    assert reused_key.status_code == 409
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(id=user_id, tenant_id=tenant_id).one()
+        assert account.attributes["organization_verification"]["status"] == "verified"
+        session.query(OnboardingEvidenceDocument).filter_by(
+            user_id=user_id, tenant_id=tenant_id,
+        ).delete()
+        session.query(UserSession).filter_by(user_id=user_id, tenant_id=tenant_id).delete()
+        session.query(UserIdentity).filter_by(email=email, tenant_id=tenant_id).delete()
+        session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).delete()
+        session.commit()
 
 
 def test_register_verify_and_login(client):
@@ -199,7 +539,7 @@ def test_register_verify_and_login(client):
         json={
             "username": "newuser",
             "email": email,
-            "password": "StrongPass123!",
+            "password": TEST_PASSWORD,
             "tenant_id": tenant_id,
             "first_name": "New",
             "last_name": "User",
@@ -212,7 +552,7 @@ def test_register_verify_and_login(client):
     assert payload["status"] == "NEW_REGISTRATION"
     assert payload["verificationSessionId"]
     assert payload["user"]["username"] == "newuser"
-    assert payload["nextStep"] == "/verify-email"
+    assert payload["redirectTo"] == "/verify-email"
     assert payload["deliveryStatus"] == "SENT"
     assert "verification_token" in payload
     with SessionLocal() as session:
@@ -257,7 +597,7 @@ def test_unverified_login_requires_step_up_and_valid_email_code(client):
         json={
             "username": email,
             "email": email,
-            "password": "StrongPass123!",
+            "password": TEST_PASSWORD,
             "tenant_id": tenant_id,
         },
     )
@@ -271,7 +611,7 @@ def test_unverified_login_requires_step_up_and_valid_email_code(client):
 
     login = client.post(
         "/auth/login",
-        json={"username": email, "password": "StrongPass123!", "tenant_id": tenant_id},
+        json={"username": email, "password": TEST_PASSWORD, "tenant_id": tenant_id},
     )
     assert login.status_code == 403
     login_payload = login.get_json()
@@ -340,7 +680,7 @@ def test_registration_delivery_failure_is_reported_and_can_be_retried_immediatel
         json={
             "username": "resend-retry",
             "email": email,
-            "password": "StrongPass123!",
+            "password": TEST_PASSWORD,
             "tenant_id": tenant_id,
         },
     )
@@ -396,7 +736,7 @@ def test_verification_sends_welcome_once_and_login_alert_failure_does_not_block(
         json={
             "username": username,
             "email": email,
-            "password": "StrongPass123!",
+            "password": TEST_PASSWORD,
             "tenant_id": tenant_id,
             "first_name": "Alex",
             "last_name": "Example",
@@ -425,7 +765,7 @@ def test_verification_sends_welcome_once_and_login_alert_failure_does_not_block(
             "X-Forwarded-For": "203.0.113.17",
             "CF-IPCountry": "KE",
         },
-        json={"username": username, "password": "StrongPass123!", "tenant_id": tenant_id},
+        json={"username": username, "password": TEST_PASSWORD, "tenant_id": tenant_id},
     )
     assert login.status_code == 200
     assert len(login_alert_calls) == 1
@@ -462,7 +802,7 @@ def test_email_verification_lockout_sends_one_security_alert(client, monkeypatch
         json={
             "username": username,
             "email": email,
-            "password": "StrongPass123!",
+            "password": TEST_PASSWORD,
             "tenant_id": tenant_id,
         },
     )
@@ -506,7 +846,7 @@ def test_session_expiry_step_up_issues_and_verifies_a_fresh_otp(client, monkeypa
         json={
             "username": username,
             "email": email,
-            "password": "StrongPass123!",
+            "password": TEST_PASSWORD,
             "tenant_id": tenant_id,
             "first_name": "Stepup",
             "last_name": "User",
@@ -517,7 +857,7 @@ def test_session_expiry_step_up_issues_and_verifies_a_fresh_otp(client, monkeypa
     assert registration.status_code == 201
     unverified_login = client.post(
         "/auth/login",
-        json={"username": username, "password": "StrongPass123!", "tenant_id": tenant_id},
+        json={"username": username, "password": TEST_PASSWORD, "tenant_id": tenant_id},
     )
     assert unverified_login.status_code == 403
     assert unverified_login.get_json()["error"] == "email_verification_required"
@@ -574,7 +914,7 @@ def test_session_expiry_step_up_issues_and_verifies_a_fresh_otp(client, monkeypa
 
     login_response = client.post(
         "/auth/login",
-        json={"username": email, "password": "StrongPass123!", "tenant_id": tenant_id, "device_id": "device-verify"},
+        json={"username": email, "password": TEST_PASSWORD, "tenant_id": tenant_id, "device_id": "device-verify"},
     )
     assert login_response.status_code == 200, login_response.get_data(as_text=True)
     body = login_response.get_json()
@@ -603,7 +943,7 @@ def test_session_step_up_attempt_limit_sends_security_alert(client, monkeypatch)
         json={
             "username": username,
             "email": email,
-            "password": "StrongPass123!",
+            "password": TEST_PASSWORD,
             "tenant_id": tenant_id,
         },
     )
@@ -686,7 +1026,7 @@ def test_refresh_rotation_and_reuse_revoke_the_entire_family(client):
     tenant_id = "refresh-tenant"
     registration = client.post(
         "/auth/register",
-        json={"username": "refresh-user", "email": email, "password": "StrongPass123!", "tenant_id": tenant_id},
+        json={"username": "refresh-user", "email": email, "password": TEST_PASSWORD, "tenant_id": tenant_id},
     )
     assert registration.status_code == 201
     assert client.post(
@@ -697,7 +1037,7 @@ def test_refresh_rotation_and_reuse_revoke_the_entire_family(client):
         "/auth/login",
         json={
             "username": email,
-            "password": "StrongPass123!",
+            "password": TEST_PASSWORD,
             "tenant_id": tenant_id,
             "device_id": "refresh-device",
         },
@@ -711,7 +1051,31 @@ def test_refresh_rotation_and_reuse_revoke_the_entire_family(client):
     assert AuthRBAC.verify_refresh_token(original) is None
     assert AuthRBAC.verify_refresh_token(replacement) is not None
 
-    assert AuthRBAC.rotate_refresh_token(original, device_id="refresh-device") is None
+    with SessionLocal() as session:
+        original_record = session.query(RefreshTokenRecord).filter_by(
+            token_hash=AuthRBAC._hash_refresh_token(original),
+        ).one()
+        refresh_context = {
+            "user_agent": original_record.user_agent,
+            "ip_address": original_record.ip_address,
+        }
+
+    with pytest.raises(RefreshTokenRotationInProgress):
+        AuthRBAC.rotate_refresh_token(original, device_id="refresh-device", **refresh_context)
+    assert AuthRBAC.verify_refresh_token(replacement) is not None
+
+    with SessionLocal() as session:
+        record = session.query(RefreshTokenRecord).filter_by(
+            token_hash=AuthRBAC._hash_refresh_token(original),
+        ).one()
+        record.used_at = datetime.now(UTC) - timedelta(seconds=30)
+        session.commit()
+
+    assert AuthRBAC.rotate_refresh_token(
+        original,
+        device_id="refresh-device",
+        **refresh_context,
+    ) is None
     assert AuthRBAC.verify_refresh_token(replacement) is None
 
     with SessionLocal() as session:
@@ -817,6 +1181,7 @@ def test_expired_password_and_reset_revoke_existing_session(client):
 
 def test_totp_recovery_email_and_reset_workflow(client, monkeypatch):
     monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "development")
+    monkeypatch.setenv("PESAGUARD_ENV", "development")
     email = f"mfauser-{uuid.uuid4().hex}@example.com"
     tenant_id = "test-tenant"
     _clean_user_email(email, tenant_id)

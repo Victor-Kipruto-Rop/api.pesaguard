@@ -5,6 +5,7 @@ from __future__ import annotations
 from flask import Response
 
 import app as webhook_app
+from logging_utils import clear_observability_context, get_observability_context
 
 
 def test_security_headers_are_added_to_api_responses(monkeypatch):
@@ -37,6 +38,38 @@ def test_auth_responses_are_not_cacheable(monkeypatch):
 
     assert response.headers["Cache-Control"] == "no-store"
     assert response.headers["Pragma"] == "no-cache"
+
+
+def test_authenticated_api_responses_are_not_cacheable(monkeypatch):
+    monkeypatch.setattr(webhook_app, "get_correlation_id", lambda: "corr-test")
+    monkeypatch.setattr(webhook_app, "get_observability_context", lambda: {})
+    monkeypatch.setattr(webhook_app, "record_http_request", lambda *args, **kwargs: None)
+
+    with webhook_app.app.test_request_context(
+        "/transactions",
+        method="GET",
+        headers={"Authorization": "Bearer session-token"},
+    ):
+        response = webhook_app.add_correlation_id_header(Response("{}", mimetype="application/json"))
+
+    assert response.headers["Cache-Control"] == "no-store"
+    assert response.headers["Pragma"] == "no-cache"
+
+
+def test_request_context_ids_are_validated_before_logging_or_echoing():
+    with webhook_app.app.test_request_context(
+        "/health",
+        headers={
+            "X-Request-ID": "invalid request id",
+            "X-Correlation-ID": "corr:trusted-17",
+        },
+    ):
+        webhook_app.setup_request_context()
+        context = get_observability_context()
+        assert context["request_id"] != "invalid request id"
+        assert context["request_id"]
+        assert context["correlation_id"] == "corr:trusted-17"
+        clear_observability_context()
 
 
 def test_alertmanager_receiver_fails_closed_without_secret_in_production(monkeypatch):

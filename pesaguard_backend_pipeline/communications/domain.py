@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from environment import runtime_environment
+from sqlalchemy import update
 from sqlalchemy.orm import Session
 
 from .core.enums import CommunicationChannel
@@ -178,7 +179,7 @@ def issue_otp(
         CommunicationOtpChallenge.recipient == recipient,
         CommunicationOtpChallenge.purpose == purpose,
         CommunicationOtpChallenge.consumed_at.is_(None),
-    ).update({CommunicationOtpChallenge.consumed_at: now}, synchronize_session=False)
+    ).update({CommunicationOtpChallenge.consumed_at: now}, synchronize_session="fetch")
     challenge_id = f"otp_{uuid.uuid4().hex}"
     challenge = CommunicationOtpChallenge(
         id=challenge_id,
@@ -200,32 +201,50 @@ def issue_otp(
 
 def verify_otp(session: Session, challenge: CommunicationOtpChallenge, code: str, *, now: datetime | None = None) -> bool:
     now = now or utc_now()
-    expires_at = challenge.expires_at
-    if expires_at.tzinfo is None:
-        expires_at = expires_at.replace(tzinfo=timezone.utc)
-    if challenge.consumed_at or expires_at <= now or challenge.attempts >= challenge.max_attempts:
-        try:
-            from metrics import record_security_event
-            record_security_event()
-        except Exception:
-            pass
-        return False
-    challenge.attempts += 1
-    user_id = str((challenge.context_json or {}).get("user_id") or challenge.recipient)
-    valid = hmac.compare_digest(
-        challenge.code_hash,
-        _hash_otp(code, purpose=challenge.purpose, user_id=user_id, salt=challenge.id),
-    )
-    if not valid:
-        if challenge.attempts >= challenge.max_attempts:
-            challenge.code_hash = ""
-            challenge.consumed_at = now
-        try:
-            from metrics import record_security_event
-            record_security_event()
-        except Exception:
-            pass
-    if valid:
-        challenge.consumed_at = now
-    session.flush()
-    return valid
+    for _ in range(challenge.max_attempts + 1):
+        session.refresh(challenge)
+        expires_at = challenge.expires_at
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        if challenge.consumed_at or expires_at <= now or challenge.attempts >= challenge.max_attempts:
+            return False
+
+        attempts = challenge.attempts
+        next_attempts = attempts + 1
+        user_id = str((challenge.context_json or {}).get("user_id") or challenge.recipient)
+        valid = hmac.compare_digest(
+            challenge.code_hash,
+            _hash_otp(code, purpose=challenge.purpose, user_id=user_id, salt=challenge.id),
+        )
+        values = {CommunicationOtpChallenge.attempts: next_attempts}
+        conditions = [
+            CommunicationOtpChallenge.id == challenge.id,
+            CommunicationOtpChallenge.attempts == attempts,
+            CommunicationOtpChallenge.consumed_at.is_(None),
+            CommunicationOtpChallenge.expires_at > now,
+        ]
+        if valid:
+            values[CommunicationOtpChallenge.consumed_at] = now
+        elif next_attempts >= challenge.max_attempts:
+            values[CommunicationOtpChallenge.code_hash] = ""
+            values[CommunicationOtpChallenge.consumed_at] = now
+            conditions.append(CommunicationOtpChallenge.code_hash == challenge.code_hash)
+
+        result = session.execute(
+            update(CommunicationOtpChallenge)
+            .where(*conditions)
+            .values(values)
+            .execution_options(synchronize_session=False)
+        )
+        if result.rowcount == 1:
+            session.refresh(challenge)
+            if not valid:
+                try:
+                    from metrics import record_security_event
+                    record_security_event()
+                except Exception:
+                    pass
+            return valid
+
+    session.refresh(challenge)
+    return False

@@ -269,6 +269,10 @@ class GoogleSheetsConnector(BaseConnector):
                 if raw_time:
                     try:
                         record_dt = datetime.fromisoformat(raw_time.replace("Z", "+00:00"))
+                        if record_dt.tzinfo is None:
+                            record_dt = record_dt.replace(tzinfo=timezone.utc)
+                        else:
+                            record_dt = record_dt.astimezone(timezone.utc)
                     except ValueError:
                         pass
 
@@ -368,11 +372,11 @@ class RestConnector(BaseConnector):
                     "status": str(item.get(self.mapping["status"], "pending")),
                 })
 
-            logger.info("Fetched %d internal records via REST connector from %s", len(records), self.endpoint)
+            logger.info("Fetched %d internal records via REST connector", len(records))
             return records
 
         except requests.RequestException as exc:
-            logger.error("REST connector HTTP request failed for %s: %s", self.endpoint, exc)
+            logger.error("REST connector HTTP request failed: error_type=%s", type(exc).__name__)
             return []
         except Exception as exc:
             logger.exception("Unexpected error processing REST connector response: %s", exc)

@@ -5,7 +5,9 @@ from __future__ import annotations
 import hmac
 import logging
 import os
+import re
 import time
+import uuid
 from typing import Any, Dict, Optional
 
 import redis
@@ -45,7 +47,10 @@ logger = logging.getLogger("pesaguard.webhook")
 app = Flask(__name__)
 init_opentelemetry(app=app)
 init_sentry(service="webhook", provider="mpesa")
-app.config["MAX_CONTENT_LENGTH"] = int(os.getenv("PESAGUARD_WEBHOOK_MAX_BODY_BYTES", "1048576"))
+app.config["MAX_CONTENT_LENGTH"] = max(
+    int(os.getenv("PESAGUARD_WEBHOOK_MAX_BODY_BYTES", "1048576")),
+    6 * 1024 * 1024,
+)
 
 event_store = EventStore()
 ingestion_service = IngestionService(event_store)
@@ -213,8 +218,12 @@ def handle_internal_error(error):
 def setup_request_context():
     """Set up a fresh per-request context including correlation ID for tracing."""
     clear_observability_context()
-    request_id = request.headers.get("X-Request-ID") or str(__import__("uuid").uuid4())
-    correlation_id = request.headers.get("X-Correlation-ID") or request_id
+    def valid_context_id(value: str) -> str:
+        normalized = value.strip()
+        return normalized if len(normalized) <= 128 and re.fullmatch(r"[A-Za-z0-9._:-]+", normalized) else ""
+
+    request_id = valid_context_id(request.headers.get("X-Request-ID", "")) or str(uuid.uuid4())
+    correlation_id = valid_context_id(request.headers.get("X-Correlation-ID", "")) or request_id
     incoming_trace = extract_trace_context({"traceparent": request.headers.get("traceparent", "")})
     header_trace_id = request.headers.get("X-Trace-ID", "").strip()
     valid_header_trace = len(header_trace_id) == 32 and all(char in "0123456789abcdef" for char in header_trace_id)
@@ -260,7 +269,16 @@ def add_correlation_id_header(response):
     if request.is_secure or request.headers.get("X-Forwarded-Proto", "").lower() == "https":
         response.headers.setdefault("Strict-Transport-Security", "max-age=15552000")
 
-    if request.path.startswith(("/auth/", "/admin/")):
+    refresh_cookie_name = (
+        os.getenv("PESAGUARD_REFRESH_COOKIE_NAME", "pesaguard_refresh_token").strip()
+        or "pesaguard_refresh_token"
+    )
+    if (
+        request.path == "/auth"
+        or request.path.startswith(("/auth/", "/admin/"))
+        or request.headers.get("Authorization", "").lower().startswith("bearer ")
+        or refresh_cookie_name in request.cookies
+    ):
         response.headers["Cache-Control"] = "no-store"
         response.headers["Pragma"] = "no-cache"
 
@@ -292,12 +310,18 @@ def enforce_webhook_security():
         or request.headers.get("X-PesaGuard-Signature") is not None
     )
 
-    if not is_payload_within_limit(
-        request,
-        max_body_bytes=int(os.getenv("PESAGUARD_WEBHOOK_MAX_BODY_BYTES", "1048576"))
+    is_onboarding_evidence_upload = (
+        request.method == "POST"
+        and request.path.rstrip("/") == "/auth/onboarding/verification-documents"
+    )
+    max_body_bytes = (
+        int(os.getenv("PESAGUARD_WEBHOOK_MAX_BODY_BYTES", "1048576"))
         if is_webhook_request
-        else None,
-    ):
+        else 6 * 1024 * 1024
+        if is_onboarding_evidence_upload
+        else None
+    )
+    if not is_payload_within_limit(request, max_body_bytes=max_body_bytes):
         return jsonify({"ResultCode": 1, "ResultDesc": "Request body too large"}), 413
 
     if is_webhook_request:

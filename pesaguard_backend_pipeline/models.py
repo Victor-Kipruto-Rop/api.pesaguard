@@ -903,6 +903,38 @@ class UserIdentity(Base):
     deleted_at = Column(DateTime(timezone=True), nullable=True)
 
 
+class OnboardingEvidenceDocument(Base):
+    """Encrypted, user-scoped evidence uploaded during organization onboarding."""
+
+    __tablename__ = "onboarding_evidence_documents"
+    __table_args__ = (
+        UniqueConstraint(
+            "tenant_id", "user_id", "document_type",
+            name="uq_onboarding_evidence_user_document_type",
+        ),
+        Index("ix_onboarding_evidence_user_uploaded", "tenant_id", "user_id", "uploaded_at"),
+        CheckConstraint(
+            "document_type IN ('certificate_of_incorporation', 'memorandum_articles', "
+            "'beneficial_ownership_disclosure', 'regulatory_license')",
+            name="ck_onboarding_evidence_document_type",
+        ),
+        CheckConstraint("size_bytes > 0 AND size_bytes <= 5242880", name="ck_onboarding_evidence_size"),
+        CheckConstraint("storage_status IN ('stored', 'failed')", name="ck_onboarding_evidence_storage_status"),
+    )
+
+    id = Column(String(64), primary_key=True)
+    tenant_id = Column(String(128), nullable=False)
+    user_id = Column(String(128), nullable=False)
+    document_type = Column(String(64), nullable=False)
+    file_name = Column(String(255), nullable=False)
+    content_type = Column(String(80), nullable=False)
+    size_bytes = Column(Integer, nullable=False)
+    content_sha256 = Column(String(64), nullable=False)
+    encrypted_content = Column(Text, nullable=False)
+    storage_status = Column(String(16), nullable=False, default="stored", server_default="stored")
+    uploaded_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+
+
 class PasswordCredential(Base):
     """Versioned password credential; authentication state is not identity data."""
 

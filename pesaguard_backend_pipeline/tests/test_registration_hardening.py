@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 import app_4_advanced_features as advanced_features
+import pesaguard_backend_pipeline.rate_limiter as rate_limiter_module
 from test_config import configure_test_database
 
 configure_test_database()
@@ -12,6 +13,8 @@ from app_4_advanced_features import SessionLocal, app
 from models import EmailNotification, PasswordlessChallenge, UserAccount, UserIdentity
 from communications.mailer import MailResult
 from communications.models import CommunicationOtpChallenge
+
+TEST_PASSWORD = "Tamarind-Cobalt-451!Quartz"
 
 
 @pytest.fixture
@@ -34,6 +37,20 @@ def mock_transactional_email_delivery(monkeypatch):
         "send_excess_otp_attempts_email",
     ):
         monkeypatch.setattr(advanced_features, mailer_name, accepted)
+
+
+@pytest.fixture(autouse=True)
+def reset_registration_resend_limiter():
+    limiter = rate_limiter_module._memory_limiter
+    with limiter._lock:
+        limiter.buckets.clear()
+        limiter.distinct_values.clear()
+        limiter.distinct_reservations.clear()
+    yield
+    with limiter._lock:
+        limiter.buckets.clear()
+        limiter.distinct_values.clear()
+        limiter.distinct_reservations.clear()
 
 
 def _clean(email: str, tenant_id: str = "registration-tenant"):
@@ -71,7 +88,7 @@ def test_registration_normalization_pending_resend_and_existing_account_conflict
 
     first = client.post(
         "/auth/register",
-        json={"username": "register-user", "email": "  REGISTER@EXAMPLE.COM ", "password": "StrongPass123!", "tenant_id": tenant_id},
+        json={"username": "register-user", "email": "  REGISTER@EXAMPLE.COM ", "password": TEST_PASSWORD, "tenant_id": tenant_id},
     )
     assert first.status_code == 201, first.get_data(as_text=True)
     token = first.get_json()["verification_token"]
@@ -96,7 +113,7 @@ def test_registration_normalization_pending_resend_and_existing_account_conflict
         account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
         identity = session.query(UserIdentity).filter_by(email=email, tenant_id=tenant_id).one()
         assert account.username == "register-user"
-        assert identity.display_name is None
+        assert identity.display_name == "register-user"
 
     _expire_resend_cooldown(email, tenant_id)
     resumed = client.post(
@@ -141,7 +158,7 @@ def test_registration_normalization_pending_resend_and_existing_account_conflict
 
     duplicate_active = client.post(
         "/auth/register",
-        json={"username": "another-name", "email": email, "password": "StrongPass123!", "tenant_id": tenant_id},
+        json={"username": "another-name", "email": email, "password": TEST_PASSWORD, "tenant_id": tenant_id},
     )
     assert duplicate_active.status_code == 409
     assert duplicate_active.get_json()["error"] == "EMAIL_ALREADY_VERIFIED"
@@ -179,7 +196,7 @@ def test_registration_normalization_pending_resend_and_existing_account_conflict
 
     duplicate_locked = client.post(
         "/auth/register",
-        json={"username": "another-name", "email": email, "password": "StrongPass123!", "tenant_id": tenant_id},
+        json={"username": "another-name", "email": email, "password": TEST_PASSWORD, "tenant_id": tenant_id},
     )
     assert duplicate_locked.status_code == 409
     assert duplicate_locked.get_json()["error"] == "EMAIL_ALREADY_VERIFIED"
@@ -201,7 +218,7 @@ def test_active_unverified_account_can_resend_without_being_marked_verified(clie
         json={
             "username": "active-unverified",
             "email": email,
-            "password": "StrongPass123!",
+            "password": TEST_PASSWORD,
             "tenant_id": tenant_id,
         },
     )
@@ -246,7 +263,7 @@ def test_honeypot_and_resend_single_use_attempt_limit(client, monkeypatch):
 
     bot = client.post(
         "/auth/register",
-        json={"username": "bot", "email": email, "password": "StrongPass123!", "tenant_id": tenant_id, "website": "https://bot.invalid"},
+        json={"username": "bot", "email": email, "password": TEST_PASSWORD, "tenant_id": tenant_id, "website": "https://bot.invalid"},
     )
     assert bot.status_code == 202
     with SessionLocal() as session:
@@ -254,7 +271,7 @@ def test_honeypot_and_resend_single_use_attempt_limit(client, monkeypatch):
 
     created = client.post(
         "/auth/register",
-        json={"username": "resend-user", "email": email, "password": "StrongPass123!", "tenant_id": tenant_id},
+        json={"username": "resend-user", "email": email, "password": TEST_PASSWORD, "tenant_id": tenant_id},
     )
     assert created.status_code == 201
     old_token = created.get_json()["verification_token"]
@@ -265,7 +282,7 @@ def test_honeypot_and_resend_single_use_attempt_limit(client, monkeypatch):
 
     _expire_resend_cooldown(email, tenant_id)
     resent = client.post("/auth/verify-email/resend", json={"email": email, "tenant_id": tenant_id})
-    assert resent.status_code == 202
+    assert resent.status_code == 202, resent.get_data(as_text=True)
     new_token = resent.get_json()["verification_token"]
     assert new_token != old_token
     assert client.post("/auth/verify-email", json={"email": email, "token": old_token, "tenant_id": tenant_id}).status_code == 400
@@ -285,6 +302,7 @@ def test_verification_delivery_failure_is_persisted_and_allows_immediate_resend(
     tenant_id = "registration-tenant"
     _clean(email)
     monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "testing")
+    monkeypatch.setenv("PESAGUARD_ENV", "testing")
     monkeypatch.setattr(advanced_features, "_is_production_environment", lambda: True)
     monkeypatch.setattr(
         advanced_features,
@@ -299,14 +317,14 @@ def test_verification_delivery_failure_is_persisted_and_allows_immediate_resend(
 
     response = client.post(
         "/auth/register",
-        json={"username": "delivery-failure", "email": email, "password": "StrongPass123!", "tenant_id": tenant_id},
+        json={"username": "delivery-failure", "email": email, "password": TEST_PASSWORD, "tenant_id": tenant_id},
     )
     assert response.status_code == 201
     assert response.get_json()["delivery_status"] == "FAILED"
     assert response.get_json()["cooldown_seconds"] == 0
     assert "verification_token" not in response.get_json()
     resend = client.post("/auth/verify-email/resend", json={"email": email, "tenant_id": tenant_id})
-    assert resend.status_code == 202
+    assert resend.status_code == 202, resend.get_data(as_text=True)
     assert resend.get_json()["deliveryStatus"] == "FAILED"
     assert resend.get_json()["cooldownSeconds"] == 0
     assert resend.get_json()["errorReason"] == "EMAIL_DELIVERY_FAILED"

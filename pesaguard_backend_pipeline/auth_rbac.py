@@ -126,6 +126,10 @@ class AuthenticationUnavailable(RuntimeError):
     """Raised when authentication state cannot be verified safely."""
 
 
+class RefreshTokenRotationInProgress(RuntimeError):
+    """Raised for a recently rotated token replayed by a concurrent client request."""
+
+
 def _valid_tenant_id(value: Any) -> bool:
     return isinstance(value, str) and bool(TENANT_ID_PATTERN.fullmatch(value))
 
@@ -327,6 +331,48 @@ class RefreshTokenRecord(_RevocationBase):
     used_at = Column(DateTime(timezone=True), nullable=True)
     revoked_at = Column(DateTime(timezone=True), nullable=True)
     family_revoked = Column(Boolean, nullable=False, default=False)
+
+
+def _refresh_rotation_grace_is_valid(
+    record: RefreshTokenRecord,
+    payload: Dict[str, Any],
+    *,
+    device_id: Optional[str],
+    user_agent: Optional[str],
+    ip_address: Optional[str],
+) -> bool:
+    try:
+        grace_seconds = min(10, max(0, int(os.getenv("PESAGUARD_REFRESH_ROTATION_GRACE_SECONDS", "5"))))
+    except ValueError:
+        grace_seconds = 5
+    used_at = record.used_at
+    if grace_seconds == 0 or used_at is None or record.family_revoked:
+        return False
+    if used_at.tzinfo is None:
+        used_at = used_at.replace(tzinfo=timezone.utc)
+    elapsed = (datetime.now(timezone.utc) - used_at).total_seconds()
+    if elapsed < 0 or elapsed > grace_seconds:
+        return False
+
+    expires_at = payload.get("exp")
+    if not isinstance(expires_at, (int, float)) or expires_at + JWT_LEEWAY_SECONDS < datetime.now(timezone.utc).timestamp():
+        return False
+
+    if record.device_id:
+        if device_id:
+            if not hmac.compare_digest(record.device_id, device_id):
+                return False
+        elif not record.user_agent or not user_agent or not hmac.compare_digest(record.user_agent, user_agent):
+            return False
+    if record.user_agent and (
+        not user_agent or not hmac.compare_digest(record.user_agent, user_agent)
+    ):
+        return False
+    if record.ip_address and (
+        not ip_address or not hmac.compare_digest(record.ip_address, ip_address)
+    ):
+        return False
+    return True
 
 
 _revocation_engine = None
@@ -1206,7 +1252,9 @@ class AuthRBAC:
     ) -> Optional[tuple[User, str]]:
         """Atomically consume a refresh token and issue its replacement.
 
-        Reuse of a consumed or revoked token revokes every token in its family.
+        A short same-device grace period lets concurrent browser tabs retry with
+        the replacement cookie instead of treating a legitimate rotation race as
+        token theft.
         """
         user = cls.verify_refresh_token(token)
         if user is None:
@@ -1224,6 +1272,33 @@ class AuthRBAC:
             except jwt.InvalidTokenError:
                 return None
             if isinstance(family_id, str):
+                jti = payload.get("jti")
+                if isinstance(jti, str):
+                    _ensure_revocation_store_ready()
+                    session = _RevocationSession()
+                    try:
+                        record = session.get(RefreshTokenRecord, jti)
+                        if (
+                            record is not None
+                            and record.token_hash == cls._hash_refresh_token(token)
+                            and record.family_id == family_id
+                            and _refresh_rotation_grace_is_valid(
+                                record,
+                                payload,
+                                device_id=device_id,
+                                user_agent=user_agent,
+                                ip_address=ip_address,
+                            )
+                            and _session_is_active(payload.get("session_id"), record.user_id, record.tenant_id)
+                            and _account_is_active_and_current(
+                                record.user_id,
+                                record.tenant_id,
+                                payload.get("auth_version"),
+                            )
+                        ):
+                            raise RefreshTokenRotationInProgress()
+                    finally:
+                        session.close()
                 cls._revoke_refresh_family(family_id, "refresh token reuse detected")
             return None
 
@@ -1246,8 +1321,31 @@ class AuthRBAC:
         now = datetime.now(timezone.utc)
         try:
             record = session.query(RefreshTokenRecord).filter_by(jti=jti).with_for_update().one_or_none()
-            if record is None or record.used_at is not None or record.revoked_at is not None or record.family_revoked:
+            if record is None:
                 session.rollback()
+                cls._revoke_refresh_family(family_id, "refresh token reuse detected")
+                return None
+            if record.used_at is not None or record.revoked_at is not None or record.family_revoked:
+                grace_is_valid = (
+                    record.token_hash == cls._hash_refresh_token(token)
+                    and record.family_id == family_id
+                    and _refresh_rotation_grace_is_valid(
+                        record,
+                        payload,
+                        device_id=device_id,
+                        user_agent=user_agent,
+                        ip_address=ip_address,
+                    )
+                    and _session_is_active(payload.get("session_id"), record.user_id, record.tenant_id)
+                    and _account_is_active_and_current(
+                        record.user_id,
+                        record.tenant_id,
+                        payload.get("auth_version"),
+                    )
+                )
+                session.rollback()
+                if grace_is_valid:
+                    raise RefreshTokenRotationInProgress()
                 cls._revoke_refresh_family(family_id, "refresh token reuse detected")
                 return None
             if record.device_id and record.device_id != device_id:
