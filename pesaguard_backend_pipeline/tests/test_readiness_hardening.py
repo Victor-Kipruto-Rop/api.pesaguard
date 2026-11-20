@@ -382,21 +382,32 @@ def test_public_contact_cors_preflight_accepts_public_website(dashboard_client, 
     response = client.options(
         "/public/contact",
         headers={
-            "Origin": "https://pesaguard.co.ke",
+            "Origin": "https://www.pesaguard.co.ke",
             "Access-Control-Request-Method": "POST",
             "Access-Control-Request-Headers": "content-type,idempotency-key",
         },
     )
 
     assert response.status_code == 200
-    assert response.headers["Access-Control-Allow-Origin"] == "https://pesaguard.co.ke"
+    assert response.headers["Access-Control-Allow-Origin"] == "https://www.pesaguard.co.ke"
     assert "POST" in response.headers["Access-Control-Allow-Methods"]
     assert "Idempotency-Key" in response.headers["Access-Control-Allow-Headers"]
+
+    for old_origin in ("https://ww.pesaguard.co.ke", "https://untrusted.example"):
+        rejected_origin = client.options(
+            "/public/contact",
+            headers={
+                "Origin": old_origin,
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "content-type,idempotency-key",
+            },
+        )
+        assert rejected_origin.status_code == 403
 
     submitted = client.post(
         "/public/contact",
         json={},
-        headers={"Origin": "https://pesaguard.co.ke"},
+        headers={"Origin": "https://www.pesaguard.co.ke"},
     )
     assert submitted.status_code == 400
     assert submitted.get_json()["error"] == "invalid_idempotency_key"
@@ -414,20 +425,20 @@ def test_public_contact_cors_keeps_public_site_when_explicit_list_omits_it(
     response = client.options(
         "/contact",
         headers={
-            "Origin": "https://pesaguard.co.ke",
+            "Origin": "https://www.pesaguard.co.ke",
             "Access-Control-Request-Method": "POST",
             "Access-Control-Request-Headers": "content-type,idempotency-key",
         },
     )
 
     assert response.status_code == 200
-    assert response.headers["Access-Control-Allow-Origin"] == "https://pesaguard.co.ke"
+    assert response.headers["Access-Control-Allow-Origin"] == "https://www.pesaguard.co.ke"
     assert "Idempotency-Key" in response.headers["Access-Control-Allow-Headers"]
 
     unrelated = client.options(
         "/health",
         headers={
-            "Origin": "https://pesaguard.co.ke",
+            "Origin": "https://www.pesaguard.co.ke",
             "Access-Control-Request-Method": "GET",
         },
     )

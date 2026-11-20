@@ -47,7 +47,7 @@ app = FastAPI(
             "description": "Service metadata, liveness and dependency readiness probes.",
         }
     ],
-    contact={"name": "PesaGuard API Support", "url": "https://pesaguard.co.ke"},
+    contact={"name": "PesaGuard API Support", "url": "https://www.pesaguard.co.ke"},
 )
 
 # Instrument the production ASGI entry point, not only the legacy Flask webhook.

@@ -146,6 +146,7 @@ PUBLIC_API_URL = runtime_config.public_api_url
 DEFAULT_CORS_ALLOWED_ORIGINS = ",".join((
     PUBLIC_API_URL,
     "https://pesaguard.co.ke",
+    "https://www.pesaguard.co.ke",
     "https://app.pesaguard.co.ke",
     "https://docs.pesaguard.co.ke",
     "https://developers.pesaguard.co.ke",
@@ -186,7 +187,7 @@ def _cors_allowed_origins() -> set[str]:
 def _cors_origin_allowed(origin: str | None, path: str) -> bool:
     if origin in _cors_allowed_origins():
         return True
-    if origin == "https://pesaguard.co.ke" and path in {
+    if origin in {"https://pesaguard.co.ke", "https://www.pesaguard.co.ke"} and path in {
         "/contact",
         "/public/contact",
         "/sales/enquiries",

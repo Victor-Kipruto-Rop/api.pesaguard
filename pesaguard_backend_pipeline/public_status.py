@@ -31,7 +31,7 @@ EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 TOKEN_TTL = timedelta(hours=24)
 SITE_PROBES = (
     ("api-performance", "API Performance & Availability", "https://api.pesaguard.co.ke/livez"),
-    ("public-website", "Public Website", "https://pesaguard.co.ke/"),
+    ("public-website", "Public Website", "https://www.pesaguard.co.ke/"),
     ("tenant-dashboard", "Tenant Dashboard", "https://app.pesaguard.co.ke/"),
     ("developer-platform", "Developer Platform", "https://developers.pesaguard.co.ke/"),
     ("documentation", "Documentation", "https://docs.pesaguard.co.ke/"),

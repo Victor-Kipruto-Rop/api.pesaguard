@@ -154,13 +154,13 @@ def test_public_sales_and_support_preflight_allow_only_the_public_site_origin(
         response = client.options(
             path,
             headers={
-                "Origin": "https://pesaguard.co.ke",
+                "Origin": "https://www.pesaguard.co.ke",
                 "Access-Control-Request-Method": "POST",
                 "Access-Control-Request-Headers": "content-type,idempotency-key",
             },
         )
         assert response.status_code == 200
-        assert response.headers["Access-Control-Allow-Origin"] == "https://pesaguard.co.ke"
+        assert response.headers["Access-Control-Allow-Origin"] == "https://www.pesaguard.co.ke"
 
         rejected = client.options(
             path,

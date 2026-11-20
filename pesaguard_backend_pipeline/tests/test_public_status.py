@@ -115,7 +115,7 @@ def test_public_status_probe_urls_use_canonical_domains():
     assert public_status.STATUS_SITE_URL == "https://status.pesaguard.co.ke/"
     probe_urls = {url for _, _, url in public_status.SITE_PROBES}
     assert "https://api.pesaguard.co.ke/livez" in probe_urls
-    assert "https://pesaguard.co.ke/" in probe_urls
+    assert "https://www.pesaguard.co.ke/" in probe_urls
     assert "https://app.pesaguard.co.ke/" in probe_urls
     assert "https://developers.pesaguard.co.ke/" in probe_urls
     assert "https://docs.pesaguard.co.ke/" in probe_urls
@@ -277,7 +277,7 @@ def test_site_probe_timeout_is_reported_as_unknown_not_raised(monkeypatch):
             raise FutureTimeoutError()
 
     monkeypatch.setattr(public_status, "SITE_PROBES", (
-        ("public-website", "Public website", "https://pesaguard.co.ke/"),
+        ("public-website", "Public website", "https://www.pesaguard.co.ke/"),
     ))
     monkeypatch.setattr(public_status, "_site_cache", {"checked_at": 0.0, "services": []})
     monkeypatch.setattr(public_status._site_probe_pool, "submit", lambda *args: TimedOutProbe())
