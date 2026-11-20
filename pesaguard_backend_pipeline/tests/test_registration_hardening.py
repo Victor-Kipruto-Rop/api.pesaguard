@@ -64,7 +64,7 @@ def _expire_resend_cooldown(email: str, tenant_id: str):
         session.commit()
 
 
-def test_registration_normalization_duplicate_generic_response_and_audit(client):
+def test_registration_normalization_pending_resend_and_existing_account_conflict(client):
     email = "register@example.com"
     tenant_id = "registration-tenant"
     _clean(email)
@@ -75,31 +75,167 @@ def test_registration_normalization_duplicate_generic_response_and_audit(client)
     )
     assert first.status_code == 201, first.get_data(as_text=True)
     token = first.get_json()["verification_token"]
+    first_challenge_id = first.get_json()["verificationSessionId"]
 
     duplicate_pending = client.post(
         "/auth/register",
-        json={"username": "register-user", "email": email, "password": "StrongPass123!", "tenant_id": tenant_id},
+        json={
+            "username": "register-user-updated",
+            "email": email,
+            "password": "UpdatedPass123!",
+            "tenant_id": tenant_id,
+            "display_name": "Updated Name",
+        },
     )
-    assert duplicate_pending.status_code == 202
+    assert duplicate_pending.status_code == 200
+    assert duplicate_pending.get_json()["status"] == "UNVERIFIED_ACCOUNT_RESUMED"
+    assert duplicate_pending.get_json()["cooldownSeconds"] > 0
+    assert duplicate_pending.get_json()["verificationSessionId"] == first_challenge_id
+
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
+        identity = session.query(UserIdentity).filter_by(email=email, tenant_id=tenant_id).one()
+        assert account.username == "register-user"
+        assert identity.display_name is None
 
     _expire_resend_cooldown(email, tenant_id)
-    resend = client.post("/auth/verify-email/resend", json={"email": email, "tenant_id": tenant_id})
-    assert resend.status_code == 202
-    assert client.post("/auth/verify-email", json={"email": email, "token": resend.get_json()["verification_token"], "tenant_id": tenant_id}).status_code == 200
+    resumed = client.post(
+        "/auth/register",
+        json={
+            "username": "register-user-updated",
+            "email": email,
+            "password": "UpdatedPass123!",
+            "tenant_id": tenant_id,
+            "display_name": "Updated Name",
+        },
+    )
+    assert resumed.status_code == 200
+    assert resumed.get_json()["status"] == "UNVERIFIED_ACCOUNT_RESUMED"
+    assert resumed.get_json()["verificationSessionId"] != first_challenge_id
+    fresh_token = resumed.get_json()["verification_token"]
+    assert client.post(
+        "/auth/verify-email",
+        json={
+            "email": email,
+            "token": token,
+            "tenant_id": tenant_id,
+            "verification_session_id": first_challenge_id,
+        },
+    ).status_code == 400
+    assert client.post(
+        "/auth/verify-email",
+        json={
+            "email": email,
+            "token": fresh_token,
+            "tenant_id": tenant_id,
+            "verification_session_id": resumed.get_json()["verificationSessionId"],
+        },
+    ).status_code == 200
+
+    with SessionLocal() as session:
+        challenges_before_duplicate = session.query(CommunicationOtpChallenge).filter_by(
+            tenant_id=tenant_id,
+            recipient=email,
+            purpose="email_verification",
+        ).count()
 
     duplicate_active = client.post(
         "/auth/register",
         json={"username": "another-name", "email": email, "password": "StrongPass123!", "tenant_id": tenant_id},
     )
-    assert duplicate_active.status_code == 202
-    assert duplicate_active.get_json() == {"status": "accepted"}
+    assert duplicate_active.status_code == 409
+    assert duplicate_active.get_json()["error"] == "EMAIL_ALREADY_VERIFIED"
+    assert duplicate_active.get_json()["message"] == (
+        "An account with this email already exists. Sign in to continue or reset your password."
+    )
+    existing_login = client.post(
+        "/auth/login",
+        json={
+            "username": "register-user-updated",
+            "password": "UpdatedPass123!",
+            "tenant_id": tenant_id,
+        },
+    )
+    assert existing_login.status_code == 200
 
     with SessionLocal() as session:
         identity = session.query(UserIdentity).filter_by(email=email, tenant_id=tenant_id).one()
+        account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
         assert identity.email == "register@example.com"
+        assert identity.display_name == "Updated Name"
+        assert account.username == "register-user-updated"
+        assert account.status == "active"
+        assert account.attributes["email_verified"] is True
+        assert session.query(CommunicationOtpChallenge).filter_by(
+            tenant_id=tenant_id,
+            recipient=email,
+            purpose="email_verification",
+        ).count() == challenges_before_duplicate
         assert session.query(ActionAuditEntry).filter_by(action="registration.created", resource_id=identity.user_id).count() == 1
         assert session.query(ActionAuditEntry).filter_by(action="registration.duplicate", resource_id=identity.user_id).count() == 1
 
+        account.status = "locked"
+        session.commit()
+
+    duplicate_locked = client.post(
+        "/auth/register",
+        json={"username": "another-name", "email": email, "password": "StrongPass123!", "tenant_id": tenant_id},
+    )
+    assert duplicate_locked.status_code == 409
+    assert duplicate_locked.get_json()["error"] == "EMAIL_ALREADY_VERIFIED"
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
+        assert account.status == "locked"
+        identity = session.query(UserIdentity).filter_by(email=email, tenant_id=tenant_id).one()
+        assert session.query(ActionAuditEntry).filter_by(action="registration.duplicate", resource_id=identity.user_id).count() == 2
+
+    _clean(email)
+
+
+def test_active_unverified_account_can_resend_without_being_marked_verified(client):
+    email = "active-unverified@example.com"
+    tenant_id = "registration-tenant"
+    _clean(email)
+    registered = client.post(
+        "/auth/register",
+        json={
+            "username": "active-unverified",
+            "email": email,
+            "password": "StrongPass123!",
+            "tenant_id": tenant_id,
+        },
+    )
+    assert registered.status_code == 201
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
+        account.status = "active"
+        assert account.attributes["email_verified"] is False
+        session.commit()
+
+    _expire_resend_cooldown(email, tenant_id)
+    resend = client.post("/auth/verify-email/resend", json={"email": email, "tenant_id": tenant_id})
+    assert resend.status_code == 202
+    assert resend.get_json()["delivery_status"] == "SENT"
+    verification_code = resend.get_json()["verification_token"]
+
+    invalid_code = "000000" if verification_code != "000000" else "000001"
+    invalid = client.post(
+        "/auth/verify-email",
+        json={"email": email, "token": invalid_code, "tenant_id": tenant_id},
+    )
+    assert invalid.status_code == 400
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
+        assert account.attributes["email_verified"] is False
+
+    verified = client.post(
+        "/auth/verify-email",
+        json={"email": email, "token": verification_code, "tenant_id": tenant_id},
+    )
+    assert verified.status_code == 200
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
+        assert account.attributes["email_verified"] is True
     _clean(email)
 
 

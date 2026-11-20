@@ -1090,17 +1090,27 @@ def _password_matches(user_record: UserAccount, password: str) -> tuple[bool, bo
         return False, True
 
 
-def _rotate_password_credential(session, account: UserAccount, password: str, reason: str) -> PasswordCredential:
-    """Revoke the active password, preserve its hash in history, and issue Argon2id."""
+def _password_was_used(session, account: UserAccount, password: str) -> bool:
     current = _active_password_credential(session, account.id, account.tenant_id)
     if current is not None and _argon2_verify_password(current.password_hash, password):
-        raise ValueError("password_reuse")
+        return True
     history_rows = session.query(PasswordHistory).filter_by(
         user_id=account.id,
         tenant_id=account.tenant_id,
     ).order_by(PasswordHistory.created_at.desc()).limit(12).all()
-    if any(_argon2_verify_password(row.password_hash, password) for row in history_rows):
-        raise ValueError("password_reuse")
+    return any(_argon2_verify_password(row.password_hash, password) for row in history_rows)
+
+
+def _store_password_credential_hash(
+    session,
+    account: UserAccount,
+    encoded: str,
+    reason: str,
+) -> PasswordCredential:
+    """Activate a pre-hashed Argon2id credential and retain the prior hash in history."""
+    if not encoded.startswith("$argon2id$"):
+        raise ValueError("invalid_password_hash")
+    current = _active_password_credential(session, account.id, account.tenant_id)
 
     now = _now_utc()
     if current is not None:
@@ -1117,7 +1127,6 @@ def _rotate_password_credential(session, account: UserAccount, password: str, re
         current.revoked_at = now
         current.revoked_reason = reason
 
-    encoded = _argon2_hash_password(password)
     credential = PasswordCredential(
         credential_id=f"cred_{uuid.uuid4().hex[:16]}",
         user_id=account.id,
@@ -1139,6 +1148,19 @@ def _rotate_password_credential(session, account: UserAccount, password: str, re
     attrs["password_expires_at"] = credential.expires_at.isoformat()
     account.attributes = attrs
     return credential
+
+
+def _rotate_password_credential(session, account: UserAccount, password: str, reason: str) -> PasswordCredential:
+    """Revoke the active password, preserve its hash in history, and issue Argon2id."""
+    if _password_was_used(session, account, password):
+        raise ValueError("password_reuse")
+
+    return _store_password_credential_hash(
+        session,
+        account,
+        _argon2_hash_password(password),
+        reason,
+    )
 
 
 def _hash_password(password: str, salt_hex: str) -> str:
@@ -1506,7 +1528,13 @@ def _deliver_password_reset_email(
     return delivered or status == "skipped"
 
 
-def _create_email_verification_state(session, account: UserAccount) -> str:
+def _create_email_verification_state(
+    session,
+    account: UserAccount,
+    *,
+    pending_registration: Optional[Dict[str, Any]] = None,
+    next_path: Optional[str] = None,
+) -> str:
     """Issue a hashed 6-digit OTP with a 5-minute expiry and resend cooldown."""
     latest = session.query(CommunicationOtpChallenge).filter_by(
         tenant_id=account.tenant_id,
@@ -1517,6 +1545,12 @@ def _create_email_verification_state(session, account: UserAccount) -> str:
     retry_after_delivery_failure = bool(
         latest_context.get("delivery_failed") or latest_context.get("delivery_status") == "FAILED"
     )
+    challenge_context = {"user_id": account.id, "delivery_status": "PENDING"}
+    if pending_registration is not None:
+        challenge_context["pending_registration"] = pending_registration
+    validated_next_path = _validated_post_otp_path(next_path) if next_path else None
+    if validated_next_path:
+        challenge_context["next_path"] = validated_next_path
     try:
         _, token = issue_otp(
             session,
@@ -1525,10 +1559,22 @@ def _create_email_verification_state(session, account: UserAccount) -> str:
             purpose="email_verification",
             ttl_seconds=300,
             ip_address=request.remote_addr if request else None,
-            context={"user_id": account.id, "delivery_status": "PENDING"},
+            context=challenge_context,
             allow_immediate_retry=retry_after_delivery_failure,
         )
     except OtpRateLimited as exc:
+        if exc.reason == "resend_cooldown" and latest is not None and not latest.consumed_at:
+            expiry = latest.expires_at
+            if expiry.tzinfo is None:
+                expiry = expiry.replace(tzinfo=timezone.utc)
+            if expiry > _now_utc():
+                latest_context = dict(latest.context_json or {})
+                latest_context["user_id"] = account.id
+                if pending_registration is not None:
+                    latest_context["pending_registration"] = pending_registration
+                if validated_next_path:
+                    latest_context["next_path"] = validated_next_path
+                latest.context_json = latest_context
         raise
     session.query(PasswordlessChallenge).filter_by(
         user_id=account.id,
@@ -1568,6 +1614,48 @@ def _registration_audit(session, account: UserAccount, action: str, outcome: str
     ))
 
 
+def _apply_pending_registration_update(
+    session,
+    account: UserAccount,
+    pending_registration: Optional[Dict[str, Any]],
+) -> Dict[str, Optional[str]]:
+    if pending_registration is None:
+        return {}
+    if not isinstance(pending_registration, dict):
+        raise ValueError("invalid_pending_registration")
+
+    username = pending_registration.get("username")
+    encoded_password = pending_registration.get("password_hash")
+    if (
+        not isinstance(username, str)
+        or not username.strip()
+        or not isinstance(encoded_password, str)
+    ):
+        raise ValueError("invalid_pending_registration")
+    username = username.strip()
+    username_owner = session.query(UserAccount).filter(
+        UserAccount.tenant_id == account.tenant_id,
+        UserAccount.username == username,
+        UserAccount.id != account.id,
+    ).first()
+    if username_owner is not None:
+        raise ValueError("username_already_exists")
+
+    _store_password_credential_hash(
+        session,
+        account,
+        encoded_password,
+        "verified registration update",
+    )
+    account.username = username
+    profile: Dict[str, Optional[str]] = {}
+    for key in ("first_name", "last_name", "display_name", "phone"):
+        value = pending_registration.get(key)
+        if isinstance(value, str) and value.strip():
+            profile[key] = value.strip()
+    return profile
+
+
 def _register_local_user(data: Dict[str, Any]) -> Dict[str, Any]:
     username = str(data.get("username") or "").strip()
     email = _normalize_registration_email(data.get("email"))
@@ -1590,61 +1678,122 @@ def _register_local_user(data: Dict[str, Any]) -> Dict[str, Any]:
 
     session = SessionLocal()
     try:
-        existing = session.query(UserAccount).filter(
-            UserAccount.tenant_id == tenant_id,
-            (UserAccount.username == username) | (UserAccount.email == email),
-        ).first()
+        existing = session.query(UserAccount).filter_by(
+            tenant_id=tenant_id,
+            email=email,
+        ).with_for_update().first()
         if existing is not None:
-            if existing.status not in {"pending_verification", "locked"}:
+            existing_attributes = dict(existing.attributes or {})
+            if bool(existing_attributes.get("email_verified", False)):
                 _registration_audit(session, existing, "registration.duplicate", "denied")
                 session.commit()
-                return {"status": "accepted"}
-            try:
-                verification_token = _create_email_verification_state(session, existing)
-            except OtpRateLimited as exc:
-                existing.status = "pending_verification"
+                return {
+                    "error": "EMAIL_ALREADY_VERIFIED",
+                    "message": "An account with this email already exists. Sign in to continue or reset your password.",
+                }
+            if existing.status not in {"pending_verification", "active"}:
+                _registration_audit(session, existing, "registration.duplicate", "denied")
                 session.commit()
                 return {
-                    "status": "verification_resent",
-                    "delivery_status": "FAILED",
-                    "cooldown_seconds": exc.retry_after_seconds,
-                    "error_reason": "COOLDOWN_ACTIVE",
-                    "user": {
-                        "id": existing.id,
-                        "username": existing.username,
-                        "email": existing.email,
-                        "tenant_id": existing.tenant_id,
-                        "roles": existing.roles,
-                        "status": existing.status,
-                    },
+                    "error": "account_unavailable",
+                    "message": "This account cannot be resumed through registration. Sign in or contact support.",
                 }
-            existing.status = "pending_verification"
-            _upsert_user_identity(session, existing, email_verified=False, first_name=first_name, last_name=last_name, display_name=display_name, phone=phone)
-            _registration_audit(session, existing, "registration.verification_resent")
+            username_owner = session.query(UserAccount).filter(
+                UserAccount.tenant_id == tenant_id,
+                UserAccount.username == username,
+                UserAccount.id != existing.id,
+            ).first()
+            if username_owner is not None:
+                session.commit()
+                return {
+                    "error": "username_already_exists",
+                    "message": "That username is already in use. Choose another username.",
+                }
+
+            pending_registration = {
+                "username": username,
+                "password_hash": _argon2_hash_password(password),
+                "first_name": first_name,
+                "last_name": last_name,
+                "display_name": display_name,
+                "phone": phone,
+            }
+            try:
+                verification_token = _create_email_verification_state(
+                    session,
+                    existing,
+                    pending_registration=pending_registration,
+                )
+            except OtpRateLimited as exc:
+                if exc.reason != "resend_cooldown":
+                    session.rollback()
+                    return {
+                        "error": "otp_rate_limited",
+                        "message": "Too many verification requests. Please try again later.",
+                        "retry_after_seconds": exc.retry_after_seconds,
+                    }
+                challenge = session.query(CommunicationOtpChallenge).filter_by(
+                    tenant_id=tenant_id,
+                    recipient=email,
+                    purpose="email_verification",
+                    consumed_at=None,
+                ).order_by(CommunicationOtpChallenge.created_at.desc()).first()
+                if challenge is None or _is_expired(challenge.expires_at):
+                    session.rollback()
+                    return {
+                        "error": "otp_rate_limited",
+                        "message": "A verification code cannot be issued yet. Please try again shortly.",
+                        "retry_after_seconds": exc.retry_after_seconds,
+                    }
+                _registration_audit(session, existing, "registration.verification_resumed")
+                context = dict(challenge.context_json or {})
+                delivery_status = "SENT" if context.get("delivery_status") == "SENT" else "FAILED"
+                session.commit()
+                return {
+                    "status": "unverified_account_resumed",
+                    "delivery_status": delivery_status,
+                    "cooldown_seconds": exc.retry_after_seconds if delivery_status == "SENT" else 0,
+                    "verification_session_id": challenge.id,
+                    "tenant_id": tenant_id,
+                }
+
+            challenge = session.query(CommunicationOtpChallenge).filter_by(
+                tenant_id=tenant_id,
+                recipient=email,
+                purpose="email_verification",
+                consumed_at=None,
+            ).order_by(CommunicationOtpChallenge.created_at.desc()).first()
+            if challenge is None:
+                raise RuntimeError("Email verification challenge was not persisted.")
+            _registration_audit(session, existing, "registration.verification_resumed")
             session.commit()
             delivery_result = _deliver_verification_email(
                 existing.tenant_id, existing.id, existing.email, verification_token, is_resend=True,
             )
             delivered = delivery_result.ok
             result = {
-                "status": "verification_resent",
+                "status": "unverified_account_resumed",
                 "delivery_status": "SENT" if delivered else "FAILED",
                 "cooldown_seconds": 60 if delivered else 0,
                 "provider": getattr(delivery_result, "provider", "unknown") if delivered else "none",
                 "fallback_used": bool(getattr(delivery_result, "fallback_used", False)),
+                "verification_session_id": challenge.id,
+                "tenant_id": existing.tenant_id,
                 **({"error_reason": delivery_result.error_reason or delivery_result.error_code} if not delivered else {}),
-                "user": {
-                    "id": existing.id,
-                    "username": existing.username,
-                    "email": existing.email,
-                    "tenant_id": existing.tenant_id,
-                    "roles": existing.roles,
-                    "status": existing.status,
-                },
             }
             if not _is_production_environment():
                 result["verification_token"] = verification_token
             return result
+
+        username_owner = session.query(UserAccount).filter_by(
+            tenant_id=tenant_id,
+            username=username,
+        ).first()
+        if username_owner is not None:
+            return {
+                "error": "username_already_exists",
+                "message": "That username is already in use. Choose another username.",
+            }
 
         user_id = f"user_{uuid.uuid4().hex[:12]}"
         account = UserAccount(
@@ -1670,6 +1819,14 @@ def _register_local_user(data: Dict[str, Any]) -> Dict[str, Any]:
         session.flush()
         _rotate_password_credential(session, account, password, "initial credential")
         verification_token = _create_email_verification_state(session, account)
+        challenge = session.query(CommunicationOtpChallenge).filter_by(
+            tenant_id=tenant_id,
+            recipient=email,
+            purpose="email_verification",
+            consumed_at=None,
+        ).order_by(CommunicationOtpChallenge.created_at.desc()).first()
+        if challenge is None:
+            raise RuntimeError("Email verification challenge was not persisted.")
         _upsert_user_identity(
             session,
             account,
@@ -1686,8 +1843,10 @@ def _register_local_user(data: Dict[str, Any]) -> Dict[str, Any]:
         )
         delivered = delivery_result.ok
         result = {
+            "status": "new_registration",
             "delivery_status": "SENT" if delivered else "FAILED",
             "cooldown_seconds": 60 if delivered else 0,
+            "verification_session_id": challenge.id,
             "provider": getattr(delivery_result, "provider", "unknown") if delivered else "none",
             "fallback_used": bool(getattr(delivery_result, "fallback_used", False)),
             **({"error_reason": delivery_result.error_reason or delivery_result.error_code} if not delivered else {}),
@@ -2906,6 +3065,95 @@ def _verify_credentials(username: str, password: str) -> Optional[Dict[str, Any]
     return user
 
 
+def _start_login_email_verification(account: UserAccount, next_path: str):
+    session = SessionLocal()
+    try:
+        stored = session.query(UserAccount).filter_by(
+            id=account.id,
+            tenant_id=account.tenant_id,
+        ).with_for_update().first()
+        if stored is None or not stored.email:
+            return _api_error("user_not_found", "The account could not be verified.", 404)
+        if bool((stored.attributes or {}).get("email_verified", False)):
+            return _api_error("login_retry_required", "Sign in again to continue.", 409)
+
+        try:
+            verification_code = _create_email_verification_state(
+                session,
+                stored,
+                next_path=next_path,
+            )
+        except OtpRateLimited as exc:
+            challenge = session.query(CommunicationOtpChallenge).filter_by(
+                tenant_id=stored.tenant_id,
+                recipient=stored.email,
+                purpose="email_verification",
+                consumed_at=None,
+            ).order_by(CommunicationOtpChallenge.created_at.desc()).first()
+            if (
+                exc.reason == "resend_cooldown"
+                and challenge is not None
+                and not _is_expired(challenge.expires_at)
+                and not (challenge.context_json or {}).get("delivery_failed")
+            ):
+                challenge_context = dict(challenge.context_json or {})
+                challenge_context["next_path"] = next_path
+                challenge.context_json = challenge_context
+                delivery_status = "SENT" if challenge_context.get("delivery_status") == "SENT" else "FAILED"
+                session.commit()
+                return jsonify({
+                    "error": "email_verification_required",
+                    "message": "Your email isn't verified yet. Verify it to continue.",
+                    "status": "LOGIN_REQUIRES_VERIFICATION",
+                    "redirectTo": "/verify-email",
+                    "maskedEmail": _mask_email(stored.email),
+                    "tenant_id": stored.tenant_id,
+                    "deliveryStatus": delivery_status,
+                    "cooldownSeconds": exc.retry_after_seconds if delivery_status == "SENT" else 0,
+                    "verification_session_id": challenge.id,
+                }), 403
+            session.rollback()
+            return jsonify({
+                "error": "otp_rate_limited",
+                "message": "Too many verification requests. Please try again later.",
+                "retry_after_seconds": exc.retry_after_seconds,
+            }), 429
+
+        challenge = session.query(CommunicationOtpChallenge).filter_by(
+            tenant_id=stored.tenant_id,
+            recipient=stored.email,
+            purpose="email_verification",
+            consumed_at=None,
+        ).order_by(CommunicationOtpChallenge.created_at.desc()).first()
+        if challenge is None:
+            raise RuntimeError("Email verification challenge was not persisted.")
+        session.commit()
+        delivery_result = _deliver_verification_email(
+            stored.tenant_id,
+            stored.id,
+            stored.email,
+            verification_code,
+            is_resend=True,
+        )
+        delivery_status = "SENT" if delivery_result.ok else "FAILED"
+        return jsonify({
+            "error": "email_verification_required",
+            "message": "Your email isn't verified yet. Verify it to continue.",
+            "status": "LOGIN_REQUIRES_VERIFICATION",
+            "redirectTo": "/verify-email",
+            "maskedEmail": _mask_email(stored.email),
+            "tenant_id": stored.tenant_id,
+            "deliveryStatus": delivery_status,
+            "cooldownSeconds": 60 if delivery_result.ok else 0,
+            "verification_session_id": challenge.id,
+            **({
+                "errorReason": delivery_result.error_reason or delivery_result.error_code
+            } if not delivery_result.ok else {}),
+        }), 403
+    finally:
+        session.close()
+
+
 @_idempotent_route("/auth/login", methods=["POST"])
 @rate_limit(max_requests_per_minute=30, tokens_per_request=1, endpoint_name="auth_login", fail_closed=True)
 def login():
@@ -3048,10 +3296,8 @@ def login():
                 identifier=str(username),
                 reason="email_not_verified",
             )
-            return jsonify({
-                "error": "email_verification_required",
-                "message": "Verify your email address to continue.",
-            }), 403
+            next_path = _validated_post_otp_path(data.get("next")) or "/onboarding"
+            return _start_login_email_verification(user_record, next_path)
 
         risk_result, revoked_device = _assess_login_risk(
             user_record,
@@ -3374,34 +3620,39 @@ def register_user():
     result = _register_local_user(data)
     if result.get("status") == "accepted":
         return jsonify({"status": "accepted"}), 202
-    if result.get("status") == "verification_resent":
-        email = _normalize_registration_email((request.json or {}).get("email"))
+    email = _normalize_registration_email(data.get("email"))
+    if result.get("status") == "unverified_account_resumed":
         return jsonify({
             "ok": True,
-            "status": "accepted",
-            "nextStep": "/verify-email",
-            "masked_email": _mask_email(email) if email else None,
+            "status": "UNVERIFIED_ACCOUNT_RESUMED",
             "maskedEmail": _mask_email(email) if email else None,
-            "cooldown_seconds": result.get("cooldown_seconds", 60),
-            "delivery_status": result.get("delivery_status", "SENT"),
-            "deliveryStatus": result.get("delivery_status", "SENT"),
-            "cooldownSeconds": result.get("cooldown_seconds", 60),
-            "provider": result.get("provider", "none"),
-            "fallbackUsed": result.get("fallback_used", False),
-            **({"error_reason": result["error_reason"]} if result.get("error_reason") else {}),
+            "masked_email": _mask_email(email) if email else None,
+            "deliveryStatus": result.get("delivery_status", "FAILED"),
+            "delivery_status": result.get("delivery_status", "FAILED"),
+            "cooldownSeconds": result.get("cooldown_seconds", 0),
+            "cooldown_seconds": result.get("cooldown_seconds", 0),
+            "redirectTo": "/verify-email",
+            "verificationSessionId": result.get("verification_session_id"),
+            "tenant_id": result.get("tenant_id", "default"),
             **({"errorReason": result["error_reason"]} if result.get("error_reason") else {}),
-            **({"failureReason": result["error_reason"]} if result.get("error_reason") else {}),
-        }), 202
+        }), 200
     if "error" in result:
-        return jsonify(result), 400
-    email = _normalize_registration_email((request.json or {}).get("email"))
+        status = 429 if result["error"] == "otp_rate_limited" else (
+            409 if result["error"] in {
+                "EMAIL_ALREADY_VERIFIED",
+                "account_unavailable",
+                "username_already_exists",
+            } else 400
+        )
+        return jsonify(result), status
     return jsonify({
         "ok": True,
-        "status": "success",
         **result,
-        "nextStep": "/verify-email",
+        "status": "NEW_REGISTRATION",
+        "redirectTo": "/verify-email",
         "masked_email": _mask_email(email) if email else None,
         "maskedEmail": _mask_email(email) if email else None,
+        "verificationSessionId": result.get("verification_session_id"),
         "cooldown_seconds": result.get("cooldown_seconds", 60),
         "delivery_status": result.get("delivery_status", "SENT"),
         "deliveryStatus": result.get("delivery_status", "SENT"),
@@ -3433,6 +3684,10 @@ def verify_email():
     verification_state = "invalid"
     remaining_attempts = 0
     excess_attempt_challenge_id = None
+    verification_context: Dict[str, Any] = {}
+    verification_session_id = str(
+        data.get("verification_session_id") or data.get("verificationSessionId") or ""
+    ).strip()
     try:
         stored_challenge = challenge.query(CommunicationOtpChallenge).filter_by(
             tenant_id=tenant_id,
@@ -3448,10 +3703,19 @@ def verify_email():
                 verification_state = "expired"
             elif stored_challenge.attempts >= stored_challenge.max_attempts:
                 verification_state = "max_attempts"
+            elif (
+                verification_session_id
+                and not hmac.compare_digest(stored_challenge.id, verification_session_id)
+            ):
+                remaining_attempts = max(0, stored_challenge.max_attempts - stored_challenge.attempts)
+                verification_state = "invalid"
+            elif str((stored_challenge.context_json or {}).get("user_id") or user_record.id) != user_record.id:
+                verification_state = "invalid"
             else:
                 attempts_before_verification = stored_challenge.attempts
                 if verify_otp(challenge, stored_challenge, token, now=now):
                     verification_state = "verified"
+                    verification_context = dict(stored_challenge.context_json or {})
                 else:
                     remaining_attempts = max(
                         0,
@@ -3483,29 +3747,60 @@ def verify_email():
             "message": f"Incorrect verification code. Check the 6 digits and try again ({remaining_attempts} attempts left).",
         }), 400
 
-    verified_attributes = dict(user_record.attributes or {})
-    verified_attributes["email_verified"] = True
-    verified_attributes.setdefault("onboarding_completed", False)
-    verified_attributes.pop("email_verification", None)
-    verified_attributes.pop("email_verification_expires_at", None)
-    user_record.attributes = verified_attributes
-    if user_record.status == "pending_verification":
-        user_record.status = "active"
-
     session = SessionLocal()
     verified_account = None
     verified_full_name = None
     try:
-        stored = session.get(UserAccount, user_record.id)
+        stored = session.query(UserAccount).filter_by(
+            id=user_record.id,
+            tenant_id=tenant_id,
+        ).with_for_update().first()
         if stored is not None:
-            stored.attributes = user_record.attributes
-            stored.status = user_record.status
+            pending_registration = verification_context.get("pending_registration")
+            try:
+                profile = _apply_pending_registration_update(
+                    session,
+                    stored,
+                    pending_registration if isinstance(pending_registration, dict) else None,
+                )
+            except ValueError as exc:
+                session.rollback()
+                if str(exc) == "username_already_exists":
+                    return _api_error("username_already_exists", "That username is already in use. Choose another username.", 409)
+                logger.error("Pending registration data could not be applied for user_id=%s", stored.id)
+                return _api_error(
+                    "registration_update_invalid",
+                    "The pending registration could not be applied. Please restart registration.",
+                    409,
+                )
+
+            verified_attributes = dict(stored.attributes or {})
+            verified_attributes["email_verified"] = True
+            verified_attributes["email_verified_at"] = _now_utc().isoformat()
+            verified_attributes.setdefault("onboarding_completed", False)
+            verified_attributes.pop("email_verification", None)
+            verified_attributes.pop("email_verification_expires_at", None)
+            stored.attributes = verified_attributes
+            if stored.status == "pending_verification":
+                stored.status = "active"
             _upsert_user_identity(
                 session,
                 stored,
                 email_verified=True,
                 email_verified_at=_now_utc(),
+                **profile,
             )
+            for old_challenge in session.query(CommunicationOtpChallenge).filter_by(
+                tenant_id=tenant_id,
+                recipient=email,
+                purpose="email_verification",
+            ).all():
+                old_challenge.consumed_at = old_challenge.consumed_at or _now_utc()
+                old_challenge.code_hash = ""
+                old_challenge.context_json = {
+                    "user_id": stored.id,
+                    "delivery_status": "CONSUMED",
+                }
             session.commit()
             verified_account = stored
             identity = session.get(UserIdentity, stored.id)
@@ -3538,7 +3833,10 @@ def verify_email():
     onboarding_completed = bool(
         (verified_account.attributes or {}).get("onboarding_completed", False)
     )
-    redirect_to = "/dashboard" if onboarding_completed else "/onboarding"
+    requested_next = _validated_post_otp_path(verification_context.get("next_path"))
+    redirect_to = (requested_next if onboarding_completed else "/onboarding") or (
+        "/dashboard" if onboarding_completed else "/onboarding"
+    )
     missing_session_fields = [
         name
         for name, value in (
@@ -3704,7 +4002,13 @@ def resend_verification_email():
     session = SessionLocal()
     try:
         account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).first()
-        if account is None or account.status not in {"pending_verification", "locked"}:
+        account_attributes = (account.attributes or {}) if account is not None else {}
+        account_email_verified = bool(account_attributes.get("email_verified", False))
+        if (
+            account is None
+            or account.status not in {"pending_verification", "active"}
+            or account_email_verified
+        ):
             session.commit()
             return jsonify({**response, "ok": True, "provider": "none"}), 202
         try:
@@ -3719,7 +4023,14 @@ def resend_verification_email():
                 "retry_after_seconds": exc.retry_after_seconds,
                 "message": f"Please wait {exc.retry_after_seconds}s before requesting another verification code.",
             }), 429
-        account.status = "pending_verification"
+        challenge = session.query(CommunicationOtpChallenge).filter_by(
+            tenant_id=tenant_id,
+            recipient=email,
+            purpose="email_verification",
+            consumed_at=None,
+        ).order_by(CommunicationOtpChallenge.created_at.desc()).first()
+        if challenge is None:
+            raise RuntimeError("Email verification challenge was not persisted.")
         _upsert_user_identity(session, account, email_verified=False)
         _registration_audit(session, account, "registration.verification_resent")
         session.commit()
@@ -3738,6 +4049,7 @@ def resend_verification_email():
                 "cooldownSeconds": 0,
                 "masked_email": _mask_email(account.email),
                 "maskedEmail": _mask_email(account.email),
+                "verification_session_id": challenge.id,
                 "error_reason": delivery_result.error_reason or delivery_result.error_code or "EMAIL_DELIVERY_FAILED",
                 "errorReason": delivery_result.error_reason or delivery_result.error_code or "EMAIL_DELIVERY_FAILED",
                 "failureReason": delivery_result.error_reason or delivery_result.error_code or "EMAIL_DELIVERY_FAILED",
@@ -3753,6 +4065,7 @@ def resend_verification_email():
             "fallbackUsed": bool(getattr(delivery_result, "fallback_used", False)),
             "masked_email": _mask_email(account.email),
             "maskedEmail": _mask_email(account.email),
+            "verification_session_id": challenge.id,
             "cooldown_seconds": 60,
             "cooldownSeconds": 60,
             **({"verification_token": token} if not _is_production_environment() else {}),
@@ -3781,7 +4094,7 @@ def _session_step_up_challenge(
 ) -> tuple[CommunicationOtpChallenge, str, str]:
     email_verified = bool((account.attributes or {}).get("email_verified", False))
     if not email_verified:
-        code = _create_email_verification_state(session, account)
+        code = _create_email_verification_state(session, account, next_path=next_path)
         challenge = session.query(CommunicationOtpChallenge).filter_by(
             tenant_id=account.tenant_id,
             recipient=account.email or "",
@@ -3888,6 +4201,7 @@ def request_session_step_up():
                     "tenant_id": tenant_id,
                     "cooldown_seconds": exc.retry_after_seconds,
                     "delivery_status": "SENT",
+                    "verification_session_id": active_challenge.id,
                 }), 202
             return jsonify({
                 "error": "COOLDOWN_ACTIVE" if exc.reason == "resend_cooldown" else "RESEND_RATE_LIMITED",
@@ -3907,6 +4221,7 @@ def request_session_step_up():
                 "tenant_id": tenant_id,
                 "cooldown_seconds": 0,
                 "delivery_status": "FAILED",
+                "verification_session_id": challenge.id,
             }), 202
         return jsonify({
             "status": "accepted",
@@ -3914,6 +4229,7 @@ def request_session_step_up():
             "tenant_id": tenant_id,
             "cooldown_seconds": 60,
             "delivery_status": "SENT",
+            "verification_session_id": challenge.id,
         }), 202
     finally:
         session.close()
@@ -3977,6 +4293,7 @@ def resend_session_step_up():
                 "tenant_id": tenant_id,
                 "cooldown_seconds": 0,
                 "delivery_status": "FAILED",
+                "verification_session_id": challenge.id,
             }), 202
         return jsonify({
             "status": "accepted",
@@ -3984,6 +4301,7 @@ def resend_session_step_up():
             "tenant_id": tenant_id,
             "cooldown_seconds": 60,
             "delivery_status": "SENT",
+            "verification_session_id": challenge.id,
         }), 202
     finally:
         session.close()
@@ -3998,6 +4316,9 @@ def verify_session_step_up():
     identifier = str(data.get("identifier") or "").strip()
     tenant_id = str(data.get("tenant_id") or "default").strip() or "default"
     code = str(data.get("code") or "").strip()
+    verification_session_id = str(
+        data.get("verification_session_id") or data.get("verificationSessionId") or ""
+    ).strip()
     if not re.fullmatch(r"\d{6}", code):
         return _api_error("OTP_INVALID", "Enter the 6-digit verification code.", 400, {"remaining_attempts": 5})
     account = _resolve_local_user(identifier, tenant_id)
@@ -4017,6 +4338,9 @@ def verify_session_step_up():
         ).order_by(CommunicationOtpChallenge.created_at.desc()).first()
         if challenge is None:
             return _api_error("OTP_EXPIRED", "Request a new verification code to continue.", 400)
+        if verification_session_id and not hmac.compare_digest(challenge.id, verification_session_id):
+            return _api_error("OTP_INVALID", "The verification session is no longer active. Request a new code.", 400)
+        challenge_context = dict(challenge.context_json or {})
 
         now = _now_utc()
         expires_at = challenge.expires_at
@@ -4046,12 +4370,50 @@ def verify_session_step_up():
                 {"remaining_attempts": remaining},
             )
 
+        profile: Dict[str, Optional[str]] = {}
+        if purpose == "email_verification":
+            pending_registration = challenge_context.get("pending_registration")
+            try:
+                profile = _apply_pending_registration_update(
+                    session,
+                    stored,
+                    pending_registration if isinstance(pending_registration, dict) else None,
+                )
+            except ValueError as exc:
+                session.rollback()
+                if str(exc) == "username_already_exists":
+                    return _api_error("username_already_exists", "That username is already in use. Choose another username.", 409)
+                logger.error("Pending registration data could not be applied for user_id=%s", stored.id)
+                return _api_error(
+                    "registration_update_invalid",
+                    "The pending registration could not be applied. Please restart registration.",
+                    409,
+                )
         attrs = dict(stored.attributes or {})
         if purpose == "email_verification":
             attrs["email_verified"] = True
             attrs["email_verified_at"] = now.isoformat()
             stored.attributes = attrs
-            _upsert_user_identity(session, stored, email_verified=True, email_verified_at=now)
+            if stored.status == "pending_verification":
+                stored.status = "active"
+            _upsert_user_identity(
+                session,
+                stored,
+                email_verified=True,
+                email_verified_at=now,
+                **profile,
+            )
+            for old_challenge in session.query(CommunicationOtpChallenge).filter_by(
+                tenant_id=tenant_id,
+                recipient=stored.email or "",
+                purpose="email_verification",
+            ).all():
+                old_challenge.consumed_at = old_challenge.consumed_at or now
+                old_challenge.code_hash = ""
+                old_challenge.context_json = {
+                    "user_id": stored.id,
+                    "delivery_status": "CONSUMED",
+                }
         session.commit()
         if purpose == "email_verification":
             _send_welcome_email_once(stored)
@@ -4075,7 +4437,7 @@ def verify_session_step_up():
             _send_login_detected_alert(stored, session_id)
         attrs = dict(stored.attributes or {})
         onboarding_completed = bool(attrs.get("onboarding_completed", False))
-        challenged_next = (challenge.context_json or {}).get("next_path")
+        challenged_next = challenge_context.get("next_path")
         requested_next = _validated_post_otp_path(challenged_next) or _validated_post_otp_path(data.get("next"))
         fallback = "/dashboard" if onboarding_completed else "/onboarding"
         redirect_to = (requested_next if onboarding_completed else "/onboarding") or fallback

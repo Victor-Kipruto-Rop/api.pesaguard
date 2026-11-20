@@ -209,10 +209,28 @@ def test_register_verify_and_login(client):
     )
     assert response.status_code == 201, response.get_data(as_text=True)
     payload = response.get_json()
+    assert payload["status"] == "NEW_REGISTRATION"
+    assert payload["verificationSessionId"]
     assert payload["user"]["username"] == "newuser"
     assert payload["nextStep"] == "/verify-email"
     assert payload["deliveryStatus"] == "SENT"
     assert "verification_token" in payload
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
+        identity = session.query(UserIdentity).filter_by(email=email, tenant_id=tenant_id).one()
+        assert account.status == "pending_verification"
+        assert account.attributes["email_verified"] is False
+        assert identity.email_verified is False
+
+    invalid_verification = client.post(
+        "/auth/verify-email",
+        json={"email": email, "token": "wrong-token", "tenant_id": tenant_id},
+    )
+    assert invalid_verification.status_code == 400
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
+        assert account.attributes["email_verified"] is False
+
     verify_response = client.post(
         "/auth/verify-email",
         json={"email": email, "token": payload["verification_token"], "tenant_id": tenant_id},
@@ -228,6 +246,68 @@ def test_register_verify_and_login(client):
         assert identity.display_name == "New User"
         assert identity.phone == "+254700000001"
         assert identity.status == "ACTIVE"
+
+
+def test_unverified_login_requires_step_up_and_valid_email_code(client):
+    email = f"unverified-login-{uuid.uuid4().hex}@example.com"
+    tenant_id = f"unverified-login-{uuid.uuid4().hex[:8]}"
+    _clean_user_email(email, tenant_id)
+    registration = client.post(
+        "/auth/register",
+        json={
+            "username": email,
+            "email": email,
+            "password": "StrongPass123!",
+            "tenant_id": tenant_id,
+        },
+    )
+    assert registration.status_code == 201
+    verification_code = registration.get_json()["verification_token"]
+
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
+        account.status = "active"
+        session.commit()
+
+    login = client.post(
+        "/auth/login",
+        json={"username": email, "password": "StrongPass123!", "tenant_id": tenant_id},
+    )
+    assert login.status_code == 403
+    login_payload = login.get_json()
+    assert login_payload["error"] == "email_verification_required"
+    assert login_payload["status"] == "LOGIN_REQUIRES_VERIFICATION"
+    assert login_payload["redirectTo"] == "/verify-email"
+    assert login_payload["verification_session_id"]
+    assert login_payload["deliveryStatus"] == "SENT"
+
+    step_up = client.post(
+        "/auth/session-step-up",
+        json={"identifier": email, "tenant_id": tenant_id, "next": "/onboarding"},
+    )
+    assert step_up.status_code == 202
+    assert step_up.get_json()["delivery_status"] == "SENT"
+
+    invalid_code = "000000" if verification_code != "000000" else "000001"
+    invalid = client.post(
+        "/auth/session-step-up/verify",
+        json={"identifier": email, "tenant_id": tenant_id, "code": invalid_code},
+    )
+    assert invalid.status_code == 400
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
+        assert account.attributes["email_verified"] is False
+
+    verified = client.post(
+        "/auth/session-step-up/verify",
+        json={"identifier": email, "tenant_id": tenant_id, "code": verification_code},
+    )
+    assert verified.status_code == 200
+    assert verified.get_json()["email_verified"] is True
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
+        assert account.attributes["email_verified"] is True
+    _clean_user_email(email, tenant_id)
 
 
 def test_registration_delivery_failure_is_reported_and_can_be_retried_immediately(client, monkeypatch):
