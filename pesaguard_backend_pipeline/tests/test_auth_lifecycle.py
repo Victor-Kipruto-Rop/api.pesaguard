@@ -20,6 +20,7 @@ from models import (
     UserIdentity,
     UserSession,
 )
+from werkzeug.exceptions import BadRequest
 
 TEST_PASSWORD = "Tamarind-Cobalt-451!Quartz"
 
@@ -72,6 +73,18 @@ def test_webauthn_production_requires_explicit_https_origin(monkeypatch):
     with app.test_request_context(base_url="https://untrusted.example"):
         with pytest.raises(ValueError, match="must be configured in production"):
             advanced_features._webauthn_settings()
+
+
+def test_auth_http_errors_hide_internal_diagnostics(client):
+    with app.test_request_context("/auth/login"):
+        response, status_code = advanced_features.handle_http_exception(
+            BadRequest(description="CORS failure at https://internal.example/private.py"),
+        )
+
+    assert status_code == 400
+    assert response.get_json()["message"] == "Check your information and try again."
+    assert "CORS" not in response.get_data(as_text=True)
+    assert "internal.example" not in response.get_data(as_text=True)
 
 
 def test_auth_preflight_allows_production_app_origin(client, monkeypatch):

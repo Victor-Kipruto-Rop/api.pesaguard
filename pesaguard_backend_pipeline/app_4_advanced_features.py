@@ -1049,11 +1049,37 @@ def _inject_security_headers(response: Response) -> Response:
 
 @app.errorhandler(HTTPException)
 def handle_http_exception(error: HTTPException) -> Response:
+    status_code = error.code or 500
+    if request.path == "/auth" or request.path.startswith("/auth/"):
+        if status_code in (400, 422):
+            message = "Check your information and try again."
+        elif status_code == 401:
+            message = "Your session has expired. Please sign in again to continue."
+        elif status_code == 403:
+            message = "You don't have permission to perform this action."
+        elif status_code == 404:
+            message = "We couldn't find what you're looking for."
+        elif status_code == 409:
+            message = "This request conflicts with your account's current state."
+        elif status_code == 413:
+            message = "The submitted content is too large. Choose a smaller file and try again."
+        elif status_code == 429:
+            message = "Too many requests. Please wait a moment and try again."
+        elif status_code >= 500:
+            message = "We're having trouble right now. Please try again in a moment."
+        else:
+            message = "We couldn't complete your request. Please try again."
+        return jsonify({
+            "error": error.name.lower().replace(" ", "_"),
+            "message": message,
+            "status_code": status_code,
+        }), status_code
+
     return jsonify({
         "error": error.name.lower().replace(" ", "_"),
         "message": error.description,
-        "status_code": error.code,
-    }), error.code
+        "status_code": status_code,
+    }), status_code
 
 
 @app.errorhandler(Exception)
