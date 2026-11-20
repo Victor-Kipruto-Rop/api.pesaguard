@@ -351,8 +351,12 @@ def test_login_limiter_uses_shared_distributed_backend(monkeypatch):
 
 
 def test_production_login_fails_closed_without_distributed_rate_limiter(client, monkeypatch):
+    import rate_limiter
+
     monkeypatch.setattr(advanced_features, "_is_production_environment", lambda: True)
     monkeypatch.setattr(advanced_features, "ENABLE_REDIS_RATE_LIMITING", False)
+    monkeypatch.setattr(rate_limiter, "ENABLE_REDIS_RATE_LIMITING", False)
+    monkeypatch.setattr(rate_limiter, "_redis_limiter", None)
     response = client.post(
         "/auth/login",
         json={"username": "unknown@example.com", "password": "wrong-password", "tenant_id": "prod-tenant"},

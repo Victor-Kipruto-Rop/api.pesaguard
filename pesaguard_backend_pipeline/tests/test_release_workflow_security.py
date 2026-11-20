@@ -29,7 +29,9 @@ def test_release_promotes_only_staging_verified_digest_after_manual_request():
 
     expected_digest = "${{ needs.publish.outputs.image }}@${{ needs.publish.outputs.digest }}"
     for deployment in (staging, production):
-        deploy_step = deployment["steps"][0]
+        deploy_step = next(
+            step for step in deployment["steps"] if step.get("env", {}).get("IMAGE_REF")
+        )
         assert deploy_step["env"]["IMAGE_REF"] == expected_digest
         assert '--data-urlencode "imgURL=$IMAGE_REF"' in deploy_step["run"]
         health_step = deployment["steps"][-1]

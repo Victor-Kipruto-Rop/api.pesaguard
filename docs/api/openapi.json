@@ -533,6 +533,19 @@
         "description": "Returns aggregate metrics computed from persisted transactions and discrepancies for the authenticated tenant. Does not infer fraud probabilities, revenue, settlement state, or reconciliation match rates.",
         "operationId": "getTenantDashboardOverview",
         "x-required-permission": "read:analytics",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "apiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantHeader"
+          }
+        ],
         "responses": {
           "200": {
             "description": "Tenant-scoped dashboard overview",
@@ -653,7 +666,18 @@
         "description": "Returns persisted import history scoped to the authenticated tenant. This read endpoint does not upload files or start imports.",
         "operationId": "listTenantImports",
         "x-required-permission": "read:transactions",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "apiKeyAuth": []
+          }
+        ],
         "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantHeader"
+          },
           {
             "name": "page",
             "in": "query",

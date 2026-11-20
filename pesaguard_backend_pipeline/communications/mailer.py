@@ -98,6 +98,7 @@ _EVENT_SENDER_TYPES = {
     EmailEvent.ONBOARDING_COMPLETED.value: "welcome",
     EmailEvent.NEW_LOGIN_DETECTED.value: "security",
     EmailEvent.PASSWORD_CHANGED.value: "security",
+    "password_reset_link": "security",
     EmailEvent.CREDENTIALS_CHANGED.value: "security",
     EmailEvent.EXCESS_OTP_ATTEMPTS.value: "security",
     EmailEvent.ORG_VERIFICATION_STATUS.value: "onboarding",
@@ -438,6 +439,7 @@ def _log_delivery_failure(
 
 def _safe_delivery_error(message: str) -> str:
     safe_message = re.sub(r"\b\d{6}\b", "[redacted]", message)
+    safe_message = re.sub(r"(?i)([?&]token=)[^&\s]+", r"\1[redacted]", safe_message)
     safe_message = re.sub(
         r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b",
         "[redacted recipient]",
@@ -506,6 +508,63 @@ def send_password_reset_otp_email(
     return _send(
         to=to, subject=subject, text=text, markup=markup, purpose=EmailEvent.PASSWORD_RESET_OTP,
         idempotency_key=f"otp-password-reset-{user_id}-{otp_window_id}",
+    )
+
+
+def send_password_reset_email(
+    *,
+    to: str,
+    reset_url: str,
+    user_id: str,
+    reset_id: str,
+    expires_in_minutes: int = 15,
+) -> MailResult:
+    subject = "Reset your PesaGuard password"
+    text = (
+        "Use the secure link below to reset your PesaGuard password. "
+        f"This link expires in {expires_in_minutes} minutes and can be used once.\n\n"
+        f"Reset Password: {reset_url}\n\n"
+        "If you didn't request this, you can safely ignore this email."
+    )
+    safe_url = html.escape(reset_url, quote=True)
+    markup = (
+        '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" '
+        'style="margin:0;background-color:#0B0F14;font-family:Arial,sans-serif">'
+        '<tr><td align="center" style="padding:32px 16px">'
+        '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" '
+        'style="width:100%;max-width:560px;border:1px solid #28503B;border-radius:14px;'
+        'background-color:#121212;color:#F0F8F3">'
+        '<tr><td style="padding:32px 28px">'
+        '<p style="margin:0 0 22px;color:#2ECC87;font-size:15px;font-weight:700">PesaGuard</p>'
+        '<h1 style="margin:0 0 14px;color:#F0F8F3;font-size:24px;line-height:1.3">'
+        "Reset your password</h1>"
+        '<p style="margin:0 0 24px;color:#C1D2C7;font-size:15px;line-height:1.6">'
+        "We received a request to reset the password for your PesaGuard account.</p>"
+        '<table role="presentation" cellspacing="0" cellpadding="0"><tr>'
+        '<td align="center" bgcolor="#2ECC87" style="border-radius:8px">'
+        f'<a href="{safe_url}" style="display:inline-block;padding:14px 24px;'
+        'border-radius:8px;background-color:#2ECC87;color:#061812;font-size:15px;'
+        'font-weight:700;text-decoration:none">Reset Password</a>'
+        "</td></tr></table>"
+        f'<p style="margin:22px 0 0;color:#C1D2C7;font-size:13px;line-height:1.6">'
+        f"This link expires in {expires_in_minutes} minutes and can only be used once.</p>"
+        '<p style="margin:14px 0 0;color:#C1D2C7;font-size:13px;line-height:1.6">'
+        "If you did not request this change, you can safely ignore this email.</p>"
+        '<p style="margin:24px 0 0;padding-top:18px;border-top:1px solid #28503B;'
+        'color:#C1D2C7;font-size:12px;line-height:1.6">'
+        "Button not working? Copy and paste this link into your browser:<br>"
+        f'<a href="{safe_url}" style="color:#2ECC87;word-break:break-all">{safe_url}</a>'
+        "</p></td></tr></table></td></tr></table>"
+    )
+    return _send(
+        to=to,
+        subject=subject,
+        text=text,
+        markup=markup,
+        purpose="password_reset_link",
+        idempotency_key=f"password-reset-link/{user_id}/{reset_id}",
+        from_email="PesaGuard Security <security@pesaguard.co.ke>",
+        reply_to=DEFAULT_REPLY_TO,
     )
 
 

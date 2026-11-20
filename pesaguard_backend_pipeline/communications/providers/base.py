@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from collections.abc import Mapping
 
 from ..core.enums import CommunicationChannel
@@ -15,7 +16,7 @@ class UnsupportedChannelError(PermanentCommunicationError):
         )
 
 
-class ProviderAdapter:
+class ProviderAdapter(ABC):
     """Small base adapter that centralizes channel capability checks."""
 
     name = "provider"
@@ -26,6 +27,7 @@ class ProviderAdapter:
             raise UnsupportedChannelError(request.channel, self.name)
         return self._send(request)
 
+    @abstractmethod
     def _send(self, request: NotificationRequest) -> ProviderMessage:
         raise NotImplementedError
 

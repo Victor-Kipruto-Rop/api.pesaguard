@@ -25,6 +25,26 @@ def webhook_client(monkeypatch):
         import app_2
         app_2 = importlib.reload(app_2)
         Base.metadata.create_all(app_2.primary_engine)
+        from models import PaymentProvider
+
+        app.event_store._ensure_ready()
+        with app.event_store.Session() as session:
+            session.add(PaymentProvider(
+                id="provider-tenant-test-123456",
+                tenant_id="tenant-test",
+                name="M-Pesa",
+                provider_type="mpesa",
+                status="active",
+                account_configuration={"shortcode": "123456"},
+                credentials={},
+                api_configuration={},
+                provider_metadata={},
+                supported_currencies=["KES"],
+                capabilities=["c2b"],
+                webhook_configuration={},
+                health_details={},
+            ))
+            session.commit()
         
         try:
             with app.app.test_client() as client:
@@ -78,6 +98,10 @@ def test_redis_cache_used(webhook_client, monkeypatch):
         "TransAmount": "10",
         "BusinessShortCode": "123456",
         "MSISDN": "254700000000",
+        "Provider": "mpesa",
+        "Currency": "KES",
+        "BillRefNumber": "redis-test-ref",
+        "schema_version": "1.0",
     }
 
     # First request

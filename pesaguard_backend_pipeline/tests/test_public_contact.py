@@ -49,13 +49,30 @@ def public_contact_client(monkeypatch):
     )
     import rate_limiter
 
-    monkeypatch.setattr(rate_limiter, "ENABLE_REDIS_RATE_LIMITING", False)
     monkeypatch.setattr(
         rate_limiter,
         "_memory_limiter",
         rate_limiter.TokenBucketRateLimiter(default_max_per_minute=30),
     )
-    monkeypatch.setattr(rate_limiter, "_redis_limiter", None)
+    monkeypatch.setattr(rate_limiter, "ENABLE_REDIS_RATE_LIMITING", True)
+
+    class AllowedRedisLimiter:
+        def is_allowed(self, *_args, **_kwargs):
+            return True, {}
+
+        def reserve_distinct(self, *_args, **_kwargs):
+            return True, 1, 1, False
+
+        def release_distinct(self, *_args, **_kwargs):
+            return None
+
+        def record_distinct(self, *_args, **_kwargs):
+            return True
+
+        def reset(self, *_args, **_kwargs):
+            return None
+
+    monkeypatch.setattr(rate_limiter, "_redis_limiter", AllowedRedisLimiter())
     engine = create_engine(
         "sqlite://",
         connect_args={"check_same_thread": False},

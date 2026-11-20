@@ -346,7 +346,8 @@ def test_provider_creation_uses_tenant_context_and_redacts_configuration(dashboa
     assert provider["name"] == "Safaricom"
     assert provider["provider_type"] == "payment"
     assert provider["status"] == "inactive"
-    assert provider["credentials"] == {"configured": True}
+    assert provider["credentials"]["configured"] is True
+    assert "secret-value" not in str(provider)
     assert provider["supported_currencies"] == ["KES"]
 
 
@@ -417,6 +418,70 @@ def test_provider_validation_rejects_unknown_types_and_non_string_status(dashboa
     assert invalid_status.status_code == 400
 
 
+def test_mpesa_configuration_cross_tenant_reads_and_updates_return_not_found(
+    dashboard_app,
+    dashboard_auth_token,
+    monkeypatch,
+):
+    client, app_module = dashboard_app
+    monkeypatch.setenv("MPESA_CREDENTIALS_ENCRYPTION_KEY", "22" * 32)
+    monkeypatch.setenv("MPESA_CREDENTIALS_ENCRYPTION_KEY_VERSION", "1")
+
+    created = client.post(
+        "/api/v1/mpesa/configuration",
+        headers={"Authorization": f"Bearer {dashboard_auth_token}"},
+        json={
+            "accountType": "PAYBILL",
+            "shortcode": "600001",
+            "environment": "sandbox",
+            "consumerKey": "tenant-a-key",
+            "consumerSecret": "tenant-a-secret",
+            "passkey": "tenant-a-passkey",
+            "registerCallbacks": True,
+        },
+    )
+    assert created.status_code == 201
+    assert "tenant-a-key" not in created.get_data(as_text=True)
+    provider_id = created.get_json()["id"]
+
+    seed_account(
+        app_module.SessionLocal,
+        user_id="test-admin-b",
+        tenant_id="tenant-b",
+        roles=["admin"],
+    )
+    tenant_b_token = AuthRBAC.generate_token(
+        user_id="test-admin-b",
+        username="admin-b",
+        tenant_id="tenant-b",
+        roles=["admin"],
+    )
+    cross_tenant_get = client.get(
+        "/api/v1/mpesa/configuration",
+        headers={"Authorization": f"Bearer {tenant_b_token}"},
+    )
+    assert cross_tenant_get.status_code == 200
+    assert cross_tenant_get.get_json()["isConfigured"] is False
+
+    cross_tenant_test = client.post(
+        "/api/v1/mpesa/configuration/test",
+        headers={"Authorization": f"Bearer {tenant_b_token}"},
+        json={},
+    )
+    assert cross_tenant_test.status_code == 404
+    cross_tenant_provider_get = client.get(
+        f"/providers/{provider_id}",
+        headers={"Authorization": f"Bearer {tenant_b_token}"},
+    )
+    assert cross_tenant_provider_get.status_code == 404
+    cross_tenant_provider_test = client.post(
+        f"/providers/{provider_id}/test-connection",
+        headers={"Authorization": f"Bearer {tenant_b_token}"},
+        json={},
+    )
+    assert cross_tenant_provider_test.status_code == 404
+
+
 def test_provider_credentials_are_encrypted_at_rest_and_decrypted_for_outbound_use(dashboard_app, dashboard_auth_token):
     client, app_module = dashboard_app
     response = client.post(
@@ -432,7 +497,7 @@ def test_provider_credentials_are_encrypted_at_rest_and_decrypted_for_outbound_u
     session = app_module.SessionLocal(read_only=False)
     try:
         stored = session.query(PaymentProvider).filter_by(id=provider_id).one()
-        assert stored.credentials["api_key"].startswith("enc:v1:")
+        assert stored.credentials["api_key"].startswith("enc:v2:")
         assert "secret-value" not in str(stored.credentials)
     finally:
         session.close()
@@ -450,6 +515,181 @@ def test_provider_credentials_are_encrypted_at_rest_and_decrypted_for_outbound_u
         lambda configuration: configuration["credentials"]["api_key"],
     )
     assert captured == "secret-value"
+
+
+@pytest.mark.parametrize(
+    ("shortcode_type", "shortcode"),
+    [("paybill", "600000"), ("till", "123456")],
+)
+def test_mpesa_paybill_and_till_configuration_encrypts_credentials(
+    dashboard_app,
+    dashboard_auth_token,
+    monkeypatch,
+    shortcode_type,
+    shortcode,
+):
+    from provider_management_service import ProviderManagementService
+
+    client, app_module = dashboard_app
+    monkeypatch.setenv("PROVIDER_ENCRYPTION_KEY", "test-provider-aes-gcm-key")
+    app_module.provider_management = ProviderManagementService(app_module.SessionLocal)
+
+    response = client.post(
+        "/providers",
+        headers={"Authorization": f"Bearer {dashboard_auth_token}"},
+        json={
+            "name": "M-Pesa",
+            "provider_type": "mpesa",
+            "status": "inactive",
+            "credentials": {
+                "consumer_key": "consumer-key-plain",
+                "consumer_secret": "consumer-secret-plain",
+                "passkey": "passkey-plain",
+                "callback_secret": "callback-secret-plain",
+            },
+            "api_configuration": {
+                "base_url": "https://sandbox.safaricom.co.ke",
+                "register_callbacks": True,
+            },
+            "account_configuration": {
+                "shortcode": shortcode,
+                "shortcode_type": shortcode_type,
+                "business_identifier_name": "Test Business",
+            },
+        },
+    )
+    assert response.status_code == 201, response.get_json()
+    public = response.get_json()
+    assert public["provider_type"] == "mpesa"
+    assert public["credentials"]["isConfigured"] is True
+    assert public["credentials"]["consumerKeyLast4"] == "plain"
+    assert "consumer-key-plain" not in str(public)
+    assert "consumer-secret-plain" not in str(public)
+    assert "passkey-plain" not in str(public)
+
+    from models import PaymentProvider
+    session = app_module.SessionLocal(read_only=False)
+    try:
+        stored = session.query(PaymentProvider).filter_by(id=public["id"], tenant_id="tenant-a").one()
+        serialized = str(stored.credentials)
+        assert "consumer-key-plain" not in serialized
+        assert "consumer-secret-plain" not in serialized
+        assert "passkey-plain" not in serialized
+        assert stored.credentials["consumer_key"].startswith("enc:v2:")
+    finally:
+        session.close()
+
+    seed_account(
+        app_module.SessionLocal,
+        user_id="tenant-b-admin",
+        tenant_id="tenant-b",
+        roles=["admin"],
+    )
+    tenant_b_token = AuthRBAC.generate_token(
+        user_id="tenant-b-admin",
+        username="tenant-b-admin",
+        tenant_id="tenant-b",
+        roles=["admin"],
+    )
+    cross_tenant = client.get(
+        f"/providers/{public['id']}",
+        headers={"Authorization": f"Bearer {tenant_b_token}"},
+    )
+    assert cross_tenant.status_code == 404
+
+
+def test_mpesa_provider_denies_user_without_manage_provider_permission(dashboard_app):
+    client, app_module = dashboard_app
+    seed_account(
+        app_module.SessionLocal,
+        user_id="viewer-1",
+        tenant_id="tenant-a",
+        roles=["customer-user"],
+    )
+    token = AuthRBAC.generate_token(
+        user_id="viewer-1",
+        username="viewer",
+        tenant_id="tenant-a",
+        roles=["customer-user"],
+    )
+    response = client.post(
+        "/providers",
+        headers={"Authorization": f"Bearer {token}"},
+        json={
+            "name": "M-Pesa",
+            "provider_type": "mpesa",
+            "credentials": {
+                "consumer_key": "key",
+                "consumer_secret": "secret",
+                "passkey": "passkey",
+            },
+            "account_configuration": {
+                "shortcode": "600000",
+                "shortcode_type": "paybill",
+            },
+            "api_configuration": {
+                "register_callbacks": True,
+            },
+        },
+    )
+    assert response.status_code == 403
+    assert "consumer-key" not in str(response.get_json())
+
+
+def test_mpesa_connection_test_marks_provider_connected_without_returning_secrets(
+    dashboard_app,
+    dashboard_auth_token,
+    monkeypatch,
+):
+    client, app_module = dashboard_app
+    created = client.post(
+        "/providers",
+        headers={"Authorization": f"Bearer {dashboard_auth_token}"},
+        json={
+            "name": "M-Pesa",
+            "provider_type": "mpesa",
+            "credentials": {
+                "consumer_key": "test-consumer-key",
+                "consumer_secret": "test-consumer-secret",
+                "passkey": "test-passkey",
+            },
+            "api_configuration": {
+                "base_url": "https://sandbox.safaricom.co.ke",
+                "register_callbacks": True,
+            },
+            "account_configuration": {
+                "shortcode": "600000",
+                "shortcode_type": "paybill",
+            },
+        },
+    )
+    assert created.status_code == 201
+    provider_id = created.get_json()["id"]
+
+    class AcceptedDarajaAuth:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def get_access_token(self):
+            return "provider-access-token"
+
+    monkeypatch.setattr(
+        app_module,
+        "DarajaAuthClient",
+        AcceptedDarajaAuth,
+    )
+    response = client.post(
+        f"/providers/{provider_id}/test-connection",
+        headers={"Authorization": f"Bearer {dashboard_auth_token}"},
+        json={},
+    )
+    assert response.status_code == 200
+    public = response.get_json()
+    assert public["connection_status"] == "connected"
+    assert "test-consumer-key" not in str(public)
+    assert "test-consumer-secret" not in str(public)
+    assert "test-passkey" not in str(public)
+    assert "provider-access-token" not in str(public)
 
 
 def test_provider_configuration_supports_key_rotation(dashboard_app, monkeypatch):

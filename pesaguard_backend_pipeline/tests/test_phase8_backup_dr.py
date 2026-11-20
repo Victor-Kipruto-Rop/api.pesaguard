@@ -46,6 +46,7 @@ def monkeypatch_backup_env(tmp_path):
     """Set up backup_postgres environment for hermetic tests."""
     backup_postgres.BACKUP_DIR = tmp_path
     backup_postgres.DATABASE_URL = "postgresql://test:test@localhost:5432/pesaguard"
+    backup_postgres.STATUS_FILE = tmp_path / "last_status.json"
     backup_postgres.ENCRYPT_COMMAND = ""
     backup_postgres.DECRYPT_COMMAND = ""
     backup_postgres.UPLOAD_COMMAND = ""
@@ -82,14 +83,14 @@ def test_create_backup_produces_encrypted_artifact(tmp_path, monkeypatch):
     monkeypatch.delenv("PESAGUARD_BACKUP_ENCRYPT_COMMAND_REQUIRED", raising=False)
 
     # Simulate the encryption environment using a simple transform
-    encrypt_cmd = f"python -c \"import sys,base64; sys.stdout.buffer.write(base64.b64encode(sys.stdin.buffer.read()))\""
+    encrypt_cmd = f'"{sys.executable}" -c "import sys,base64; sys.stdout.buffer.write(base64.b64encode(sys.stdin.buffer.read()))"'
     monkeypatch.setattr(backup_postgres, "ENCRYPT_COMMAND", encrypt_cmd)
 
     # Create a fake plaintext backup file to test the _stream_encrypt path
     plain_file = tmp_path / "test_backup.sql.gz"
     plain_file.write_bytes(b"test backup content")
 
-    from pesaguard_backend_pipeline.backup_postgres import _stream_encrypt
+    _stream_encrypt = backup_postgres._stream_encrypt
     enc_file = tmp_path / "test_backup.sql.gz.enc"
     _stream_encrypt(plain_file, enc_file)
 
@@ -118,6 +119,7 @@ def test_pitr_restore_requires_target_time_or_xid(tmp_path, monkeypatch):
     """PITR restore must fail without a target."""
     monkeypatch.setattr(backup_postgres, "DATABASE_URL", "postgresql://u:p@localhost:5432/db")
     monkeypatch.setattr(backup_postgres, "BACKUP_DIR", tmp_path)
+    monkeypatch.setattr(backup_postgres, "STATUS_FILE", tmp_path / "last_status.json")
 
     # Use a pg_basebackup-format artifact (.tar), not a pg_dump SQL archive,
     # because PITR requires a base backup, not a dump.
@@ -133,6 +135,7 @@ def test_pitr_restore_writes_recovery_config(tmp_path, monkeypatch):
     """PITR must write postgresql.auto.conf with recovery_target_time."""
     monkeypatch.setattr(backup_postgres, "DATABASE_URL", "postgresql://u:p@localhost:5432/db")
     monkeypatch.setattr(backup_postgres, "BACKUP_DIR", tmp_path)
+    monkeypatch.setattr(backup_postgres, "STATUS_FILE", tmp_path / "last_status.json")
 
     pg_data = tmp_path / "pgdata"
     pg_data.mkdir()

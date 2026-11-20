@@ -229,13 +229,14 @@ class SMTPEmailProvider(ProviderAdapter):
         variables: dict[str, Any] = dict(request.variables or {})
         configured_sender = os.getenv("SMTP_FROM_EMAIL", "").strip()
         configured_name = os.getenv("SMTP_FROM_NAME", "").strip()
-        display_name, sender = parseaddr(configured_sender)
+        sender_value = str(variables.get("from_email") or configured_sender).strip()
+        display_name, sender = parseaddr(sender_value)
         if not _EMAIL_PATTERN.fullmatch(sender):
             raise PermanentCommunicationError(
                 "SMTP sender must contain a valid configured email address",
                 code="INVALID_SENDER",
             )
-        display_name = configured_name or display_name or "PesaGuard"
+        display_name = display_name or configured_name or "PesaGuard"
 
         reply_to = (
             str(variables.get("reply_to") or os.getenv("SMTP_REPLY_TO", _SUPPORT_REPLY_TO)).strip()

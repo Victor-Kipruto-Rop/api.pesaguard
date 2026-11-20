@@ -44,7 +44,7 @@ class BaseConnector(ABC):
     All connectors must yield records matching the normalized PesaGuard ledger shape:
     {
         "internal_ref": str,        # Order/Invoice ID in the customer's ledger system
-        "amount": float,            # Expected monetary amount
+        "amount": Decimal | str,    # Expected monetary amount
         "phone_number": str,        # Payer phone number
         "timestamp": str,           # ISO8601 UTC timestamp
         "status": str,              # Status (e.g. "pending", "paid", "failed")

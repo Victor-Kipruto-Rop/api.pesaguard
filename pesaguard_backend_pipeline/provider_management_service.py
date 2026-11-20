@@ -10,7 +10,10 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Optional
 
 from sqlalchemy.orm import Session, sessionmaker
+from action_audit import ActionAuditRecord, persist_audit_event
 from cryptography.fernet import Fernet, InvalidToken
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.exceptions import InvalidTag
 
 from models import PaymentProvider
 
@@ -20,7 +23,8 @@ class ProviderManagementService:
 
     _secret_keys = {
         "secret", "client_secret", "api_key", "access_token", "private_key", "password",
-        "consumer_key", "consumer_secret", "token",
+        "consumer_key", "consumer_secret", "passkey", "callback_secret",
+        "callback_signing_secret", "signing_secret", "token",
     }
     _provider_statuses = {"active", "inactive", "disabled", "maintenance"}
 
@@ -34,6 +38,17 @@ class ProviderManagementService:
         self._fernet = self._build_fernet(configured_key)
         previous_key = os.getenv("PROVIDER_ENCRYPTION_KEY_PREVIOUS")
         self._previous_fernet = self._build_fernet(previous_key) if previous_key else None
+        self._key_version = int(os.getenv("PROVIDER_ENCRYPTION_KEY_VERSION", "1"))
+        self._aes_keys = {self._key_version: AESGCM(hashlib.sha256(configured_key.encode("utf-8")).digest())}
+        self._previous_aes_key = None
+        if previous_key:
+            previous_version = int(os.getenv(
+                "PROVIDER_ENCRYPTION_KEY_PREVIOUS_VERSION",
+                str(max(0, self._key_version - 1)),
+            ))
+            self._previous_aes_key = AESGCM(hashlib.sha256(previous_key.encode("utf-8")).digest())
+            if previous_version != self._key_version:
+                self._aes_keys[previous_version] = self._previous_aes_key
 
     @staticmethod
     def _build_fernet(configured_key: str) -> Fernet:
@@ -42,10 +57,38 @@ class ProviderManagementService:
 
     def _encrypt_value(self, value: Any) -> str:
         plaintext = json.dumps(value, separators=(",", ":"), allow_nan=False).encode("utf-8")
-        return "enc:v1:" + self._fernet.encrypt(plaintext).decode("ascii")
+        iv = os.urandom(12)
+        sealed = self._aes_keys[self._key_version].encrypt(iv, plaintext, b"provider-config:v2")
+        ciphertext, auth_tag = sealed[:-16], sealed[-16:]
+        encode = lambda item: base64.urlsafe_b64encode(item).decode("ascii").rstrip("=")
+        return f"enc:v2:{self._key_version}:{encode(iv)}:{encode(auth_tag)}:{encode(ciphertext)}"
 
     def _decrypt_value(self, value: Any) -> Any:
-        if not isinstance(value, str) or not value.startswith("enc:v1:"):
+        if not isinstance(value, str):
+            return value
+        if value.startswith("enc:v2:"):
+            try:
+                _, _, version_text, iv_text, tag_text, ciphertext_text = value.split(":")
+                decode = lambda item: base64.urlsafe_b64decode(item + "=" * (-len(item) % 4))
+                encrypted_iv = decode(iv_text)
+                encrypted_tagged = decode(ciphertext_text) + decode(tag_text)
+                ordered_keys = []
+                preferred = self._aes_keys.get(int(version_text))
+                if preferred is not None:
+                    ordered_keys.append(preferred)
+                ordered_keys.extend(aes for key_version, aes in self._aes_keys.items() if aes not in ordered_keys)
+                if self._previous_aes_key is not None and self._previous_aes_key not in ordered_keys:
+                    ordered_keys.append(self._previous_aes_key)
+                for aes in ordered_keys:
+                    try:
+                        plaintext = aes.decrypt(encrypted_iv, encrypted_tagged, b"provider-config:v2")
+                        return json.loads(plaintext)
+                    except (InvalidTag, ValueError, TypeError, json.JSONDecodeError):
+                        continue
+                raise ValueError("Unable to decrypt provider configuration")
+            except (KeyError, ValueError, TypeError, json.JSONDecodeError):
+                raise ValueError("Unable to decrypt provider configuration")
+        if not value.startswith("enc:v1:"):
             return value
         for cipher in (self._fernet, self._previous_fernet):
             if cipher is None:
@@ -88,21 +131,51 @@ class ProviderManagementService:
             return [cls._redact(item) for item in value]
         return value
 
-    @classmethod
-    def _serialize(cls, provider: PaymentProvider) -> Dict[str, Any]:
+    def _credential_metadata(self, provider: PaymentProvider) -> Dict[str, Any]:
+        credentials = self._unprotect_configuration(provider.credentials or {})
+        if not isinstance(credentials, dict):
+            credentials = {}
+        consumer_key = str(credentials.get("consumer_key") or "")
+        passkey = str(credentials.get("passkey") or "")
+        callback_secret = str(
+            credentials.get("callback_secret") or credentials.get("callback_signing_secret") or ""
+        )
+        return {
+            "isConfigured": bool(credentials),
+            "consumerKeyLast4": (
+                consumer_key.rsplit("-", 1)[-1]
+                if "-" in consumer_key and consumer_key.rsplit("-", 1)[-1]
+                else consumer_key[-4:] if len(consumer_key) >= 4 else ""
+            ),
+            "passkeyConfigured": bool(passkey),
+            "callbackSecretConfigured": bool(callback_secret),
+        }
+
+    def _serialize(self, provider: PaymentProvider) -> Dict[str, Any]:
+        account_configuration = self._unprotect_configuration(provider.account_configuration or {})
+        api_configuration = self._unprotect_configuration(provider.api_configuration or {})
+        webhook_configuration = self._unprotect_configuration(provider.webhook_configuration or {})
+        if not isinstance(account_configuration, dict):
+            account_configuration = {}
+        if not isinstance(api_configuration, dict):
+            api_configuration = {}
+        if not isinstance(webhook_configuration, dict):
+            webhook_configuration = {}
         return {
             "id": provider.id,
             "tenant_id": provider.tenant_id,
             "name": provider.name,
             "provider_type": provider.provider_type,
             "status": provider.status,
-            "credentials": cls._redact(provider.credentials or {}),
-            "api_configuration": cls._redact(provider.api_configuration or {}),
-            "account_configuration": cls._redact(provider.account_configuration or {}),
-            "metadata": cls._redact(provider.provider_metadata or {}),
+            "credentials": self._credential_metadata(provider),
+            "api_configuration": self._redact(api_configuration),
+            "account_configuration": self._redact(account_configuration),
+            "metadata": self._redact(provider.provider_metadata or {}),
             "supported_currencies": provider.supported_currencies or [],
             "capabilities": provider.capabilities or [],
-            "webhook_configuration": cls._redact(provider.webhook_configuration or {}),
+            "webhook_configuration": {
+                "isConfigured": bool(webhook_configuration),
+            },
             "connection_status": provider.connection_status,
             "connection_checked_at": provider.connection_checked_at.isoformat() if provider.connection_checked_at else None,
             "health_status": provider.health_status,
@@ -111,7 +184,16 @@ class ProviderManagementService:
             "updated_at": provider.updated_at.isoformat() if provider.updated_at else None,
         }
 
-    def register(self, tenant_id: str, name: str, provider_type: str = "payment", **configuration: Any) -> Dict[str, Any]:
+    def register(
+        self,
+        tenant_id: str,
+        name: str,
+        provider_type: str = "payment",
+        *,
+        actor: Optional[str] = None,
+        request_id: Optional[str] = None,
+        **configuration: Any,
+    ) -> Dict[str, Any]:
         if not str(tenant_id or "").strip():
             raise ValueError("Tenant ID is required")
         if not str(name or "").strip():
@@ -135,6 +217,29 @@ class ProviderManagementService:
             if provider.status not in self._provider_statuses:
                 raise ValueError("Unsupported provider status")
             session.add(provider)
+            session.flush()
+            if actor:
+                persist_audit_event(
+                    session,
+                    ActionAuditRecord(
+                        tenant_id=str(tenant_id),
+                        actor=actor,
+                        actor_type="user",
+                        action="provider.created",
+                        category="operations",
+                        outcome="success",
+                        severity="info",
+                        resource_type="payment_provider",
+                        resource_id=provider.id,
+                        request_id=request_id,
+                        details={
+                            "provider_type": provider.provider_type,
+                            "credential_fields_configured": sorted(
+                                str(key) for key in (configuration.get("credentials") or {}).keys()
+                            ),
+                        },
+                    ),
+                )
             session.commit()
             session.refresh(provider)
             return self._serialize(provider)
@@ -164,7 +269,15 @@ class ProviderManagementService:
         finally:
             session.close()
 
-    def update(self, tenant_id: str, provider_id: str, patch: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    def update(
+        self,
+        tenant_id: str,
+        provider_id: str,
+        patch: Dict[str, Any],
+        *,
+        actor: Optional[str] = None,
+        request_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
         if not str(tenant_id or "").strip():
             return None
         allowed = {"name", "provider_type", "status", "credentials", "api_configuration", "account_configuration", "metadata", "supported_currencies", "capabilities", "webhook_configuration"}
@@ -180,6 +293,12 @@ class ProviderManagementService:
                     setattr(provider, "provider_metadata", value)
                     continue
                 if key in {"credentials", "api_configuration", "account_configuration", "webhook_configuration"}:
+                    if key == "credentials" and value:
+                        existing = self._unprotect_configuration(provider.credentials or {})
+                        if isinstance(existing, dict):
+                            merged = dict(existing)
+                            merged.update(dict(value))
+                            value = merged
                     value = self._protect_configuration(
                         dict(value or {}),
                         protect_all=key == "credentials",
@@ -188,6 +307,25 @@ class ProviderManagementService:
                     value = list(value or [])
                 setattr(provider, key, value)
             provider.updated_at = datetime.now(timezone.utc)
+            if actor:
+                persist_audit_event(
+                    session,
+                    ActionAuditRecord(
+                        tenant_id=str(tenant_id),
+                        actor=actor,
+                        actor_type="user",
+                        action="provider.configuration.updated",
+                        category="operations",
+                        outcome="success",
+                        severity="info",
+                        resource_type="payment_provider",
+                        resource_id=provider.id,
+                        request_id=request_id,
+                        details={
+                            "updated_fields": sorted(str(key) for key in patch.keys()),
+                        },
+                    ),
+                )
             session.commit()
             session.refresh(provider)
             return self._serialize(provider)

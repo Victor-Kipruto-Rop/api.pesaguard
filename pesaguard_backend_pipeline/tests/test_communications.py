@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 
+import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -17,6 +18,7 @@ from pesaguard_backend_pipeline.communications.webhooks import process_delivery_
 from pesaguard_backend_pipeline.communications.events import build_notification_event, discrepancy_notification_event
 from pesaguard_backend_pipeline.communications.core.state_machine import InvalidNotificationTransition, transition
 from pesaguard_backend_pipeline.models import Base
+from pesaguard_backend_pipeline.communications.providers.base import ProviderAdapter
 
 
 class FakeAfricasTalkingClient:
@@ -47,6 +49,11 @@ def _session():
 
     Base.metadata.create_all(engine)
     return sessionmaker(bind=engine)()
+
+
+def test_provider_adapter_requires_send_implementation():
+    with pytest.raises(TypeError, match="abstract"):
+        ProviderAdapter()
 
 
 def test_africas_talking_adapter_normalizes_and_returns_provider_message():

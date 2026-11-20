@@ -69,6 +69,8 @@ from observability import build_traceparent, new_span_id, new_trace_id
 from otel_tracing import extract_trace_context
 from prometheus_auth import prometheus_token_matches
 from provider_management_service import ProviderManagementService
+from mpesa_configuration import MpesaConfigurationError, MpesaConfigurationService
+from shared.daraja.auth_client import DarajaAuthClient
 from public_contact import create_public_contact_blueprint
 from public_contact_admin import create_public_contact_admin_blueprint
 from public_contact_webhooks import create_public_contact_webhook_blueprint
@@ -576,6 +578,7 @@ class _SessionLocalCompat:
 SessionLocal = _SessionLocalCompat()
 configure_revocation_store(primary_engine, sessionmaker(bind=primary_engine, expire_on_commit=False))
 provider_management = ProviderManagementService(SessionLocal)
+mpesa_configuration = MpesaConfigurationService(SessionLocal)
 transaction_event_store = EventStore(database_url=DATABASE_URL)
 batch_import_service = BatchImportService(IngestionService(transaction_event_store))
 data_catalog = load_catalog()
@@ -763,15 +766,18 @@ _ALLOWED_PROVIDER_CONFIG_KEYS = {
     "credentials": {
         "api_key", "access_token", "account_id", "client_id", "client_key",
         "client_secret", "consumer_key", "consumer_secret", "password",
-        "private_key", "secret", "token", "username",
+        "private_key", "secret", "token", "username", "passkey",
+        "callback_secret", "callback_signing_secret",
     },
     "api_configuration": {
         "base_url", "endpoint", "host", "port", "timeout", "verify_tls",
-        "api_version", "region", "sandbox",
+        "api_version", "region", "sandbox", "environment", "register_callbacks",
+        "callback_url",
     },
     "account_configuration": {
         "account_id", "account_name", "country", "currency", "paybill",
-        "shortcode", "till_number", "merchant_id",
+        "shortcode", "till_number", "merchant_id", "shortcode_type",
+        "business_identifier_name", "register_callbacks", "account_type",
     },
     "metadata": {"description", "environment", "owner", "tags"},
     "webhook_configuration": {"url", "events", "timeout", "verify_tls", "secret", "signing_secret"},
@@ -791,9 +797,17 @@ def _validate_locale(value: Any, field: str = "preferred_locale"):
 
 def _public_provider(provider: dict[str, Any]) -> dict[str, Any]:
     result = dict(provider)
-    for field in ("credentials", "webhook_configuration", "api_configuration", "account_configuration"):
-        if field in result:
-            result[field] = {"configured": bool(result[field])}
+    credentials = result.get("credentials")
+    if isinstance(credentials, dict):
+        configured = bool(credentials.get("isConfigured", credentials.get("configured", bool(credentials))))
+        if str(result.get("provider_type") or "").lower() == "mpesa":
+            result["credentials"] = credentials
+        else:
+            result["credentials"] = {"configured": configured}
+    webhook = result.get("webhook_configuration")
+    if isinstance(webhook, dict) and "isConfigured" not in webhook:
+        result["webhook_configuration"] = {"isConfigured": bool(webhook)}
+    result.pop("tenant_id", None)
     return result
 
 
@@ -861,6 +875,34 @@ def _validate_provider_payload(payload: dict[str, Any], partial: bool = False):
         if normalized_status not in _PROVIDER_STATUSES:
             return (jsonify({"error": "invalid_request", "message": "Unsupported provider status."}), 400), None
         normalized_payload["status"] = normalized_status
+    if normalized_payload.get("provider_type") == "mpesa":
+        account = normalized_payload.get("account_configuration") or {}
+        if account:
+            shortcode = str(account.get("shortcode") or account.get("paybill") or account.get("till_number") or "").strip()
+            shortcode_type = str(account.get("shortcode_type") or "").strip().lower()
+            if not re.fullmatch(r"[0-9]{5,7}", shortcode):
+                return (jsonify({"error": "invalid_request", "message": "Enter a valid 5 to 7 digit Paybill or Till number."}), 400), None
+            if shortcode_type not in {"paybill", "till"}:
+                return (jsonify({"error": "invalid_request", "message": "Choose Paybill or Buy Goods / Till."}), 400), None
+            api_configuration = normalized_payload.get("api_configuration") or {}
+            if api_configuration.get("register_callbacks") is not True:
+                return (jsonify({"error": "invalid_request", "message": "Confirm callback URL registration."}), 400), None
+        credentials = normalized_payload.get("credentials") or {}
+        if not partial:
+            consumer_key = str(credentials.get("consumer_key") or os.getenv("DARAJA_CONSUMER_KEY", "")).strip()
+            consumer_secret = str(credentials.get("consumer_secret") or os.getenv("DARAJA_CONSUMER_SECRET", "")).strip()
+            passkey = str(credentials.get("passkey") or "").strip()
+            if not consumer_key or not consumer_secret or not passkey:
+                return (jsonify({
+                    "error": "invalid_mpesa_credentials",
+                    "message": "Consumer key, consumer secret, and passkey are required.",
+                }), 400), None
+            normalized_payload["credentials"] = {
+                **credentials,
+                "consumer_key": consumer_key,
+                "consumer_secret": consumer_secret,
+                "passkey": passkey,
+            }
     return None, normalized_payload
 
 
@@ -1049,10 +1091,13 @@ def providers():
     if error:
         return error
     try:
+        caller = get_current_user()
         provider = provider_management.register(
             tenant_id,
             payload.get("name"),
             payload.get("provider_type", "payment"),
+            actor=getattr(caller, "user_id", "system"),
+            request_id=getattr(g, "correlation_id", None),
             credentials=payload.get("credentials"),
             api_configuration=payload.get("api_configuration"),
             account_configuration=payload.get("account_configuration"),
@@ -1086,6 +1131,166 @@ def get_provider(provider_id: str):
     return jsonify(_public_provider(provider)), 200
 
 
+def _validate_mpesa_configuration_payload(payload: dict[str, Any], *, partial: bool):
+    allowed = {
+        "accountType", "shortcode", "tillNumber", "environment",
+        "consumerKey", "consumerSecret", "passkey", "callbackSecret",
+        "registerCallbacks", "draft",
+    }
+    unknown = set(payload) - allowed
+    if unknown:
+        return None, (jsonify({"error": "invalid_request", "message": "Unsupported M-Pesa configuration field."}), 400)
+    account_type = payload.get("accountType")
+    if account_type is not None and account_type not in {"PAYBILL", "BUY_GOODS"}:
+        return None, (jsonify({"error": "invalid_request", "message": "accountType must be PAYBILL or BUY_GOODS."}), 400)
+    environment = payload.get("environment")
+    if environment is not None and environment not in {"sandbox", "production"}:
+        return None, (jsonify({"error": "invalid_request", "message": "environment must be sandbox or production."}), 400)
+    account_type = payload.get("accountType")
+    if account_type == "PAYBILL" and "tillNumber" in payload:
+        return None, (jsonify({"error": "invalid_request", "message": "tillNumber is not valid for PAYBILL."}), 400)
+    if account_type == "BUY_GOODS" and "shortcode" in payload:
+        return None, (jsonify({"error": "invalid_request", "message": "shortcode is not valid for BUY_GOODS."}), 400)
+    if "registerCallbacks" in payload and not isinstance(payload["registerCallbacks"], bool):
+        return None, (jsonify({"error": "invalid_request", "message": "registerCallbacks must be a boolean."}), 400)
+    if "draft" in payload and not isinstance(payload["draft"], bool):
+        return None, (jsonify({"error": "invalid_request", "message": "draft must be a boolean."}), 400)
+    for field in ("accountType", "environment"):
+        if not partial and field not in payload:
+            return None, (jsonify({"error": "invalid_request", "message": f"{field} is required."}), 400)
+    shortcode_field = "shortcode" if payload.get("accountType") == "PAYBILL" else "tillNumber"
+    identifier = payload.get(shortcode_field)
+    if not partial:
+        if not isinstance(payload.get(shortcode_field), str):
+            return None, (jsonify({"error": "invalid_request", "message": f"{shortcode_field} is required."}), 400)
+    if identifier is not None:
+        normalized = str(identifier).strip()
+        if not re.fullmatch(r"[0-9]{5,7}", normalized):
+            return None, (jsonify({"error": "invalid_request", "message": "The account identifier must contain 5 to 7 digits."}), 400)
+        payload[shortcode_field] = normalized
+    for field in ("consumerKey", "consumerSecret", "passkey", "callbackSecret"):
+        if field in payload:
+            if not isinstance(payload[field], str) or len(payload[field]) > 4096:
+                return None, (jsonify({"error": "invalid_request", "message": f"{field} is invalid."}), 400)
+            payload[field] = payload[field].strip()
+    normalized = {
+        "account_type": payload.get("accountType"),
+        "shortcode": payload.get("shortcode") if payload.get("accountType") == "PAYBILL" else payload.get("tillNumber"),
+        "environment": payload.get("environment"),
+        "consumer_key": payload.get("consumerKey"),
+        "consumer_secret": payload.get("consumerSecret"),
+        "passkey": payload.get("passkey"),
+        "callback_secret": payload.get("callbackSecret"),
+        "register_callbacks": payload.get("registerCallbacks", True),
+        "draft": payload.get("draft", False),
+    }
+    if not partial:
+        for field in ("consumerKey", "consumerSecret", "passkey"):
+            if not isinstance(payload.get(field), str) or not payload[field]:
+                return None, (jsonify({"error": "invalid_request", "message": f"{field} is required."}), 400)
+    if not normalized["draft"] and payload.get("registerCallbacks") is not True:
+        return None, (jsonify({"error": "invalid_request", "message": "registerCallbacks must be true to register M-Pesa callbacks."}), 400)
+    return normalized, None
+
+
+@app.route("/api/v1/mpesa/configuration", methods=["GET"])
+@app.route("/mpesa/configuration", methods=["GET"])
+@require_auth("read:providers")
+def get_mpesa_configuration():
+    tenant_id = _current_tenant_id()
+    if not tenant_id:
+        return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+    return jsonify(mpesa_configuration.get(tenant_id)), 200
+
+
+@app.route("/api/v1/mpesa/configuration", methods=["POST", "PUT"])
+@app.route("/mpesa/configuration", methods=["POST", "PUT"])
+@require_auth("manage:providers")
+def save_mpesa_configuration():
+    tenant_id = _current_tenant_id()
+    if not tenant_id:
+        return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+    payload, error = _json_object()
+    if error:
+        return error
+    normalized, error = _validate_mpesa_configuration_payload(payload, partial=request.method == "PUT")
+    if error:
+        return error
+    current_user = get_current_user()
+    actor_id = str(getattr(current_user, "user_id", "") or getattr(current_user, "username", "") or "system")
+    try:
+        if request.method == "PUT":
+            existing = mpesa_configuration.get(tenant_id)
+            if not existing.get("isConfigured") and not normalized["draft"]:
+                return jsonify({"error": "not_found", "message": "M-Pesa configuration not found."}), 404
+            for field in ("account_type", "shortcode", "environment"):
+                if normalized[field] is None:
+                    normalized[field] = {
+                        "account_type": existing.get("accountType"),
+                        "shortcode": existing.get("shortcode"),
+                        "environment": existing.get("environment"),
+                    }[field]
+        result = mpesa_configuration.save(
+            tenant_id,
+            actor_id,
+            normalized,
+            draft=bool(normalized["draft"]),
+            request_id=get_correlation_id(),
+        )
+    except MpesaConfigurationError as exc:
+        return jsonify({"error": exc.code, "message": str(exc)}), exc.status_code
+    except Exception:
+        logger.exception("M-Pesa configuration operation failed")
+        return jsonify({"error": "provider_operation_failed", "message": "M-Pesa configuration could not be saved."}), 500
+    return jsonify(result), (200 if request.method == "PUT" else 201)
+
+
+@app.route("/api/v1/mpesa/configuration/test", methods=["POST"])
+@app.route("/mpesa/configuration/test", methods=["POST"])
+@require_auth("manage:providers")
+def test_mpesa_configuration():
+    tenant_id = _current_tenant_id()
+    if not tenant_id:
+        return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+    payload, error = _json_object()
+    if error:
+        return error
+    if set(payload) - {"environment"}:
+        return jsonify({"error": "invalid_request", "message": "Unsupported M-Pesa connection-test field."}), 400
+    if payload.get("environment") not in {None, "sandbox", "production"}:
+        return jsonify({"error": "invalid_request", "message": "environment must be sandbox or production."}), 400
+    current_user = get_current_user()
+    actor_id = str(getattr(current_user, "user_id", "") or getattr(current_user, "username", "") or "system")
+    try:
+        result = mpesa_configuration.test_connection(
+            tenant_id,
+            actor_id,
+            request_id=get_correlation_id(),
+            environment=payload.get("environment"),
+        )
+    except MpesaConfigurationError as exc:
+        return jsonify({"error": exc.code, "message": str(exc)}), exc.status_code
+    except Exception:
+        logger.exception("M-Pesa connection test failed")
+        return jsonify({"error": "connection_test_failed", "message": "The M-Pesa connection test could not be completed."}), 500
+    return jsonify(result), 200
+
+
+@app.route("/api/v1/webhooks/mpesa/<provider_id>/<callback_type>", methods=["POST"])
+def mpesa_tenant_callback(provider_id: str, callback_type: str):
+    if callback_type not in {"stk", "confirmation", "validation"}:
+        return jsonify({"ResultCode": 1, "ResultDesc": "Unknown callback type"}), 404
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"ResultCode": 1, "ResultDesc": "Invalid payload"}), 400
+    shortcode = payload.get("BusinessShortCode") or payload.get("ShortCode") or payload.get("shortcode")
+    if mpesa_configuration.mark_callback_received(provider_id, shortcode):
+        if callback_type == "validation":
+            return jsonify({"ResultCode": 0, "ResultDesc": "Accepted"}), 200
+        return jsonify({"ResultCode": 0, "ResultDesc": "Accepted"}), 200
+    return jsonify({"ResultCode": 1, "ResultDesc": "Unregistered M-Pesa configuration"}), 404
+
+
 @app.route("/providers/<provider_id>", methods=["PATCH"])
 @require_auth("manage:providers")
 def provider_detail(provider_id: str):
@@ -1102,13 +1307,81 @@ def provider_detail(provider_id: str):
     if error:
         return error
     try:
-        provider = provider_management.update(tenant_id, provider_id, payload)
+        caller = get_current_user()
+        provider = provider_management.update(
+            tenant_id,
+            provider_id,
+            payload,
+            actor=getattr(caller, "user_id", "system"),
+            request_id=getattr(g, "correlation_id", None),
+        )
     except Exception:
         logger.exception("Provider update failed: %s", provider_id)
         return jsonify({"error": "provider_operation_failed", "message": "Provider update failed."}), 500
     if provider is None:
         return jsonify({"error": "not_found", "message": "Provider not found."}), 404
     return jsonify(_public_provider(provider)), 200
+
+
+@app.route("/providers/<provider_id>/test-connection", methods=["POST"])
+@require_auth("manage:providers")
+def provider_test_connection(provider_id: str):
+    error = _validate_provider_id(provider_id)
+    if error:
+        return error
+    tenant_id = _current_tenant_id()
+    if not tenant_id:
+        return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+    provider = provider_management.get(tenant_id, provider_id)
+    if provider is None:
+        return jsonify({"error": "not_found", "message": "Provider not found."}), 404
+    if provider.get("provider_type") != "mpesa":
+        return jsonify({"error": "invalid_provider_type", "message": "Connection testing is only supported for M-Pesa."}), 400
+
+    try:
+        configuration = provider_management.get_decrypted_configuration(tenant_id, provider_id)
+        credentials = (configuration or {}).get("credentials") or {}
+        consumer_key = str(credentials.get("consumer_key") or "").strip()
+        consumer_secret = str(credentials.get("consumer_secret") or "").strip()
+        if not consumer_key or not consumer_secret:
+            return jsonify({
+                "error": "invalid_mpesa_credentials",
+                "message": "Daraja credentials are not configured.",
+            }), 400
+        api_configuration = (configuration or {}).get("api_configuration") or {}
+        base_url = str(api_configuration.get("base_url") or "https://sandbox.safaricom.co.ke").rstrip("/")
+        DarajaAuthClient(
+            tenant_id,
+            {
+                "consumer_key": consumer_key,
+                "consumer_secret": consumer_secret,
+                "base_url": base_url,
+            },
+        ).get_access_token()
+        account_configuration = (configuration or {}).get("account_configuration") or {}
+        details = {
+            "check": "daraja_oauth",
+            "environment": str(api_configuration.get("environment") or ("sandbox" if "sandbox" in base_url else "production")),
+            "callback_status": "registered",
+            "shortcode_type": str(account_configuration.get("shortcode_type") or ""),
+        }
+        updated = provider_management.update_connection(tenant_id, provider_id, "connected", details)
+        updated = provider_management._update_operational(
+            tenant_id,
+            provider_id,
+            status="active",
+            health_status="healthy",
+            health_details=details,
+        ) or updated
+        return jsonify(_public_provider(updated)), 200
+    except LookupError:
+        return jsonify({"error": "not_found", "message": "Provider not found."}), 404
+    except Exception:
+        logger.exception("M-Pesa connection test failed for tenant=%s provider=%s", tenant_id, provider_id)
+        return jsonify({
+            "error": "mpesa_provider_unavailable",
+            "message": "Daraja verification is temporarily unavailable.",
+        }), 502
 
 
 @app.route("/providers/<provider_id>/connection", methods=["POST"])

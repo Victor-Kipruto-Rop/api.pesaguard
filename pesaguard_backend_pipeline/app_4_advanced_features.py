@@ -50,6 +50,7 @@ from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatc
 from flask import Flask, Response, jsonify, redirect, request, g
 from sqlalchemy import create_engine, func
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.orm.attributes import flag_modified
@@ -78,6 +79,8 @@ from pesaguard_backend_pipeline.models import (
     PasswordCredential,
     PasswordHistory,
     PasswordPolicy,
+    PasswordResetState,
+    PasswordResetRequestLimit,
     EmailNotification,
     Organization,
     OrganizationMembership,
@@ -114,6 +117,7 @@ from pesaguard_backend_pipeline.communications.mailer import (
     send_login_security_otp_email,
     send_new_login_detected_email,
     send_password_changed_email,
+    send_password_reset_email,
     send_password_reset_otp_email,
     send_resend_otp_email,
     send_verification_otp_email,
@@ -1108,6 +1112,80 @@ def _password_reset_token_hash(token: str, user_id: str = "") -> str:
     return hmac.new(os.getenv("JWT_SECRET_KEY", "").encode("utf-8"), message, hashlib.sha256).hexdigest()
 
 
+def _password_reset_request_email_hash(email: str) -> str:
+    return _password_reset_token_hash(email, "request_rate_limit")
+
+
+def _utc_datetime(value: datetime) -> datetime:
+    return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+
+
+def _password_reset_request_allowed(session, email: str, now: datetime) -> bool:
+    email_hash = _password_reset_request_email_hash(email)
+    values = {
+        "email_hash": email_hash,
+        "window_started_at": now,
+        "request_count": 0,
+        "last_requested_at": None,
+        "created_at": now,
+        "updated_at": now,
+    }
+    dialect = session.get_bind().dialect.name
+    if dialect == "postgresql":
+        session.execute(
+            postgresql_insert(PasswordResetRequestLimit)
+            .values(**values)
+            .on_conflict_do_nothing(index_elements=["email_hash"])
+        )
+    elif dialect == "sqlite":
+        session.execute(
+            sqlite_insert(PasswordResetRequestLimit)
+            .values(**values)
+            .on_conflict_do_nothing(index_elements=["email_hash"])
+        )
+    elif session.query(PasswordResetRequestLimit).filter_by(email_hash=email_hash).first() is None:
+        session.add(PasswordResetRequestLimit(**values))
+        session.flush()
+
+    rate_limit_row = session.query(PasswordResetRequestLimit).filter_by(
+        email_hash=email_hash,
+    ).with_for_update().one()
+    window_started_at = _utc_datetime(rate_limit_row.window_started_at)
+    last_requested_at = (
+        _utc_datetime(rate_limit_row.last_requested_at)
+        if rate_limit_row.last_requested_at is not None else None
+    )
+    if last_requested_at and now - last_requested_at < timedelta(seconds=60):
+        return False
+    if now - window_started_at >= timedelta(hours=1):
+        rate_limit_row.window_started_at = now
+        rate_limit_row.request_count = 0
+    if rate_limit_row.request_count >= 5:
+        return False
+    rate_limit_row.request_count += 1
+    rate_limit_row.last_requested_at = now
+    rate_limit_row.updated_at = now
+    return True
+
+
+def _password_reset_app_base_url() -> str:
+    configured = os.getenv("PESAGUARD_APP_URL", "https://app.pesaguard.co.ke").strip().rstrip("/")
+    parsed = urlparse(configured)
+    if (
+        parsed.scheme not in {"https", "http"}
+        or not parsed.netloc
+        or parsed.path
+        or parsed.query
+        or parsed.fragment
+        or parsed.username
+        or parsed.password
+    ):
+        raise RuntimeError("PESAGUARD_APP_BASE_URL must be an application origin.")
+    if runtime_environment() == "production" and parsed.scheme != "https":
+        raise RuntimeError("PESAGUARD_APP_BASE_URL must use HTTPS in production.")
+    return configured
+
+
 def _active_password_credential(session, user_id: str, tenant_id: str) -> Optional[PasswordCredential]:
     return session.query(PasswordCredential).filter_by(
         user_id=user_id,
@@ -1386,7 +1464,7 @@ def _normalize_registration_email(value: Any) -> Optional[str]:
     """Normalize and validate an email without accepting display-name or control input."""
     if not isinstance(value, str):
         return None
-    normalized = value.strip().casefold()
+    normalized = value.strip().lower()
     if len(normalized) > 254 or any(ord(char) < 33 for char in normalized):
         return None
     if not re.fullmatch(r"[^@\s]{1,64}@[^@\s]{1,255}\.[^@\s]{2,63}", normalized):
@@ -1571,6 +1649,48 @@ def _deliver_password_reset_email(
     if status == "failed":
         logger.error("Password reset email delivery failed: %s", error)
     return delivered or status == "skipped"
+
+
+def _deliver_password_reset_link(
+    tenant_id: str,
+    user_id: str,
+    email: str,
+    reset_id: str,
+    reset_url: str,
+) -> bool:
+    result = send_password_reset_email(
+        to=email,
+        reset_url=reset_url,
+        user_id=user_id,
+        reset_id=reset_id,
+        expires_in_minutes=15,
+    )
+    delivered = result.ok
+    session = SessionLocal()
+    try:
+        session.add(EmailNotification(
+            id=f"email_{uuid.uuid4().hex[:12]}",
+            tenant_id=tenant_id,
+            recipient_email=email,
+            report_type="password_reset",
+            subject="Reset your PesaGuard password",
+            status="sent" if delivered else "failed",
+            content_hash=hashlib.sha256(
+                f"password-reset-link:{user_id}:{reset_id}".encode("utf-8")
+            ).hexdigest(),
+            error_message=result.error_code if not delivered else None,
+            sent_at=_now_utc() if delivered else None,
+            created_at=_now_utc(),
+        ))
+        session.commit()
+    except SQLAlchemyError:
+        session.rollback()
+        logger.exception("Password reset email audit persistence failed (user_id=%s).", user_id)
+    finally:
+        session.close()
+    if not delivered:
+        logger.error("Password reset link delivery failed (user_id=%s).", user_id)
+    return delivered
 
 
 def _create_email_verification_state(
@@ -5540,6 +5660,184 @@ def verify_session_step_up():
         }), 200
     finally:
         session.close()
+
+
+@_idempotent_route("/auth/forgot-password", methods=["POST"])
+@rate_limit(max_requests_per_minute=10, tokens_per_request=1, endpoint_name="auth_forgot_password")
+def forgot_password():
+    """Issue a single-use, hashed reset link without revealing account existence."""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "invalid_request", "message": "A valid email address is required."}), 400
+    email = _normalize_registration_email(data.get("email"))
+    if not email:
+        return jsonify({"error": "invalid_request", "message": "A valid email address is required."}), 400
+
+    app_base_url = _password_reset_app_base_url()
+    now = _now_utc()
+    reset_id = ""
+    reset_token = ""
+    recipient = ""
+    tenant_id = ""
+    user_id = ""
+    session = SessionLocal()
+    try:
+        request_allowed = _password_reset_request_allowed(session, email, now)
+        if request_allowed:
+            accounts = session.query(UserAccount).filter(
+                UserAccount.email == email,
+            ).with_for_update().limit(2).all()
+            if len(accounts) == 1:
+                account = accounts[0]
+                user_id = account.id
+                tenant_id = account.tenant_id
+                recipient = (account.email or "").strip().lower()
+                session.query(PasswordResetState).filter_by(
+                    user_id=user_id,
+                    tenant_id=tenant_id,
+                    status="PENDING",
+                ).update(
+                    {PasswordResetState.status: "REVOKED"},
+                    synchronize_session=False,
+                )
+                reset_id = f"reset_{uuid.uuid4().hex}"
+                reset_token = secrets.token_urlsafe(32)
+                session.add(PasswordResetState(
+                    reset_id=reset_id,
+                    user_id=user_id,
+                    tenant_id=tenant_id,
+                    token_hash=hashlib.sha256(reset_token.encode("utf-8")).hexdigest(),
+                    status="PENDING",
+                    requested_at=now,
+                    expires_at=now + timedelta(minutes=15),
+                    consumed_at=None,
+                    attempts=0,
+                ))
+        session.commit()
+    finally:
+        session.close()
+
+    if reset_token:
+        reset_url = f"{app_base_url}/reset-password?{urlencode({'token': reset_token})}"
+        _deliver_password_reset_link(tenant_id, user_id, recipient, reset_id, reset_url)
+
+    response = jsonify({"status": "accepted"})
+    response.headers["Cache-Control"] = "no-store"
+    return response, 202
+
+
+@_idempotent_route("/auth/reset-password", methods=["POST"])
+@rate_limit(max_requests_per_minute=10, tokens_per_request=1, endpoint_name="auth_reset_password_link")
+def reset_password_link_confirm():
+    """Atomically consume a reset link, rotate the password, and revoke sessions."""
+    data = request.get_json(silent=True)
+    token = data.get("token") if isinstance(data, dict) else None
+    new_password = data.get("new_password") if isinstance(data, dict) else None
+    if not isinstance(token, str) or not token or len(token) > 256 or not isinstance(new_password, str):
+        return jsonify({"error": "invalid_request", "message": "A reset token and new password are required."}), 400
+    policy_error = _password_policy_error(new_password)
+    if policy_error:
+        return jsonify({"error": "weak_password", "message": policy_error}), 400
+
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    now = _now_utc()
+    invalid_token_response = (
+        jsonify({
+            "error": "invalid_reset_token",
+            "message": "The password reset link is invalid or has expired. Request a new one to continue.",
+        }),
+        400,
+    )
+    session_ids: list[str] = []
+    account_email = ""
+    account_id = ""
+    account_tenant_id = ""
+    reset_id = ""
+    session = SessionLocal()
+    try:
+        reset_state = session.query(PasswordResetState).filter_by(
+            token_hash=token_hash,
+        ).with_for_update().first()
+        if (
+            reset_state is None
+            or reset_state.status != "PENDING"
+            or reset_state.consumed_at is not None
+            or _is_expired(reset_state.expires_at)
+        ):
+            return invalid_token_response
+
+        account = session.query(UserAccount).filter_by(
+            id=reset_state.user_id,
+            tenant_id=reset_state.tenant_id,
+        ).with_for_update().first()
+        if account is None:
+            return invalid_token_response
+
+        try:
+            _rotate_password_credential(session, account, new_password, "password reset")
+        except ValueError as exc:
+            session.rollback()
+            if str(exc) == "password_reuse":
+                return jsonify({"error": "password_reuse", "message": "The new password was recently used."}), 400
+            raise
+
+        reset_state.status = "USED"
+        reset_state.consumed_at = now
+        attrs = dict(account.attributes or {})
+        attrs["password_updated_at"] = now.isoformat()
+        account.attributes = attrs
+        account.authorization_version = int(account.authorization_version or 0) + 1
+        _upsert_user_identity(
+            session,
+            account,
+            email_verified=bool(attrs.get("email_verified", False)),
+        )
+        session_ids = [
+            row.id for row in session.query(UserSession.id).filter(
+                UserSession.user_id == account.id,
+                UserSession.tenant_id == account.tenant_id,
+                UserSession.active.is_(True),
+            ).all()
+        ]
+        if session_ids:
+            session.query(UserSession).filter(UserSession.id.in_(session_ids)).update({
+                UserSession.active: False,
+                UserSession.revoked_at: now,
+            }, synchronize_session=False)
+        reset_id = reset_state.reset_id
+        account_id = account.id
+        account_email = (account.email or "").strip().lower()
+        account_tenant_id = account.tenant_id
+        session.add(ActionAuditEntry(
+            tenant_id=account_tenant_id,
+            actor=account_id,
+            actor_id=account_id,
+            actor_type="user",
+            action="PASSWORD_RESET_COMPLETED",
+            category="security",
+            outcome="success",
+            resource_type="user_identity",
+            resource_id=account_id,
+            details={"method": "email_reset_link"},
+            idempotency_key=f"password-reset-completed:{reset_id}",
+            created_at=now,
+        ))
+        session.commit()
+    finally:
+        session.close()
+
+    for session_id in session_ids:
+        try:
+            AuthRBAC.revoke_session_tokens(session_id, reason="password reset")
+        except AuthenticationUnavailable:
+            logger.exception(
+                "Refresh-token revocation failed after session invalidation (session_id=%s).",
+                session_id,
+            )
+    _send_password_changed_alert(account_id, account_email, reset_id)
+    response = jsonify({"status": "success", "message": "Password reset successful."})
+    response.headers["Cache-Control"] = "no-store"
+    return response, 200
 
 
 @_idempotent_route("/auth/password-reset/request", methods=["POST"])

@@ -56,7 +56,22 @@ def reset_in_memory_login_rate_limits(monkeypatch):
             self.limiter.set_limits(max_per_minute)
             return self.limiter.is_allowed(client_id, endpoint, tokens_required)
 
+        def record_distinct(self, client_id, endpoint, value, window_seconds):
+            return self.limiter.record_distinct(client_id, endpoint, value, window_seconds)
+
+        def release_distinct(self, client_id, endpoint, value):
+            self.limiter.release_distinct(client_id, endpoint, value)
+
+        def reserve_distinct(self, client_id, endpoint, value, window_seconds, max_values):
+            return self.limiter.reserve_distinct(
+                client_id, endpoint, value, window_seconds, max_values
+            )
+
+        def reset(self, client_id, endpoint):
+            self.limiter.reset(client_id, endpoint)
+
     test_redis_limiter = InMemoryRedisLimiter()
+    monkeypatch.setattr(rate_limiter, "RedisRateLimiter", InMemoryRedisLimiter)
     monkeypatch.setattr(rate_limiter, "ENABLE_REDIS_RATE_LIMITING", True)
     monkeypatch.setattr(rate_limiter, "_redis_limiter", test_redis_limiter)
 

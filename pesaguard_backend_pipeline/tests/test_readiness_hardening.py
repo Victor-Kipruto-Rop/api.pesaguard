@@ -368,7 +368,16 @@ def test_public_contact_cors_preflight_accepts_public_website(dashboard_client, 
     import rate_limiter
 
     monkeypatch.setattr(rate_limiter, "runtime_environment", lambda: "development")
-    monkeypatch.setattr(rate_limiter, "ENABLE_REDIS_RATE_LIMITING", False)
+    monkeypatch.setattr(rate_limiter, "ENABLE_REDIS_RATE_LIMITING", True)
+    monkeypatch.setattr(
+        rate_limiter,
+        "_redis_limiter",
+        type(
+            "_AllowedRedisLimiter",
+            (),
+            {"is_allowed": lambda *_args, **_kwargs: (True, {})},
+        )(),
+    )
 
     response = client.options(
         "/public/contact",

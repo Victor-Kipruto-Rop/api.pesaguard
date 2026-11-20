@@ -52,6 +52,10 @@ def _create_user(client, username: str, email: str, tenant_id: str):
         json={"email": email, "token": payload["verification_token"], "tenant_id": tenant_id},
     )
     assert verification.status_code == 200
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
+        account.attributes = {**(account.attributes or {}), "onboarding_completed": True}
+        session.commit()
 
 
 def _login(

@@ -1020,6 +1020,22 @@ class PasswordResetState(Base):
     attempts = Column(Integer, nullable=False, default=0, server_default="0")
 
 
+class PasswordResetRequestLimit(Base):
+    """Per-normalized-email reset request limits without storing the address."""
+
+    __tablename__ = "iam_password_reset_request_limits"
+    __table_args__ = (
+        CheckConstraint("request_count >= 0", name="ck_password_reset_request_count_nonnegative"),
+    )
+
+    email_hash = Column(String(64), primary_key=True)
+    window_started_at = Column(DateTime(timezone=True), nullable=False)
+    request_count = Column(Integer, nullable=False, default=0, server_default="0")
+    last_requested_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+
+
 class PasswordPolicy(Base):
     """Configurable password-age policy at platform, organization, or tenant scope."""
 
