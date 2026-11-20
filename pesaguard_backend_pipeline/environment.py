@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
@@ -66,6 +67,30 @@ def required_env(name: str) -> str:
     if value is None or not value.strip():
         raise RuntimeError(f"{name} must be configured")
     return value
+
+
+def validate_google_oidc_environment(*, required: bool = False) -> None:
+    """Fail fast for incomplete Google OIDC configuration without exposing values."""
+    names = ("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GOOGLE_REDIRECT_URI")
+    configured = [bool(os.getenv(name, "").strip()) for name in names]
+    if not required and not any(configured):
+        return
+    values = {name: required_env(name).strip() for name in names}
+    redirect = urlsplit(values["GOOGLE_REDIRECT_URI"])
+    if (
+        redirect.scheme != "https"
+        or not redirect.hostname
+        or redirect.username
+        or redirect.password
+        or redirect.query
+        or redirect.fragment
+        or redirect.path.rstrip("/") not in {
+            "/auth/google/callback",
+            "/api/auth/google/callback",
+            "/api/v1/auth/google/callback",
+        }
+    ):
+        raise RuntimeError("GOOGLE_REDIRECT_URI must be an HTTPS Google callback URL")
 
 
 load_backend_env()

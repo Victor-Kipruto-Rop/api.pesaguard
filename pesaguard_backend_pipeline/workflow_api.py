@@ -355,6 +355,15 @@ def create_workflow_blueprint(session_factory):
         body, error = _json_object()
         if error:
             return error
+        requested_status = body.get("status")
+        if requested_status is not None:
+            if requested_status not in VALID_STATUSES[domain]:
+                return jsonify({"error": "unsupported_status", "message": "Unsupported status for this workflow."}), 400
+            if requested_status not in INITIAL_STATUSES[domain]:
+                return jsonify({
+                    "error": "invalid_initial_status",
+                    "message": "The requested status cannot be used at creation; use the audited status-transition workflow.",
+                }), 400
         valid, message = _validate(domain, body, creating=True)
         if message:
             return jsonify({"error": "validation_error", "message": message}), 400
@@ -466,7 +475,10 @@ def create_workflow_blueprint(session_factory):
         try:
             if body.get("version") is not None and body["version"] != record.version:
                 return jsonify({"error": "version_conflict", "message": "The record changed; reload it before retrying.", "current_version": record.version}), 409
-            valid, message = _validate(domain, body, creating=False)
+            validation_body = body
+            if "payload" not in body:
+                validation_body = {**body, "payload": record.payload or {}}
+            valid, message = _validate(domain, validation_body, creating=False)
             if message:
                 return jsonify({"error": "validation_error", "message": message}), 400
             target_payload = valid["payload"] if "payload" in body else dict(record.payload or {})

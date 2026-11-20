@@ -90,5 +90,7 @@ def test_resend_provider_treats_auth_and_validation_errors_as_permanent():
 def test_resend_provider_requires_api_key_and_verified_sender():
     with pytest.raises(PermanentCommunicationError):
         ResendEmailProvider(api_key="", from_email="notifications@pesaguard.co.ke")
-    with pytest.raises(PermanentCommunicationError):
-        ResendEmailProvider(api_key="re_test_key", from_email="")
+    provider = ResendEmailProvider(api_key="re_test_key", from_email="")
+    with pytest.raises(PermanentCommunicationError) as error:
+        provider.send(request())
+    assert error.value.code == "INVALID_SENDER"

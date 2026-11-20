@@ -608,7 +608,7 @@ def rate_limit(
                     )
                 except Exception as exc:
                     logger.warning("Redis rate limiter unavailable, falling back to memory bucket: %s", exc)
-                    if require_distributed_limiter and production:
+                    if require_distributed_limiter:
                         try:
                             from metrics import record_security_event
                             record_security_event()
@@ -626,6 +626,21 @@ def rate_limit(
                     _memory_limiter.set_limits(max_requests_per_minute)
                     allowed, status = _memory_limiter.is_allowed(client_id, endpoint, tokens_per_request)
             else:
+                if require_distributed_limiter:
+                    try:
+                        from metrics import record_security_event
+                        record_security_event()
+                    except Exception:
+                        logger.debug("Unable to record auth rate-limit security event", exc_info=True)
+                    _record_auth_limiter_unavailable()
+                    resp = jsonify({
+                        "error": "rate_limiter_unavailable",
+                        "message": "Request protection is temporarily unavailable.",
+                        "retry_after": 1,
+                    })
+                    resp.status_code = 503
+                    resp.headers["Retry-After"] = "1"
+                    return resp
                 _memory_limiter.set_limits(max_requests_per_minute)
                 allowed, status = _memory_limiter.is_allowed(client_id, endpoint, tokens_per_request)
 

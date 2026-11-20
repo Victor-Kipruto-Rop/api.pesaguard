@@ -10,7 +10,14 @@ from ingestion import IngestionService
 
 
 class FakeEventStore:
-    def mark_processed(self, payload, *, tenant_id, idempotency_key_override):
+    def mark_processed(
+        self,
+        payload,
+        *,
+        tenant_id,
+        idempotency_key_override,
+        provenance_required=False,
+    ):
         return ProcessResult.STORED
 
 

@@ -196,6 +196,7 @@ def test_otp_verification_failure_records_security_event(monkeypatch):
         context_json = Column("context", String, nullable=True)
         expires_at = Column(DateTime, nullable=True)
         consumed_at = Column(DateTime, nullable=True)
+        last_sent_at = Column(DateTime, nullable=True)
         created_at = Column(DateTime, nullable=True)
 
     engine = create_engine("sqlite://")

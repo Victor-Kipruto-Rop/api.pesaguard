@@ -4,10 +4,6 @@ import tempfile
 
 import pytest
 
-# Tests must never inherit credentials or service endpoints from deployment files.
-os.environ["PYTHON_DOTENV_DISABLED"] = "1"
-os.environ.setdefault("PESAGUARD_API_URL", "http://localhost:5001")
-
 TESTS_DIR = os.path.dirname(__file__)
 PACKAGE_DIR = os.path.dirname(TESTS_DIR)
 REPOSITORY_ROOT = os.path.dirname(PACKAGE_DIR)
@@ -23,7 +19,7 @@ test_db_fd, test_db_path = tempfile.mkstemp(
     suffix=".sqlite3",
 )
 os.close(test_db_fd)
-os.environ.setdefault("PYTEST_TEST_DB_URL", f"sqlite:///{test_db_path}")
+os.environ["PYTEST_TEST_DB_URL"] = f"sqlite:///{test_db_path}"
 
 from test_config import configure_test_database  # noqa: E402
 
@@ -47,11 +43,29 @@ configure_revocation_store(
 
 
 @pytest.fixture(autouse=True)
-def reset_in_memory_login_rate_limits():
+def reset_in_memory_login_rate_limits(monkeypatch):
     from app_4_advanced_features import _LOGIN_PROTECTION_LIMITERS
-    from rate_limiter import _memory_limiter
+    import rate_limiter
+    from rate_limiter import TokenBucketRateLimiter, _memory_limiter
 
+    class InMemoryRedisLimiter:
+        def __init__(self):
+            self.limiter = TokenBucketRateLimiter()
+
+        def is_allowed(self, client_id, endpoint, max_per_minute, tokens_required=1):
+            self.limiter.set_limits(max_per_minute)
+            return self.limiter.is_allowed(client_id, endpoint, tokens_required)
+
+    test_redis_limiter = InMemoryRedisLimiter()
+    monkeypatch.setattr(rate_limiter, "ENABLE_REDIS_RATE_LIMITING", True)
+    monkeypatch.setattr(rate_limiter, "_redis_limiter", test_redis_limiter)
+
+    original_fail_closed = {
+        limiter: limiter.fail_closed
+        for limiter in _LOGIN_PROTECTION_LIMITERS.values()
+    }
     for limiter in _LOGIN_PROTECTION_LIMITERS.values():
+        limiter.fail_closed = False
         with limiter._memory._lock:
             limiter._memory.buckets.clear()
             limiter._memory.distinct_values.clear()
@@ -59,6 +73,8 @@ def reset_in_memory_login_rate_limits():
         _memory_limiter.buckets.clear()
         _memory_limiter.distinct_values.clear()
     yield
+    for limiter, fail_closed in original_fail_closed.items():
+        limiter.fail_closed = fail_closed
 
 
 @pytest.fixture(autouse=True)

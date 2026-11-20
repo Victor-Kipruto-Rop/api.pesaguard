@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import app_4_advanced_features as advanced_features
 import pytest
 from app_4_advanced_features import SessionLocal, _totp_code, app
-from auth_rbac import AuthRBAC, RefreshTokenRecord, User, require_auth
+from auth_rbac import AuthRBAC, RefreshTokenRecord, RefreshTokenRotationInProgress, User, require_auth
 from communications.models import CommunicationOtpChallenge
 from flask import g
 from models import (
@@ -1084,12 +1084,13 @@ def test_refresh_rotation_and_reuse_revoke_the_entire_family(client):
             "ip_address": original_record.ip_address,
         }
 
-    assert AuthRBAC.rotate_refresh_token(
-        original,
-        device_id="refresh-device",
-        **refresh_context,
-    ) is None
-    assert AuthRBAC.verify_refresh_token(replacement) is None
+    with pytest.raises(RefreshTokenRotationInProgress):
+        AuthRBAC.rotate_refresh_token(
+            original,
+            device_id="refresh-device",
+            **refresh_context,
+        )
+    assert AuthRBAC.verify_refresh_token(replacement) is not None
 
     with SessionLocal() as session:
         record = session.query(RefreshTokenRecord).filter_by(

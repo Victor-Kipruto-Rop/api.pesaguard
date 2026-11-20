@@ -6,7 +6,7 @@ on-call schedules, advanced search, rate limiting, and audit logging.
 
 from __future__ import annotations
 
-from environment import required_env, runtime_environment
+from environment import required_env, runtime_environment, validate_google_oidc_environment
 
 import hashlib
 import hmac
@@ -27,8 +27,10 @@ from io import BytesIO
 from typing import Any, Dict, Iterable, List, Optional
 from urllib.parse import quote, urlencode, urlparse
 
+import jwt
 import qrcode
 import requests
+from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 from webauthn import (
     base64url_to_bytes,
     generate_authentication_options,
@@ -45,8 +47,8 @@ from webauthn.helpers.structs import (
 )
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
-from flask import Flask, Response, jsonify, request, g
-from sqlalchemy import create_engine
+from flask import Flask, Response, jsonify, redirect, request, g
+from sqlalchemy import create_engine, func
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
@@ -56,7 +58,7 @@ from werkzeug.utils import secure_filename
 from werkzeug.exceptions import HTTPException
 
 from pesaguard_backend_pipeline.webhook_manager import WebhookManager
-from pesaguard_backend_pipeline.auth_rbac import AuthenticationUnavailable, AuthRBAC, IdentityAccessService, RefreshTokenRotationInProgress, configure_revocation_store, require_auth, require_tenant_access, require_resource_access, get_current_user
+from pesaguard_backend_pipeline.auth_rbac import AuthenticationUnavailable, AuthRBAC, IdentityAccessService, RefreshTokenRotationInProgress, _jwt_signing_key, configure_revocation_store, require_auth, require_tenant_access, require_resource_access, get_current_user
 from pesaguard_backend_pipeline.rate_limiter import ENABLE_REDIS_RATE_LIMITING, RateLimiter, rate_limit, get_rate_limit_status
 from pesaguard_backend_pipeline.email_service import EmailService
 from pesaguard_backend_pipeline.escalation_engine import EscalationEngine
@@ -69,6 +71,7 @@ from pesaguard_backend_pipeline.models import (
     Report,
     DeadLetter,
     UserAccount,
+    GoogleOAuthState,
     UserIdentity,
     OnboardingEvidenceDocument,
     DeviceIdentity,
@@ -928,15 +931,20 @@ def _incident_belongs_to_tenant(session, incident_id: str, tenant_id: str) -> Op
 def _auth_refresh_cookie_options() -> Dict[str, Any]:
     host = request.host.split(":", 1)[0].strip("[]").lower()
     local_hosts = {"localhost", "127.0.0.1", "::1"}
-    configured_domain = os.getenv("PESAGUARD_COOKIE_DOMAIN")
-    default_domain = ".pesaguard.co.ke" if host == "pesaguard.co.ke" or host.endswith(".pesaguard.co.ke") else ""
-    domain = (configured_domain if configured_domain is not None else default_domain).strip() or None
+    environment = runtime_environment()
+    production = environment in {"production", "staging"}
+    configured_domain = os.getenv("PESAGUARD_COOKIE_DOMAIN", "").strip()
+    default_domain = ".pesaguard.co.ke" if (
+        production or host == "pesaguard.co.ke" or host.endswith(".pesaguard.co.ke")
+    ) else ""
+    domain = ".pesaguard.co.ke" if production else (configured_domain or default_domain or None)
     configured_secure = os.getenv("PESAGUARD_REFRESH_COOKIE_SECURE")
-    secure = (
-        configured_secure.strip().lower() in {"1", "true", "yes", "on"}
-        if configured_secure is not None
-        else request.is_secure or (host not in local_hosts and bool(host))
-    )
+    if production:
+        secure = True
+    elif configured_secure is not None:
+        secure = configured_secure.strip().lower() in {"1", "true", "yes", "on"}
+    else:
+        secure = request.is_secure or (host not in local_hosts and bool(host))
     return {
         "domain": domain,
         "httponly": True,
@@ -952,6 +960,16 @@ def _set_auth_refresh_cookie(response: Response, token: str) -> None:
     response.set_cookie(cookie_name or "pesaguard_refresh_token", token, **_auth_refresh_cookie_options())
 
 
+def _auth_session_cookie_options() -> Dict[str, Any]:
+    options = _auth_refresh_cookie_options()
+    options["path"] = "/"
+    return options
+
+
+def _set_auth_session_cookie(response: Response, token: str) -> None:
+    response.set_cookie("pesaguard_session", token, **_auth_session_cookie_options())
+
+
 def _delete_auth_refresh_cookie(response: Response) -> None:
     cookie_name = os.getenv("PESAGUARD_REFRESH_COOKIE_NAME", "pesaguard_refresh_token").strip()
     options = _auth_refresh_cookie_options()
@@ -959,6 +977,18 @@ def _delete_auth_refresh_cookie(response: Response) -> None:
         cookie_name or "pesaguard_refresh_token",
         domain=options["domain"],
         path=options["path"],
+        secure=options["secure"],
+        httponly=options["httponly"],
+        samesite=options["samesite"],
+    )
+
+
+def _delete_auth_session_cookie(response: Response) -> None:
+    options = _auth_session_cookie_options()
+    response.delete_cookie(
+        "pesaguard_session",
+        domain=options["domain"],
+        path="/",
         secure=options["secure"],
         httponly=options["httponly"],
         samesite=options["samesite"],
@@ -996,8 +1026,12 @@ def _inject_security_headers(response: Response) -> Response:
     response.headers["X-XSS-Protection"] = "1; mode=block"
     response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     request_path = request.path.rstrip("/")
+    if "/auth/" in request_path or request_path.endswith("/auth"):
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
     if request_path.endswith("/auth/logout") and response.status_code < 400:
         _delete_auth_refresh_cookie(response)
+        _delete_auth_session_cookie(response)
     elif "/auth/" in request_path and response.is_json:
         payload = response.get_json(silent=True)
         if isinstance(payload, dict) and isinstance(payload.get("data"), dict):
@@ -1005,6 +1039,7 @@ def _inject_security_headers(response: Response) -> Response:
         refresh_token = payload.get("refresh_token") if isinstance(payload, dict) else None
         if isinstance(refresh_token, str) and refresh_token.strip():
             _set_auth_refresh_cookie(response, refresh_token.strip())
+            _set_auth_session_cookie(response, refresh_token.strip())
     return response
 
 
@@ -1451,7 +1486,7 @@ def _send_welcome_email_once(user_record: UserAccount) -> None:
             logger.error("Welcome email skipped because the account disappeared (user_id=%s).", user_record.id)
             return
         attributes = dict(stored.attributes or {})
-        if attributes.get("welcome_email_sent_at"):
+        if attributes.get("welcome_email_sent_at") or attributes.get("welcomeEmailSentAt"):
             return
         identity = session.get(UserIdentity, stored.id)
         full_name = (
@@ -1470,7 +1505,9 @@ def _send_welcome_email_once(user_record: UserAccount) -> None:
             user_id=stored.id,
         )
         if result.ok:
-            attributes["welcome_email_sent_at"] = _now_utc().isoformat()
+            sent_at = _now_utc().isoformat()
+            attributes["welcome_email_sent_at"] = sent_at
+            attributes["welcomeEmailSentAt"] = sent_at
             stored.attributes = attributes
             session.commit()
             user_record.attributes = attributes
@@ -3576,7 +3613,7 @@ def refresh_auth_tokens():
     token = payload.get("refresh_token") or request.cookies.get(
         os.getenv("PESAGUARD_REFRESH_COOKIE_NAME", "pesaguard_refresh_token").strip()
         or "pesaguard_refresh_token"
-    )
+    ) or request.cookies.get("pesaguard_session")
     if not isinstance(token, str) or not token.strip():
         return _api_error("session_expired", "Your session expired. Verify your email to continue.", 401)
 
@@ -6718,6 +6755,478 @@ def revoke_managed_device(device_id: str):
     for session_id in session_ids:
         AuthRBAC.revoke_session_tokens(session_id, reason="device revoked")
     return _api_success({"status": "device_revoked", "device_id": device_id, "sessions_revoked": len(session_ids)}, 200)
+
+
+class GoogleOIDCError(Exception):
+    def __init__(self, code: str, status_code: int) -> None:
+        super().__init__(code)
+        self.code = code
+        self.status_code = status_code
+
+
+_GOOGLE_OAUTH_COOKIE = "pesaguard_google_oauth"
+_GOOGLE_OAUTH_TTL_SECONDS = 10 * 60
+_GOOGLE_TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token"
+_GOOGLE_JWKS_URI = "https://www.googleapis.com/oauth2/v3/certs"
+_GOOGLE_JWKS_CLIENT = None
+
+
+def _google_oauth_serializer() -> URLSafeTimedSerializer:
+    return URLSafeTimedSerializer(
+        _jwt_signing_key(),
+        salt="pesaguard-google-oauth-state-v1",
+    )
+
+
+def _google_jwks_client():
+    global _GOOGLE_JWKS_CLIENT
+    if _GOOGLE_JWKS_CLIENT is None:
+        _GOOGLE_JWKS_CLIENT = jwt.PyJWKClient(
+            _GOOGLE_JWKS_URI,
+            cache_jwk_set=True,
+            lifespan=300,
+            timeout=5,
+        )
+    return _GOOGLE_JWKS_CLIENT
+
+
+def _google_callback_cookie_options() -> Dict[str, Any]:
+    return {
+        "max_age": _GOOGLE_OAUTH_TTL_SECONDS,
+        "path": "/",
+        "secure": request.is_secure or runtime_environment() in {"production", "staging"},
+        "httponly": True,
+        "samesite": "Lax",
+    }
+
+
+def _google_no_store_response(response: Response) -> Response:
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
+
+
+def _clear_google_oauth_cookie(response: Response) -> Response:
+    response.delete_cookie(
+        _GOOGLE_OAUTH_COOKIE,
+        path="/",
+        secure=request.is_secure or runtime_environment() in {"production", "staging"},
+        httponly=True,
+        samesite="Lax",
+    )
+    return _google_no_store_response(response)
+
+
+def _google_login_redirect(error_code: str) -> Response:
+    app_url = os.getenv("PESAGUARD_APP_URL", "https://app.pesaguard.co.ke").rstrip("/")
+    return redirect(f"{app_url}/login?{urlencode({'error': error_code})}", code=302)
+
+
+def _google_error_response(code: str, status_code: int) -> Response:
+    response = jsonify({"error": code, "code": code})
+    response.status_code = status_code
+    return _clear_google_oauth_cookie(response)
+
+
+def _google_userinfo_from_id_token(token: str, client_id: str) -> Dict[str, Any]:
+    try:
+        header = jwt.get_unverified_header(token)
+        if header.get("alg") != "RS256" or not isinstance(header.get("kid"), str):
+            raise GoogleOIDCError("invalid_id_token", 401)
+        signing_key = _google_jwks_client().get_signing_key_from_jwt(token)
+        claims = jwt.decode(
+            token,
+            signing_key.key,
+            algorithms=["RS256"],
+            audience=client_id,
+            issuer=["https://accounts.google.com", "accounts.google.com"],
+            options={
+                "require": ["iss", "aud", "exp", "iat", "sub", "nonce", "email", "email_verified"],
+                "verify_signature": True,
+                "verify_exp": True,
+                "verify_iat": True,
+                "verify_aud": True,
+                "verify_iss": True,
+            },
+        )
+    except GoogleOIDCError:
+        raise
+    except (jwt.PyJWTError, ValueError, requests.RequestException) as exc:
+        raise GoogleOIDCError("invalid_id_token", 401) from exc
+
+    if not isinstance(claims.get("aud"), str) or not hmac.compare_digest(claims["aud"], client_id):
+        raise GoogleOIDCError("invalid_id_token", 401)
+    if claims.get("email_verified") is not True:
+        raise GoogleOIDCError("EMAIL_NOT_VERIFIED", 403)
+    if not isinstance(claims.get("sub"), str) or not claims["sub"].strip():
+        raise GoogleOIDCError("invalid_id_token", 401)
+    if not isinstance(claims.get("email"), str) or not claims["email"].strip():
+        raise GoogleOIDCError("invalid_id_token", 401)
+    return claims
+
+
+def _consume_google_oauth_state(state: str, nonce: str) -> Optional[str]:
+    now = _now_utc()
+    session = SessionLocal()
+    try:
+        record = session.query(GoogleOAuthState).filter_by(
+            id=hashlib.sha256(state.encode("utf-8")).hexdigest(),
+        ).with_for_update().first()
+        if record is None or record.consumed_at is not None:
+            session.rollback()
+            return None
+        expires_at = record.expires_at
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        if expires_at <= now or not hmac.compare_digest(
+            record.nonce_hash,
+            hashlib.sha256(nonce.encode("utf-8")).hexdigest(),
+        ):
+            session.rollback()
+            return None
+        record.consumed_at = now
+        next_path = _validated_post_otp_path(record.next_path) or "/dashboard"
+        session.commit()
+        return next_path
+    except SQLAlchemyError:
+        session.rollback()
+        logger.error("Google OAuth state could not be consumed.")
+        return None
+    finally:
+        session.close()
+
+
+def _link_google_account(claims: Dict[str, Any]) -> tuple[UserAccount, bool]:
+    email = str(claims["email"]).strip().lower()
+    subject = str(claims["sub"]).strip()
+    now = _now_utc()
+    session = SessionLocal()
+    try:
+        subject_match = session.query(UserAccount).filter_by(
+            google_sub=subject,
+        ).with_for_update().first()
+        email_matches = session.query(UserAccount).filter(
+            func.lower(func.trim(UserAccount.email)) == email,
+        ).with_for_update().all()
+        if len(email_matches) > 1:
+            raise GoogleOIDCError("account_link_failed", 409)
+        email_match = email_matches[0] if email_matches else None
+        if subject_match is not None and email_match is not None and subject_match.id != email_match.id:
+            raise GoogleOIDCError("account_link_failed", 409)
+        account = subject_match or email_match
+        is_new_user = account is None
+        if account is None:
+            tenant_id = f"tenant-{uuid.uuid4().hex}"
+            username = email.split("@", 1)[0][:64] or f"google-{uuid.uuid4().hex[:12]}"
+            account = UserAccount(
+                id=f"user_{uuid.uuid4().hex}",
+                tenant_id=tenant_id,
+                username=username,
+                email=email,
+                google_sub=subject,
+                roles=["operator"],
+                permissions=AuthRBAC._get_permissions_for_roles(["operator"]),
+                attributes={
+                    "email_verified": True,
+                    "email_verified_at": now.isoformat(),
+                    "onboarding_completed": False,
+                    "failed_login_count": 0,
+                },
+                mfa_enabled=False,
+                status="active",
+            )
+            session.add(account)
+            session.flush()
+            given_name = claims.get("given_name")
+            family_name = claims.get("family_name")
+            display_name = claims.get("name")
+            _upsert_user_identity(
+                session,
+                account,
+                email_verified=True,
+                email_verified_at=now,
+                first_name=given_name.strip() if isinstance(given_name, str) and given_name.strip() else None,
+                last_name=family_name.strip() if isinstance(family_name, str) and family_name.strip() else None,
+                display_name=display_name.strip() if isinstance(display_name, str) and display_name.strip() else None,
+            )
+            welcome_required = True
+        else:
+            if account.status not in {"active", "pending_verification"}:
+                raise GoogleOIDCError("account_link_failed", 403)
+            if account.google_sub and not hmac.compare_digest(account.google_sub, subject):
+                raise GoogleOIDCError("account_link_failed", 409)
+            if account.email and account.email.strip().lower() != email:
+                raise GoogleOIDCError("account_link_failed", 409)
+            attributes = dict(account.attributes or {})
+            was_unverified = not bool(attributes.get("email_verified", False))
+            attributes["email_verified"] = True
+            attributes["email_verified_at"] = now.isoformat()
+            attributes.setdefault("onboarding_completed", False)
+            account.attributes = attributes
+            account.email = email
+            account.google_sub = subject
+            account.status = "active"
+            identity = _upsert_user_identity(
+                session,
+                account,
+                email_verified=True,
+                email_verified_at=now,
+            )
+            identity.last_login_at = now
+            identity.last_activity_at = now
+            welcome_required = was_unverified
+
+        device_id = uuid.uuid4().hex
+        session_id = f"sess_{uuid.uuid4().hex[:12]}"
+        user_agent = request.headers.get("User-Agent")
+        ip_address = get_client_ip(request)
+        onboarding_completed = bool((account.attributes or {}).get("onboarding_completed", False))
+        absolute_expires_at = now + timedelta(
+            days=max(1, int(os.getenv("PESAGUARD_SESSION_ABSOLUTE_TIMEOUT_DAYS", "30"))),
+        )
+        session.add(UserSession(
+            id=session_id,
+            tenant_id=account.tenant_id,
+            user_id=account.id,
+            device_id=device_id,
+            user_agent=user_agent,
+            ip_address=ip_address,
+            location_info=_trusted_location_from_request(),
+            state="ACTIVE",
+            active=True,
+            issued_at=now,
+            last_activity_at=now,
+            expires_at=absolute_expires_at,
+            absolute_expires_at=absolute_expires_at,
+            authentication_method="google_oidc",
+            mfa_verified=False,
+            session_metadata={
+                "source": "google-oidc",
+                "device_id": device_id,
+                "email_verified": True,
+                "onboarding_completed": onboarding_completed,
+            },
+        ))
+        identity = session.get(UserIdentity, account.id)
+        if identity is not None:
+            identity.last_login_at = now
+            identity.last_activity_at = now
+        session.commit()
+        account = session.get(UserAccount, account.id)
+        if account is None:
+            raise SQLAlchemyError("Google OIDC account disappeared after commit")
+        account._google_session_id = session_id
+        account._google_device_id = device_id
+        account._google_ip_address = ip_address
+        account._google_user_agent = user_agent
+        account._google_welcome_required = welcome_required
+        return account, welcome_required
+    except GoogleOIDCError:
+        session.rollback()
+        raise
+    except SQLAlchemyError as exc:
+        session.rollback()
+        logger.error("Google OIDC account linking transaction failed.")
+        raise GoogleOIDCError("account_link_failed", 503) from exc
+    finally:
+        session.close()
+
+
+def _google_sign_in_response(account: UserAccount, next_path: str) -> Response:
+    session_id = account._google_session_id
+    device_id = account._google_device_id
+    user_agent = account._google_user_agent
+    ip_address = account._google_ip_address
+    roles = list(account.roles or []) or ["operator"]
+    attributes = dict(account.attributes or {})
+    onboarding_completed = bool(attributes.get("onboarding_completed", False))
+    refresh_token = AuthRBAC.generate_refresh_token(
+        user_id=account.id,
+        username=account.username,
+        tenant_id=account.tenant_id,
+        roles=roles,
+        session_id=session_id,
+        device_id=device_id,
+        user_agent=user_agent,
+        ip_address=ip_address,
+        email_verified=True,
+        onboarding_completed=onboarding_completed,
+    )
+    if account._google_welcome_required:
+        _send_welcome_email_once(account)
+    _send_login_detected_alert(account, session_id)
+    destination = "/onboarding" if not onboarding_completed else next_path
+    response = redirect(
+        f"{os.getenv('PESAGUARD_APP_URL', 'https://app.pesaguard.co.ke').rstrip('/')}{destination}",
+        code=302,
+    )
+    _set_auth_refresh_cookie(response, refresh_token)
+    _set_auth_session_cookie(response, refresh_token)
+    return _clear_google_oauth_cookie(response)
+
+
+def google_auth_start():
+    try:
+        validate_google_oidc_environment(required=True)
+        client_id = required_env("GOOGLE_CLIENT_ID").strip()
+        redirect_uri = required_env("GOOGLE_REDIRECT_URI").strip()
+    except RuntimeError:
+        return _clear_google_oauth_cookie(_google_login_redirect("sso_not_configured"))
+
+    state = secrets.token_urlsafe(32)
+    nonce = secrets.token_urlsafe(32)
+    next_path = _validated_post_otp_path(request.args.get("next")) or "/dashboard"
+    now = _now_utc()
+    session = SessionLocal()
+    try:
+        expired = session.query(GoogleOAuthState).filter(
+            GoogleOAuthState.expires_at < now - timedelta(days=1),
+        ).order_by(GoogleOAuthState.expires_at.asc()).limit(100).all()
+        for record in expired:
+            session.delete(record)
+        session.add(GoogleOAuthState(
+            id=hashlib.sha256(state.encode("utf-8")).hexdigest(),
+            nonce_hash=hashlib.sha256(nonce.encode("utf-8")).hexdigest(),
+            next_path=next_path,
+            expires_at=now + timedelta(seconds=_GOOGLE_OAUTH_TTL_SECONDS),
+        ))
+        session.commit()
+    except SQLAlchemyError:
+        session.rollback()
+        logger.error("Google OAuth could not initialize its one-use state.")
+        return _clear_google_oauth_cookie(_google_login_redirect("oauth_error"))
+    finally:
+        session.close()
+
+    authorization_url = "https://accounts.google.com/o/oauth2/v2/auth?" + urlencode({
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "response_type": "code",
+        "scope": "openid email profile",
+        "state": state,
+        "nonce": nonce,
+    })
+    response = redirect(authorization_url, code=302)
+    response.set_cookie(
+        _GOOGLE_OAUTH_COOKIE,
+        _google_oauth_serializer().dumps({"state": state, "nonce": nonce}),
+        **_google_callback_cookie_options(),
+    )
+    return _google_no_store_response(response)
+
+
+def google_auth_callback():
+    cookie_value = request.cookies.get(_GOOGLE_OAUTH_COOKIE, "")
+    returned_state = request.args.get("state", "")
+    try:
+        cookie_data = _google_oauth_serializer().loads(
+            cookie_value,
+            max_age=_GOOGLE_OAUTH_TTL_SECONDS,
+        )
+    except (BadSignature, SignatureExpired, TypeError):
+        return _google_error_response("invalid_state", 400)
+    if (
+        not isinstance(cookie_data, dict)
+        or not isinstance(cookie_data.get("state"), str)
+        or not isinstance(cookie_data.get("nonce"), str)
+        or not returned_state
+        or not hmac.compare_digest(cookie_data["state"], returned_state)
+    ):
+        return _google_error_response("invalid_state", 400)
+
+    next_path = _consume_google_oauth_state(returned_state, cookie_data["nonce"])
+    if next_path is None:
+        return _google_error_response("invalid_state", 400)
+
+    provider_error = request.args.get("error")
+    if provider_error:
+        safe_error = "access_denied" if provider_error == "access_denied" else "oauth_error"
+        return _clear_google_oauth_cookie(_google_login_redirect(safe_error))
+
+    code = request.args.get("code", "")
+    if not code or len(code) > 4096:
+        return _google_error_response("invalid_request", 400)
+    try:
+        client_id = required_env("GOOGLE_CLIENT_ID").strip()
+        client_secret = required_env("GOOGLE_CLIENT_SECRET").strip()
+        redirect_uri = required_env("GOOGLE_REDIRECT_URI").strip()
+    except RuntimeError:
+        return _clear_google_oauth_cookie(_google_login_redirect("sso_not_configured"))
+
+    try:
+        token_response = requests.post(
+            _GOOGLE_TOKEN_ENDPOINT,
+            data={
+                "code": code,
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "redirect_uri": redirect_uri,
+                "grant_type": "authorization_code",
+            },
+            headers={"Accept": "application/json"},
+            timeout=(3, 8),
+            allow_redirects=False,
+        )
+    except requests.RequestException:
+        logger.warning("Google OAuth token endpoint could not be reached.")
+        return _clear_google_oauth_cookie(_google_login_redirect("oauth_error"))
+    if token_response.status_code != 200:
+        logger.warning("Google OAuth token endpoint rejected a code (status=%s).", token_response.status_code)
+        return _clear_google_oauth_cookie(_google_login_redirect("oauth_error"))
+    try:
+        token_payload = token_response.json()
+    except ValueError:
+        return _clear_google_oauth_cookie(_google_login_redirect("oauth_error"))
+    if not isinstance(token_payload, dict):
+        return _clear_google_oauth_cookie(_google_login_redirect("oauth_error"))
+    id_token = token_payload.get("id_token") or token_payload.get("oidcJwt")
+    if not isinstance(id_token, str) or not id_token:
+        return _clear_google_oauth_cookie(_google_login_redirect("oauth_error"))
+    try:
+        claims = _google_userinfo_from_id_token(id_token, client_id)
+    except GoogleOIDCError as exc:
+        if exc.code == "EMAIL_NOT_VERIFIED":
+            return _google_error_response(exc.code, exc.status_code)
+        return _google_error_response(exc.code, exc.status_code)
+    nonce = claims.get("nonce")
+    if not isinstance(nonce, str) or not hmac.compare_digest(nonce, cookie_data["nonce"]):
+        return _google_error_response("invalid_nonce", 401)
+    try:
+        email = str(claims["email"]).strip().lower()
+        claims["email"] = email
+        account, _welcome_required = _link_google_account(claims)
+    except GoogleOIDCError as exc:
+        return _google_error_response(exc.code, exc.status_code)
+
+    try:
+        return _google_sign_in_response(account, next_path)
+    except (AuthenticationUnavailable, SQLAlchemyError, ValueError):
+        logger.error("Google OIDC session could not be issued.")
+        return _clear_google_oauth_cookie(_google_login_redirect("oauth_error"))
+
+
+for _google_start_rule, _google_start_endpoint in (
+    ("/auth/google", "google_auth_start"),
+    ("/api/auth/google", "google_auth_start_api"),
+    ("/api/v1/auth/google", "google_auth_start_v1"),
+):
+    _idempotent_route(
+        _google_start_rule,
+        methods=["GET"],
+        endpoint=_google_start_endpoint,
+    )(google_auth_start)
+
+for _google_callback_rule, _google_callback_endpoint in (
+    ("/auth/google/callback", "google_auth_callback"),
+    ("/api/auth/google/callback", "google_auth_callback_api"),
+    ("/api/v1/auth/google/callback", "google_auth_callback_v1"),
+):
+    _idempotent_route(
+        _google_callback_rule,
+        methods=["GET"],
+        endpoint=_google_callback_endpoint,
+    )(google_auth_callback)
 
 
 @_idempotent_route("/auth/sso/oidc/authorize", methods=["GET"])

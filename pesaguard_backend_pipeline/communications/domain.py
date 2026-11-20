@@ -209,6 +209,10 @@ def issue_otp(
 
 def verify_otp(session: Session, challenge: CommunicationOtpChallenge, code: str, *, now: datetime | None = None) -> bool:
     now = now or utc_now()
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    else:
+        now = now.astimezone(timezone.utc)
     for _ in range(challenge.max_attempts + 1):
         session.refresh(challenge)
         expires_at = challenge.expires_at

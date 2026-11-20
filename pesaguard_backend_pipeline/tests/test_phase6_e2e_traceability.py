@@ -41,6 +41,23 @@ def gateway(monkeypatch):
 
         webhook_app = importlib.reload(webhook_app)
         webhook_app.app.config.update(TESTING=True)
+        webhook_app.event_store._ensure_ready()
+        session = webhook_app.event_store.Session()
+        try:
+            from models import PaymentProvider
+
+            provider = PaymentProvider(
+                id="e2e-mpesa-provider",
+                tenant_id="tenant-a",
+                name="Safaricom M-Pesa",
+                provider_type="mpesa",
+                status="active",
+                account_configuration={"business_short_code": "123456"},
+            )
+            session.merge(provider)
+            session.commit()
+        finally:
+            session.close()
         yield webhook_app
         # Release the SQLite file so TemporaryDirectory cleanup succeeds on Windows.
         try:
@@ -80,6 +97,9 @@ def test_gateway_to_notification_trace_survives_every_boundary(monkeypatch, capl
         "BusinessShortCode": "123456",
         "MSISDN": "254700000000",
         "BillRefNumber": transaction_id,
+        "Currency": "KES",
+        "provider": "mpesa",
+        "schema_version": "1.0",
     }
 
     # 1. Gateway boundary: submit a real webhook through the Flask gateway.

@@ -320,17 +320,16 @@ def test_public_status_is_sanitized_and_allows_the_status_site(dashboard_client,
     assert payload["verified"] is True
     assert payload["overall"]["status"] == "outage"
     assert payload["generatedAt"].endswith("Z")
-    assert {service["id"]: service["status"] for service in payload["services"]} == {
-        "api": "degraded",
-        "database": "operational",
-        "kafka": "outage",
-        "redis": "operational",
-        "daraja": "degraded",
-        "public-website": "operational",
-        "dashboard-site": "operational",
-        "documentation-site": "operational",
-        "status-site": "operational",
-    }
+    services = {service["id"]: service["status"] for service in payload["services"]}
+    assert services["core-api"] == "degraded"
+    assert services["database"] == "operational"
+    assert services["kafka"] == "outage"
+    assert services["redis"] == "operational"
+    assert services["daraja"] == "degraded"
+    assert services["public-website"] == "operational"
+    assert services["dashboard-site"] == "operational"
+    assert services["documentation-site"] == "operational"
+    assert services["status-site"] == "operational"
 
 
 def test_public_status_cors_preflight_accepts_status_site(dashboard_client, monkeypatch):
@@ -358,6 +357,8 @@ def test_public_status_cors_preflight_accepts_status_site(dashboard_client, monk
 
 def test_public_contact_cors_preflight_accepts_public_website(dashboard_client, monkeypatch):
     client, app_module = dashboard_client
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "development")
+    monkeypatch.delenv("FLASK_ENV", raising=False)
     monkeypatch.delenv("PESAGUARD_CORS_ALLOWED_ORIGINS", raising=False)
     monkeypatch.setattr(
         app_module.api_rate_limiter,
@@ -366,6 +367,7 @@ def test_public_contact_cors_preflight_accepts_public_website(dashboard_client, 
     )
     import rate_limiter
 
+    monkeypatch.setattr(rate_limiter, "runtime_environment", lambda: "development")
     monkeypatch.setattr(rate_limiter, "ENABLE_REDIS_RATE_LIMITING", False)
 
     response = client.options(

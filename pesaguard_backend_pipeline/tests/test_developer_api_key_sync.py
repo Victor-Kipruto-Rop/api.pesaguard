@@ -57,6 +57,8 @@ def pipeline_sync_client(monkeypatch, tmp_path):
 
     AuditBase.metadata.create_all(dashboard_module.primary_engine)
     _RevocationBase.metadata.create_all(dashboard_module.primary_engine)
+    for limiter in dashboard_module.internal_service_rate_limiters.values():
+        limiter.fail_closed = False
     dashboard_module.app.config.update(TESTING=True)
     with dashboard_module.app.test_client() as client:
         yield client, dashboard_module
@@ -500,6 +502,9 @@ def test_service_jwt_replay_is_rejected_and_redis_errors_fail_closed(
         seen = set()
         ttl = None
 
+        def ping(self):
+            return True
+
         def set(self, key, value, nx=False, ex=None):
             self.ttl = ex
             if nx and key in self.seen:
@@ -767,6 +772,9 @@ def test_jwt_primary_lifecycle_requires_exact_scope_and_consumes_jti(
     class FakeRedis:
         def __init__(self):
             self.seen = set()
+
+        def ping(self):
+            return True
 
         def set(self, key, value, nx=False, ex=None):
             if nx and key in self.seen:

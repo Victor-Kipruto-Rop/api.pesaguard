@@ -849,12 +849,14 @@ class UserAccount(Base):
     __tablename__ = "user_accounts"
     __table_args__ = (
         CheckConstraint("tenant_id IS NOT NULL AND tenant_id <> ''", name="ck_user_accounts_tenant_id_nonempty"),
+        Index("uq_user_accounts_google_sub", "google_sub", unique=True),
     )
 
     id = Column(String, primary_key=True)
     tenant_id = Column(String, nullable=False, default="default")
     username = Column(String, nullable=False)
     email = Column(String, nullable=True)
+    google_sub = Column(String(255), nullable=True)
     password_hash = Column(String, nullable=True)
     password_salt = Column(String, nullable=True)
     roles = Column(JSON, nullable=False, default=list)
@@ -865,6 +867,22 @@ class UserAccount(Base):
     authorization_version = Column(Integer, nullable=False, default=1)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
     updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc), nullable=False)
+
+
+class GoogleOAuthState(Base):
+    """One-use server-side state for Google OAuth browser handshakes."""
+
+    __tablename__ = "google_oauth_states"
+    __table_args__ = (
+        Index("ix_google_oauth_states_expires_at", "expires_at"),
+    )
+
+    id = Column(String(64), primary_key=True)
+    nonce_hash = Column(String(64), nullable=False)
+    next_path = Column(String(2048), nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    consumed_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
 
 
 class UserIdentity(Base):

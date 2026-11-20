@@ -12,7 +12,7 @@ Auth Required: Default on; controlled via PESAGUARD_API_AUTH_REQUIRED
 
 from __future__ import annotations
 
-from environment import required_env, runtime_environment
+from environment import required_env, runtime_environment, validate_google_oidc_environment
 
 import logging
 import hashlib
@@ -296,6 +296,7 @@ def assert_auth_configuration() -> None:
     environment = runtime_environment()
     if environment in {"production", "prod"} and os.getenv("PESAGUARD_API_AUTH_REQUIRED", "1") != "1":
         raise RuntimeError("PESAGUARD_API_AUTH_REQUIRED must be enabled in production")
+    validate_google_oidc_environment(required=environment in {"production", "staging"})
 
 # ----------------------------------------------------------------------------
 # Distributed Database Token Revocation Store

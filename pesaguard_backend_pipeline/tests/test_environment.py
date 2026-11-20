@@ -85,6 +85,23 @@ def test_required_value_unchanged(monkeypatch):
     assert environment.required_env("ENV_LOADER_TEST") == "literal-value"
 
 
+def test_google_oidc_configuration_is_required_in_production(monkeypatch):
+    for name in ("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GOOGLE_REDIRECT_URI"):
+        monkeypatch.delenv(name, raising=False)
+
+    with pytest.raises(RuntimeError, match="GOOGLE_CLIENT_ID must be configured"):
+        environment.validate_google_oidc_environment(required=True)
+
+
+def test_google_oidc_redirect_uri_must_be_https_callback(monkeypatch):
+    monkeypatch.setenv("GOOGLE_CLIENT_ID", "client-id")
+    monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "client-secret")
+    monkeypatch.setenv("GOOGLE_REDIRECT_URI", "https://attacker.example/callback")
+
+    with pytest.raises(RuntimeError, match="GOOGLE_REDIRECT_URI must be an HTTPS Google callback URL"):
+        environment.validate_google_oidc_environment()
+
+
 def test_no_embedded_database_credentials():
     backend = Path(__file__).resolve().parents[1]
     forbidden = "postgresql://" + "pesaguard:pesaguard@"

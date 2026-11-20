@@ -41,10 +41,50 @@ projects:
                 generateValue: true
               - key: PESAGUARD_STATUS_MONITOR_TOKEN
                 generateValue: true
+              - key: PESAGUARD_EMAIL_PROVIDER
+                value: resend
+              - key: OTP_HMAC_SECRET
+                sync: false
               - key: RESEND_API_KEY
                 sync: false
               - key: RESEND_FROM_EMAIL
-                value: "PesaGuard Status <no-reply@pesaguard.co.ke>"
+                value: "PesaGuard Support <support@pesaguard.co.ke>"
+              - key: RESEND_FROM_OTP
+                value: "PesaGuard Verification <otp@pesaguard.co.ke>"
+              - key: RESEND_FROM_WELCOME
+                value: "PesaGuard Welcome <welcome@pesaguard.co.ke>"
+              - key: RESEND_FROM_SECURITY
+                value: "PesaGuard Security <security@pesaguard.co.ke>"
+              - key: RESEND_FROM_ONBOARDING
+                value: "PesaGuard Compliance <onboarding@pesaguard.co.ke>"
+              - key: RESEND_FROM_ALERTS
+                value: "PesaGuard Alerts <alerts@pesaguard.co.ke>"
+              - key: RESEND_FROM_BILLING
+                value: "PesaGuard Billing <billing@pesaguard.co.ke>"
+              - key: RESEND_FROM_SUPPORT
+                value: "PesaGuard Support <support@pesaguard.co.ke>"
+              - key: RESEND_REPLY_TO
+                value: support@pesaguard.co.ke
+              - key: SMTP_HOST
+                value: smtp.gmail.com
+              - key: SMTP_PORT
+                value: "587"
+              - key: SMTP_USERNAME
+                value: support@pesaguard.co.ke
+              - key: SMTP_PASSWORD
+                sync: false
+              - key: SMTP_FROM_NAME
+                value: PesaGuard
+              - key: SMTP_FROM_EMAIL
+                value: support@pesaguard.co.ke
+              - key: SMTP_USE_TLS
+                value: "true"
+              - key: SMTP_USE_SSL
+                value: "false"
+              - key: SMTP_REPLY_TO
+                value: support@pesaguard.co.ke
+              - key: SMTP_TIMEOUT_SECONDS
+                value: "10"
               - key: PESAGUARD_STATUS_MONITOR_INTERVAL_SECONDS
                 value: "60"
               - key: PESAGUARD_STATUS_HEARTBEAT_TOKEN
@@ -195,8 +235,6 @@ projects:
                 sync: false
               - key: PESAGUARD_EMAIL_PROVIDER
                 value: resend
-              - key: RESEND_REPLY_TO
-                sync: false
               - key: RESEND_WEBHOOK_SECRET
                 sync: false
               - key: PESAGUARD_SMS_PROVIDER
@@ -206,6 +244,7 @@ projects:
               - key: TEXTBEE_API_KEY
                 sync: false
               - key: TEXTBEE_WEBHOOK_SECRET
+                sync: false
               - key: DARAJA_BASE_URL
                 value: https://sandbox.safaricom.co.ke
               - key: DARAJA_CONSUMER_KEY
@@ -339,14 +378,6 @@ projects:
                   type: web
                   name: pesaguard-staging-api
                   envVarKey: PESAGUARD_API_URL
-              - key: PESAGUARD_EMAIL_PROVIDER
-                value: resend
-              - key: RESEND_API_KEY
-                sync: false
-              - key: RESEND_FROM_EMAIL
-                sync: false
-              - key: RESEND_REPLY_TO
-                sync: false
               - key: PESAGUARD_SMS_PROVIDER
                 sync: false
               - key: TEXTBEE_BASE_URL

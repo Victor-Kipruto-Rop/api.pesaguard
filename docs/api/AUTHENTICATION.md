@@ -95,6 +95,8 @@ Verification codes are single-use, expire after five minutes, allow at most five
 
 | Method | Route |
 |---|---|
+| GET | `/auth/google` |
+| GET | `/auth/google/callback` |
 | GET | `/auth/sso/oidc/authorize` |
 | GET, POST | `/auth/sso/oidc/callback` |
 | GET | `/auth/sso/oidc/config` |
@@ -103,6 +105,8 @@ Verification codes are single-use, expire after five minutes, allow at most five
 | GET, POST | `/auth/sso/policy` |
 | POST | `/auth/sso/policy/review` |
 | GET, POST | `/auth/sso/providers` |
+
+Google sign-in uses a ten-minute signed, HttpOnly OAuth cookie plus a server-side one-use state record. The callback validates Google RS256 ID tokens against the Google JWKS, normalizes and links verified email identities, and creates a PesaGuard session. Configure `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `GOOGLE_REDIRECT_URI` in the backend secret store; production and staging startup fail when these values are missing or the callback URI is not HTTPS. The dashboard starts the flow at `/api/v1/auth/google`. Successful sign-in redirects incomplete accounts to `/onboarding`, otherwise to a validated internal `next` path or `/dashboard`. OAuth and session responses are marked `Cache-Control: no-store`; session cookies are HttpOnly, SameSite=Lax, and shared across `.pesaguard.co.ke` in production.
 
 ## Do not infer request or response schemas
 
