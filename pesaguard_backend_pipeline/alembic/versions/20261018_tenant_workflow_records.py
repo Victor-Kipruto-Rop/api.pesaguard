@@ -9,6 +9,12 @@ depends_on = None
 
 
 def upgrade():
+    bind = op.get_bind()
+    timestamp_default = (
+        sa.text("CURRENT_TIMESTAMP")
+        if bind.dialect.name == "sqlite"
+        else sa.text("now()")
+    )
     op.create_table(
         "tenant_workflow_records",
         sa.Column("id", sa.String(length=64), primary_key=True, nullable=False),
@@ -21,8 +27,8 @@ def upgrade():
         sa.Column("created_by", sa.String(length=128), nullable=False),
         sa.Column("updated_by", sa.String(length=128), nullable=False),
         sa.Column("version", sa.Integer(), nullable=False, server_default="1"),
-        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")),
-        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=timestamp_default),
+        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False, server_default=timestamp_default),
         sa.CheckConstraint("tenant_id <> ''", name="ck_workflow_tenant_nonempty"),
         sa.CheckConstraint(
             "domain IN ('reconciliation_run','matching_rule','data_quality_finding','scheduled_reconciliation','settlement_review','refund_reversal_request','report_definition','report_run','fraud_investigation','privacy_request','support_case')",

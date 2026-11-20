@@ -11,6 +11,7 @@ Designed to be dependency-light (stdlib only).
 from __future__ import annotations
 from typing import Dict, Iterable, Optional
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
 import logging
 import re
@@ -59,15 +60,19 @@ def _get_reference(record: Dict) -> Optional[str]:
     return None
 
 
-def _get_amount(record: Dict) -> Optional[float]:
-    """Extract numeric amount if present."""
+def _get_amount(record: Dict) -> Optional[Decimal]:
+    """Extract an exact decimal amount if present."""
     for k in ("TransAmount", "amount", "amt", "transaction_amount"):
         v = record.get(k)
         if v is None:
             continue
+        if isinstance(v, bool):
+            continue
         try:
-            return float(v)
-        except Exception:
+            amount = Decimal(str(v).strip())
+            if amount.is_finite() and amount > 0:
+                return amount
+        except (InvalidOperation, TypeError, ValueError):
             continue
     return None
 
@@ -110,9 +115,13 @@ def normalize_daraja_event(payload: Dict, tenant_id: str = "default") -> Dict:
         amt = None
     if amt is not None:
         try:
-            out["TransAmount"] = float(amt)
-            out["amount"] = float(amt)
-        except Exception:
+            amount = Decimal(str(amt).strip())
+            if not amount.is_finite() or amount <= 0:
+                raise InvalidOperation
+            amount_text = str(amt).strip() if isinstance(amt, str) else format(amount, "f")
+            out["TransAmount"] = amount_text
+            out["amount"] = amount_text
+        except (InvalidOperation, TypeError, ValueError):
             pass
 
     # Timestamp

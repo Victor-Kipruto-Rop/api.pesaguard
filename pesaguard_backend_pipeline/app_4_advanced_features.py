@@ -50,6 +50,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm.attributes import flag_modified
 from sqlalchemy.pool import StaticPool
 from werkzeug.utils import secure_filename
 from werkzeug.exceptions import HTTPException
@@ -1373,6 +1374,10 @@ def _is_production_environment() -> bool:
     return runtime_environment() == "production"
 
 
+def _allow_test_verification_tokens() -> bool:
+    return not _is_production_environment() and runtime_environment() in {"test", "development", "dev", "local"}
+
+
 def _deliver_verification_email(
     tenant_id: str,
     user_id: str,
@@ -1404,7 +1409,7 @@ def _deliver_verification_email(
         session.add(EmailNotification(
             id=f"email_{uuid.uuid4().hex[:12]}",
             tenant_id=tenant_id,
-            recipient_email=email or "unknown",
+            recipient_email=email,
             report_type="email_verification",
             subject=subject,
             status=status,
@@ -1508,7 +1513,7 @@ def _deliver_password_reset_email(
         session.add(EmailNotification(
             id=f"email_{uuid.uuid4().hex[:12]}",
             tenant_id=tenant_id,
-            recipient_email=email or "unknown",
+            recipient_email=email,
             report_type="password_reset",
             subject=subject,
             status=status,
@@ -1784,7 +1789,7 @@ def _register_local_user(data: Dict[str, Any]) -> Dict[str, Any]:
                 "tenant_id": existing.tenant_id,
                 **({"error_reason": delivery_result.error_reason or delivery_result.error_code} if not delivered else {}),
             }
-            if not _is_production_environment():
+            if _allow_test_verification_tokens():
                 result["verification_token"] = verification_token
             return result
 
@@ -1862,7 +1867,7 @@ def _register_local_user(data: Dict[str, Any]) -> Dict[str, Any]:
                 "status": account.status,
             },
         }
-        if not _is_production_environment():
+        if _allow_test_verification_tokens():
             result["verification_token"] = verification_token
         return result
     except Exception:
@@ -3625,6 +3630,50 @@ def refresh_auth_tokens():
     }), 200
 
 
+@_idempotent_route("/auth/check-email", methods=["POST"])
+@rate_limit(max_requests_per_minute=30, tokens_per_request=1, endpoint_name="auth_check_email")
+def check_registered_email():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return _api_error("invalid_request", "A JSON object is required.", 400)
+    email = _normalize_registration_email(data.get("email"))
+    tenant_id = str(data.get("tenant_id") or "default").strip() or "default"
+    if not email:
+        return jsonify({"exists": False, "email_verified": False}), 200
+    session = SessionLocal()
+    try:
+        account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).first()
+        if account is None:
+            return jsonify({"exists": False, "email_verified": False}), 200
+        verified = bool((account.attributes or {}).get("email_verified", False))
+        return jsonify({"exists": True, "email_verified": verified}), 200
+    finally:
+        session.close()
+
+
+@_idempotent_route("/auth/sign-in/options", methods=["POST"])
+@rate_limit(max_requests_per_minute=30, tokens_per_request=1, endpoint_name="auth_sign_in_options")
+def sign_in_options():
+    return jsonify({
+        "password": True,
+        "mfa": True,
+        "passkey": False,
+        "social": [],
+    }), 200
+
+
+@_idempotent_route("/auth/passkey/login/options", methods=["POST"])
+@rate_limit(max_requests_per_minute=10, tokens_per_request=1, endpoint_name="auth_passkey_login_options")
+def passkey_login_options():
+    return _api_error("passkey_not_enabled", "Passkey sign-in is not enabled for this account.", 404)
+
+
+@_idempotent_route("/auth/passkey/login/verify", methods=["POST"])
+@rate_limit(max_requests_per_minute=10, tokens_per_request=1, endpoint_name="auth_passkey_login_verify")
+def passkey_login_verify():
+    return _api_error("passkey_not_enabled", "Passkey sign-in is not enabled for this account.", 404)
+
+
 @_idempotent_route("/auth/register", methods=["POST"])
 @rate_limit(max_requests_per_minute=30, tokens_per_request=1, endpoint_name="auth_register")
 def register_user():
@@ -3649,7 +3698,7 @@ def register_user():
             "tenant_id": result.get("tenant_id", "default"),
             **(
                 {"verification_token": result["verification_token"]}
-                if not _is_production_environment() and result.get("verification_token")
+                if _allow_test_verification_tokens() and result.get("verification_token")
                 else {}
             ),
             **({"errorReason": result["error_reason"]} if result.get("error_reason") else {}),
@@ -4671,6 +4720,7 @@ def decide_onboarding_verification_review(job_id: str):
             })
             attributes["organization_verification"] = verification
             account.attributes = dict(attributes)
+            flag_modified(account, "attributes")
             session.commit()
         return jsonify({
             "job_id": job_id,
@@ -5041,7 +5091,7 @@ def resend_verification_email():
                 "errorReason": delivery_result.error_reason or delivery_result.error_code or "EMAIL_DELIVERY_FAILED",
                 "failureReason": delivery_result.error_reason or delivery_result.error_code or "EMAIL_DELIVERY_FAILED",
             }), 202
-        if not _is_production_environment():
+        if _allow_test_verification_tokens():
             response["verification_token"] = token
         return jsonify({
             "ok": True,
@@ -5055,7 +5105,7 @@ def resend_verification_email():
             "verification_session_id": challenge.id,
             "cooldown_seconds": 60,
             "cooldownSeconds": 60,
-            **({"verification_token": token} if not _is_production_environment() else {}),
+            **({"verification_token": token} if _allow_test_verification_tokens() else {}),
         }), 202
     finally:
         session.close()
@@ -5518,7 +5568,7 @@ def password_reset_request():
         session.close()
 
     response = {"status": "accepted"}
-    if not _is_production_environment():
+    if _allow_test_verification_tokens():
         response["reset_token"] = token
     return jsonify(response), 200
 

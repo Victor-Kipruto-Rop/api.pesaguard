@@ -106,7 +106,7 @@ def _enqueue_policy_email_event(session: Session, event: dict[str, Any]) -> bool
     subject = context.get("email_subject") or context.get("subject") or context.get("title")
     if not isinstance(subject, str) or not subject.strip():
         subject = "PesaGuard account notification"
-    provider = build_default_provider_for_channel(CommunicationChannel.EMAIL)
+    provider = build_resend_email_provider()
     NotificationService(session, provider).enqueue(NotificationRequest(
         tenant_id=tenant_id,
         recipient=recipient,
@@ -359,7 +359,7 @@ def _handle_send_failure(
             message = str(variables.get("fallback_email_message") or notification.message)[:12000]
             NotificationService(
                 session,
-                build_default_provider_for_channel(CommunicationChannel.EMAIL),
+                build_resend_email_provider(),
             ).enqueue(NotificationRequest(
                 tenant_id=notification.tenant_id,
                 recipient=fallback_email,

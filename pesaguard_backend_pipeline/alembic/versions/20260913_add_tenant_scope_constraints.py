@@ -15,6 +15,39 @@ def upgrade() -> None:
     inspector = sa.inspect(bind)
     tables = set(inspector.get_table_names())
 
+    tenant_constraints = (
+        ("transactions", "ck_transactions_tenant_id_nonempty", "tenant_id IS NOT NULL AND tenant_id <> ''"),
+        ("processed_transactions", "ck_processed_tenant_id_nonempty", "tenant_id IS NOT NULL AND tenant_id <> ''"),
+        ("transaction_events", "ck_transaction_events_tenant_id_nonempty", "tenant_id IS NOT NULL AND tenant_id <> ''"),
+        ("transaction_outbox", "ck_transaction_outbox_tenant_id_nonempty", "tenant_id IS NOT NULL AND tenant_id <> ''"),
+        ("reconciliation_outbox", "ck_reconciliation_outbox_tenant_id_nonempty", "tenant_id IS NOT NULL AND tenant_id <> ''"),
+        ("discrepancies", "ck_discrepancy_tenant_id_nonempty", "tenant_id IS NOT NULL AND tenant_id <> ''"),
+        ("discrepancy_events", "ck_discrepancy_events_tenant_id_nonempty", "tenant_id IS NOT NULL AND tenant_id <> ''"),
+        ("internal_records", "ck_internal_records_tenant_id_nonempty", "tenant_id IS NOT NULL AND tenant_id <> ''"),
+        ("webhook_configs", "ck_webhook_configs_tenant_id_nonempty", "tenant_id IS NOT NULL AND tenant_id <> ''"),
+        ("escalation_rules", "ck_escalation_rules_tenant_id_nonempty", "tenant_id IS NOT NULL AND tenant_id <> ''"),
+        ("on_call_rotations", "ck_on_call_rotations_tenant_id_nonempty", "tenant_id IS NOT NULL AND tenant_id <> ''"),
+        ("email_notifications", "ck_email_notifications_tenant_id_nonempty", "tenant_id IS NOT NULL AND tenant_id <> ''"),
+        ("dead_letters", "ck_dead_letters_tenant_id_nonempty", "tenant_id IS NOT NULL AND tenant_id <> ''"),
+        ("reports", "ck_reports_tenant_id_nonempty", "tenant_id IS NOT NULL AND tenant_id <> ''"),
+        ("user_accounts", "ck_user_accounts_tenant_id_nonempty", "tenant_id IS NOT NULL AND tenant_id <> ''"),
+        ("organizations", "ck_organizations_tenant_id_nonempty", "tenant_id IS NOT NULL AND tenant_id <> ''"),
+        ("teams", "ck_teams_tenant_id_nonempty", "tenant_id IS NOT NULL AND tenant_id <> ''"),
+        ("departments", "ck_departments_tenant_id_nonempty", "tenant_id IS NOT NULL AND tenant_id <> ''"),
+        ("organization_memberships", "ck_organization_memberships_tenant_id_nonempty", "tenant_id IS NOT NULL AND tenant_id <> ''"),
+        ("organization_approvals", "ck_organization_approvals_tenant_id_nonempty", "tenant_id IS NOT NULL AND tenant_id <> ''"),
+    )
+    if bind.dialect.name == "sqlite":
+        for table_name, constraint_name, expr in tenant_constraints:
+            if table_name not in tables:
+                continue
+            constraints = {constraint["name"] for constraint in inspector.get_check_constraints(table_name)}
+            if constraint_name in constraints:
+                continue
+            with op.batch_alter_table(table_name, recreate="always") as batch:
+                batch.create_check_constraint(constraint_name, expr)
+        return
+
     for table_name, constraint_name, expr in (
         ("transactions", "ck_transactions_tenant_id_nonempty", "tenant_id IS NOT NULL AND tenant_id <> ''"),
         ("processed_transactions", "ck_processed_tenant_id_nonempty", "tenant_id IS NOT NULL AND tenant_id <> ''"),

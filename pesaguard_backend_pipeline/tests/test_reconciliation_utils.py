@@ -21,7 +21,7 @@ def test_normalize_daraja_flat_c2b():
     }
     n = normalize_daraja_event(payload)
     assert n["TransID"] == "ABC123"
-    assert n["TransAmount"] == 150.0
+    assert n["TransAmount"] == "150.00"
     assert n["TransTime"] == "2024-01-01T09:30:45"
     assert n["timestamp"] == datetime(2024, 1, 1, 9, 30, 45)
 

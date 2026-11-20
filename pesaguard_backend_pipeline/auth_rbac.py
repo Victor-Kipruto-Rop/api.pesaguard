@@ -127,7 +127,7 @@ class AuthenticationUnavailable(RuntimeError):
 
 
 class RefreshTokenRotationInProgress(RuntimeError):
-    """Raised for a recently rotated token replayed by a concurrent client request."""
+    """Raised when a same-device refresh token was just rotated by another request."""
 
 
 def _valid_tenant_id(value: Any) -> bool:
@@ -1823,6 +1823,14 @@ def require_auth(required_permission: Optional[str] = None):
         allowed_prefixes = (
             "/auth/onboarding",
             "/api/v1/auth/onboarding",
+            "/auth/verify",
+            "/auth/sessions",
+            "/auth/revoke",
+            "/auth/logout",
+            "/auth/logout-all",
+            "/auth/password",
+            "/auth/password-reset",
+            "/auth/security",
             "/auth/mfa",
             "/api/v1/auth/mfa",
             "/auth/webauthn",

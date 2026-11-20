@@ -249,11 +249,12 @@ def test_rolling_zscore_and_classification_detect_spikes():
 def test_otp_abuse_detection_flags_recipient_flood_and_ip_enumeration():
     db = session()
     now = datetime.now(timezone.utc)
-    for _ in range(7):
+    for index in range(7):
         db.add(CommunicationOtpChallenge(
             id=f"otp_{os.urandom(8).hex()}",
             tenant_id="tenant-a", recipient="+254700000001", purpose="login",
             code_hash="x" * 64, expires_at=now + timedelta(minutes=5), created_at=now - timedelta(minutes=1),
+            consumed_at=now if index < 6 else None,
         ))
     for index in range(25):
         db.add(CommunicationOtpChallenge(

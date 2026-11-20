@@ -84,6 +84,20 @@ def is_payload_within_limit(request: Request, max_body_bytes: int | None = None)
     # Cache the body so downstream webhook handlers can still verify its
     # signature against the exact raw bytes when Content-Length is absent.
     body = request.get_data(cache=True, as_text=False)
+    if not body:
+        try:
+            input_stream = request.environ.get("wsgi.input")
+            if input_stream is not None and hasattr(input_stream, "seek"):
+                input_stream.seek(0)
+                body = input_stream.read()
+        except Exception:
+            body = b""
+    request._cached_data = body
+    try:
+        from io import BytesIO
+        request._cached_input_stream = BytesIO(body)
+    except Exception:
+        pass
     return len(body or b"") <= max_body_bytes
 
 

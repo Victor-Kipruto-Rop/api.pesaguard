@@ -42,7 +42,11 @@ logger = logging.getLogger("pesaguard.backup")
 # Configuration from environment
 DATABASE_URL = required_env("DATABASE_URL")
 BACKUP_DIR = Path(os.getenv("PESAGUARD_BACKUP_DIR", "/var/backups/pesaguard"))
-RETENTION_DAYS = int(os.getenv("PESAGUARD_BACKUP_RETENTION_DAYS", "30"))
+retention_days_value = os.getenv("PESAGUARD_BACKUP_RETENTION_DAYS", "30").strip()
+try:
+    RETENTION_DAYS = max(1, int(retention_days_value or "30"))
+except ValueError:
+    RETENTION_DAYS = 30
 ENCRYPT_COMMAND = os.getenv("PESAGUARD_BACKUP_ENCRYPT_COMMAND", "").strip()
 DECRYPT_COMMAND = os.getenv("PESAGUARD_BACKUP_DECRYPT_COMMAND", "").strip()
 UPLOAD_COMMAND = os.getenv("PESAGUARD_BACKUP_UPLOAD_COMMAND", "").strip()

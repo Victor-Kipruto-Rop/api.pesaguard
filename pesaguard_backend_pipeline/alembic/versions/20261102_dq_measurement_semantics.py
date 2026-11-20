@@ -19,13 +19,23 @@ _SCORE_COLUMNS = (
 
 
 def upgrade():
-    for column in _SCORE_COLUMNS:
-        op.alter_column(
-            "transaction_provenances",
-            column,
-            existing_type=sa.Numeric(5, 4),
-            nullable=True,
-        )
+    bind = op.get_bind()
+    if bind.dialect.name == "sqlite":
+        with op.batch_alter_table("transaction_provenances", recreate="always") as batch:
+            for column in _SCORE_COLUMNS:
+                batch.alter_column(
+                    column,
+                    existing_type=sa.Numeric(5, 4),
+                    nullable=True,
+                )
+    else:
+        for column in _SCORE_COLUMNS:
+            op.alter_column(
+                "transaction_provenances",
+                column,
+                existing_type=sa.Numeric(5, 4),
+                nullable=True,
+            )
     op.add_column(
         "transaction_provenances",
         sa.Column(
@@ -37,16 +47,30 @@ def upgrade():
     )
     # Historical scores used a blanket 1.0 default. They cannot be interpreted
     # as measured evidence. Mark legacy dimensions as unknown in the status map.
-    op.execute(
-        """
-        UPDATE transaction_provenances
-        SET dq_dimension_status = '{"completeness":"legacy_unverified",
-          "validity":"legacy_unverified","accuracy":"legacy_unverified",
-          "timeliness":"legacy_unverified","consistency":"legacy_unverified",
-          "uniqueness":"legacy_unverified"}'::json
-        WHERE dq_dimension_status::jsonb = '{}'::jsonb
-        """
+    legacy_status = (
+        '{"completeness":"legacy_unverified",'
+        '"validity":"legacy_unverified","accuracy":"legacy_unverified",'
+        '"timeliness":"legacy_unverified","consistency":"legacy_unverified",'
+        '"uniqueness":"legacy_unverified"}'
     )
+    if bind.dialect.name == "sqlite":
+        bind.execute(
+            sa.text(
+                "UPDATE transaction_provenances "
+                "SET dq_dimension_status = :legacy_status "
+                "WHERE dq_dimension_status = '{}' OR dq_dimension_status IS NULL"
+            ),
+            {"legacy_status": legacy_status},
+        )
+    else:
+        bind.execute(
+            sa.text(
+                "UPDATE transaction_provenances "
+                "SET dq_dimension_status = CAST(:legacy_status AS json) "
+                "WHERE CAST(dq_dimension_status AS jsonb) = CAST('{}' AS jsonb)"
+            ),
+            {"legacy_status": legacy_status},
+        )
 
 
 def downgrade():

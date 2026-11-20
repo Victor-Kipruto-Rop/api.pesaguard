@@ -4,6 +4,11 @@ import email_service as email_module
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def reset_email_diagnostic_mode(monkeypatch):
+    monkeypatch.delenv("PESAGUARD_EMAIL_DIAGNOSTIC_PROVIDER", raising=False)
+
+
 def _stub_mailer_provider(monkeypatch, mailer, deliver):
     class Provider:
         name = "smtp"

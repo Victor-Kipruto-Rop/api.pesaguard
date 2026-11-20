@@ -3,6 +3,8 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 import app_4_advanced_features as advanced_features
+import rate_limiter as rate_limiter_module
+import pesaguard_backend_pipeline.rate_limiter as package_rate_limiter_module
 import pesaguard_backend_pipeline.rate_limiter as rate_limiter_module
 from test_config import configure_test_database
 
@@ -15,6 +17,17 @@ from communications.mailer import MailResult
 from communications.models import CommunicationOtpChallenge
 
 TEST_PASSWORD = "Tamarind-Cobalt-451!Quartz"
+
+
+@pytest.fixture(autouse=True)
+def reset_registration_rate_limit():
+    with rate_limiter_module._memory_limiter._lock:
+        rate_limiter_module._memory_limiter.buckets.clear()
+        rate_limiter_module._memory_limiter.distinct_values.clear()
+        rate_limiter_module._memory_limiter.distinct_reservations.clear()
+    yield
+    with rate_limiter_module._memory_limiter._lock:
+        rate_limiter_module._memory_limiter.buckets.clear()
 
 
 @pytest.fixture
@@ -51,6 +64,17 @@ def reset_registration_resend_limiter():
         limiter.buckets.clear()
         limiter.distinct_values.clear()
         limiter.distinct_reservations.clear()
+
+
+def _reset_registration_route_limiter():
+    for limiter in (
+        rate_limiter_module._memory_limiter,
+        package_rate_limiter_module._memory_limiter,
+    ):
+        with limiter._lock:
+            limiter.buckets.clear()
+            limiter.distinct_values.clear()
+            limiter.distinct_reservations.clear()
 
 
 def _clean(email: str, tenant_id: str = "registration-tenant"):
@@ -281,6 +305,7 @@ def test_honeypot_and_resend_single_use_attempt_limit(client, monkeypatch):
     assert cooldown.get_json()["code"] == "COOLDOWN_ACTIVE"
 
     _expire_resend_cooldown(email, tenant_id)
+    _reset_registration_route_limiter()
     resent = client.post("/auth/verify-email/resend", json={"email": email, "tenant_id": tenant_id})
     assert resent.status_code == 202, resent.get_data(as_text=True)
     new_token = resent.get_json()["verification_token"]
@@ -323,6 +348,7 @@ def test_verification_delivery_failure_is_persisted_and_allows_immediate_resend(
     assert response.get_json()["delivery_status"] == "FAILED"
     assert response.get_json()["cooldown_seconds"] == 0
     assert "verification_token" not in response.get_json()
+    _reset_registration_route_limiter()
     resend = client.post("/auth/verify-email/resend", json={"email": email, "tenant_id": tenant_id})
     assert resend.status_code == 202, resend.get_data(as_text=True)
     assert resend.get_json()["deliveryStatus"] == "FAILED"

@@ -25,7 +25,18 @@ def upgrade() -> None:
         if "tenant_id" not in _columns("internal_records"):
             op.add_column("internal_records", sa.Column("tenant_id", sa.String(), nullable=True))
             op.execute(sa.text("UPDATE internal_records SET tenant_id = 'default' WHERE tenant_id IS NULL"))
-            op.alter_column("internal_records", "tenant_id", nullable=False, server_default="default")
+            if context.is_offline_mode():
+                op.alter_column("internal_records", "tenant_id", nullable=False, server_default="default")
+            elif op.get_bind().dialect.name == "sqlite":
+                with op.batch_alter_table("internal_records", recreate="always") as batch:
+                    batch.alter_column(
+                        "tenant_id",
+                        existing_type=sa.String(),
+                        nullable=False,
+                        server_default="default",
+                    )
+            else:
+                op.alter_column("internal_records", "tenant_id", nullable=False, server_default="default")
         op.create_index(
             "ix_internal_records_tenant_phone",
             "internal_records",
@@ -36,7 +47,18 @@ def upgrade() -> None:
     if _has_table("discrepancies"):
         if "tenant_id" in _columns("discrepancies"):
             op.execute(sa.text("UPDATE discrepancies SET tenant_id = 'default' WHERE tenant_id IS NULL"))
-            op.alter_column("discrepancies", "tenant_id", nullable=False, server_default="default")
+            if context.is_offline_mode():
+                op.alter_column("discrepancies", "tenant_id", nullable=False, server_default="default")
+            elif op.get_bind().dialect.name == "sqlite":
+                with op.batch_alter_table("discrepancies", recreate="always") as batch:
+                    batch.alter_column(
+                        "tenant_id",
+                        existing_type=sa.String(),
+                        nullable=False,
+                        server_default="default",
+                    )
+            else:
+                op.alter_column("discrepancies", "tenant_id", nullable=False, server_default="default")
         op.create_index("ix_discrepancy_tenant_id", "discrepancies", ["tenant_id"], if_not_exists=True)
 
     if not _has_table("api_key_records"):

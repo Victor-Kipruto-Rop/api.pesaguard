@@ -17,6 +17,12 @@ depends_on = None
 
 
 def upgrade() -> None:
+    bind = op.get_bind()
+    created_at_default = (
+        sa.text("CURRENT_TIMESTAMP")
+        if bind.dialect.name == "sqlite"
+        else sa.text("now()")
+    )
     op.create_table(
         "discrepancy_filter_presets",
         sa.Column("id", sa.String(length=64), primary_key=True),
@@ -24,7 +30,7 @@ def upgrade() -> None:
         sa.Column("owner_user_id", sa.String(length=128), nullable=True),
         sa.Column("name", sa.String(length=128), nullable=False),
         sa.Column("filters", sa.JSON(), nullable=False),
-        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=created_at_default),
         sa.UniqueConstraint("tenant_id", "name", name="uq_discrepancy_filter_preset_name"),
         sa.CheckConstraint("tenant_id IS NOT NULL AND tenant_id <> ''", name="ck_discrepancy_filter_preset_tenant_id_nonempty"),
     )

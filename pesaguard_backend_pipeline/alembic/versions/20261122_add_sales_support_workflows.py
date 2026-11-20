@@ -10,6 +10,12 @@ depends_on = None
 
 
 def upgrade() -> None:
+    bind = op.get_bind()
+    timestamp_default = (
+        sa.text("CURRENT_TIMESTAMP")
+        if bind.dialect.name == "sqlite"
+        else sa.func.now()
+    )
     op.add_column(
         "public_contact_enquiries",
         sa.Column("sla_due_at", sa.DateTime(timezone=True), nullable=True),
@@ -31,11 +37,18 @@ def upgrade() -> None:
         "public_contact_enquiries",
         sa.Column("demo_scheduled_at", sa.DateTime(timezone=True), nullable=True),
     )
-    op.create_check_constraint(
-        "ck_public_contact_escalation_level",
-        "public_contact_enquiries",
-        "escalation_level >= 0",
-    )
+    if bind.dialect.name == "sqlite":
+        with op.batch_alter_table("public_contact_enquiries", recreate="always") as batch:
+            batch.create_check_constraint(
+                "ck_public_contact_escalation_level",
+                "escalation_level >= 0",
+            )
+    else:
+        op.create_check_constraint(
+            "ck_public_contact_escalation_level",
+            "public_contact_enquiries",
+            "escalation_level >= 0",
+        )
     op.create_index(
         "ix_public_contact_support_sla",
         "public_contact_enquiries",
@@ -52,7 +65,7 @@ def upgrade() -> None:
         sa.Column(
             "created_at",
             sa.DateTime(timezone=True),
-            server_default=sa.func.now(),
+            server_default=timestamp_default,
             nullable=False,
         ),
         sa.CheckConstraint(

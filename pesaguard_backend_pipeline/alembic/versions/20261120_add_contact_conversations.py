@@ -10,6 +10,12 @@ depends_on = None
 
 
 def upgrade() -> None:
+    bind = op.get_bind()
+    timestamp_default = (
+        sa.text("CURRENT_TIMESTAMP")
+        if bind.dialect.name == "sqlite"
+        else sa.func.now()
+    )
     op.add_column(
         "public_contact_enquiries",
         sa.Column("status", sa.String(length=32), server_default="new", nullable=False),
@@ -43,20 +49,31 @@ def upgrade() -> None:
         sa.Column(
             "updated_at",
             sa.DateTime(timezone=True),
-            server_default=sa.func.now(),
+            server_default=timestamp_default,
             nullable=False,
         ),
     )
-    op.create_check_constraint(
-        "ck_public_contact_status",
-        "public_contact_enquiries",
-        "status IN ('new', 'in_progress', 'waiting_for_customer', 'resolved', 'closed')",
-    )
-    op.create_check_constraint(
-        "ck_public_contact_priority",
-        "public_contact_enquiries",
-        "priority IN ('low', 'normal', 'high', 'urgent')",
-    )
+    if bind.dialect.name == "sqlite":
+        with op.batch_alter_table("public_contact_enquiries", recreate="always") as batch:
+            batch.create_check_constraint(
+                "ck_public_contact_status",
+                "status IN ('new', 'in_progress', 'waiting_for_customer', 'resolved', 'closed')",
+            )
+            batch.create_check_constraint(
+                "ck_public_contact_priority",
+                "priority IN ('low', 'normal', 'high', 'urgent')",
+            )
+    else:
+        op.create_check_constraint(
+            "ck_public_contact_status",
+            "public_contact_enquiries",
+            "status IN ('new', 'in_progress', 'waiting_for_customer', 'resolved', 'closed')",
+        )
+        op.create_check_constraint(
+            "ck_public_contact_priority",
+            "public_contact_enquiries",
+            "priority IN ('low', 'normal', 'high', 'urgent')",
+        )
     op.create_index(
         "ix_public_contact_status_created",
         "public_contact_enquiries",
@@ -90,13 +107,13 @@ def upgrade() -> None:
         sa.Column(
             "created_at",
             sa.DateTime(timezone=True),
-            server_default=sa.func.now(),
+            server_default=timestamp_default,
             nullable=False,
         ),
         sa.Column(
             "updated_at",
             sa.DateTime(timezone=True),
-            server_default=sa.func.now(),
+            server_default=timestamp_default,
             nullable=False,
         ),
         sa.CheckConstraint(
@@ -135,7 +152,7 @@ def upgrade() -> None:
         sa.Column(
             "created_at",
             sa.DateTime(timezone=True),
-            server_default=sa.func.now(),
+            server_default=timestamp_default,
             nullable=False,
         ),
         sa.ForeignKeyConstraint(
@@ -165,7 +182,7 @@ def upgrade() -> None:
         sa.Column(
             "created_at",
             sa.DateTime(timezone=True),
-            server_default=sa.func.now(),
+            server_default=timestamp_default,
             nullable=False,
         ),
         sa.ForeignKeyConstraint(

@@ -18,13 +18,16 @@ from urllib.request import Request, urlopen
 
 
 def request(url: str, token: str | None = None, timeout: float = 10.0):
+    parsed = urlparse(url)
+    if parsed.scheme not in {"https", "http"} or not parsed.netloc:
+        raise RuntimeError("smoke request URL must use HTTP(S)")
     headers = {"Accept": "application/json", "User-Agent": "PesaGuard-Integration-Smoke/1.0"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     req = Request(url, headers=headers, method="GET")
     started = time.monotonic()
     try:
-        with urlopen(req, timeout=timeout) as response:
+        with urlopen(req, timeout=timeout) as response:  # nosec B310 - HTTP(S) scheme and netloc are validated
             body = response.read(1_000_001)
             if len(body) > 1_000_000:
                 raise RuntimeError("response exceeded 1 MB safety limit")

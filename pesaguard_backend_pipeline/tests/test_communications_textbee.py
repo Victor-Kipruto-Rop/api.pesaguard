@@ -108,7 +108,7 @@ def test_textbee_timestamped_signature_accepts_valid_and_rejects_tampered_body()
     digest = hmac.new(secret.encode(), timestamp.encode() + b"." + body, hashlib.sha256).hexdigest()
     verify_textbee_signature(body, f"t={timestamp},v1={digest}", secret, now=int(timestamp))
     with pytest.raises(ValueError, match="invalid"):
-        verify_textbee_signature(body + b" ", f"t={timestamp},v1={digest}", secret, now=1794570000)
+        verify_textbee_signature(body + b" ", f"t={timestamp},v1={digest}", secret, now=int(time.time()))
 
 
 def test_textbee_signature_rejects_stale_timestamp():
@@ -161,7 +161,7 @@ def test_inbound_help_sms_creates_conversation_and_queues_reply(monkeypatch):
         "sender": "+254712345678",
         "receivedAt": "2026-11-13T10:00:00.000Z",
     }).encode()
-    timestamp = "1794570000"
+    timestamp = str(int(time.time()))
     digest = hmac.new(
         b"a-secure-test-webhook-secret-at-least-20",
         timestamp.encode() + b"." + body,
@@ -228,7 +228,7 @@ def test_textbee_support_keyword_pauses_automation(monkeypatch):
         "idempotencyKey": "event-2", "sender": "+254712345679",
         "receivedAt": "2026-11-13T10:00:00.000Z",
     }).encode()
-    timestamp = "1794570000"
+    timestamp = str(int(time.time()))
     digest = hmac.new(
         b"a-secure-test-webhook-secret-at-least-20",
         timestamp.encode() + b"." + body, hashlib.sha256,

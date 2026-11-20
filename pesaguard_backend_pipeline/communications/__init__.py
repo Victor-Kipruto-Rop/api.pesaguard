@@ -1,5 +1,16 @@
 """Provider-neutral communications platform for PesaGuard."""
 
+import sys
+
+# The backend is imported both as a top-level package in standalone workers
+# and as pesaguard_backend_pipeline.communications in the application package.
+# Keep the two module identities canonical to avoid executing model metadata twice.
+_qualified_name = "pesaguard_backend_pipeline.communications"
+if __name__ == "communications":
+    sys.modules[_qualified_name] = sys.modules[__name__]
+else:
+    sys.modules["communications"] = sys.modules[__name__]
+
 from .application.email_service import EmailService
 from .core.enums import CommunicationChannel, CommunicationPriority, NotificationStatus
 from .core.exceptions import CommunicationError, PermanentCommunicationError, TransientCommunicationError

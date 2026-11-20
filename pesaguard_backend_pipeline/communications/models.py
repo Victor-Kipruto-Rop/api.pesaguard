@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+import sys
 
 from sqlalchemy import (
     JSON,
@@ -16,6 +17,13 @@ from sqlalchemy import (
     text as sql_text,
 )
 from sqlalchemy.orm import declarative_base
+
+_bare_name = "communications.models"
+_qualified_name = "pesaguard_backend_pipeline.communications.models"
+if __name__ == _bare_name:
+    sys.modules[_qualified_name] = sys.modules[__name__]
+else:
+    sys.modules[_bare_name] = sys.modules[__name__]
 
 try:
     from models import Base as _LocalBase
@@ -232,6 +240,15 @@ class CommunicationOtpChallenge(Base):
     __table_args__ = (
         CheckConstraint("tenant_id IS NOT NULL AND tenant_id <> ''", name="ck_communication_otp_challenge_tenant_id_nonempty"),
         Index("ix_communication_otp_recipient_active", "tenant_id", "recipient", "expires_at"),
+        Index(
+            "uq_communication_otp_active",
+            "tenant_id",
+            "recipient",
+            "purpose",
+            unique=True,
+            sqlite_where=sql_text("consumed_at IS NULL"),
+            postgresql_where=sql_text("consumed_at IS NULL"),
+        ),
         {"extend_existing": True},
     )
 

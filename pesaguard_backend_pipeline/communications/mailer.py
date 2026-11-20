@@ -47,7 +47,7 @@ DEFAULT_SENDERS = {
     "welcome": (
         "RESEND_FROM_WELCOME",
         "RESEND_WELCOME_FROM_EMAIL",
-        "PesaGuard <welcome@pesaguard.co.ke>",
+        "PesaGuard Welcome <welcome@pesaguard.co.ke>",
     ),
     "security": (
         "RESEND_FROM_SECURITY",
@@ -164,11 +164,17 @@ def sender_address(template_type: str | EmailEvent = "system") -> str:
     event_name = template_type.value if isinstance(template_type, EmailEvent) else str(template_type)
     sender_type = _EVENT_SENDER_TYPES.get(event_name) or _EVENT_SENDER_TYPES.get(event_name.lower()) or "support"
     primary_variable, legacy_variable, default = DEFAULT_SENDERS[sender_type]
-    return (
-        os.getenv(primary_variable, "").strip()
-        or os.getenv(legacy_variable, "").strip()
-        or default
-    )
+    primary = os.getenv(primary_variable, "").strip()
+    legacy = os.getenv(legacy_variable, "").strip()
+    if primary and legacy:
+        primary_named = "<" in primary
+        legacy_named = "<" in legacy
+        if legacy_named and (not primary_named or primary.startswith("PesaGuard <")):
+            return legacy
+        if primary_named:
+            return primary
+        return legacy
+    return legacy or primary or default
 
 
 def _layout(title: str, body: str) -> str:

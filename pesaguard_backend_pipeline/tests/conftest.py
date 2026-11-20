@@ -1,7 +1,6 @@
 import os
 import sys
 import tempfile
-from contextlib import suppress
 
 import pytest
 
@@ -19,10 +18,11 @@ for path in (REPOSITORY_ROOT, PACKAGE_DIR):
 
 if len(os.environ.get("JWT_SECRET_KEY", "").encode("utf-8")) < 32:
     os.environ["JWT_SECRET_KEY"] = "test-secret-key-with-at-least-32-bytes"
-test_db_path = os.path.join(tempfile.gettempdir(), "pesaguard-test.sqlite3")
-if os.path.exists(test_db_path):
-    with suppress(PermissionError):
-        os.remove(test_db_path)
+test_db_fd, test_db_path = tempfile.mkstemp(
+    prefix="pesaguard-test-",
+    suffix=".sqlite3",
+)
+os.close(test_db_fd)
 os.environ.setdefault("PYTEST_TEST_DB_URL", f"sqlite:///{test_db_path}")
 
 from test_config import configure_test_database  # noqa: E402
@@ -31,14 +31,19 @@ from test_config import configure_test_database  # noqa: E402
 configure_test_database()
 
 from app_4_advanced_features import engine  # noqa: E402
-from auth_rbac import _RevocationBase  # noqa: E402
+from auth_rbac import _RevocationBase, configure_revocation_store  # noqa: E402
 from action_audit import ActionAuditRecord, Base as AuditBase  # noqa: E402, F401
 from models import Base  # noqa: E402
+from sqlalchemy.orm import sessionmaker  # noqa: E402
 
 
 Base.metadata.create_all(engine)
 AuditBase.metadata.create_all(engine)
 _RevocationBase.metadata.create_all(engine)
+configure_revocation_store(
+    engine,
+    sessionmaker(bind=engine, expire_on_commit=False),
+)
 
 
 @pytest.fixture(autouse=True)

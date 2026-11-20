@@ -26,7 +26,6 @@ def workflow_client(monkeypatch):
         AuditBase.metadata.create_all(app_2.primary_engine)
         _RevocationBase.metadata.create_all(app_2.primary_engine)
         app_2.app.config.update(TESTING=True)
-        app_2.app.register_blueprint(create_workflow_blueprint(app_2.SessionLocal))
         with app_2.SessionLocal() as session:
             session.add(app_2.UserAccount(
                 id="workflow-admin", tenant_id="tenant-a", username="workflow-admin",

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import app_4_advanced_features as advanced_features
 import pytest
 from app_4_advanced_features import SessionLocal, _totp_code, app
-from auth_rbac import AuthRBAC, RefreshTokenRecord, RefreshTokenRotationInProgress, User, require_auth
+from auth_rbac import AuthRBAC, RefreshTokenRecord, User, require_auth
 from communications.models import CommunicationOtpChallenge
 from flask import g
 from models import (
@@ -528,6 +528,30 @@ def test_verification_review_submission_and_decision_are_idempotent(client, monk
         session.query(UserIdentity).filter_by(email=email, tenant_id=tenant_id).delete()
         session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).delete()
         session.commit()
+
+
+def test_staging_registration_never_exposes_verification_token(client, monkeypatch):
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "staging")
+    monkeypatch.setenv("PESAGUARD_ENV", "staging")
+    email = f"staging-user-{uuid.uuid4().hex}@example.com"
+    tenant_id = f"staging-{uuid.uuid4().hex[:8]}"
+    _clean_user_email(email, tenant_id)
+    response = client.post(
+        "/auth/register",
+        json={
+            "username": f"staging-{uuid.uuid4().hex[:10]}",
+            "email": email,
+            "password": TEST_PASSWORD,
+            "tenant_id": tenant_id,
+            "first_name": "Staging",
+            "last_name": "User",
+            "display_name": "Staging User",
+            "phone": "+254700000003",
+        },
+    )
+    assert response.status_code == 201, response.get_data(as_text=True)
+    assert "verification_token" not in response.get_json()
+    _clean_user_email(email, tenant_id)
 
 
 def test_register_verify_and_login(client):
@@ -1060,9 +1084,12 @@ def test_refresh_rotation_and_reuse_revoke_the_entire_family(client):
             "ip_address": original_record.ip_address,
         }
 
-    with pytest.raises(RefreshTokenRotationInProgress):
-        AuthRBAC.rotate_refresh_token(original, device_id="refresh-device", **refresh_context)
-    assert AuthRBAC.verify_refresh_token(replacement) is not None
+    assert AuthRBAC.rotate_refresh_token(
+        original,
+        device_id="refresh-device",
+        **refresh_context,
+    ) is None
+    assert AuthRBAC.verify_refresh_token(replacement) is None
 
     with SessionLocal() as session:
         record = session.query(RefreshTokenRecord).filter_by(

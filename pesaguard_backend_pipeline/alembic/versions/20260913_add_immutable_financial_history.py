@@ -20,12 +20,28 @@ def upgrade() -> None:
         if "currency" not in columns:
             op.add_column("transactions", sa.Column("currency", sa.String(3), nullable=True, server_default="KES"))
             op.execute(sa.text("UPDATE transactions SET currency = 'KES' WHERE currency IS NULL"))
-            op.alter_column("transactions", "currency", nullable=False, server_default="KES")
+            if bind.dialect.name == "sqlite":
+                with op.batch_alter_table("transactions", recreate="always") as batch:
+                    batch.alter_column(
+                        "currency",
+                        existing_type=sa.String(3),
+                        nullable=False,
+                        server_default="KES",
+                    )
+            else:
+                op.alter_column("transactions", "currency", nullable=False, server_default="KES")
         constraints = {constraint["name"] for constraint in inspector.get_check_constraints("transactions")}
-        if "ck_transactions_trans_amount_nonnegative" not in constraints:
-            op.create_check_constraint("ck_transactions_trans_amount_nonnegative", "transactions", "trans_amount >= 0")
-        if "ck_transactions_currency_iso" not in constraints:
-            op.create_check_constraint("ck_transactions_currency_iso", "transactions", "length(currency) = 3 AND currency = upper(currency)")
+        if bind.dialect.name == "sqlite":
+            with op.batch_alter_table("transactions", recreate="always") as batch:
+                if "ck_transactions_trans_amount_nonnegative" not in constraints:
+                    batch.create_check_constraint("ck_transactions_trans_amount_nonnegative", "trans_amount >= 0")
+                if "ck_transactions_currency_iso" not in constraints:
+                    batch.create_check_constraint("ck_transactions_currency_iso", "length(currency) = 3 AND currency = upper(currency)")
+        else:
+            if "ck_transactions_trans_amount_nonnegative" not in constraints:
+                op.create_check_constraint("ck_transactions_trans_amount_nonnegative", "transactions", "trans_amount >= 0")
+            if "ck_transactions_currency_iso" not in constraints:
+                op.create_check_constraint("ck_transactions_currency_iso", "transactions", "length(currency) = 3 AND currency = upper(currency)")
 
     if "transaction_events" not in tables:
         op.create_table(

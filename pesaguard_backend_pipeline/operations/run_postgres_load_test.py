@@ -10,12 +10,16 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
-import psycopg2
-from psycopg2 import sql
+try:
+    import psycopg
+    from psycopg import sql
+except ImportError:
+    import psycopg2 as psycopg
+    from psycopg2 import sql
 
 
 def _connect(database_url: str):
-    return psycopg2.connect(database_url)
+    return psycopg.connect(database_url)
 
 
 def _read_probe(database_url: str, table_name: str, tenant_id: str, bucket: int) -> int:

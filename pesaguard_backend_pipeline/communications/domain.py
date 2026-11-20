@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 from environment import runtime_environment
 from sqlalchemy import update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .core.enums import CommunicationChannel
@@ -195,7 +196,14 @@ def issue_otp(
         created_at=now,
     )
     session.add(challenge)
-    session.flush()
+    try:
+        session.flush()
+    except IntegrityError as exc:
+        raise OtpRateLimited(
+            "concurrent otp issuance is in progress",
+            reason="concurrent_resend",
+            retry_after_seconds=60,
+        ) from exc
     return challenge, code
 
 
