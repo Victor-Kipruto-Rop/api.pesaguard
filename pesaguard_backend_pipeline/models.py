@@ -24,6 +24,7 @@ from sqlalchemy import (
     Numeric,
     String,
     Text,
+    text,
     UniqueConstraint,
 )
 from sqlalchemy.orm import declarative_base
@@ -933,15 +934,18 @@ class OnboardingEvidenceDocument(Base):
         Index("ix_onboarding_evidence_user_uploaded", "tenant_id", "user_id", "uploaded_at"),
         CheckConstraint(
             "document_type IN ('certificate_of_incorporation', 'memorandum_articles', "
-            "'beneficial_ownership_disclosure', 'regulatory_license')",
+            "'beneficial_ownership_disclosure', 'kra_pin_certificate', "
+            "'authorized_signatory_id', 'authorization_letter', 'mpesa_account_proof', "
+            "'bank_settlement_proof', 'regulatory_license')",
             name="ck_onboarding_evidence_document_type",
         ),
-        CheckConstraint("size_bytes > 0 AND size_bytes <= 5242880", name="ck_onboarding_evidence_size"),
+        CheckConstraint("size_bytes > 0 AND size_bytes <= 10485760", name="ck_onboarding_evidence_size"),
         CheckConstraint("storage_status IN ('stored', 'failed')", name="ck_onboarding_evidence_storage_status"),
     )
 
     id = Column(String(64), primary_key=True)
     tenant_id = Column(String(128), nullable=False)
+    organization_id = Column(String(128), nullable=True)
     user_id = Column(String(128), nullable=False)
     document_type = Column(String(64), nullable=False)
     file_name = Column(String(255), nullable=False)
@@ -949,8 +953,49 @@ class OnboardingEvidenceDocument(Base):
     size_bytes = Column(Integer, nullable=False)
     content_sha256 = Column(String(64), nullable=False)
     encrypted_content = Column(Text, nullable=False)
+    object_key = Column(String(1024), nullable=True)
     storage_status = Column(String(16), nullable=False, default="stored", server_default="stored")
     uploaded_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+
+
+class OrganizationInvitation(Base):
+    """Tenant-scoped invitation with a one-time hashed acceptance token."""
+
+    __tablename__ = "organization_invitations"
+    __table_args__ = (
+        Index("ix_org_invitations_tenant_org_status", "tenant_id", "organization_id", "status"),
+        Index("ix_org_invitations_tenant_email", "tenant_id", "email"),
+        Index(
+            "uq_org_invitations_pending_email",
+            "tenant_id",
+            "organization_id",
+            "email",
+            unique=True,
+            postgresql_where=text("status = 'pending'"),
+            sqlite_where=text("status = 'pending'"),
+        ),
+        UniqueConstraint("token_digest", name="uq_org_invitations_token_digest"),
+        CheckConstraint("length(trim(tenant_id)) > 0", name="ck_org_invitations_tenant_nonempty"),
+        CheckConstraint("length(trim(organization_id)) > 0", name="ck_org_invitations_org_nonempty"),
+        CheckConstraint("length(trim(email)) > 0", name="ck_org_invitations_email_nonempty"),
+        CheckConstraint("role IN ('admin', 'finance', 'read-only')", name="ck_org_invitations_role"),
+        CheckConstraint("status IN ('pending', 'accepted', 'revoked', 'expired')", name="ck_org_invitations_status"),
+        CheckConstraint("provider_status IN ('unknown', 'accepted', 'failed')", name="ck_org_invitations_provider_status"),
+    )
+
+    id = Column(String(64), primary_key=True)
+    tenant_id = Column(String(128), nullable=False)
+    organization_id = Column(String(128), nullable=False)
+    email = Column(String(254), nullable=False)
+    role = Column(String(32), nullable=False)
+    token_digest = Column(String(64), nullable=False)
+    status = Column(String(16), nullable=False, default="pending", server_default="pending")
+    provider_status = Column(String(16), nullable=False, default="unknown", server_default="unknown")
+    invited_by_user_id = Column(String(128), nullable=False)
+    accepted_by_user_id = Column(String(128), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    accepted_at = Column(DateTime(timezone=True), nullable=True)
 
 
 class PasswordCredential(Base):
@@ -1252,6 +1297,7 @@ class Organization(Base):
 
     __tablename__ = "organizations"
     __table_args__ = (
+        UniqueConstraint("id", "tenant_id", name="uq_organizations_id_tenant"),
         Index("ix_organizations_tenant_slug", "tenant_id", "slug", unique=True),
         Index("ix_organizations_tenant_id", "tenant_id"),
         CheckConstraint("tenant_id IS NOT NULL AND tenant_id <> ''", name="ck_organizations_tenant_id_nonempty"),
@@ -1572,11 +1618,25 @@ class PaymentProvider(Base):
 
     __tablename__ = "payment_providers"
     __table_args__ = (
+        UniqueConstraint("id", "organization_id", "tenant_id", name="uq_payment_providers_id_org_tenant"),
+        ForeignKeyConstraint(
+            ["organization_id", "tenant_id"], ["organizations.id", "organizations.tenant_id"],
+            name="fk_payment_providers_organization_tenant",
+        ),
+        Index(
+            "ix_payment_providers_org_type_tenant",
+            "organization_id", "provider_type", "tenant_id",
+        ),
         CheckConstraint("tenant_id IS NOT NULL AND tenant_id <> ''", name="ck_payment_providers_tenant_id_nonempty"),
+        CheckConstraint(
+            "provider_type <> 'mpesa' OR organization_id IS NOT NULL",
+            name="ck_mpesa_provider_organization_required",
+        ),
     )
 
     id = Column(String, primary_key=True)
     tenant_id = Column(String, nullable=False, default="default", index=True)
+    organization_id = Column(String(128), nullable=True)
     name = Column(String, nullable=False)
     provider_type = Column(String, nullable=False, default="payment")
     status = Column(String, nullable=False, default="active")
@@ -1593,6 +1653,339 @@ class PaymentProvider(Base):
     health_details = Column(JSON, nullable=False, default=dict)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
     updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc), nullable=False)
+
+
+class MpesaIntegration(Base):
+    """Environment-specific M-Pesa account linked to encrypted provider credentials."""
+
+    __tablename__ = "mpesa_integrations"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "provider_id", name="uq_mpesa_integration_provider"),
+        UniqueConstraint(
+            "tenant_id", "account_type", "environment", "shortcode",
+            name="uq_mpesa_integration_account_environment",
+        ),
+        UniqueConstraint(
+            "organization_id", "environment", "account_type",
+            name="uq_mpesa_integration_org_environment_channel",
+        ),
+        UniqueConstraint(
+            "id", "organization_id", "tenant_id",
+            name="uq_mpesa_integration_id_org_tenant",
+        ),
+        ForeignKeyConstraint(
+            ["provider_id"], ["payment_providers.id"],
+            name="fk_mpesa_integration_provider", ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["provider_id", "organization_id", "tenant_id"],
+            ["payment_providers.id", "payment_providers.organization_id", "payment_providers.tenant_id"],
+            name="fk_mpesa_integration_provider_scope",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["organization_id", "tenant_id"], ["organizations.id", "organizations.tenant_id"],
+            name="fk_mpesa_integration_organization_tenant",
+        ),
+        Index("ix_mpesa_integrations_tenant_environment", "tenant_id", "environment"),
+        Index("ix_mpesa_integrations_org_environment", "organization_id", "environment"),
+        CheckConstraint("tenant_id IS NOT NULL AND tenant_id <> ''", name="ck_mpesa_integrations_tenant_nonempty"),
+        CheckConstraint("environment IN ('sandbox', 'production')", name="ck_mpesa_integrations_environment"),
+        CheckConstraint("account_type IN ('PAYBILL', 'BUY_GOODS')", name="ck_mpesa_integrations_account_type"),
+    )
+
+    id = Column(String(64), primary_key=True)
+    tenant_id = Column(String(128), nullable=False)
+    organization_id = Column(String(128), nullable=False)
+    provider_id = Column(String(128), nullable=False)
+    account_type = Column(String(24), nullable=False)
+    environment = Column(String(16), nullable=False)
+    shortcode = Column(String(7), nullable=False)
+    business_name = Column(String(128), nullable=False, default="")
+    business_profile = Column(JSON, nullable=False, default=dict)
+    status = Column(String(32), nullable=False, default="not_configured")
+    credential_version = Column(Integer, nullable=False, default=1)
+    created_by = Column(String(128), nullable=True)
+    updated_by = Column(String(128), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc), nullable=False)
+
+
+class MpesaServiceConfiguration(Base):
+    """Independent requirement, configuration, authorization, and operational state."""
+
+    __tablename__ = "mpesa_service_configurations"
+    __table_args__ = (
+        UniqueConstraint("organization_id", "integration_id", "service_code", name="uq_mpesa_service_org_integration_code"),
+        ForeignKeyConstraint(
+            ["integration_id"], ["mpesa_integrations.id"],
+            name="fk_mpesa_service_integration", ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["integration_id", "organization_id", "tenant_id"],
+            ["mpesa_integrations.id", "mpesa_integrations.organization_id", "mpesa_integrations.tenant_id"],
+            name="fk_mpesa_service_integration_scope", ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["organization_id", "tenant_id"], ["organizations.id", "organizations.tenant_id"],
+            name="fk_mpesa_service_organization_tenant",
+        ),
+        Index("ix_mpesa_services_tenant_status", "tenant_id", "requirement_status", "operational_status"),
+        Index(
+            "ix_mpesa_services_org_status",
+            "organization_id", "requirement_status", "operational_status",
+        ),
+        CheckConstraint("tenant_id IS NOT NULL AND tenant_id <> ''", name="ck_mpesa_services_tenant_nonempty"),
+        CheckConstraint(
+            "service_code IN ('C2B', 'STK_PUSH', 'B2C', 'B2B', 'REVERSAL')",
+            name="ck_mpesa_services_code",
+        ),
+    )
+
+    id = Column(String(64), primary_key=True)
+    tenant_id = Column(String(128), nullable=False)
+    organization_id = Column(String(128), nullable=False)
+    integration_id = Column(String(64), nullable=False)
+    service_code = Column(String(24), nullable=False)
+    requirement_status = Column(String(32), nullable=False, default="NOT_DETECTED")
+    configuration_status = Column(String(32), nullable=False, default="NOT_DETECTED")
+    authorization_status = Column(String(32), nullable=False, default="NOT_DETECTED")
+    verification_status = Column(String(32), nullable=False, default="NOT_DETECTED")
+    operational_status = Column(String(32), nullable=False, default="NOT_DETECTED")
+    enabled = Column(Boolean, nullable=False, default=False)
+    detection_reason = Column(Text, nullable=False, default="")
+    service_configuration = Column(JSON, nullable=False, default=dict)
+    callback_status = Column(String(32), nullable=False, default="not_configured")
+    last_verified_at = Column(DateTime(timezone=True), nullable=True)
+    last_callback_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc), nullable=False)
+
+
+class MpesaCallbackEndpoint(Base):
+    """Tenant-scoped service callback URL and registration/health state."""
+
+    __tablename__ = "mpesa_callback_endpoints"
+    __table_args__ = (
+        UniqueConstraint(
+            "organization_id", "integration_id", "service_code", "callback_type",
+            name="uq_mpesa_callback_org_integration_endpoint",
+        ),
+        ForeignKeyConstraint(
+            ["integration_id"], ["mpesa_integrations.id"],
+            name="fk_mpesa_callback_integration", ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["integration_id", "organization_id", "tenant_id"],
+            ["mpesa_integrations.id", "mpesa_integrations.organization_id", "mpesa_integrations.tenant_id"],
+            name="fk_mpesa_callback_integration_scope", ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["organization_id", "tenant_id"], ["organizations.id", "organizations.tenant_id"],
+            name="fk_mpesa_callback_organization_tenant",
+        ),
+        Index("ix_mpesa_callbacks_tenant_status", "tenant_id", "status"),
+        Index("ix_mpesa_callbacks_org_status", "organization_id", "status"),
+        CheckConstraint("tenant_id IS NOT NULL AND tenant_id <> ''", name="ck_mpesa_callbacks_tenant_nonempty"),
+    )
+
+    id = Column(String(64), primary_key=True)
+    tenant_id = Column(String(128), nullable=False)
+    organization_id = Column(String(128), nullable=False)
+    integration_id = Column(String(64), nullable=False)
+    service_code = Column(String(24), nullable=False)
+    callback_type = Column(String(32), nullable=False)
+    callback_url = Column(String(2048), nullable=False)
+    status = Column(String(32), nullable=False, default="not_registered")
+    last_received_at = Column(DateTime(timezone=True), nullable=True)
+    last_error_code = Column(String(64), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc), nullable=False)
+
+
+class MpesaVerificationLog(Base):
+    """Append-only safe verification evidence without credentials or raw provider errors."""
+
+    __tablename__ = "mpesa_verification_logs"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["integration_id"], ["mpesa_integrations.id"],
+            name="fk_mpesa_verification_integration", ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["integration_id", "organization_id", "tenant_id"],
+            ["mpesa_integrations.id", "mpesa_integrations.organization_id", "mpesa_integrations.tenant_id"],
+            name="fk_mpesa_verification_integration_scope", ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["organization_id", "tenant_id"], ["organizations.id", "organizations.tenant_id"],
+            name="fk_mpesa_verification_organization_tenant",
+        ),
+        Index("ix_mpesa_verifications_tenant_created", "tenant_id", "created_at"),
+        Index("ix_mpesa_verifications_org_created", "organization_id", "created_at"),
+        Index("ix_mpesa_verifications_integration_service", "tenant_id", "integration_id", "service_code"),
+        CheckConstraint("tenant_id IS NOT NULL AND tenant_id <> ''", name="ck_mpesa_verifications_tenant_nonempty"),
+    )
+
+    id = Column(String(64), primary_key=True)
+    tenant_id = Column(String(128), nullable=False)
+    organization_id = Column(String(128), nullable=False)
+    integration_id = Column(String(64), nullable=False)
+    service_code = Column(String(24), nullable=False)
+    verification_type = Column(String(48), nullable=False)
+    status = Column(String(32), nullable=False)
+    safe_error_code = Column(String(64), nullable=True)
+    evidence = Column(JSON, nullable=False, default=dict)
+    requested_by = Column(String(128), nullable=True)
+    queue_job_id = Column(String(128), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    completed_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class MpesaStkCorrelation(Base):
+    """Durable tenant- and environment-scoped STK Push request/callback correlation."""
+
+    __tablename__ = "mpesa_stk_correlations"
+    __table_args__ = (
+        UniqueConstraint(
+            "organization_id", "integration_id", "idempotency_key",
+            name="uq_mpesa_stk_org_integration_idempotency",
+        ),
+        UniqueConstraint(
+            "organization_id", "environment", "merchant_request_id",
+            name="uq_mpesa_stk_org_environment_merchant",
+        ),
+        UniqueConstraint(
+            "organization_id", "environment", "checkout_request_id",
+            name="uq_mpesa_stk_org_environment_checkout",
+        ),
+        ForeignKeyConstraint(
+            ["integration_id", "organization_id", "tenant_id"],
+            ["mpesa_integrations.id", "mpesa_integrations.organization_id", "mpesa_integrations.tenant_id"],
+            name="fk_mpesa_stk_integration_scope", ondelete="CASCADE",
+        ),
+        CheckConstraint(
+            "environment IN ('sandbox', 'production')",
+            name="ck_mpesa_stk_environment",
+        ),
+        CheckConstraint(
+            "state IN ('DISPATCHING', 'PENDING', 'SUCCEEDED', 'FAILED', 'DISPATCH_FAILED')",
+            name="ck_mpesa_stk_state",
+        ),
+        CheckConstraint("amount > 0", name="ck_mpesa_stk_amount_positive"),
+        CheckConstraint(
+            "result_code IS NULL OR result_code >= 0",
+            name="ck_mpesa_stk_result_code_nonnegative",
+        ),
+        CheckConstraint(
+            "length(trim(idempotency_key)) > 0",
+            name="ck_mpesa_stk_idempotency_nonempty",
+        ),
+        Index(
+            "ix_mpesa_stk_callback_lookup",
+            "environment", "merchant_request_id", "checkout_request_id",
+        ),
+    )
+
+    id = Column(String(64), primary_key=True)
+    tenant_id = Column(String(128), nullable=False)
+    organization_id = Column(String(128), nullable=False)
+    integration_id = Column(String(64), nullable=False)
+    environment = Column(String(16), nullable=False)
+    idempotency_key = Column(String(128), nullable=False)
+    merchant_request_id = Column(String(128), nullable=True)
+    checkout_request_id = Column(String(128), nullable=True)
+    callback_token_digest = Column(String(64), nullable=False)
+    callback_payload_digest = Column(String(64), nullable=True)
+    amount = Column(Numeric(18, 2), nullable=False)
+    phone_digest = Column(String(64), nullable=False)
+    state = Column(String(24), nullable=False, default="DISPATCHING")
+    result_code = Column(Integer, nullable=True)
+    receipt_number = Column(String(64), nullable=True)
+    transaction_at = Column(DateTime(timezone=True), nullable=True)
+    ingestion_idempotency_key = Column(String(128), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc), nullable=False)
+    callback_received_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class MpesaOperationCorrelation(Base):
+    """Durable correlation and replay record for Daraja disbursement/reversal callbacks."""
+
+    __tablename__ = "mpesa_operation_correlations"
+    __table_args__ = (
+        UniqueConstraint(
+            "organization_id", "integration_id", "service_code", "idempotency_key",
+            name="uq_mpesa_operation_org_integration_idempotency",
+        ),
+        UniqueConstraint(
+            "organization_id", "environment", "service_code", "originator_conversation_id",
+            name="uq_mpesa_operation_org_env_originator",
+        ),
+        UniqueConstraint(
+            "organization_id", "environment", "service_code", "conversation_id",
+            name="uq_mpesa_operation_org_env_conversation",
+        ),
+        ForeignKeyConstraint(
+            ["integration_id", "organization_id", "tenant_id"],
+            ["mpesa_integrations.id", "mpesa_integrations.organization_id", "mpesa_integrations.tenant_id"],
+            name="fk_mpesa_operation_integration_scope",
+            ondelete="CASCADE",
+        ),
+        CheckConstraint(
+            "service_code IN ('B2C', 'B2B', 'REVERSAL')",
+            name="ck_mpesa_operation_service",
+        ),
+        CheckConstraint(
+            "environment IN ('sandbox', 'production')",
+            name="ck_mpesa_operation_environment",
+        ),
+        CheckConstraint(
+            "state IN ('DISPATCHING', 'PENDING', 'SUCCEEDED', 'FAILED', 'TIMED_OUT', 'REVIEW_REQUIRED', 'DISPATCH_FAILED')",
+            name="ck_mpesa_operation_state",
+        ),
+        CheckConstraint("amount > 0", name="ck_mpesa_operation_amount_positive"),
+        CheckConstraint(
+            "result_code IS NULL OR result_code >= 0",
+            name="ck_mpesa_operation_result_code_nonnegative",
+        ),
+        CheckConstraint(
+            "length(trim(idempotency_key)) > 0",
+            name="ck_mpesa_operation_idempotency_nonempty",
+        ),
+        Index(
+            "ix_mpesa_operation_callback_lookup",
+            "environment", "service_code", "originator_conversation_id", "conversation_id",
+        ),
+        Index(
+            "ix_mpesa_operation_reversal_scope",
+            "organization_id", "integration_id", "service_code", "original_transaction_id", "state",
+        ),
+    )
+
+    id = Column(String(64), primary_key=True)
+    tenant_id = Column(String(128), nullable=False)
+    organization_id = Column(String(128), nullable=False)
+    integration_id = Column(String(64), nullable=False)
+    service_code = Column(String(24), nullable=False)
+    environment = Column(String(16), nullable=False)
+    idempotency_key = Column(String(128), nullable=False)
+    callback_token_digest = Column(String(64), nullable=False)
+    callback_payload_digest = Column(String(64), nullable=True)
+    amount = Column(Numeric(18, 2), nullable=False)
+    party_digest = Column(String(64), nullable=True)
+    party_masked = Column(String(32), nullable=True)
+    original_transaction_id = Column(String(128), nullable=True)
+    originator_conversation_id = Column(String(128), nullable=True)
+    conversation_id = Column(String(128), nullable=True)
+    result_code = Column(Integer, nullable=True)
+    provider_transaction_id = Column(String(64), nullable=True)
+    transaction_at = Column(DateTime(timezone=True), nullable=True)
+    ingestion_idempotency_key = Column(String(128), nullable=True)
+    state = Column(String(24), nullable=False, default="DISPATCHING")
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc), nullable=False)
+    callback_received_at = Column(DateTime(timezone=True), nullable=True)
 
 
 class ApiKeyRecord(Base):

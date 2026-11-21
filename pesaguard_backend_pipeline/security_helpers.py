@@ -101,12 +101,19 @@ def is_payload_within_limit(request: Request, max_body_bytes: int | None = None)
     return len(body or b"") <= max_body_bytes
 
 
-def is_allowed_source(client_ip: str, request: Request) -> bool:
-    """Validate incoming Daraja webhook origin via constant-time HMAC secret or IP allowlist.
+def is_allowed_source(
+    client_ip: str,
+    request: Request,
+    *,
+    require_shared_secret: bool = True,
+) -> bool:
+    """Validate a webhook source using a constant-time secret and/or an IP allowlist.
 
     Fails CLOSED (rejects requests) if neither `DARAJA_SHARED_SECRET` nor
     `DARAJA_ALLOWED_IPS` is configured, unless explicitly overridden for local
     development via `PESAGUARD_ALLOW_UNRESTRICTED_WEBHOOK_SOURCE=1`.
+    Native Daraja C2B callbacks cannot provide a custom shared-secret header, so
+    their routes disable that check and require a configured source IP allowlist.
 
     Args:
         client_ip: Resolved client IP address string
@@ -125,9 +132,14 @@ def is_allowed_source(client_ip: str, request: Request) -> bool:
             "and DARAJA_ALLOWED_IPS). Rejecting all incoming webhook requests."
         )
         return False
+    if not require_shared_secret and not configured_ips:
+        logger.error(
+            "Provider callback IP allowlist is not configured. Rejecting incoming callback."
+        )
+        return False
 
     # Check shared secret HMAC header using constant-time digest comparison
-    if shared_secret:
+    if shared_secret and require_shared_secret:
         header_secret = request.headers.get("X-Daraja-Shared-Secret", "")
         if not hmac.compare_digest(header_secret, shared_secret):
             logger.warning(

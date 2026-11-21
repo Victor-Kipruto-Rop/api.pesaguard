@@ -1,0 +1,13 @@
+[Unit]
+Description=PesaGuard encrypted PostgreSQL backup
+Requires=docker.service pesaguard-api.service
+After=docker.service pesaguard-api.service
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+WorkingDirectory=/opt/pesaguard/api
+EnvironmentFile=/opt/pesaguard/runtime/backup.env
+ExecStart=/usr/bin/bash /opt/pesaguard/api/scripts/backup_postgres_production.sh
+TimeoutStartSec=0

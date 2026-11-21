@@ -9,15 +9,16 @@ import os
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import UTC, datetime
 from threading import local
 from typing import Any
 from urllib.parse import urlparse
 
 import requests
 
-
 _LATENCY_BUCKETS_MS = (1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000)
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+_PRODUCTION_HOSTS = {"pesaguard.co.ke", "www.pesaguard.co.ke", "api.pesaguard.co.ke", "app.pesaguard.co.ke"}
 _HTTP_SESSION = local()
 
 
@@ -38,7 +39,7 @@ class LatencyHistogram:
                 return
         self.counts[-1] += 1
 
-    def merge(self, other: "LatencyHistogram") -> None:
+    def merge(self, other: LatencyHistogram) -> None:
         self.count += other.count
         self.total_ms += other.total_ms
         self.max_ms = max(self.max_ms, other.max_ms)
@@ -62,6 +63,7 @@ class LatencyHistogram:
             "count": self.count,
             "avg_ms": round(self.total_ms / self.count, 3) if self.count else 0.0,
             "p50_upper_bound_ms": self.percentile(0.50),
+            "p90_upper_bound_ms": self.percentile(0.90),
             "p95_upper_bound_ms": self.percentile(0.95),
             "p99_upper_bound_ms": self.percentile(0.99),
             "max_ms": round(self.max_ms, 3),
@@ -74,6 +76,40 @@ def _decode_payload(body: bytes) -> dict[str, Any]:
         return value if isinstance(value, dict) else {}
     except (UnicodeDecodeError, json.JSONDecodeError):
         return {}
+
+
+def validate_base_url(base_url: str) -> str:
+    parsed = urlparse(base_url)
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+        or parsed.path not in {"", "/"}
+    ):
+        raise ValueError("base URL must be an HTTP(S) origin without credentials, path, query, or fragment")
+    try:
+        port = parsed.port
+    except ValueError as error:
+        raise ValueError("base URL contains an invalid port") from error
+    if port == 0:
+        raise ValueError("base URL port must be greater than zero")
+    hostname = parsed.hostname.lower()
+    if hostname in _PRODUCTION_HOSTS or hostname.endswith(".pesaguard.co.ke"):
+        raise ValueError("production PesaGuard targets are blocked")
+    if hostname not in _LOCAL_HOSTS and parsed.scheme != "https":
+        raise ValueError("non-local targets must use HTTPS")
+    if hostname not in _LOCAL_HOSTS and (
+        os.getenv("PESAGUARD_AUTH_LOAD_ENV") != "staging"
+        or os.getenv("PESAGUARD_AUTH_LOAD_APPROVED") != "true"
+    ):
+        raise ValueError(
+            "remote load requires PESAGUARD_AUTH_LOAD_ENV=staging and "
+            "PESAGUARD_AUTH_LOAD_APPROVED=true"
+        )
+    return base_url.rstrip("/")
 
 
 def _request_json(url: str, method: str, payload: dict[str, Any] | None, token: str | None, timeout: float):
@@ -185,6 +221,16 @@ def run(
     max_login_p95_ms: float | None = None,
     min_login_requests_per_second: float | None = None,
 ) -> dict[str, Any]:
+    base_url = validate_base_url(base_url)
+    if not users:
+        raise ValueError("at least one dedicated test user is required")
+    if not 1 <= request_count <= 10_000 or not 1 <= concurrency <= 100:
+        raise ValueError("requests must be 1-10000 and concurrency 1-100")
+    if not math.isfinite(timeout) or not 0 < timeout <= 300:
+        raise ValueError("timeout must be positive and no greater than 300 seconds")
+    if not 0 <= max_server_error_rate <= 1:
+        raise ValueError("max_server_error_rate must be between zero and one")
+
     login_latency = LatencyHistogram()
     device_latency = LatencyHistogram()
     login_statuses: Counter[str] = Counter()
@@ -217,6 +263,10 @@ def run(
     server_error_rate = server_errors / max(1, request_count + device_latency.count)
     throttle_rate = throttled / max(1, request_count)
     requests_per_second = request_count / elapsed if elapsed else 0.0
+    parsed_base_url = urlparse(base_url)
+    target_origin = f"{parsed_base_url.scheme}://{parsed_base_url.hostname}"
+    if parsed_base_url.port:
+        target_origin = f"{target_origin}:{parsed_base_url.port}"
     slo_checks = {
         "server_error_rate": server_error_rate <= max_server_error_rate,
         "throttle_rate": max_throttle_rate is None or throttle_rate <= max_throttle_rate,
@@ -224,7 +274,10 @@ def run(
         "login_requests_per_second": min_login_requests_per_second is None or requests_per_second >= min_login_requests_per_second,
     }
     return {
-        "target": base_url,
+        "generated_at": datetime.now(UTC).isoformat(),
+        "environment": "local" if parsed_base_url.hostname.lower() in _LOCAL_HOSTS else "staging",
+        "release": os.getenv("PESAGUARD_RELEASE", "unknown"),
+        "target_origin": target_origin,
         "requested_login_requests": request_count,
         "completed_login_requests": login_latency.count,
         "concurrency": concurrency,
@@ -243,14 +296,22 @@ def run(
         "server_error_rate": round(server_error_rate, 5),
         "slo_checks": slo_checks,
         "passed": functional_failures == 0 and device_failures == 0 and all(slo_checks.values()),
+        "resources": {
+            "cpu": None,
+            "memory": None,
+            "database": None,
+            "redis": None,
+            "workers": None,
+            "note": "Service resources require concurrent Prometheus sampling.",
+        },
     }
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Load test PesaGuard password login and device listing")
     parser.add_argument("--base-url", default=os.getenv("PESAGUARD_AUTH_LOAD_BASE_URL", ""))
-    parser.add_argument("--requests", type=int, default=1000)
-    parser.add_argument("--concurrency", type=int, default=20)
+    parser.add_argument("--requests", type=int, default=100)
+    parser.add_argument("--concurrency", type=int, default=5)
     parser.add_argument("--timeout", type=float, default=10)
     parser.add_argument("--max-server-error-rate", type=float, default=0.01)
     parser.add_argument("--max-throttle-rate", type=float)
@@ -267,17 +328,28 @@ def main() -> None:
     if not args.base_url:
         raise SystemExit("--base-url or PESAGUARD_AUTH_LOAD_BASE_URL is required")
     parsed = urlparse(args.base_url)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        raise SystemExit("base URL must be an absolute HTTP(S) URL")
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.query or parsed.fragment:
+        raise SystemExit("base URL must be an HTTP(S) origin without query or fragment")
     if parsed.username or parsed.password:
         raise SystemExit("base URL must not include embedded credentials")
-    is_local_target = parsed.hostname.lower() in _LOCAL_HOSTS
+    hostname = parsed.hostname.lower()
+    is_local_target = hostname in _LOCAL_HOSTS
+    if hostname in _PRODUCTION_HOSTS or hostname.endswith(".pesaguard.co.ke"):
+        raise SystemExit("production PesaGuard targets are blocked")
     if not is_local_target and parsed.scheme != "https":
         raise SystemExit("non-local targets must use HTTPS")
     if not is_local_target and not args.allow_nonlocal_target:
         raise SystemExit("non-local targets require the explicit --allow-nonlocal-target option")
-    if args.requests < 1 or args.concurrency < 1 or args.timeout <= 0:
-        raise SystemExit("requests, concurrency, and timeout must be positive")
+    if not is_local_target and (
+        os.getenv("PESAGUARD_AUTH_LOAD_ENV") != "staging"
+        or os.getenv("PESAGUARD_AUTH_LOAD_APPROVED") != "true"
+    ):
+        raise SystemExit(
+            "remote load requires PESAGUARD_AUTH_LOAD_ENV=staging and "
+            "PESAGUARD_AUTH_LOAD_APPROVED=true"
+        )
+    if not 1 <= args.requests <= 10_000 or not 1 <= args.concurrency <= 100 or args.timeout <= 0:
+        raise SystemExit("requests must be 1-10000, concurrency 1-100, and timeout positive")
     if not 0 <= args.max_server_error_rate <= 1:
         raise SystemExit("max-server-error-rate must be between zero and one")
     if args.max_throttle_rate is not None and not 0 <= args.max_throttle_rate <= 1:
@@ -304,8 +376,11 @@ def main() -> None:
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
 
-    with open(args.json_path, "w", encoding="utf-8") as output:
-        json.dump(result, output, indent=2)
+    try:
+        from performance.benchmarks.report import write_report
+    except ImportError:
+        from report import write_report
+    write_report(result, args.json_path)
     print(json.dumps(result, indent=2))
     if not result["passed"]:
         raise SystemExit("Authentication load validation failed functional checks or configured SLOs")

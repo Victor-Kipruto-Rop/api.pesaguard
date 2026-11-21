@@ -44,6 +44,15 @@ def test_explicit_file_override(monkeypatch, env_file):
     assert environment.load_backend_env()
 
 
+def test_empty_explicit_file_uses_default_path(monkeypatch, env_file):
+    monkeypatch.setattr(environment, "DEFAULT_ENV_FILE", env_file)
+    for name in environment._ENVIRONMENT_VARIABLES:
+        monkeypatch.setenv(name, "development" if name == "PESAGUARD_ENVIRONMENT" else "")
+    monkeypatch.setenv("PESAGUARD_ENV_FILE", "")
+
+    assert environment.load_backend_env()
+
+
 def test_disabled_loading(monkeypatch, env_file):
     monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
     assert environment.load_backend_env(env_file) is False
@@ -61,6 +70,7 @@ def test_deployed_environments_do_not_load_implicit_dotenv(monkeypatch, env_file
     for name in environment._ENVIRONMENT_VARIABLES:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("PESAGUARD_ENVIRONMENT", app_environment)
+    monkeypatch.setenv("PESAGUARD_ENV_FILE", "")
 
     assert environment.load_backend_env() is False
     assert "ENV_LOADER_TEST" not in os.environ
@@ -100,6 +110,52 @@ def test_google_oidc_redirect_uri_must_be_https_callback(monkeypatch):
 
     with pytest.raises(RuntimeError, match="GOOGLE_REDIRECT_URI must be an HTTPS Google callback URL"):
         environment.validate_google_oidc_environment()
+
+
+def test_mpesa_encryption_key_is_required_for_production(monkeypatch):
+    monkeypatch.delenv("MPESA_CREDENTIALS_ENCRYPTION_KEY", raising=False)
+
+    with pytest.raises(RuntimeError, match="MPESA_CREDENTIALS_ENCRYPTION_KEY must be configured"):
+        environment.validate_mpesa_credentials_environment(required=True)
+
+
+def test_mpesa_encryption_key_must_be_32_bytes(monkeypatch):
+    monkeypatch.setenv("MPESA_CREDENTIALS_ENCRYPTION_KEY", "too-short")
+    monkeypatch.setenv("MPESA_CREDENTIALS_ENCRYPTION_KEY_VERSION", "1")
+
+    with pytest.raises(RuntimeError, match="32-byte key"):
+        environment.validate_mpesa_credentials_environment(required=True)
+
+
+def test_mpesa_encryption_key_accepts_64_hex_characters(monkeypatch):
+    monkeypatch.setenv("MPESA_CREDENTIALS_ENCRYPTION_KEY", "22" * 32)
+    monkeypatch.setenv("MPESA_CREDENTIALS_ENCRYPTION_KEY_VERSION", "1")
+
+    environment.validate_mpesa_credentials_environment(required=True)
+
+
+def test_cloudflare_r2_configuration_is_required_when_selected(monkeypatch):
+    monkeypatch.setenv("PESAGUARD_DOCUMENT_STORAGE", "r2")
+    for name in (
+        "CLOUDFLARE_R2_ACCOUNT_ID",
+        "CLOUDFLARE_R2_ACCESS_KEY_ID",
+        "CLOUDFLARE_R2_SECRET_ACCESS_KEY",
+        "CLOUDFLARE_R2_BUCKET",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    with pytest.raises(RuntimeError, match="CLOUDFLARE_R2_ACCOUNT_ID must be configured"):
+        environment.validate_cloudflare_r2_environment(required=True)
+
+
+def test_cloudflare_r2_configuration_accepts_valid_values(monkeypatch):
+    monkeypatch.setenv("PESAGUARD_DOCUMENT_STORAGE", "r2")
+    monkeypatch.setenv("CLOUDFLARE_R2_ACCOUNT_ID", "a" * 32)
+    monkeypatch.setenv("CLOUDFLARE_R2_ACCESS_KEY_ID", "test-access-key")
+    monkeypatch.setenv("CLOUDFLARE_R2_SECRET_ACCESS_KEY", "test-secret-key")
+    monkeypatch.setenv("CLOUDFLARE_R2_BUCKET", "pesaguard-documents")
+
+    environment.validate_cloudflare_r2_environment(required=True)
 
 
 def test_no_embedded_database_credentials():

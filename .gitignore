@@ -29,3 +29,9 @@ pesaguard_backend_pipeline/__meta__.py
 
 # Generated local Docker secrets
 .local-secrets/
+
+# Temporary Compose environment scopes contain production secrets.
+infra/docker/runtime-env/
+
+# Generated local performance reports
+performance/reports/

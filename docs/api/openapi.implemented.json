@@ -5537,6 +5537,38 @@
                     "providers": {
                       "type": "array",
                       "items": {}
+                    },
+                    "supported_sources": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string",
+                            "enum": [
+                              "mpesa"
+                            ]
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "category": {
+                            "type": "string"
+                          },
+                          "description": {
+                            "type": "string"
+                          },
+                          "ingestion_methods": {
+                            "type": "array",
+                            "items": {
+                              "type": "string",
+                              "enum": [
+                                "provider_events"
+                              ]
+                            }
+                          }
+                        }
+                      }
                     }
                   }
                 }

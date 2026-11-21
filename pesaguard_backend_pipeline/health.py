@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, wait
 from environment import required_env, runtime_environment
 
 import logging
@@ -37,6 +38,8 @@ DARAJA_OAUTH_URL = os.getenv(
     "https://sandbox.safaricom.co.ke/oauth/v1/generate?grant_type=client_credentials",
 )
 DARAJA_CHECK_CACHE_SECONDS = int(os.getenv("PESAGUARD_DARAJA_HEALTH_CACHE_SECONDS", "180"))
+HEALTH_CHECK_TOTAL_TIMEOUT_SECONDS = 8.0
+_health_check_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="health-check")
 
 
 def _database_connect_args(database_url: str, timeout: int) -> Dict[str, Any]:
@@ -83,10 +86,10 @@ def check_database_connection(database_url: Optional[str] = None, timeout: int =
             connection.execute(text("SELECT 1"))
         return {"status": "ok", "database": {"status": "ok", "type": "sql"}}
     except SQLAlchemyError as exc:
-        logger.warning("Database health check failed: %s", exc)
+        logger.warning("Database health check failed (%s).", type(exc).__name__)
         return {"status": "failed", "database": {"status": "failed", "error": str(exc)}}
     except Exception as exc:
-        logger.exception("Unexpected error during database health check: %s", exc)
+        logger.error("Unexpected database health check error (%s).", type(exc).__name__)
         return {"status": "failed", "database": {"status": "failed", "error": str(exc)}}
 
 
@@ -113,7 +116,7 @@ def check_kafka_connectivity(timeout: int = 5) -> Dict[str, Any]:
             try:
                 producer.close(timeout=timeout)
             except Exception as close_exc:
-                logger.debug("Error closing Kafka health-check producer: %s", close_exc)
+                logger.debug("Kafka health-check producer close failed (%s).", type(close_exc).__name__)
 
 
 _redis_client_cache: Dict[str, Any] = {}
@@ -175,10 +178,43 @@ def check_daraja_connectivity(timeout: int = 5) -> Dict[str, Any]:
 
 
 def build_health_payload() -> Dict[str, Any]:
-    db_result = check_database_connection()
-    kafka_result = check_kafka_connectivity()
-    redis_result = check_redis_connectivity()
-    daraja_result = check_daraja_connectivity()
+    checks = {
+        "database": check_database_connection,
+        "kafka": check_kafka_connectivity,
+        "redis": check_redis_connectivity,
+        "daraja": check_daraja_connectivity,
+    }
+    futures = {
+        name: _health_check_executor.submit(check)
+        for name, check in checks.items()
+    }
+    _, pending = wait(
+        futures.values(),
+        timeout=HEALTH_CHECK_TOTAL_TIMEOUT_SECONDS,
+    )
+    results: Dict[str, Dict[str, Any]] = {}
+    for name, future in futures.items():
+        if future in pending:
+            future.cancel()
+            logger.warning("Dependency health check timed out for %s.", name)
+            results[name] = {
+                "status": "failed",
+                name: {"status": "failed", "error": "health check timed out"},
+            }
+            continue
+        try:
+            results[name] = future.result()
+        except Exception as exc:
+            logger.error("Unexpected %s health check error (%s).", name, type(exc).__name__)
+            results[name] = {
+                "status": "failed",
+                name: {"status": "failed", "error": "health check failed"},
+            }
+
+    db_result = results["database"]
+    kafka_result = results["kafka"]
+    redis_result = results["redis"]
+    daraja_result = results["daraja"]
 
     db_ok = db_result["database"]["status"] == "ok"
     kafka_ok = kafka_result["kafka"]["status"] == "ok"

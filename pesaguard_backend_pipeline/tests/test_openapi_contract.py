@@ -26,6 +26,10 @@ def test_authoritative_openapi_contract_covers_required_domains():
     assert "IdempotencyKey" in spec["components"]["parameters"]
     assert "Retry-After" in spec["components"]["responses"]["RateLimited"]["headers"]
     assert "Error" in spec["components"]["schemas"]
+    login_request = spec["components"]["schemas"]["LoginRequest"]
+    assert login_request["required"] == ["email", "password"]
+    assert login_request["properties"]["email"]["format"] == "email"
+    assert "username" not in login_request["properties"]
 
 
 def test_authoritative_contract_operations_match_registered_routes():

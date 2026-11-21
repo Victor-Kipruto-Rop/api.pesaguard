@@ -114,10 +114,15 @@ class MpesaAdapter(ProviderAdapter):
         source = dict(payload)
         if "Result" in source:
             raise IngestionError("B2C result callbacks require an explicit provider account mapping")
-        try:
-            source["TransAmount"] = normalize_amount(source.get("TransAmount"))
-        except NormalizationError as exc:
-            raise IngestionError(str(exc)) from exc
+        is_stk_callback = (
+            isinstance(source.get("Body"), Mapping)
+            and isinstance(source["Body"].get("stkCallback"), Mapping)
+        )
+        if not is_stk_callback:
+            try:
+                source["TransAmount"] = normalize_amount(source.get("TransAmount"))
+            except NormalizationError as exc:
+                raise IngestionError(str(exc)) from exc
         valid, error = validate_daraja_payload(source)
         if not valid:
             raise IngestionError(error)
@@ -362,6 +367,34 @@ class IngestionService:
             tenant_id=envelope.tenant_id,
             idempotency_key_override=envelope.idempotency_key,
             provenance_required=envelope.provider == "mpesa",
+        )
+        return IngestionResult(result=result, envelope=envelope)
+
+    def ingest_mpesa_operation(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        tenant_id: str,
+    ) -> IngestionResult:
+        """Persist a verified outbound-operation result as a canonical M-Pesa event."""
+        if not tenant_id.strip():
+            raise IngestionError("tenant context is required")
+        try:
+            envelope = GenericProviderAdapter("mpesa").normalize(
+                payload, tenant_id=tenant_id
+            )
+        except (NormalizationError, SourceContractError, ValueError) as exc:
+            raise IngestionError("M-Pesa operation result could not be normalized") from exc
+        persisted_payload = dict(envelope.payload)
+        original_transaction_id = payload.get("original_transaction_id")
+        if isinstance(original_transaction_id, str) and original_transaction_id.strip():
+            persisted_payload["OriginalTransID"] = original_transaction_id.strip()
+        persisted_payload["ResultCode"] = 0
+        result = self.event_store.mark_processed(
+            persisted_payload,
+            tenant_id=envelope.tenant_id,
+            idempotency_key_override=envelope.idempotency_key,
+            provenance_required=True,
         )
         return IngestionResult(result=result, envelope=envelope)
 

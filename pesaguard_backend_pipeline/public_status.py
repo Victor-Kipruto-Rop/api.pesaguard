@@ -33,7 +33,7 @@ SITE_PROBES = (
     ("api-performance", "API Performance & Availability", "https://api.pesaguard.co.ke/livez"),
     ("public-website", "Public Website", "https://www.pesaguard.co.ke/"),
     ("tenant-dashboard", "Tenant Dashboard", "https://app.pesaguard.co.ke/"),
-    ("developer-platform", "Developer Platform", "https://developers.pesaguard.co.ke/"),
+    ("developer-platform", "Developer Platform", "https://docs.pesaguard.co.ke/"),
     ("documentation", "Documentation", "https://docs.pesaguard.co.ke/"),
     ("status-site", "Status Website", STATUS_SITE_URL),
 )

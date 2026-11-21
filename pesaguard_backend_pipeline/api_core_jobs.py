@@ -45,3 +45,25 @@ def process_reconciliation_request(tenant_id: str, transaction_id: str) -> dict[
         "status": "completed" if processed else "retryable_failure",
         "transaction_id": transaction_id,
     }
+
+
+def verify_mpesa_integration(
+    tenant_id: str,
+    integration_id: str,
+    verification_id: str,
+) -> dict[str, str]:
+    """Verify one tenant's saved M-Pesa credentials and C2B callback registration."""
+    import reconciliation_job
+    from mpesa_configuration import MpesaConfigurationService
+    from mpesa_integration_service import MpesaIntegrationService
+
+    configuration = MpesaConfigurationService(reconciliation_job.AuditSession)
+    integration = MpesaIntegrationService(
+        reconciliation_job.AuditSession,
+        configuration,
+    )
+    return integration.run_verification_job(
+        tenant_id,
+        integration_id,
+        verification_id,
+    )

@@ -25,13 +25,20 @@ def webhook_client(monkeypatch):
         import app_2
         app_2 = importlib.reload(app_2)
         Base.metadata.create_all(app_2.primary_engine)
-        from models import PaymentProvider
+        from models import Organization, PaymentProvider
 
         app.event_store._ensure_ready()
         with app.event_store.Session() as session:
+            session.add(Organization(
+                id="org-tenant-test",
+                tenant_id="tenant-test",
+                name="Tenant Test",
+                slug="tenant-test",
+            ))
             session.add(PaymentProvider(
                 id="provider-tenant-test-123456",
                 tenant_id="tenant-test",
+                organization_id="org-tenant-test",
                 name="M-Pesa",
                 provider_type="mpesa",
                 status="active",

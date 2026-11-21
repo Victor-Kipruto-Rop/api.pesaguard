@@ -1,8 +1,8 @@
 """
 Multi-channel alerting engine for PesaGuard discrepancy notifications.
 
-Supports Slack webhooks, Africa's Talking SMS, and Resend Email dispatch with configurable
-exponential backoff retries, localized templates (English/Swahili), and structured logs.
+Supports Slack webhooks and Resend email dispatch with configurable exponential
+backoff retries, localized templates (English/Swahili), and structured logs.
 """
 
 from __future__ import annotations
@@ -16,12 +16,6 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 from typing import Any, Dict, Optional
-
-try:
-    from africas_talking import AfricasTalkingClient
-    HAS_AFRICAS_TALKING = True
-except ImportError:
-    HAS_AFRICAS_TALKING = False
 
 from alert_template_loader import load_alert_fields, render_message_template
 from email_branding import escape_email_value, render_branded_email
@@ -38,9 +32,6 @@ SLACK_RETRIES = int(os.getenv("ALERT_SLACK_RETRIES", "2"))
 SMS_RETRIES = int(os.getenv("ALERT_SMS_RETRIES", "2"))
 EMAIL_RETRIES = int(os.getenv("ALERT_EMAIL_RETRIES", "3"))
 RETRY_BACKOFF_SECONDS = float(os.getenv("ALERT_RETRY_BACKOFF_SECONDS", "1.0"))
-
-sms_client = AfricasTalkingClient() if HAS_AFRICAS_TALKING else None
-
 
 def send_slack_alert(discrepancy: Dict[str, Any], locale: str = "en", max_retries: int = SLACK_RETRIES) -> bool:
     """Send alert payload to Slack via webhook with exponential retries.
@@ -112,47 +103,7 @@ def send_slack_alert(discrepancy: Dict[str, Any], locale: str = "en", max_retrie
 
 
 def send_sms_alert(discrepancy: Dict[str, Any], locale: str = "en", max_retries: int = SMS_RETRIES) -> bool:
-    """Send alert via Africa's Talking SMS API with exponential retries.
-
-    Args:
-        discrepancy: Discrepancy anomaly dictionary
-        locale: Message locale
-        max_retries: Maximum retry attempts
-
-    Returns:
-        True if delivered successfully, False otherwise
-    """
-    recipient = os.getenv("SMS_ALERT_RECIPIENT", SMS_RECIPIENT)
-    trans_id = discrepancy.get("trans_id", "unknown")
-    tenant_id = discrepancy.get("tenant_id", "default")
-
-    if not recipient:
-        logger.debug("SMS_ALERT_RECIPIENT not configured; skipping SMS dispatch.")
-        return False
-
-    if not sms_client:
-        logger.error("Africa's Talking client unavailable (package not installed or uninitialized).")
-        return False
-
-    message = _format_sms_alert_text(discrepancy, locale=locale)
-
-    for attempt in range(max_retries + 1):
-        try:
-            sms_client.send_sms(recipient, message)
-            logger.info("SMS alert sent successfully trans_id=%s recipient=%s", trans_id, recipient)
-            return True
-        except Exception as e:
-            if attempt < max_retries:
-                backoff = RETRY_BACKOFF_SECONDS * (2 ** attempt)
-                logger.warning(
-                    "SMS alert delivery failed (attempt %d/%d): %s. Retrying in %.1fs...",
-                    attempt + 1, max_retries + 1, e, backoff
-                )
-                time.sleep(backoff)
-            else:
-                logger.error("SMS alert delivery failed after %d attempts: %s", max_retries + 1, e)
-                return False
-
+    """SMS delivery is disabled."""
     return False
 
 

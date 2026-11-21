@@ -100,9 +100,9 @@ projects:
               - key: PESAGUARD_WORKFLOW_SCHEDULER_BATCH
                 value: "100"
               - key: KAFKA_LAG_TOPICS
-                value: pesaguard.transactions.raw,pesaguard.reconciliation.exceptions,pesaguard.notifications.requested
+                value: pesaguard.transactions.raw,pesaguard.notifications.requested
               - key: KAFKA_LAG_GROUPS
-                value: reconciliation,communications
+                value: pesaguard-reconciliation-v2,pesaguard-communications
               - key: OTEL_SERVICE_VERSION
                 value: "1.0.0"
               - key: OTEL_DEPLOYMENT_ENVIRONMENT
@@ -237,19 +237,13 @@ projects:
                 value: resend
               - key: RESEND_WEBHOOK_SECRET
                 sync: false
-              - key: PESAGUARD_SMS_PROVIDER
-                sync: false
-              - key: TEXTBEE_BASE_URL
-                value: https://api.textbee.dev/api/v1
-              - key: TEXTBEE_API_KEY
-                sync: false
-              - key: TEXTBEE_WEBHOOK_SECRET
-                sync: false
               - key: DARAJA_BASE_URL
                 value: https://sandbox.safaricom.co.ke
               - key: DARAJA_CONSUMER_KEY
                 sync: false
               - key: DARAJA_CONSUMER_SECRET
+                sync: false
+              - key: DARAJA_ALLOWED_IPS
                 sync: false
               - key: DARAJA_SHARED_SECRET
                 sync: false
@@ -378,12 +372,6 @@ projects:
                   type: web
                   name: pesaguard-staging-api
                   envVarKey: PESAGUARD_API_URL
-              - key: PESAGUARD_SMS_PROVIDER
-                sync: false
-              - key: TEXTBEE_BASE_URL
-                value: https://api.textbee.dev/api/v1
-              - key: TEXTBEE_API_KEY
-                sync: false
               - key: OTEL_SERVICE_NAME
                 value: pesaguard-communications-worker
 

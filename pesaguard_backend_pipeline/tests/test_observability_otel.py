@@ -113,6 +113,47 @@ def test_fastapi_instrumentation_is_selected_for_asgi_app(monkeypatch):
     assert calls == [app]
 
 
+def test_kafka_instrumentation_skips_unsupported_client(monkeypatch):
+    calls = []
+
+    class FakeTracerProvider:
+        def __init__(self, **_kwargs):
+            pass
+
+    class FakeKafkaInstrumentor:
+        def instrument(self):
+            calls.append("instrumented")
+
+    modules = {
+        "opentelemetry.trace": SimpleNamespace(
+            set_tracer_provider=lambda _provider: None,
+            get_tracer=lambda _name: object(),
+        ),
+        "opentelemetry.sdk.trace": SimpleNamespace(TracerProvider=FakeTracerProvider),
+        "opentelemetry.instrumentation.kafka": SimpleNamespace(
+            KafkaInstrumentor=FakeKafkaInstrumentor,
+        ),
+    }
+
+    def missing_kafka_python(_name):
+        raise observability.metadata.PackageNotFoundError("kafka-python")
+
+    monkeypatch.setattr(observability, "_otel_tracer", None)
+    monkeypatch.setattr(observability, "_otel_initialized", False)
+    monkeypatch.setattr(observability, "_otel_instrumented", False)
+    monkeypatch.setattr(observability, "_otel_exporter_attached", False)
+    monkeypatch.setattr(
+        observability,
+        "_try_import_first",
+        lambda *names: next((modules[name] for name in names if name in modules), None),
+    )
+    monkeypatch.setattr(observability.metadata, "version", missing_kafka_python)
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
+
+    assert observability.init_opentelemetry() is True
+    assert calls == []
+
+
 def test_otel_status_reports_configuration_without_exposing_endpoint(monkeypatch):
     secret_endpoint = "https://collector.example.invalid/v1/traces?token=do-not-log"
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", secret_endpoint)

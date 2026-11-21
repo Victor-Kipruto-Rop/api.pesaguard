@@ -12,6 +12,7 @@ from typing import Any, Dict, Optional
 
 import redis
 from flask import Flask, Response, abort, jsonify, request, g
+from sqlalchemy.exc import SQLAlchemyError
 from werkzeug.exceptions import HTTPException
 
 from environment import runtime_environment
@@ -21,7 +22,7 @@ from otel_tracing import extract_trace_context
 
 from background_tasks import enqueue_transaction_outbox_drain
 from event_store import EventStore, ProcessResult, provider_account_id
-from health import build_health_payload
+from health import build_health_payload, sanitize_health_payload
 from idempotency import derive_idempotency_key
 from logging_utils import bind_observability_context, clear_observability_context, configure_logging, get_correlation_id, get_observability_context, set_correlation_id
 from metrics import build_metrics_payload, record_http_request, record_business_metric, record_pipeline_event, record_security_event
@@ -37,7 +38,16 @@ from shared.daraja.validator import validate_daraja_callback
 from tenant_settings import TenantSettingsStore
 from validators import validate_daraja_payload
 from ingestion import IngestionError, IngestionService
-from daraja_tenant_routing import DarajaTenantResolutionError, resolve_daraja_tenant
+from daraja_tenant_routing import (
+    DarajaTenantResolutionError,
+    resolve_daraja_integration,
+    resolve_daraja_tenant,
+)
+from mpesa_configuration import MpesaConfigurationError, MpesaConfigurationService
+from mpesa_integration_service import MpesaIntegrationService
+from mpesa_operation_service import MpesaOperationService
+from mpesa_operation_webhooks import create_mpesa_operation_webhook_blueprint
+from mpesa_stk_service import MpesaStkService
 from auth_rbac import AuthRBAC, get_current_user, require_auth
 from transaction_routes import create_transaction_blueprint
 
@@ -56,6 +66,31 @@ event_store = EventStore()
 ingestion_service = IngestionService(event_store)
 webhook_rate_limiter = RateLimiter()
 webhook_rate_limiter.set_limits(int(os.getenv("PESAGUARD_WEBHOOK_RATE_LIMIT_PER_MINUTE", "30")))
+
+
+def _mpesa_session_factory():
+    event_store._ensure_ready()
+    return event_store.Session()
+
+
+mpesa_configuration = MpesaConfigurationService(_mpesa_session_factory)
+mpesa_integration_registry = MpesaIntegrationService(
+    _mpesa_session_factory, mpesa_configuration
+)
+mpesa_stk_service = MpesaStkService(
+    _mpesa_session_factory,
+    mpesa_configuration,
+    mpesa_integration_registry,
+    ingestion_service,
+)
+mpesa_operation_service = MpesaOperationService(
+    _mpesa_session_factory,
+    mpesa_configuration,
+    ingestion_service,
+)
+app.register_blueprint(
+    create_mpesa_operation_webhook_blueprint(mpesa_operation_service)
+)
 
 
 def _transaction_read_session():
@@ -240,7 +275,7 @@ def setup_request_context():
         # A caller-controlled tenant header must never establish webhook ownership.
         tenant_id=(
             ""
-            if request.path == "/webhook/mpesa/confirmation"
+            if request.path.startswith("/webhook/mpesa/")
             else request.headers.get("X-Tenant-ID") or os.getenv("TENANT_ID", "")
         ),
     )
@@ -326,7 +361,21 @@ def enforce_webhook_security():
 
     if is_webhook_request:
         client_ip = get_client_ip(request)
-        if not is_allowed_source(client_ip, request):
+        is_daraja_callback = request.path in {
+            "/webhook/mpesa/confirmation",
+            "/webhook/mpesa/validation",
+        } or bool(re.fullmatch(
+            r"/webhook/mpesa/(?:sandbox|production)/(?:confirmation|validation)",
+            request.path,
+        )) or bool(re.fullmatch(
+            r"/webhook/mpesa/(?:sandbox|production)/stk-push",
+            request.path,
+        ))
+        if not is_allowed_source(
+            client_ip,
+            request,
+            require_shared_secret=not is_daraja_callback,
+        ):
             record_security_event()
             logger.warning("Webhook request rejected: forbidden source IP", extra={"source_ip": client_ip})
             return jsonify({"ResultCode": 1, "ResultDesc": "Forbidden source"}), 403
@@ -347,9 +396,12 @@ def enforce_webhook_security():
         if daraja_signature:
             try:
                 _verify_daraja_signature(request.data, daraja_signature)
-            except Exception as e:
+            except ValueError as error:
                 record_security_event()
-                logger.warning("Webhook signature verification failed", extra={"error": str(e)})
+                logger.warning(
+                    "Webhook signature verification failed",
+                    extra={"error_type": type(error).__name__},
+                )
                 return jsonify({"ResultCode": 1, "ResultDesc": "Invalid signature"}), 403
 
 
@@ -382,13 +434,14 @@ def livez():
 
 @app.route("/health", methods=["GET"])
 def health():
-    payload = build_health_payload()
+    payload = sanitize_health_payload(build_health_payload())
     status_code = 200 if payload.get("status") == "ok" else 503
     return jsonify(payload), status_code
 
 
-@app.route("/webhook/mpesa/confirmation", methods=["POST"])
-def mpesa_confirmation():
+@app.route("/webhook/mpesa/confirmation", defaults={"environment": None}, methods=["POST"])
+@app.route("/webhook/mpesa/<environment>/confirmation", methods=["POST"])
+def mpesa_confirmation(environment=None):
     """Handles C2B confirmation callbacks from Daraja with strict idempotency and atomicity safeguards."""
     started = time.perf_counter()
     payload = request.get_json(silent=True)
@@ -404,7 +457,14 @@ def mpesa_confirmation():
     shortcode = payload.get("BusinessShortCode") or payload.get("business_short_code")
     try:
         event_store._ensure_ready()
-        tenant_id = resolve_daraja_tenant(event_store.Session, shortcode)
+        if environment is None:
+            tenant_id = resolve_daraja_tenant(event_store.Session, shortcode)
+            integration_id = None
+            organization_id = None
+        else:
+            tenant_id, organization_id, integration_id = resolve_daraja_integration(
+                event_store.Session, shortcode, environment
+            )
     except DarajaTenantResolutionError as error:
         record_security_event()
         logger.warning(
@@ -412,6 +472,25 @@ def mpesa_confirmation():
             extra={"shortcode": str(shortcode or "")[:32], "routing_error": type(error).__name__},
         )
         return jsonify({"ResultCode": 1, "ResultDesc": "Unregistered or ambiguous M-Pesa shortcode"}), 403
+
+    if environment is None:
+        mpesa_configuration.mark_callback_received_for_tenant(tenant_id, shortcode)
+    else:
+        payload["provider_account_id"] = integration_id
+        payload["environment"] = environment
+        mpesa_configuration.mark_callback_received_for_tenant(
+            tenant_id,
+            shortcode,
+            environment,
+            organization_id=organization_id,
+        )
+        mpesa_integration_registry.record_callback(
+            tenant_id,
+            integration_id,
+            "C2B",
+            "confirmation",
+            organization_id=organization_id,
+        )
 
     try:
         record_pipeline_event("entered", tenant_id=tenant_id)
@@ -525,8 +604,40 @@ def ingest_safaricom_api_transaction():
     }), 200
 
 
-@app.route("/webhook/mpesa/validation", methods=["POST"])
-def mpesa_validation():
+@app.route("/webhook/mpesa/<environment>/stk-push", methods=["POST"])
+def mpesa_stk_push_callback(environment: str):
+    """Authenticate and ingest an environment-bound, correlated STK callback."""
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or not payload:
+        record_security_event()
+        return jsonify({"ResultCode": 1, "ResultDesc": "Invalid callback"}), 400
+    try:
+        result, status_code = mpesa_stk_service.ingest_callback(
+            environment,
+            request.args.get("token"),
+            payload,
+        )
+    except SQLAlchemyError as error:
+        logger.error(
+            "STK callback persistence failed (error_type=%s).",
+            type(error).__name__,
+        )
+        return jsonify({"ResultCode": 1, "ResultDesc": "Temporary processing error"}), 500
+    except MpesaConfigurationError:
+        logger.error("STK callback verification is not configured.")
+        return jsonify({"ResultCode": 1, "ResultDesc": "Callback verification unavailable"}), 503
+    if status_code in {400, 403, 404, 409}:
+        record_security_event()
+        logger.warning(
+            "STK callback rejected",
+            extra={"environment": environment, "response_code": result.get("ResultCode")},
+        )
+    return jsonify(result), status_code
+
+
+@app.route("/webhook/mpesa/validation", defaults={"environment": None}, methods=["POST"])
+@app.route("/webhook/mpesa/<environment>/validation", methods=["POST"])
+def mpesa_validation(environment=None):
     """Handles C2B validation callbacks (pre-confirmation)."""
     payload = request.get_json(silent=True)
     if not payload:
@@ -535,6 +646,23 @@ def mpesa_validation():
     if not is_valid:
         logger.warning("Validation callback rejected: %s", error)
         return jsonify({"ResultCode": 1, "ResultDesc": sanitize_error_message(error)}), 400
+    if environment is not None:
+        shortcode = payload.get("BusinessShortCode") or payload.get("business_short_code")
+        try:
+            event_store._ensure_ready()
+            tenant_id, organization_id, integration_id = resolve_daraja_integration(
+                event_store.Session, shortcode, environment
+            )
+        except DarajaTenantResolutionError:
+            record_security_event()
+            return jsonify({"ResultCode": 1, "ResultDesc": "Unregistered M-Pesa account"}), 403
+        mpesa_integration_registry.record_callback(
+            tenant_id,
+            integration_id,
+            "C2B",
+            "validation",
+            organization_id=organization_id,
+        )
     logger.info("Validation request for: %s", payload.get("TransID", "unknown"))
     return jsonify({"ResultCode": 0, "ResultDesc": "Accepted"}), 200
 

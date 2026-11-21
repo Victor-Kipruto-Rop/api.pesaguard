@@ -111,6 +111,18 @@ def test_create_backup_requires_encryption_in_production(monkeypatch):
         backup_postgres.create_backup()
 
 
+def test_create_backup_required_flag_accepts_numeric_one(monkeypatch):
+    """The documented numeric required flag must enforce encryption outside production too."""
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "development")
+    monkeypatch.setenv("PESAGUARD_BACKUP_ENCRYPT_COMMAND_REQUIRED", "1")
+    monkeypatch.setattr(backup_postgres, "ENCRYPT_COMMAND", "")
+    monkeypatch.setattr(backup_postgres, "DATABASE_URL",
+                        "postgresql://u:p@localhost:5432/pesaguard")
+
+    with pytest.raises(RuntimeError, match="PESAGUARD_BACKUP_ENCRYPT_COMMAND"):
+        backup_postgres.create_backup()
+
+
 # ---------------------------------------------------------------------------
 # 2. Point-in-time recovery
 # ---------------------------------------------------------------------------

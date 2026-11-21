@@ -4,36 +4,9 @@ import os
 from typing import Any
 
 from ..core.enums import CommunicationChannel
-from .africas_talking import AfricasTalkingProvider
-
-
-def build_africas_talking_provider(client: Any | None = None) -> AfricasTalkingProvider:
-    if client is None:
-        from ..africas_talking import AfricasTalkingClient
-
-        client = AfricasTalkingClient()
-    return AfricasTalkingProvider(client)
-
-
-def build_textbee_provider(client: Any | None = None):
-    from .textbee import TextbeeProvider
-
-    return TextbeeProvider(http=client) if client is not None else TextbeeProvider()
-
-
 def build_sms_provider(client: Any | None = None, provider: str | None = None):
-    """Resolve the configured SMS provider without changing the outbox contract."""
-    selected = (
-        provider
-        or os.getenv("PESAGUARD_SMS_PROVIDER")
-        or os.getenv("SMS_PROVIDER")
-        or "africas_talking"
-    ).strip().lower()
-    if selected in {"textbee", "textbee_dev"}:
-        return build_textbee_provider(client)
-    if selected in {"africas_talking", "africastalking", "at"}:
-        return build_africas_talking_provider(client)
-    raise RuntimeError(f"unsupported SMS provider configuration: {selected!r}")
+    """SMS is intentionally disabled in the PesaGuard API."""
+    raise RuntimeError("SMS notifications are not supported")
 
 
 def build_resend_email_provider(

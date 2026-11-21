@@ -3,6 +3,7 @@
 .env.*
 **/.env
 **/.env.*
+.local-secrets/
 .git
 **/.venv
 **/node_modules
@@ -10,3 +11,8 @@
 **/.pytest_cache
 **/.next
 *.log
+playwright-report
+test-results
+htmlcov
+dist
+build

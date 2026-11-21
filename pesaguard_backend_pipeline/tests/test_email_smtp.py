@@ -44,6 +44,7 @@ def _smtp_environment(monkeypatch):
 
 def test_smtp_provider_sends_multipart_email_over_starttls(monkeypatch):
     _smtp_environment(monkeypatch)
+    monkeypatch.setenv("SMTP_REPLY_TO", "wrong@example.test")
     calls = {}
 
     class FakeSMTP:
@@ -77,7 +78,9 @@ def test_smtp_provider_sends_multipart_email_over_starttls(monkeypatch):
 
     monkeypatch.setattr(smtp.smtplib, "SMTP", FakeSMTP)
     provider = smtp.SMTPEmailProvider()
-    result = provider.send(_request())
+    request = _request()
+    request.variables["reply_to"] = "wrong@example.test"
+    result = provider.send(request)
 
     message = calls["message"]
     assert calls["connection"] == ("smtp.example.com", 587, 10.0)
@@ -88,12 +91,58 @@ def test_smtp_provider_sends_multipart_email_over_starttls(monkeypatch):
     assert str(message["To"]) == "recipient@example.com"
     assert str(message["Reply-To"]) == "support@pesaguard.co.ke"
     assert message.get_body(preferencelist=("plain",)).get_content().strip() == "Plain text body"
-    assert message.get_body(preferencelist=("html",)).get_content().strip() == "<p>Plain text body</p>"
+    markup = message.get_body(preferencelist=("html",)).get_content()
+    assert 'data-pesaguard-email-shell="1"' in markup
+    assert 'src="https://app.pesaguard.co.ke/pesaguard-brand-mark-email.png"' in markup
+    assert "<p>Plain text body</p>" in markup
+    assert ">P</td>" not in markup
     assert result.provider == "smtp"
     assert result.status == "accepted"
     assert result.provider_message_id in str(message["Message-ID"])
     repeated = provider.send(_request())
     assert repeated.provider_message_id == result.provider_message_id
+
+
+def test_smtp_provider_brands_html_fallback_for_plain_text_only_email(monkeypatch):
+    _smtp_environment(monkeypatch)
+    calls = {}
+
+    class FakeSMTP:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def has_extn(self, _name):
+            return True
+
+        def starttls(self, **_kwargs):
+            pass
+
+        def ehlo(self):
+            pass
+
+        def login(self, *_args):
+            pass
+
+        def send_message(self, message):
+            calls["message"] = message
+            return {}
+
+    monkeypatch.setattr(smtp.smtplib, "SMTP", FakeSMTP)
+    request = _request()
+    request.variables.pop("html")
+
+    smtp.SMTPEmailProvider().send(request)
+
+    markup = calls["message"].get_body(preferencelist=("html",)).get_content()
+    assert 'data-pesaguard-email-shell="1"' in markup
+    assert 'src="https://app.pesaguard.co.ke/pesaguard-brand-mark-email.png"' in markup
+    assert "Plain text body" in markup
 
 
 def test_smtp_provider_fails_loudly_when_configuration_is_missing(monkeypatch):
@@ -104,6 +153,23 @@ def test_smtp_provider_fails_loudly_when_configuration_is_missing(monkeypatch):
         smtp.SMTPEmailProvider().send(_request())
 
     assert error.value.code == "SMTP_CONFIGURATION_ERROR"
+
+
+def test_plaintext_smtp_is_allowed_only_for_development_mailpit(monkeypatch):
+    _smtp_environment(monkeypatch)
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "development")
+    monkeypatch.setenv("SMTP_HOST", "mailpit")
+    monkeypatch.setenv("SMTP_PORT", "1025")
+    monkeypatch.setenv("SMTP_USE_TLS", "false")
+    monkeypatch.setenv("SMTP_USE_SSL", "false")
+    assert smtp.smtp_configuration_error() is None
+
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "production")
+    assert smtp.smtp_configuration_error() == "SMTP must use SSL or STARTTLS."
+
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "development")
+    monkeypatch.setenv("SMTP_HOST", "smtp.example.com")
+    assert smtp.smtp_configuration_error() == "SMTP must use SSL or STARTTLS."
 
 
 def test_smtp_provider_aligns_from_with_configured_google_account(monkeypatch):

@@ -9,6 +9,7 @@ critical processing dependency.
 from __future__ import annotations
 
 import importlib
+from importlib import metadata
 import logging
 import os
 import secrets
@@ -34,6 +35,15 @@ def _try_import_first(*module_names: str) -> Any:
         except ImportError:
             continue
     return None
+
+
+def _kafka_instrumentation_supported() -> bool:
+    """Return whether the Kafka instrumentor's supported client is installed."""
+    try:
+        major_version = int(metadata.version("kafka-python").split(".", 1)[0])
+    except (metadata.PackageNotFoundError, ValueError, IndexError):
+        return False
+    return 2 <= major_version < 4
 
 
 def _instrument_application(app: Any) -> bool:
@@ -189,6 +199,9 @@ def init_opentelemetry(app: Any = None, engine: Any = None) -> bool:
             module = _try_import_first(*module_names)
             instrumentor_cls = next((getattr(module, name, None) for name in class_names if module and getattr(module, name, None)), None)
             if instrumentor_cls is None:
+                continue
+            if class_names == ("KafkaInstrumentor",) and not _kafka_instrumentation_supported():
+                logger.debug("Kafka OTel instrumentation skipped; kafka-python >=2.0,<4.0 is unavailable.")
                 continue
             try:
                 instrumentor_cls().instrument()

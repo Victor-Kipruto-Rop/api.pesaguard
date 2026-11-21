@@ -221,6 +221,28 @@ def test_nonlocal_endpoint_requires_explicit_https_opt_in():
     ) == "https://api.example.test/v1/events"
 
 
+def test_remote_load_profile_requires_explicit_staging_approval():
+    with pytest.raises(ValueError, match="staging"):
+        run_endpoint_load_test.run_load_profile(
+            endpoint_url="https://staging.example.test/v1/events",
+            method="GET",
+            payload_template=None,
+            headers={},
+            profile="load",
+            requests_per_stage=1,
+            concurrency=1,
+            timeout=1,
+            stress_steps=1,
+            duration_seconds=1,
+            max_error_rate=None,
+            max_throttle_rate=None,
+            max_p95_ms=None,
+            min_requests_per_second=None,
+            confirm_test_tenant=True,
+            allow_nonlocal_target=True,
+        )
+
+
 def test_load_runner_requires_test_tenant_confirmation_before_sending():
     with pytest.raises(ValueError, match="confirm-test-tenant"):
         run_endpoint_load_test.run_load_profile(

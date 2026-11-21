@@ -151,6 +151,57 @@ def test_schedule_validation_and_report_summary_execution(workflow_client):
     assert item["payload"]["execution_mode"] == "synchronous_summary"
 
 
+def test_report_email_digest_requires_explicit_opt_in_and_supported_summary(workflow_client):
+    client, _, headers = workflow_client
+    invalid_value = client.post(
+        "/api/v1/report-definitions",
+        headers=headers,
+        json={
+            "title": "Invalid digest preference",
+            "status": "scheduled",
+            "payload": {
+                "report_type": "reconciliation_summary",
+                "schedule": {"cadence": "daily", "email_digest": "yes"},
+            },
+        },
+    )
+    assert invalid_value.status_code == 400
+
+    invalid_report = client.post(
+        "/api/v1/report-definitions",
+        headers=headers,
+        json={
+            "title": "Unsupported digest report",
+            "status": "scheduled",
+            "payload": {
+                "report_type": "transactions",
+                "schedule": {"cadence": "daily", "email_digest": True},
+            },
+        },
+    )
+    assert invalid_report.status_code == 400
+
+    opted_in = client.post(
+        "/api/v1/report-definitions",
+        headers=headers,
+        json={
+            "title": "Reconciliation email summary",
+            "status": "scheduled",
+            "payload": {
+                "report_type": "reconciliation_summary",
+                "schedule": {
+                    "cadence": "daily",
+                    "timezone": "Africa/Nairobi",
+                    "enabled": True,
+                    "email_digest": True,
+                },
+            },
+        },
+    )
+    assert opted_in.status_code == 201
+    assert opted_in.get_json()["item"]["payload"]["schedule"]["email_digest"] is True
+
+
 def test_workflow_update_uses_version_conflict_guard(workflow_client):
     client, _, headers = workflow_client
     created = client.post(

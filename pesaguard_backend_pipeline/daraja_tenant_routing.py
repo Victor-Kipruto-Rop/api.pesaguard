@@ -11,7 +11,7 @@ from typing import Optional
 
 from sqlalchemy.orm import sessionmaker
 
-from models import PaymentProvider
+from models import MpesaIntegration, PaymentProvider
 
 
 class DarajaTenantResolutionError(Exception):
@@ -68,6 +68,7 @@ def resolve_daraja_tenant(
     try:
         providers = session.query(PaymentProvider).filter(
             PaymentProvider.status == "active",
+            PaymentProvider.organization_id.isnot(None),
         ).all()
         owners = {
             str(provider.tenant_id).strip()
@@ -84,3 +85,49 @@ def resolve_daraja_tenant(
     if len(owners) != 1:
         raise AmbiguousDarajaShortcode("The M-Pesa shortcode is registered to multiple tenants")
     return next(iter(owners))
+
+
+def resolve_daraja_integration(
+    session_factory: sessionmaker,
+    shortcode: object,
+    environment: str,
+) -> tuple[str, str, str]:
+    """Resolve an environment-specific callback to exactly one active integration."""
+    normalized = str(shortcode or "").strip()
+    if (
+        not normalized
+        or not normalized.isascii()
+        or not normalized.isdigit()
+        or environment not in {"sandbox", "production"}
+    ):
+        raise UnknownDarajaShortcode("A valid M-Pesa shortcode and environment are required")
+
+    session = session_factory()
+    try:
+        integrations = (
+            session.query(MpesaIntegration)
+            .join(PaymentProvider, PaymentProvider.id == MpesaIntegration.provider_id)
+            .filter(
+                MpesaIntegration.shortcode == normalized,
+                MpesaIntegration.environment == environment,
+                MpesaIntegration.organization_id.isnot(None),
+                MpesaIntegration.organization_id == PaymentProvider.organization_id,
+                PaymentProvider.provider_type == "mpesa",
+                PaymentProvider.status == "active",
+                PaymentProvider.connection_status == "connected",
+            )
+            .all()
+        )
+        scopes = {
+            (item.tenant_id, item.organization_id, item.id)
+            for item in integrations
+            if item.organization_id
+        }
+    finally:
+        session.close()
+
+    if not scopes:
+        raise UnknownDarajaShortcode("No active M-Pesa integration matches this callback")
+    if len(scopes) != 1:
+        raise AmbiguousDarajaShortcode("More than one M-Pesa integration matches this callback")
+    return next(iter(scopes))

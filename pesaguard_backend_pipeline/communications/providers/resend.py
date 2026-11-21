@@ -10,12 +10,18 @@ from urllib.parse import urlsplit
 
 import requests
 
+try:
+    from pesaguard_backend_pipeline.email_branding import ensure_branded_email_html, render_branded_email
+except ImportError:
+    from email_branding import ensure_branded_email_html, render_branded_email
+
 from ..core.enums import CommunicationChannel
 from ..core.exceptions import PermanentCommunicationError, TransientCommunicationError
 from ..core.interfaces import NotificationRequest, ProviderMessage
 from .base import ProviderAdapter
 
 _EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_SUPPORT_REPLY_TO = "support@pesaguard.co.ke"
 _logger = logging.getLogger(__name__)
 
 
@@ -30,7 +36,7 @@ class ResendEmailProvider(ProviderAdapter):
                  reply_to: str | None = None, http: Any | None = None, timeout: tuple[int, int] = (3, 15)):
         self.api_key = (api_key if api_key is not None else os.getenv("RESEND_API_KEY", "")).strip()
         self.from_email = (from_email if from_email is not None else os.getenv("RESEND_FROM_EMAIL", "")).strip()
-        self.reply_to = (reply_to if reply_to is not None else os.getenv("RESEND_REPLY_TO", "")).strip()
+        self.reply_to = _SUPPORT_REPLY_TO
         self.http = http or requests
         self.timeout = timeout
         if not self.api_key.startswith("re_"):
@@ -45,9 +51,9 @@ class ResendEmailProvider(ProviderAdapter):
     @staticmethod
     def _render_html(subject: str, message: str, variables: dict[str, Any]) -> str:
         explicit_html = variables.get("html")
+        title = str(variables.get("title") or subject)
         if isinstance(explicit_html, str) and explicit_html.strip():
-            return explicit_html
-        title = html.escape(str(variables.get("title") or subject))
+            return ensure_branded_email_html(explicit_html, title=title, preheader=subject)
         safe_message = html.escape(message).replace("\n", "<br>")
         action_url = variables.get("action_url")
         action = ""
@@ -62,16 +68,11 @@ class ResendEmailProvider(ProviderAdapter):
                     + '" style="display:inline-block;background:#16865b;color:#fff;text-decoration:none;'
                     + 'padding:12px 18px;border-radius:8px;font-weight:600">' + label + "</a></p>"
                 )
-        return (
-            '<!doctype html><html><body style="margin:0;background:#f4f7f5;font-family:Arial,sans-serif;color:#17231c">'
-            '<div style="max-width:600px;margin:32px auto;background:#fff;border:1px solid #e5ece7;'
-            'border-radius:12px;overflow:hidden"><div style="padding:22px 28px;border-bottom:1px solid #edf1ee">'
-            '<strong style="color:#137a50;font-size:20px">PesaGuard</strong></div>'
-            '<main style="padding:28px"><h1 style="font-size:21px;margin:0 0 18px">' + title + "</h1>"
-            '<div style="font-size:15px;line-height:1.7;color:#405047">' + safe_message + "</div>" + action
-            + '</main><footer style="padding:18px 28px;background:#f8faf8;color:#758078;font-size:12px">'
-            'PesaGuard · Secure financial operations</footer></div></body></html>'
+        content = (
+            '<div style="font-size:15px;line-height:1.7;color:#405047;">'
+            + safe_message + "</div>" + action
         )
+        return render_branded_email(title, subject, content)
 
     def _send(self, request: NotificationRequest) -> ProviderMessage:
         recipient = self.validate_recipient(request.channel, request.recipient)
@@ -98,7 +99,7 @@ class ResendEmailProvider(ProviderAdapter):
                 "sender must use the pesaguard.co.ke domain",
                 code="INVALID_SENDER",
             )
-        configured_reply_to = str(variables.get("reply_to") or self.reply_to or "support@pesaguard.co.ke").strip()
+        configured_reply_to = _SUPPORT_REPLY_TO
         _reply_name, reply_address = parseaddr(configured_reply_to)
         if reply_address.lower() != "support@pesaguard.co.ke":
             raise PermanentCommunicationError(

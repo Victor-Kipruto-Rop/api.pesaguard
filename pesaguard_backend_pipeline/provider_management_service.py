@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Optional
 
+from sqlalchemy import or_
 from sqlalchemy.orm import Session, sessionmaker
 from action_audit import ActionAuditRecord, persist_audit_event
 from cryptography.fernet import Fernet, InvalidToken
@@ -200,11 +201,18 @@ class ProviderManagementService:
             raise ValueError("Provider name is required")
         session: Session = self.session_factory()
         try:
+            provider_type = str(provider_type or "payment")
+            organization_id = configuration.get("organization_id")
+            if provider_type == "mpesa":
+                raise ValueError(
+                    "M-Pesa providers must be registered through the scoped configuration workflow"
+                )
             provider = PaymentProvider(
                 id=f"provider_{uuid.uuid4().hex[:12]}",
                 tenant_id=str(tenant_id),
+                organization_id=organization_id if provider_type == "mpesa" else None,
                 name=str(name).strip(),
-                provider_type=str(provider_type or "payment"),
+                provider_type=provider_type,
                 status=str(configuration.get("status") or "active"),
                 credentials=self._protect_configuration(dict(configuration.get("credentials") or {}), protect_all=True),
                 api_configuration=self._protect_configuration(dict(configuration.get("api_configuration") or {})),
@@ -249,22 +257,50 @@ class ProviderManagementService:
         finally:
             session.close()
 
-    def list(self, tenant_id: str) -> list[Dict[str, Any]]:
+    @staticmethod
+    def _scoped_provider_query(
+        session: Session,
+        tenant_id: str,
+        organization_id: str | None,
+    ):
+        query = session.query(PaymentProvider).filter(
+            PaymentProvider.tenant_id == str(tenant_id)
+        )
+        if organization_id:
+            return query.filter(or_(
+                PaymentProvider.provider_type != "mpesa",
+                PaymentProvider.organization_id == organization_id,
+            ))
+        return query.filter(PaymentProvider.provider_type != "mpesa")
+
+    def list(
+        self, tenant_id: str, *, organization_id: str | None = None
+    ) -> list[Dict[str, Any]]:
         if not str(tenant_id or "").strip():
             return []
         session: Session = self.session_factory()
         try:
-            providers = session.query(PaymentProvider).filter_by(tenant_id=str(tenant_id)).order_by(PaymentProvider.name).all()
+            providers = self._scoped_provider_query(
+                session, tenant_id, organization_id
+            ).order_by(PaymentProvider.name).all()
             return [self._serialize(provider) for provider in providers]
         finally:
             session.close()
 
-    def get(self, tenant_id: str, provider_id: str) -> Optional[Dict[str, Any]]:
+    def get(
+        self,
+        tenant_id: str,
+        provider_id: str,
+        *,
+        organization_id: str | None = None,
+    ) -> Optional[Dict[str, Any]]:
         if not str(tenant_id or "").strip():
             return None
         session: Session = self.session_factory()
         try:
-            provider = session.query(PaymentProvider).filter_by(id=provider_id, tenant_id=str(tenant_id)).first()
+            provider = self._scoped_provider_query(
+                session, tenant_id, organization_id
+            ).filter(PaymentProvider.id == provider_id).first()
             return self._serialize(provider) if provider else None
         finally:
             session.close()
@@ -277,15 +313,26 @@ class ProviderManagementService:
         *,
         actor: Optional[str] = None,
         request_id: Optional[str] = None,
+        organization_id: str | None = None,
     ) -> Optional[Dict[str, Any]]:
         if not str(tenant_id or "").strip():
             return None
         allowed = {"name", "provider_type", "status", "credentials", "api_configuration", "account_configuration", "metadata", "supported_currencies", "capabilities", "webhook_configuration"}
         session: Session = self.session_factory()
         try:
-            provider = session.query(PaymentProvider).filter_by(id=provider_id, tenant_id=str(tenant_id)).first()
+            provider = self._scoped_provider_query(
+                session, tenant_id, organization_id
+            ).filter(PaymentProvider.id == provider_id).first()
             if provider is None:
                 return None
+            if (
+                "provider_type" in patch
+                and str(patch["provider_type"]).casefold() == "mpesa"
+                and provider.provider_type != "mpesa"
+            ):
+                raise ValueError(
+                    "M-Pesa providers must be registered through the scoped configuration workflow"
+                )
             for key in allowed.intersection(patch):
                 value = patch[key]
                 if key == "metadata":
@@ -335,13 +382,21 @@ class ProviderManagementService:
         finally:
             session.close()
 
-    def get_decrypted_configuration(self, tenant_id: str, provider_id: str) -> Optional[Dict[str, Any]]:
+    def get_decrypted_configuration(
+        self,
+        tenant_id: str,
+        provider_id: str,
+        *,
+        organization_id: str | None = None,
+    ) -> Optional[Dict[str, Any]]:
         """Return decrypted provider configuration for a single outbound operation."""
         if not str(tenant_id or "").strip():
             return None
         session: Session = self.session_factory()
         try:
-            provider = session.query(PaymentProvider).filter_by(id=provider_id, tenant_id=str(tenant_id)).first()
+            provider = self._scoped_provider_query(
+                session, tenant_id, organization_id
+            ).filter(PaymentProvider.id == provider_id).first()
             if provider is None:
                 return None
             return {
@@ -354,9 +409,17 @@ class ProviderManagementService:
             session.close()
 
     @contextmanager
-    def outbound_configuration(self, tenant_id: str, provider_id: str):
+    def outbound_configuration(
+        self,
+        tenant_id: str,
+        provider_id: str,
+        *,
+        organization_id: str | None = None,
+    ):
         """Expose decrypted configuration only for the duration of a provider call."""
-        configuration = self.get_decrypted_configuration(tenant_id, provider_id)
+        configuration = self.get_decrypted_configuration(
+            tenant_id, provider_id, organization_id=organization_id
+        )
         if configuration is None:
             raise LookupError("Provider not found")
         try:
@@ -364,18 +427,35 @@ class ProviderManagementService:
         finally:
             configuration.clear()
 
-    def execute_outbound(self, tenant_id: str, provider_id: str, operation: Callable[[Dict[str, Any]], Any]) -> Any:
+    def execute_outbound(
+        self,
+        tenant_id: str,
+        provider_id: str,
+        operation: Callable[[Dict[str, Any]], Any],
+        *,
+        organization_id: str | None = None,
+    ) -> Any:
         """Run a provider operation with decrypted configuration scoped to its callback."""
-        with self.outbound_configuration(tenant_id, provider_id) as configuration:
+        with self.outbound_configuration(
+            tenant_id, provider_id, organization_id=organization_id
+        ) as configuration:
             return operation(configuration)
 
-    def rotate_provider_configuration(self, tenant_id: str, provider_id: str) -> bool:
+    def rotate_provider_configuration(
+        self,
+        tenant_id: str,
+        provider_id: str,
+        *,
+        organization_id: str | None = None,
+    ) -> bool:
         """Re-encrypt one provider using the current key after a key rotation."""
         if not str(tenant_id or "").strip():
             return False
         session: Session = self.session_factory()
         try:
-            provider = session.query(PaymentProvider).filter_by(id=provider_id, tenant_id=str(tenant_id)).first()
+            provider = self._scoped_provider_query(
+                session, tenant_id, organization_id
+            ).filter(PaymentProvider.id == provider_id).first()
             if provider is None:
                 return False
             credentials = self._unprotect_configuration(provider.credentials or {})
@@ -395,18 +475,49 @@ class ProviderManagementService:
         finally:
             session.close()
 
-    def update_connection(self, tenant_id: str, provider_id: str, status: str, details: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
-        return self._update_operational(tenant_id, provider_id, connection_status=status, health_details=details or {})
+    def update_connection(
+        self,
+        tenant_id: str,
+        provider_id: str,
+        status: str,
+        details: Optional[Dict[str, Any]] = None,
+        *,
+        organization_id: str | None = None,
+    ) -> Optional[Dict[str, Any]]:
+        return self._update_operational(
+            tenant_id, provider_id, organization_id=organization_id,
+            connection_status=status, health_details=details or {},
+        )
 
-    def update_health(self, tenant_id: str, provider_id: str, status: str, details: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
-        return self._update_operational(tenant_id, provider_id, health_status=status, health_details=details or {})
+    def update_health(
+        self,
+        tenant_id: str,
+        provider_id: str,
+        status: str,
+        details: Optional[Dict[str, Any]] = None,
+        *,
+        organization_id: str | None = None,
+    ) -> Optional[Dict[str, Any]]:
+        return self._update_operational(
+            tenant_id, provider_id, organization_id=organization_id,
+            health_status=status, health_details=details or {},
+        )
 
-    def _update_operational(self, tenant_id: str, provider_id: str, **values: Any) -> Optional[Dict[str, Any]]:
+    def _update_operational(
+        self,
+        tenant_id: str,
+        provider_id: str,
+        *,
+        organization_id: str | None = None,
+        **values: Any,
+    ) -> Optional[Dict[str, Any]]:
         if not str(tenant_id or "").strip():
             return None
         session: Session = self.session_factory()
         try:
-            provider = session.query(PaymentProvider).filter_by(id=provider_id, tenant_id=str(tenant_id)).first()
+            provider = self._scoped_provider_query(
+                session, tenant_id, organization_id
+            ).filter(PaymentProvider.id == provider_id).first()
             if provider is None:
                 return None
             for key, value in values.items():

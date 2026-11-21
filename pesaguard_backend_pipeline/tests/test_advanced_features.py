@@ -71,16 +71,14 @@ class TestAuthentication:
     """Test authentication and RBAC."""
 
     def test_login(self, client):
-        """Test user login."""
+        """Reject legacy username-only sign-in attempts."""
         response = client.post("/auth/login", json={
             "username": "testuser",
             "password": "password",
             "tenant_id": "test-tenant",
         })
-        assert response.status_code == 200
-        data = response.get_json()
-        assert "token" in data
-        assert data["username"] == "testuser"
+        assert response.status_code == 401
+        assert response.get_json()["error"] == "invalid_credentials"
 
     def test_verify_token_valid(self, client, admin_token):
         """Test token verification with valid token."""

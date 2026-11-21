@@ -7,8 +7,6 @@ on:
     paths:
       - '.github/workflows/communications.yml'
       - 'pesaguard_backend_pipeline/communications/**'
-      - 'scripts/setup_textbee_webhook.py'
-      - 'docs/integrations/communications/TEXTBEE_TWO_WAY_SMS.md'
       - 'docs/integrations/communications/RESEND_EMAIL_NOTIFICATIONS.md'
       - 'pesaguard_backend_pipeline/public_status.py'
       - 'render.yaml'
@@ -17,17 +15,13 @@ on:
       - 'pesaguard_backend_pipeline/tests/test_resend_provider.py'
       - 'pesaguard_backend_pipeline/tests/test_communications*.py'
       - 'pesaguard_backend_pipeline/alembic/versions/20260908_add_communication*.py'
-      - 'pesaguard_backend_pipeline/alembic/versions/20261113_textbee_two_way_sms.py'
   pull_request:
     branches: [ main, staging ]
     paths:
       - '.github/workflows/communications.yml'
       - 'pesaguard_backend_pipeline/communications/**'
-      - 'scripts/setup_textbee_webhook.py'
-      - 'docs/integrations/communications/TEXTBEE_TWO_WAY_SMS.md'
       - 'pesaguard_backend_pipeline/tests/test_communications*.py'
       - 'pesaguard_backend_pipeline/alembic/versions/20260908_add_communication*.py'
-      - 'pesaguard_backend_pipeline/alembic/versions/20261113_textbee_two_way_sms.py'
 
 jobs:
   communications-gates:
@@ -103,7 +97,6 @@ jobs:
           pytest pesaguard_backend_pipeline/tests/test_communications_product.py -v --tb=short
           pytest pesaguard_backend_pipeline/tests/test_communications_resilience.py -v --tb=short
           pytest pesaguard_backend_pipeline/tests/test_communications_intelligence.py -v --tb=short
-          pytest pesaguard_backend_pipeline/tests/test_communications_textbee.py -v --tb=short
           pytest pesaguard_backend_pipeline/tests/test_resend_provider.py -v --tb=short
 
       - name: Run chaos/resilience tests

@@ -1,0 +1,11 @@
+apiVersion: 1
+
+providers:
+  - name: PesaGuard performance
+    orgId: 1
+    folder: PesaGuard
+    type: file
+    disableDeletion: true
+    editable: false
+    options:
+      path: /var/lib/grafana/dashboards

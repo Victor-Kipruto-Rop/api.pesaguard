@@ -1,0 +1,10 @@
+apiVersion: 1
+
+datasources:
+  - name: PesaGuard Prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    uid: pesaguard-prometheus
+    isDefault: true
+    editable: false

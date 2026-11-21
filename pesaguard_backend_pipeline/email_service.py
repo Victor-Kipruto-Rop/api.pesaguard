@@ -21,9 +21,9 @@ from models import EmailNotification
 from sqlalchemy.orm import Session
 
 try:
-    from pesaguard_backend_pipeline.communications.mailer import send_transactional_email
+    from pesaguard_backend_pipeline.communications.mailer import DEFAULT_REPLY_TO, send_transactional_email
 except ImportError:
-    from communications.mailer import send_transactional_email
+    from communications.mailer import DEFAULT_REPLY_TO, send_transactional_email
 
 logger = logging.getLogger("pesaguard.email")
 
@@ -301,7 +301,7 @@ class EmailService:
             template_type=template_type,
             idempotency_key=idempotency_key or f"{template_type.lower().replace('_', '-')}-{fingerprint}",
             from_email=configured_sender,
-            reply_to=os.getenv("RESEND_REPLY_TO") if provider == "resend" else None,
+            reply_to=DEFAULT_REPLY_TO,
             headers=headers,
             tags=tags,
         )

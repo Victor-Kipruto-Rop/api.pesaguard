@@ -274,7 +274,7 @@ def test_reset_email_payload_uses_security_sender_and_sequential_resend_smtp_fal
     )
     accepted = mailer.send_password_reset_email(
         to="person@example.com",
-        reset_url="https://app.pesaguard.co.ke/reset-password?token=sample-secret-token",
+        reset_url="https://app.pesaguard.co.ke/reset-password?token=sample-secret-token-0123456789-abcdefgh",
         user_id="user-1",
         reset_id="reset-1",
     )
@@ -287,13 +287,14 @@ def test_reset_email_payload_uses_security_sender_and_sequential_resend_smtp_fal
     assert payload["from_email"] == "PesaGuard Security <security@pesaguard.co.ke>"
     assert payload["reply_to"] == "support@pesaguard.co.ke"
     assert payload["subject"] == "Reset your PesaGuard password"
-    assert "Reset Password" in email_request.message
+    assert "Reset your password" in email_request.message
     assert "15 minutes" in email_request.message
     assert "ignore this email" in email_request.message
-    assert "Reset Password" in payload["html"]
-    assert 'background-color:#0B0F14' in payload["html"]
-    assert 'background-color:#121212' in payload["html"]
-    assert 'href="https://app.pesaguard.co.ke/reset-password?token=sample-secret-token"' in payload["html"]
+    assert "Reset your password" in payload["html"]
+    assert 'background-color:#eaf7f0' in payload["html"]
+    assert 'background-color:#0B0F14' not in payload["html"]
+    assert 'background-color:#121212' not in payload["html"]
+    assert 'href="https://app.pesaguard.co.ke/reset-password?token=sample-secret-token-0123456789-abcdefgh"' in payload["html"]
     assert "can only be used once" in payload["html"]
 
     order = []
@@ -318,7 +319,7 @@ def test_reset_email_payload_uses_security_sender_and_sequential_resend_smtp_fal
     )
     fallback = mailer.send_password_reset_email(
         to="person@example.com",
-        reset_url="https://app.pesaguard.co.ke/reset-password?token=sample-secret-token",
+        reset_url="https://app.pesaguard.co.ke/reset-password?token=sample-secret-token-0123456789-abcdefgh",
         user_id="user-1",
         reset_id="reset-2",
     )

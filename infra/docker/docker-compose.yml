@@ -19,9 +19,9 @@ x-observability-env: &observability-env
   OTEL_PYTHON_FASTAPI_EXCLUDED_URLS: ${OTEL_PYTHON_FASTAPI_EXCLUDED_URLS:-/health,/livez,/metrics}
   PESAGUARD_SHARED_METRICS: ${PESAGUARD_SHARED_METRICS:-1}
   PROMETHEUS_MULTIPROC_DIR: /tmp/pesaguard-prometheus
-  KAFKA_LAG_TOPICS: ${KAFKA_LAG_TOPICS:-pesaguard.transactions.raw,pesaguard.reconciliation.exceptions,pesaguard.notifications.requested}
+  KAFKA_LAG_TOPICS: ${KAFKA_LAG_TOPICS:-pesaguard.transactions.raw,pesaguard.notifications.requested}
   PESAGUARD_EVENT_STATE_REDIS_URL: ${PESAGUARD_EVENT_STATE_REDIS_URL_DOCKER:-redis://redis:6379/1}
-  KAFKA_LAG_GROUPS: ${KAFKA_LAG_GROUPS:-reconciliation,communications}
+  KAFKA_LAG_GROUPS: ${KAFKA_LAG_GROUPS:-pesaguard-reconciliation-v2,pesaguard-communications}
   PYTHONPATH: /app:/app/pesaguard_backend_pipeline
 
 services:
@@ -51,6 +51,10 @@ services:
     image: grafana/grafana-oss:latest
     ports:
       - "127.0.0.1:3000:3000"
+    volumes:
+      - ../../monitoring/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ../../monitoring/grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ../../monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
     depends_on:
       - prometheus
 
@@ -148,6 +152,30 @@ services:
       interval: 10s
       timeout: 3s
       retries: 5
+
+  postgres_exporter:
+    image: prometheuscommunity/postgres-exporter:v0.17.1
+    environment:
+      DATA_SOURCE_URI: postgres:5432/${POSTGRES_DB}?sslmode=disable
+      DATA_SOURCE_USER: ${POSTGRES_USER:?POSTGRES_USER must be set}
+      DATA_SOURCE_PASS: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+    ports:
+      - "127.0.0.1:9187:9187"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  redis_exporter:
+    image: oliver006/redis_exporter:v1.67.0
+    environment:
+      REDIS_ADDR: redis://redis:6379
+    ports:
+      - "127.0.0.1:9121:9121"
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
 
   # Run Alembic once against the local database before app and worker processes start.
   migrate:
@@ -247,11 +275,20 @@ services:
     build:
       context: ../..
       dockerfile: infra/docker/Dockerfile
-    command: ["uvicorn", "pesaguard_backend_pipeline.fastapi_app:app", "--host", "0.0.0.0", "--port", "5001"]
+    command:
+      - uvicorn
+      - pesaguard_backend_pipeline.fastapi_app:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "5001"
+      - --workers
+      - "${WEB_CONCURRENCY:-2}"
+      - --proxy-headers
     ports:
       - "127.0.0.1:5001:5001"
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5001/livez', timeout=6)" ]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5001/readyz', timeout=6)" ]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -272,13 +309,12 @@ services:
       SENTRY_PROFILES_SAMPLE_RATE: ${SENTRY_PROFILES_SAMPLE_RATE:-0.0}
       SENTRY_SEND_DEFAULT_PII: ${SENTRY_SEND_DEFAULT_PII:-false}
     depends_on:
+      redpanda:
+        condition: service_healthy
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
-      redpanda:
-        condition: service_healthy
-
       migrate:
         condition: service_completed_successfully
   workflow_scheduler:
@@ -340,13 +376,12 @@ services:
       SENTRY_PROFILES_SAMPLE_RATE: ${SENTRY_PROFILES_SAMPLE_RATE:-0.0}
       SENTRY_SEND_DEFAULT_PII: ${SENTRY_SEND_DEFAULT_PII:-false}
     depends_on:
+      redpanda:
+        condition: service_healthy
       redis:
         condition: service_healthy
       postgres:
         condition: service_healthy
-      redpanda:
-        condition: service_healthy
-
       migrate:
         condition: service_completed_successfully
   communications_worker:

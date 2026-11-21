@@ -33,14 +33,13 @@ def test_malformed_nested_callbacks_return_validation_errors_not_exceptions():
         assert error
 
 
-def test_failed_stk_callback_uses_its_own_result_description():
+def test_failed_stk_callback_uses_safe_generic_failure_description():
     is_valid, error = validate_daraja_payload(
         {"Body": {"stkCallback": {"ResultCode": 1, "ResultDesc": "cancelled"}}}
     )
 
     assert not is_valid
-    assert "STK Push payment failed" in error
-    assert "cancelled" in error
+    assert error == "STK Push payment was not completed"
 
 
 def test_flat_callback_rejects_nonfinite_and_subcent_amounts():

@@ -416,10 +416,12 @@ def test_worker_classifies_errors_and_schedules_retry():
     from pesaguard_backend_pipeline.communications.worker import process_outbox_once
 
     db = session()
-    service = NotificationService(db, StubProvider("africas_talking"))
+    email_provider = StubProvider("email")
+    email_provider.supported_channels = frozenset({CommunicationChannel.EMAIL})
+    service = NotificationService(db, email_provider)
     notification = service.enqueue(NotificationRequest(
-        tenant_id="tenant-a", recipient="+254700000003", message="hello",
-        idempotency_key="worker-classify-1", channel=CommunicationChannel.SMS,
+        tenant_id="tenant-a", recipient="worker@example.com", message="hello",
+        idempotency_key="worker-classify-1", channel=CommunicationChannel.EMAIL,
         priority=CommunicationPriority.NORMAL,
     ))
     db.commit()
@@ -459,7 +461,7 @@ def test_notification_event_worker_uses_policy_to_suppress_routine_sms():
     from pesaguard_backend_pipeline.communications.worker import _enqueue_policy_sms_event
 
     db = session()
-    provider = StubProvider("textbee")
+    provider = StubProvider("disabled")
     routine = {
         "event": "transaction.completed",
         "event_id": "routine-transaction-1",
@@ -484,7 +486,7 @@ def test_notification_event_worker_uses_policy_to_suppress_routine_sms():
     notification = db.query(CommunicationNotification).one()
     assert notification.message == "High-value transaction"
     assert notification.priority == "high"
-    assert notification.provider == "textbee"
+    assert notification.provider == "disabled"
     db.close()
 
 

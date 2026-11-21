@@ -1,4 +1,5 @@
 import importlib
+import threading
 
 
 def _reload_health(monkeypatch, **environment):
@@ -155,3 +156,63 @@ def test_release_revision_is_reported_and_survives_public_health_sanitization(mo
     assert payload["release"] == revision
     assert sanitized["release"] == revision
     assert "url" not in sanitized["checks"]["database"]
+
+
+def test_health_dependencies_are_checked_concurrently(monkeypatch):
+    health = _reload_health(
+        monkeypatch,
+        PESAGUARD_ENVIRONMENT="development",
+        DATABASE_URL="sqlite:///:memory:",
+        DARAJA_CONSUMER_KEY="configured",
+        DARAJA_CONSUMER_SECRET="configured",
+    )
+    barrier = threading.Barrier(4)
+
+    def successful_check(name):
+        barrier.wait(timeout=5)
+        return {"status": "ok", name: {"status": "ok"}}
+
+    monkeypatch.setattr(health, "check_database_connection", lambda: successful_check("database"))
+    monkeypatch.setattr(health, "check_kafka_connectivity", lambda: successful_check("kafka"))
+    monkeypatch.setattr(health, "check_redis_connectivity", lambda: successful_check("redis"))
+    monkeypatch.setattr(health, "check_daraja_connectivity", lambda: successful_check("daraja"))
+
+    assert health.build_health_payload()["status"] == "ok"
+
+
+def test_health_check_timeout_marks_the_dependency_failed(monkeypatch):
+    health = _reload_health(
+        monkeypatch,
+        PESAGUARD_ENVIRONMENT="development",
+        DATABASE_URL="sqlite:///:memory:",
+        DARAJA_CONSUMER_KEY="configured",
+        DARAJA_CONSUMER_SECRET="configured",
+    )
+    monkeypatch.setattr(health, "HEALTH_CHECK_TOTAL_TIMEOUT_SECONDS", 0.05)
+    blocked = threading.Event()
+    monkeypatch.setattr(health, "check_database_connection", lambda: {
+        "status": "ok",
+        "database": {"status": "ok", "type": "sql"},
+    })
+    monkeypatch.setattr(health, "check_kafka_connectivity", lambda: {
+        "status": "ok",
+        "kafka": {"status": "ok"},
+    })
+
+    def delayed_redis_check():
+        blocked.wait(timeout=1)
+        return {"status": "ok", "redis": {"status": "ok"}}
+
+    monkeypatch.setattr(health, "check_redis_connectivity", delayed_redis_check)
+    monkeypatch.setattr(health, "check_daraja_connectivity", lambda: {
+        "status": "ok",
+        "daraja": {"status": "ok"},
+    })
+
+    payload = health.build_health_payload()
+    blocked.set()
+
+    assert payload["checks"]["redis"] == {
+        "status": "failed",
+        "error": "health check timed out",
+    }

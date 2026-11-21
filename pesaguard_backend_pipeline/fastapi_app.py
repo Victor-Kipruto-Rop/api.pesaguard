@@ -55,6 +55,19 @@ app = FastAPI(
 init_opentelemetry(app=app)
 
 
+@app.middleware("http")
+async def add_security_headers(request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
+    response.headers.setdefault("X-XSS-Protection", "1; mode=block")
+    return response
+
+
 @app.head("/")
 def root_head() -> Response:
     """Return a successful, bodyless response for hosting HEAD probes."""
@@ -97,6 +110,18 @@ def livez() -> dict[str, str]:
     Kafka, Redis or Safaricom being reachable.
     """
     return {"status": "alive"}
+
+
+@app.get(
+    "/readyz",
+    tags=["System"],
+    summary="Readiness probe",
+    description="Alias for /health for dependency readiness.",
+)
+def readyz() -> JSONResponse:
+    """Readiness probe with the same dependency gate as /health."""
+    payload = sanitize_health_payload(build_health_payload())
+    return JSONResponse(payload, status_code=200 if payload.get("status") == "ok" else 503)
 
 
 @app.get(

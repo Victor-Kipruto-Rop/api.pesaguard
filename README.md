@@ -114,7 +114,7 @@ Do not commit .env or production credentials. Generate secrets outside Git and p
 
 ## Documentation
 
-Operational, security, database, testing, and recovery procedures are under docs/ and infra/README.md.
+Operational, security, database, testing, and recovery procedures are under [docs/](docs/), including [infrastructure setup](docs/infrastructure/INFRASTRUCTURE_README.md).
 
 ## Public contact form
 
@@ -217,7 +217,7 @@ External HTTP probes cover:
 - `https://api.pesaguard.co.ke/health` and the API's internal dependency readiness;
 - `https://www.pesaguard.co.ke/`;
 - `https://app.pesaguard.co.ke/`;
-- `https://developers.pesaguard.co.ke/`;
+- `https://docs.pesaguard.co.ke/`;
 - `https://docs.pesaguard.co.ke/`;
 - `https://status.pesaguard.co.ke/`.
 
@@ -236,7 +236,7 @@ The 23-row public service catalog separates:
 2. Generate and configure three independent random secrets (each at least 32 characters): `PESAGUARD_STATUS_MONITOR_TOKEN`, `PESAGUARD_STATUS_OPERATIONS_TOKEN`, and `PESAGUARD_STATUS_HEARTBEAT_TOKEN`. Configure the monitor token on the API and workflow-scheduler worker, and the heartbeat token on the API and monitored workers. Configure the operations token on the API service and copy it into the trusted Operations CLI secret store; do not share it with worker containers. Never commit or log these values.
 3. Set `PESAGUARD_STATUS_MONITOR_INTERVAL_SECONDS=60` on the workflow-scheduler worker.
 4. The developer portal's frontend API client is configured to use `https://api.pesaguard.co.ke`; the staging Blueprint now uses that same API origin for its public `/api/v1/status/incidents` and `/api/v1/platform/status` integration. Confirm that the production reverse proxy routes those Spring Boot paths and `/health/ready` to the developer-platform backend before enabling the same value in production. Set `PESAGUARD_STATUS_DEVELOPER_API_URL` only if its readiness route differs from `/health/ready`.
-5. Set `PESAGUARD_CORS_ALLOWED_ORIGINS` to include `https://api.pesaguard.co.ke`, `https://pesaguard.co.ke`, `https://www.pesaguard.co.ke`, `https://app.pesaguard.co.ke`, `https://developers.pesaguard.co.ke`, `https://docs.pesaguard.co.ke`, and `https://status.pesaguard.co.ke`. An explicit value replaces defaults, so preserve any other origins used by connected clients. The status-site origin is also allowed on `/public/status` and its subroutes when omitted from this list, but this exception does not apply to other API routes.
+5. Set `PESAGUARD_CORS_ALLOWED_ORIGINS` to include `https://api.pesaguard.co.ke`, `https://www.pesaguard.co.ke`, `https://www.pesaguard.co.ke`, `https://app.pesaguard.co.ke`, `https://docs.pesaguard.co.ke`, `https://docs.pesaguard.co.ke`, and `https://status.pesaguard.co.ke`. An explicit value replaces defaults, so preserve any other origins used by connected clients. The status-site origin is also allowed on `/public/status` and its subroutes when omitted from this list, but this exception does not apply to other API routes.
 6. Back up production PostgreSQL, then run `python -m alembic upgrade head` from the backend checkout before deploying. This includes public status history, incident/maintenance, worker heartbeat, subscription preferences and Resend webhook event migrations. Do not apply migrations to production until the backup and change window are approved.
 7. Update the production worker start commands to use the same monitored wrapper as staging, with their matching service IDs. Keep the API web service's own `/livez` health check.
 8. In Resend, configure the webhook URL `https://api.pesaguard.co.ke/webhooks/resend` with `email.sent`, `email.delivered`, `email.delivery_delayed`, `email.bounced`, `email.complained`, `email.failed`, and `email.suppressed`; copy its signing secret to `RESEND_WEBHOOK_SECRET` on the API service and send a test event.

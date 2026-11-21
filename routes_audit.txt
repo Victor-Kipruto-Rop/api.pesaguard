@@ -136,6 +136,7 @@ POST /auth/devices/<device_id>/logout -> UNMAPPED
 POST /auth/devices/<device_id>/rename -> UNMAPPED
 POST /auth/devices/<device_id>/revoke -> UNMAPPED
 POST /auth/devices/<device_id>/trust -> UNMAPPED
+POST /auth/forgot-password -> UNMAPPED
 POST /auth/login -> UNMAPPED
 POST /auth/logout -> UNMAPPED
 POST /auth/logout-all -> UNMAPPED
@@ -160,6 +161,7 @@ POST /auth/password/change -> UNMAPPED
 POST /auth/passwordless/challenge -> manage:users
 POST /auth/passwordless/verify -> manage:users
 POST /auth/register -> UNMAPPED
+POST /auth/reset-password -> UNMAPPED
 POST /auth/revoke -> manage:users
 POST /auth/revoke/device -> UNMAPPED
 POST /auth/revoke/refresh -> UNMAPPED

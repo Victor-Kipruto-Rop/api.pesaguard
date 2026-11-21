@@ -1,0 +1,8 @@
+{
+  "TransID": "{{transaction_id}}",
+  "TransTime": "20261121120000",
+  "TransAmount": "10.00",
+  "BusinessShortCode": "600000",
+  "MSISDN": "254700000000",
+  "idempotency_key": "{{idempotency_key}}"
+}

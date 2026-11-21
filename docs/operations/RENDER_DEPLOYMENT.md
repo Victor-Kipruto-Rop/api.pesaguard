@@ -60,7 +60,8 @@ The following Compose services are deliberately not part of the initial Render a
    - No manual API URL is required; `PESAGUARD_API_URL` is wired from Render's `RENDER_EXTERNAL_URL`.
    - `PESAGUARD_CORS_ALLOWED_ORIGINS`: the comma-separated staging frontend origins. Do not use production origins unless intentionally shared.
    - `DARAJA_CONSUMER_KEY` and `DARAJA_CONSUMER_SECRET`: Safaricom sandbox credentials only.
-   - `DARAJA_SHARED_SECRET`: the staging-only callback verification secret used by this deployment.
+   - `DARAJA_ALLOWED_IPS`: Safaricom's current source IP ranges for inbound C2B callbacks. Daraja does not send a custom shared-secret header.
+   - `DARAJA_SHARED_SECRET`: the staging-only shared-secret check for webhook routes that support a custom header; it does not replace the Daraja IP allowlist.
 7. Render generates the JWT, payload-encryption, admin API, and status-monitor secrets. Keep the generated values private. Blueprint `sync: false` values are prompted only on initial creation; later additions/rotations must be made in the Render Dashboard.
 
 The managed PostgreSQL resource is intentionally externally reachable for the current GitHub-hosted migration job. Its external URL must use TLS (`sslmode=require`) and a strong staging-only password. This is staging-only access. The external endpoint is needed because the current migration job runs on GitHub-hosted runners outside Render. After moving migrations to an in-network Render job, restrict external database access. Key Value is private-only.

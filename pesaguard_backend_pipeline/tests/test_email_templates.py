@@ -21,7 +21,7 @@ def test_reconciliation_email_uses_branded_responsive_layout():
     assert 'lang="en"' in html
     assert 'name="viewport"' in html
     assert "PesaGuard" in html
-    assert "background-color:#12372b" in html
+    assert "background-color:#eaf7f0" in html
     assert "Total discrepancies" in html
     assert ">92<span" in html
     assert "14 minutes" in html

@@ -14,6 +14,7 @@ import time
 import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import UTC, datetime
 from pathlib import Path
 from threading import local
 from typing import Any
@@ -27,8 +28,8 @@ _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 _SUPPORTED_METHODS = {"DELETE", "GET", "PATCH", "POST", "PUT"}
 _PLACEHOLDER = re.compile(r"\{\{(request_id|sequence|profile|stage)\}\}")
 _HTTP_SESSION = local()
-_MAX_REQUESTS_PER_STAGE = 1_000_000
-_MAX_CONCURRENCY = 1_000
+_MAX_REQUESTS_PER_STAGE = 100_000
+_MAX_CONCURRENCY = 100
 _MAX_STRESS_STEPS = 20
 _MAX_DURATION_SECONDS = 86_400
 _MAX_TIMEOUT_SECONDS = 300
@@ -58,7 +59,10 @@ def validate_target(endpoint_url: str, allow_nonlocal_target: bool) -> str:
         raise ValueError("target URL contains an invalid port") from exc
     if port == 0:
         raise ValueError("target URL port must be greater than zero")
-    if parsed.hostname.lower() not in _LOCAL_HOSTS:
+    hostname = parsed.hostname.lower()
+    if hostname == "pesaguard.co.ke" or hostname.endswith(".pesaguard.co.ke"):
+        raise ValueError("production PesaGuard targets are blocked")
+    if hostname not in _LOCAL_HOSTS:
         if parsed.scheme != "https":
             raise ValueError("non-local targets must use HTTPS")
         if not allow_nonlocal_target:
@@ -387,6 +391,14 @@ def run_load_profile(
     if not confirm_test_tenant:
         raise ValueError("load generation requires explicit --confirm-test-tenant confirmation")
     endpoint_url = validate_target(endpoint_url, allow_nonlocal_target)
+    if urlparse(endpoint_url).hostname.lower() not in _LOCAL_HOSTS and (
+        os.getenv("PESAGUARD_LOAD_TEST_ENV") != "staging"
+        or os.getenv("PESAGUARD_LOAD_TEST_APPROVED") != "true"
+    ):
+        raise ValueError(
+            "remote load requires PESAGUARD_LOAD_TEST_ENV=staging and "
+            "PESAGUARD_LOAD_TEST_APPROVED=true"
+        )
     method = method.upper()
     if method not in _SUPPORTED_METHODS:
         raise ValueError(f"method must be one of {', '.join(sorted(_SUPPORTED_METHODS))}")
@@ -486,6 +498,9 @@ def run_load_profile(
     )
     elapsed = time.perf_counter() - started
     return {
+        "generated_at": datetime.now(UTC).isoformat(),
+        "environment": "local" if urlparse(endpoint_url).hostname.lower() in _LOCAL_HOSTS else "staging",
+        "release": os.getenv("PESAGUARD_RELEASE", "unknown"),
         "run_id": run_id,
         "target_origin": _target_origin(endpoint_url),
         "method": method,
@@ -496,6 +511,14 @@ def run_load_profile(
         "completed_requests": sum(phase["completed_requests"] for phase in phases),
         "acceptance_ready": acceptance_ready,
         "passed": passed,
+        "resources": {
+            "cpu": None,
+            "memory": None,
+            "database": None,
+            "redis": None,
+            "workers": None,
+            "note": "Service resources require concurrent Prometheus sampling.",
+        },
         "phases": phases,
     }
 
@@ -552,6 +575,7 @@ def main() -> None:
     parser.add_argument("--confirm-test-tenant", action="store_true")
     parser.add_argument("--allow-nonlocal-target", action="store_true")
     parser.add_argument("--json-path", default="endpoint_load_validation.json")
+    parser.add_argument("--html-path")
     args = parser.parse_args()
 
     if not args.confirm_test_tenant:
@@ -560,6 +584,14 @@ def main() -> None:
         raise SystemExit("--target-url or PESAGUARD_LOAD_TEST_URL is required")
     try:
         endpoint_url = validate_target(args.target_url, args.allow_nonlocal_target)
+        if urlparse(endpoint_url).hostname.lower() not in _LOCAL_HOSTS and (
+            os.getenv("PESAGUARD_LOAD_TEST_ENV") != "staging"
+            or os.getenv("PESAGUARD_LOAD_TEST_APPROVED") != "true"
+        ):
+            raise ValueError(
+                "remote load requires PESAGUARD_LOAD_TEST_ENV=staging and "
+                "PESAGUARD_LOAD_TEST_APPROVED=true"
+            )
         headers = _load_json_object(
             os.getenv("PESAGUARD_LOAD_TEST_HEADERS_JSON", "{}"),
             "PESAGUARD_LOAD_TEST_HEADERS_JSON",
@@ -596,8 +628,11 @@ def main() -> None:
     except (OSError, ValueError) as exc:
         raise SystemExit(str(exc)) from exc
 
-    with open(args.json_path, "w", encoding="utf-8") as output:
-        json.dump(result, output, indent=2)
+    try:
+        from performance.benchmarks.report import write_report
+    except ImportError:
+        from report import write_report
+    write_report(result, args.json_path, args.html_path)
     print(json.dumps(result, indent=2))
     if result["passed"] is False:
         raise SystemExit("HTTP load validation failed functional checks or configured SLOs")

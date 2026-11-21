@@ -26,10 +26,16 @@ from environment import required_env
 from models import (
     Base,
     Discrepancy,
+    Organization,
     ProcessedTransaction,
+    ReconciliationMatch,
     PublicContactEnquiry,
     Transaction,
     UserAccount,
+)
+from pesaguard_backend_pipeline.communications.mailer import (
+    ReconciliationDigestEmail,
+    dispatch_email_template,
 )
 from public_contact import (
     CONTACT_ADMIN_URL,
@@ -143,10 +149,23 @@ def _report_summary(session, tenant_id: str, report_type: str) -> dict[str, Any]
     if report_type == "reconciliation_summary":
         tx_count = session.query(Transaction.id).filter(Transaction.tenant_id == tenant_id).count()
         discrepancy_count = session.query(Discrepancy.id).filter(Discrepancy.tenant_id == tenant_id).count()
+        match_rows = session.query(
+            ReconciliationMatch.status,
+            func.count(ReconciliationMatch.id),
+        ).filter(
+            ReconciliationMatch.tenant_id == tenant_id,
+        ).group_by(ReconciliationMatch.status).all()
+        status_counts = {str(status): int(count) for status, count in match_rows}
         return {
             "report_type": report_type,
             "transaction_count": int(tx_count),
             "discrepancy_count": int(discrepancy_count),
+            "matched_count": status_counts.get("MATCHED", 0),
+            "unmatched_count": status_counts.get("UNMATCHED", 0),
+            "exception_count": sum(
+                status_counts.get(status, 0)
+                for status in ("PARTIAL", "MISMATCH", "DUPLICATE", "EXCEPTION")
+            ),
         }
     raise ValueError("Unsupported report type.")
 
@@ -189,6 +208,7 @@ def run_due_workflows(session_factory, *, now: datetime | None = None, limit: in
         for schedule in candidates:
             if stats["dispatched"] >= max(1, min(500, int(limit))):
                 break
+            digest_email: ReconciliationDigestEmail | None = None
             try:
                 selected = _schedule_for(schedule)
                 if selected is None:
@@ -228,6 +248,59 @@ def run_due_workflows(session_factory, *, now: datetime | None = None, limit: in
                 elif existing is None and schedule.domain == "report_definition":
                     report_type = payload.get("report_type")
                     result = _report_summary(session, schedule.tenant_id, str(report_type or ""))
+                    report_run_payload = {
+                        "report_type": report_type,
+                        "result": result,
+                        "definition_id": schedule.id,
+                        "scheduled_for": scheduled_for,
+                        "executed_at": instant.isoformat(),
+                        "execution_mode": "scheduled_persisted_summary",
+                    }
+                    schedule_config = payload.get("schedule")
+                    digest_opted_in = (
+                        isinstance(schedule_config, dict)
+                        and schedule_config.get("email_digest") is True
+                        and report_type == "reconciliation_summary"
+                    )
+                    if digest_opted_in:
+                        recipient_account = session.query(UserAccount).filter_by(
+                            id=schedule.created_by,
+                            tenant_id=schedule.tenant_id,
+                        ).first()
+                        recipient_attributes = (
+                            dict(recipient_account.attributes or {}) if recipient_account else {}
+                        )
+                        organization = session.query(Organization).filter_by(
+                            tenant_id=schedule.tenant_id,
+                        ).first()
+                        recipient = (
+                            str(recipient_account.email or "").strip().lower()
+                            if recipient_account else ""
+                        )
+                        if (
+                            recipient
+                            and recipient_attributes.get("email_verified", False)
+                            and organization is not None
+                        ):
+                            local_period = due_at.astimezone(ZoneInfo("Africa/Nairobi")).date().isoformat()
+                            digest_email = {
+                                "template": "reconciliation_digest",
+                                "to": recipient,
+                                "tenant_id": schedule.tenant_id,
+                                "event_id": run_id,
+                                "workspace_name": organization.name,
+                                "period_label": local_period,
+                                "matched_count": result["matched_count"],
+                                "unmatched_count": result["unmatched_count"],
+                                "exception_count": result["exception_count"],
+                                "dashboard_url": "https://app.pesaguard.co.ke/workspace",
+                            }
+                            report_run_payload["email_digest"] = {"status": "pending"}
+                        else:
+                            report_run_payload["email_digest"] = {
+                                "status": "skipped",
+                                "reason": "verified_recipient_unavailable",
+                            }
                     session.add(TenantWorkflowRecord(
                         id=run_id,
                         tenant_id=schedule.tenant_id,
@@ -235,14 +308,7 @@ def run_due_workflows(session_factory, *, now: datetime | None = None, limit: in
                         status="completed",
                         title=(schedule.title + " — scheduled report")[:200],
                         description="Scheduled persisted-data summary; no downloadable artifact is implied.",
-                        payload={
-                            "report_type": report_type,
-                            "result": result,
-                            "definition_id": schedule.id,
-                            "scheduled_for": scheduled_for,
-                            "executed_at": instant.isoformat(),
-                            "execution_mode": "scheduled_persisted_summary",
-                        },
+                        payload=report_run_payload,
                         created_by="workflow_scheduler",
                         updated_by="workflow_scheduler",
                     ))
@@ -260,6 +326,32 @@ def run_due_workflows(session_factory, *, now: datetime | None = None, limit: in
                 schedule.updated_by = "workflow_scheduler"
                 _audit(session, record=schedule, action="configuration.updated", scheduled_for=scheduled_for, run_id=run_id)
                 session.commit()
+                if digest_email is not None:
+                    email_result = dispatch_email_template(digest_email)
+                    report_run = session.query(TenantWorkflowRecord).filter_by(
+                        id=run_id,
+                        tenant_id=schedule.tenant_id,
+                        domain="report_run",
+                    ).with_for_update().first()
+                    if report_run is not None:
+                        report_payload = dict(report_run.payload or {})
+                        email_state = dict(report_payload.get("email_digest") or {})
+                        email_state.update({
+                            "status": "accepted" if email_result.ok else "failed",
+                            "updated_at": instant.isoformat(),
+                            "error_code": None if email_result.ok else (
+                                email_result.error_code or "EMAIL_DELIVERY_FAILED"
+                            ),
+                        })
+                        report_payload["email_digest"] = email_state
+                        report_run.payload = report_payload
+                        session.commit()
+                    if not email_result.ok:
+                        logger.warning(
+                            "Reconciliation digest email was not accepted (run_id=%s, error_code=%s).",
+                            run_id,
+                            email_result.error_code or "EMAIL_DELIVERY_FAILED",
+                        )
                 stats["dispatched"] += 1
             except Exception:
                 session.rollback()

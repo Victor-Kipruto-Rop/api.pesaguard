@@ -16,7 +16,142 @@ COMPOSE = ROOT / "infra/docker"
 def test_runtime_image_defaults_to_production_health_gates():
     dockerfile = (COMPOSE / "Dockerfile").read_text(encoding="utf-8")
     assert "PESAGUARD_ENVIRONMENT=production" in dockerfile
-    assert "/livez" in dockerfile
+    assert "/readyz" in dockerfile
+
+
+@pytest.mark.skipif(not shutil.which("docker"), reason="Docker CLI unavailable")
+def test_api_container_healthcheck_tracks_readiness(deployment):
+    result = invoke(
+        deployment,
+        "compose",
+        "--",
+        "-f",
+        str(COMPOSE / "docker-compose.yml"),
+        "config",
+        "--format",
+        "json",
+    )
+    assert result.returncode == 0, result.stderr
+    healthcheck = json.loads(result.stdout)["services"]["dashboard_api"]["healthcheck"]
+    assert "/readyz" in " ".join(healthcheck["test"])
+    assert "/livez" not in " ".join(healthcheck["test"])
+
+
+def test_alembic_has_no_fallback_database_credentials():
+    config = (ROOT / "alembic.ini").read_text(encoding="utf-8")
+    assert "sqlalchemy.url =" in config
+    assert "postgresql://pesaguard:pesaguard@" not in config
+
+
+def test_jwt_signing_key_is_limited_to_api_request_and_job_services():
+    sys.path.insert(0, str(ROOT))
+    from infra.service_env import service_values
+
+    values = {"JWT_SECRET_KEY": "isolated-test-signing-key"}
+
+    assert service_values("dashboard_api", values)["JWT_SECRET_KEY"]
+    assert service_values("webhook_receiver", values)["JWT_SECRET_KEY"]
+    assert service_values("rq_worker", values)["JWT_SECRET_KEY"]
+    assert "JWT_SECRET_KEY" not in service_values("reconciliation_job", values)
+    assert "JWT_SECRET_KEY" not in service_values("workflow_scheduler", values)
+    assert "JWT_SECRET_KEY" not in service_values("communications_worker", values)
+    assert "JWT_SECRET_KEY" not in service_values("migrate", values)
+
+
+def test_generated_service_environment_files_are_private_and_scoped(tmp_path):
+    sys.path.insert(0, str(ROOT))
+    from infra.service_env import (
+        create_scoped_environment_files,
+        remove_scoped_environment_files,
+    )
+
+    source = tmp_path / ".env.production"
+    source.write_text(
+        "JWT_SECRET_KEY=isolated-test-signing-key\n"
+        "PESAGUARD_STATUS_DB_PASSWORD=isolated-test-status-password\n"
+        "PESAGUARD_METRICS_DB_PASSWORD=isolated-test-metrics-password\n",
+        encoding="utf-8",
+    )
+    output = tmp_path / "runtime"
+    paths = create_scoped_environment_files(source, output)
+
+    try:
+        contents = {path.name: path.read_text(encoding="utf-8") for path in paths}
+        assert all(path.stat().st_mode & 0o777 == 0o600 for path in paths)
+        assert "JWT_SECRET_KEY=" in contents["dashboard_api.env"]
+        assert "JWT_SECRET_KEY=" not in contents["communications_worker.env"]
+        assert all("PESAGUARD_STATUS_DB_PASSWORD=" not in text for text in contents.values())
+        assert all(
+            "PESAGUARD_METRICS_DB_PASSWORD=" not in text
+            for text in contents.values()
+        )
+    finally:
+        remove_scoped_environment_files(paths)
+
+
+def test_prepare_runtime_env_command_creates_private_service_files(deployment, tmp_path):
+    deployment.chmod(0o600)
+    output_directory = tmp_path / "runtime" / "service-env"
+
+    result = invoke(
+        deployment,
+        "prepare-runtime-env",
+        "--output-directory",
+        str(output_directory),
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert output_directory.stat().st_mode & 0o777 == 0o700
+    assert all(path.stat().st_mode & 0o777 == 0o600 for path in output_directory.iterdir())
+    dashboard = (output_directory / "dashboard_api.env").read_text(encoding="utf-8")
+    communications = (output_directory / "communications_worker.env").read_text(encoding="utf-8")
+    assert "JWT_SECRET_KEY=" in dashboard
+    assert "JWT_SECRET_KEY=" not in communications
+    assert "PESAGUARD_STATUS_DB_PASSWORD=" not in dashboard
+    assert "isolated-config-test-only" not in result.stdout + result.stderr
+
+
+def test_prepare_runtime_env_rejects_insecure_source_and_symlink(tmp_path, deployment):
+    output_directory = tmp_path / "runtime"
+    deployment.chmod(0o644)
+    insecure = invoke(
+        deployment,
+        "prepare-runtime-env",
+        "--output-directory",
+        str(output_directory),
+    )
+    assert insecure.returncode == 2
+    assert "permissions must be 0600" in insecure.stderr
+    assert not output_directory.exists()
+
+    deployment.chmod(0o600)
+    symlink = tmp_path / "api.env"
+    symlink.symlink_to(deployment)
+    linked = invoke(
+        symlink,
+        "prepare-runtime-env",
+        "--output-directory",
+        str(output_directory),
+    )
+    assert linked.returncode == 2
+    assert "must not be a symbolic link" in linked.stderr
+    assert not output_directory.exists()
+
+
+def test_systemd_prepares_runtime_environment_and_checks_compose_before_start():
+    unit = (ROOT / "infra/systemd/pesaguard-api.service").read_text(encoding="utf-8")
+    assert "prepare-runtime-env" in unit
+    assert "config --quiet" in unit
+    assert unit.index("prepare-runtime-env") < unit.index("config --quiet") < unit.index(" up -d ")
+
+
+def test_systemd_backup_timer_uses_encrypted_offsite_backup_script():
+    service = (ROOT / "infra/systemd/pesaguard-backup.service").read_text(encoding="utf-8")
+    timer = (ROOT / "infra/systemd/pesaguard-backup.timer").read_text(encoding="utf-8")
+    assert "EnvironmentFile=/opt/pesaguard/runtime/backup.env" in service
+    assert "scripts/backup_postgres_production.sh" in service
+    assert "OnCalendar=*-*-* 02:15:00" in timer
+    assert "Persistent=true" in timer
 
 
 @pytest.fixture
@@ -25,17 +160,30 @@ def deployment(tmp_path):
         "POSTGRES_USER": "config_test",
         "POSTGRES_DB": "config_test",
         "POSTGRES_PASSWORD": "isolated-config-test-only",
+        "PESAGUARD_API_DB": "config_test",
+        "PESAGUARD_API_DB_USER": "config_test_api",
+        "PESAGUARD_API_DB_PASSWORD": "isolated-config-test-api-only",
+        "PESAGUARD_STATUS_DB": "config_test_status",
+        "PESAGUARD_STATUS_DB_USER": "config_test_status",
+        "PESAGUARD_STATUS_DB_PASSWORD": "isolated-config-test-status-only",
+        "PESAGUARD_METRICS_DB_USER": "config_test_metrics",
+        "PESAGUARD_METRICS_DB_PASSWORD": "isolated-config-test-metrics-only",
+        "WEB_CONCURRENCY": "3",
         "STAGING_POSTGRES_DB": "config_test_staging",
-        "DATABASE_URL_DOCKER": "postgresql://config_test:isolated-test@postgres:5432/config_test",
+        "DATABASE_URL_DOCKER": "postgresql://config_test_api:isolated-config-test-api-only@postgres:5432/config_test",
+        "DATABASE_URL_MIGRATIONS": "postgresql://config_test:isolated-config-test-only@postgres:5432/config_test",
         "JWT_SECRET_KEY": "isolated-configuration-test-only-not-production",
         "PESAGUARD_API_URL": "https://api.example.invalid",
         "KAFKA_BOOTSTRAP_SERVERS_DOCKER": "redpanda:9092",
-        "REDIS_URL_DOCKER": "redis://redis:6379/0",
+        "REDIS_PASSWORD": "isolated-config-test-redis-password",
+        "REDIS_URL_DOCKER": "redis://:isolated-config-test-redis-password@redis:6379/0",
+        "PESAGUARD_EVENT_STATE_REDIS_URL_DOCKER": "redis://:isolated-config-test-redis-password@redis:6379/1",
         "PESAGUARD_BIND_HOST_DOCKER": "0.0.0.0",  # nosec B104: container binds internally; published host ports use loopback
         "KAFKA_BOOTSTRAP_SERVERS_FULL": "kafka:29092",
         "KAFKA_ADVERTISED_LISTENERS_FULL": "PLAINTEXT://kafka:29092",
         "STAGING_KAFKA_ADVERTISED_LISTENERS": "PLAINTEXT://localhost:9092",
         "API_SERVER_NAME": "api.example.invalid",
+        "PESAGUARD_NGINX_RATE_LIMIT_PER_MINUTE": "120",
         "CLOUDFLARE_TUNNEL_TOKEN": "isolated-config-test-only",
         "CONFIG_TEST_MARKER": "alternate-file-was-loaded",
     }
@@ -145,11 +293,133 @@ def test_aws_compose_merge_removes_direct_api_publishing(deployment):
     )
 
 
+@pytest.mark.skipif(not shutil.which("docker"), reason="Docker CLI unavailable")
+def test_production_compose_scopes_secrets_authenticates_redis_and_persists_imports(deployment):
+    deployment.chmod(0o600)
+    result = invoke(
+        deployment,
+        "compose",
+        "--",
+        "-f",
+        str(COMPOSE / "docker-compose.yml"),
+        "-f",
+        str(COMPOSE / "docker-compose.production.yml"),
+        "config",
+        "--format",
+        "json",
+    )
+    assert result.returncode == 0, result.stderr
+    services = json.loads(result.stdout)["services"]
+    assert "/readyz" in " ".join(services["dashboard_api"]["healthcheck"]["test"])
+    redis = services["redis"]
+    assert redis.get("ports", []) == []
+    assert "--requirepass" in " ".join(redis["command"])
+    assert redis["environment"]["REDIS_PASSWORD"] == "isolated-config-test-redis-password"
+    assert services["dashboard_api"]["environment"]["PESAGUARD_EVENT_STATE_REDIS_URL"].endswith(
+        "@redis:6379/1"
+    )
+    assert services["postgres"].get("ports", []) == []
+    assert services["dashboard_api"]["environment"]["JWT_SECRET_KEY"]
+    assert "POSTGRES_PASSWORD" not in services["dashboard_api"]["environment"]
+    assert "DATABASE_URL_MIGRATIONS" not in services["dashboard_api"]["environment"]
+    assert "PESAGUARD_STATUS_DB_PASSWORD" not in services["dashboard_api"]["environment"]
+    assert "CONFIG_TEST_MARKER" not in services["dashboard_api"]["environment"]
+    assert "JWT_SECRET_KEY" not in services["communications_worker"]["environment"]
+    assert "JWT_SECRET_KEY" not in services["reconciliation_job"]["environment"]
+    assert services["provision_service_roles"]["environment"]["PESAGUARD_STATUS_DB"] == "config_test_status"
+    assert services["postgres_exporter"]["environment"]["DATA_SOURCE_USER"] == "config_test_metrics"
+    assert services["postgres_exporter"]["environment"]["DATA_SOURCE_PASS"] == "isolated-config-test-metrics-only"
+    assert services["postgres_exporter"]["environment"]["DATA_SOURCE_USER"] != "config_test"
+    assert services["redis_exporter"]["environment"]["REDIS_PASSWORD"] == "isolated-config-test-redis-password"
+    api_command = services["dashboard_api"]["command"]
+    assert api_command[api_command.index("--workers") + 1] == "3"
+    assert api_command[-1] == "--proxy-headers"
+    assert all(
+        any(volume.get("target") == "/var/lib/pesaguard/imports" for volume in services[name]["volumes"])
+        for name in ("dashboard_api", "rq_worker")
+    )
+    assert not list((ROOT / "infra/docker/runtime-env").glob("run-*"))
+
+
+@pytest.mark.skipif(not shutil.which("docker"), reason="Docker CLI unavailable")
+def test_vps_compose_includes_all_services_from_the_unified_environment(tmp_path):
+    values = {
+        "POSTGRES_DB": "pesaguard_api",
+        "POSTGRES_USER": "test_admin",
+        "POSTGRES_PASSWORD": "test-admin-database-password",
+        "PESAGUARD_API_DB": "pesaguard_api",
+        "PESAGUARD_API_DB_USER": "test_api",
+        "PESAGUARD_API_DB_PASSWORD": "test-api-database-password",
+        "PESAGUARD_STATUS_DB": "pesaguard_status",
+        "PESAGUARD_STATUS_DB_USER": "test_status",
+        "PESAGUARD_STATUS_DB_PASSWORD": "test-status-database-password",
+        "PESAGUARD_METRICS_DB_USER": "test_metrics",
+        "PESAGUARD_METRICS_DB_PASSWORD": "test-metrics-database-password",
+        "DATABASE_URL_DOCKER": "postgresql://test_api:test-api-database-password@postgres:5432/pesaguard_api",
+        "DATABASE_URL_MIGRATIONS": "postgresql://test_admin:test-admin-database-password@postgres:5432/pesaguard_api",
+        "STATUS_DATABASE_URL": "postgresql://test_status:test-status-database-password@postgres:5432/pesaguard_status",
+        "REDIS_PASSWORD": "test-redis-password",
+        "REDIS_URL_DOCKER": "redis://:test-redis-password@redis:6379/0",
+        "PESAGUARD_EVENT_STATE_REDIS_URL_DOCKER": "redis://:test-redis-password@redis:6379/1",
+        "PESAGUARD_API_URL": "https://api.pesaguard.co.ke",
+        "PESAGUARD_API_URL_DOCKER": "http://dashboard_api:5001",
+        "PESAGUARD_BIND_HOST_DOCKER": "0.0.0.0",
+        "KAFKA_BOOTSTRAP_SERVERS_DOCKER": "redpanda:9092",
+        "JWT_SECRET_KEY": "test-jwt-secret",
+        "APP_ENV": "production",
+        "CORE_API_BASE_URL": "https://api.pesaguard.co.ke",
+        "CORS_ALLOWED_ORIGINS": "https://status.pesaguard.co.ke",
+        "SESSION_SIGNING_KEY": "test-status-session-signing-key",
+        "MFA_ENCRYPTION_KEY": "test-status-mfa-encryption-key",
+        "ADMIN_BOOTSTRAP_EMAIL": "admin@pesaguard.co.ke",
+        "ADMIN_BOOTSTRAP_PASSWORD": "test-status-admin-password",
+        "RESEND_API_KEY": "test-resend-key",
+        "RESEND_FROM_STATUS": "PesaGuard Status <status@pesaguard.co.ke>",
+        "RESEND_REPLY_TO": "support@pesaguard.co.ke",
+        "SMTP_HOST": "smtp.gmail.com",
+        "SMTP_PORT": "587",
+        "SMTP_USERNAME": "test@pesaguard.co.ke",
+        "SMTP_PASSWORD": "test-google-app-password",
+        "STATUS_SMTP_FROM_EMAIL": "PesaGuard Status <status@pesaguard.co.ke>",
+        "STATUS_SITE_URL": "https://status.pesaguard.co.ke",
+        "PESAGUARD_STATUS_API_BASE_URL": "https://status.pesaguard.co.ke",
+        "PESAGUARD_ENVIRONMENT": "production",
+        "PESAGUARD_APP_URL": "https://app.pesaguard.co.ke",
+        "PESAGUARD_CORS_ALLOWED_ORIGINS": "https://www.pesaguard.co.ke,https://app.pesaguard.co.ke,https://api.pesaguard.co.ke,https://docs.pesaguard.co.ke,https://status.pesaguard.co.ke",
+        "PESAGUARD_COOKIE_DOMAIN": ".pesaguard.co.ke",
+        "NEXT_PUBLIC_SITE_URL": "https://www.pesaguard.co.ke",
+        "NEXT_PUBLIC_API_URL": "https://api.pesaguard.co.ke",
+        "NEXT_PUBLIC_TENANT_APP_URL": "https://app.pesaguard.co.ke",
+        "VITE_PESAGUARD_API_BASE_URL": "https://api.pesaguard.co.ke",
+        "VITE_PESAGUARD_AUTH_SAME_ORIGIN": "true",
+        "PESAGUARD_EMAIL_PROVIDER": "resend",
+    }
+    env_file = tmp_path / ".env.production"
+    env_file.write_text("".join(f"{key}={value}\n" for key, value in values.items()))
+    env_file.chmod(0o600)
+    compose_file = ROOT.parent / "operations.pesaguard/production/docker-compose.yml"
+
+    result = invoke(
+        env_file,
+        "compose",
+        "--",
+        "-f",
+        str(compose_file),
+        "config",
+        "--quiet",
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert not list((ROOT / "infra/docker/runtime-env").glob("run-*"))
+
+
 def test_host_nginx_preserves_runtime_variables(deployment):
     result = invoke(deployment, "render-nginx")
     assert result.returncode == 0, result.stderr
     assert "server_name api.example.invalid;" in result.stdout
+    assert "rate=120r/m;" in result.stdout
     assert "${API_SERVER_NAME}" not in result.stdout
+    assert "${PESAGUARD_NGINX_RATE_LIMIT_PER_MINUTE}" not in result.stdout
     for variable in ("$host", "$remote_addr", "$scheme", "$server_port"):
         assert variable in result.stdout
     assert "isolated-config-test-only" not in result.stdout
@@ -160,6 +430,14 @@ def test_invalid_hostname_rejected(deployment):
     result = invoke(deployment, "render-nginx")
     assert result.returncode == 2
     assert result.stdout == ""
+
+
+def test_invalid_nginx_rate_limit_rejected(deployment):
+    deployment.write_text("API_SERVER_NAME=api.example.invalid\nPESAGUARD_NGINX_RATE_LIMIT_PER_MINUTE=0\n")
+    result = invoke(deployment, "render-nginx")
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert "PESAGUARD_NGINX_RATE_LIMIT_PER_MINUTE" in result.stderr
 
 
 def test_missing_file_fails_without_values(tmp_path):

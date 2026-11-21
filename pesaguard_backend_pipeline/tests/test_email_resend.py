@@ -47,7 +47,7 @@ def test_email_service_uses_shared_transport_and_deterministic_idempotency(monke
     assert request["template_type"] == "application_email"
     assert request["idempotency_key"].startswith("application-email-")
     assert request["from_email"] is None
-    assert request["reply_to"] is None
+    assert request["reply_to"] == "support@pesaguard.co.ke"
 
 
 def test_otp_mailer_uses_window_scoped_idempotency_and_never_logs_code(monkeypatch, caplog):
@@ -73,7 +73,62 @@ def test_otp_mailer_uses_window_scoped_idempotency_and_never_logs_code(monkeypat
     assert captured[0].idempotency_key == "otp-email-verify-user-7-window-1"
     assert captured[0].variables["reply_to"] == "support@pesaguard.co.ke"
     assert captured[0].variables["from_email"] == "PesaGuard Verification <otp@pesaguard.co.ke>"
+    assert "483921" in captured[0].message
+    assert "This code expires in 5 minutes." in captured[0].message
+    assert "support@pesaguard.co.ke" in captured[0].message
+    assert "safely ignore this email" in captured[0].message
+    assert "483921" in captured[0].variables["html"]
+    assert "This code expires in 5 minutes." in captured[0].variables["html"]
+    assert "support@pesaguard.co.ke" in captured[0].variables["html"]
+    assert "safely ignore this email" in captured[0].variables["html"]
     assert "483921" not in caplog.text
+
+
+def test_new_verification_code_email_has_high_contrast_html_and_plain_text_safety_copy(
+    monkeypatch, caplog,
+):
+    from communications import mailer
+
+    captured = []
+    monkeypatch.setenv("RESEND_REPLY_TO", "wrong@example.test")
+    monkeypatch.setenv("SMTP_PASSWORD", "private-app-password")
+
+    def deliver(request):
+        captured.append(request)
+        return type("ProviderResult", (), {"provider_message_id": "mail-resend-1"})()
+
+    _stub_mailer_provider(monkeypatch, mailer, deliver)
+    result = mailer.send_resend_otp_email(
+        to="alex@example.test",
+        code="739204",
+        expires_in_minutes=5,
+        user_id="user-7",
+        otp_window_id="window-resend",
+    )
+
+    assert result.ok is True
+    request = captured[0]
+    markup = request.variables["html"]
+    text = request.message
+    for version in (markup, text):
+        assert "739204" in version
+        assert "This code expires in 5 minutes." in version
+        assert "support@pesaguard.co.ke" in version
+        assert "safely ignore this email" in version
+        assert "never share your verification code with anyone" in version
+    assert "Your new verification code" in markup
+    assert "Email Verification" in markup
+    assert "role=\"presentation\"" in markup
+    assert "font-variant-numeric:tabular-nums" in markup
+    assert "#145c3d" in markup
+    assert "TextBee" not in markup + text
+    assert "SMS" not in markup + text
+    icon_reference = 'src="https://app.pesaguard.co.ke/pesaguard-brand-mark-email.png"'
+    assert "http://" not in markup + text
+    assert "https://" not in markup.replace(icon_reference, "") + text
+    assert request.variables["reply_to"] == "support@pesaguard.co.ke"
+    assert "739204" not in caplog.text
+    assert "private-app-password" not in caplog.text
 
 
 def test_welcome_and_new_login_mailers_use_deterministic_keys_and_context(monkeypatch):
@@ -111,6 +166,67 @@ def test_welcome_and_new_login_mailers_use_deterministic_keys_and_context(monkey
     assert captured[0].variables["from_email"] == "PesaGuard <welcome@pesaguard.co.ke>"
     assert captured[1].variables["from_email"] == "PesaGuard Security <security@pesaguard.co.ke>"
     assert all(value in captured[1].message for value in ("203.0.113.9", "KE", "Chrome on Windows"))
+
+
+def test_welcome_email_renders_safe_actionable_html_and_plain_text(monkeypatch, caplog):
+    from communications import mailer
+
+    captured = []
+    monkeypatch.setenv("RESEND_REPLY_TO", "wrong@example.test")
+    monkeypatch.setenv("SMTP_PASSWORD", "private-app-password")
+
+    def deliver(request):
+        captured.append(request)
+        return type("ProviderResult", (), {"provider_message_id": "welcome-message-1"})()
+
+    _stub_mailer_provider(monkeypatch, mailer, deliver)
+    result = mailer.send_welcome_onboarding_email(
+        to="alex@example.test",
+        full_name='Alex <img src=x onerror="alert(1)">',
+        dashboard_url="https://app.pesaguard.co.ke/onboarding?access_token=welcome-private-token",
+        user_id="user-7",
+    )
+
+    assert result.ok is True
+    request = captured[0]
+    markup = request.variables["html"]
+    text = request.message
+    required_content = (
+        "PesaGuard",
+        "Organization Profile",
+        "Organization Verification",
+        "M-Pesa source setup",
+        "Reconciliation rules",
+        "Security and access controls",
+        "Workspace activation",
+        "reconcile M-Pesa payments in KES",
+        "Africa/Nairobi",
+        "https://app.pesaguard.co.ke/onboarding",
+        "support@pesaguard.co.ke",
+    )
+    for version in (markup, text):
+        for value in required_content:
+            assert value in version
+        assert "TextBee" not in version
+        assert "SMS" not in version
+        assert "welcome-private-token" not in version
+    assert "Welcome to PesaGuard" in markup
+    assert "Continue workspace setup" in markup
+    assert 'href="https://app.pesaguard.co.ke/onboarding"' in markup
+    assert "Continue workspace setup: https://app.pesaguard.co.ke/onboarding" in text
+    assert "Hello Alex &lt;img src=x onerror=&quot;alert(1)&quot;&gt;" in markup
+    assert "<img src=x" not in markup
+    assert markup.replace(
+        'src="https://app.pesaguard.co.ke/pesaguard-brand-mark-email.png"',
+        "",
+    ).count("https://") == 1
+    assert text.count("https://") == 1
+    assert request.variables["reply_to"] == "support@pesaguard.co.ke"
+    assert "welcome-private-token" not in caplog.text
+    assert "private-app-password" not in caplog.text
+    assert mailer._safe_workspace_url("https://evil.example/onboarding") == (
+        "https://app.pesaguard.co.ke/onboarding"
+    )
 
 
 def test_sender_accounts_are_configurable_by_event(monkeypatch):
@@ -198,6 +314,7 @@ def test_resend_provider_sends_configured_sender_and_idempotency(monkeypatch):
     from communications.providers.resend import ResendEmailProvider
 
     monkeypatch.setenv("RESEND_API_KEY", "re_test_provider_key_123")
+    monkeypatch.setenv("RESEND_REPLY_TO", "wrong@example.test")
     captured = {}
 
     class Response:
@@ -222,7 +339,7 @@ def test_resend_provider_sends_configured_sender_and_idempotency(monkeypatch):
             idempotency_key="verify/user-1/window-1",
             variables={
                 "from_email": "PesaGuard Verification <otp@pesaguard.co.ke>",
-                "reply_to": "support@pesaguard.co.ke",
+                "reply_to": "wrong@example.test",
                 "subject": "Verify your account",
                 "html": "<p>Verification message</p>",
                 "purpose": "EMAIL_VERIFY",
@@ -234,14 +351,27 @@ def test_resend_provider_sends_configured_sender_and_idempotency(monkeypatch):
     assert result.provider_message_id == "resend-message-9"
     assert captured["url"] == "https://api.resend.com/emails"
     assert captured["headers"]["Idempotency-Key"] == "verify/user-1/window-1"
-    assert captured["json"] == {
+    payload = captured["json"]
+    assert {key: value for key, value in payload.items() if key != "html"} == {
         "from": "PesaGuard Verification <otp@pesaguard.co.ke>",
         "to": ["recipient@example.test"],
         "subject": "Verify your account",
         "text": "Verification message",
-        "html": "<p>Verification message</p>",
         "reply_to": "support@pesaguard.co.ke",
     }
+    assert 'data-pesaguard-email-shell="1"' in payload["html"]
+    assert 'src="https://app.pesaguard.co.ke/pesaguard-brand-mark-email.png"' in payload["html"]
+    assert "<p>Verification message</p>" in payload["html"]
+
+
+def test_resend_fallback_renderer_uses_the_shared_pesaguard_icon():
+    from communications.providers.resend import ResendEmailProvider
+
+    markup = ResendEmailProvider._render_html("Account update", "Message body", {})
+
+    assert 'data-pesaguard-email-shell="1"' in markup
+    assert 'src="https://app.pesaguard.co.ke/pesaguard-brand-mark-email.png"' in markup
+    assert ">P</td>" not in markup
 
 
 def test_resend_provider_logs_provider_error_without_otp_or_recipient(monkeypatch, caplog):

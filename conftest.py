@@ -10,7 +10,6 @@ _DEPLOYMENT_ENV_PREFIXES = (
     "POSTGRES_",
     "REDIS_",
     "KAFKA_",
-    "TEXTBEE_",
     "RESEND_",
     "SMTP_",
     "DARAJA_",

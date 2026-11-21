@@ -11,7 +11,8 @@ Compose `env_file`, never through an image layer.
 
 - Process environment values take precedence, even when explicitly empty.
 - Set `PESAGUARD_ENV_FILE` to an absolute path to choose another deployment file.
-  A missing explicitly selected file fails with a value-free error.
+  An empty value leaves the default/environment-only behavior in effect; a
+  missing non-empty explicit path fails with a value-free error.
 - Set `PYTHON_DOTENV_DISABLED=1` for environment-only deployment or testing.
 - Production and staging do not load the implicit checkout `.env`; inject their
   values from the approved deployment secret store. The API image defaults to

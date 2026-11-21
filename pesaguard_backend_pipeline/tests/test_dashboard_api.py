@@ -19,6 +19,7 @@ def dashboard_app(monkeypatch):
         app_2.Base.metadata.create_all(app_2.engine)
         from action_audit import Base as AuditBase
         from auth_rbac import _RevocationBase
+        from models import Organization
 
         AuditBase.metadata.create_all(app_2.primary_engine)
         _RevocationBase.metadata.create_all(app_2.primary_engine)
@@ -27,6 +28,12 @@ def dashboard_app(monkeypatch):
         session = app_2.SessionLocal()
         try:
             session.add_all([
+                Organization(
+                    id="org-a",
+                    tenant_id="tenant-a",
+                    name="Organization A",
+                    slug="organization-a",
+                ),
                 app_2.UserAccount(
                     id="test-admin",
                     tenant_id="tenant-a",
@@ -89,6 +96,7 @@ def dashboard_auth_token(dashboard_app):
         username="admin",
         tenant_id="tenant-a",
         roles=["admin"],
+        organization_id="org-a",
     )
 
 
@@ -328,6 +336,33 @@ def test_production_auth_cannot_be_disabled(monkeypatch):
         auth_rbac.assert_auth_configuration()
 
 
+def test_provider_catalog_only_advertises_supported_financial_sources(dashboard_app, dashboard_auth_token):
+    client, _ = dashboard_app
+    response = client.get(
+        "/providers",
+        headers={"Authorization": f"Bearer {dashboard_auth_token}"},
+    )
+
+    assert response.status_code == 200
+    payload = response.get_json()
+    sources = payload["supported_sources"]
+    assert [source["id"] for source in sources] == ["mpesa"]
+    assert sources[0]["name"] == "M-Pesa"
+    assert sources[0]["category"] == "Mobile money"
+    assert sources[0]["ingestion_methods"] == ["provider_events"]
+    services = payload["services"]
+    assert services == [{
+        "id": "mpesa_reconciliation",
+        "name": "M-Pesa transaction reconciliation",
+        "category": "Reconciliation",
+        "description": "Record your workspace's need to reconcile M-Pesa transactions.",
+        "availability_status": "limited",
+        "capabilities": ["transaction_matching"],
+        "required_source_ids": ["mpesa"],
+        "limitations": "This step records a setup preference; it does not start reconciliation processing.",
+    }]
+
+
 def test_provider_creation_uses_tenant_context_and_redacts_configuration(dashboard_app, dashboard_auth_token):
     client, _ = dashboard_app
     response = client.post(
@@ -383,6 +418,96 @@ def test_organization_scoped_role_cannot_read_tenant_wide_mpesa_configuration(
     )
     assert allowed.status_code == 200
     assert allowed.get_json()["isConfigured"] is False
+
+
+def test_mpesa_configuration_resolves_onboarded_organization_for_pre_onboarding_token(dashboard_app):
+    client, app_module = dashboard_app
+    user_id = "onboarding-owner"
+    organization_id = "onboarding-owner-org"
+    seed_account(
+        app_module.SessionLocal,
+        user_id=user_id,
+        tenant_id="tenant-a",
+        roles=["operator"],
+    )
+    with app_module.SessionLocal() as session:
+        account = session.query(app_module.UserAccount).filter_by(
+            id=user_id,
+            tenant_id="tenant-a",
+        ).one()
+        account.attributes = {"organization_id": organization_id}
+        session.add(app_module.Organization(
+            id=organization_id,
+            tenant_id="tenant-a",
+            name="Onboarding Workspace",
+            slug="onboarding-workspace",
+            owner_user_id=user_id,
+            status="draft",
+            settings={},
+        ))
+        session.commit()
+
+    token = AuthRBAC.generate_token(
+        user_id=user_id,
+        username=user_id,
+        tenant_id="tenant-a",
+        roles=["operator"],
+    )
+    headers = {"Authorization": f"Bearer {token}"}
+    for account_type in ("PAYBILL", "BUY_GOODS"):
+        response = client.get(
+            f"/api/v1/mpesa/configuration?accountType={account_type}",
+            headers=headers,
+        )
+        assert response.status_code == 200
+        assert response.get_json()["isConfigured"] is False
+
+    integration_status = client.get(
+        "/api/v1/integrations/mpesa/status",
+        headers=headers,
+    )
+    assert integration_status.status_code == 200
+
+
+def test_mpesa_configuration_does_not_resolve_another_users_organization(dashboard_app):
+    client, app_module = dashboard_app
+    user_id = "unrelated-user"
+    organization_id = "another-users-org"
+    seed_account(
+        app_module.SessionLocal,
+        user_id=user_id,
+        tenant_id="tenant-a",
+        roles=["operator"],
+    )
+    with app_module.SessionLocal() as session:
+        account = session.query(app_module.UserAccount).filter_by(
+            id=user_id,
+            tenant_id="tenant-a",
+        ).one()
+        account.attributes = {"organization_id": organization_id}
+        session.add(app_module.Organization(
+            id=organization_id,
+            tenant_id="tenant-a",
+            name="Another Workspace",
+            slug="another-workspace",
+            owner_user_id="different-owner",
+            status="draft",
+            settings={},
+        ))
+        session.commit()
+
+    token = AuthRBAC.generate_token(
+        user_id=user_id,
+        username=user_id,
+        tenant_id="tenant-a",
+        roles=["operator"],
+    )
+    response = client.get(
+        "/api/v1/mpesa/configuration",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert response.status_code == 403
+    assert response.get_json()["error"] == "tenant_context_required"
 
 
 def test_provider_configuration_rejects_non_finite_unknown_and_oversized_values(dashboard_app, dashboard_auth_token):
@@ -443,6 +568,12 @@ def test_provider_validation_rejects_unknown_types_and_non_string_status(dashboa
         json={"name": "Invalid", "provider_type": "unknown"},
     )
     assert unknown_type.status_code == 400
+    unsupported_connector = client.post(
+        "/providers",
+        headers=headers,
+        json={"name": "Unsupported", "provider_type": "airtel-money"},
+    )
+    assert unsupported_connector.status_code == 400
 
     invalid_status = client.post(
         "/providers",
@@ -467,10 +598,12 @@ def test_mpesa_configuration_cross_tenant_reads_and_updates_return_not_found(
         json={
             "accountType": "PAYBILL",
             "shortcode": "600001",
+            "businessName": "Tenant A Merchants",
             "environment": "sandbox",
             "consumerKey": "tenant-a-key",
             "consumerSecret": "tenant-a-secret",
             "passkey": "tenant-a-passkey",
+            "initiatorName": "tenant-a-initiator",
             "registerCallbacks": True,
         },
     )
@@ -484,11 +617,22 @@ def test_mpesa_configuration_cross_tenant_reads_and_updates_return_not_found(
         tenant_id="tenant-b",
         roles=["admin"],
     )
+    from models import Organization
+
+    with app_module.SessionLocal() as session:
+        session.add(Organization(
+            id="org-b",
+            tenant_id="tenant-b",
+            name="Organization B",
+            slug="organization-b",
+        ))
+        session.commit()
     tenant_b_token = AuthRBAC.generate_token(
         user_id="test-admin-b",
         username="admin-b",
         tenant_id="tenant-b",
         roles=["admin"],
+        organization_id="org-b",
     )
     cross_tenant_get = client.get(
         "/api/v1/mpesa/configuration",
@@ -496,11 +640,17 @@ def test_mpesa_configuration_cross_tenant_reads_and_updates_return_not_found(
     )
     assert cross_tenant_get.status_code == 200
     assert cross_tenant_get.get_json()["isConfigured"] is False
+    cross_tenant_channel_get = client.get(
+        "/api/v1/mpesa/configuration?accountType=PAYBILL",
+        headers={"Authorization": f"Bearer {tenant_b_token}"},
+    )
+    assert cross_tenant_channel_get.status_code == 200
+    assert cross_tenant_channel_get.get_json()["isConfigured"] is False
 
     cross_tenant_test = client.post(
         "/api/v1/mpesa/configuration/test",
         headers={"Authorization": f"Bearer {tenant_b_token}"},
-        json={},
+        json={"environment": "sandbox"},
     )
     assert cross_tenant_test.status_code == 404
     cross_tenant_provider_get = client.get(
@@ -514,6 +664,235 @@ def test_mpesa_configuration_cross_tenant_reads_and_updates_return_not_found(
         json={},
     )
     assert cross_tenant_provider_test.status_code == 404
+
+
+def test_mpesa_channel_routes_persist_paybill_and_till_independently(
+    dashboard_app,
+    dashboard_auth_token,
+    monkeypatch,
+):
+    client, _ = dashboard_app
+    monkeypatch.setenv("MPESA_CREDENTIALS_ENCRYPTION_KEY", "23" * 32)
+    monkeypatch.setenv("MPESA_CREDENTIALS_ENCRYPTION_KEY_VERSION", "1")
+    headers = {"Authorization": f"Bearer {dashboard_auth_token}"}
+    configurations = [
+        {
+            "accountType": "PAYBILL",
+            "shortcode": "600001",
+            "consumerKey": "paybill-consumer-key",
+        },
+        {
+            "accountType": "BUY_GOODS",
+            "tillNumber": "123456",
+            "consumerKey": "till-consumer-key",
+        },
+    ]
+    created = []
+    for channel in configurations:
+        response = client.post(
+            "/api/v1/mpesa/configuration",
+            headers=headers,
+            json={
+                **channel,
+                "businessName": "Channel Merchants",
+                "environment": "sandbox",
+                "consumerSecret": "consumer-secret-value",
+                "passkey": "passkey-value",
+                "initiatorName": "workspace-initiator",
+                "registerCallbacks": True,
+            },
+        )
+        assert response.status_code == 201, response.get_json()
+        assert "consumer-secret-value" not in response.get_data(as_text=True)
+        created.append(response.get_json())
+
+    assert created[0]["id"] != created[1]["id"]
+    for account_type, expected_identifier in (("PAYBILL", "600001"), ("BUY_GOODS", "123456")):
+        response = client.get(
+            f"/api/v1/mpesa/configuration?accountType={account_type}",
+            headers=headers,
+        )
+        assert response.status_code == 200
+        assert response.get_json()["accountType"] == account_type
+        assert response.get_json()["shortcode"] == expected_identifier
+        assert response.get_json()["callbackUrls"]["c2bConfirmation"].startswith("https://")
+
+
+def test_mpesa_configuration_failure_logs_do_not_include_credentials(
+    dashboard_app,
+    dashboard_auth_token,
+    monkeypatch,
+    caplog,
+):
+    client, app_module = dashboard_app
+    secret = "never-log-this-daraja-secret"
+
+    def fail_with_secret(*args, **kwargs):
+        raise RuntimeError(secret)
+
+    monkeypatch.setattr(app_module.mpesa_configuration, "save", fail_with_secret)
+    with caplog.at_level("ERROR"):
+        response = client.post(
+            "/api/v1/mpesa/configuration",
+            headers={"Authorization": f"Bearer {dashboard_auth_token}"},
+            json={
+                "accountType": "PAYBILL",
+                "shortcode": "600001",
+                "businessName": "Workspace Merchants",
+                "environment": "sandbox",
+                "consumerKey": "consumer-key-value",
+                "consumerSecret": secret,
+                "passkey": "passkey-value",
+                "initiatorName": "workspace-initiator",
+                "registerCallbacks": True,
+            },
+        )
+
+    assert response.status_code == 500
+    assert secret not in caplog.text
+
+
+def test_final_save_updates_an_incomplete_autosaved_channel(
+    dashboard_app,
+    dashboard_auth_token,
+    monkeypatch,
+):
+    client, _ = dashboard_app
+    monkeypatch.setenv("MPESA_CREDENTIALS_ENCRYPTION_KEY", "24" * 32)
+    monkeypatch.setenv("MPESA_CREDENTIALS_ENCRYPTION_KEY_VERSION", "1")
+    headers = {"Authorization": f"Bearer {dashboard_auth_token}"}
+    draft = client.put(
+        "/api/v1/mpesa/configuration",
+        headers=headers,
+        json={
+            "accountType": "BUY_GOODS",
+            "tillNumber": "123456",
+            "businessName": "Till Merchants",
+            "environment": "sandbox",
+            "draft": True,
+            "registerCallbacks": True,
+        },
+    )
+    assert draft.status_code == 200
+    assert draft.get_json()["draftSaved"] is True
+    assert draft.get_json()["isConfigured"] is False
+
+    incomplete = client.put(
+        "/api/v1/mpesa/configuration",
+        headers=headers,
+        json={
+            "accountType": "BUY_GOODS",
+            "tillNumber": "123456",
+            "businessName": "Till Merchants",
+            "environment": "sandbox",
+            "initiatorName": "till-initiator",
+            "registerCallbacks": True,
+        },
+    )
+    assert incomplete.status_code == 400
+    assert incomplete.get_json()["message"] == "consumerKey is required."
+
+    completed = client.put(
+        "/api/v1/mpesa/configuration",
+        headers=headers,
+        json={
+            "accountType": "BUY_GOODS",
+            "tillNumber": "123456",
+            "businessName": "Till Merchants",
+            "environment": "sandbox",
+            "consumerKey": "till-consumer-key",
+            "consumerSecret": "till-consumer-secret",
+            "passkey": "till-passkey",
+            "registerCallbacks": True,
+        },
+    )
+    assert completed.status_code == 200, completed.get_json()
+    assert completed.get_json()["isConfigured"] is True
+    assert completed.get_json()["shortcode"] == "123456"
+
+
+def test_mpesa_configuration_final_save_requires_business_name(
+    dashboard_app,
+    dashboard_auth_token,
+):
+    client, _ = dashboard_app
+    response = client.post(
+        "/api/v1/mpesa/configuration",
+        headers={"Authorization": f"Bearer {dashboard_auth_token}"},
+        json={
+            "accountType": "PAYBILL",
+            "shortcode": "600001",
+            "environment": "sandbox",
+            "consumerKey": "consumer-key",
+            "consumerSecret": "consumer-secret",
+            "passkey": "passkey",
+            "registerCallbacks": True,
+        },
+    )
+    assert response.status_code == 400
+    assert response.get_json()["message"] == "businessName is required."
+
+
+@pytest.mark.parametrize("shortcode", ["", "1", "1234", "123456"])
+def test_mpesa_configuration_draft_autosave_accepts_incomplete_identifier(
+    dashboard_app,
+    dashboard_auth_token,
+    shortcode,
+):
+    client, _ = dashboard_app
+    response = client.put(
+        "/api/v1/mpesa/configuration",
+        headers={"Authorization": f"Bearer {dashboard_auth_token}"},
+        json={
+            "accountType": "PAYBILL",
+            "shortcode": shortcode,
+            "businessName": "Tenant Merchants",
+            "environment": "sandbox",
+            "registerCallbacks": True,
+            "draft": True,
+        },
+    )
+
+    assert response.status_code == 200, response.get_json()
+    assert response.get_json()["draftSaved"] is True
+
+
+@pytest.mark.parametrize("shortcode", ["", "1234"])
+def test_mpesa_configuration_final_save_rejects_incomplete_identifier(
+    dashboard_app,
+    dashboard_auth_token,
+    shortcode,
+):
+    client, _ = dashboard_app
+    response = client.post(
+        "/api/v1/mpesa/configuration",
+        headers={"Authorization": f"Bearer {dashboard_auth_token}"},
+        json={
+            "accountType": "PAYBILL",
+            "shortcode": shortcode,
+            "environment": "sandbox",
+            "consumerKey": "consumer-key",
+            "consumerSecret": "consumer-secret",
+            "passkey": "passkey",
+            "initiatorName": "tenant-initiator",
+            "registerCallbacks": True,
+        },
+    )
+
+    assert response.status_code == 400
+    assert response.get_json()["message"] == "The account identifier must contain 5 to 7 digits."
+
+
+def test_mpesa_connection_test_requires_an_explicit_environment(dashboard_app, dashboard_auth_token):
+    client, _ = dashboard_app
+    response = client.post(
+        "/api/v1/mpesa/configuration/test",
+        headers={"Authorization": f"Bearer {dashboard_auth_token}"},
+        json={},
+    )
+
+    assert response.status_code == 400
+    assert response.get_json()["error"] == "invalid_request"
 
 
 def test_provider_credentials_are_encrypted_at_rest_and_decrypted_for_outbound_use(dashboard_app, dashboard_auth_token):
@@ -562,41 +941,35 @@ def test_mpesa_paybill_and_till_configuration_encrypts_credentials(
     shortcode_type,
     shortcode,
 ):
-    from provider_management_service import ProviderManagementService
-
     client, app_module = dashboard_app
-    monkeypatch.setenv("PROVIDER_ENCRYPTION_KEY", "test-provider-aes-gcm-key")
-    app_module.provider_management = ProviderManagementService(app_module.SessionLocal)
+    monkeypatch.setenv("MPESA_CREDENTIALS_ENCRYPTION_KEY", "ab" * 32)
+    monkeypatch.setenv("MPESA_CREDENTIALS_ENCRYPTION_KEY_VERSION", "1")
+    account_type = "PAYBILL" if shortcode_type == "paybill" else "BUY_GOODS"
 
     response = client.post(
-        "/providers",
+        "/api/v1/mpesa/configuration",
         headers={"Authorization": f"Bearer {dashboard_auth_token}"},
         json={
-            "name": "M-Pesa",
-            "provider_type": "mpesa",
-            "status": "inactive",
-            "credentials": {
-                "consumer_key": "consumer-key-plain",
-                "consumer_secret": "consumer-secret-plain",
-                "passkey": "passkey-plain",
-                "callback_secret": "callback-secret-plain",
-            },
-            "api_configuration": {
-                "base_url": "https://sandbox.safaricom.co.ke",
-                "register_callbacks": True,
-            },
-            "account_configuration": {
-                "shortcode": shortcode,
-                "shortcode_type": shortcode_type,
-                "business_identifier_name": "Test Business",
-            },
+            "accountType": account_type,
+            **(
+                {"shortcode": shortcode}
+                if account_type == "PAYBILL"
+                else {"tillNumber": shortcode}
+            ),
+            "businessName": "Test Business",
+            "environment": "sandbox",
+            "consumerKey": "consumer-key-plain",
+            "consumerSecret": "consumer-secret-plain",
+            "passkey": "passkey-plain",
+            "initiatorName": "test-initiator",
+            "registerCallbacks": True,
         },
     )
     assert response.status_code == 201, response.get_json()
     public = response.get_json()
-    assert public["provider_type"] == "mpesa"
-    assert public["credentials"]["isConfigured"] is True
-    assert public["credentials"]["consumerKeyLast4"] == "plain"
+    assert public["isConfigured"] is True
+    assert public["credentialsConfigured"]["consumerKey"] is True
+    assert public["consumerKeyLast4"] == "lain"
     assert "consumer-key-plain" not in str(public)
     assert "consumer-secret-plain" not in str(public)
     assert "passkey-plain" not in str(public)
@@ -604,12 +977,16 @@ def test_mpesa_paybill_and_till_configuration_encrypts_credentials(
     from models import PaymentProvider
     session = app_module.SessionLocal(read_only=False)
     try:
-        stored = session.query(PaymentProvider).filter_by(id=public["id"], tenant_id="tenant-a").one()
+        stored = session.query(PaymentProvider).filter_by(
+            id=public["id"],
+            tenant_id="tenant-a",
+            organization_id="org-a",
+        ).one()
         serialized = str(stored.credentials)
         assert "consumer-key-plain" not in serialized
         assert "consumer-secret-plain" not in serialized
         assert "passkey-plain" not in serialized
-        assert stored.credentials["consumer_key"].startswith("enc:v2:")
+        assert stored.credentials["consumer_key"]["algorithm"] == "AES-256-GCM"
     finally:
         session.close()
 
@@ -676,54 +1053,54 @@ def test_mpesa_connection_test_marks_provider_connected_without_returning_secret
     monkeypatch,
 ):
     client, app_module = dashboard_app
+    monkeypatch.setenv("MPESA_CREDENTIALS_ENCRYPTION_KEY", "cd" * 32)
+    monkeypatch.setenv("MPESA_CREDENTIALS_ENCRYPTION_KEY_VERSION", "1")
     created = client.post(
-        "/providers",
+        "/api/v1/mpesa/configuration",
         headers={"Authorization": f"Bearer {dashboard_auth_token}"},
         json={
-            "name": "M-Pesa",
-            "provider_type": "mpesa",
-            "credentials": {
-                "consumer_key": "test-consumer-key",
-                "consumer_secret": "test-consumer-secret",
-                "passkey": "test-passkey",
-            },
-            "api_configuration": {
-                "base_url": "https://sandbox.safaricom.co.ke",
-                "register_callbacks": True,
-            },
-            "account_configuration": {
-                "shortcode": "600000",
-                "shortcode_type": "paybill",
-            },
+            "accountType": "PAYBILL",
+            "shortcode": "600000",
+            "businessName": "Test Business",
+            "environment": "sandbox",
+            "consumerKey": "test-consumer-key",
+            "consumerSecret": "test-consumer-secret",
+            "passkey": "test-passkey",
+            "initiatorName": "test-initiator",
+            "registerCallbacks": True,
         },
     )
     assert created.status_code == 201
     provider_id = created.get_json()["id"]
 
-    class AcceptedDarajaAuth:
-        def __init__(self, *args, **kwargs):
-            pass
+    def accepted_daraja_request(request, _timeout):
+        if "oauth/v1/generate" in request.full_url:
+            return b'{"access_token":"provider-access-token"}'
+        return b'{"ResponseCode":"0","ResponseDescription":"Success"}'
 
-        def get_access_token(self):
-            return "provider-access-token"
-
-    monkeypatch.setattr(
-        app_module,
-        "DarajaAuthClient",
-        AcceptedDarajaAuth,
-    )
+    monkeypatch.setattr(app_module.mpesa_configuration, "request_url", accepted_daraja_request)
     response = client.post(
-        f"/providers/{provider_id}/test-connection",
+        "/api/v1/mpesa/configuration/test",
         headers={"Authorization": f"Bearer {dashboard_auth_token}"},
-        json={},
+        json={"environment": "sandbox", "accountType": "PAYBILL"},
     )
     assert response.status_code == 200
     public = response.get_json()
-    assert public["connection_status"] == "connected"
+    assert public["status"] == "pending_callback"
     assert "test-consumer-key" not in str(public)
     assert "test-consumer-secret" not in str(public)
     assert "test-passkey" not in str(public)
     assert "provider-access-token" not in str(public)
+    from models import PaymentProvider
+
+    with app_module.SessionLocal(read_only=False) as session:
+        provider = session.query(PaymentProvider).filter_by(
+            id=provider_id,
+            tenant_id="tenant-a",
+            organization_id="org-a",
+        ).one()
+        assert provider.status == "active"
+        assert provider.connection_status == "connected"
 
 
 def test_provider_configuration_supports_key_rotation(dashboard_app, monkeypatch):
@@ -743,6 +1120,49 @@ def test_provider_configuration_supports_key_rotation(dashboard_app, monkeypatch
     monkeypatch.delenv("PROVIDER_ENCRYPTION_KEY_PREVIOUS")
     current_service = ProviderManagementService(app_module.SessionLocal)
     assert current_service.get_decrypted_configuration("tenant-a", provider["id"])["credentials"] == {"api_key": "secret-value"}
+
+
+def test_mpesa_source_alert_is_owner_scoped_and_throttled(dashboard_app, monkeypatch):
+    _, app_module = dashboard_app
+    sent = []
+    monkeypatch.setattr(
+        app_module,
+        "send_mpesa_source_alert_email",
+        lambda **payload: sent.append(payload)
+        or type("Result", (), {"ok": True, "error_code": None})(),
+    )
+    with app_module.SessionLocal() as session:
+        owner = session.query(app_module.UserAccount).filter_by(
+            id="test-admin",
+            tenant_id="tenant-a",
+        ).one()
+        owner.email = "OWNER@EXAMPLE.COM"
+        owner.attributes = {"email_verified": True}
+        organization = session.query(app_module.Organization).filter_by(
+            id="org-a",
+            tenant_id="tenant-a",
+        ).one()
+        organization.name = "Tenant A"
+        organization.owner_user_id = "test-admin"
+        session.add(app_module.PaymentProvider(
+            id="mpesa-source-a",
+            tenant_id="tenant-a",
+            organization_id="org-a",
+            name="Daraja source",
+            provider_type="mpesa",
+            status="active",
+            account_configuration={"account_type": "BUY_GOODS"},
+        ))
+        session.commit()
+
+    app_module._send_mpesa_source_alert_if_due("tenant-a", "mpesa-source-a", "credentials")
+    app_module._send_mpesa_source_alert_if_due("tenant-a", "mpesa-source-a", "credentials")
+    app_module._send_mpesa_source_alert_if_due("tenant-b", "mpesa-source-a", "credentials")
+
+    assert len(sent) == 1
+    assert sent[0]["to"] == "owner@example.com"
+    assert sent[0]["tenant_id"] == "tenant-a"
+    assert sent[0]["source_type"] == "Buy Goods Till"
 
 
 def test_replica_health_circuit_recovers_after_probe():

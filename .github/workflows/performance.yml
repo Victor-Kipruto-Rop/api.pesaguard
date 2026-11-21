@@ -1,0 +1,120 @@
+name: PesaGuard staging performance test
+
+on:
+  workflow_dispatch:
+    inputs:
+      scenario:
+        description: Guarded HTTP scenario
+        type: choice
+        options: [health, api-smoke, stress, spike, endurance]
+        default: health
+        required: true
+      rps:
+        description: Requested RPS (maximum 500)
+        type: number
+        default: 10
+        required: true
+      duration:
+        description: Duration for health/API/endurance scenarios
+        type: choice
+        options: [30s, 1m, 5m, 30m, 1h, 6h]
+        default: 30s
+        required: true
+      api_path:
+        description: Actual GET route for api-smoke (no query or fragment)
+        type: string
+        default: /livez
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  k6:
+    runs-on: ubuntu-latest
+    environment: staging
+    timeout-minutes: 370
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate staging target and requested load
+        env:
+          BASE_URL: ${{ secrets.PESAGUARD_STAGING_BASE_URL }}
+          REQUESTED_RPS: ${{ inputs.rps }}
+          SCENARIO: ${{ inputs.scenario }}
+          API_PATH: ${{ inputs.api_path }}
+        run: |
+          test -n "$BASE_URL" || { echo "PESAGUARD_STAGING_BASE_URL must be configured in the protected staging environment"; exit 1; }
+          python - "$BASE_URL" "$REQUESTED_RPS" "$SCENARIO" "$API_PATH" <<'PY'
+          import sys
+          from urllib.parse import urlparse
+
+          parsed = urlparse(sys.argv[1])
+          rate = int(float(sys.argv[2]))
+          scenario = sys.argv[3]
+          path = sys.argv[4]
+          if parsed.scheme != "https" or not parsed.hostname:
+              raise SystemExit("Staging target must use HTTPS")
+          if parsed.hostname == "pesaguard.co.ke" or parsed.hostname.endswith(".pesaguard.co.ke"):
+              raise SystemExit("Production PesaGuard domains are blocked")
+          if not 1 <= rate <= 500:
+              raise SystemExit("Requested RPS must be between 1 and 500")
+          if scenario == "api-smoke" and (not path.startswith("/") or "?" in path or "#" in path):
+              raise SystemExit("API path must be a relative path without query or fragment")
+          PY
+
+      - name: Run guarded k6 scenario
+        env:
+          BASE_URL: ${{ secrets.PESAGUARD_STAGING_BASE_URL }}
+          PERF_SCENARIO: ${{ inputs.scenario }}
+          PERF_RPS: ${{ inputs.rps }}
+          PERF_DURATION: ${{ inputs.duration }}
+          PERF_PATH: ${{ inputs.api_path }}
+          PERF_HEADERS: ${{ secrets.PESAGUARD_PERF_HEADERS_JSON }}
+          PESAGUARD_RELEASE: ${{ github.sha }}
+        run: |
+          mkdir -p performance/reports
+          case "$PERF_SCENARIO" in
+            health) SCRIPT=performance/k6/health.js ;;
+            api-smoke) SCRIPT=performance/k6/api-smoke.js ;;
+            stress) SCRIPT=performance/k6/stress.js ;;
+            spike) SCRIPT=performance/k6/spike.js ;;
+            endurance) SCRIPT=performance/k6/endurance.js ;;
+            *) echo "Unsupported performance scenario"; exit 1 ;;
+          esac
+          STAGES=$(python - "$PERF_RPS" <<'PY'
+          import sys
+          target = int(float(sys.argv[1]))
+          levels = [rate for rate in (10, 25, 50, 100, 250, 500) if rate < target]
+          levels.append(target)
+          print(",".join(str(rate) for rate in sorted(set(levels))))
+          PY
+          )
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE:/src" -w /src \
+            -e BASE_URL \
+            -e PESAGUARD_PERF_ENV=staging \
+            -e PESAGUARD_STAGING_APPROVED=true \
+            -e PESAGUARD_PERF_MAX_RPS=500 \
+            -e PESAGUARD_PERF_MAX_VUS=50 \
+            -e PESAGUARD_PERF_RPS="$PERF_RPS" \
+            -e PESAGUARD_PERF_DURATION="$PERF_DURATION" \
+            -e PESAGUARD_PERF_STAGES="$STAGES" \
+            -e PESAGUARD_PERF_SPIKE_RPS="$PERF_RPS" \
+            -e PESAGUARD_PERF_PATH="$PERF_PATH" \
+            -e PESAGUARD_PERF_PATHS="$PERF_PATH" \
+            -e PESAGUARD_PERF_HEADERS_JSON="$PERF_HEADERS" \
+            -e PESAGUARD_PERF_SCENARIO="$PERF_SCENARIO" \
+            -e PESAGUARD_RELEASE \
+            -e PESAGUARD_PERF_REPORT=performance/reports/staging \
+            grafana/k6:0.54.0 run "$SCRIPT"
+
+      - name: Archive staging performance report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: staging-performance-${{ github.run_id }}
+          path: performance/reports/
+          if-no-files-found: warn

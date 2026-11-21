@@ -32,7 +32,7 @@ class InstantProvider:
     """Synchronous provider that succeeds immediately (no network)."""
 
     name = "instant"
-    supported_channels = frozenset({CommunicationChannel.SMS})
+    supported_channels = frozenset({CommunicationChannel.EMAIL})
 
     def __init__(self):
         self.sent = 0
@@ -59,10 +59,10 @@ def _enqueue_batch(db, provider, count, *, prefix="load"):
     for i in range(count):
         service.enqueue(NotificationRequest(
             tenant_id="tenant-a",
-            recipient=f"+2547000{i % 1000:05d}",
+            recipient=f"user{i % 1000}@example.com",
             message="Load test notification",
             idempotency_key=f"{prefix}-{i}",
-            channel=CommunicationChannel.SMS,
+            channel=CommunicationChannel.EMAIL,
             priority=CommunicationPriority.NORMAL,
         ))
     db.commit()
@@ -137,10 +137,10 @@ def test_priority_ordering_critical_first():
         priority = CommunicationPriority.CRITICAL if i % 2 == 0 else CommunicationPriority.LOW
         service.enqueue(NotificationRequest(
             tenant_id="tenant-a",
-            recipient=f"+2547000000{i:02d}",
+            recipient=f"priority{i}@example.com",
             message="priority test",
             idempotency_key=f"priority-{i}",
-            channel=CommunicationChannel.SMS,
+            channel=CommunicationChannel.EMAIL,
             priority=priority,
         ))
     db.commit()

@@ -1,6 +1,5 @@
-from operations import run_auth_load_test
-from operations import run_device_migration_benchmark
 import pytest
+from operations import run_auth_load_test, run_device_migration_benchmark
 
 
 def test_latency_histogram_uses_fixed_memory_and_reports_upper_bounds():
@@ -40,6 +39,16 @@ def test_auth_load_runner_accounts_for_login_and_device_requests(monkeypatch):
     assert result["login_statuses"] == {"200": 10}
     assert result["device_list_statuses"] == {"200": 10}
     assert result["device_list_latency"]["count"] == 10
+
+
+def test_auth_load_target_requires_a_safe_nonproduction_origin():
+    assert run_auth_load_test.validate_base_url("http://127.0.0.1:5000") == "http://127.0.0.1:5000"
+    with pytest.raises(ValueError, match="production"):
+        run_auth_load_test.validate_base_url("https://api.pesaguard.co.ke")
+    with pytest.raises(ValueError, match="query"):
+        run_auth_load_test.validate_base_url("https://staging.example.test?token=secret")
+    with pytest.raises(ValueError, match="staging"):
+        run_auth_load_test.validate_base_url("https://staging.example.test")
 
 
 def test_device_migration_benchmark_requires_postgresql():

@@ -45,6 +45,7 @@ webauthn==2.7.0
 qrcode[pil]==8.2
 python-dateutil==2.9.0.post0
 tzdata==2025.2
+boto3==1.42.26
 
 # Telemetry & Observability
 prometheus-client==0.21.1

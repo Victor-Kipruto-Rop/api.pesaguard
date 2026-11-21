@@ -38,6 +38,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -56,7 +58,47 @@ jobs:
           pip install -r pesaguard_backend_pipeline/requirements-dev.txt
 
       - name: Compile Python modules
-        run: python -m compileall -q pesaguard_backend_pipeline
+        run: python -m compileall -q pesaguard_backend_pipeline performance/benchmarks
+
+      - name: Measure base-commit reconciliation performance
+        id: baseline
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ -n "$BASE_SHA" ] && git cat-file -e "$BASE_SHA:performance/benchmarks/reconciliation.py" 2>/dev/null; then
+            mkdir -p /tmp/pesaguard-performance-baseline
+            git archive "$BASE_SHA" | tar -x -C /tmp/pesaguard-performance-baseline
+            python /tmp/pesaguard-performance-baseline/performance/benchmarks/reconciliation.py \
+              --count 500 --tenants 10 \
+              --json-path /tmp/pesaguard-performance-baseline.json
+          else
+            echo "No previous benchmark implementation in the base revision; regression comparison is unavailable."
+          fi
+
+      - name: Run bounded synthetic reconciliation performance smoke
+        env:
+          BASELINE_REPORT: /tmp/pesaguard-performance-baseline.json
+        run: |
+          if [ -f "$BASELINE_REPORT" ]; then
+            python performance/benchmarks/reconciliation.py \
+              --count 500 --tenants 10 \
+              --baseline-json "$BASELINE_REPORT" \
+              --max-regression-percent 30 \
+              --json-path /tmp/pesaguard-reconciliation-performance.json
+          else
+            python performance/benchmarks/reconciliation.py \
+              --count 500 --tenants 10 \
+              --json-path /tmp/pesaguard-reconciliation-performance.json
+          fi
+
+      - name: Archive synthetic performance report
+        uses: actions/upload-artifact@v4
+        with:
+          name: reconciliation-performance-smoke
+          path: |
+            /tmp/pesaguard-reconciliation-performance.json
+            /tmp/pesaguard-reconciliation-performance.html
+          if-no-files-found: error
 
       - name: Check fatal lint errors and undefined names
         run: ruff check --select E9,F821 .

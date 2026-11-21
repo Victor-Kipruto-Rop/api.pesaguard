@@ -62,14 +62,23 @@ from models import (
     ImportJob,
     LineageRecord,
     MerchantMetric,
+    MpesaIntegration,
+    MpesaServiceConfiguration,
+    Organization,
+    PaymentProvider,
     Transaction,
     UserAccount,
 )
+from pesaguard_backend_pipeline.communications.mailer import send_mpesa_source_alert_email
 from observability import build_traceparent, new_span_id, new_trace_id
 from otel_tracing import extract_trace_context
 from prometheus_auth import prometheus_token_matches
 from provider_management_service import ProviderManagementService
 from mpesa_configuration import MpesaConfigurationError, MpesaConfigurationService
+from mpesa_integration_service import MpesaIntegrationService, SERVICE_CODES
+from mpesa_operation_service import MpesaOperationService
+from mpesa_operation_webhooks import create_mpesa_operation_webhook_blueprint
+from mpesa_stk_service import MpesaStkService
 from shared.daraja.auth_client import DarajaAuthClient
 from public_contact import create_public_contact_blueprint
 from public_contact_admin import create_public_contact_admin_blueprint
@@ -145,11 +154,9 @@ runtime_config = RuntimeConfig.from_env()
 PUBLIC_API_URL = runtime_config.public_api_url
 DEFAULT_CORS_ALLOWED_ORIGINS = ",".join((
     PUBLIC_API_URL,
-    "https://pesaguard.co.ke",
     "https://www.pesaguard.co.ke",
     "https://app.pesaguard.co.ke",
     "https://docs.pesaguard.co.ke",
-    "https://developers.pesaguard.co.ke",
     "https://status.pesaguard.co.ke",
 ))
 LOCAL_STATUS_ORIGINS = {
@@ -187,7 +194,7 @@ def _cors_allowed_origins() -> set[str]:
 def _cors_origin_allowed(origin: str | None, path: str) -> bool:
     if origin in _cors_allowed_origins():
         return True
-    if origin in {"https://pesaguard.co.ke", "https://www.pesaguard.co.ke"} and path in {
+    if origin in {"https://www.pesaguard.co.ke", "https://www.pesaguard.co.ke"} and path in {
         "/contact",
         "/public/contact",
         "/sales/enquiries",
@@ -580,8 +587,130 @@ SessionLocal = _SessionLocalCompat()
 configure_revocation_store(primary_engine, sessionmaker(bind=primary_engine, expire_on_commit=False))
 provider_management = ProviderManagementService(SessionLocal)
 mpesa_configuration = MpesaConfigurationService(SessionLocal)
+mpesa_integrations = MpesaIntegrationService(SessionLocal, mpesa_configuration)
 transaction_event_store = EventStore(database_url=DATABASE_URL)
 batch_import_service = BatchImportService(IngestionService(transaction_event_store))
+mpesa_stk_service = MpesaStkService(
+    SessionLocal,
+    mpesa_configuration,
+    mpesa_integrations,
+    IngestionService(transaction_event_store),
+)
+mpesa_operation_service = MpesaOperationService(
+    SessionLocal,
+    mpesa_configuration,
+    IngestionService(transaction_event_store),
+)
+
+
+def _send_mpesa_source_alert_if_due(tenant_id: str, provider_id: str, issue: str) -> None:
+    now = datetime.now(UTC)
+    claim_id = uuid.uuid4().hex
+    recipient = ""
+    workspace_name = ""
+    source_type = "Paybill"
+    try:
+        with SessionLocal() as session:
+            provider = (
+                session.query(PaymentProvider)
+                .filter_by(id=provider_id, tenant_id=tenant_id, provider_type="mpesa")
+                .with_for_update()
+                .first()
+            )
+            if provider is None:
+                return
+            organization = session.query(Organization).filter_by(tenant_id=tenant_id).first()
+            if organization is None or not organization.owner_user_id:
+                return
+            owner = session.query(UserAccount).filter_by(
+                id=organization.owner_user_id,
+                tenant_id=tenant_id,
+            ).first()
+            attributes = dict(owner.attributes or {}) if owner else {}
+            recipient = str(owner.email or "").strip().lower() if owner else ""
+            if not recipient or not attributes.get("email_verified", False):
+                return
+            account_configuration = dict(provider.account_configuration or {})
+            account_type = str(
+                account_configuration.get("account_type")
+                or account_configuration.get("shortcode_type")
+                or ""
+            ).upper()
+            source_type = "Buy Goods Till" if account_type in {"BUY_GOODS", "TILL", "BUY_GOODS_TILL"} else "Paybill"
+            metadata = dict(provider.provider_metadata or {})
+            alert_state = metadata.get("mpesa_source_email_alert")
+            if not isinstance(alert_state, dict):
+                alert_state = {}
+            last_attempt_at = alert_state.get("last_attempt_at")
+            if isinstance(last_attempt_at, str):
+                try:
+                    last_attempt = datetime.fromisoformat(last_attempt_at)
+                    if last_attempt.tzinfo is None:
+                        last_attempt = last_attempt.replace(tzinfo=UTC)
+                    if now - last_attempt < timedelta(hours=6):
+                        return
+                except ValueError:
+                    pass
+            alert_state.update({
+                "status": "sending",
+                "claim_id": claim_id,
+                "issue": issue,
+                "last_attempt_at": now.isoformat(),
+            })
+            metadata["mpesa_source_email_alert"] = alert_state
+            provider.provider_metadata = metadata
+            workspace_name = organization.name
+            session.commit()
+    except SQLAlchemyError as exc:
+        logger.error(
+            "M-Pesa source alert claim failed (provider_id=%s, error_type=%s).",
+            provider_id,
+            type(exc).__name__,
+        )
+        return
+
+    result = send_mpesa_source_alert_email(
+        to=recipient,
+        tenant_id=tenant_id,
+        event_id=claim_id,
+        workspace_name=workspace_name,
+        source_type=source_type,
+        issue=issue,
+        dashboard_url=os.getenv("PESAGUARD_APP_URL", "https://app.pesaguard.co.ke").rstrip("/") + "/workspace",
+    )
+    try:
+        with SessionLocal() as session:
+            provider = (
+                session.query(PaymentProvider)
+                .filter_by(id=provider_id, tenant_id=tenant_id, provider_type="mpesa")
+                .with_for_update()
+                .first()
+            )
+            if provider is None:
+                return
+            metadata = dict(provider.provider_metadata or {})
+            alert_state = metadata.get("mpesa_source_email_alert")
+            if isinstance(alert_state, dict) and alert_state.get("claim_id") == claim_id:
+                alert_state.update({
+                    "status": "accepted" if result.ok else "failed",
+                    "updated_at": datetime.now(UTC).isoformat(),
+                    "error_code": None if result.ok else (result.error_code or "EMAIL_DELIVERY_FAILED"),
+                })
+                metadata["mpesa_source_email_alert"] = alert_state
+                provider.provider_metadata = metadata
+                session.commit()
+    except SQLAlchemyError as exc:
+        logger.error(
+            "M-Pesa source alert state update failed (provider_id=%s, error_type=%s).",
+            provider_id,
+            type(exc).__name__,
+        )
+    if not result.ok:
+        logger.warning(
+            "M-Pesa source alert email was not accepted (provider_id=%s, error_code=%s).",
+            provider_id,
+            result.error_code or "EMAIL_DELIVERY_FAILED",
+        )
 data_catalog = load_catalog()
 from pesaguard_backend_pipeline.communications.operations_routes import (
     create_operations_blueprint,
@@ -590,9 +719,6 @@ from pesaguard_backend_pipeline.communications.product_routes import (
     create_product_blueprint,
 )
 from pesaguard_backend_pipeline.communications.routes import create_webhook_blueprint
-from pesaguard_backend_pipeline.communications.textbee_routes import (
-    create_textbee_blueprint,
-)
 
 app.register_blueprint(
     create_webhook_blueprint(
@@ -600,6 +726,9 @@ app.register_blueprint(
         require_auth_fn=require_auth,
         current_user_fn=get_current_user,
     )
+)
+app.register_blueprint(
+    create_mpesa_operation_webhook_blueprint(mpesa_operation_service)
 )
 app.register_blueprint(
     create_product_blueprint(
@@ -610,13 +739,6 @@ app.register_blueprint(
 )
 app.register_blueprint(
     create_operations_blueprint(
-        SessionLocal,
-        require_auth_fn=require_auth,
-        current_user_fn=get_current_user,
-    )
-)
-app.register_blueprint(
-    create_textbee_blueprint(
         SessionLocal,
         require_auth_fn=require_auth,
         current_user_fn=get_current_user,
@@ -696,6 +818,55 @@ def _current_tenant_id() -> str | None:
     return runtime_config.tenant_id
 
 
+def _current_organization_id() -> str | None:
+    """Resolve the organization exclusively from the verified principal."""
+    user = get_current_user()
+    if user is None:
+        return None
+    organization_id = getattr(user, "organization_id", None)
+    return organization_id.strip() if isinstance(organization_id, str) and organization_id.strip() else None
+
+
+def _current_mpesa_scope() -> tuple[str, str] | None:
+    tenant_id = _current_tenant_id()
+    user = get_current_user()
+    if not tenant_id or user is None:
+        return None
+
+    user_id = getattr(user, "user_id", None)
+    if not isinstance(user_id, str) or not user_id.strip():
+        return None
+
+    organization_id = _current_organization_id()
+    with SessionLocal() as session:
+        if organization_id:
+            organization = session.query(Organization.id).filter_by(
+                id=organization_id,
+                tenant_id=tenant_id,
+            ).first()
+        else:
+            account = session.query(UserAccount).filter_by(
+                id=user_id,
+                tenant_id=tenant_id,
+            ).first()
+            attributes = account.attributes if account is not None else None
+            candidate_id = (
+                str(attributes.get("organization_id") or "").strip()
+                if isinstance(attributes, dict) else ""
+            )
+            if not candidate_id:
+                return None
+            organization = session.query(Organization.id).filter_by(
+                id=candidate_id,
+                tenant_id=tenant_id,
+                owner_user_id=user_id,
+            ).first()
+
+    if organization is None:
+        return None
+    return tenant_id, organization[0]
+
+
 def _json_object():
     """Return a strict JSON object or a client-error response tuple."""
     if not request.is_json:
@@ -755,6 +926,27 @@ def _validate_filter(name: str, value: str, allowed: set[str]):
 _LOCALE_PATTERN = re.compile(r"^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$")
 _PROVIDER_ID_PATTERN = re.compile(r"^provider_[0-9a-f]{12}$")
 _PROVIDER_TYPES = {"payment", "mpesa"}
+_SUPPORTED_FINANCIAL_SOURCES = (
+    {
+        "id": "mpesa",
+        "name": "M-Pesa",
+        "category": "Mobile money",
+        "description": "Connect a Safaricom M-Pesa Paybill or Till to receive transaction events.",
+        "ingestion_methods": ["provider_events"],
+    },
+)
+_SUPPORTED_FINANCIAL_SERVICES = (
+    {
+        "id": "mpesa_reconciliation",
+        "name": "M-Pesa transaction reconciliation",
+        "category": "Reconciliation",
+        "description": "Record your workspace's need to reconcile M-Pesa transactions.",
+        "availability_status": "limited",
+        "capabilities": ["transaction_matching"],
+        "required_source_ids": ["mpesa"],
+        "limitations": "This step records a setup preference; it does not start reconciliation processing.",
+    },
+)
 _PROVIDER_STATUSES = {"active", "inactive", "disabled", "maintenance"}
 _CONNECTION_STATUSES = {"unknown", "connected", "disconnected", "error"}
 _HEALTH_STATUSES = {"unknown", "healthy", "degraded", "unhealthy"}
@@ -1072,7 +1264,16 @@ def list_providers():
     tenant_id = _current_tenant_id()
     if not tenant_id:
         return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
-    return jsonify({"providers": [_public_provider(provider) for provider in provider_management.list(tenant_id)]}), 200
+    return jsonify({
+        "providers": [
+            _public_provider(provider)
+            for provider in provider_management.list(
+                tenant_id, organization_id=_current_organization_id()
+            )
+        ],
+        "supported_sources": [dict(source) for source in _SUPPORTED_FINANCIAL_SOURCES],
+        "services": [dict(service) for service in _SUPPORTED_FINANCIAL_SERVICES],
+    }), 200
 
 
 @app.route("/providers", methods=["POST"])
@@ -1107,6 +1308,7 @@ def providers():
             capabilities=payload.get("capabilities"),
             webhook_configuration=payload.get("webhook_configuration"),
             status=payload.get("status"),
+            organization_id=_current_organization_id(),
         )
     except ValueError as error:
         logger.info("Provider registration rejected: %s", error)
@@ -1126,7 +1328,9 @@ def get_provider(provider_id: str):
     tenant_id = _current_tenant_id()
     if not tenant_id:
         return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
-    provider = provider_management.get(tenant_id, provider_id)
+    provider = provider_management.get(
+        tenant_id, provider_id, organization_id=_current_organization_id()
+    )
     if provider is None:
         return jsonify({"error": "not_found", "message": "Provider not found."}), 404
     return jsonify(_public_provider(provider)), 200
@@ -1134,9 +1338,9 @@ def get_provider(provider_id: str):
 
 def _validate_mpesa_configuration_payload(payload: dict[str, Any], *, partial: bool):
     allowed = {
-        "accountType", "shortcode", "tillNumber", "environment",
-        "consumerKey", "consumerSecret", "passkey", "callbackSecret",
-        "registerCallbacks", "draft",
+        "accountType", "shortcode", "tillNumber", "businessName", "environment",
+        "consumerKey", "consumerSecret", "passkey", "callbackSecret", "securityCredential",
+        "initiatorName", "callbackUrl", "autoReconciliation", "registerCallbacks", "draft",
     }
     unknown = set(payload) - allowed
     if unknown:
@@ -1161,19 +1365,39 @@ def _validate_mpesa_configuration_payload(payload: dict[str, Any], *, partial: b
             return None, (jsonify({"error": "invalid_request", "message": f"{field} is required."}), 400)
     shortcode_field = "shortcode" if payload.get("accountType") == "PAYBILL" else "tillNumber"
     identifier = payload.get(shortcode_field)
-    if not partial:
-        if not isinstance(payload.get(shortcode_field), str):
-            return None, (jsonify({"error": "invalid_request", "message": f"{shortcode_field} is required."}), 400)
+    if not partial and not isinstance(payload.get(shortcode_field), str):
+        return None, (jsonify({"error": "invalid_request", "message": f"{shortcode_field} is required."}), 400)
     if identifier is not None:
         normalized = str(identifier).strip()
-        if not re.fullmatch(r"[0-9]{5,7}", normalized):
+        complete_identifier = re.fullmatch(r"[0-9]{5,7}", normalized)
+        draft_identifier = (
+            partial
+            and payload.get("draft") is True
+            and re.fullmatch(r"[0-9]{0,7}", normalized)
+        )
+        if not complete_identifier and not draft_identifier:
             return None, (jsonify({"error": "invalid_request", "message": "The account identifier must contain 5 to 7 digits."}), 400)
         payload[shortcode_field] = normalized
-    for field in ("consumerKey", "consumerSecret", "passkey", "callbackSecret"):
+    for field in ("consumerKey", "consumerSecret", "passkey", "callbackSecret", "securityCredential"):
         if field in payload:
             if not isinstance(payload[field], str) or len(payload[field]) > 4096:
                 return None, (jsonify({"error": "invalid_request", "message": f"{field} is invalid."}), 400)
             payload[field] = payload[field].strip()
+    if "initiatorName" in payload:
+        if not isinstance(payload["initiatorName"], str) or len(payload["initiatorName"]) > 128:
+            return None, (jsonify({"error": "invalid_request", "message": "initiatorName is invalid."}), 400)
+        payload["initiatorName"] = payload["initiatorName"].strip()
+    if "businessName" in payload:
+        if not isinstance(payload["businessName"], str) or len(payload["businessName"].strip()) > 128:
+            return None, (jsonify({"error": "invalid_request", "message": "businessName is invalid."}), 400)
+        payload["businessName"] = payload["businessName"].strip()
+    if "callbackUrl" in payload:
+        callback_url = payload["callbackUrl"].strip() if isinstance(payload["callbackUrl"], str) else ""
+        if callback_url and not callback_url.startswith("https://"):
+            return None, (jsonify({"error": "invalid_request", "message": "callbackUrl must use HTTPS."}), 400)
+        payload["callbackUrl"] = callback_url
+    if "autoReconciliation" in payload and not isinstance(payload["autoReconciliation"], bool):
+        return None, (jsonify({"error": "invalid_request", "message": "autoReconciliation must be a boolean."}), 400)
     normalized = {
         "account_type": payload.get("accountType"),
         "shortcode": payload.get("shortcode") if payload.get("accountType") == "PAYBILL" else payload.get("tillNumber"),
@@ -1182,11 +1406,19 @@ def _validate_mpesa_configuration_payload(payload: dict[str, Any], *, partial: b
         "consumer_secret": payload.get("consumerSecret"),
         "passkey": payload.get("passkey"),
         "callback_secret": payload.get("callbackSecret"),
+        "security_credential": payload.get("securityCredential"),
+        "callback_url": payload.get("callbackUrl"),
+        "initiator_name": payload.get("initiatorName"),
+        "business_identifier_name": payload.get("businessName"),
+        "auto_reconciliation": payload.get("autoReconciliation"),
         "register_callbacks": payload.get("registerCallbacks", True),
         "draft": payload.get("draft", False),
     }
     if not partial:
-        for field in ("consumerKey", "consumerSecret", "passkey"):
+        business_name = payload.get("businessName")
+        if not isinstance(business_name, str) or not business_name.strip():
+            return None, (jsonify({"error": "invalid_request", "message": "businessName is required."}), 400)
+        for field in ("consumerKey", "consumerSecret"):
             if not isinstance(payload.get(field), str) or not payload[field]:
                 return None, (jsonify({"error": "invalid_request", "message": f"{field} is required."}), 400)
     if not normalized["draft"] and payload.get("registerCallbacks") is not True:
@@ -1198,19 +1430,29 @@ def _validate_mpesa_configuration_payload(payload: dict[str, Any], *, partial: b
 @app.route("/mpesa/configuration", methods=["GET"])
 @require_auth("read:providers")
 def get_mpesa_configuration():
-    tenant_id = _current_tenant_id()
-    if not tenant_id:
+    scope = _current_mpesa_scope()
+    if not scope:
         return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
-    return jsonify(mpesa_configuration.get(tenant_id)), 200
+    tenant_id, organization_id = scope
+    account_type = request.args.get("accountType")
+    if account_type is not None and account_type not in {"PAYBILL", "BUY_GOODS"}:
+        return jsonify({"error": "invalid_request", "message": "accountType must be PAYBILL or BUY_GOODS."}), 400
+    environment = request.args.get("environment")
+    if environment is not None and environment not in {"sandbox", "production"}:
+        return jsonify({"error": "invalid_request", "message": "environment must be sandbox or production."}), 400
+    return jsonify(mpesa_configuration.get(
+        tenant_id, account_type, environment, organization_id=organization_id
+    )), 200
 
 
 @app.route("/api/v1/mpesa/configuration", methods=["POST", "PUT"])
 @app.route("/mpesa/configuration", methods=["POST", "PUT"])
 @require_auth("manage:providers")
 def save_mpesa_configuration():
-    tenant_id = _current_tenant_id()
-    if not tenant_id:
+    scope = _current_mpesa_scope()
+    if not scope:
         return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+    tenant_id, organization_id = scope
     payload, error = _json_object()
     if error:
         return error
@@ -1221,15 +1463,31 @@ def save_mpesa_configuration():
     actor_id = str(getattr(current_user, "user_id", "") or getattr(current_user, "username", "") or "system")
     try:
         if request.method == "PUT":
-            existing = mpesa_configuration.get(tenant_id)
-            if not existing.get("isConfigured") and not normalized["draft"]:
+            existing = mpesa_configuration.get(
+                tenant_id, normalized["account_type"], normalized["environment"],
+                organization_id=organization_id,
+            )
+            if not existing.get("isConfigured") and not existing.get("draftSaved") and not normalized["draft"]:
                 return jsonify({"error": "not_found", "message": "M-Pesa configuration not found."}), 404
-            for field in ("account_type", "shortcode", "environment"):
+            if not normalized["draft"]:
+                for field, credential in (
+                    ("consumer_key", "consumerKey"),
+                    ("consumer_secret", "consumerSecret"),
+                    ("passkey", "passkey"),
+                ):
+                    if not normalized[field] and not existing.get("credentialsConfigured", {}).get(credential):
+                        return jsonify({"error": "invalid_request", "message": f"{credential} is required."}), 400
+                if "businessName" in payload and not str(normalized["business_identifier_name"] or "").strip():
+                    return jsonify({"error": "invalid_request", "message": "businessName is required."}), 400
+                if not normalized["business_identifier_name"] and not str(existing.get("businessName") or "").strip():
+                    return jsonify({"error": "invalid_request", "message": "businessName is required."}), 400
+            for field in ("account_type", "shortcode", "environment", "business_identifier_name"):
                 if normalized[field] is None:
                     normalized[field] = {
                         "account_type": existing.get("accountType"),
                         "shortcode": existing.get("shortcode"),
                         "environment": existing.get("environment"),
+                        "business_identifier_name": existing.get("businessName"),
                     }[field]
         result = mpesa_configuration.save(
             tenant_id,
@@ -1237,12 +1495,21 @@ def save_mpesa_configuration():
             normalized,
             draft=bool(normalized["draft"]),
             request_id=get_correlation_id(),
+            organization_id=organization_id,
+        )
+        integration = mpesa_integrations.sync_provider(
+            tenant_id,
+            result["id"],
+            actor_id=actor_id,
+            organization_id=organization_id,
         )
     except MpesaConfigurationError as exc:
         return jsonify({"error": exc.code, "message": str(exc)}), exc.status_code
-    except Exception:
-        logger.exception("M-Pesa configuration operation failed")
+    except Exception as error:
+        logger.error("M-Pesa configuration operation failed (error_type=%s).", type(error).__name__)
         return jsonify({"error": "provider_operation_failed", "message": "M-Pesa configuration could not be saved."}), 500
+    if integration is not None:
+        result["integration"] = integration
     return jsonify(result), (200 if request.method == "PUT" else 201)
 
 
@@ -1250,16 +1517,20 @@ def save_mpesa_configuration():
 @app.route("/mpesa/configuration/test", methods=["POST"])
 @require_auth("manage:providers")
 def test_mpesa_configuration():
-    tenant_id = _current_tenant_id()
-    if not tenant_id:
+    scope = _current_mpesa_scope()
+    if not scope:
         return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+    tenant_id, organization_id = scope
     payload, error = _json_object()
     if error:
         return error
-    if set(payload) - {"environment"}:
+    if set(payload) - {"environment", "accountType"}:
         return jsonify({"error": "invalid_request", "message": "Unsupported M-Pesa connection-test field."}), 400
-    if payload.get("environment") not in {None, "sandbox", "production"}:
-        return jsonify({"error": "invalid_request", "message": "environment must be sandbox or production."}), 400
+    if payload.get("environment") not in {"sandbox", "production"}:
+        return jsonify({"error": "invalid_request", "message": "environment is required and must be sandbox or production."}), 400
+    account_type = payload.get("accountType")
+    if account_type is not None and account_type not in {"PAYBILL", "BUY_GOODS"}:
+        return jsonify({"error": "invalid_request", "message": "accountType must be PAYBILL or BUY_GOODS."}), 400
     current_user = get_current_user()
     actor_id = str(getattr(current_user, "user_id", "") or getattr(current_user, "username", "") or "system")
     try:
@@ -1268,28 +1539,887 @@ def test_mpesa_configuration():
             actor_id,
             request_id=get_correlation_id(),
             environment=payload.get("environment"),
+            account_type=account_type,
+            organization_id=organization_id,
         )
     except MpesaConfigurationError as exc:
         return jsonify({"error": exc.code, "message": str(exc)}), exc.status_code
-    except Exception:
-        logger.exception("M-Pesa connection test failed")
+    except Exception as error:
+        logger.error("M-Pesa connection test failed (error_type=%s).", type(error).__name__)
         return jsonify({"error": "connection_test_failed", "message": "The M-Pesa connection test could not be completed."}), 500
     return jsonify(result), 200
 
 
-@app.route("/api/v1/webhooks/mpesa/<provider_id>/<callback_type>", methods=["POST"])
-def mpesa_tenant_callback(provider_id: str, callback_type: str):
-    if callback_type not in {"stk", "confirmation", "validation"}:
-        return jsonify({"ResultCode": 1, "ResultDesc": "Unknown callback type"}), 404
-    payload = request.get_json(silent=True)
-    if not isinstance(payload, dict):
-        return jsonify({"ResultCode": 1, "ResultDesc": "Invalid payload"}), 400
-    shortcode = payload.get("BusinessShortCode") or payload.get("ShortCode") or payload.get("shortcode")
-    if mpesa_configuration.mark_callback_received(provider_id, shortcode):
-        if callback_type == "validation":
-            return jsonify({"ResultCode": 0, "ResultDesc": "Accepted"}), 200
-        return jsonify({"ResultCode": 0, "ResultDesc": "Accepted"}), 200
-    return jsonify({"ResultCode": 1, "ResultDesc": "Unregistered M-Pesa configuration"}), 404
+def _mpesa_integration_id(payload: dict[str, Any]) -> str | None:
+    value = payload.get("integrationId")
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value):
+        return None
+    return value
+
+
+def _mpesa_use_cases(payload: dict[str, Any]):
+    value = payload.get("useCases", [])
+    allowed = {
+        "online_payments", "checkout", "customer_payments",
+        "receive_payments", "collect_payments", "customer_collections",
+        "supplier_payouts", "customer_disbursements", "payroll", "bulk_payouts",
+        "business_payments", "supplier_settlements", "business_transfers",
+        "payment_reversals",
+    }
+    if (
+        not isinstance(value, list)
+        or len(value) > 20
+        or any(
+            not isinstance(item, str)
+            or item not in allowed
+            for item in value
+        )
+    ):
+        return None
+    return sorted(set(value))
+
+
+def _queue_mpesa_verification(
+    tenant_id: str,
+    organization_id: str,
+    integration_id: str,
+    actor_id: str,
+    service_code: str = "C2B",
+):
+    verification_id = mpesa_integrations.start_verification(
+        tenant_id,
+        integration_id,
+        actor_id,
+        service_code=service_code,
+        organization_id=organization_id,
+    )
+    from background_tasks import enqueue_mpesa_verification
+
+    queued = enqueue_mpesa_verification(
+        tenant_id,
+        integration_id,
+        verification_id,
+    )
+    if queued.get("status") != "queued":
+        mpesa_integrations.fail_queued_verification(
+            tenant_id,
+            verification_id,
+            "queue_unavailable",
+            organization_id=organization_id,
+        )
+        return None, verification_id
+    mpesa_integrations.set_queue_job_id(
+        tenant_id,
+        organization_id,
+        verification_id,
+        str(queued["job_id"]),
+    )
+    return queued, verification_id
+
+
+@app.route("/api/v1/integrations/mpesa/status", methods=["GET"])
+@require_auth("read:providers")
+def get_mpesa_integration_status():
+    scope = _current_mpesa_scope()
+    if not scope:
+        return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+    tenant_id, organization_id = scope
+    environment = request.args.get("environment")
+    account_type = request.args.get("accountType")
+    if environment and environment not in {"sandbox", "production"}:
+        return jsonify({"error": "invalid_request", "message": "environment must be sandbox or production."}), 400
+    if account_type and account_type not in {"PAYBILL", "BUY_GOODS"}:
+        return jsonify({"error": "invalid_request", "message": "accountType must be PAYBILL or BUY_GOODS."}), 400
+    integration_id = request.args.get("integrationId")
+    if integration_id and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", integration_id):
+        return jsonify({"error": "invalid_request", "message": "integrationId is invalid."}), 400
+    if integration_id:
+        integration = mpesa_integrations.get(
+            tenant_id,
+            integration_id,
+            environment=environment,
+            account_type=account_type,
+            organization_id=organization_id,
+        )
+        if integration is None:
+            return jsonify({"error": "not_found", "message": "M-Pesa integration not found."}), 404
+        return jsonify({"integration": integration}), 200
+    integrations = mpesa_integrations.list(tenant_id, organization_id)
+    if environment:
+        integrations = [item for item in integrations if item["environment"] == environment]
+    if account_type:
+        integrations = [item for item in integrations if item["accountType"] == account_type]
+    return jsonify({"items": integrations}), 200
+
+
+@app.route("/api/v1/integrations/mpesa/services", methods=["GET"])
+@require_auth("read:providers")
+def list_mpesa_services():
+    scope = _current_mpesa_scope()
+    integration_id = request.args.get("integrationId")
+    if not scope:
+        return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+    tenant_id, organization_id = scope
+    if not integration_id or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", integration_id):
+        return jsonify({"error": "invalid_request", "message": "integrationId is required."}), 400
+    integration = mpesa_integrations.get(
+        tenant_id, integration_id, organization_id=organization_id
+    )
+    if integration is None:
+        return jsonify({"error": "not_found", "message": "M-Pesa integration not found."}), 404
+    return jsonify({"integrationId": integration_id, "items": integration["services"]}), 200
+
+
+@app.route("/api/v1/integrations/mpesa/services/<service_code>", methods=["GET"])
+@require_auth("read:providers")
+def get_mpesa_service(service_code: str):
+    scope = _current_mpesa_scope()
+    integration_id = request.args.get("integrationId")
+    if not scope:
+        return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+    tenant_id, organization_id = scope
+    if service_code not in SERVICE_CODES:
+        return jsonify({"error": "invalid_request", "message": "Unsupported M-Pesa service."}), 400
+    if not integration_id or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", integration_id):
+        return jsonify({"error": "invalid_request", "message": "integrationId is required."}), 400
+    integration = mpesa_integrations.get(
+        tenant_id, integration_id, organization_id=organization_id
+    )
+    if integration is None:
+        return jsonify({"error": "not_found", "message": "M-Pesa integration not found."}), 404
+    service = next((item for item in integration["services"] if item["code"] == service_code), None)
+    if service is None:
+        return jsonify({"error": "not_found", "message": "M-Pesa service not found."}), 404
+    return jsonify({"integrationId": integration_id, "service": service}), 200
+
+
+@app.route("/api/v1/integrations/mpesa/callbacks", methods=["GET"])
+@require_auth("read:providers")
+def list_mpesa_callbacks():
+    scope = _current_mpesa_scope()
+    integration_id = request.args.get("integrationId")
+    if not scope:
+        return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+    tenant_id, organization_id = scope
+    if not integration_id or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", integration_id):
+        return jsonify({"error": "invalid_request", "message": "integrationId is required."}), 400
+    integration = mpesa_integrations.get(
+        tenant_id, integration_id, organization_id=organization_id
+    )
+    if integration is None:
+        return jsonify({"error": "not_found", "message": "M-Pesa integration not found."}), 404
+    callbacks = [
+        {"serviceCode": service["code"], **callback}
+        for service in integration["services"]
+        for callback in service["callbacks"]
+    ]
+    return jsonify({"integrationId": integration_id, "items": callbacks}), 200
+
+
+@app.route("/api/v1/integrations/mpesa/verification-history", methods=["GET"])
+@require_auth("read:providers")
+def get_mpesa_verification_history():
+    scope = _current_mpesa_scope()
+    integration_id = request.args.get("integrationId")
+    if not scope:
+        return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+    tenant_id, organization_id = scope
+    if not integration_id or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", integration_id):
+        return jsonify({"error": "invalid_request", "message": "integrationId is required."}), 400
+    if mpesa_integrations.get(
+        tenant_id, integration_id, organization_id=organization_id
+    ) is None:
+        return jsonify({"error": "not_found", "message": "M-Pesa integration not found."}), 404
+    try:
+        limit = int(request.args.get("limit", "50"))
+    except ValueError:
+        return jsonify({"error": "invalid_request", "message": "limit must be a whole number."}), 400
+    if limit < 1 or limit > 100:
+        return jsonify({"error": "invalid_request", "message": "limit must be between 1 and 100."}), 400
+    return jsonify({
+        "integrationId": integration_id,
+        "items": mpesa_integrations.verification_history(
+            tenant_id, integration_id, limit, organization_id=organization_id
+        ),
+    }), 200
+
+
+@app.route("/api/v1/integrations/mpesa/validate", methods=["POST"])
+@require_auth("manage:providers")
+def validate_mpesa_integration():
+    if not _current_mpesa_scope():
+        return jsonify({"error": "tenant_context_required", "message": "Authenticated organization context is required."}), 403
+    payload, error = _json_object()
+    if error:
+        return error
+    config_payload = {key: value for key, value in payload.items() if key != "useCases"}
+    normalized, validation_error = _validate_mpesa_configuration_payload(config_payload, partial=False)
+    if validation_error:
+        return validation_error
+    use_cases = _mpesa_use_cases(payload)
+    if use_cases is None:
+        return jsonify({"error": "invalid_request", "message": "Choose valid business use cases."}), 400
+    missing: list[str] = []
+    if use_cases and "online_payments" in use_cases and not normalized["passkey"]:
+        missing.append("passkey")
+    if any(case in use_cases for case in {
+        "supplier_payouts", "customer_disbursements", "payroll", "bulk_payouts",
+        "business_payments", "supplier_settlements", "business_transfers",
+    }):
+        if not normalized["initiator_name"]:
+            missing.append("initiatorName")
+        if not normalized["security_credential"]:
+            missing.append("securityCredential")
+    return jsonify({"valid": not missing, "missingFields": sorted(set(missing))}), 200
+
+
+@app.route("/api/v1/integrations/mpesa/connect", methods=["POST"])
+@require_auth("manage:providers")
+def connect_mpesa_integration():
+    payload, error = _json_object()
+    if error:
+        return error
+    config_payload = {
+        key: value for key, value in payload.items()
+        if key != "useCases"
+    }
+    config_payload["registerCallbacks"] = True
+    config_payload["draft"] = False
+    normalized, validation_error = _validate_mpesa_configuration_payload(
+        config_payload, partial=True
+    )
+    if validation_error:
+        return validation_error
+    use_cases = _mpesa_use_cases(payload)
+    if use_cases is None:
+        return jsonify({"error": "invalid_request", "message": "Choose valid business use cases."}), 400
+    scope = _current_mpesa_scope()
+    if not scope:
+        return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+    tenant_id, organization_id = scope
+    current_user = get_current_user()
+    actor_id = str(getattr(current_user, "user_id", "") or getattr(current_user, "username", "") or "system")
+    try:
+        if (
+            normalized["account_type"] not in {"PAYBILL", "BUY_GOODS"}
+            or normalized["environment"] not in {"sandbox", "production"}
+            or not re.fullmatch(r"[0-9]{5,7}", str(normalized["shortcode"] or ""))
+            or not str(normalized["business_identifier_name"] or "").strip()
+        ):
+            return jsonify({"error": "configuration_incomplete", "message": "Complete the M-Pesa account details before connecting."}), 400
+        existing = mpesa_configuration.get(
+            tenant_id, normalized["account_type"], normalized["environment"],
+            organization_id=organization_id,
+        )
+        for field, public_field in (
+            ("consumer_key", "consumerKey"),
+            ("consumer_secret", "consumerSecret"),
+        ):
+            if not normalized[field] and not existing.get("credentialsConfigured", {}).get(public_field):
+                return jsonify({"error": "configuration_incomplete", "message": "Enter the Daraja Consumer Key and Consumer Secret before connecting."}), 400
+        if "online_payments" in use_cases and not (
+            normalized["passkey"]
+            or existing.get("credentialsConfigured", {}).get("passkey")
+        ):
+            return jsonify({"error": "configuration_incomplete", "message": "Enter a Daraja Passkey to set up STK Push."}), 400
+        needs_disbursement_credentials = any(use_case in use_cases for use_case in {
+            "supplier_payouts",
+            "customer_disbursements",
+            "payroll",
+            "bulk_payouts",
+            "business_payments",
+            "supplier_settlements",
+            "business_transfers",
+            "payment_reversals",
+        })
+        if needs_disbursement_credentials and not (
+            normalized["initiator_name"] or existing.get("initiatorName")
+        ):
+            return jsonify({"error": "configuration_incomplete", "message": "Enter the Daraja initiator name to configure disbursements and reversals."}), 400
+        if needs_disbursement_credentials and not (
+            normalized["security_credential"]
+            or existing.get("credentialsConfigured", {}).get("securityCredential")
+        ):
+            return jsonify({"error": "configuration_incomplete", "message": "Enter the Safaricom-encrypted security credential to configure disbursements and reversals."}), 400
+        saved = mpesa_configuration.save(
+            tenant_id,
+            actor_id,
+            normalized,
+            draft=False,
+            request_id=get_correlation_id(),
+            organization_id=organization_id,
+        )
+        integration = mpesa_integrations.sync_provider(
+            tenant_id,
+            saved["id"],
+            actor_id=actor_id,
+            organization_id=organization_id,
+            submitted_profile={"use_cases": use_cases},
+        )
+        if integration is None:
+            return jsonify({"error": "configuration_incomplete", "message": "Complete the M-Pesa account details before connecting."}), 400
+        queued, verification_id = _queue_mpesa_verification(
+            tenant_id, organization_id, integration["id"], actor_id
+        )
+        if queued is None:
+            return jsonify({
+                "error": "verification_queue_unavailable",
+                "message": "Your configuration was saved, but its connection check could not be started. Retry the check from Integrations.",
+                "integration": mpesa_integrations.get(
+                    tenant_id, integration["id"], organization_id=organization_id
+                ),
+            }), 503
+        return jsonify({
+            "integration": mpesa_integrations.get(
+                tenant_id, integration["id"], organization_id=organization_id
+            ),
+            "verificationId": verification_id,
+            "verificationStatus": "QUEUED",
+        }), 202
+    except MpesaConfigurationError as exc:
+        return jsonify({"error": exc.code, "message": str(exc)}), exc.status_code
+    except SQLAlchemyError:
+        logger.exception("M-Pesa integration could not be connected (tenant_id=%s).", tenant_id)
+        return jsonify({"error": "integration_save_failed", "message": "The M-Pesa integration could not be saved. Try again."}), 503
+
+
+@app.route("/api/v1/integrations/mpesa/detect", methods=["POST"])
+@require_auth("manage:providers")
+def detect_mpesa_integration_services():
+    payload, error = _json_object()
+    if error:
+        return error
+    integration_id = _mpesa_integration_id(payload)
+    scope = _current_mpesa_scope()
+    if not scope:
+        return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+    tenant_id, organization_id = scope
+    if not integration_id:
+        return jsonify({"error": "invalid_request", "message": "integrationId is required."}), 400
+    session = SessionLocal()
+    try:
+        integration = session.query(MpesaIntegration).filter_by(
+            id=integration_id, tenant_id=tenant_id, organization_id=organization_id
+        ).one_or_none()
+        if integration is None:
+            return jsonify({"error": "not_found", "message": "M-Pesa integration not found."}), 404
+        provider_id = integration.provider_id
+    finally:
+        session.close()
+    current_user = get_current_user()
+    updated = mpesa_integrations.sync_provider(
+        tenant_id,
+        provider_id,
+        actor_id=str(getattr(current_user, "user_id", "") or "system"),
+        organization_id=organization_id,
+        increment_credential_version=False,
+    )
+    return jsonify({"integration": updated}), 200
+
+
+@app.route("/api/v1/integrations/mpesa/configure", methods=["POST"])
+@require_auth("manage:providers")
+def configure_mpesa_service():
+    payload, error = _json_object()
+    if error:
+        return error
+    scope = _current_mpesa_scope()
+    tenant_id = scope[0] if scope else None
+    organization_id = scope[1] if scope else None
+    integration_id = _mpesa_integration_id(payload)
+    service_code = payload.get("serviceCode")
+    configuration = payload.get("configuration", {})
+    if not scope:
+        return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+    if not integration_id or service_code not in SERVICE_CODES:
+        return jsonify({"error": "invalid_request", "message": "Choose a valid integration and service."}), 400
+    if not isinstance(configuration, dict) or len(configuration) > 12:
+        return jsonify({"error": "invalid_request", "message": "Service configuration is invalid."}), 400
+    allowed_configuration = {
+        "STK_PUSH": {"transactionType", "accountReference"},
+        "B2C": {"commandId"},
+        "B2B": {"commandId", "accountReference"},
+        "REVERSAL": {"commandId"},
+        "C2B": set(),
+    }[service_code]
+    if set(configuration) - allowed_configuration or any(
+        not isinstance(value, str) or len(value) > 128
+        for value in configuration.values()
+    ):
+        return jsonify({"error": "invalid_request", "message": "Service configuration contains unsupported values."}), 400
+    integration = mpesa_integrations.get(
+        tenant_id, integration_id, organization_id=organization_id
+    ) if tenant_id else None
+    if integration is None:
+        return jsonify({"error": "not_found", "message": "M-Pesa integration not found."}), 404
+    service_record = next(
+        (item for item in integration["services"] if item["code"] == service_code),
+        None,
+    )
+    if service_record is None or service_record["requirementStatus"] != "DETECTED":
+        return jsonify({"error": "service_not_detected", "message": "This service was not detected for the saved business profile."}), 409
+    passkey = payload.get("passkey")
+    security_credential = payload.get("securityCredential")
+    initiator_name = payload.get("initiatorName")
+    required_secret = service_code == "STK_PUSH" and not isinstance(passkey, str)
+    required_initiator = service_code in {"B2C", "B2B", "REVERSAL"} and (
+        not isinstance(security_credential, str) or not isinstance(initiator_name, str)
+    )
+    if required_secret or required_initiator:
+        return jsonify({"error": "invalid_request", "message": "Complete the service-specific credentials before saving."}), 400
+    session = SessionLocal()
+    try:
+        integration_row = session.query(MpesaIntegration).filter_by(
+            id=integration_id, tenant_id=tenant_id, organization_id=organization_id
+        ).one_or_none()
+        provider = session.query(PaymentProvider).filter_by(
+            id=integration_row.provider_id,
+            tenant_id=tenant_id,
+            organization_id=organization_id,
+            provider_type="mpesa",
+        ).one_or_none() if integration_row else None
+        if integration_row is None or provider is None:
+            return jsonify({"error": "not_found", "message": "M-Pesa integration not found."}), 404
+        account = dict(provider.account_configuration or {})
+        current_api = dict(provider.api_configuration or {})
+        current_credentials = dict(provider.credentials or {})
+        field_payload = {
+            "account_type": integration_row.account_type,
+            "shortcode": integration_row.shortcode,
+            "environment": integration_row.environment,
+            "business_identifier_name": integration_row.business_name,
+            "register_callbacks": True,
+            "initiator_name": (
+                initiator_name.strip()
+                if isinstance(initiator_name, str)
+                else account.get("initiator_name")
+            ),
+        }
+        if isinstance(passkey, str) and passkey:
+            field_payload["passkey"] = passkey.strip()
+        if isinstance(security_credential, str) and security_credential:
+            field_payload["security_credential"] = security_credential.strip()
+        if not field_payload.get("passkey") and isinstance(current_credentials.get("passkey"), dict):
+            field_payload.pop("passkey", None)
+        if not field_payload.get("security_credential") and isinstance(current_credentials.get("security_credential"), dict):
+            field_payload.pop("security_credential", None)
+    finally:
+        session.close()
+    current_user = get_current_user()
+    actor_id = str(getattr(current_user, "user_id", "") or "system")
+    try:
+        saved = mpesa_configuration.save(
+            tenant_id,
+            actor_id,
+            field_payload,
+            draft=False,
+            request_id=get_correlation_id(),
+            organization_id=organization_id,
+        )
+        updated = mpesa_integrations.sync_provider(
+            tenant_id, saved["id"], actor_id=actor_id,
+            organization_id=organization_id, increment_credential_version=False
+        )
+        session = SessionLocal()
+        try:
+            service = session.query(
+                    MpesaServiceConfiguration
+                ).filter_by(
+                tenant_id=tenant_id,
+                organization_id=organization_id,
+                integration_id=integration_id,
+                service_code=service_code,
+            ).with_for_update().one_or_none()
+            if service is not None:
+                service.service_configuration = configuration
+                session.commit()
+        finally:
+            session.close()
+    except MpesaConfigurationError as exc:
+        return jsonify({"error": exc.code, "message": str(exc)}), exc.status_code
+    return jsonify({"integration": mpesa_integrations.get(
+        tenant_id, integration_id, organization_id=organization_id
+    )}), 200
+
+
+@app.route("/api/v1/integrations/mpesa/verify", methods=["POST"])
+@require_auth("manage:providers")
+def verify_mpesa_integration():
+    payload, error = _json_object()
+    if error:
+        return error
+    integration_id = _mpesa_integration_id(payload)
+    service_code = payload.get("serviceCode", "C2B")
+    scope = _current_mpesa_scope()
+    if not scope:
+        return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+    tenant_id, organization_id = scope
+    if not integration_id or service_code not in SERVICE_CODES:
+        return jsonify({"error": "invalid_request", "message": "Choose a valid integration and service."}), 400
+    actor = get_current_user()
+    actor_id = str(getattr(actor, "user_id", "") or "system")
+    try:
+        queued, verification_id = _queue_mpesa_verification(
+            tenant_id, organization_id, integration_id, actor_id, service_code
+        )
+    except MpesaConfigurationError as exc:
+        return jsonify({"error": exc.code, "message": str(exc)}), exc.status_code
+    if queued is None:
+        return jsonify({"error": "verification_queue_unavailable", "message": "The connection check could not be started. Try again."}), 503
+    return jsonify({"verificationId": verification_id, "status": "QUEUED"}), 202
+
+
+@app.route("/api/v1/integrations/mpesa/stk-push", methods=["POST"])
+@require_auth("manage:providers")
+def initiate_mpesa_stk_push():
+    scope = _current_mpesa_scope()
+    if not scope:
+        return jsonify({
+            "error": "organization_context_required",
+            "message": "Authenticated organization context is required.",
+        }), 403
+    tenant_id, organization_id = scope
+    payload, error = _json_object()
+    if error:
+        return error
+    allowed_fields = {
+        "integrationId", "phoneNumber", "amount", "accountReference",
+        "transactionDescription",
+    }
+    if set(payload) - allowed_fields or not {
+        "integrationId", "phoneNumber", "amount",
+    }.issubset(payload):
+        return jsonify({
+            "error": "invalid_request",
+            "message": "Provide the integration, phone number, and payment amount.",
+        }), 400
+    integration_id = _mpesa_integration_id(payload)
+    if not integration_id:
+        return jsonify({"error": "invalid_request", "message": "Choose a valid M-Pesa integration."}), 400
+    idempotency_key = request.headers.get("Idempotency-Key", "")
+    try:
+        result = mpesa_stk_service.initiate(
+            tenant_id,
+            organization_id,
+            integration_id,
+            phone_number=payload["phoneNumber"],
+            amount=payload["amount"],
+            idempotency_key=idempotency_key,
+            account_reference=payload.get("accountReference", "PESAGUARD"),
+            transaction_description=payload.get("transactionDescription", "Payment"),
+        )
+    except MpesaConfigurationError as error:
+        return jsonify({"error": error.code, "message": str(error)}), error.status_code
+    except SQLAlchemyError as error:
+        logger.error(
+            "STK Push request could not be persisted (error_type=%s).",
+            type(error).__name__,
+        )
+        return jsonify({
+            "error": "request_persistence_failed",
+            "message": "The payment request could not be saved.",
+        }), 503
+    return jsonify(result), 202
+
+
+@app.route("/api/v1/integrations/mpesa/stk-push/<request_id>", methods=["GET"])
+@require_auth("read:providers")
+def get_mpesa_stk_push_status(request_id: str):
+    scope = _current_mpesa_scope()
+    if not scope:
+        return jsonify({"error": "organization_context_required", "message": "Authenticated organization context is required."}), 403
+    result = mpesa_stk_service.get_status(*scope, request_id)
+    if result is None:
+        return jsonify({"error": "not_found", "message": "M-Pesa request not found."}), 404
+    return jsonify(result), 200
+
+
+@app.route(
+    "/api/v1/integrations/mpesa/operations/<service_code>",
+    methods=["POST"],
+)
+@require_auth("manage:providers")
+def initiate_mpesa_operation(service_code: str):
+    scope = _current_mpesa_scope()
+    if not scope:
+        return jsonify({
+            "error": "organization_context_required",
+            "message": "Authenticated organization context is required.",
+        }), 403
+    tenant_id, organization_id = scope
+    payload, error = _json_object()
+    if error:
+        return error
+    service_code = service_code.upper()
+    if service_code not in {"B2C", "B2B", "REVERSAL"}:
+        return jsonify({"error": "invalid_request", "message": "Choose a supported M-Pesa service."}), 400
+    allowed_fields = {
+        "integrationId",
+        "amount",
+        "partyB",
+        "originalTransactionId",
+        "accountReference",
+        "remarks",
+        "occasion",
+        "confirmed",
+    }
+    if set(payload) - allowed_fields or not {
+        "integrationId", "amount", "confirmed",
+    }.issubset(payload):
+        return jsonify({
+            "error": "invalid_request",
+            "message": "Provide the integration, amount, and confirmation.",
+        }), 400
+    integration_id = _mpesa_integration_id(payload)
+    if not integration_id:
+        return jsonify({"error": "invalid_request", "message": "Choose a valid M-Pesa integration."}), 400
+    try:
+        result = mpesa_operation_service.initiate(
+            tenant_id,
+            organization_id,
+            integration_id,
+            service_code,
+            amount=payload["amount"],
+            idempotency_key=request.headers.get("Idempotency-Key", ""),
+            confirmed=payload["confirmed"],
+            party_b=payload.get("partyB"),
+            original_transaction_id=payload.get("originalTransactionId"),
+            account_reference=payload.get("accountReference", ""),
+            remarks=payload.get("remarks", "PesaGuard transaction"),
+            occasion=payload.get("occasion", ""),
+        )
+    except MpesaConfigurationError as error:
+        return jsonify({"error": error.code, "message": str(error)}), error.status_code
+    except SQLAlchemyError as error:
+        logger.error(
+            "M-Pesa operation could not be persisted (error_type=%s).",
+            type(error).__name__,
+        )
+        return jsonify({
+            "error": "request_persistence_failed",
+            "message": "The M-Pesa request could not be saved.",
+        }), 503
+    return jsonify(result), 202
+
+
+@app.route(
+    "/api/v1/integrations/mpesa/operations/<service_code>/<request_id>",
+    methods=["GET"],
+)
+@require_auth("read:providers")
+def get_mpesa_operation_status(service_code: str, request_id: str):
+    scope = _current_mpesa_scope()
+    if not scope:
+        return jsonify({
+            "error": "organization_context_required",
+            "message": "Authenticated organization context is required.",
+        }), 403
+    result = mpesa_operation_service.get_status(*scope, request_id)
+    if result is None or result["serviceCode"] != service_code.upper():
+        return jsonify({"error": "not_found", "message": "M-Pesa request not found."}), 404
+    return jsonify(result), 200
+
+
+@app.route("/api/v1/integrations/mpesa/credentials/rotate", methods=["POST"])
+@require_auth("manage:providers")
+def rotate_mpesa_credentials():
+    payload, error = _json_object()
+    if error:
+        return error
+    integration_id = _mpesa_integration_id(payload)
+    scope = _current_mpesa_scope()
+    tenant_id = scope[0] if scope else None
+    organization_id = scope[1] if scope else None
+    allowed = {"integrationId", "consumerKey", "consumerSecret", "passkey", "securityCredential"}
+    if not tenant_id or not organization_id:
+        return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+    if not integration_id or set(payload) - allowed:
+        return jsonify({"error": "invalid_request", "message": "Provide a valid integration and replacement credentials."}), 400
+    replacements = {
+        key: value for key, value in payload.items()
+        if key != "integrationId" and isinstance(value, str) and value.strip()
+    }
+    if not replacements:
+        return jsonify({"error": "invalid_request", "message": "Enter at least one credential to rotate."}), 400
+    integration = mpesa_integrations.get(
+        tenant_id, integration_id, organization_id=organization_id
+    )
+    if integration is None:
+        return jsonify({"error": "not_found", "message": "M-Pesa integration not found."}), 404
+    session = SessionLocal()
+    try:
+        integration_row = session.query(MpesaIntegration).filter_by(
+            id=integration_id, tenant_id=tenant_id, organization_id=organization_id
+        ).one_or_none()
+        provider = session.query(PaymentProvider).filter_by(
+            id=integration_row.provider_id,
+            tenant_id=tenant_id,
+            organization_id=organization_id,
+            provider_type="mpesa",
+        ).one_or_none() if integration_row else None
+        if integration_row is None or provider is None:
+            return jsonify({"error": "not_found", "message": "M-Pesa integration not found."}), 404
+        field_payload = {
+            "account_type": integration_row.account_type,
+            "shortcode": integration_row.shortcode,
+            "environment": integration_row.environment,
+            "business_identifier_name": integration_row.business_name,
+            "register_callbacks": True,
+            **{
+                "consumer_key": replacements.get("consumerKey"),
+                "consumer_secret": replacements.get("consumerSecret"),
+                "passkey": replacements.get("passkey"),
+                "security_credential": replacements.get("securityCredential"),
+            },
+        }
+        field_payload = {key: value for key, value in field_payload.items() if value is not None}
+    finally:
+        session.close()
+    actor = get_current_user()
+    actor_id = str(getattr(actor, "user_id", "") or "system")
+    try:
+        saved = mpesa_configuration.save(
+            tenant_id,
+            actor_id,
+            field_payload,
+            draft=False,
+            request_id=get_correlation_id(),
+            organization_id=organization_id,
+        )
+        mpesa_integrations.sync_provider(
+            tenant_id,
+            saved["id"],
+            actor_id=actor_id,
+            organization_id=organization_id,
+            increment_credential_version=True,
+        )
+        queued, verification_id = _queue_mpesa_verification(
+            tenant_id, organization_id, integration_id, actor_id
+        )
+    except MpesaConfigurationError as exc:
+        return jsonify({"error": exc.code, "message": str(exc)}), exc.status_code
+    if queued is None:
+        return jsonify({"error": "verification_queue_unavailable", "message": "Credentials were rotated, but the connection check could not be started. Retry it from Integrations."}), 503
+    return jsonify({
+        "integration": mpesa_integrations.get(
+            tenant_id, integration_id, organization_id=organization_id
+        ),
+        "verificationId": verification_id,
+        "verificationStatus": "QUEUED",
+    }), 202
+
+
+@app.route("/api/v1/integrations/mpesa/services/<service_code>", methods=["PATCH"])
+@require_auth("manage:providers")
+def update_mpesa_service_state(service_code: str):
+    payload, error = _json_object()
+    if error:
+        return error
+    scope = _current_mpesa_scope()
+    tenant_id = scope[0] if scope else None
+    organization_id = scope[1] if scope else None
+    integration_id = _mpesa_integration_id(payload)
+    enabled = payload.get("enabled")
+    if not tenant_id or not organization_id:
+        return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+    if service_code not in SERVICE_CODES or not integration_id or not isinstance(enabled, bool):
+        return jsonify({"error": "invalid_request", "message": "Choose a valid service and enabled state."}), 400
+    actor = get_current_user()
+    actor_id = str(getattr(actor, "user_id", "") or "system")
+    try:
+        result = mpesa_integrations.set_service_enabled(
+            tenant_id,
+            integration_id,
+            service_code,
+            enabled,
+            actor_id,
+            organization_id=organization_id,
+        )
+    except MpesaConfigurationError as exc:
+        return jsonify({"error": exc.code, "message": str(exc)}), exc.status_code
+    return jsonify(result), 200
+
+
+def _is_platform_mpesa_admin() -> bool:
+    user = get_current_user()
+    return bool(
+        user is not None
+        and getattr(user, "principal_type", "user") == "user"
+        and "platform-admin" in set(getattr(user, "roles", []) or [])
+        and "manage:all_tenants" in set(getattr(user, "permissions", []) or [])
+    )
+
+
+@app.route("/api/v1/admin/integrations/mpesa", methods=["GET"])
+@require_auth("manage:all_tenants")
+def list_all_mpesa_integrations():
+    if not _is_platform_mpesa_admin():
+        return jsonify({"error": "forbidden", "message": "Access is not permitted."}), 403
+    try:
+        limit = min(100, max(1, int(request.args.get("limit", "50"))))
+        offset = max(0, int(request.args.get("offset", "0")))
+    except ValueError:
+        return jsonify({"error": "invalid_request", "message": "limit and offset must be whole numbers."}), 400
+    session = SessionLocal()
+    try:
+        rows = (
+            session.query(MpesaIntegration)
+            .order_by(MpesaIntegration.updated_at.desc())
+            .offset(offset)
+            .limit(limit)
+            .all()
+        )
+        return jsonify({
+            "items": [
+                {"tenantId": row.tenant_id, "integration": mpesa_integrations._serialize(session, row)}
+                for row in rows
+            ],
+            "limit": limit,
+            "offset": offset,
+        }), 200
+    finally:
+        session.close()
+
+
+@app.route(
+    "/api/v1/admin/integrations/mpesa/<integration_id>/services/<service_code>",
+    methods=["PATCH"],
+)
+@require_auth("manage:all_tenants")
+def admin_update_mpesa_service_state(integration_id: str, service_code: str):
+    if not _is_platform_mpesa_admin():
+        return jsonify({"error": "forbidden", "message": "Access is not permitted."}), 403
+    if service_code not in SERVICE_CODES:
+        return jsonify({"error": "invalid_request", "message": "Unsupported M-Pesa service."}), 400
+    payload, error = _json_object()
+    if error:
+        return error
+    enabled = payload.get("enabled")
+    if set(payload) != {"enabled"} or not isinstance(enabled, bool):
+        return jsonify({"error": "invalid_request", "message": "enabled must be a boolean."}), 400
+    session = SessionLocal()
+    try:
+        integration = session.query(MpesaIntegration).filter_by(id=integration_id).one_or_none()
+        if integration is None:
+            return jsonify({"error": "not_found", "message": "M-Pesa integration not found."}), 404
+        tenant_id = integration.tenant_id
+        organization_id = integration.organization_id
+    finally:
+        session.close()
+    actor = get_current_user()
+    actor_id = str(getattr(actor, "user_id", "") or "platform-admin")
+    try:
+        result = mpesa_integrations.set_service_enabled(
+            tenant_id,
+            integration_id,
+            service_code,
+            enabled,
+            actor_id,
+            organization_id=organization_id,
+        )
+    except MpesaConfigurationError as exc:
+        return jsonify({"error": exc.code, "message": str(exc)}), exc.status_code
+    return jsonify({"tenantId": tenant_id, **result}), 200
 
 
 @app.route("/providers/<provider_id>", methods=["PATCH"])
@@ -1315,9 +2445,16 @@ def provider_detail(provider_id: str):
             payload,
             actor=getattr(caller, "user_id", "system"),
             request_id=getattr(g, "correlation_id", None),
+            organization_id=_current_organization_id(),
         )
-    except Exception:
-        logger.exception("Provider update failed: %s", provider_id)
+    except ValueError:
+        return jsonify({"error": "invalid_request", "message": "Invalid provider configuration."}), 400
+    except Exception as error:
+        logger.error(
+            "Provider update failed (provider_id=%s, error_type=%s).",
+            provider_id,
+            type(error).__name__,
+        )
         return jsonify({"error": "provider_operation_failed", "message": "Provider update failed."}), 500
     if provider is None:
         return jsonify({"error": "not_found", "message": "Provider not found."}), 404
@@ -1333,18 +2470,24 @@ def provider_test_connection(provider_id: str):
     tenant_id = _current_tenant_id()
     if not tenant_id:
         return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
-    provider = provider_management.get(tenant_id, provider_id)
+    organization_id = _current_organization_id()
+    provider = provider_management.get(
+        tenant_id, provider_id, organization_id=organization_id
+    )
     if provider is None:
         return jsonify({"error": "not_found", "message": "Provider not found."}), 404
     if provider.get("provider_type") != "mpesa":
         return jsonify({"error": "invalid_provider_type", "message": "Connection testing is only supported for M-Pesa."}), 400
 
     try:
-        configuration = provider_management.get_decrypted_configuration(tenant_id, provider_id)
+        configuration = provider_management.get_decrypted_configuration(
+            tenant_id, provider_id, organization_id=organization_id
+        )
         credentials = (configuration or {}).get("credentials") or {}
         consumer_key = str(credentials.get("consumer_key") or "").strip()
         consumer_secret = str(credentials.get("consumer_secret") or "").strip()
         if not consumer_key or not consumer_secret:
+            _send_mpesa_source_alert_if_due(tenant_id, provider_id, "credentials")
             return jsonify({
                 "error": "invalid_mpesa_credentials",
                 "message": "Daraja credentials are not configured.",
@@ -1366,7 +2509,13 @@ def provider_test_connection(provider_id: str):
             "callback_status": "registered",
             "shortcode_type": str(account_configuration.get("shortcode_type") or ""),
         }
-        updated = provider_management.update_connection(tenant_id, provider_id, "connected", details)
+        updated = provider_management.update_connection(
+            tenant_id,
+            provider_id,
+            "connected",
+            details,
+            organization_id=organization_id,
+        )
         updated = provider_management._update_operational(
             tenant_id,
             provider_id,
@@ -1377,8 +2526,14 @@ def provider_test_connection(provider_id: str):
         return jsonify(_public_provider(updated)), 200
     except LookupError:
         return jsonify({"error": "not_found", "message": "Provider not found."}), 404
-    except Exception:
-        logger.exception("M-Pesa connection test failed for tenant=%s provider=%s", tenant_id, provider_id)
+    except Exception as error:
+        logger.error(
+            "M-Pesa connection test failed (tenant_id=%s, provider_id=%s, error_type=%s).",
+            tenant_id,
+            provider_id,
+            type(error).__name__,
+        )
+        _send_mpesa_source_alert_if_due(tenant_id, provider_id, "sync")
         return jsonify({
             "error": "mpesa_provider_unavailable",
             "message": "Daraja verification is temporarily unavailable.",
@@ -1404,12 +2559,30 @@ def provider_connection(provider_id: str):
         return jsonify({"error": "invalid_request", "message": "Unsupported connection status."}), 400
     status = str(payload.get("status") or "unknown")
     try:
-        provider = provider_management.update_connection(tenant_id, provider_id, status, payload.get("details"))
-    except Exception:
-        logger.exception("Provider connection update failed: %s", provider_id)
+        provider = provider_management.update_connection(
+            tenant_id,
+            provider_id,
+            status,
+            payload.get("details"),
+            organization_id=_current_organization_id(),
+        )
+    except Exception as error:
+        logger.error(
+            "Provider connection update failed (provider_id=%s, error_type=%s).",
+            provider_id,
+            type(error).__name__,
+        )
         return jsonify({"error": "provider_operation_failed", "message": "Provider connection update failed."}), 500
     if provider is None:
         return jsonify({"error": "not_found", "message": "Provider not found."}), 404
+    if status in {"disconnected", "error"}:
+        details = payload.get("details")
+        callback_status = (
+            str(details.get("callback_status") or "").lower()
+            if isinstance(details, dict) else ""
+        )
+        issue = "callback" if callback_status in {"failed", "error", "unregistered"} else "sync"
+        _send_mpesa_source_alert_if_due(tenant_id, provider_id, issue)
     return jsonify(_public_provider(provider)), 200
 
 
@@ -1432,12 +2605,30 @@ def provider_health(provider_id: str):
         return jsonify({"error": "invalid_request", "message": "Unsupported health status."}), 400
     status = str(payload.get("status") or "unknown")
     try:
-        provider = provider_management.update_health(tenant_id, provider_id, status, payload.get("details"))
-    except Exception:
-        logger.exception("Provider health update failed: %s", provider_id)
+        provider = provider_management.update_health(
+            tenant_id,
+            provider_id,
+            status,
+            payload.get("details"),
+            organization_id=_current_organization_id(),
+        )
+    except Exception as error:
+        logger.error(
+            "Provider health update failed (provider_id=%s, error_type=%s).",
+            provider_id,
+            type(error).__name__,
+        )
         return jsonify({"error": "provider_operation_failed", "message": "Provider health update failed."}), 500
     if provider is None:
         return jsonify({"error": "not_found", "message": "Provider not found."}), 404
+    if status in {"degraded", "unhealthy"}:
+        details = payload.get("details")
+        callback_status = (
+            str(details.get("callback_status") or "").lower()
+            if isinstance(details, dict) else ""
+        )
+        issue = "callback" if callback_status in {"failed", "error", "unregistered"} else "sync"
+        _send_mpesa_source_alert_if_due(tenant_id, provider_id, issue)
     return jsonify(_public_provider(provider)), 200
 
 
@@ -1546,13 +2737,11 @@ def enforce_api_security():
             return jsonify({"error": "not_found", "message": "Documentation is disabled."}), 404
 
     is_resend_webhook_request = request.path == "/webhooks/resend"
-    is_textbee_webhook_request = request.path == "/webhooks/textbee"
     is_communications_console_request = request.path in {"/communications", "/communications/", "/communications/app.js"}
     is_webhook_request = (
         request.path in {"/webhook", "/webhook/", "/webhook/mpesa/confirmation", "/webhook/mpesa/validation"}
         or request.path.startswith("/webhook/")
         or is_resend_webhook_request
-        or is_textbee_webhook_request
     )
     is_import_upload = request.method == "POST" and request.path == "/api/v1/imports"
     body_limit = (
@@ -1569,7 +2758,7 @@ def enforce_api_security():
         return jsonify({"error": "request_too_large", "message": "Payload exceeds maximum allowed size."}), 413
 
     client_ip = get_client_ip(request)
-    if is_webhook_request and not is_resend_webhook_request and not is_textbee_webhook_request and not is_allowed_source(client_ip, request):
+    if is_webhook_request and not is_resend_webhook_request and not is_allowed_source(client_ip, request):
         record_security_event()
         logger.warning("Rejected API request from unauthorized source IP: %s", client_ip)
         return jsonify({"error": "forbidden_source", "message": "Access denied from this source."}), 403
@@ -1669,7 +2858,6 @@ def enforce_api_security():
                 "/support/tickets",
             }
             or is_resend_webhook_request
-            or is_textbee_webhook_request
             or is_communications_console_request
         )
         and not internal_key_sync

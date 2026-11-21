@@ -410,7 +410,7 @@ class CommunicationSmsDevice(Base):
 
     id = Column(String(64), primary_key=True)
     tenant_id = Column(String(128), nullable=False)
-    provider = Column(String(32), nullable=False, default="textbee", server_default="textbee")
+    provider = Column(String(32), nullable=False, default="disabled", server_default="disabled")
     provider_device_id = Column(String(128), nullable=False)
     inbox_number = Column(String(32), nullable=False)
     sim_subscription_id = Column(Integer, nullable=True)
@@ -460,7 +460,7 @@ class CommunicationConversationMessage(Base):
     id = Column(String(64), primary_key=True)
     tenant_id = Column(String(128), nullable=False)
     conversation_id = Column(String(64), ForeignKey("communication_conversations.id"), nullable=False)
-    provider = Column(String(32), nullable=False, default="textbee", server_default="textbee")
+    provider = Column(String(32), nullable=False, default="disabled", server_default="disabled")
     provider_message_id = Column(String(255), nullable=True)
     direction = Column(String(16), nullable=False)
     body = Column(Text, nullable=False)

@@ -35,7 +35,8 @@ RUN pip install -r requirements.txt
 RUN groupadd --system --gid 10001 pesaguard \
     && useradd --uid 10001 --gid pesaguard --home-dir /app --no-create-home --shell /usr/sbin/nologin pesaguard \
     && mkdir -p /tmp/pesaguard-prometheus \
-    && chown pesaguard:pesaguard /tmp/pesaguard-prometheus
+    && mkdir -p /var/lib/pesaguard/imports \
+    && chown pesaguard:pesaguard /tmp/pesaguard-prometheus /var/lib/pesaguard/imports
 
 COPY --chown=pesaguard:pesaguard . .
 RUN sed -i 's/\r$//' pesaguard_backend_pipeline/worker_entrypoint.sh
@@ -43,10 +44,9 @@ RUN sed -i 's/\r$//' pesaguard_backend_pipeline/worker_entrypoint.sh
 USER pesaguard
 EXPOSE 5001
 
-# Liveness only: /livez checks no dependencies, so a Kafka, Redis or Safaricom
-# outage never marks the container unhealthy. Readiness, including the database,
-# is /health (503 when the database is unreachable).
+# Container health follows dependency readiness; /livez remains available for
+# process-only probes that should not depend on external services.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
-    CMD ["python", "-c", "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:%s/livez' % os.getenv('PORT', '5001'), timeout=4)"]
+    CMD ["python", "-c", "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:%s/readyz' % os.getenv('PORT', '5001'), timeout=6)"]
 
 CMD ["sh", "-c", "exec uvicorn pesaguard_backend_pipeline.fastapi_app:app --host 0.0.0.0 --port ${PORT:-5001} --workers ${WEB_CONCURRENCY:-2} --proxy-headers"]

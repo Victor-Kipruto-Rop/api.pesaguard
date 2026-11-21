@@ -164,7 +164,10 @@ def _upload_offsite(backup_file: Path) -> None:
 def create_backup() -> Path:
     """Create a timestamped compressed backup of the Postgres database."""
     production = os.getenv("PESAGUARD_ENVIRONMENT", "development").lower() in {"production", "prod"}
-    if (production or os.getenv("PESAGUARD_BACKUP_ENCRYPT_COMMAND_REQUIRED", "false").lower() == "true") and not ENCRYPT_COMMAND:
+    encryption_required = os.getenv(
+        "PESAGUARD_BACKUP_ENCRYPT_COMMAND_REQUIRED", "false"
+    ).strip().lower() in {"1", "true", "yes", "on"}
+    if (production or encryption_required) and not ENCRYPT_COMMAND:
         raise RuntimeError("PESAGUARD_BACKUP_ENCRYPT_COMMAND is required for production backups")
     if production and not UPLOAD_COMMAND:
         raise RuntimeError("PESAGUARD_BACKUP_UPLOAD_COMMAND is required for off-site backup durability")

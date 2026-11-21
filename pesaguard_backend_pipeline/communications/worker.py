@@ -21,7 +21,7 @@ from .core.state_machine import transition
 from .core.exceptions import CommunicationError, PermanentCommunicationError
 from .cost import build_cost
 from .incidents import report_incident, sla_breach
-from .models import CommunicationAttempt, CommunicationConversationMessage, CommunicationNotification, CommunicationSmsDevice
+from .models import CommunicationAttempt, CommunicationNotification
 from .outbox import claim_entries, complete_entry, fail_entry
 from .providers.factory import build_default_provider_for_channel
 
@@ -127,7 +127,7 @@ def _enqueue_policy_email_event(session: Session, event: dict[str, Any]) -> bool
         trace_id=event.get("trace_id"),
     ))
     return True
-from .providers.factory import build_sms_provider, build_africas_talking_provider, build_textbee_provider, build_resend_email_provider
+from .providers.factory import build_sms_provider, build_resend_email_provider
 
 logger = logging.getLogger(__name__)
 
@@ -165,43 +165,20 @@ def process_outbox_once(
         session.add(attempt)
         try:
             channel = CommunicationChannel(notification.channel)
+            if channel is CommunicationChannel.SMS:
+                raise PermanentCommunicationError(
+                    "SMS notifications are not supported",
+                    code="SMS_NOT_SUPPORTED",
+                )
             if channel is CommunicationChannel.PUSH:
                 from .providers.factory import build_default_provider_for_channel
                 provider = build_default_provider_for_channel(channel)
             elif use_configured_provider_factory and channel is CommunicationChannel.EMAIL:
                 from .providers.factory import build_default_provider_for_channel
                 provider = build_default_provider_for_channel(channel)
-            elif use_configured_provider_factory and notification.provider == "textbee":
-                provider = build_textbee_provider()
-            elif use_configured_provider_factory and notification.provider == "africas_talking":
-                # Preserve the provider selected when the notification was queued,
-                # even if the deployment's default provider changes later.
-                provider = build_africas_talking_provider()
             else:
                 provider = provider_factory()
             variables = dict(notification.metadata_json or {})
-            if notification.provider == "textbee":
-                device_query = session.query(CommunicationSmsDevice).filter_by(
-                    tenant_id=notification.tenant_id, provider="textbee", enabled=1
-                )
-                requested_device_id = variables.get("deviceId")
-                if requested_device_id:
-                    devices = device_query.filter_by(
-                        provider_device_id=str(requested_device_id)
-                    ).limit(2).all()
-                else:
-                    devices = device_query.filter_by(is_default=1).limit(2).all()
-                    if not devices:
-                        devices = device_query.limit(2).all()
-                if len(devices) != 1:
-                    raise PermanentCommunicationError(
-                        "A tenant-owned default Textbee device must be configured, or a mapped device selected",
-                        code="TEXTBEE_DEVICE_NOT_CONFIGURED",
-                    )
-                variables["deviceId"] = devices[0].provider_device_id
-                variables.pop("simSubscriptionId", None)
-                if devices[0].sim_subscription_id is not None:
-                    variables["simSubscriptionId"] = devices[0].sim_subscription_id
             request = NotificationRequest(
                 tenant_id=notification.tenant_id,
                 recipient=notification.recipient,
@@ -220,13 +197,6 @@ def process_outbox_once(
             notification.provider = result.provider
             notification.provider_message_id = result.provider_message_id
             notification.status = transition(notification.status, result.status)
-            if result.provider == "textbee":
-                conversation_message = session.query(CommunicationConversationMessage).filter_by(
-                    provider="textbee",
-                    provider_message_id=f"notification:{notification.id}",
-                ).one_or_none()
-                if conversation_message is not None:
-                    conversation_message.status = result.status
             if notification.submitted_at is None and notification.status in {"accepted", "submitted", "sent"}:
                 notification.submitted_at = datetime.now(timezone.utc)
             attempt.status = result.status
@@ -493,7 +463,7 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
                     ))
                 else:
                     delivery_channel = event.get("delivery_channel")
-                    if delivery_channel in {None, "", "sms", "textbee", "africas_talking", "multi", "all"}:
+                    if delivery_channel in {"sms", "africas_talking", "multi"}:
                         # Event policy is authoritative: routine transaction.received,
                         # transaction.pending and ordinary transaction.completed events
                         # do not create individual SMS messages.
@@ -515,8 +485,6 @@ def run_worker(session_factory: Callable[[], Session], *, provider_factory: Call
 
     worker_id = f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
     interval = max(1, int(os.getenv("PESAGUARD_OUTBOX_POLL_SECONDS", "5")))
-    history_check_interval = max(60, int(os.getenv("PESAGUARD_TEXTBEE_HISTORY_CHECK_SECONDS", "3600")))
-    last_history_check = 0.0
     governor = RateGovernor(provider_rates={"africas_talking": default_provider_rate_per_minute()})
     while True:
         session = session_factory()
@@ -526,16 +494,6 @@ def run_worker(session_factory: Callable[[], Session], *, provider_factory: Call
                 wait = governor.wait_seconds("africas_talking")
                 if wait > 0:
                     time.sleep(min(wait, interval))
-            if time.monotonic() - last_history_check >= history_check_interval:
-                try:
-                    from .textbee_polling import sweep_textbee_message_history
-
-                    recovered = sweep_textbee_message_history(session)
-                    if recovered:
-                        logger.info("Recovered %s inbound Textbee SMS messages from history", recovered)
-                except Exception:
-                    logger.exception("Textbee message history recovery sweep failed")
-                last_history_check = time.monotonic()
         finally:
             session.close()
         time.sleep(interval)

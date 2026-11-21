@@ -65,6 +65,12 @@ def _clean_user_email(email: str, tenant_id: str = "test-tenant"):
         session.commit()
 
 
+def test_onboarding_accepts_tax_identifier_as_unverified_text():
+    assert advanced_features._validate_onboarding_data({
+        "tax_identifier": "tax-reference / pending",
+    }) is None
+
+
 def test_webauthn_production_requires_explicit_https_origin(monkeypatch):
     monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "production")
     monkeypatch.setenv("PESAGUARD_ENV", "production")
@@ -82,7 +88,7 @@ def test_auth_http_errors_hide_internal_diagnostics(client):
         )
 
     assert status_code == 400
-    assert response.get_json()["message"] == "Check your information and try again."
+    assert response.get_json()["message"] == "Some information is missing or invalid. Review the required fields and try again."
     assert "CORS" not in response.get_data(as_text=True)
     assert "internal.example" not in response.get_data(as_text=True)
 
@@ -127,7 +133,7 @@ def test_refresh_cookie_is_http_only_secure_and_shared_by_production_subdomains(
     cookie = response.headers["Set-Cookie"]
     assert "pesaguard_refresh_token=rotated-refresh-token" in cookie
     assert "Domain=pesaguard.co.ke" in cookie
-    assert "Path=/api/v1/auth" in cookie
+    assert "Path=/" in cookie
     assert "HttpOnly" in cookie
     assert "Secure" in cookie
     assert "SameSite=Lax" in cookie
@@ -241,13 +247,178 @@ def test_unverified_user_is_limited_to_verification_endpoints():
     assert denied_response.get_json()["code"] == "EMAIL_VERIFICATION_REQUIRED"
 
 
+def test_onboarding_progress_validation_logs_only_safe_metadata(client, caplog):
+    email = f"onboarding-validation-{uuid.uuid4().hex}@example.com"
+    tenant_id = f"onboarding-validation-{uuid.uuid4().hex[:8]}"
+    username = f"onboarding-validation-{uuid.uuid4().hex[:12]}"
+    registration = client.post(
+        "/auth/register",
+        json={
+            "username": username,
+            "email": email,
+            "password": TEST_PASSWORD,
+            "tenant_id": tenant_id,
+            "first_name": "Onboarding",
+            "last_name": "Tester",
+            "display_name": "Onboarding Tester",
+            "phone": "+254700000001",
+        },
+    )
+    assert registration.status_code == 201
+    verified = client.post(
+        "/auth/verify-email",
+        json={
+            "email": email,
+            "token": registration.get_json()["verification_token"],
+            "tenant_id": tenant_id,
+        },
+    )
+    assert verified.status_code == 200
+    login = client.post(
+        "/auth/login",
+        json={"username": email, "password": TEST_PASSWORD, "tenant_id": tenant_id},
+    )
+    assert login.status_code == 200
+
+    saved = client.post(
+        "/auth/onboarding/progress",
+        headers={"Authorization": f"Bearer {login.get_json()['access_token']}"},
+        json={
+            "current_step": "verification",
+            "data": {"submitter_is_director": True},
+        },
+    )
+    assert saved.status_code == 200, saved.get_data(as_text=True)
+
+    caplog.set_level("INFO", logger="pesaguard.advanced_features")
+    caplog.clear()
+    request_id = "onboarding-validation-test"
+    invalid = client.post(
+        "/auth/onboarding/progress",
+        headers={
+            "Authorization": f"Bearer {login.get_json()['access_token']}",
+            "X-Request-ID": request_id,
+        },
+        json={
+            "current_step": "organization",
+            "data": {"business_website": "javascript:alert(1)"},
+        },
+    )
+    assert invalid.status_code == 400
+    assert invalid.get_json()["error"]["details"]["field"] == "business_website"
+    rejection_logs = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "pesaguard.advanced_features"
+    ]
+    assert rejection_logs == [
+        "Onboarding progress rejected "
+        f"(request_id={request_id}, code=invalid_onboarding_data, field=business_website)."
+    ]
+    assert "javascript:alert(1)" not in caplog.text
+
+
+def test_fresh_onboarding_status_and_legacy_welcome_attention_are_normalized(client):
+    email = f"onboarding-welcome-{uuid.uuid4().hex}@example.com"
+    tenant_id = f"onboarding-welcome-{uuid.uuid4().hex[:8]}"
+    username = f"onboarding-welcome-{uuid.uuid4().hex[:12]}"
+    registration = client.post(
+        "/auth/register",
+        json={
+            "username": username,
+            "email": email,
+            "password": TEST_PASSWORD,
+            "tenant_id": tenant_id,
+            "first_name": "Welcome",
+            "last_name": "Tester",
+            "phone": "+254700000001",
+        },
+    )
+    assert registration.status_code == 201
+    verified = client.post(
+        "/auth/verify-email",
+        json={
+            "email": email,
+            "token": registration.get_json()["verification_token"],
+            "tenant_id": tenant_id,
+        },
+    )
+    assert verified.status_code == 200
+    login = client.post(
+        "/auth/login",
+        json={"username": email, "password": TEST_PASSWORD, "tenant_id": tenant_id},
+    )
+    assert login.status_code == 200
+    headers = {"Authorization": f"Bearer {login.get_json()['access_token']}"}
+
+    initial = client.get("/auth/onboarding", headers=headers).get_json()
+    assert initial["current_step"] == "welcome"
+    assert initial["step_statuses"]["welcome"] == "IN_PROGRESS"
+    assert "welcome" not in initial["completed_steps"]
+
+    user_id = login.get_json()["user"]["id"]
+    organization_id = f"org_{uuid.uuid4().hex[:12]}"
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(
+            id=user_id,
+            tenant_id=tenant_id,
+        ).one()
+        account.attributes = {
+            **dict(account.attributes or {}),
+            "organization_id": organization_id,
+        }
+        session.add(Organization(
+            id=organization_id,
+            tenant_id=tenant_id,
+            name="Welcome Test Workspace",
+            slug=f"welcome-{uuid.uuid4().hex[:8]}",
+            owner_user_id=user_id,
+            status="draft",
+            settings={
+                "onboarding_state": {
+                    "current_step": "organization",
+                    "step_statuses": {"welcome": "NEEDS_ATTENTION"},
+                    "completed_steps": [],
+                },
+            },
+        ))
+        session.commit()
+
+    resumed = client.get("/auth/onboarding", headers=headers).get_json()
+    assert resumed["current_step"] == "organization"
+    assert resumed["step_statuses"]["welcome"] == "COMPLETED"
+    assert "welcome" in resumed["completed_steps"]
+
+
 def test_onboarding_progress_resumes_and_completion_is_idempotent(client, monkeypatch):
-    completion_emails = []
+    email_payloads = []
+    import r2_storage
+
+    class FakeOnboardingR2Store:
+        def __init__(self):
+            self.objects = {}
+
+        def put(self, object_key, content, content_type):
+            self.objects[object_key] = content
+
+        def get(self, object_key):
+            return self.objects[object_key]
+
+        def delete(self, object_key):
+            self.objects.pop(object_key, None)
+
+    r2_store = FakeOnboardingR2Store()
+    monkeypatch.setenv("PESAGUARD_DOCUMENT_STORAGE", "r2")
+    monkeypatch.setenv("CLOUDFLARE_R2_ACCOUNT_ID", "a" * 32)
+    monkeypatch.setenv("CLOUDFLARE_R2_ACCESS_KEY_ID", "test-access")
+    monkeypatch.setenv("CLOUDFLARE_R2_SECRET_ACCESS_KEY", "test-secret")
+    monkeypatch.setenv("CLOUDFLARE_R2_BUCKET", "pesaguard-test")
+    monkeypatch.setattr(r2_storage, "R2ObjectStore", lambda: r2_store)
     monkeypatch.setattr(
         advanced_features,
-        "send_onboarding_completed_email",
-        lambda **kwargs: completion_emails.append(kwargs)
-        or SimpleNamespace(ok=True, message_id="completion-message", error_code=None),
+        "dispatch_email_template",
+        lambda payload: email_payloads.append(dict(payload))
+        or SimpleNamespace(ok=True, message_id="email-message", error_code=None),
     )
     email = f"onboarding-{uuid.uuid4().hex}@example.com"
     tenant_id = f"onboarding-{uuid.uuid4().hex[:8]}"
@@ -282,10 +453,49 @@ def test_onboarding_progress_resumes_and_completion_is_idempotent(client, monkey
     assert login.status_code == 200
     headers = {"Authorization": f"Bearer {login.get_json()['access_token']}"}
 
+    kra_verification = client.post(
+        "/auth/onboarding/kra-pin/verify",
+        headers=headers,
+        json={"tax_identifier": "A123456789B"},
+    )
+    assert kra_verification.status_code == 503
+    assert kra_verification.get_json()["error"]["code"] == "kra_verification_unavailable"
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(
+            id=login.get_json()["user"]["id"],
+            tenant_id=tenant_id,
+        ).one()
+        assert "kra_pin_verification" not in dict(account.attributes or {})
+
     initial = client.get("/auth/onboarding", headers=headers)
     assert initial.status_code == 200
     assert initial.headers["Cache-Control"] == "no-store"
-    assert initial.get_json()["current_step"] == "organization"
+    initial_state = initial.get_json()
+    assert initial_state["current_step"] == "welcome"
+    assert initial_state["step_statuses"]["welcome"] == "IN_PROGRESS"
+    assert "welcome" not in initial_state["completed_steps"]
+
+    saved_data = {
+        "organization_name": "Retained Name",
+        "organization_type": "SACCO",
+        "registration_number": "BR-10422",
+        "tax_identifier": "A123456789B",
+        "business_email": email,
+        "contact_phone": "+254700000001",
+        "region": "Nairobi",
+        "city": "Nairobi",
+        "business_website": "https://example.co.ke",
+        "workspace_name": "Retained Name",
+        "workspace_slug": f"workspace-{uuid.uuid4().hex[:8]}",
+        "terms_accepted": True,
+    }
+    saved = client.post(
+        "/auth/onboarding/progress",
+        headers=headers,
+        json={"current_step": "organization", "data": saved_data, "save_for_later": True},
+    )
+    assert saved.status_code == 200, saved.get_data(as_text=True)
+    assert [payload["template"] for payload in email_payloads] == ["onboarding_saved_reminder"]
 
     invalid_document = client.post(
         "/auth/onboarding/verification-documents",
@@ -310,6 +520,7 @@ def test_onboarding_progress_resumes_and_completion_is_idempotent(client, monkey
         },
     )
     assert uploaded_document.status_code == 201, uploaded_document.get_data(as_text=True)
+    assert len(r2_store.objects) == 1
     evidence = client.get("/auth/onboarding/verification-documents", headers=headers).get_json()["documents"]
     assert len(evidence) == 1
     assert evidence[0]["storage_status"] == "stored"
@@ -325,26 +536,15 @@ def test_onboarding_progress_resumes_and_completion_is_idempotent(client, monkey
     assert invalid.status_code == 400
     assert invalid.get_json()["error"]["details"]["field"] == "business_website"
     unchanged = client.get("/auth/onboarding", headers=headers).get_json()
-    assert unchanged["data"]["organization_name"] == ""
+    assert unchanged["data"]["organization_name"] == "Retained Name"
 
-    saved_data = {
-        "organization_name": "Retained Name",
-        "organization_type": "SACCO",
-        "registration_number": "BR-10422",
-        "tax_identifier": "A123456789B",
-        "business_email": email,
-        "contact_phone": "+254700000001",
-        "business_website": "https://example.co.ke",
-        "workspace_name": "Retained Name",
-        "workspace_slug": f"workspace-{uuid.uuid4().hex[:8]}",
-        "terms_accepted": True,
-    }
-    saved = client.post(
+    repeated_save_for_later = client.post(
         "/auth/onboarding/progress",
         headers=headers,
-        json={"current_step": "organization", "data": saved_data},
+        json={"current_step": "organization", "data": saved_data, "save_for_later": True},
     )
-    assert saved.status_code == 200, saved.get_data(as_text=True)
+    assert repeated_save_for_later.status_code == 200
+    assert [payload["template"] for payload in email_payloads] == ["onboarding_saved_reminder"]
     review_saved = client.post(
         "/auth/onboarding/progress",
         headers=headers,
@@ -370,7 +570,10 @@ def test_onboarding_progress_resumes_and_completion_is_idempotent(client, monkey
     assert first.status_code == 200, first.get_data(as_text=True)
     assert second.status_code == 200
     assert first.get_json()["organization_id"] == second.get_json()["organization_id"]
-    assert len(completion_emails) == 1
+    assert [payload["template"] for payload in email_payloads] == [
+        "onboarding_saved_reminder",
+        "workspace_activated",
+    ]
     with SessionLocal() as session:
         organizations = session.query(Organization).filter_by(
             tenant_id=tenant_id, owner_user_id=user_id,
@@ -386,8 +589,61 @@ def test_onboarding_progress_resumes_and_completion_is_idempotent(client, monkey
     final = client.get("/auth/onboarding", headers=headers).get_json()
     assert final["onboarding_required"] is False
     assert final["current_step"] == "complete"
+    target_user_id = f"member-{uuid.uuid4().hex[:12]}"
+    target_email = f"{target_user_id}@example.com"
+    with SessionLocal() as session:
+        organization = session.query(Organization).filter_by(
+            tenant_id=tenant_id,
+            owner_user_id=user_id,
+        ).one()
+        session.add_all([
+            UserAccount(
+                id=target_user_id,
+                tenant_id=tenant_id,
+                username="Workspace member",
+                email=target_email,
+                attributes={"email_verified": True},
+            ),
+            OrganizationMembership(
+                id=f"membership-{uuid.uuid4().hex[:12]}",
+                tenant_id=tenant_id,
+                user_id=target_user_id,
+                organization_id=organization.id,
+                role="finance",
+                active=True,
+            ),
+        ])
+        session.commit()
+        member_id = session.query(OrganizationMembership).filter_by(
+            tenant_id=tenant_id,
+            user_id=target_user_id,
+        ).one().id
+    role_change = client.patch(
+        f"/auth/onboarding/team/members/{member_id}",
+        headers=headers,
+        json={"role": "read-only"},
+    )
+    assert role_change.status_code == 200
+    assert email_payloads[-1]["template"] == "access_updated"
+    assert email_payloads[-1]["change"] == "role_changed"
+    assert email_payloads[-1]["to"] == target_email
+    access_revoked = client.delete(
+        f"/auth/onboarding/team/members/{member_id}",
+        headers=headers,
+    )
+    assert access_revoked.status_code == 200
+    assert email_payloads[-1]["template"] == "access_updated"
+    assert email_payloads[-1]["change"] == "access_revoked"
+    with SessionLocal() as session:
+        membership = session.query(OrganizationMembership).filter_by(
+            id=member_id,
+            tenant_id=tenant_id,
+        ).one()
+        assert membership.active is False
     with SessionLocal() as session:
         session.query(OnboardingEvidenceDocument).filter_by(user_id=user_id, tenant_id=tenant_id).delete()
+        session.query(OrganizationMembership).filter_by(user_id=target_user_id, tenant_id=tenant_id).delete()
+        session.query(UserAccount).filter_by(id=target_user_id, tenant_id=tenant_id).delete()
         session.query(OrganizationMembership).filter_by(user_id=user_id, tenant_id=tenant_id).delete()
         session.query(Organization).filter_by(owner_user_id=user_id, tenant_id=tenant_id).delete()
         session.query(UserSession).filter_by(user_id=user_id, tenant_id=tenant_id).delete()
@@ -397,6 +653,13 @@ def test_onboarding_progress_resumes_and_completion_is_idempotent(client, monkey
 
 
 def test_verification_review_submission_and_decision_are_idempotent(client, monkeypatch):
+    verification_email_payloads = []
+    monkeypatch.setattr(
+        advanced_features,
+        "dispatch_email_template",
+        lambda payload: verification_email_payloads.append(dict(payload))
+        or SimpleNamespace(ok=True, message_id="verification-update", error_code=None),
+    )
     email = f"verification-review-{uuid.uuid4().hex}@example.com"
     tenant_id = f"review-{uuid.uuid4().hex[:8]}"
     username = f"review-{uuid.uuid4().hex[:12]}"
@@ -439,38 +702,101 @@ def test_verification_review_submission_and_decision_are_idempotent(client, monk
             "data": {
                 "organization_name": "Review Test Organization",
                 "registration_number": "BR-10422",
+                "submitter_is_director": True,
             },
         },
     )
     assert progress.status_code == 200
 
+    missing_submission = client.post(
+        "/auth/onboarding/verification/submit",
+        headers=auth_headers,
+    )
+    assert missing_submission.status_code == 400
+    assert set(missing_submission.get_json()["error"]["details"]["missing_document_types"]) == {
+        "certificate_of_incorporation",
+        "kra_pin_certificate",
+        "beneficial_ownership_disclosure",
+        "authorized_signatory_id",
+    }
+    progress = client.post(
+        "/auth/onboarding/progress",
+        headers=auth_headers,
+        json={
+            "current_step": "verification",
+            "data": {"submitter_is_director": False},
+        },
+    )
+    assert progress.status_code == 200
+    missing_authorization = client.post(
+        "/auth/onboarding/verification/submit",
+        headers=auth_headers,
+    )
+    assert missing_authorization.status_code == 400
+    assert set(missing_authorization.get_json()["error"]["details"]["missing_document_types"]) == {
+        "certificate_of_incorporation",
+        "kra_pin_certificate",
+        "beneficial_ownership_disclosure",
+        "authorized_signatory_id",
+        "authorization_letter",
+    }
+
     evidence_content = b"%PDF-1.4\n%%EOF"
-    evidence_digest = advanced_features.hashlib.sha256(evidence_content).hexdigest()
-    with SessionLocal() as session:
-        for document_type in (
-            "certificate_of_incorporation",
-            "memorandum_articles",
-            "beneficial_ownership_disclosure",
-        ):
-            session.add(OnboardingEvidenceDocument(
-                id=f"review_doc_{uuid.uuid4().hex[:12]}",
-                tenant_id=tenant_id,
-                user_id=user_id,
-                document_type=document_type,
-                file_name=f"{document_type}.pdf",
-                content_type="application/pdf",
-                size_bytes=len(evidence_content),
-                content_sha256=evidence_digest,
-                encrypted_content=advanced_features.encrypt_value(
-                    advanced_features.base64.b64encode(evidence_content).decode("ascii"),
+    for document_type in (
+        "certificate_of_incorporation",
+        "kra_pin_certificate",
+        "beneficial_ownership_disclosure",
+        "authorized_signatory_id",
+    ):
+        upload_response = client.post(
+            "/auth/onboarding/verification-documents",
+            headers=auth_headers,
+            data={
+                "document_type": document_type,
+                "file": (
+                    BytesIO(evidence_content),
+                    f"{document_type}.pdf",
+                    "application/pdf",
                 ),
-                storage_status="stored",
-            ))
-        session.commit()
+            },
+        )
+        assert upload_response.status_code == 201, upload_response.get_data(as_text=True)
+
+    still_missing_authorization = client.post(
+        "/auth/onboarding/verification/submit",
+        headers=auth_headers,
+    )
+    assert still_missing_authorization.status_code == 400
+    assert still_missing_authorization.get_json()["error"]["details"]["missing_document_types"] == [
+        "authorization_letter",
+    ]
+    authorization_upload = client.post(
+        "/auth/onboarding/verification-documents",
+        headers=auth_headers,
+        data={
+            "document_type": "authorization_letter",
+            "file": (BytesIO(evidence_content), "authorization_letter.pdf", "application/pdf"),
+        },
+    )
+    assert authorization_upload.status_code == 201, authorization_upload.get_data(as_text=True)
 
     first_submission = client.post("/auth/onboarding/verification/submit", headers=auth_headers)
-    retry_submission = client.post("/auth/onboarding/verification/submit", headers=auth_headers)
     assert first_submission.status_code == 200
+    for document_type in ("mpesa_account_proof", "bank_settlement_proof"):
+        optional_upload = client.post(
+            "/auth/onboarding/verification-documents",
+            headers=auth_headers,
+            data={
+                "document_type": document_type,
+                "file": (
+                    BytesIO(evidence_content),
+                    f"{document_type}.pdf",
+                    "application/pdf",
+                ),
+            },
+        )
+        assert optional_upload.status_code == 201, optional_upload.get_data(as_text=True)
+    retry_submission = client.post("/auth/onboarding/verification/submit", headers=auth_headers)
     assert retry_submission.status_code == 200
     job_id = first_submission.get_json()["job_id"]
     assert first_submission.get_json()["status"] == "review_required"
@@ -506,7 +832,7 @@ def test_verification_review_submission_and_decision_are_idempotent(client, monk
     )
     assert detail.status_code == 200
     assert detail.get_json()["integrity_status"] == "passed"
-    assert len(detail.get_json()["documents"]) == 3
+    assert len(detail.get_json()["documents"]) == 7
 
     decision_headers = {
         **reviewer_headers,
@@ -520,6 +846,10 @@ def test_verification_review_submission_and_decision_are_idempotent(client, monk
     )
     assert decision.status_code == 200, decision.get_data(as_text=True)
     assert decision.get_json()["status"] == "verified", decision.get_data(as_text=True)
+    assert len(verification_email_payloads) == 1
+    assert verification_email_payloads[0]["template"] == "verification_status"
+    assert verification_email_payloads[0]["status"] == "VERIFIED"
+    assert "Evidence matches the submitted profile." not in str(verification_email_payloads[0])
     with SessionLocal() as session:
         account = session.query(UserAccount).filter_by(id=user_id, tenant_id=tenant_id).one()
         assert account.attributes["organization_verification"]["status"] == "verified", (
@@ -1275,8 +1605,9 @@ def test_totp_recovery_email_and_reset_workflow(client, monkeypatch):
         "/auth/login",
         json={"username": email, "password": "OriginalPass123!", "tenant_id": tenant_id},
     )
-    assert missing_mfa.status_code == 401
-    assert missing_mfa.get_json()["error"] == "mfa_required"
+    assert missing_mfa.status_code == 403
+    assert missing_mfa.get_json()["error"] == "login_email_mfa_required"
+    assert missing_mfa.get_json()["login_challenge_id"]
 
     recovery_login = client.post(
         "/auth/login",

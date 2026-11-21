@@ -24,7 +24,7 @@ from models import (
     TransactionOutbox,
 )
 
-BACKEND_ROOT = Path(__file__).resolve().parents[1]
+BACKEND_ROOT = Path(__file__).resolve().parents[2]
 REQUIRED_DOCS = [
     BACKEND_ROOT / "docs" / "architecture" / "CURRENT_ARCHITECTURE.md",
     BACKEND_ROOT / "monitoring" / "alerts.yml",

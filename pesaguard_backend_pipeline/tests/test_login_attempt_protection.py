@@ -70,7 +70,7 @@ def test_per_account_lockout_and_admin_unlock(client, monkeypatch):
     while failed_attempts < 5:
         resp = client.post(
             "/auth/login",
-            json={"username": "login-protect-user", "password": "wrong-password", "tenant_id": tenant_id},
+            json={"email": email, "password": "wrong-password", "tenant_id": tenant_id},
         )
         assert resp.status_code in {401, 423, 429}
         if resp.status_code == 423:
@@ -84,7 +84,7 @@ def test_per_account_lockout_and_admin_unlock(client, monkeypatch):
 
     locked = resp if resp.status_code == 423 else client.post(
         "/auth/login",
-        json={"username": "login-protect-user", "password": "wrong-password", "tenant_id": tenant_id},
+        json={"email": email, "password": "wrong-password", "tenant_id": tenant_id},
     )
     assert locked.status_code == 423
     payload = locked.get_json()
@@ -126,7 +126,7 @@ def test_per_account_lockout_and_admin_unlock(client, monkeypatch):
 
     ok = client.post(
         "/auth/login",
-        json={"username": "login-protect-user", "password": "StrongPass123!", "tenant_id": tenant_id},
+        json={"email": email, "password": "StrongPass123!", "tenant_id": tenant_id},
     )
     assert ok.status_code == 200
 
@@ -221,7 +221,12 @@ def test_per_ip_and_device_throttling(client, monkeypatch):
     attempts = [
         client.post(
             "/auth/login",
-            json={"username": f"throttle-user-{chr(97 + (index % 2))}", "password": "wrong-password", "tenant_id": tenant_id, "device_id": "device-throttle-1"},
+            json={
+                "email": email_a if index % 2 == 0 else email_b,
+                "password": "wrong-password",
+                "tenant_id": tenant_id,
+                "device_id": "device-throttle-1",
+            },
         )
         for index in range(6)
     ]

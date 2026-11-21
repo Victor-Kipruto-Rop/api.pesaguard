@@ -30,3 +30,13 @@ scrape_configs:
     metrics_path: /metrics
     static_configs:
       - targets: ['otel_collector:8888']
+
+  - job_name: 'pesaguard-postgres'
+    metrics_path: /metrics
+    static_configs:
+      - targets: ['postgres_exporter:9187']
+
+  - job_name: 'pesaguard-redis'
+    metrics_path: /metrics
+    static_configs:
+      - targets: ['redis_exporter:9121']

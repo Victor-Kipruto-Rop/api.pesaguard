@@ -2,7 +2,7 @@ import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from models import PaymentProvider
+from models import Organization, PaymentProvider
 from daraja_tenant_routing import (
     AmbiguousDarajaShortcode,
     UnknownDarajaShortcode,
@@ -13,6 +13,7 @@ from daraja_tenant_routing import (
 @pytest.fixture
 def session_factory():
     engine = create_engine("sqlite://")
+    Organization.__table__.create(engine)
     PaymentProvider.__table__.create(engine)
     yield sessionmaker(bind=engine)
     engine.dispose()
@@ -20,9 +21,17 @@ def session_factory():
 
 def _provider(session_factory, tenant, shortcode, *, name="M-Pesa", provider_type="payment", status="active"):
     with session_factory() as session:
+        organization_id = f"org-{tenant}"
+        session.merge(Organization(
+            id=organization_id,
+            tenant_id=tenant,
+            name=f"Organization {tenant}",
+            slug=organization_id,
+        ))
         session.add(PaymentProvider(
             id=f"provider-{tenant}-{shortcode}",
             tenant_id=tenant,
+            organization_id=organization_id,
             name=name,
             provider_type=provider_type,
             status=status,

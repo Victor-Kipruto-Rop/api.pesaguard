@@ -44,11 +44,18 @@ def gateway(monkeypatch):
         webhook_app.event_store._ensure_ready()
         session = webhook_app.event_store.Session()
         try:
-            from models import PaymentProvider
+            from models import Organization, PaymentProvider
 
+            session.add(Organization(
+                id="org-tenant-a",
+                tenant_id="tenant-a",
+                name="Tenant A",
+                slug="tenant-a",
+            ))
             provider = PaymentProvider(
                 id="e2e-mpesa-provider",
                 tenant_id="tenant-a",
+                organization_id="org-tenant-a",
                 name="Safaricom M-Pesa",
                 provider_type="mpesa",
                 status="active",

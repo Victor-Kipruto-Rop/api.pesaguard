@@ -28,6 +28,38 @@ def _clean(email: str, tenant_id: str = "login-tenant"):
         session.commit()
 
 
+def test_login_requires_an_email_address_and_normalizes_it(client):
+    email = "email-only@example.com"
+    tenant_id = "email-only-tenant"
+    _clean(email, tenant_id)
+    registration = client.post(
+        "/auth/register",
+        json={"username": "email-only-user", "email": email, "password": "StrongPass123!", "tenant_id": tenant_id},
+    )
+    assert registration.status_code == 201
+    assert client.post(
+        "/auth/verify-email",
+        json={
+            "email": email,
+            "token": registration.get_json()["verification_token"],
+            "tenant_id": tenant_id,
+        },
+    ).status_code == 200
+
+    username_login = client.post(
+        "/auth/login",
+        json={"username": "email-only-user", "password": "StrongPass123!", "tenant_id": tenant_id},
+    )
+    assert username_login.status_code == 401
+
+    email_login = client.post(
+        "/auth/login",
+        json={"email": "  EMAIL-ONLY@EXAMPLE.COM ", "password": "StrongPass123!", "tenant_id": tenant_id},
+    )
+    assert email_login.status_code == 200
+    _clean(email, tenant_id)
+
+
 def test_login_uses_generic_failure_and_audits_authentication_events(client, monkeypatch):
     email = "login-user@example.com"
     tenant_id = "login-tenant"
@@ -54,7 +86,7 @@ def test_login_uses_generic_failure_and_audits_authentication_events(client, mon
     assert unknown.status_code == wrong_password.status_code == 401
     assert unknown.get_json() == wrong_password.get_json() == {
         "error": "invalid_credentials",
-        "message": "Invalid username or password.",
+        "message": "Invalid email or password.",
     }
     early_success = client.post(
         "/auth/login",

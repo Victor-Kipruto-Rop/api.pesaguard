@@ -106,10 +106,10 @@ def extract_canonical_event(payload: Dict[str, Any], tenant_id: str = "default")
 
         return {
             "tenant_id": tenant_id,
-            "TransID": str(meta.get("MpesaReceiptNumber", stk.get("CheckoutRequestID", "unknown"))).strip(),
+            "TransID": str(meta.get("MpesaReceiptNumber", "")).strip(),
             "TransAmount": amount,
             "MSISDN": str(meta.get("PhoneNumber", "")).strip(),
-            "TransTime": str(meta.get("TransactionDate", datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S"))),
+            "TransTime": str(meta.get("TransactionDate", "")).strip(),
             "BusinessShortCode": str(payload.get("BusinessShortCode", "")),
             "TransactionType": "STK_PUSH",
             "raw_payload": payload,
@@ -150,19 +150,40 @@ def _validate_stk_push_callback(stk: Dict[str, Any]) -> Tuple[bool, str]:
         return False, "B2C callback ResultCode must be an integer"
 
     if numeric_result_code != 0:
-        return False, f"STK Push payment failed with ResultCode={result_code}: {stk.get('ResultDesc')}"
+        return False, "STK Push payment was not completed"
+
+    for key in ("MerchantRequestID", "CheckoutRequestID"):
+        value = stk.get(key)
+        if not isinstance(value, str) or not value.strip() or len(value) > 128:
+            return False, f"STK Push callback has an invalid {key}"
 
     callback_metadata = stk.get("CallbackMetadata")
     meta_items = callback_metadata.get("Item") if isinstance(callback_metadata, dict) else None
     if not isinstance(meta_items, list) or not meta_items:
         return False, "STK Push callback missing CallbackMetadata items"
-    if not any(isinstance(item, dict) and item.get("Name") == "Amount" for item in meta_items):
-        return False, "STK Push callback missing transaction amount"
+    required_items = {"Amount", "MpesaReceiptNumber", "TransactionDate", "PhoneNumber"}
+    metadata = {
+        item.get("Name"): item.get("Value")
+        for item in meta_items
+        if isinstance(item, dict) and isinstance(item.get("Name"), str)
+    }
+    if not required_items.issubset(metadata):
+        return False, "STK Push callback is missing transaction details"
     try:
-        amount_item = next(item for item in meta_items if isinstance(item, dict) and item.get("Name") == "Amount")
-        normalize_amount(amount_item.get("Value"))
-    except (StopIteration, NormalizationError):
+        normalize_amount(metadata["Amount"])
+    except NormalizationError:
         return False, "STK Push callback has an invalid transaction amount"
+    receipt = str(metadata["MpesaReceiptNumber"] or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9]{6,20}", receipt):
+        return False, "STK Push callback has an invalid receipt number"
+    try:
+        transaction_date = str(metadata["TransactionDate"])
+        datetime.strptime(transaction_date, "%Y%m%d%H%M%S")
+    except (TypeError, ValueError):
+        return False, "STK Push callback has an invalid transaction date"
+    phone = str(metadata["PhoneNumber"]).strip()
+    if not re.fullmatch(r"254[17]\d{8}", phone):
+        return False, "STK Push callback has an invalid phone number"
 
     return True, ""
 

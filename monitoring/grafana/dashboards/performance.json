@@ -1,0 +1,136 @@
+{
+  "annotations": {"list": []},
+  "editable": false,
+  "graphTooltip": 1,
+  "id": null,
+  "panels": [
+    {
+      "datasource": {"type": "prometheus", "uid": "pesaguard-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "reqps"}, "overrides": []},
+      "gridPos": {"h": 7, "w": 8, "x": 0, "y": 0},
+      "id": 1,
+      "targets": [{"expr": "pesaguard_requests_per_second", "legendFormat": "API requests/sec", "refId": "A"}],
+      "title": "API throughput",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "pesaguard-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "ms"}, "overrides": []},
+      "gridPos": {"h": 7, "w": 8, "x": 8, "y": 0},
+      "id": 2,
+      "targets": [
+        {"expr": "pesaguard_request_p50_ms", "legendFormat": "p50", "refId": "A"},
+        {"expr": "pesaguard_request_p95_ms", "legendFormat": "p95", "refId": "B"},
+        {"expr": "pesaguard_request_p99_ms", "legendFormat": "p99", "refId": "C"}
+      ],
+      "title": "API latency percentiles",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "pesaguard-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "percent"}, "overrides": []},
+      "gridPos": {"h": 7, "w": 8, "x": 16, "y": 0},
+      "id": 3,
+      "targets": [
+        {"expr": "100 * pesaguard_error_rate", "legendFormat": "error rate", "refId": "A"},
+        {"expr": "pesaguard_cpu_percent", "legendFormat": "CPU", "refId": "B"},
+        {"expr": "pesaguard_ram_percent", "legendFormat": "RAM", "refId": "C"}
+      ],
+      "title": "Errors and host utilization",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "pesaguard-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
+      "gridPos": {"h": 7, "w": 8, "x": 0, "y": 7},
+      "id": 4,
+      "targets": [
+        {"expr": "pesaguard_db_connections", "legendFormat": "connections", "refId": "A"},
+        {"expr": "pesaguard_db_pool_usage", "legendFormat": "pool usage", "refId": "B"},
+        {"expr": "pesaguard_db_locks", "legendFormat": "locks", "refId": "C"}
+      ],
+      "title": "Application database pool",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "pesaguard-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
+      "gridPos": {"h": 7, "w": 8, "x": 8, "y": 7},
+      "id": 5,
+      "targets": [
+        {"expr": "pg_stat_activity_count", "legendFormat": "active connections", "refId": "A"},
+        {"expr": "rate(pg_stat_database_xact_commit[5m])", "legendFormat": "commits/sec", "refId": "B"},
+        {"expr": "rate(pg_stat_database_xact_rollback[5m])", "legendFormat": "rollbacks/sec", "refId": "C"}
+      ],
+      "title": "PostgreSQL activity",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "pesaguard-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
+      "gridPos": {"h": 7, "w": 8, "x": 16, "y": 7},
+      "id": 6,
+      "targets": [
+        {"expr": "redis_memory_used_bytes", "legendFormat": "memory bytes", "refId": "A"}
+      ],
+      "title": "Redis memory",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "pesaguard-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
+      "gridPos": {"h": 7, "w": 12, "x": 0, "y": 14},
+      "id": 7,
+      "targets": [
+        {"expr": "pesaguard_transaction_outbox_pending", "legendFormat": "transaction outbox", "refId": "A"},
+        {"expr": "pesaguard_reconciliation_outbox_pending", "legendFormat": "reconciliation outbox", "refId": "B"},
+        {"expr": "pesaguard_kafka_consumer_lag_max", "legendFormat": "maximum Kafka lag", "refId": "C"}
+      ],
+      "title": "Queue backlog and consumer lag",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "pesaguard-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "s"}, "overrides": []},
+      "gridPos": {"h": 7, "w": 12, "x": 12, "y": 14},
+      "id": 8,
+      "targets": [
+        {"expr": "pesaguard_reconciliation_latency_p95_seconds", "legendFormat": "reconciliation p95", "refId": "A"},
+        {"expr": "pesaguard_reconciliation_processing", "legendFormat": "currently processing", "refId": "B"}
+      ],
+      "title": "Reconciliation processing",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "pesaguard-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "percent"}, "overrides": []},
+      "gridPos": {"h": 7, "w": 12, "x": 0, "y": 21},
+      "id": 9,
+      "targets": [
+        {"expr": "100 * sum(rate(redis_keyspace_hits_total[5m])) / clamp_min(sum(rate(redis_keyspace_hits_total[5m]) + rate(redis_keyspace_misses_total[5m])), 1)", "legendFormat": "cache hit ratio", "refId": "A"}
+      ],
+      "title": "Redis cache hit ratio",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "pesaguard-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "ops"}, "overrides": []},
+      "gridPos": {"h": 7, "w": 12, "x": 12, "y": 21},
+      "id": 10,
+      "targets": [
+        {"expr": "rate(redis_commands_processed_total[5m])", "legendFormat": "commands/sec", "refId": "A"}
+      ],
+      "title": "Redis command throughput",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "15s",
+  "schemaVersion": 38,
+  "tags": ["pesaguard", "performance", "operations"],
+  "templating": {"list": []},
+  "time": {"from": "now-1h", "to": "now"},
+  "timezone": "utc",
+  "title": "PesaGuard Performance",
+  "uid": "pesaguard-performance",
+  "version": 1
+}

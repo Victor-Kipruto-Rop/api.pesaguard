@@ -1,10 +1,11 @@
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from action_audit import Base as AuditBase
-from models import Base, ProcessedTransaction, Transaction
+from models import Base, Organization, ProcessedTransaction, ReconciliationMatch, Transaction, UserAccount
 from workflow_models import TenantWorkflowRecord
 from workflow_scheduler import process_queued_reconciliation_runs, run_due_workflows, run_public_status_monitor
 import workflow_scheduler
@@ -134,6 +135,120 @@ def test_due_report_schedule_persists_tenant_scoped_summary(tmp_path):
         assert runs[0].payload["execution_mode"] == "scheduled_persisted_summary"
         assert runs[0].payload["result"]["report_type"] == "reconciliation_summary"
         assert runs[0].payload["result"]["transaction_count"] == 1
+    engine.dispose()
+
+
+def test_reconciliation_digest_requires_opt_in_and_uses_verified_tenant_recipient(tmp_path, monkeypatch):
+    engine = create_engine(f"sqlite:///{tmp_path / 'digest-scheduler.db'}")
+    Base.metadata.create_all(engine)
+    AuditBase.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    now = datetime(2026, 10, 18, 12, 0, tzinfo=timezone.utc)
+    sent = []
+    monkeypatch.setattr(
+        workflow_scheduler,
+        "dispatch_email_template",
+        lambda payload: sent.append(dict(payload))
+        or SimpleNamespace(ok=True, error_code=None),
+    )
+
+    with factory() as session:
+        session.add_all([
+            UserAccount(
+                id="report-owner",
+                tenant_id="tenant-a",
+                username="Report owner",
+                email="OWNER@EXAMPLE.COM",
+                attributes={"email_verified": True},
+            ),
+            Organization(
+                id="organization-a",
+                tenant_id="tenant-a",
+                name="Tenant A",
+                slug="tenant-a",
+                owner_user_id="report-owner",
+                status="active",
+                settings={},
+            ),
+            ReconciliationMatch(
+                id="match-digest-a",
+                tenant_id="tenant-a",
+                transaction_id="txn-a",
+                matched_record={},
+                matching_rules=[],
+                match_score=1,
+                match_timestamp=now,
+                engine_version="test",
+                status="MATCHED",
+                processing_latency_ms=1,
+            ),
+            ReconciliationMatch(
+                id="match-digest-b",
+                tenant_id="tenant-a",
+                transaction_id="txn-b",
+                matched_record=None,
+                matching_rules=[],
+                match_score=0,
+                match_timestamp=now,
+                engine_version="test",
+                status="UNMATCHED",
+                processing_latency_ms=1,
+            ),
+            ReconciliationMatch(
+                id="match-digest-c",
+                tenant_id="tenant-a",
+                transaction_id="txn-c",
+                matched_record=None,
+                matching_rules=[],
+                match_score=0,
+                match_timestamp=now,
+                engine_version="test",
+                status="MISMATCH",
+                processing_latency_ms=1,
+            ),
+            TenantWorkflowRecord(
+                id="report-definition-digest",
+                tenant_id="tenant-a",
+                domain="report_definition",
+                status="scheduled",
+                title="Reconciliation summary",
+                description=None,
+                payload={
+                    "report_type": "reconciliation_summary",
+                    "schedule": {
+                        "cadence": "daily",
+                        "timezone": "Africa/Nairobi",
+                        "enabled": True,
+                        "email_digest": True,
+                        "next_run_at": (now - timedelta(minutes=1)).isoformat(),
+                    },
+                },
+                created_by="report-owner",
+                updated_by="report-owner",
+                created_at=now - timedelta(days=1),
+                updated_at=now - timedelta(days=1),
+            ),
+        ])
+        session.commit()
+
+    stats = run_due_workflows(factory, now=now)
+    assert stats["dispatched"] == 1
+    assert len(sent) == 1
+    assert sent[0]["template"] == "reconciliation_digest"
+    assert sent[0]["to"] == "owner@example.com"
+    assert sent[0]["tenant_id"] == "tenant-a"
+    assert sent[0]["matched_count"] == 1
+    assert sent[0]["unmatched_count"] == 1
+    assert sent[0]["exception_count"] == 1
+    with factory() as session:
+        report = session.query(TenantWorkflowRecord).filter_by(
+            tenant_id="tenant-a",
+            domain="report_run",
+        ).one()
+        assert report.payload["email_digest"]["status"] == "accepted"
+    second = run_due_workflows(factory, now=now)
+    assert second["dispatched"] == 0
+    assert len(sent) == 1
     engine.dispose()
 
 

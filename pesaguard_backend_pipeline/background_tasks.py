@@ -208,6 +208,58 @@ def enqueue_reconciliation_request(
         return {"status": "failed", "error": "queue_unavailable"}
 
 
+def enqueue_mpesa_verification(
+    tenant_id: str,
+    integration_id: str,
+    verification_id: str,
+) -> Dict[str, Any]:
+    """Queue an M-Pesa verification using identifiers only; credentials stay in storage."""
+    try:
+        import redis
+        import rq
+    except ImportError:
+        logger.exception("RQ or Redis is unavailable for M-Pesa verification")
+        return {"status": "failed", "error": "queue_unavailable"}
+
+    job_id = f"mpesa-verification-{verification_id}"
+    try:
+        connection = redis.from_url(
+            REDIS_URL,
+            socket_connect_timeout=5,
+            socket_timeout=5,
+        )
+        queue = rq.Queue(name=RQ_QUEUE_NAME, connection=connection)
+        existing = queue.fetch_job(job_id)
+        if existing is not None:
+            return {"status": "queued", "job_id": job_id, "queue": RQ_QUEUE_NAME}
+
+        enqueue_kwargs: Dict[str, Any] = {
+            "job_id": job_id,
+            "job_timeout": 90,
+        }
+        retry = getattr(rq, "Retry", None)
+        if retry is not None:
+            enqueue_kwargs["retry"] = retry(max=3, interval=[10, 30, 60])
+            callback = getattr(rq, "Callback", None)
+            if callback is not None:
+                enqueue_kwargs["on_failure"] = callback(handle_job_failure)
+        queue.enqueue(
+            "api_core_jobs.verify_mpesa_integration",
+            tenant_id,
+            integration_id,
+            verification_id,
+            **enqueue_kwargs,
+        )
+        return {"status": "queued", "job_id": job_id, "queue": RQ_QUEUE_NAME}
+    except Exception:
+        logger.exception(
+            "Failed to queue M-Pesa verification (tenant_id=%s, integration_id=%s)",
+            tenant_id,
+            integration_id,
+        )
+        return {"status": "failed", "error": "queue_unavailable"}
+
+
 def enqueue_batch_import_drain() -> Dict[str, Any]:
     """Queue a bounded import drain for cron/systemd scheduled execution."""
     try:

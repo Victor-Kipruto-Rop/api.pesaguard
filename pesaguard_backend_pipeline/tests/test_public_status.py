@@ -117,7 +117,7 @@ def test_public_status_probe_urls_use_canonical_domains():
     assert "https://api.pesaguard.co.ke/livez" in probe_urls
     assert "https://www.pesaguard.co.ke/" in probe_urls
     assert "https://app.pesaguard.co.ke/" in probe_urls
-    assert "https://developers.pesaguard.co.ke/" in probe_urls
+    assert "https://docs.pesaguard.co.ke/" in probe_urls
     assert "https://docs.pesaguard.co.ke/" in probe_urls
     assert "https://status.pesaguard.co.ke/" in probe_urls
     assert not any("victorkipruto.com" in url for url in probe_urls)
@@ -508,7 +508,7 @@ def test_maintenance_window_auto_completes_after_scheduled_end(public_status_cli
 
 def test_developer_platform_incidents_and_maintenance_merge_into_central_status(public_status_client, monkeypatch):
     client, _, _, _ = public_status_client
-    monkeypatch.setenv("PESAGUARD_STATUS_DEVELOPER_API_BASE_URL", "https://developers.pesaguard.co.ke")
+    monkeypatch.setenv("PESAGUARD_STATUS_DEVELOPER_API_BASE_URL", "https://docs.pesaguard.co.ke")
     public_status_operations._DEVELOPER_SOURCE_CACHE.update({
         "checked_at": 0.0, "status": "not_configured", "incidents": [], "maintenance": None,
     })
@@ -740,7 +740,7 @@ def test_status_event_detection_returns_all_changed_categories():
 
 
 def test_developer_api_probe_uses_only_a_configured_pesaguard_or_render_origin(monkeypatch):
-    monkeypatch.setenv("PESAGUARD_STATUS_DEVELOPER_API_BASE_URL", "https://developers.pesaguard.co.ke")
+    monkeypatch.setenv("PESAGUARD_STATUS_DEVELOPER_API_BASE_URL", "https://docs.pesaguard.co.ke")
     monkeypatch.delenv("PESAGUARD_STATUS_DEVELOPER_API_URL", raising=False)
     monkeypatch.setitem(public_status._site_cache, "checked_at", 0.0)
     monkeypatch.setitem(public_status._site_cache, "services", [])
@@ -753,7 +753,7 @@ def test_developer_api_probe_uses_only_a_configured_pesaguard_or_render_origin(m
     monkeypatch.setattr(public_status, "_probe_site", fake_probe)
     services = public_status._site_services()
     assert any(item["id"] == "developer-api" for item in services)
-    assert ("developer-api", "https://developers.pesaguard.co.ke/health/ready") in observed
+    assert ("developer-api", "https://docs.pesaguard.co.ke/health/ready") in observed
 
 
 

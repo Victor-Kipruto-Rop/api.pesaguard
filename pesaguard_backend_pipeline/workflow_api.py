@@ -292,6 +292,10 @@ def create_workflow_blueprint(session_factory):
                     return None, "schedule timezone must be a valid IANA timezone"
                 if not isinstance(schedule.get("enabled", True), bool):
                     return None, "schedule enabled must be boolean"
+                if not isinstance(schedule.get("email_digest", False), bool):
+                    return None, "schedule email_digest must be boolean"
+                if schedule.get("email_digest", False) and payload.get("report_type") != "reconciliation_summary":
+                    return None, "email digests are available only for reconciliation summaries"
         elif domain == "report_run":
             if payload.get("report_type") not in {"transactions", "discrepancies", "reconciliation_summary"}:
                 return None, "report_type must be transactions, discrepancies or reconciliation_summary"

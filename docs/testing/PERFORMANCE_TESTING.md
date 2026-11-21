@@ -67,6 +67,6 @@ At minimum, validate syntax and imports, focused unit behavior, cross-tenant iso
 
 ## Open work
 
-- Replace this design baseline with implementation-specific diagrams, schemas, examples, and measured SLOs as the capability matures.
-- Link the final implementation, migration revision, tests, dashboards, and runbook from this document.
+- The guarded k6, synthetic benchmark, and report implementation is maintained in [`performance/`](../../performance/README.md); its current scope and limitations are documented there.
+- API persistence, reconciliation workers, fraud processing, real callback integration, and production capacity remain unverified until run against an isolated, instrumented staging environment.
 - Review this document whenever the public contract, ownership boundary, or recovery behavior changes.

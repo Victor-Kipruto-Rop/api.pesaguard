@@ -9,6 +9,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
@@ -110,7 +111,20 @@ def _incident_belongs_to_tenant(session, incident_id: str, tenant_id: str) -> Op
 @app.after_request
 def _inject_security_headers(response: Response) -> Response:
     """Inject robust security and CORS headers into all API responses."""
-    response.headers["Access-Control-Allow-Origin"] = "*"
+    origin = request.headers.get("Origin", "").strip()
+    configured_origins = {
+        item.strip()
+        for item in os.getenv(
+            "PESAGUARD_CORS_ALLOWED_ORIGINS",
+            "https://www.pesaguard.co.ke,https://app.pesaguard.co.ke,"
+            "https://docs.pesaguard.co.ke,https://status.pesaguard.co.ke",
+        ).split(",")
+        if item.strip()
+    }
+    if origin in configured_origins:
+        response.headers["Access-Control-Allow-Origin"] = origin
+        response.headers["Access-Control-Allow-Credentials"] = "true"
+        response.headers["Vary"] = "Origin"
     response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
     response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
     response.headers["X-Content-Type-Options"] = "nosniff"
@@ -174,7 +188,7 @@ def _verify_credentials(username: str, password: str) -> Optional[Dict[str, Any]
     try:
         computed = _hash_password(password, user["salt_hex"])
     except (KeyError, ValueError):
-        logger.exception("Malformed auth record for username=%s", username)
+        logger.exception("Malformed configured auth record")
         return None
 
     if not hmac.compare_digest(computed, user.get("password_hash_hex", "")):
@@ -190,31 +204,32 @@ if "login" not in app.view_functions and runtime_environment() not in {"staging"
     @app.route("/auth/login", methods=["POST"])
     def login():
         data = request.json or {}
-        username = data.get("username")
+        email_value = data.get("email") if "email" in data else data.get("username")
+        email = str(email_value or "").strip().lower()
         password = data.get("password")
 
-        if not username or not password:
-            return jsonify({"error": "missing_credentials", "message": "Username and password are required."}), 400
+        if not re.fullmatch(r"[^@\s]{1,64}@[^@\s]{1,255}\.[^@\s]{2,63}", email) or not password:
+            return jsonify({"error": "invalid_credentials", "message": "Invalid email or password."}), 401
 
-        user = _verify_credentials(username, password)
+        user = _verify_credentials(email, password)
         if not user:
             from metrics import record_security_event
             record_security_event()
-            logger.warning("Failed login attempt for username=%s", username)
-            return jsonify({"error": "invalid_credentials", "message": "Invalid username or password."}), 401
+            logger.warning("Failed login attempt")
+            return jsonify({"error": "invalid_credentials", "message": "Invalid email or password."}), 401
 
         token = AuthRBAC.generate_token(
-            user_id=f"user_{username}",
-            username=username,
+            user_id=f"user_{email}",
+            username=email,
             tenant_id=user["tenant_id"],
             roles=user.get("roles", ["operator"]),
         )
 
-        logger.info("Successful login for username=%s tenant_id=%s", username, user["tenant_id"])
+        logger.info("Successful login for tenant_id=%s", user["tenant_id"])
         return jsonify({
             "token": token,
-            "user_id": f"user_{username}",
-            "username": username,
+            "user_id": f"user_{email}",
+            "username": email,
             "tenant_id": user["tenant_id"],
             "roles": user.get("roles", ["operator"]),
             "expires_in": AuthRBAC.ACCESS_TOKEN_TTL_MINUTES * 60,

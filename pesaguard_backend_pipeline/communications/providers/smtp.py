@@ -21,6 +21,15 @@ from ..core.exceptions import (
 from ..core.interfaces import NotificationRequest, ProviderMessage
 from .base import ProviderAdapter
 
+try:
+    from pesaguard_backend_pipeline.email_branding import (
+        ensure_branded_email_html,
+        escape_email_value,
+        render_branded_email,
+    )
+except ImportError:
+    from email_branding import ensure_branded_email_html, escape_email_value, render_branded_email
+
 _EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _SUPPORT_REPLY_TO = "support@pesaguard.co.ke"
 _logger = logging.getLogger(__name__)
@@ -39,7 +48,12 @@ def smtp_configuration_error() -> str | None:
         return "SMTP_PORT must be between 1 and 65535."
     use_ssl = _environment_flag("SMTP_USE_SSL", default=False)
     starttls = _smtp_starttls_enabled()
-    if not use_ssl and not starttls:
+    local_mailpit = (
+        os.getenv("PESAGUARD_ENVIRONMENT", "").strip().lower() == "development"
+        and os.getenv("SMTP_HOST", "").strip().lower() == "mailpit"
+        and port == 1025
+    )
+    if not use_ssl and not starttls and not local_mailpit:
         return "SMTP must use SSL or STARTTLS."
     _display_name, sender = parseaddr(os.getenv("SMTP_FROM_EMAIL", "").strip())
     if not _EMAIL_PATTERN.fullmatch(sender):
@@ -229,7 +243,7 @@ class SMTPEmailProvider(ProviderAdapter):
         variables: dict[str, Any] = dict(request.variables or {})
         configured_sender = os.getenv("SMTP_FROM_EMAIL", "").strip()
         configured_name = os.getenv("SMTP_FROM_NAME", "").strip()
-        sender_value = str(variables.get("from_email") or configured_sender).strip()
+        sender_value = configured_sender
         display_name, sender = parseaddr(sender_value)
         if not _EMAIL_PATTERN.fullmatch(sender):
             raise PermanentCommunicationError(
@@ -238,9 +252,7 @@ class SMTPEmailProvider(ProviderAdapter):
             )
         display_name = display_name or configured_name or "PesaGuard"
 
-        reply_to = (
-            str(variables.get("reply_to") or os.getenv("SMTP_REPLY_TO", _SUPPORT_REPLY_TO)).strip()
-        )
+        reply_to = _SUPPORT_REPLY_TO
         _reply_name, reply_address = parseaddr(reply_to)
         if reply_address.lower() != _SUPPORT_REPLY_TO:
             raise PermanentCommunicationError(
@@ -251,7 +263,8 @@ class SMTPEmailProvider(ProviderAdapter):
         message = EmailMessage()
         message["From"] = f"{display_name} <{sender}>"
         message["To"] = recipient
-        message["Subject"] = str(variables.get("subject") or "PesaGuard notification")
+        subject = str(variables.get("subject") or "PesaGuard notification")
+        message["Subject"] = subject
         message["Reply-To"] = _SUPPORT_REPLY_TO
         key = request.idempotency_key or request.notification_id or recipient
         message_id_hash = hashlib.sha256(key.encode("utf-8")).hexdigest()
@@ -259,8 +272,12 @@ class SMTPEmailProvider(ProviderAdapter):
         message["X-PesaGuard-Event"] = str(variables.get("purpose") or "transactional")
         message.set_content(request.message)
         markup = variables.get("html")
-        if isinstance(markup, str):
-            message.add_alternative(markup, subtype="html")
+        if isinstance(markup, str) and markup.strip():
+            branded_markup = ensure_branded_email_html(markup, title=subject, preheader=subject)
+        else:
+            safe_message = escape_email_value(request.message).replace("\n", "<br>")
+            branded_markup = render_branded_email(subject, subject, f"<p>{safe_message}</p>")
+        message.add_alternative(branded_markup, subtype="html")
 
         try:
             with _authenticated_smtp() as server:

@@ -22,15 +22,22 @@ def webhook_client(monkeypatch):
 
         webhook_app = importlib.reload(webhook_app)
         webhook_app.app.config.update(TESTING=True)
-        from models import PaymentProvider
+        from models import Organization, PaymentProvider
 
         webhook_app.event_store._ensure_ready()
         with webhook_app.event_store.Session() as session:
+            session.add(Organization(
+                id="org-tenant-a",
+                tenant_id="tenant-a",
+                name="Tenant A",
+                slug="tenant-a",
+            ))
             session.add(PaymentProvider(
                 id="provider-tenant-a-123456",
                 tenant_id="tenant-a",
+                organization_id="org-tenant-a",
                 name="M-Pesa",
-                provider_type="payment",
+                provider_type="mpesa",
                 status="active",
                 account_configuration={"shortcode": "123456"},
                 credentials={},
@@ -95,7 +102,7 @@ def dashboard_client(monkeypatch):
             yield client, app_2
 
 
-def test_webhook_rejects_oversized_payload_and_bad_source(webhook_client):
+def test_webhook_rejects_oversized_payload_and_bad_source(webhook_client, monkeypatch):
     response = webhook_client.post(
         "/webhook/mpesa/confirmation",
         data=b"{" + b"a" * 1025 + b"}",
@@ -103,10 +110,10 @@ def test_webhook_rejects_oversized_payload_and_bad_source(webhook_client):
     )
     assert response.status_code == 413
 
+    monkeypatch.setenv("DARAJA_ALLOWED_IPS", "192.0.2.1")
     response = webhook_client.post(
         "/webhook/mpesa/confirmation",
         json={"TransactionType": "Pay Bill", "TransID": "abc", "TransTime": "20240101120000", "TransAmount": "10", "BusinessShortCode": "123456", "MSISDN": "254700000000"},
-        headers={"X-Daraja-Shared-Secret": "wrong-secret"},
     )
     assert response.status_code == 403
 
@@ -187,14 +194,22 @@ def test_webhook_accepts_valid_source_and_replays_are_ignored(webhook_client):
     first_response = webhook_client.post(
         "/webhook/mpesa/confirmation",
         json=payload,
-        headers={"X-Daraja-Shared-Secret": "test-secret"},
     )
     assert first_response.status_code == 200
+    import app as webhook_app
+    from models import PaymentProvider, Transaction
+
+    with webhook_app.event_store.Session() as session:
+        provider = session.query(PaymentProvider).filter_by(id="provider-tenant-a-123456").one()
+        transaction = session.query(Transaction).filter_by(
+            tenant_id="tenant-a",
+            trans_id="ABC-123",
+        ).one()
+        assert transaction.provider == "mpesa"
 
     duplicate_response = webhook_client.post(
         "/webhook/mpesa/confirmation",
         json=payload,
-        headers={"X-Daraja-Shared-Secret": "test-secret"},
     )
     assert duplicate_response.status_code == 200
     assert "duplicate ignored" in duplicate_response.get_json()["ResultDesc"].lower()
@@ -256,6 +271,26 @@ def test_webhook_health_returns_ok_when_services_available(webhook_client, monke
     response = webhook_client.get("/health")
     assert response.status_code in (200, 503)
     assert "status" in response.json
+
+
+def test_webhook_health_redacts_dependency_error_details(webhook_client, monkeypatch):
+    import app as webhook_app
+
+    monkeypatch.setattr(webhook_app, "build_health_payload", lambda: {
+        "status": "failed",
+        "service": "pesaguard",
+        "checks": {
+            "database": {"status": "failed", "error": "postgres://user:secret@db.internal"},
+            "redis": {"status": "failed", "error": "redis://user:secret@cache.internal"},
+        },
+    })
+
+    response = webhook_client.get("/health")
+
+    assert response.status_code == 503
+    assert "secret" not in response.get_data(as_text=True)
+    assert response.json["checks"]["database"] == {"status": "failed"}
+    assert response.json["checks"]["redis"] == {"status": "failed"}
 
 
 def test_webhook_liveness_does_not_check_dependencies(webhook_client, monkeypatch):

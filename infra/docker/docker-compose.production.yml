@@ -1,0 +1,110 @@
+x-authenticated-redis-environment: &authenticated-redis-environment
+  PESAGUARD_EVENT_STATE_REDIS_URL: ${PESAGUARD_EVENT_STATE_REDIS_URL_DOCKER:?PESAGUARD_EVENT_STATE_REDIS_URL_DOCKER must be set}
+
+services:
+  postgres:
+    ports: !override []
+
+  redis:
+    command:
+      - sh
+      - -c
+      - exec redis-server --appendonly yes --requirepass "$${REDIS_PASSWORD}"
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set}
+    ports: !override []
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - REDISCLI_AUTH="$${REDIS_PASSWORD}" redis-cli ping | grep -q PONG
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  provision_service_roles:
+    image: postgres:16
+    restart: "no"
+    env_file: !override []
+    environment:
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGDATABASE: postgres
+      PGUSER: ${POSTGRES_USER:?POSTGRES_USER must be set}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+      PESAGUARD_API_DB: ${PESAGUARD_API_DB:?PESAGUARD_API_DB must be set}
+      PESAGUARD_API_DB_USER: ${PESAGUARD_API_DB_USER:?PESAGUARD_API_DB_USER must be set}
+      PESAGUARD_API_DB_PASSWORD: ${PESAGUARD_API_DB_PASSWORD:?PESAGUARD_API_DB_PASSWORD must be set}
+      PESAGUARD_STATUS_DB: ${PESAGUARD_STATUS_DB:?PESAGUARD_STATUS_DB must be set}
+      PESAGUARD_STATUS_DB_USER: ${PESAGUARD_STATUS_DB_USER:?PESAGUARD_STATUS_DB_USER must be set}
+      PESAGUARD_STATUS_DB_PASSWORD: ${PESAGUARD_STATUS_DB_PASSWORD:?PESAGUARD_STATUS_DB_PASSWORD must be set}
+      PESAGUARD_METRICS_DB_USER: ${PESAGUARD_METRICS_DB_USER:?PESAGUARD_METRICS_DB_USER must be set}
+      PESAGUARD_METRICS_DB_PASSWORD: ${PESAGUARD_METRICS_DB_PASSWORD:?PESAGUARD_METRICS_DB_PASSWORD must be set}
+    volumes:
+      - ./postgres/provision_service_roles.sql:/provision_service_roles.sql:ro
+    command: ["psql", "-v", "ON_ERROR_STOP=1", "-f", "/provision_service_roles.sql"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  migrate:
+    env_file: !override
+      - ${PESAGUARD_RUNTIME_ENV_DIR:?PESAGUARD_RUNTIME_ENV_DIR must be set}/migrate.env
+    environment:
+      DATABASE_URL: ${DATABASE_URL_MIGRATIONS:?DATABASE_URL_MIGRATIONS must be set}
+      PYTHON_DOTENV_DISABLED: "1"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      provision_service_roles:
+        condition: service_completed_successfully
+
+  webhook_receiver:
+    env_file: !override
+      - ${PESAGUARD_RUNTIME_ENV_DIR:?PESAGUARD_RUNTIME_ENV_DIR must be set}/webhook_receiver.env
+    environment: *authenticated-redis-environment
+
+  reconciliation_job:
+    env_file: !override
+      - ${PESAGUARD_RUNTIME_ENV_DIR:?PESAGUARD_RUNTIME_ENV_DIR must be set}/reconciliation_job.env
+    environment: *authenticated-redis-environment
+
+  dashboard_api:
+    env_file: !override
+      - ${PESAGUARD_RUNTIME_ENV_DIR:?PESAGUARD_RUNTIME_ENV_DIR must be set}/dashboard_api.env
+    environment:
+      <<: *authenticated-redis-environment
+      PESAGUARD_IMPORT_OBJECT_STORAGE: /var/lib/pesaguard/imports
+    volumes:
+      - api_import_data:/var/lib/pesaguard/imports
+
+  workflow_scheduler:
+    env_file: !override
+      - ${PESAGUARD_RUNTIME_ENV_DIR:?PESAGUARD_RUNTIME_ENV_DIR must be set}/workflow_scheduler.env
+    environment: *authenticated-redis-environment
+
+  rq_worker:
+    env_file: !override
+      - ${PESAGUARD_RUNTIME_ENV_DIR:?PESAGUARD_RUNTIME_ENV_DIR must be set}/rq_worker.env
+    environment:
+      <<: *authenticated-redis-environment
+      PESAGUARD_IMPORT_OBJECT_STORAGE: /var/lib/pesaguard/imports
+    volumes:
+      - api_import_data:/var/lib/pesaguard/imports
+
+  communications_worker:
+    env_file: !override
+      - ${PESAGUARD_RUNTIME_ENV_DIR:?PESAGUARD_RUNTIME_ENV_DIR must be set}/communications_worker.env
+    environment: *authenticated-redis-environment
+
+  postgres_exporter:
+    environment:
+      DATA_SOURCE_URI: postgres:5432/${PESAGUARD_API_DB}?sslmode=disable
+      DATA_SOURCE_USER: ${PESAGUARD_METRICS_DB_USER:?PESAGUARD_METRICS_DB_USER must be set}
+      DATA_SOURCE_PASS: ${PESAGUARD_METRICS_DB_PASSWORD:?PESAGUARD_METRICS_DB_PASSWORD must be set}
+
+  redis_exporter:
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set}
+
+volumes:
+  api_import_data:
