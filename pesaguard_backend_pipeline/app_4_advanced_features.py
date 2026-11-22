@@ -134,7 +134,10 @@ from pesaguard_backend_pipeline.communications.mailer import (
     send_welcome_onboarding_email,
     send_team_invite_email,
 )
-from pesaguard_backend_pipeline.security_helpers import get_client_ip
+from pesaguard_backend_pipeline.security_helpers import (
+    get_client_ip,
+    is_trusted_proxy_request,
+)
 
 configure_logging = lambda: None  # Import from logging_utils if available
 logger = logging.getLogger("pesaguard.advanced_features")
@@ -527,7 +530,11 @@ def _auth_risk_policy_for_tenant(tenant_id: Optional[str]) -> Dict[str, Any]:
 
 def _trusted_location_from_request() -> Dict[str, Any]:
     """Read proxy-provided geo data only when deployment explicitly trusts that proxy."""
-    if os.getenv("PESAGUARD_TRUST_GEO_HEADERS", "0").strip().lower() not in {"1", "true", "yes"}:
+    if (
+        os.getenv("PESAGUARD_TRUST_GEO_HEADERS", "0").strip().lower()
+        not in {"1", "true", "yes"}
+        or not is_trusted_proxy_request(request)
+    ):
         return {}
     location: Dict[str, Any] = {}
     country = request.headers.get("X-Geo-Country", "").strip().upper()
@@ -547,7 +554,11 @@ def _trusted_location_from_request() -> Dict[str, Any]:
 
 
 def _login_alert_country() -> str:
-    if os.getenv("PESAGUARD_TRUST_GEO_HEADERS", "0").strip().lower() not in {"1", "true", "yes"}:
+    if (
+        os.getenv("PESAGUARD_TRUST_GEO_HEADERS", "0").strip().lower()
+        not in {"1", "true", "yes"}
+        or not is_trusted_proxy_request(request)
+    ):
         return "Unknown"
     for header in ("CF-IPCountry", "X-Vercel-IP-Country", "X-Geo-Country"):
         country = request.headers.get(header, "").strip().upper()
@@ -978,6 +989,7 @@ def _set_auth_refresh_cookie(response: Response, token: str) -> None:
 def _auth_session_cookie_options() -> Dict[str, Any]:
     options = _auth_refresh_cookie_options()
     options["path"] = "/"
+    options["max_age"] = AuthRBAC.ACCESS_TOKEN_TTL_MINUTES * 60
     return options
 
 
@@ -1008,6 +1020,10 @@ def _delete_auth_session_cookie(response: Response) -> None:
         httponly=options["httponly"],
         samesite=options["samesite"],
     )
+
+
+def _new_session_id(prefix: str = "sess") -> str:
+    return f"{prefix}_{secrets.token_urlsafe(32)}"
 
 
 @app.after_request
@@ -1047,14 +1063,28 @@ def _inject_security_headers(response: Response) -> Response:
     if request_path.endswith("/auth/logout") and response.status_code < 400:
         _delete_auth_refresh_cookie(response)
         _delete_auth_session_cookie(response)
+    elif request_path.endswith("/auth/refresh") and response.status_code == 401:
+        _delete_auth_refresh_cookie(response)
+        _delete_auth_session_cookie(response)
+    elif response.status_code == 401 and request.cookies.get("pesaguard_session"):
+        _delete_auth_session_cookie(response)
     elif "/auth/" in request_path and response.is_json:
         payload = response.get_json(silent=True)
-        if isinstance(payload, dict) and isinstance(payload.get("data"), dict):
-            payload = payload["data"]
-        refresh_token = payload.get("refresh_token") if isinstance(payload, dict) else None
+        token_payload = payload
+        if isinstance(token_payload, dict) and isinstance(token_payload.get("data"), dict):
+            token_payload = token_payload["data"]
+        access_token = (
+            token_payload.get("access_token") or token_payload.get("token")
+            if isinstance(token_payload, dict)
+            else None
+        )
+        if isinstance(access_token, str) and access_token.strip():
+            _set_auth_session_cookie(response, access_token.strip())
+        refresh_token = token_payload.get("refresh_token") if isinstance(token_payload, dict) else None
         if isinstance(refresh_token, str) and refresh_token.strip():
             _set_auth_refresh_cookie(response, refresh_token.strip())
-            _set_auth_session_cookie(response, refresh_token.strip())
+            token_payload.pop("refresh_token", None)
+            response.set_data(json.dumps(payload, separators=(",", ":"), ensure_ascii=False))
     return response
 
 
@@ -1761,7 +1791,7 @@ def _create_email_verification_state(
             recipient=account.email or "",
             purpose="email_verification",
             ttl_seconds=300,
-            ip_address=request.remote_addr if request else None,
+            ip_address=get_client_ip(request) if request else None,
             context=challenge_context,
             allow_immediate_retry=retry_after_delivery_failure,
         )
@@ -2768,9 +2798,10 @@ def _revoke_user_sessions(user_id: str, tenant_id: str, reason: str) -> None:
 
 
 def _issue_refresh_and_access_tokens(user_record: UserAccount, device_id: Optional[str] = None, user_agent: Optional[str] = None, ip_address: Optional[str] = None):
-    session_id = f"sess_{uuid.uuid4().hex[:12]}"
+    session_id = _new_session_id()
     roles = list(user_record.roles or []) or ["operator"]
     attrs = dict(user_record.attributes or {})
+    organization_id = str(attrs.get("organization_id") or "").strip() or None
     email_verified = bool(attrs.get("email_verified", False))
     onboarding_completed = bool(attrs.get("onboarding_completed", False))
     access_token = AuthRBAC.generate_token(
@@ -2779,6 +2810,7 @@ def _issue_refresh_and_access_tokens(user_record: UserAccount, device_id: Option
         tenant_id=user_record.tenant_id,
         roles=roles,
         session_id=session_id,
+        organization_id=organization_id,
         email_verified=email_verified,
         onboarding_completed=onboarding_completed,
     )
@@ -2788,6 +2820,7 @@ def _issue_refresh_and_access_tokens(user_record: UserAccount, device_id: Option
         tenant_id=user_record.tenant_id,
         roles=roles,
         session_id=session_id,
+        organization_id=organization_id,
         device_id=device_id,
         user_agent=user_agent,
         ip_address=ip_address,
@@ -2811,6 +2844,10 @@ def _create_session_record(
     risk_result: Optional[Dict[str, Any]] = None,
 ) -> None:
     now = _now_utc()
+    attributes = dict(user_record.attributes or {})
+    roles = AuthRBAC._normalize_roles_for_token(list(user_record.roles or []) or ["operator"])
+    permissions = AuthRBAC._get_permissions_for_roles(roles)
+    organization_id = organization_id or str(attributes.get("organization_id") or "").strip() or None
     absolute_expires_at = now + timedelta(days=max(1, int(os.getenv("PESAGUARD_SESSION_ABSOLUTE_TIMEOUT_DAYS", "30"))))
     session = SessionLocal()
     try:
@@ -2844,10 +2881,12 @@ def _create_session_record(
             authentication_method=authentication_method,
             mfa_verified=mfa_verified,
             session_metadata={
-                "source": "local-password",
+                "source": authentication_method,
                 "device_id": device_id,
-                "email_verified": bool((user_record.attributes or {}).get("email_verified", False)),
-                "onboarding_completed": bool((user_record.attributes or {}).get("onboarding_completed", False)),
+                "email_verified": bool(attributes.get("email_verified", False)),
+                "onboarding_completed": bool(attributes.get("onboarding_completed", False)),
+                "roles": roles,
+                "permissions": permissions,
                 "risk": {
                     "score": (risk_result or {}).get("risk_score", 0),
                     "level": (risk_result or {}).get("risk_level", "low"),
@@ -3182,7 +3221,7 @@ def _authentication_audit(
         details = {
             "identifier_hash": _password_reset_token_hash(identifier or ""),
             "reason": reason or "unspecified",
-            "source_ip_hash": _password_reset_token_hash(request.remote_addr or ""),
+            "source_ip_hash": _password_reset_token_hash(get_client_ip(request) or ""),
         }
         session.add(ActionAuditEntry(
             tenant_id=str(tenant_id or "default"),
@@ -3366,12 +3405,22 @@ def _start_login_email_mfa_challenge(
 ) -> Response:
     session = SessionLocal()
     try:
+        latest_challenge = session.query(CommunicationOtpChallenge).filter_by(
+            tenant_id=account.tenant_id,
+            recipient=account.email or "",
+            purpose="login_mfa",
+        ).order_by(CommunicationOtpChallenge.created_at.desc()).first()
+        allow_immediate_retry = bool(
+            latest_challenge
+            and (latest_challenge.context_json or {}).get("delivery_failed")
+        )
         challenge, code = issue_otp(
             session,
             tenant_id=account.tenant_id,
             recipient=account.email or "",
             purpose="login_mfa",
-            ip_address=request.remote_addr,
+            ip_address=get_client_ip(request),
+            allow_immediate_retry=allow_immediate_retry,
             context={
                 "user_id": account.id,
                 "next_path": next_path,
@@ -3383,12 +3432,30 @@ def _start_login_email_mfa_challenge(
         delivered = send_login_security_otp_email(
             to=account.email or "",
             code=code,
-            ip_address=request.remote_addr or "unknown",
+            ip_address=get_client_ip(request) or "unknown",
             device=request.headers.get("User-Agent", "Unknown device")[:160],
             user_id=account.id,
             otp_window_id=challenge.id,
             expires_in_minutes=5,
         )
+        if not delivered.ok:
+            challenge.consumed_at = datetime.now(timezone.utc)
+            challenge.context_json = {
+                **(challenge.context_json or {}),
+                "delivery_status": "FAILED",
+                "delivery_failed": True,
+            }
+            session.commit()
+            return _api_error(
+                "login_email_delivery_failed",
+                "We couldn't send a sign-in verification code. Please try again.",
+                503,
+            )
+        challenge.context_json = {
+            **(challenge.context_json or {}),
+            "delivery_status": "SENT",
+        }
+        session.commit()
         resend_available_at = (
             challenge.last_sent_at or challenge.created_at
         ) + timedelta(seconds=60)
@@ -3431,6 +3498,24 @@ def _start_login_email_mfa_challenge(
         session.close()
 
 
+def _get_unique_login_account_by_email(
+    email: str,
+    tenant_id: Optional[str] = None,
+) -> Optional[UserAccount]:
+    normalized = (email or "").strip().lower()
+    if not normalized:
+        return None
+    session = SessionLocal()
+    try:
+        query = session.query(UserAccount).filter(UserAccount.email == normalized)
+        if tenant_id:
+            query = query.filter(UserAccount.tenant_id == tenant_id)
+        accounts = query.order_by(UserAccount.created_at.desc()).limit(2).all()
+        return accounts[0] if len(accounts) == 1 else None
+    finally:
+        session.close()
+
+
 @_idempotent_route("/auth/login", methods=["POST"])
 @rate_limit(max_requests_per_minute=30, tokens_per_request=1, endpoint_name="auth_login", fail_closed=True)
 def login():
@@ -3440,7 +3525,8 @@ def login():
     # Keep the legacy request field only as an email alias; usernames are no longer login identifiers.
     username = _normalize_registration_email(email_value)
     password = data.get("password")
-    tenant_id = str(data.get("tenant_id") or "default").strip() or "default"
+    requested_tenant_id = str(data.get("tenant_id") or "").strip() or None
+    tenant_id = requested_tenant_id or "default"
     supplied_device_id = data.get("device_id")
     device_id = str(supplied_device_id or uuid.uuid4().hex).strip()
     if len(device_id) > 255 or not re.fullmatch(r"[A-Za-z0-9._:-]+", device_id):
@@ -3448,7 +3534,7 @@ def login():
     device_throttle_id = str(supplied_device_id or "").strip()
     if not device_throttle_id:
         device_throttle_id = hashlib.sha256(
-            f"{request.headers.get('User-Agent', '')}\0{request.remote_addr or ''}".encode("utf-8")
+            f"{request.headers.get('User-Agent', '')}\0{get_client_ip(request) or ''}".encode("utf-8")
         ).hexdigest()
     location_info = _trusted_location_from_request()
 
@@ -3464,7 +3550,9 @@ def login():
         _authentication_audit(tenant_id, "login.failed", "failure", identifier=str(username or ""), reason="missing_credentials")
         return jsonify({"error": "invalid_credentials", "message": "Invalid email or password."}), 401
 
-    user_record = _get_user_account_by_email(username, tenant_id)
+    user_record = _get_unique_login_account_by_email(username, requested_tenant_id)
+    if user_record is not None:
+        tenant_id = user_record.tenant_id
 
     if user_record is not None:
         if user_record.status in {"suspended", "deactivated", "deleted"}:
@@ -3510,7 +3598,7 @@ def login():
                 user_record,
                 tenant_id=tenant_id,
                 identifier=str(username),
-                ip_address=request.remote_addr,
+                ip_address=get_client_ip(request),
                 device_id=device_throttle_id,
             )
             if failure_state.get("limiter_unavailable"):
@@ -3581,7 +3669,7 @@ def login():
         risk_result, revoked_device = _assess_login_risk(
             user_record,
             device_id,
-            request.remote_addr,
+            get_client_ip(request),
             request.headers.get("User-Agent"),
             location_info,
         )
@@ -3602,15 +3690,14 @@ def login():
 
         risk_requires_mfa = risk_result.get("action") == "require_mfa"
         if risk_requires_mfa and not user_record.mfa_enabled:
-            _authentication_audit(tenant_id, "login.risk_step_up_required", "denied", user_id=user_record.id, identifier=str(username), reason="mfa_enrollment_required")
-            return jsonify({
-                "error": "risk_mfa_enrollment_required",
-                "message": "This sign-in requires multi-factor authentication enrollment.",
-                "risk_level": risk_result["risk_level"],
-                "risk_score": risk_result["risk_score"],
-                "signals": risk_result["signals"],
-            }), 403
-
+            _authentication_audit(
+                tenant_id,
+                "login.risk_step_up_required",
+                "partial",
+                user_id=user_record.id,
+                identifier=str(username),
+                reason="email_otp_step_up_required",
+            )
         if _mfa_is_required(user_record) and not user_record.mfa_enabled:
             _authentication_audit(tenant_id, "login.failed", "denied", user_id=user_record.id, identifier=str(username), reason="mfa_enrollment_required")
             return jsonify({"error": "mfa_enrollment_required", "message": "Administrator MFA enrollment is required before login."}), 403
@@ -3701,14 +3788,14 @@ def login():
             user_record,
             device_id=device_id,
             user_agent=request.headers.get("User-Agent"),
-            ip_address=request.remote_addr,
+            ip_address=get_client_ip(request),
         )
         _create_session_record(
             user_record,
             session_id,
             device_id,
             request.headers.get("User-Agent"),
-            request.remote_addr,
+            get_client_ip(request),
             authentication_method="password+mfa" if mfa_verified else "password",
             mfa_verified=mfa_verified,
             location_info=location_info,
@@ -3764,7 +3851,7 @@ def login():
             failure_state = _record_login_failure(
                 unknown_user,
                 tenant_id=tenant_id,
-                ip_address=request.remote_addr,
+                ip_address=get_client_ip(request),
                 device_id=device_throttle_id,
                 identifier=str(username),
                 persist_account=False,
@@ -3807,13 +3894,15 @@ def login():
 
     user_id = f"user_{username}"
     roles = user.get("roles", ["operator"])
-    session_id = f"sess_{uuid.uuid4().hex[:12]}"
+    session_id = _new_session_id()
+    organization_id = str(user.get("organization_id") or "").strip() or None
     token = AuthRBAC.generate_token(
         user_id=user_id,
         username=username,
         tenant_id=user["tenant_id"],
         roles=roles,
         session_id=session_id,
+        organization_id=organization_id,
     )
     refresh_token = AuthRBAC.generate_refresh_token(
         user_id=user_id,
@@ -3821,9 +3910,10 @@ def login():
         tenant_id=user["tenant_id"],
         roles=roles,
         session_id=session_id,
+        organization_id=organization_id,
         device_id=device_id,
         user_agent=request.headers.get("User-Agent"),
-        ip_address=request.remote_addr,
+        ip_address=get_client_ip(request),
     )
 
     legacy_email = user.get("email") or (username if "@" in str(username) else None)
@@ -3887,7 +3977,7 @@ def verify_login_email_otp():
             account,
             device_id=device_id,
             user_agent=request.headers.get("User-Agent"),
-            ip_address=request.remote_addr,
+            ip_address=get_client_ip(request),
         )
         location_info = _trusted_location_from_request()
         _create_session_record(
@@ -3895,7 +3985,7 @@ def verify_login_email_otp():
             session_id,
             device_id,
             request.headers.get("User-Agent"),
-            request.remote_addr,
+            get_client_ip(request),
             authentication_method="password+email_otp",
             mfa_verified=True,
             location_info=location_info,
@@ -3941,16 +4031,16 @@ def verify_login_email_otp():
 @_idempotent_route("/auth/refresh", methods=["POST"])
 @rate_limit(max_requests_per_minute=30, tokens_per_request=1, endpoint_name="auth_refresh", fail_closed=True)
 def refresh_auth_tokens():
-    """Rotate a single-use refresh token and return its replacement token pair."""
+    """Rotate a single-use refresh token using the HttpOnly refresh cookie."""
     payload = request.get_json(silent=True)
     if payload is None:
         payload = {}
     if not isinstance(payload, dict):
         return _api_error("invalid_request", "A JSON object is required.", 400)
-    token = payload.get("refresh_token") or request.cookies.get(
+    token = request.cookies.get(
         os.getenv("PESAGUARD_REFRESH_COOKIE_NAME", "pesaguard_refresh_token").strip()
         or "pesaguard_refresh_token"
-    ) or request.cookies.get("pesaguard_session")
+    )
     if not isinstance(token, str) or not token.strip():
         return _api_error("session_expired", "Your session expired. Verify your email to continue.", 401)
 
@@ -3959,7 +4049,7 @@ def refresh_auth_tokens():
             token.strip(),
             device_id=payload.get("device_id"),
             user_agent=request.headers.get("User-Agent"),
-            ip_address=request.remote_addr,
+            ip_address=get_client_ip(request),
         )
     except RefreshTokenRotationInProgress:
         response = jsonify({
@@ -3982,11 +4072,31 @@ def refresh_auth_tokens():
     lifecycle = dict(account.attributes or {}) if account is not None else {}
     email_verified = bool(lifecycle.get("email_verified", False))
     onboarding_completed = bool(lifecycle.get("onboarding_completed", False))
+    organization_id = str(lifecycle.get("organization_id") or user.organization_id or "").strip() or None
+    if organization_id and user.session_id:
+        with SessionLocal() as bind_session:
+            session_record = bind_session.query(UserSession).filter_by(
+                id=user.session_id,
+                user_id=user.user_id,
+                tenant_id=user.tenant_id,
+                active=True,
+                state="ACTIVE",
+            ).with_for_update().one_or_none()
+            if session_record is None or (
+                session_record.organization_id is not None
+                and session_record.organization_id != organization_id
+            ):
+                return _api_error("session_expired", "Your session expired. Verify your email to continue.", 401)
+            if session_record.organization_id is None:
+                session_record.organization_id = organization_id
+                bind_session.commit()
     access_token = AuthRBAC.generate_token(
         user_id=user.user_id,
         username=user.username,
         tenant_id=user.tenant_id,
         roles=user.roles,
+        session_id=user.session_id,
+        organization_id=organization_id,
         email_verified=email_verified,
         onboarding_completed=onboarding_completed,
     )
@@ -4264,14 +4374,14 @@ def verify_email():
         verified_account,
         device_id=data.get("device_id"),
         user_agent=request.headers.get("User-Agent"),
-        ip_address=request.remote_addr,
+        ip_address=get_client_ip(request),
     )
     _create_session_record(
         verified_account,
         session_id,
         data.get("device_id"),
         request.headers.get("User-Agent"),
-        request.remote_addr,
+        get_client_ip(request),
         authentication_method="email_verification",
     )
     onboarding_completed = bool(
@@ -6681,7 +6791,7 @@ def _session_step_up_challenge(
         recipient=account.email or "",
         purpose="session_step_up",
         ttl_seconds=300,
-        ip_address=request.remote_addr,
+        ip_address=get_client_ip(request),
         context={
             "user_id": account.id,
             "next_path": next_path,
@@ -6710,7 +6820,7 @@ def _deliver_session_step_up(
     result = send_login_security_otp_email(
         to=account.email or "",
         code=code,
-        ip_address=request.remote_addr or "unknown",
+        ip_address=get_client_ip(request) or "unknown",
         device=request.headers.get("User-Agent", "Unknown device")[:160],
         user_id=account.id,
         otp_window_id=challenge.id,
@@ -6999,14 +7109,14 @@ def verify_session_step_up():
             stored,
             device_id=data.get("device_id"),
             user_agent=request.headers.get("User-Agent"),
-            ip_address=request.remote_addr,
+            ip_address=get_client_ip(request),
         )
         _create_session_record(
             stored,
             session_id,
             data.get("device_id"),
             request.headers.get("User-Agent"),
-            request.remote_addr,
+            get_client_ip(request),
             authentication_method="session_step_up",
             mfa_verified=True,
         )
@@ -8653,7 +8763,7 @@ def _link_google_account(claims: Dict[str, Any]) -> tuple[UserAccount, bool]:
             welcome_required = was_unverified
 
         device_id = uuid.uuid4().hex
-        session_id = f"sess_{uuid.uuid4().hex[:12]}"
+        session_id = _new_session_id()
         user_agent = request.headers.get("User-Agent")
         ip_address = get_client_ip(request)
         onboarding_completed = bool((account.attributes or {}).get("onboarding_completed", False))
@@ -8664,6 +8774,7 @@ def _link_google_account(claims: Dict[str, Any]) -> tuple[UserAccount, bool]:
             id=session_id,
             tenant_id=account.tenant_id,
             user_id=account.id,
+            organization_id=str((account.attributes or {}).get("organization_id") or "").strip() or None,
             device_id=device_id,
             user_agent=user_agent,
             ip_address=ip_address,
@@ -8681,6 +8792,10 @@ def _link_google_account(claims: Dict[str, Any]) -> tuple[UserAccount, bool]:
                 "device_id": device_id,
                 "email_verified": True,
                 "onboarding_completed": onboarding_completed,
+                "roles": AuthRBAC._normalize_roles_for_token(list(account.roles or []) or ["operator"]),
+                "permissions": AuthRBAC._get_permissions_for_roles(
+                    AuthRBAC._normalize_roles_for_token(list(account.roles or []) or ["operator"])
+                ),
             },
         ))
         identity = session.get(UserIdentity, account.id)
@@ -8715,13 +8830,25 @@ def _google_sign_in_response(account: UserAccount, next_path: str) -> Response:
     ip_address = account._google_ip_address
     roles = list(account.roles or []) or ["operator"]
     attributes = dict(account.attributes or {})
+    organization_id = str(attributes.get("organization_id") or "").strip() or None
     onboarding_completed = bool(attributes.get("onboarding_completed", False))
+    access_token = AuthRBAC.generate_token(
+        user_id=account.id,
+        username=account.username,
+        tenant_id=account.tenant_id,
+        roles=roles,
+        session_id=session_id,
+        organization_id=organization_id,
+        email_verified=True,
+        onboarding_completed=onboarding_completed,
+    )
     refresh_token = AuthRBAC.generate_refresh_token(
         user_id=account.id,
         username=account.username,
         tenant_id=account.tenant_id,
         roles=roles,
         session_id=session_id,
+        organization_id=organization_id,
         device_id=device_id,
         user_agent=user_agent,
         ip_address=ip_address,
@@ -8737,7 +8864,7 @@ def _google_sign_in_response(account: UserAccount, next_path: str) -> Response:
         code=302,
     )
     _set_auth_refresh_cookie(response, refresh_token)
-    _set_auth_session_cookie(response, refresh_token)
+    _set_auth_session_cookie(response, access_token)
     return _clear_google_oauth_cookie(response)
 
 
@@ -9018,7 +9145,7 @@ def oidc_token():
             data.get("refresh_token", ""),
             device_id=data.get("device_id"),
             user_agent=request.headers.get("User-Agent"),
-            ip_address=request.remote_addr,
+            ip_address=get_client_ip(request),
         )
         if rotated is None:
             return _api_error("invalid_grant", "Refresh token is invalid, expired, revoked, or already used.", 401)
@@ -9048,13 +9175,14 @@ def oidc_token():
         501,
     )
 
-    session_id = f"oidc_{uuid.uuid4().hex[:12]}"
+    session_id = _new_session_id("oidc")
     access_token = AuthRBAC.generate_token(
         user_id=user.user_id,
         username=user.username,
         tenant_id=user.tenant_id,
         roles=user.roles,
         session_id=session_id,
+        organization_id=user.organization_id,
     )
     id_token = AuthRBAC.generate_token(
         user_id=user.user_id,
@@ -9062,6 +9190,7 @@ def oidc_token():
         tenant_id=user.tenant_id,
         roles=user.roles,
         session_id=session_id,
+        organization_id=user.organization_id,
     )
     session = SessionLocal()
     try:
@@ -9069,11 +9198,19 @@ def oidc_token():
             id=session_id,
             tenant_id=user.tenant_id,
             user_id=user.user_id,
+            organization_id=user.organization_id,
             device_id=data.get("device_id"),
             user_agent=request.headers.get("User-Agent"),
-            ip_address=request.remote_addr,
+            ip_address=get_client_ip(request),
             active=True,
-            session_metadata={"source": "oidc"},
+            state="ACTIVE",
+            issued_at=_now_utc(),
+            last_activity_at=_now_utc(),
+            session_metadata={
+                "source": "oidc",
+                "roles": user.roles,
+                "permissions": user.permissions,
+            },
         ))
         session.commit()
     finally:
@@ -9090,9 +9227,10 @@ def oidc_token():
             tenant_id=user.tenant_id,
             roles=user.roles,
             session_id=session_id,
+            organization_id=user.organization_id,
             device_id=data.get("device_id"),
             user_agent=request.headers.get("User-Agent"),
-            ip_address=request.remote_addr,
+            ip_address=get_client_ip(request),
         ),
     }, 200)
 
@@ -10410,7 +10548,7 @@ def verify_webauthn_login_route():
     risk_result, revoked_device = _assess_login_risk(
         user_record,
         device_id,
-        request.remote_addr,
+        get_client_ip(request),
         request.headers.get("User-Agent"),
         location_info,
     )
@@ -10448,14 +10586,14 @@ def verify_webauthn_login_route():
         user_record,
         device_id=device_id,
         user_agent=request.headers.get("User-Agent"),
-        ip_address=request.remote_addr,
+        ip_address=get_client_ip(request),
     )
     _create_session_record(
         user_record,
         session_id,
         device_id,
         request.headers.get("User-Agent"),
-        request.remote_addr,
+        get_client_ip(request),
         authentication_method="password+webauthn",
         mfa_verified=True,
         location_info=location_info,
@@ -11019,7 +11157,7 @@ def request_mfa_email_verification_route():
             mail_result = send_login_security_otp_email(
                 to=account.email,
                 code=code,
-                ip_address=request.remote_addr or "unknown",
+                ip_address=get_client_ip(request) or "unknown",
                 device=request.headers.get("User-Agent", "Unknown device")[:160],
                 user_id=account.id,
                 otp_window_id=challenge_id,
@@ -11095,7 +11233,7 @@ def request_mfa_reset_route():
             mail_result = send_login_security_otp_email(
                 to=account.email,
                 code=code,
-                ip_address=request.remote_addr or "unknown",
+                ip_address=get_client_ip(request) or "unknown",
                 device="MFA reset",
                 user_id=account.id,
                 otp_window_id=challenge_id,

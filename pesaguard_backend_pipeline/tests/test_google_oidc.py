@@ -42,6 +42,9 @@ def google_configuration(monkeypatch):
     monkeypatch.setenv("GOOGLE_REDIRECT_URI", _REDIRECT_URI)
     monkeypatch.setenv("PESAGUARD_APP_URL", "https://app.pesaguard.co.ke")
     monkeypatch.setenv("PESAGUARD_TRUST_GEO_HEADERS", "1")
+    monkeypatch.setenv("PESAGUARD_TRUSTED_PROXY_COUNT", "1")
+    monkeypatch.setenv("PESAGUARD_TRUSTED_PROXY_CIDRS", "10.0.0.0/8")
+    monkeypatch.setenv("PESAGUARD_TRUSTED_FORWARDED_PROXY_CIDRS", "")
     monkeypatch.setattr(advanced, "_google_jwks_client", lambda: _TestJwksClient(_SIGNING_KEY))
 
 
@@ -234,9 +237,10 @@ def test_new_google_user_is_verified_resumes_onboarding_and_sets_shared_session_
         base_url="https://api.pesaguard.co.ke",
         headers={
             "CF-IPCountry": "KE",
+            "X-Forwarded-For": "203.0.113.25",
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0",
         },
-        environ_base={"REMOTE_ADDR": "203.0.113.25"},
+        environ_base={"REMOTE_ADDR": "10.0.0.1"},
     )
 
     assert response.status_code == 302
@@ -264,6 +268,25 @@ def test_new_google_user_is_verified_resumes_onboarding_and_sets_shared_session_
         user_session = session.query(UserSession).filter_by(user_id=account.id).one()
         assert user_session.authentication_method == "google_oidc"
         assert user_session.active is True
+
+
+def test_login_alert_ignores_geo_headers_from_untrusted_peer(client, monkeypatch):
+    monkeypatch.setenv("PESAGUARD_TRUST_GEO_HEADERS", "1")
+    monkeypatch.setenv("PESAGUARD_TRUSTED_PROXY_COUNT", "1")
+    monkeypatch.setenv("PESAGUARD_TRUSTED_PROXY_CIDRS", "10.0.0.0/8")
+    monkeypatch.setenv("PESAGUARD_TRUSTED_FORWARDED_PROXY_CIDRS", "")
+
+    with client.application.test_request_context(
+        "/",
+        headers={
+            "CF-IPCountry": "KE",
+            "X-Geo-Country": "KE",
+            "X-Geo-Latitude": "-1.2921",
+        },
+        environ_base={"REMOTE_ADDR": "203.0.113.25"},
+    ):
+        assert advanced._login_alert_country() == "Unknown"
+        assert advanced._trusted_location_from_request() == {}
 
 
 def test_google_sign_in_links_unverified_local_account_and_sends_welcome_only_once(

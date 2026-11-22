@@ -71,7 +71,9 @@ gracefully, stop with timeout, and restart only after health verification.
 ## Nginx
 
 - Terminate TLS.
-- Forward `Host`, `X-Forwarded-*` and trusted client IP headers.
+- Forward `Host` and `X-Forwarded-For`; the API only trusts the chain when the
+  immediate socket peer matches the configured proxy-peer CIDRs. It does not
+  use `X-Real-IP` or `CF-Connecting-IP` as fallback inputs.
 - Apply bounded request sizes.
 - Proxy to the local API port only.
 - Keep internal ports private.

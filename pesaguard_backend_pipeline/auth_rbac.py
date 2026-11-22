@@ -12,19 +12,11 @@ Auth Required: Default on; controlled via PESAGUARD_API_AUTH_REQUIRED
 
 from __future__ import annotations
 
-from environment import (
-    required_env,
-    runtime_environment,
-    validate_cloudflare_r2_environment,
-    validate_google_oidc_environment,
-    validate_mpesa_credentials_environment,
-)
-
-import logging
 import hashlib
 import hmac
 import ipaddress
 import json
+import logging
 import os
 import re
 import uuid
@@ -34,8 +26,32 @@ from threading import Lock
 from typing import Any, Dict, List, Optional
 
 import jwt
+from environment import (
+    required_env,
+    runtime_environment,
+    validate_cloudflare_r2_environment,
+    validate_daraja_callback_environment,
+    validate_google_oidc_environment,
+    validate_mpesa_credentials_environment,
+    validate_payload_encryption_environment,
+    validate_production_email_environment,
+    validate_production_url_environment,
+    validate_provider_encryption_environment,
+    validate_trusted_proxy_environment,
+)
 from flask import g, jsonify, request
-from sqlalchemy import Boolean, Column, DateTime, String, Text, and_, create_engine, inspect, or_, text
+from sqlalchemy import (
+    Boolean,
+    Column,
+    DateTime,
+    String,
+    Text,
+    and_,
+    create_engine,
+    inspect,
+    or_,
+    text,
+)
 from sqlalchemy.orm import declarative_base, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -192,7 +208,12 @@ def _jwt_verification_key(token: str) -> str:
     return key
 
 
-def _session_is_active(session_id: Optional[str], user_id: str, tenant_id: str) -> bool:
+def _session_is_active(
+    session_id: Optional[str],
+    user_id: str,
+    tenant_id: str,
+    organization_id: Optional[str] = None,
+) -> bool:
     if not session_id:
         # Production and staging user tokens must be tied to persisted session
         # state so revocation and idle/absolute expiry cannot be bypassed by
@@ -204,10 +225,12 @@ def _session_is_active(session_id: Optional[str], user_id: str, tenant_id: str) 
     session = _RevocationSession()
     try:
         row = session.execute(
-            text("SELECT active, state, last_activity_at, expires_at, absolute_expires_at FROM user_sessions WHERE id = :session_id AND user_id = :user_id AND tenant_id = :tenant_id"),
+            text("SELECT active, state, last_activity_at, expires_at, absolute_expires_at, organization_id FROM user_sessions WHERE id = :session_id AND user_id = :user_id AND tenant_id = :tenant_id"),
             {"session_id": session_id, "user_id": user_id, "tenant_id": tenant_id},
         ).first()
         if not row or not row[0] or (row[1] or "ACTIVE") != "ACTIVE":
+            return False
+        if organization_id is not None and row[5] != organization_id:
             return False
         now = datetime.now(timezone.utc)
         last_activity = row[2]
@@ -300,14 +323,30 @@ def auth_required() -> bool:
 def assert_auth_configuration() -> None:
     """Reject an explicitly disabled API auth policy in production."""
     environment = runtime_environment()
-    if environment in {"production", "prod"} and os.getenv("PESAGUARD_API_AUTH_REQUIRED", "1") != "1":
+    if environment == "production" and os.getenv("PESAGUARD_API_AUTH_REQUIRED") != "1":
         raise RuntimeError("PESAGUARD_API_AUTH_REQUIRED must be enabled in production")
     validate_google_oidc_environment(required=environment in {"production", "staging"})
     validate_mpesa_credentials_environment(required=environment in {"production", "staging"})
+    validate_payload_encryption_environment(
+        required=environment in {"production", "staging"}
+    )
+    validate_provider_encryption_environment(
+        required=environment in {"production", "staging"}
+    )
+    validate_trusted_proxy_environment(
+        required=environment in {"production", "staging"}
+    )
+    validate_daraja_callback_environment(
+        required=environment in {"production", "staging"},
+        production=environment == "production",
+    )
     validate_cloudflare_r2_environment(
         required=environment in {"production", "staging"}
         and os.getenv("PESAGUARD_DOCUMENT_STORAGE", "database").strip().lower() == "r2"
     )
+    if environment == "production":
+        validate_production_url_environment()
+        validate_production_email_environment()
 
 # ----------------------------------------------------------------------------
 # Distributed Database Token Revocation Store
@@ -526,6 +565,16 @@ class AuthRBAC:
     """Authentication, JWT lifecycle, and Role-Based Access Control manager."""
 
     ACCESS_TOKEN_TTL_MINUTES = ACCESS_TOKEN_TTL_MINUTES
+    ROLE_ALIASES = {
+        "accountant": "finance",
+        "administrator": "admin",
+        "organization-admin": "org-admin",
+        "organization-manager": "org-manager",
+        "readonly": "read-only",
+        "viewer": "read-only",
+        "workspace-admin": "admin",
+        "workspace-owner": "owner",
+    }
 
     ROLE_PERMISSIONS: Dict[str, List[str]] = {
         "owner": [
@@ -716,6 +765,7 @@ class AuthRBAC:
             return None
         normalized = str(role).strip().lower().replace(" ", "-").replace("_", "-")
         normalized = normalized.replace("/", "-")
+        normalized = cls.ROLE_ALIASES.get(normalized, normalized)
         if normalized in {"customer-user", "customer_user"}:
             return "customer-user"
         if normalized in {"read-only", "read_only"}:
@@ -856,7 +906,10 @@ class AuthRBAC:
         session = _RevocationSession()
         try:
             try:
-                from pesaguard_backend_pipeline.models import ApiClientIdentity, ServiceIdentity
+                from pesaguard_backend_pipeline.models import (
+                    ApiClientIdentity,
+                    ServiceIdentity,
+                )
             except ImportError:
                 from models import ApiClientIdentity, ServiceIdentity
 
@@ -975,6 +1028,7 @@ class AuthRBAC:
         tenant_id: str,
         roles: List[str],
         session_id: Optional[str] = None,
+        organization_id: Optional[str] = None,
         family_id: Optional[str] = None,
         device_id: Optional[str] = None,
         user_agent: Optional[str] = None,
@@ -1011,6 +1065,8 @@ class AuthRBAC:
             payload["email_verified"] = bool(email_verified)
         if onboarding_completed is not None:
             payload["onboarding_completed"] = bool(onboarding_completed)
+        if organization_id:
+            payload["organization_id"] = str(organization_id)
         if session_id:
             payload["session_id"] = str(session_id)
         if device_id:
@@ -1101,7 +1157,12 @@ class AuthRBAC:
                 payload.get("auth_version"),
                 payload.get("permissions"),
             )
-        if not _session_is_active(payload.get("session_id"), user_id, tenant_id):
+        if not _session_is_active(
+            payload.get("session_id"),
+            user_id,
+            tenant_id,
+            payload.get("organization_id"),
+        ):
             logger.warning("JWT payload references an inactive or unknown session")
             return None
         if not _account_is_active_and_current(user_id, tenant_id, payload.get("auth_version")):
@@ -1212,7 +1273,12 @@ class AuthRBAC:
         if not _valid_tenant_id(tenant_id):
             logger.warning("JWT payload has invalid tenant_id claim")
             return None
-        if not _session_is_active(payload.get("session_id"), user_id, tenant_id):
+        if not _session_is_active(
+            payload.get("session_id"),
+            user_id,
+            tenant_id,
+            payload.get("organization_id"),
+        ):
             logger.warning("JWT payload references an inactive or unknown session")
             return None
         if not _account_is_active_and_current(user_id, tenant_id, payload.get("auth_version")):
@@ -1253,6 +1319,8 @@ class AuthRBAC:
             tenant_id=tenant_id,
             roles=normalized_roles,
             permissions=trusted_permissions,
+            organization_id=payload.get("organization_id"),
+            session_id=payload.get("session_id"),
         )
 
     @classmethod
@@ -1282,6 +1350,9 @@ class AuthRBAC:
                     options={"verify_exp": False, "require": _REFRESH_TOKEN_REQUIRED_CLAIMS},
                 )
                 family_id = payload.get("family_id")
+                token_device_id = payload.get("device_id")
+                if device_id is None and isinstance(token_device_id, str):
+                    device_id = token_device_id
             except jwt.InvalidTokenError:
                 return None
             if isinstance(family_id, str):
@@ -1302,7 +1373,12 @@ class AuthRBAC:
                                 user_agent=user_agent,
                                 ip_address=ip_address,
                             )
-                            and _session_is_active(payload.get("session_id"), record.user_id, record.tenant_id)
+                            and _session_is_active(
+                                payload.get("session_id"),
+                                record.user_id,
+                                record.tenant_id,
+                                payload.get("organization_id"),
+                            )
                             and _account_is_active_and_current(
                                 record.user_id,
                                 record.tenant_id,
@@ -1327,6 +1403,9 @@ class AuthRBAC:
             )
         except jwt.InvalidTokenError:
             return None
+        token_device_id = payload.get("device_id")
+        if device_id is None and isinstance(token_device_id, str):
+            device_id = token_device_id
         family_id = payload["family_id"]
         jti = payload["jti"]
         _ensure_revocation_store_ready()
@@ -1349,7 +1428,12 @@ class AuthRBAC:
                         user_agent=user_agent,
                         ip_address=ip_address,
                     )
-                    and _session_is_active(payload.get("session_id"), record.user_id, record.tenant_id)
+                    and _session_is_active(
+                        payload.get("session_id"),
+                        record.user_id,
+                        record.tenant_id,
+                        payload.get("organization_id"),
+                    )
                     and _account_is_active_and_current(
                         record.user_id,
                         record.tenant_id,
@@ -1377,6 +1461,7 @@ class AuthRBAC:
             tenant_id=user.tenant_id,
             roles=user.roles,
             session_id=payload.get("session_id"),
+            organization_id=payload.get("organization_id"),
             family_id=family_id,
             device_id=device_id or record.device_id,
             user_agent=user_agent or record.user_agent,
@@ -1690,7 +1775,13 @@ class AuthRBAC:
                     OrganizationMembership,
                 )
             except ImportError:
-                from models import IAMPermission, IAMRole, IAMRoleBinding, IAMRolePermission, OrganizationMembership
+                from models import (
+                    IAMPermission,
+                    IAMRole,
+                    IAMRoleBinding,
+                    IAMRolePermission,
+                    OrganizationMembership,
+                )
 
             subject_type = getattr(user, "principal_type", "user")
             scope_filters = [
@@ -1833,6 +1924,12 @@ def require_auth(required_permission: Optional[str] = None):
     """Route decorator enforcing JWT bearer token authentication and permission checks."""
     def is_allowed_before_onboarding(path: str) -> bool:
         normalized_path = path.rstrip("/")
+        allowed_exact_paths = {
+            "/api/v1/integrations/mpesa/status",
+            "/api/v1/integrations/mpesa/validate",
+            "/api/v1/integrations/mpesa/connect",
+            "/api/v1/integrations/mpesa/detect",
+        }
         allowed_prefixes = (
             "/auth/onboarding",
             "/api/v1/auth/onboarding",
@@ -1852,7 +1949,7 @@ def require_auth(required_permission: Optional[str] = None):
             "/auth/webauthn",
             "/api/v1/auth/webauthn",
         )
-        return any(
+        return normalized_path in allowed_exact_paths or any(
             normalized_path == prefix or normalized_path.startswith(prefix + "/")
             for prefix in allowed_prefixes
         )
@@ -1862,6 +1959,28 @@ def require_auth(required_permission: Optional[str] = None):
         def decorated_function(*args, **kwargs):
             authentication_required = auth_required()
             auth_header = request.headers.get("Authorization", "")
+            session_cookie = request.cookies.get("pesaguard_session", "").strip()
+            cookie_authenticated = bool(session_cookie and not auth_header)
+            if cookie_authenticated:
+                if request.method not in {"GET", "HEAD", "OPTIONS"}:
+                    allowed_origins = {
+                        origin.strip()
+                        for origin in os.getenv(
+                            "PESAGUARD_CORS_ALLOWED_ORIGINS",
+                            "https://app.pesaguard.co.ke,https://www.pesaguard.co.ke",
+                        ).split(",")
+                        if origin.strip()
+                    }
+                    legacy_origin = os.getenv("PESAGUARD_ALLOWED_ORIGIN", "").strip()
+                    if legacy_origin:
+                        allowed_origins.add(legacy_origin)
+                    origin = request.headers.get("Origin", "").strip()
+                    if not origin or origin not in allowed_origins:
+                        return jsonify({
+                            "error": "csrf_origin_denied",
+                            "message": "This request could not be verified. Reload the page and try again.",
+                        }), 403
+                auth_header = f"Bearer {session_cookie}"
             api_key = request.headers.get("X-API-Key", "").strip()
             bearer_token = parse_bearer_token(auth_header) if auth_header else None
             if bearer_token and bearer_token.startswith("pgk_"):

@@ -192,7 +192,7 @@ def test_registration_normalization_pending_resend_and_existing_account_conflict
     existing_login = client.post(
         "/auth/login",
         json={
-            "username": "register-user-updated",
+            "email": email,
             "password": "UpdatedPass123!",
             "tenant_id": tenant_id,
         },

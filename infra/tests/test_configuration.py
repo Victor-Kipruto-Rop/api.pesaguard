@@ -1,4 +1,5 @@
 """Isolated infrastructure checks: no deployment secrets or service startup."""
+import getpass
 import json
 import os
 import shutil
@@ -17,6 +18,37 @@ def test_runtime_image_defaults_to_production_health_gates():
     dockerfile = (COMPOSE / "Dockerfile").read_text(encoding="utf-8")
     assert "PESAGUARD_ENVIRONMENT=production" in dockerfile
     assert "/readyz" in dockerfile
+    assert "--no-proxy-headers" in dockerfile
+    assert '"--proxy-headers"' not in dockerfile
+
+
+def test_python_uvicorn_entrypoint_disables_proxy_header_rewriting():
+    source = (ROOT / "pesaguard_backend_pipeline/canonical_app.py").read_text(
+        encoding="utf-8"
+    )
+    assert "proxy_headers=False" in source
+
+
+def test_nginx_proxy_template_trusts_one_configured_peer_and_sanitizes_forwarding():
+    source = (COMPOSE / "nginx.conf").read_text(encoding="utf-8")
+    assert "set_real_ip_from ${NGINX_TRUSTED_UPSTREAM_IP};" in source
+    assert "real_ip_header ${NGINX_REAL_IP_HEADER};" in source
+    assert "real_ip_recursive off;" in source
+    assert "proxy_set_header X-Forwarded-For $remote_addr;" in source
+    assert "$proxy_add_x_forwarded_for" not in source
+
+
+def test_vps_nginx_proxy_template_sanitizes_forwarding_and_guards_cloudflare_origin():
+    source = (ROOT / "infra/nginx/pesaguard-api.conf").read_text(encoding="utf-8")
+    cloudflare_ranges = (
+        ROOT / "infra/nginx/pesaguard-cloudflare-realip.conf"
+    ).read_text(encoding="utf-8")
+    assert "if ($pesaguard_cloudflare_edge = 0)" in source
+    assert source.count("proxy_set_header X-Forwarded-For $remote_addr;") == 5
+    assert "real_ip_header CF-Connecting-IP;" in cloudflare_ranges
+    assert "geo $realip_remote_addr $pesaguard_cloudflare_edge" in cloudflare_ranges
+    assert "set_real_ip_from 173.245.48.0/20;" in cloudflare_ranges
+    assert "set_real_ip_from 2400:cb00::/32;" in cloudflare_ranges
 
 
 @pytest.mark.skipif(not shutil.which("docker"), reason="Docker CLI unavailable")
@@ -56,6 +88,123 @@ def test_jwt_signing_key_is_limited_to_api_request_and_job_services():
     assert "JWT_SECRET_KEY" not in service_values("workflow_scheduler", values)
     assert "JWT_SECRET_KEY" not in service_values("communications_worker", values)
     assert "JWT_SECRET_KEY" not in service_values("migrate", values)
+
+
+def test_mpesa_encryption_key_is_scoped_to_services_that_decrypt_credentials():
+    sys.path.insert(0, str(ROOT))
+    from infra.service_env import service_values
+
+    values = {
+        "MPESA_CREDENTIALS_ENCRYPTION_KEY": "test-key-not-a-secret",
+        "MPESA_CREDENTIALS_ENCRYPTION_KEY_VERSION": "1",
+        "MPESA_CREDENTIALS_ENCRYPTION_KEY_PREVIOUS": "previous-test-key",
+        "MPESA_CREDENTIALS_ENCRYPTION_KEY_PREVIOUS_VERSION": "0",
+    }
+
+    assert set(service_values("dashboard_api", values)) == set(values)
+    assert set(service_values("webhook_receiver", values)) == set(values)
+    assert set(service_values("rq_worker", values)) == set(values)
+    for service in ("reconciliation_job", "workflow_scheduler", "communications_worker", "migrate"):
+        assert not service_values(service, values)
+
+
+def test_payload_encryption_keys_reach_only_services_that_encrypt_or_decrypt_payloads():
+    sys.path.insert(0, str(ROOT))
+    from infra.service_env import service_values
+
+    values = {
+        "PESAGUARD_PAYLOAD_ENCRYPTION_KEY": "payload-encryption-test-key",
+        "PESAGUARD_PAYLOAD_ENCRYPTION_KEY_PREVIOUS": "previous-payload-test-key",
+    }
+
+    for service in (
+        "dashboard_api",
+        "webhook_receiver",
+        "reconciliation_job",
+        "rq_worker",
+    ):
+        assert service_values(service, values) == values
+    assert service_values("migrate", values) == {
+        "PESAGUARD_PAYLOAD_ENCRYPTION_KEY": "payload-encryption-test-key",
+    }
+    for service in ("workflow_scheduler", "communications_worker"):
+        assert not service_values(service, values)
+
+
+def test_provider_encryption_keys_reach_only_api_and_migration_services():
+    sys.path.insert(0, str(ROOT))
+    from infra.service_env import service_values
+
+    values = {
+        "PESAGUARD_ENVIRONMENT": "production",
+        "PESAGUARD_PAYLOAD_ENCRYPTION_KEY": "payload-encryption-test-key",
+        "PROVIDER_ENCRYPTION_KEY": "provider-encryption-test-key",
+        "PROVIDER_ENCRYPTION_KEY_VERSION": "2",
+        "PROVIDER_ENCRYPTION_KEY_PREVIOUS": "previous-provider-key",
+        "PROVIDER_ENCRYPTION_KEY_PREVIOUS_VERSION": "1",
+    }
+
+    assert service_values("dashboard_api", values) == values
+    assert service_values("migrate", values) == {
+        "PESAGUARD_ENVIRONMENT": "production",
+        "PESAGUARD_PAYLOAD_ENCRYPTION_KEY": "payload-encryption-test-key",
+        "PROVIDER_ENCRYPTION_KEY": "provider-encryption-test-key",
+    }
+    for service in (
+        "webhook_receiver",
+        "reconciliation_job",
+        "workflow_scheduler",
+        "rq_worker",
+        "communications_worker",
+    ):
+        assert not any(
+            name.startswith("PROVIDER_")
+            for name in service_values(service, values)
+        )
+
+
+def test_trusted_proxy_settings_reach_only_request_runtimes():
+    sys.path.insert(0, str(ROOT))
+    from infra.service_env import service_values
+
+    values = {
+        "PESAGUARD_TRUSTED_PROXY_COUNT": "1",
+        "PESAGUARD_TRUSTED_PROXY_CIDRS": "127.0.0.1/32",
+        "PESAGUARD_TRUSTED_FORWARDED_PROXY_CIDRS": "",
+    }
+    legacy_uvicorn_setting = {"FORWARDED_ALLOW_IPS": "127.0.0.1"}
+
+    assert set(service_values("webhook_receiver", values)) == set(values)
+    assert set(service_values("dashboard_api", values)) == set(values)
+    assert not service_values("webhook_receiver", legacy_uvicorn_setting)
+    assert not service_values("dashboard_api", legacy_uvicorn_setting)
+    for service in ("reconciliation_job", "workflow_scheduler", "communications_worker", "migrate"):
+        assert not service_values(service, values)
+
+
+def test_runtime_tuning_and_provenance_settings_are_available_to_workers():
+    sys.path.insert(0, str(ROOT))
+    from infra.service_env import service_values
+
+    values = {
+        "ANOMALY_LARGE_AMOUNT_KES": "150000",
+        "DATA_SCHEMA_VERSION": "1.0",
+        "OUTBOX_MAX_ATTEMPTS": "5",
+        "QUEUE_BACKLOG_THRESHOLD": "1000",
+        "REST_CONNECTOR_AUTH_VALUE": "isolated-connector-test-secret",
+        "RESTORE_DATABASE_URL": "postgresql://restore:secret@restore/db",
+    }
+
+    selected = service_values("dashboard_api", values)
+    assert selected["ANOMALY_LARGE_AMOUNT_KES"] == "150000"
+    assert selected["DATA_SCHEMA_VERSION"] == "1.0"
+    assert selected["OUTBOX_MAX_ATTEMPTS"] == "5"
+    assert selected["QUEUE_BACKLOG_THRESHOLD"] == "1000"
+    assert selected["REST_CONNECTOR_AUTH_VALUE"] == "isolated-connector-test-secret"
+    assert "RESTORE_DATABASE_URL" not in selected
+    assert "REST_CONNECTOR_AUTH_VALUE" not in service_values(
+        "communications_worker", values
+    )
 
 
 def test_generated_service_environment_files_are_private_and_scoped(tmp_path):
@@ -138,6 +287,20 @@ def test_prepare_runtime_env_rejects_insecure_source_and_symlink(tmp_path, deplo
     assert not output_directory.exists()
 
 
+def test_prepare_runtime_env_rejects_root_as_service_owner(deployment, tmp_path):
+    deployment.chmod(0o600)
+    result = invoke(
+        deployment,
+        "prepare-runtime-env",
+        "--output-directory",
+        str(tmp_path / "runtime"),
+        service_user="root",
+    )
+
+    assert result.returncode == 2
+    assert "dedicated non-root service account" in result.stderr
+
+
 def test_systemd_prepares_runtime_environment_and_checks_compose_before_start():
     unit = (ROOT / "infra/systemd/pesaguard-api.service").read_text(encoding="utf-8")
     assert "prepare-runtime-env" in unit
@@ -183,6 +346,15 @@ def deployment(tmp_path):
         "KAFKA_ADVERTISED_LISTENERS_FULL": "PLAINTEXT://kafka:29092",
         "STAGING_KAFKA_ADVERTISED_LISTENERS": "PLAINTEXT://localhost:9092",
         "API_SERVER_NAME": "api.example.invalid",
+        "PESAGUARD_TRUSTED_PROXY_COUNT": "1",
+        "PESAGUARD_TRUSTED_PROXY_CIDRS": "192.0.2.2/32",
+        "PESAGUARD_TRUSTED_FORWARDED_PROXY_CIDRS": "",
+        "PESAGUARD_PROXY_BACKEND_SUBNET": "192.0.2.0/29",
+        "PESAGUARD_NGINX_BACKEND_IP": "192.0.2.2",
+        "PESAGUARD_AWS_NGINX_UPSTREAM_IP": "192.0.2.1",
+        "PESAGUARD_TUNNEL_INGRESS_SUBNET": "198.51.100.0/29",
+        "PESAGUARD_NGINX_TUNNEL_IP": "198.51.100.2",
+        "PESAGUARD_CLOUDFLARED_INGRESS_IP": "198.51.100.3",
         "PESAGUARD_NGINX_RATE_LIMIT_PER_MINUTE": "120",
         "CLOUDFLARE_TUNNEL_TOKEN": "isolated-config-test-only",
         "CONFIG_TEST_MARKER": "alternate-file-was-loaded",
@@ -192,7 +364,7 @@ def deployment(tmp_path):
     return path
 
 
-def invoke(deployment, *args):
+def invoke(deployment, *args, service_user=None):
     # Explicit allowlist: never inherit database/provider credentials or Compose overrides.
     allowed = {
         "PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "USERPROFILE", "HOME",
@@ -200,7 +372,15 @@ def invoke(deployment, *args):
     }
     env = {key: value for key, value in os.environ.items() if key.upper() in allowed}
     return subprocess.run(
-        [sys.executable, str(LAUNCHER), "--env-file", str(deployment), *args],
+        [
+            sys.executable,
+            str(LAUNCHER),
+            "--env-file",
+            str(deployment),
+            "--service-user",
+            service_user or getpass.getuser(),
+            *args,
+        ],
         env=env, cwd=deployment.parent, capture_output=True, text=True, timeout=60, check=False,
     )
 
@@ -251,7 +431,9 @@ def test_alternate_file_supplies_interpolation_and_service_env(deployment, files
             )
             assert dependencies["migrate"]["condition"] == "service_completed_successfully"
     if "nginx" in services:
-        assert services["nginx"]["environment"]["NGINX_ENVSUBST_FILTER"] == r"^API_SERVER_NAME\b"
+        assert services["nginx"]["environment"]["NGINX_ENVSUBST_FILTER"] == (
+            r"^(API_SERVER_NAME|NGINX_TRUSTED_UPSTREAM_IP|NGINX_REAL_IP_HEADER)\b"
+        )
     for service in services.values():
         for port in service.get("ports", []):
             assert port.get("host_ip") == "127.0.0.1"
@@ -333,7 +515,7 @@ def test_production_compose_scopes_secrets_authenticates_redis_and_persists_impo
     assert services["redis_exporter"]["environment"]["REDIS_PASSWORD"] == "isolated-config-test-redis-password"
     api_command = services["dashboard_api"]["command"]
     assert api_command[api_command.index("--workers") + 1] == "3"
-    assert api_command[-1] == "--proxy-headers"
+    assert api_command[-1] == "--no-proxy-headers"
     assert all(
         any(volume.get("target") == "/var/lib/pesaguard/imports" for volume in services[name]["volumes"])
         for name in ("dashboard_api", "rq_worker")

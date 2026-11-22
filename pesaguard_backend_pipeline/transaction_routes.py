@@ -19,6 +19,8 @@ from models import (
     Discrepancy,
     FraudRiskAssessment,
     IdempotencyRecord,
+    MpesaIntegration,
+    Organization,
     ProcessedTransaction,
     ReconciliationMatch,
     Transaction,
@@ -40,6 +42,41 @@ def _tenant_context():
     if not TENANT_ID_PATTERN.fullmatch(tenant_id):
         return None, (jsonify({"error": "invalid_tenant_id", "message": "Tenant ID is invalid."}), 400)
     return tenant_id, None
+
+
+def _organization_transaction_scope(session: Session, tenant_id: str) -> tuple[str | None, set[str] | None]:
+    user = get_current_user()
+    organization_id = str(getattr(user, "organization_id", "") or "").strip() if user is not None else ""
+    if not organization_id:
+        return None, None
+    organization = session.query(Organization.id).filter(
+        Organization.id == organization_id,
+        Organization.tenant_id == tenant_id,
+    ).first()
+    if organization is None:
+        return organization_id, set()
+    account_ids = {
+        str(row.shortcode)
+        for row in session.query(MpesaIntegration.shortcode).filter(
+            MpesaIntegration.organization_id == organization_id,
+            MpesaIntegration.tenant_id == tenant_id,
+        ).all()
+        if str(row.shortcode).strip()
+    }
+    return organization_id, account_ids
+
+
+def _apply_transaction_organization_scope(
+    session: Session,
+    tenant_id: str,
+    query,
+):
+    _, account_ids = _organization_transaction_scope(session, tenant_id)
+    if account_ids is None:
+        return query
+    if not account_ids:
+        return query.filter(Transaction.provider_account_id == "__no_organization_accounts__")
+    return query.filter(Transaction.provider_account_id.in_(sorted(account_ids)))
 
 
 def _transaction_payload(transaction: Transaction) -> dict:
@@ -237,6 +274,7 @@ def create_transaction_blueprint(
         session = session_factory()
         try:
             query = session.query(Transaction).filter(Transaction.tenant_id == tenant_id)
+            query = _apply_transaction_organization_scope(session, tenant_id, query)
             if requested_statuses:
                 query = query.filter(Transaction.status.in_(requested_statuses))
             if filter_text:
@@ -279,10 +317,12 @@ def create_transaction_blueprint(
 
         session = session_factory()
         try:
-            transaction = session.query(Transaction).filter(
+            transaction_query = session.query(Transaction).filter(
                 Transaction.id == transaction_id,
                 Transaction.tenant_id == tenant_id,
-            ).one_or_none()
+            )
+            transaction_query = _apply_transaction_organization_scope(session, tenant_id, transaction_query)
+            transaction = transaction_query.one_or_none()
             if transaction is None:
                 return jsonify({"error": "not_found", "message": "Transaction not found."}), 404
             return jsonify({
@@ -301,10 +341,12 @@ def create_transaction_blueprint(
 
         session = session_factory()
         try:
-            transaction = session.query(Transaction).filter(
+            transaction_query = session.query(Transaction).filter(
                 Transaction.id == transaction_id,
                 Transaction.tenant_id == tenant_id,
-            ).one_or_none()
+            )
+            transaction_query = _apply_transaction_organization_scope(session, tenant_id, transaction_query)
+            transaction = transaction_query.one_or_none()
             if transaction is None:
                 return jsonify({"error": "not_found", "message": "Transaction not found."}), 404
             return jsonify(_transaction_payload(transaction)), 200
@@ -436,6 +478,23 @@ def create_transaction_blueprint(
         session = session_factory()
         try:
             query = session.query(ReconciliationMatch).filter(ReconciliationMatch.tenant_id == tenant_id)
+            _, account_ids = _organization_transaction_scope(session, tenant_id)
+            if account_ids is not None:
+                scoped_transaction_ids = {
+                    str(row.trans_id)
+                    for row in (
+                        session.query(Transaction.trans_id).filter(
+                            Transaction.tenant_id == tenant_id,
+                            Transaction.provider_account_id.in_(sorted(account_ids)),
+                        ).all()
+                        if account_ids
+                        else []
+                    )
+                }
+                if not scoped_transaction_ids:
+                    query = query.filter(ReconciliationMatch.id == "__no_organization_reconciliation_records__")
+                else:
+                    query = query.filter(ReconciliationMatch.transaction_id.in_(sorted(scoped_transaction_ids)))
             if statuses:
                 query = query.filter(ReconciliationMatch.status.in_(statuses))
             if transaction_filter:

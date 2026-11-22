@@ -11,59 +11,113 @@ import hmac
 import ipaddress
 import logging
 import os
-from typing import List
 
 from flask import Request
+
+try:
+    from proxy_config import ProxyConfigurationError, load_trusted_proxy_config
+except ImportError:  # pragma: no cover - package-only import environments
+    from .proxy_config import ProxyConfigurationError, load_trusted_proxy_config
 
 logger = logging.getLogger("pesaguard.security_helpers")
 
 
-def get_client_ip(request: Request) -> str:
-    """Safely resolve the client IP address from the incoming Flask HTTP request.
+def _parse_networks(
+    raw: str,
+    setting_name: str,
+) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for entry in raw.split(","):
+        value = entry.strip()
+        if not value:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(value, strict=False))
+        except ValueError:
+            logger.error("Ignoring invalid network entry in %s", setting_name)
+    return networks
 
-    Evaluates `X-Forwarded-For` headers ONLY if `PESAGUARD_TRUSTED_PROXY_COUNT`
-    is explicitly set to a positive integer (e.g., 1 when running behind a single
-    AWS ALB or NGINX reverse proxy). Otherwise, defaults to `request.remote_addr`
-    to prevent header spoofing attacks.
 
-    Args:
-        request: Flask request instance
+def _resolve_client_ip(request: Request) -> tuple[str, bool]:
+    """Resolve the client IP from the socket peer and a verified proxy chain.
 
-    Returns:
-        Resolved client IP string or empty string
+    Only X-Forwarded-For is considered, and only when the immediate peer is
+    trusted. The configured count includes that peer; trusted proxy hops in
+    X-Forwarded-For must occupy the rightmost positions. X-Real-IP and
+    CF-Connecting-IP are deliberately not used as fallback sources.
     """
     try:
-        trusted_proxy_count = int(os.getenv("PESAGUARD_TRUSTED_PROXY_COUNT", "0"))
+        proxy_config = load_trusted_proxy_config()
+    except ProxyConfigurationError as exc:
+        logger.error("Invalid trusted-proxy configuration: %s", exc)
+        return "", False
+
+    remote_addr = (request.remote_addr or "").strip()
+    try:
+        remote_ip = ipaddress.ip_address(remote_addr)
+        if isinstance(remote_ip, ipaddress.IPv6Address) and remote_ip.scope_id is not None:
+            return "", False
     except ValueError:
-        trusted_proxy_count = 0
+        return "", False
 
-    if trusted_proxy_count > 0:
-        forwarded_for = request.headers.get("X-Forwarded-For")
-        if forwarded_for:
-            hops = [h.strip() for h in forwarded_for.split(",") if h.strip()]
-            client_index = len(hops) - trusted_proxy_count
-            if client_index >= 0:
-                candidate = hops[client_index]
-                try:
-                    return str(ipaddress.ip_address(candidate))
-                except ValueError:
-                    logger.warning("Ignoring invalid trusted-proxy client address")
-        real_ip = request.headers.get("X-Real-IP")
-        if real_ip:
-            try:
-                return str(ipaddress.ip_address(real_ip.strip()))
-            except ValueError:
-                logger.warning("Ignoring invalid trusted-proxy X-Real-IP address")
+    if proxy_config.hop_count == 0 or not proxy_config.contains_peer(remote_ip):
+        return str(remote_ip), False
 
-    return request.remote_addr or ""
+    headers = request.headers.getlist("X-Forwarded-For")
+    if len(headers) != 1:
+        logger.warning("Trusted proxy request is missing a unique X-Forwarded-For header")
+        return "", False
+
+    forwarded_for = headers[0]
+    if not forwarded_for or len(forwarded_for) > 4096:
+        logger.warning("Trusted proxy request has an invalid X-Forwarded-For header")
+        return "", False
+    raw_hops = forwarded_for.split(",")
+    if len(raw_hops) > 64 or any(not hop.strip() for hop in raw_hops):
+        logger.warning("Trusted proxy request has an invalid X-Forwarded-For chain")
+        return "", False
+
+    try:
+        hops = [ipaddress.ip_address(hop.strip()) for hop in raw_hops]
+        if any(
+            isinstance(hop, ipaddress.IPv6Address) and hop.scope_id is not None
+            for hop in hops
+        ):
+            raise ValueError
+    except ValueError:
+        logger.warning("Trusted proxy request has a malformed X-Forwarded-For chain")
+        return "", False
+
+    client_index = len(hops) - proxy_config.hop_count
+    if client_index < 0:
+        logger.warning("Trusted proxy request has an incomplete X-Forwarded-For chain")
+        return "", False
+
+    proxy_hops = hops[client_index + 1 :]
+    if not all(proxy_config.contains_forwarded_proxy(hop) for hop in proxy_hops):
+        logger.warning("Trusted proxy request has an untrusted forwarding hop")
+        return "", False
+
+    client_ip = hops[client_index]
+    if proxy_config.contains_any_proxy(client_ip):
+        logger.warning("Trusted proxy request has an incomplete X-Forwarded-For chain")
+        return "", False
+    return str(client_ip), True
 
 
-def _parse_allowed_ips() -> List[str]:
-    """Parse raw comma-separated IP and CIDR definitions from environment variables."""
-    raw = os.getenv("DARAJA_ALLOWED_IPS", "")
-    if not raw:
-        return []
-    return [ip.strip() for ip in raw.split(",") if ip.strip()]
+def get_client_ip(request: Request) -> str:
+    """Return the client IP resolved from the socket peer and trusted chain."""
+    return _resolve_client_ip(request)[0]
+
+
+def is_trusted_proxy_request(request: Request) -> bool:
+    """Whether this request has a valid forwarding chain from a trusted peer."""
+    return _resolve_client_ip(request)[1]
+
+
+def _parse_allowed_ips() -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    """Parse comma-separated Daraja source IPs and CIDR ranges."""
+    return _parse_networks(os.getenv("DARAJA_ALLOWED_IPS", ""), "DARAJA_ALLOWED_IPS")
 
 
 def is_payload_within_limit(request: Request, max_body_bytes: int | None = None) -> bool:
@@ -90,14 +144,14 @@ def is_payload_within_limit(request: Request, max_body_bytes: int | None = None)
             if input_stream is not None and hasattr(input_stream, "seek"):
                 input_stream.seek(0)
                 body = input_stream.read()
-        except Exception:
+        except (AttributeError, OSError, ValueError):
             body = b""
     request._cached_data = body
     try:
         from io import BytesIO
         request._cached_input_stream = BytesIO(body)
-    except Exception:
-        pass
+    except (AttributeError, OSError, TypeError, ValueError) as exc:
+        logger.debug("Could not reset cached webhook input stream: %s", exc)
     return len(body or b"") <= max_body_bytes
 
 
@@ -109,11 +163,9 @@ def is_allowed_source(
 ) -> bool:
     """Validate a webhook source using a constant-time secret and/or an IP allowlist.
 
-    Fails CLOSED (rejects requests) if neither `DARAJA_SHARED_SECRET` nor
-    `DARAJA_ALLOWED_IPS` is configured, unless explicitly overridden for local
-    development via `PESAGUARD_ALLOW_UNRESTRICTED_WEBHOOK_SOURCE=1`.
-    Native Daraja C2B callbacks cannot provide a custom shared-secret header, so
-    their routes disable that check and require a configured source IP allowlist.
+    Fails closed if neither `DARAJA_SHARED_SECRET` nor `DARAJA_ALLOWED_IPS` is
+    configured. Native Daraja C2B callbacks cannot provide a custom
+    shared-secret header, so their routes require a configured source allowlist.
 
     Args:
         client_ip: Resolved client IP address string
@@ -158,17 +210,9 @@ def is_allowed_source(
 
         ip_allowed = False
         for allowed in configured_ips:
-            try:
-                if "/" in allowed:
-                    network = ipaddress.ip_network(allowed, strict=False)
-                    if parsed_ip in network:
-                        ip_allowed = True
-                        break
-                elif parsed_ip == ipaddress.ip_address(allowed):
-                    ip_allowed = True
-                    break
-            except ValueError:
-                continue
+            if parsed_ip.version == allowed.version and parsed_ip in allowed:
+                ip_allowed = True
+                break
 
         if not ip_allowed:
             logger.warning("Webhook request from unauthorized IP: %s", client_ip)

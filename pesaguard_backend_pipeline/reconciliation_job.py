@@ -8,7 +8,11 @@ and audit entries in Postgres, and commits consumer offsets safely.
 
 from __future__ import annotations
 
-from environment import required_env
+from environment import (
+    required_env,
+    runtime_environment,
+    validate_payload_encryption_environment,
+)
 
 import json
 import hashlib
@@ -54,6 +58,9 @@ except ImportError:  # pragma: no cover - top-level service execution
 
 configure_logging()
 logger = logging.getLogger("pesaguard.reconciliation")
+validate_payload_encryption_environment(
+    required=runtime_environment() in {"production", "staging"}
+)
 
 # Kafka & Service Settings
 KAFKA_BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")

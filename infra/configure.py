@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import pwd
 import re
 import stat
 import subprocess
@@ -13,6 +14,7 @@ from pathlib import Path
 from dotenv import dotenv_values
 
 ROOT = Path(__file__).resolve().parent.parent
+SERVICE_USER = "pesaguard"
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
@@ -23,6 +25,8 @@ from infra.service_env import (
 
 
 def is_production_compose(arguments: list[str]) -> bool:
+    if os.environ.get("PESAGUARD_COMPOSE_NON_PRODUCTION") == "1":
+        return False
     production_root = (ROOT.parent / "operations.pesaguard/production/docker-compose.yml").resolve()
     for argument in arguments:
         candidate = Path(argument)
@@ -85,19 +89,29 @@ def nginx_rate_limit_per_minute(env_file: Path) -> int:
     return rate
 
 
-def validate_production_env_file(env_file: Path, original_path: Path) -> None:
+def validate_production_env_file(
+    env_file: Path,
+    original_path: Path,
+    *,
+    service_user: str = SERVICE_USER,
+) -> None:
     if original_path.is_symlink():
         raise ValueError("Production environment file must not be a symbolic link.")
     file_stat = env_file.stat()
     if stat.S_IMODE(file_stat.st_mode) != 0o600:
         raise ValueError("Production environment file permissions must be 0600.")
-    if file_stat.st_uid not in {0, os.geteuid()}:
-        raise ValueError("Production environment file owner is not trusted.")
+    try:
+        expected_uid = pwd.getpwnam(service_user).pw_uid
+    except KeyError:
+        raise ValueError("Dedicated production service account is not configured.") from None
+    if expected_uid == 0 or file_stat.st_uid != expected_uid:
+        raise ValueError("Production environment file must be owned by the dedicated non-root service account.")
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--env-file", type=Path, default=ROOT / ".env")
+    parser.add_argument("--service-user", default=SERVICE_USER)
     commands = parser.add_subparsers(dest="command", required=True)
     compose = commands.add_parser("compose", help="Forward arguments to Docker Compose")
     compose.add_argument("args", nargs=argparse.REMAINDER)
@@ -125,7 +139,11 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(rendered)
             return 0
         if args.command == "prepare-runtime-env":
-            validate_production_env_file(env_file, original_env_file)
+            validate_production_env_file(
+                env_file,
+                original_env_file,
+                service_user=args.service_user,
+            )
             output_directory = args.output_directory.expanduser()
             if not output_directory.is_absolute():
                 raise ValueError("Runtime environment directory must be an absolute path.")
@@ -147,7 +165,11 @@ def main(argv: list[str] | None = None) -> int:
         scoped_files: list[Path] = []
         scoped_directory: Path | None = None
         if production:
-            validate_production_env_file(env_file, original_env_file)
+            validate_production_env_file(
+                env_file,
+                original_env_file,
+                service_user=args.service_user,
+            )
             runtime_root = ROOT / "infra/docker/runtime-env"
             runtime_root.mkdir(mode=0o700, parents=True, exist_ok=True)
             os.chmod(runtime_root, 0o700)

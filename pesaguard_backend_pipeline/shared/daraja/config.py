@@ -21,25 +21,22 @@ class DarajaConfig:
         self.tenant_id = (tenant_id or os.getenv("TENANT_ID", "default")).strip().lower()
         env_prefix = self.tenant_id.upper().replace("-", "_")
 
-        # Support both correct spelling ('daraja') and legacy typo ('darja') for backward compatibility
         consumer_key = (
             os.getenv(f"{env_prefix}_DARAJA_CONSUMER_KEY")
-            or os.getenv(f"{env_prefix}_DARJA_CONSUMER_KEY")
             or os.getenv("DARAJA_CONSUMER_KEY")
-            or os.getenv("DARJA_CONSUMER_KEY", "")
+            or ""
         )
 
         consumer_secret = (
             os.getenv(f"{env_prefix}_DARAJA_CONSUMER_SECRET")
-            or os.getenv(f"{env_prefix}_DARJA_CONSUMER_SECRET")
             or os.getenv("DARAJA_CONSUMER_SECRET")
-            or os.getenv("DARJA_CONSUMER_SECRET", "")
+            or ""
         )
 
         base_url = (
             os.getenv(f"{env_prefix}_DARAJA_BASE_URL")
             or os.getenv("DARAJA_BASE_URL")
-            or os.getenv("DARJA_BASE_URL", "https://sandbox.safaricom.co.ke")
+            or "https://sandbox.safaricom.co.ke"
         ).rstrip("/")
 
         self._credentials: Dict[str, Any] = {

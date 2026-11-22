@@ -14,6 +14,7 @@ from flask import Flask, Response, abort, jsonify, request
 from sqlalchemy import and_, create_engine, func, select
 from sqlalchemy.orm import sessionmaker
 from werkzeug.exceptions import HTTPException
+from security_helpers import get_client_ip
 
 # Ensure storage models can be located cleanly
 sys.path.append(os.path.join(os.path.dirname(__file__), "..", "..", "storage", "models"))
@@ -74,7 +75,10 @@ def _require_dashboard_auth() -> None:
             record_security_event()
         except Exception:
             logger.debug("Security event hook skipped for unauthorized dashboard access.", exc_info=True)
-        logger.warning("Unauthorized dashboard API access attempt from IP: %s", request.remote_addr)
+        logger.warning(
+            "Unauthorized dashboard API access attempt from IP: %s",
+            get_client_ip(request),
+        )
         abort(403, description="Forbidden: Invalid or missing administrator token.")
 
 

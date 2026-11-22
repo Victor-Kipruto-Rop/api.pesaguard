@@ -12,6 +12,8 @@ The checked-in contract defines bearer JWT authentication and an API-key scheme 
 
 Use the scheme documented for each operation. Do not send bearer and API-key credentials together. The backend explicitly rejects the compatibility case where a `pgk_` value is sent as a bearer token while `X-API-Key` is also present; do not rely on mixed-credential behavior for other combinations.
 
+Browser sign-in also issues a short-lived access-session cookie and a rotating refresh cookie. Both are HttpOnly, use `Path=/`, and are scoped to `.pesaguard.co.ke` with Secure and SameSite=Lax in production. Send browser requests with credentials enabled. Refresh tokens are not returned in auth response bodies; the refresh route accepts the refresh cookie, not a refresh token supplied in JSON. Cookie-authenticated state-changing requests require an Origin from the configured trusted-origin list. The frontend keeps the short-lived access JWT in memory for compatibility with the bearer API and does not persist it in localStorage or sessionStorage.
+
 ## Registered route inventory
 
 The following paths are registered in the authentication Flask application. Unless a deployment explicitly disables a mount, each path is exposed both as written and with the `/api/v1` prefix prepended (for example, `POST /auth/login` and `POST /api/v1/auth/login`). This is a code-level route inventory, not a guarantee that a production deployment has the same revision or configuration.

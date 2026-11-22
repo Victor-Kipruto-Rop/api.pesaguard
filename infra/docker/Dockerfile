@@ -6,9 +6,8 @@
 # Runtime knobs (all optional):
 #   PORT             listen port                              (default 5001)
 #   WEB_CONCURRENCY  uvicorn worker processes                 (default 2)
-#   FORWARDED_ALLOW_IPS  proxy IPs whose X-Forwarded-* headers are trusted
-#                    (uvicorn reads this itself; default is 127.0.0.1, so set
-#                     it to your load balancer's address behind Render/nginx)
+# Client IP resolution uses the socket peer and the application's explicit
+# trusted-proxy settings. Uvicorn's independent forwarded-header rewriting is disabled.
 FROM python:3.12-slim
 
 ARG PESAGUARD_BUILD_REVISION=unknown
@@ -49,4 +48,4 @@ EXPOSE 5001
 HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
     CMD ["python", "-c", "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:%s/readyz' % os.getenv('PORT', '5001'), timeout=6)"]
 
-CMD ["sh", "-c", "exec uvicorn pesaguard_backend_pipeline.fastapi_app:app --host 0.0.0.0 --port ${PORT:-5001} --workers ${WEB_CONCURRENCY:-2} --proxy-headers"]
+CMD ["sh", "-c", "exec uvicorn pesaguard_backend_pipeline.fastapi_app:app --host 0.0.0.0 --port ${PORT:-5001} --workers ${WEB_CONCURRENCY:-2} --no-proxy-headers"]

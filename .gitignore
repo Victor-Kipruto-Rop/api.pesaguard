@@ -1,5 +1,6 @@
 # Python
 .venv/
+.venv312/
 __pycache__/
 *.pyc
 
@@ -16,6 +17,7 @@ out/
 .env.local
 .env.*
 !.env.example
+!.env.*.example
 
 # Logs
 *.log

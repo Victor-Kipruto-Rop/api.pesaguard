@@ -115,6 +115,22 @@ def test_organization_scoped_roles_do_not_receive_tenant_wide_provider_access():
     assert {"read:providers", "manage:providers"} <= tenant_operator_permissions
 
 
+@pytest.mark.parametrize(
+    ("legacy_role", "canonical_role"),
+    [
+        ("Accountant", "finance"),
+        ("Viewer", "read-only"),
+        ("Workspace Admin", "admin"),
+        ("Workspace Owner", "owner"),
+    ],
+)
+def test_legacy_role_names_normalize_before_permission_assignment(legacy_role, canonical_role):
+    from auth_rbac import AuthRBAC
+
+    assert AuthRBAC.normalize_role_name(legacy_role) == canonical_role
+    assert AuthRBAC._normalize_roles_for_token([legacy_role]) == [canonical_role]
+
+
 def test_machine_denied_scopes_never_issue():
     from auth_rbac import AuthRBAC
     for scope in ["manage:all_tenants", "manage:tenant_isolation"]:

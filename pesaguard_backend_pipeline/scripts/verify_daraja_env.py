@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import ipaddress
 import os
 import re
 import stat
@@ -11,7 +12,6 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from dotenv import dotenv_values
-
 
 _ALLOWED_DARAJA_HOSTS = {
     "sandbox.safaricom.co.ke": "sandbox",
@@ -43,7 +43,17 @@ def validate_env_file(path: Path) -> tuple[bool, list[str]]:
     )
 
     values = dotenv_values(path)
-    endpoint = urlsplit(str(values.get("DARAJA_BASE_URL") or "").strip())
+    sandbox_credentials_complete = all(
+        str(values.get(name) or "").strip()
+        for name in ("DARAJA_SANDBOX_CONSUMER_KEY", "DARAJA_SANDBOX_CONSUMER_SECRET")
+    )
+    endpoint_value = (
+        str(values.get("DARAJA_SANDBOX_BASE_URL") or "").strip()
+        or "https://sandbox.safaricom.co.ke"
+        if sandbox_credentials_complete
+        else str(values.get("DARAJA_BASE_URL") or "").strip()
+    )
+    endpoint = urlsplit(endpoint_value)
     environment = (
         _ALLOWED_DARAJA_HOSTS.get(endpoint.hostname or "")
         if endpoint.scheme == "https"
@@ -59,10 +69,15 @@ def validate_env_file(path: Path) -> tuple[bool, list[str]]:
         else "Daraja endpoint: invalid"
     )
 
+    credential_names = (
+        ("DARAJA_SANDBOX_CONSUMER_KEY", "DARAJA_SANDBOX_CONSUMER_SECRET")
+        if environment == "sandbox" and sandbox_credentials_complete
+        else ("DARAJA_CONSUMER_KEY", "DARAJA_CONSUMER_SECRET")
+    )
     credentials_configured = all(
         str(values.get(name) or "").strip()
         and not str(values.get(name) or "").strip().lower().startswith("replace-with")
-        for name in ("DARAJA_CONSUMER_KEY", "DARAJA_CONSUMER_SECRET")
+        for name in credential_names
     )
     checks.append(
         "Daraja credentials: configured"
@@ -72,6 +87,18 @@ def validate_env_file(path: Path) -> tuple[bool, list[str]]:
     passkey_configured = bool(str(values.get("DARAJA_PASSKEY") or "").strip())
     checks.append(
         "STK passkey: configured" if passkey_configured else "STK passkey: missing"
+    )
+
+    callback_networks = []
+    for entry in str(values.get("DARAJA_ALLOWED_IPS") or "").split(","):
+        try:
+            callback_networks.append(ipaddress.ip_network(entry.strip(), strict=False))
+        except ValueError:
+            continue
+    checks.append(
+        "C2B callback source allowlist: configured"
+        if callback_networks
+        else "C2B callback source allowlist: missing or invalid; incoming callbacks will be rejected"
     )
 
     encryption_key = str(values.get("MPESA_CREDENTIALS_ENCRYPTION_KEY") or "").strip()
@@ -94,7 +121,6 @@ def validate_env_file(path: Path) -> tuple[bool, list[str]]:
             secure_permissions,
             environment is not None,
             credentials_configured,
-            passkey_configured,
             encryption_configured,
         )
     )

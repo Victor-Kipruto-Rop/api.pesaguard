@@ -54,10 +54,50 @@ def test_login_requires_an_email_address_and_normalizes_it(client):
 
     email_login = client.post(
         "/auth/login",
-        json={"email": "  EMAIL-ONLY@EXAMPLE.COM ", "password": "StrongPass123!", "tenant_id": tenant_id},
+        json={"email": "  EMAIL-ONLY@EXAMPLE.COM ", "password": "StrongPass123!"},
     )
     assert email_login.status_code == 200
     _clean(email, tenant_id)
+
+
+def test_login_requires_tenant_when_email_matches_multiple_accounts(client):
+    email = "shared-login@example.com"
+    tenant_ids = ("shared-login-tenant-a", "shared-login-tenant-b")
+    for tenant_id in tenant_ids:
+        _clean(email, tenant_id)
+        registration = client.post(
+            "/auth/register",
+            json={
+                "username": email,
+                "email": email,
+                "password": "StrongPass123!",
+                "tenant_id": tenant_id,
+            },
+        )
+        assert registration.status_code == 201
+        assert client.post(
+            "/auth/verify-email",
+            json={
+                "email": email,
+                "token": registration.get_json()["verification_token"],
+                "tenant_id": tenant_id,
+            },
+        ).status_code == 200
+
+    ambiguous_login = client.post(
+        "/auth/login",
+        json={"email": email, "password": "StrongPass123!"},
+    )
+    assert ambiguous_login.status_code == 401
+
+    scoped_login = client.post(
+        "/auth/login",
+        json={"email": email, "password": "StrongPass123!", "tenant_id": tenant_ids[0]},
+    )
+    assert scoped_login.status_code == 200
+    assert scoped_login.get_json()["tenant_id"] == tenant_ids[0]
+    for tenant_id in tenant_ids:
+        _clean(email, tenant_id)
 
 
 def test_login_uses_generic_failure_and_audits_authentication_events(client, monkeypatch):

@@ -336,6 +336,91 @@ def test_production_auth_cannot_be_disabled(monkeypatch):
         auth_rbac.assert_auth_configuration()
 
 
+def test_production_startup_invokes_url_environment_validation(monkeypatch):
+    import auth_rbac
+
+    for name in ("PESAGUARD_ENVIRONMENT", "PESAGUARD_ENV", "ENVIRONMENT", "FLASK_ENV"):
+        monkeypatch.setenv(name, "production")
+    monkeypatch.setenv("PESAGUARD_API_AUTH_REQUIRED", "1")
+    for name in (
+        "validate_cloudflare_r2_environment",
+        "validate_daraja_callback_environment",
+        "validate_google_oidc_environment",
+        "validate_mpesa_credentials_environment",
+        "validate_payload_encryption_environment",
+        "validate_provider_encryption_environment",
+        "validate_production_email_environment",
+        "validate_trusted_proxy_environment",
+    ):
+        monkeypatch.setattr(auth_rbac, name, lambda **kwargs: None)
+
+    def reject_unvalidated_urls():
+        raise RuntimeError("production URL validation invoked")
+
+    monkeypatch.setattr(
+        auth_rbac,
+        "validate_production_url_environment",
+        reject_unvalidated_urls,
+    )
+    with pytest.raises(RuntimeError, match="production URL validation invoked"):
+        auth_rbac.assert_auth_configuration()
+
+
+def test_staging_startup_requires_payload_and_provider_encryption_keys(monkeypatch):
+    import auth_rbac
+
+    for name in ("PESAGUARD_ENVIRONMENT", "PESAGUARD_ENV", "ENVIRONMENT", "FLASK_ENV"):
+        monkeypatch.setenv(name, "staging")
+    for name in (
+        "validate_cloudflare_r2_environment",
+        "validate_daraja_callback_environment",
+        "validate_google_oidc_environment",
+        "validate_mpesa_credentials_environment",
+        "validate_production_email_environment",
+        "validate_trusted_proxy_environment",
+    ):
+        monkeypatch.setattr(auth_rbac, name, lambda **kwargs: None)
+    monkeypatch.delenv("PESAGUARD_PAYLOAD_ENCRYPTION_KEY", raising=False)
+    monkeypatch.delenv("PROVIDER_ENCRYPTION_KEY", raising=False)
+
+    with pytest.raises(
+        RuntimeError,
+        match="PESAGUARD_PAYLOAD_ENCRYPTION_KEY must be configured",
+    ):
+        auth_rbac.assert_auth_configuration()
+
+    monkeypatch.setenv("PESAGUARD_PAYLOAD_ENCRYPTION_KEY", "p" * 40)
+    with pytest.raises(RuntimeError, match="PROVIDER_ENCRYPTION_KEY must be configured"):
+        auth_rbac.assert_auth_configuration()
+
+
+def test_dashboard_staging_startup_requires_trusted_proxy(monkeypatch):
+    import auth_rbac
+
+    for name in ("PESAGUARD_ENVIRONMENT", "PESAGUARD_ENV", "ENVIRONMENT", "FLASK_ENV"):
+        monkeypatch.setenv(name, "staging")
+    monkeypatch.setenv("PESAGUARD_API_AUTH_REQUIRED", "1")
+    for name in (
+        "validate_cloudflare_r2_environment",
+        "validate_daraja_callback_environment",
+        "validate_google_oidc_environment",
+        "validate_mpesa_credentials_environment",
+        "validate_payload_encryption_environment",
+        "validate_provider_encryption_environment",
+    ):
+        monkeypatch.setattr(auth_rbac, name, lambda **_kwargs: None)
+    monkeypatch.setenv("PESAGUARD_TRUSTED_PROXY_COUNT", "0")
+    monkeypatch.setenv("PESAGUARD_TRUSTED_PROXY_CIDRS", "")
+    monkeypatch.setenv("PESAGUARD_TRUSTED_FORWARDED_PROXY_CIDRS", "")
+
+    with pytest.raises(RuntimeError, match="must be positive"):
+        auth_rbac.assert_auth_configuration()
+
+    monkeypatch.setenv("PESAGUARD_TRUSTED_PROXY_COUNT", "1")
+    monkeypatch.setenv("PESAGUARD_TRUSTED_PROXY_CIDRS", "10.0.0.8/32")
+    auth_rbac.assert_auth_configuration()
+
+
 def test_provider_catalog_only_advertises_supported_financial_sources(dashboard_app, dashboard_auth_token):
     client, _ = dashboard_app
     response = client.get(
@@ -420,6 +505,161 @@ def test_organization_scoped_role_cannot_read_tenant_wide_mpesa_configuration(
     assert allowed.get_json()["isConfigured"] is False
 
 
+def test_draft_workspace_owner_can_configure_mpesa_during_onboarding_without_tenant_wide_access(
+    dashboard_app,
+):
+    client, app_module = dashboard_app
+    user_id = "onboarding-org-admin"
+    organization_id = "onboarding-org-admin-org"
+    seed_account(
+        app_module.SessionLocal,
+        user_id=user_id,
+        tenant_id="tenant-a",
+        roles=["org-admin"],
+    )
+    with app_module.SessionLocal() as session:
+        account = session.query(app_module.UserAccount).filter_by(
+            id=user_id,
+            tenant_id="tenant-a",
+        ).one()
+        account.attributes = {"organization_id": organization_id}
+        session.add(app_module.Organization(
+            id=organization_id,
+            tenant_id="tenant-a",
+            name="Onboarding Workspace",
+            slug="onboarding-workspace-org-admin",
+            owner_user_id=user_id,
+            status="draft",
+            settings={},
+        ))
+        session.commit()
+
+    token = AuthRBAC.generate_token(
+        user_id=user_id,
+        username=user_id,
+        tenant_id="tenant-a",
+        roles=["org-admin"],
+        organization_id=organization_id,
+        email_verified=True,
+        onboarding_completed=False,
+    )
+    headers = {"Authorization": f"Bearer {token}"}
+
+    configuration = client.get(
+        "/api/v1/mpesa/configuration?accountType=PAYBILL",
+        headers=headers,
+    )
+    saved_draft = client.put(
+        "/api/v1/mpesa/configuration",
+        headers=headers,
+        json={
+            "accountType": "PAYBILL",
+            "shortcode": "600001",
+            "businessName": "Onboarding Workspace",
+            "environment": "sandbox",
+            "registerCallbacks": True,
+            "draft": True,
+        },
+    )
+    integration_status = client.get(
+        "/api/v1/integrations/mpesa/status",
+        headers=headers,
+    )
+    tenant_wide_sources = client.get("/providers", headers=headers)
+    financial_operation = client.post(
+        "/api/v1/integrations/mpesa/stk-push",
+        headers=headers,
+        json={},
+    )
+
+    assert configuration.status_code == 200
+    assert configuration.get_json()["isConfigured"] is False
+    assert saved_draft.status_code == 200, saved_draft.get_json()
+    assert saved_draft.get_json()["draftSaved"] is True
+    assert integration_status.status_code == 200, integration_status.get_json()
+    assert tenant_wide_sources.status_code == 403
+    assert financial_operation.status_code == 403
+    assert financial_operation.get_json()["error"] == "ONBOARDING_REQUIRED"
+
+    non_owner_id = "onboarding-org-admin-non-owner"
+    seed_account(
+        app_module.SessionLocal,
+        user_id=non_owner_id,
+        tenant_id="tenant-a",
+        roles=["org-admin"],
+    )
+    non_owner_token = AuthRBAC.generate_token(
+        user_id=non_owner_id,
+        username=non_owner_id,
+        tenant_id="tenant-a",
+        roles=["org-admin"],
+        email_verified=True,
+        onboarding_completed=False,
+    )
+    non_owner_configuration = client.get(
+        "/api/v1/mpesa/configuration?accountType=PAYBILL",
+        headers={"Authorization": f"Bearer {non_owner_token}"},
+    )
+    assert non_owner_configuration.status_code == 403
+    assert non_owner_configuration.get_json()["error"] == "insufficient_scope"
+    assert non_owner_configuration.get_json()["message"] == "Access denied."
+
+    viewer_id = "onboarding-viewer-owner"
+    viewer_organization_id = "onboarding-viewer-owner-org"
+    seed_account(
+        app_module.SessionLocal,
+        user_id=viewer_id,
+        tenant_id="tenant-a",
+        roles=["viewer"],
+    )
+    with app_module.SessionLocal() as session:
+        account = session.query(app_module.UserAccount).filter_by(
+            id=viewer_id,
+            tenant_id="tenant-a",
+        ).one()
+        account.attributes = {"organization_id": viewer_organization_id}
+        session.add(app_module.Organization(
+            id=viewer_organization_id,
+            tenant_id="tenant-a",
+            name="Viewer Workspace",
+            slug="onboarding-viewer-workspace",
+            owner_user_id=viewer_id,
+            status="draft",
+            settings={},
+        ))
+        session.commit()
+
+    viewer_token = AuthRBAC.generate_token(
+        user_id=viewer_id,
+        username=viewer_id,
+        tenant_id="tenant-a",
+        roles=["viewer"],
+        organization_id=viewer_organization_id,
+        email_verified=True,
+        onboarding_completed=False,
+    )
+    viewer_configuration = client.get(
+        "/api/v1/mpesa/configuration?accountType=PAYBILL",
+        headers={"Authorization": f"Bearer {viewer_token}"},
+    )
+    viewer_save = client.put(
+        "/api/v1/mpesa/configuration",
+        headers={"Authorization": f"Bearer {viewer_token}"},
+        json={
+            "accountType": "PAYBILL",
+            "shortcode": "600001",
+            "businessName": "Viewer Workspace",
+            "environment": "sandbox",
+            "registerCallbacks": True,
+            "draft": True,
+        },
+    )
+    assert viewer_configuration.status_code == 200
+    assert viewer_configuration.get_json()["isConfigured"] is False
+    assert viewer_save.status_code == 403
+    assert viewer_save.get_json()["error"] == "insufficient_scope"
+
+
 def test_mpesa_configuration_resolves_onboarded_organization_for_pre_onboarding_token(dashboard_app):
     client, app_module = dashboard_app
     user_id = "onboarding-owner"
@@ -467,6 +707,59 @@ def test_mpesa_configuration_resolves_onboarded_organization_for_pre_onboarding_
         headers=headers,
     )
     assert integration_status.status_code == 200
+
+
+def test_mpesa_configuration_scope_reads_primary_during_onboarding_replica_lag(
+    dashboard_app,
+    monkeypatch,
+):
+    from sqlalchemy import create_engine
+
+    client, app_module = dashboard_app
+    user_id = "replica-lag-onboarding-owner"
+    organization_id = "replica-lag-onboarding-org"
+    seed_account(
+        app_module.SessionLocal,
+        user_id=user_id,
+        tenant_id="tenant-a",
+        roles=["operator"],
+    )
+    with app_module.SessionLocal() as session:
+        account = session.query(app_module.UserAccount).filter_by(
+            id=user_id,
+            tenant_id="tenant-a",
+        ).one()
+        account.attributes = {"organization_id": organization_id}
+        session.add(app_module.Organization(
+            id=organization_id,
+            tenant_id="tenant-a",
+            name="Recently Saved Workspace",
+            slug="recently-saved-workspace",
+            owner_user_id=user_id,
+            status="draft",
+            settings={},
+        ))
+        session.commit()
+
+    replica_engine = create_engine("sqlite://")
+    app_module.Base.metadata.create_all(replica_engine)
+    monkeypatch.setattr(app_module, "replica_engine", replica_engine)
+    monkeypatch.setenv("PESAGUARD_READ_FROM_REPLICA", "1")
+    token = AuthRBAC.generate_token(
+        user_id=user_id,
+        username=user_id,
+        tenant_id="tenant-a",
+        roles=["operator"],
+    )
+    try:
+        response = client.get(
+            "/api/v1/mpesa/configuration",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+        assert response.get_json()["isConfigured"] is False
+    finally:
+        replica_engine.dispose()
 
 
 def test_mpesa_configuration_does_not_resolve_another_users_organization(dashboard_app):
@@ -833,6 +1126,75 @@ def test_mpesa_configuration_final_save_requires_business_name(
     assert response.get_json()["message"] == "businessName is required."
 
 
+def test_local_sandbox_configuration_can_be_saved_without_connection_verification(
+    dashboard_app,
+    dashboard_auth_token,
+    monkeypatch,
+):
+    client, app_module = dashboard_app
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "development")
+    monkeypatch.setenv("DARAJA_SANDBOX_BASE_URL", "https://sandbox.safaricom.co.ke")
+    monkeypatch.setenv("DARAJA_SANDBOX_CONSUMER_KEY", "local-sandbox-consumer-key")
+    monkeypatch.setenv("DARAJA_SANDBOX_CONSUMER_SECRET", "local-sandbox-consumer-secret")
+    monkeypatch.setenv("MPESA_CREDENTIALS_ENCRYPTION_KEY", "cd" * 32)
+    monkeypatch.setenv("MPESA_CREDENTIALS_ENCRYPTION_KEY_VERSION", "1")
+    monkeypatch.setattr(
+        app_module.mpesa_configuration,
+        "request_url",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("unexpected Daraja request")),
+    )
+
+    draft = client.put(
+        "/api/v1/mpesa/configuration",
+        headers={"Authorization": f"Bearer {dashboard_auth_token}"},
+        json={
+            "accountType": "PAYBILL",
+            "shortcode": "600001",
+            "businessName": "Local Sandbox Workspace",
+            "environment": "sandbox",
+            "registerCallbacks": True,
+            "draft": True,
+        },
+    )
+
+    assert draft.status_code == 200, draft.get_json()
+    assert draft.get_json()["draftSaved"] is True
+    assert draft.get_json()["isConfigured"] is False
+
+    response = client.put(
+        "/api/v1/mpesa/configuration",
+        headers={"Authorization": f"Bearer {dashboard_auth_token}"},
+        json={
+            "accountType": "PAYBILL",
+            "shortcode": "600001",
+            "businessName": "Local Sandbox Workspace",
+            "environment": "sandbox",
+            "registerCallbacks": True,
+        },
+    )
+
+    assert response.status_code == 200, response.get_json()
+    public = response.get_json()
+    assert public["isConfigured"] is True
+    assert public["status"] == "pending_callback"
+    assert public["callbackStatus"] == "not_registered"
+    assert "local-sandbox-consumer-key" not in response.get_data(as_text=True)
+    assert "local-sandbox-consumer-secret" not in response.get_data(as_text=True)
+
+    from models import PaymentProvider
+
+    with app_module.SessionLocal(read_only=False) as session:
+        provider = session.query(PaymentProvider).filter_by(
+            tenant_id="tenant-a",
+            organization_id="org-a",
+            provider_type="mpesa",
+        ).one()
+        stored = str(provider.credentials)
+        assert "local-sandbox-consumer-key" not in stored
+        assert "local-sandbox-consumer-secret" not in stored
+        assert "AES-256-GCM" in stored
+
+
 @pytest.mark.parametrize("shortcode", ["", "1", "1234", "123456"])
 def test_mpesa_configuration_draft_autosave_accepts_incomplete_identifier(
     dashboard_app,
@@ -1101,6 +1463,93 @@ def test_mpesa_connection_test_marks_provider_connected_without_returning_secret
         ).one()
         assert provider.status == "active"
         assert provider.connection_status == "connected"
+
+
+def test_sandbox_environment_credentials_save_encrypted_and_activate_c2b_for_tunnel_callbacks(
+    dashboard_app,
+    dashboard_auth_token,
+    monkeypatch,
+):
+    client, app_module = dashboard_app
+    import background_tasks
+    from models import PaymentProvider
+
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "development")
+    monkeypatch.setenv("DARAJA_BASE_URL", "https://sandbox.safaricom.co.ke")
+    monkeypatch.setenv("DARAJA_CONSUMER_KEY", "local-sandbox-consumer-key")
+    monkeypatch.setenv("DARAJA_CONSUMER_SECRET", "local-sandbox-consumer-secret")
+    monkeypatch.setenv("MPESA_CREDENTIALS_ENCRYPTION_KEY", "ef" * 32)
+    monkeypatch.setenv("MPESA_CREDENTIALS_ENCRYPTION_KEY_VERSION", "1")
+    monkeypatch.setattr(
+        background_tasks,
+        "enqueue_mpesa_verification",
+        lambda *_args: {"status": "queued", "job_id": "local-mpesa-verification"},
+    )
+    headers = {"Authorization": f"Bearer {dashboard_auth_token}"}
+    response = client.post(
+        "/api/v1/integrations/mpesa/connect",
+        headers=headers,
+        json={
+            "accountType": "PAYBILL",
+            "shortcode": "600001",
+            "businessName": "Local Sandbox Workspace",
+            "environment": "sandbox",
+            "callbackUrl": "https://local-test.ngrok-free.app",
+            "registerCallbacks": True,
+            "useCases": ["receive_payments"],
+        },
+    )
+    assert response.status_code == 202, response.get_json()
+    payload = response.get_json()
+    integration_id = payload["integration"]["id"]
+    verification_id = payload["verificationId"]
+    assert "local-sandbox-consumer-key" not in str(payload)
+    assert "local-sandbox-consumer-secret" not in str(payload)
+
+    with app_module.SessionLocal(read_only=False) as session:
+        provider = session.query(PaymentProvider).filter_by(
+            tenant_id="tenant-a",
+            organization_id="org-a",
+            provider_type="mpesa",
+        ).one()
+        stored_credentials = str(provider.credentials)
+        assert "local-sandbox-consumer-key" not in stored_credentials
+        assert "local-sandbox-consumer-secret" not in stored_credentials
+        assert "AES-256-GCM" in stored_credentials
+        assert provider.account_configuration["callback_url"] == "https://local-test.ngrok-free.app"
+
+    def accepted_daraja_request(request, _timeout):
+        if "oauth/v1/generate" in request.full_url:
+            assert "sandbox.safaricom.co.ke" in request.full_url
+            return b'{"access_token":"sandbox-access-token"}'
+        return b'{"ResponseCode":"0","ResponseDescription":"Success"}'
+
+    monkeypatch.setattr(app_module.mpesa_configuration, "request_url", accepted_daraja_request)
+    verification = app_module.mpesa_integrations.run_verification_job(
+        "tenant-a",
+        integration_id,
+        verification_id,
+    )
+    assert verification["status"] == "verified"
+
+    refreshed = client.post(
+        "/api/v1/integrations/mpesa/detect",
+        headers=headers,
+        json={"integrationId": integration_id},
+    )
+    assert refreshed.status_code == 200
+    c2b = next(
+        service for service in refreshed.get_json()["integration"]["services"]
+        if service["code"] == "C2B"
+    )
+    assert c2b["verificationStatus"] == "VERIFIED"
+    assert c2b["enabled"] is True
+    assert c2b["callbackStatus"] == "registered"
+    assert all(
+        callback["url"].startswith("https://local-test.ngrok-free.app/webhook/mpesa/sandbox/")
+        for callback in c2b["callbacks"]
+    )
+    assert "sandbox-access-token" not in str(refreshed.get_json())
 
 
 def test_provider_configuration_supports_key_rotation(dashboard_app, monkeypatch):

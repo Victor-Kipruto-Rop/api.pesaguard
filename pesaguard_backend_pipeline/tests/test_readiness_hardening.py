@@ -118,6 +118,107 @@ def test_webhook_rejects_oversized_payload_and_bad_source(webhook_client, monkey
     assert response.status_code == 403
 
 
+def test_sandbox_c2b_callback_routes_by_organization_and_replay_is_idempotent(
+    webhook_client,
+):
+    import app as webhook_app
+    from models import (
+        MpesaCallbackEndpoint,
+        MpesaServiceConfiguration,
+        PaymentProvider,
+        Transaction,
+    )
+
+    with webhook_app.event_store.Session() as session:
+        provider = session.query(PaymentProvider).filter_by(
+            id="provider-tenant-a-123456"
+        ).one()
+        provider.connection_status = "connected"
+        provider.credentials = {
+            "consumer_key": {"ciphertext": "test-key-ciphertext"},
+            "consumer_secret": {"ciphertext": "test-secret-ciphertext"},
+        }
+        provider.account_configuration = {
+            "account_type": "PAYBILL",
+            "shortcode": "123456",
+            "callback_url": "https://sandbox.example.test",
+        }
+        provider.api_configuration = {"environment": "sandbox"}
+        session.commit()
+
+    synced = webhook_app.mpesa_integration_registry.sync_provider(
+        "tenant-a",
+        "provider-tenant-a-123456",
+        organization_id="org-tenant-a",
+    )
+    assert synced is not None
+    integration_id = synced["id"]
+    transaction_id = "SANDBOX-C2B-REPLAY-001"
+    payload = {
+        "TransactionType": "Pay Bill",
+        "TransID": transaction_id,
+        "TransTime": "20261122123000",
+        "TransAmount": "42.50",
+        "Currency": "KES",
+        "BusinessShortCode": "123456",
+        "MSISDN": "254700000000",
+        "BillRefNumber": "LOCAL-ORDER-001",
+    }
+
+    first = webhook_client.post(
+        "/webhook/mpesa/sandbox/confirmation",
+        json=payload,
+    )
+    assert first.status_code == 200, first.get_data(as_text=True)
+    replay = webhook_client.post(
+        "/webhook/mpesa/sandbox/confirmation",
+        json=payload,
+    )
+    assert replay.status_code == 200, replay.get_data(as_text=True)
+    refreshed = webhook_app.mpesa_integration_registry.sync_provider(
+        "tenant-a",
+        "provider-tenant-a-123456",
+        organization_id="org-tenant-a",
+        increment_credential_version=False,
+    )
+    assert refreshed is not None
+
+    with webhook_app.event_store.Session() as session:
+        transaction = session.query(Transaction).filter_by(
+            tenant_id="tenant-a",
+            trans_id=transaction_id,
+        ).one()
+        service = session.query(MpesaServiceConfiguration).filter_by(
+            tenant_id="tenant-a",
+            organization_id="org-tenant-a",
+            integration_id=integration_id,
+            service_code="C2B",
+        ).one()
+        confirmation = session.query(MpesaCallbackEndpoint).filter_by(
+            tenant_id="tenant-a",
+            organization_id="org-tenant-a",
+            integration_id=integration_id,
+            service_code="C2B",
+            callback_type="confirmation",
+        ).one()
+        assert transaction.currency == "KES"
+        assert transaction.trans_time == "2026-11-22T09:30:00Z"
+        assert service.enabled is True
+        assert service.operational_status == "ENABLED"
+        assert service.callback_status == "received"
+        assert confirmation.status == "received"
+        assert session.query(Transaction).filter_by(
+            tenant_id="tenant-a",
+            trans_id=transaction_id,
+        ).count() == 1
+
+    wrong_scope = webhook_client.post(
+        "/webhook/mpesa/production/confirmation",
+        json={**payload, "TransID": "SANDBOX-C2B-WRONG-ENV-001"},
+    )
+    assert wrong_scope.status_code == 403
+
+
 def test_dashboard_api_requires_valid_bearer_token(dashboard_client):
     client, _ = dashboard_client
 
@@ -318,6 +419,33 @@ def test_dashboard_health_returns_ok_when_services_available(dashboard_client, m
     response = client.get("/health")
     assert response.status_code in (200, 503)
     assert "checks" in response.json
+
+
+def test_legacy_liveness_and_readiness_probes_bypass_redis_rate_limiting(
+    dashboard_client, monkeypatch
+):
+    client, dashboard_app = dashboard_client
+    monkeypatch.setattr(
+        dashboard_app.api_rate_limiter,
+        "is_allowed",
+        lambda *_args, **_kwargs: pytest.fail("health probes must not use Redis rate limiting"),
+    )
+    monkeypatch.setattr(dashboard_app, "build_health_payload", lambda: {
+        "status": "degraded",
+        "checks": {
+            "database": {"status": "ok"},
+            "redis": {"status": "failed", "error": "private redis endpoint"},
+        },
+    })
+
+    liveness = client.get("/livez")
+    readiness = client.get("/readyz")
+
+    assert liveness.status_code == 200
+    assert liveness.get_json() == {"status": "alive"}
+    assert readiness.status_code == 503
+    assert readiness.get_json()["status"] == "degraded"
+    assert "private redis endpoint" not in readiness.get_data(as_text=True)
 
 
 def test_public_status_is_sanitized_and_allows_the_status_site(dashboard_client, monkeypatch):

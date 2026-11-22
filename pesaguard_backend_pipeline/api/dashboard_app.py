@@ -17,6 +17,7 @@ import uuid
 from collections import Counter
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
+from functools import wraps
 from pathlib import Path
 from typing import Any
 
@@ -838,7 +839,11 @@ def _current_mpesa_scope() -> tuple[str, str] | None:
         return None
 
     organization_id = _current_organization_id()
-    with SessionLocal() as session:
+    # Scope is security-sensitive and must observe onboarding writes immediately,
+    # even when ordinary GET requests are routed to a read replica.
+    # Scope is security-sensitive and must observe onboarding writes immediately,
+    # even when ordinary GET requests are routed to a read replica.
+    with SessionLocal(read_only=False) as session:
         if organization_id:
             organization = session.query(Organization.id).filter_by(
                 id=organization_id,
@@ -865,6 +870,79 @@ def _current_mpesa_scope() -> tuple[str, str] | None:
     if organization is None:
         return None
     return tenant_id, organization[0]
+
+
+def _onboarding_mpesa_owner_scope(user) -> tuple[str, str] | None:
+    roles = getattr(user, "roles", [])
+    if (
+        user is None
+        or getattr(user, "principal_type", "user") != "user"
+        or getattr(user, "email_verified", None) is not True
+        or getattr(user, "onboarding_completed", None) is not False
+        or not isinstance(roles, list)
+        or not any(AuthRBAC.normalize_role_name(role) == "org-admin" for role in roles)
+    ):
+        return None
+    user_id = getattr(user, "user_id", None)
+    tenant_id = getattr(user, "tenant_id", None)
+    if not isinstance(user_id, str) or not user_id.strip() or not tenant_id:
+        return None
+
+    token_organization_id = _current_organization_id()
+    with SessionLocal(read_only=False) as session:
+        account = session.query(UserAccount).filter_by(
+            id=user_id,
+            tenant_id=tenant_id,
+        ).first()
+        attributes = account.attributes if account is not None else None
+        account_organization_id = (
+            str(attributes.get("organization_id") or "").strip()
+            if isinstance(attributes, dict) else ""
+        )
+        if (
+            token_organization_id
+            and account_organization_id
+            and token_organization_id != account_organization_id
+        ):
+            return None
+        organization_id = token_organization_id or account_organization_id
+        if not organization_id:
+            return None
+        organization = session.query(Organization.id).filter_by(
+            id=organization_id,
+            tenant_id=tenant_id,
+            owner_user_id=user_id,
+            status="draft",
+        ).first()
+
+    return (tenant_id, organization[0]) if organization is not None else None
+
+
+def require_mpesa_access(required_permission: str):
+    """Allow draft-workspace owners to configure M-Pesa without granting tenant-wide access."""
+    def decorator(f):
+        @wraps(f)
+        @require_auth()
+        def decorated_function(*args, **kwargs):
+            user = get_current_user()
+            try:
+                permitted = AuthRBAC.check_permission(user, required_permission)
+            except AuthenticationUnavailable:
+                return jsonify({
+                    "error": "authorization_unavailable",
+                    "message": "Authorization state is temporarily unavailable.",
+                }), 503
+            if not permitted:
+                owner_scope = _onboarding_mpesa_owner_scope(user)
+                if owner_scope is None or owner_scope != _current_mpesa_scope():
+                    record_security_event()
+                    return jsonify({"error": "insufficient_scope", "message": "Access denied."}), 403
+            return f(*args, **kwargs)
+
+        decorated_function.required_permission = required_permission
+        return decorated_function
+
+    return decorator
 
 
 def _json_object():
@@ -1428,7 +1506,7 @@ def _validate_mpesa_configuration_payload(payload: dict[str, Any], *, partial: b
 
 @app.route("/api/v1/mpesa/configuration", methods=["GET"])
 @app.route("/mpesa/configuration", methods=["GET"])
-@require_auth("read:providers")
+@require_mpesa_access("read:providers")
 def get_mpesa_configuration():
     scope = _current_mpesa_scope()
     if not scope:
@@ -1447,7 +1525,7 @@ def get_mpesa_configuration():
 
 @app.route("/api/v1/mpesa/configuration", methods=["POST", "PUT"])
 @app.route("/mpesa/configuration", methods=["POST", "PUT"])
-@require_auth("manage:providers")
+@require_mpesa_access("manage:providers")
 def save_mpesa_configuration():
     scope = _current_mpesa_scope()
     if not scope:
@@ -1456,6 +1534,32 @@ def save_mpesa_configuration():
     payload, error = _json_object()
     if error:
         return error
+    if (
+        payload.get("environment") == "sandbox"
+        and payload.get("draft") is not True
+        and payload.get("accountType") in {"PAYBILL", "BUY_GOODS"}
+        and not str(payload.get("consumerKey") or "").strip()
+        and not str(payload.get("consumerSecret") or "").strip()
+    ):
+        existing = (
+            mpesa_configuration.get(
+                tenant_id,
+                payload["accountType"],
+                "sandbox",
+                organization_id=organization_id,
+            )
+            if request.method == "PUT"
+            else None
+        )
+        configured = existing.get("credentialsConfigured", {}) if existing else {}
+        if not (
+            configured.get("consumerKey")
+            and configured.get("consumerSecret")
+        ):
+            environment_credentials = mpesa_configuration._local_sandbox_credentials()
+            if environment_credentials:
+                payload["consumerKey"] = environment_credentials["consumer_key"]
+                payload["consumerSecret"] = environment_credentials["consumer_secret"]
     normalized, error = _validate_mpesa_configuration_payload(payload, partial=request.method == "PUT")
     if error:
         return error
@@ -1473,7 +1577,6 @@ def save_mpesa_configuration():
                 for field, credential in (
                     ("consumer_key", "consumerKey"),
                     ("consumer_secret", "consumerSecret"),
-                    ("passkey", "passkey"),
                 ):
                     if not normalized[field] and not existing.get("credentialsConfigured", {}).get(credential):
                         return jsonify({"error": "invalid_request", "message": f"{credential} is required."}), 400
@@ -1515,7 +1618,7 @@ def save_mpesa_configuration():
 
 @app.route("/api/v1/mpesa/configuration/test", methods=["POST"])
 @app.route("/mpesa/configuration/test", methods=["POST"])
-@require_auth("manage:providers")
+@require_mpesa_access("manage:providers")
 def test_mpesa_configuration():
     scope = _current_mpesa_scope()
     if not scope:
@@ -1618,7 +1721,7 @@ def _queue_mpesa_verification(
 
 
 @app.route("/api/v1/integrations/mpesa/status", methods=["GET"])
-@require_auth("read:providers")
+@require_mpesa_access("read:providers")
 def get_mpesa_integration_status():
     scope = _current_mpesa_scope()
     if not scope:
@@ -1745,7 +1848,7 @@ def get_mpesa_verification_history():
 
 
 @app.route("/api/v1/integrations/mpesa/validate", methods=["POST"])
-@require_auth("manage:providers")
+@require_mpesa_access("manage:providers")
 def validate_mpesa_integration():
     if not _current_mpesa_scope():
         return jsonify({"error": "tenant_context_required", "message": "Authenticated organization context is required."}), 403
@@ -1774,7 +1877,7 @@ def validate_mpesa_integration():
 
 
 @app.route("/api/v1/integrations/mpesa/connect", methods=["POST"])
-@require_auth("manage:providers")
+@require_mpesa_access("manage:providers")
 def connect_mpesa_integration():
     payload, error = _json_object()
     if error:
@@ -1811,12 +1914,25 @@ def connect_mpesa_integration():
             tenant_id, normalized["account_type"], normalized["environment"],
             organization_id=organization_id,
         )
+        if (
+            normalized["environment"] == "sandbox"
+            and not normalized["consumer_key"]
+            and not normalized["consumer_secret"]
+            and not (
+                existing.get("credentialsConfigured", {}).get("consumerKey")
+                and existing.get("credentialsConfigured", {}).get("consumerSecret")
+            )
+        ):
+            environment_credentials = mpesa_configuration._local_sandbox_credentials()
+            if environment_credentials:
+                normalized["consumer_key"] = environment_credentials["consumer_key"]
+                normalized["consumer_secret"] = environment_credentials["consumer_secret"]
         for field, public_field in (
             ("consumer_key", "consumerKey"),
             ("consumer_secret", "consumerSecret"),
         ):
             if not normalized[field] and not existing.get("credentialsConfigured", {}).get(public_field):
-                return jsonify({"error": "configuration_incomplete", "message": "Enter the Daraja Consumer Key and Consumer Secret before connecting."}), 400
+                return jsonify({"error": "configuration_incomplete", "message": "Enter the Daraja Consumer Key and Consumer Secret, or configure Sandbox credentials in the local API environment."}), 400
         if "online_payments" in use_cases and not (
             normalized["passkey"]
             or existing.get("credentialsConfigured", {}).get("passkey")
@@ -1884,7 +2000,7 @@ def connect_mpesa_integration():
 
 
 @app.route("/api/v1/integrations/mpesa/detect", methods=["POST"])
-@require_auth("manage:providers")
+@require_mpesa_access("manage:providers")
 def detect_mpesa_integration_services():
     payload, error = _json_object()
     if error:
@@ -2720,14 +2836,16 @@ def enforce_api_security():
             return jsonify({"error": "cors_origin_denied", "message": "Origin is not allowed."}), 403
         return None
 
-    # Root requests are served by the FastAPI control plane in production, but
-    # some hosting probes may still reach this legacy Flask mount. Keep GET/HEAD
-    # root probes from consuming the distributed rate-limit bucket or returning
-    # 429/503 merely because Redis is unavailable. API routes stay protected.
+    # Hosting probes can reach this legacy Flask mount instead of the FastAPI
+    # control plane. Keep liveness/readiness probes independent of rate limiting;
+    # readiness still reports dependency failures from the health checks.
     if request.method in {"GET", "HEAD"} and request.path == "/":
         return None
 
-    if request.path.startswith("/health"):
+    if request.path.startswith("/health") or (
+        request.method in {"GET", "HEAD"}
+        and request.path in {"/livez", "/readyz"}
+    ):
         return None
 
     if request.path.startswith(("/openapi", "/docs")):
@@ -3544,7 +3662,13 @@ def handle_internal_error(error: Exception) -> Response:
     }), 500
 
 
+@app.route("/livez", methods=["GET"])
+def livez():
+    return jsonify({"status": "alive"}), 200
+
+
 @app.route("/health", methods=["GET"])
+@app.route("/readyz", methods=["GET"])
 def health():
     payload = build_health_payload()
     payload = sanitize_health_payload(payload)
@@ -4727,16 +4851,53 @@ def incident_filter_presets():
 @require_auth("read:analytics")
 def tenant_dashboard_overview():
     """Return persisted, tenant-scoped transaction and discrepancy KPIs."""
+    requested_tenant = request.headers.get("X-Tenant-ID", "").strip()
     tenant_id = _current_tenant_id()
     if not tenant_id:
         return jsonify({
             "error": "tenant_context_required",
             "message": "Authenticated tenant context is required.",
         }), 403
+    if requested_tenant and requested_tenant != tenant_id:
+        return jsonify({
+            "error": "tenant_access_denied",
+            "message": "Workspace access was denied.",
+        }), 404
 
     session = _open_session(read_only=True)
     try:
+        organization_id = _current_organization_id()
+        account_ids = None
+        scoped_transaction_ids = None
+        if organization_id:
+            organization = session.query(Organization.id).filter(
+                Organization.id == organization_id,
+                Organization.tenant_id == tenant_id,
+            ).first()
+            if organization is None:
+                return jsonify({
+                    "error": "organization_not_found",
+                    "message": "Workspace not found.",
+                }), 404
+            account_ids = {
+                str(row.shortcode)
+                for row in session.query(MpesaIntegration.shortcode).filter(
+                    MpesaIntegration.organization_id == organization_id,
+                    MpesaIntegration.tenant_id == tenant_id,
+                ).all()
+                if str(row.shortcode).strip()
+            }
+
         transaction_scope = session.query(Transaction).filter(Transaction.tenant_id == tenant_id)
+        if account_ids is not None:
+            if account_ids:
+                transaction_scope = transaction_scope.filter(Transaction.provider_account_id.in_(sorted(account_ids)))
+            else:
+                transaction_scope = transaction_scope.filter(Transaction.provider_account_id == "__no_organization_accounts__")
+            scoped_transaction_ids = {
+                str(row.trans_id)
+                for row in transaction_scope.with_entities(Transaction.trans_id).all()
+            }
         transaction_count = transaction_scope.count()
         transaction_amount_rows = (
             transaction_scope.with_entities(
@@ -4753,6 +4914,15 @@ def tenant_dashboard_overview():
         )
 
         discrepancy_scope = session.query(Discrepancy).filter(Discrepancy.tenant_id == tenant_id)
+        if scoped_transaction_ids is not None:
+            if scoped_transaction_ids:
+                discrepancy_scope = discrepancy_scope.filter(
+                    Discrepancy.trans_id.in_(sorted(scoped_transaction_ids))
+                )
+            else:
+                discrepancy_scope = discrepancy_scope.filter(
+                    Discrepancy.trans_id == "__no_organization_transactions__"
+                )
         discrepancy_count = discrepancy_scope.count()
         open_discrepancies = discrepancy_scope.filter(Discrepancy.resolved.is_(False)).count()
         resolved_discrepancies = discrepancy_scope.filter(Discrepancy.resolved.is_(True)).count()
@@ -4769,6 +4939,7 @@ def tenant_dashboard_overview():
 
         return jsonify({
             "tenant_id": tenant_id,
+            "organization_id": organization_id,
             "generated_at": now.isoformat(),
             "transactions": {
                 "total": transaction_count,

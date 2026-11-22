@@ -39,6 +39,42 @@ The following Compose services are deliberately not part of the initial Render a
 - The Redpanda disk is mounted at `/var/lib/redpanda/data`. Do not remove or replace it without a planned broker backup/recovery operation.
 - Redpanda is a single-node staging broker. Its 20 GB disk is attached to that one private service instance; it cannot be scaled horizontally. Redeploys briefly interrupt the broker because Render must stop the disk-backed instance before starting its replacement. It is not a high-availability production Kafka design.
 
+## Client IP and trusted proxy configuration
+
+The application disables Uvicorn's independent forwarded-header rewriting and
+resolves client IPs in one Flask request helper. It uses the socket peer as-is
+unless that address is in `PESAGUARD_TRUSTED_PROXY_CIDRS`. Only then does it
+accept a complete `X-Forwarded-For` chain. `PESAGUARD_TRUSTED_PROXY_COUNT`
+counts all trusted hops including the socket peer;
+`PESAGUARD_TRUSTED_FORWARDED_PROXY_CIDRS` applies only to trusted proxy
+addresses represented at the right side of the header. The peer and forwarded
+proxy lists are separate by design. `X-Real-IP` and `CF-Connecting-IP` are
+never fallback inputs.
+
+Render's [web-service documentation](https://render.com/docs/web-services)
+states that its load balancer terminates inbound TLS and forwards requests to
+the service over HTTP. Render's published
+[outbound IP ranges](https://render.com/docs/outbound-ip-addresses) describe
+service egress, not the source addresses that connect to a web service. The
+published web-service documentation does not specify a stable inbound proxy
+CIDR or an exact `X-Forwarded-For` rewrite contract. Cloudflare documents
+`CF-Connecting-IP` as a Cloudflare-edge-to-origin header and documents how it
+builds `X-Forwarded-For`; neither establishes Render's immediate peer.
+
+Before setting these Render `sync: false` variables, obtain a protected
+staging observation of the app's actual socket peer and the exact forwarded
+chain with Cloudflare enabled. Do not expose a diagnostic endpoint or log
+untrusted header values publicly. Put only the observed Render-side socket
+peer in `PESAGUARD_TRUSTED_PROXY_CIDRS`; put a Cloudflare address in the
+forwarded-proxy list only if it actually appears as a trusted hop in the
+observed chain. Do not copy Cloudflare ranges or Render outbound ranges into
+the immediate-peer list by assumption. Configure the count to match the
+observed chain. The service intentionally fails startup for missing,
+malformed, incomplete, wildcard, or inconsistent proxy settings, and it
+rejects malformed or incomplete request chains. Until the observation is
+recorded, correct Render client-IP resolution is unverified and the service
+must not be deployed.
+
 ## One-time Render setup
 
 1. Build and publish the staging image before the first Blueprint sync. If GitHub Actions billing prevents the image workflow from running, use the local Windows script from the repository root:
@@ -62,6 +98,7 @@ The following Compose services are deliberately not part of the initial Render a
    - `DARAJA_CONSUMER_KEY` and `DARAJA_CONSUMER_SECRET`: Safaricom sandbox credentials only.
    - `DARAJA_ALLOWED_IPS`: Safaricom's current source IP ranges for inbound C2B callbacks. Daraja does not send a custom shared-secret header.
    - `DARAJA_SHARED_SECRET`: the staging-only shared-secret check for webhook routes that support a custom header; it does not replace the Daraja IP allowlist.
+   - `PESAGUARD_TRUSTED_PROXY_COUNT`, `PESAGUARD_TRUSTED_PROXY_CIDRS`, and `PESAGUARD_TRUSTED_FORWARDED_PROXY_CIDRS`: values from the protected proxy-chain observation above. These settings are required before the service starts.
 7. Render generates the JWT, payload-encryption, admin API, and status-monitor secrets. Keep the generated values private. Blueprint `sync: false` values are prompted only on initial creation; later additions/rotations must be made in the Render Dashboard.
 
 The managed PostgreSQL resource is intentionally externally reachable for the current GitHub-hosted migration job. Its external URL must use TLS (`sslmode=require`) and a strong staging-only password. This is staging-only access. The external endpoint is needed because the current migration job runs on GitHub-hosted runners outside Render. After moving migrations to an in-network Render job, restrict external database access. Key Value is private-only.

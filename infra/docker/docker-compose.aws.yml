@@ -1,15 +1,31 @@
 services:
   webhook_receiver:
     ports: !reset []
+    environment:
+      PESAGUARD_TRUSTED_PROXY_COUNT: "1"
+      PESAGUARD_TRUSTED_PROXY_CIDRS: ${PESAGUARD_NGINX_BACKEND_IP:?Set the verified Nginx API-network IP}/32
+      PESAGUARD_TRUSTED_FORWARDED_PROXY_CIDRS: ""
+    networks:
+      - default
+      - proxy_backend
 
   dashboard_api:
     ports: !reset []
+    environment:
+      PESAGUARD_TRUSTED_PROXY_COUNT: "1"
+      PESAGUARD_TRUSTED_PROXY_CIDRS: ${PESAGUARD_NGINX_BACKEND_IP:?Set the verified Nginx API-network IP}/32
+      PESAGUARD_TRUSTED_FORWARDED_PROXY_CIDRS: ""
+    networks:
+      - default
+      - proxy_backend
 
   nginx:
     image: nginx:1.27-alpine
     environment:
       API_SERVER_NAME: ${API_SERVER_NAME:?API_SERVER_NAME must be set}
-      NGINX_ENVSUBST_FILTER: ^API_SERVER_NAME\b
+      NGINX_TRUSTED_UPSTREAM_IP: ${PESAGUARD_AWS_NGINX_UPSTREAM_IP:?Set the observed host-Nginx peer IP}
+      NGINX_REAL_IP_HEADER: X-Forwarded-For
+      NGINX_ENVSUBST_FILTER: '^(API_SERVER_NAME|NGINX_TRUSTED_UPSTREAM_IP|NGINX_REAL_IP_HEADER)\b'
     volumes:
       - ./nginx.conf:/etc/nginx/templates/default.conf.template:ro
     depends_on:
@@ -19,3 +35,13 @@ services:
       - "127.0.0.1:8080:8080"
     expose:
       - "8080"
+    networks:
+      proxy_backend:
+        ipv4_address: ${PESAGUARD_NGINX_BACKEND_IP:?Set the selected Nginx API-network IP}
+
+networks:
+  proxy_backend:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${PESAGUARD_PROXY_BACKEND_SUBNET:?Set a non-overlapping proxy-network subnet}

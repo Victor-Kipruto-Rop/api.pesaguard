@@ -60,7 +60,7 @@ cleanup() {
 trap cleanup EXIT
 
 set +e
-"$PYTHON" "${ROOT_DIR}/infra/configure.py" --env-file "$API_ENV" compose -- \
+PESAGUARD_COMPOSE_NON_PRODUCTION=1 "$PYTHON" "${ROOT_DIR}/infra/configure.py" --env-file "$API_ENV" compose -- \
   -f "${ROOT_DIR}/infra/docker/docker-compose.yml" \
   -f "${ROOT_DIR}/infra/docker/docker-compose.production.yml" \
   exec -T postgres sh -c 'exec pg_dump -Fc -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \

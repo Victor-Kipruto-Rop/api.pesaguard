@@ -284,7 +284,7 @@ services:
       - "5001"
       - --workers
       - "${WEB_CONCURRENCY:-2}"
-      - --proxy-headers
+      - --no-proxy-headers
     ports:
       - "127.0.0.1:5001:5001"
     healthcheck:

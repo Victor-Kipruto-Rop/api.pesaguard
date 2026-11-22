@@ -129,7 +129,7 @@ def issue_otp(
         getattr(last, "last_sent_at", None) or getattr(last, "created_at", None)
         if last is not None else None
     )
-    if last_sent_at and not allow_immediate_retry:
+    if last is not None and last_sent_at and not allow_immediate_retry:
         last_sent_at = last_sent_at if last_sent_at.tzinfo else last_sent_at.replace(tzinfo=timezone.utc)
         elapsed = (now - last_sent_at).total_seconds()
         if elapsed < cooldown:

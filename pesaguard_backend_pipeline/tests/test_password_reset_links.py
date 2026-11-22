@@ -88,6 +88,23 @@ def test_forgot_password_is_generic_normalizes_email_and_throttles_per_email(cli
         assert sorted(state.status for state in reset_states) == ["PENDING", "REVOKED"]
 
 
+def test_forgot_password_stays_generic_when_email_delivery_fails(client, monkeypatch):
+    email, _tenant_id = _register_verified_user(client, monkeypatch)
+    monkeypatch.setattr(
+        advanced_features,
+        "send_password_reset_email",
+        lambda **_kwargs: SimpleNamespace(
+            ok=False,
+            error_code="EMAIL_DELIVERY_FAILED",
+        ),
+    )
+
+    response = client.post("/auth/forgot-password", json={"email": email})
+
+    assert response.status_code == 202
+    assert response.get_json() == {"status": "accepted"}
+
+
 def test_forgot_password_applies_ip_rate_limit(client, monkeypatch):
     monkeypatch.setattr(advanced_features, "send_password_reset_email", _accepted_email)
     responses = [

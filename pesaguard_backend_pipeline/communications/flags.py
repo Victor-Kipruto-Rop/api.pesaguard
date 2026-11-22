@@ -8,7 +8,6 @@ from __future__ import annotations
 import os
 
 _FLAG_DEFAULTS: dict[str, bool] = {
-    "AFRICASTALKING_SMS": True,
     "AFRICASTALKING_USSD": False,
     "AFRICASTALKING_VOICE": False,
     "AFRICASTALKING_WHATSAPP": False,
@@ -16,7 +15,6 @@ _FLAG_DEFAULTS: dict[str, bool] = {
     "SMART_ROUTING": True,
     "AI_COMMUNICATIONS": False,
     "CAMPAIGNS": True,
-    "BULK_SMS": True,
 }
 
 

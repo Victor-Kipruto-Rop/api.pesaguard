@@ -29,14 +29,16 @@ def test_runtime_environment_normalizes_supported_aliases(monkeypatch):
     assert runtime_environment() == "production"
 
 
-def test_rate_limit_identity_uses_proxy_resolved_ip_not_query_tenant(monkeypatch):
+def test_rate_limit_identity_uses_verified_proxy_chain_not_query_tenant(monkeypatch):
     import rate_limiter
 
-    monkeypatch.setenv("PESAGUARD_TRUSTED_PROXY_COUNT", "1")
+    monkeypatch.setenv("PESAGUARD_TRUSTED_PROXY_COUNT", "2")
+    monkeypatch.setenv("PESAGUARD_TRUSTED_PROXY_CIDRS", "10.0.0.0/8")
+    monkeypatch.setenv("PESAGUARD_TRUSTED_FORWARDED_PROXY_CIDRS", "198.51.100.0/24")
     app = Flask("rate-limit-identity-test")
     with app.test_request_context(
         "/resource?tenant_id=attacker-tenant",
-        headers={"X-Forwarded-For": "198.51.100.44, 203.0.113.10"},
+        headers={"X-Forwarded-For": "192.0.2.99, 203.0.113.10, 198.51.100.22"},
         environ_base={"REMOTE_ADDR": "10.0.0.8"},
     ):
         assert rate_limiter._get_client_identifier() == "ip_203.0.113.10"
@@ -44,38 +46,201 @@ def test_rate_limit_identity_uses_proxy_resolved_ip_not_query_tenant(monkeypatch
         assert rate_limiter._get_client_identifier() == "tenant_tenant-a_203.0.113.10"
 
 
-def test_invalid_forwarded_ip_falls_back_to_remote_addr(monkeypatch):
+def test_invalid_forwarded_ip_fails_closed(monkeypatch):
     from security_helpers import get_client_ip
 
     monkeypatch.setenv("PESAGUARD_TRUSTED_PROXY_COUNT", "1")
+    monkeypatch.setenv("PESAGUARD_TRUSTED_PROXY_CIDRS", "10.0.0.0/8")
     app = Flask("forwarded-ip-test")
     with app.test_request_context(
         "/",
         headers={"X-Forwarded-For": "not-an-ip"},
         environ_base={"REMOTE_ADDR": "10.0.0.8"},
     ):
-        assert get_client_ip(request) == "10.0.0.8"
+        assert get_client_ip(request) == ""
 
 
-def test_real_ip_header_is_used_only_behind_a_trusted_proxy(monkeypatch):
+def test_real_ip_and_cloudflare_headers_are_never_fallbacks(monkeypatch):
     from security_helpers import get_client_ip
 
     app = Flask("real-ip-test")
     monkeypatch.setenv("PESAGUARD_TRUSTED_PROXY_COUNT", "1")
+    monkeypatch.setenv("PESAGUARD_TRUSTED_PROXY_CIDRS", "10.0.0.0/8")
+    monkeypatch.setenv("PESAGUARD_TRUSTED_FORWARDED_PROXY_CIDRS", "")
     with app.test_request_context(
         "/",
-        headers={"X-Real-IP": "203.0.113.22"},
+        headers={
+            "X-Forwarded-For": "203.0.113.22",
+            "X-Real-IP": "198.51.100.22",
+            "CF-Connecting-IP": "192.0.2.22",
+        },
         environ_base={"REMOTE_ADDR": "10.0.0.8"},
     ):
         assert get_client_ip(request) == "203.0.113.22"
 
-    monkeypatch.setenv("PESAGUARD_TRUSTED_PROXY_COUNT", "0")
     with app.test_request_context(
         "/",
-        headers={"X-Real-IP": "203.0.113.22"},
+        headers={
+            "X-Real-IP": "203.0.113.22",
+            "CF-Connecting-IP": "203.0.113.22",
+        },
         environ_base={"REMOTE_ADDR": "10.0.0.8"},
     ):
-        assert get_client_ip(request) == "10.0.0.8"
+        assert get_client_ip(request) == ""
+
+
+def test_direct_connection_ignores_forwarding_headers(monkeypatch):
+    from security_helpers import get_client_ip
+
+    monkeypatch.setenv("PESAGUARD_TRUSTED_PROXY_COUNT", "0")
+    monkeypatch.setenv("PESAGUARD_TRUSTED_PROXY_CIDRS", "")
+    monkeypatch.setenv("PESAGUARD_TRUSTED_FORWARDED_PROXY_CIDRS", "")
+    app = Flask("direct-ip-test")
+    with app.test_request_context(
+        "/",
+        headers={
+            "X-Forwarded-For": "203.0.113.22",
+            "X-Real-IP": "198.51.100.22",
+            "CF-Connecting-IP": "192.0.2.22",
+        },
+        environ_base={"REMOTE_ADDR": "192.0.2.9"},
+    ):
+        assert get_client_ip(request) == "192.0.2.9"
+
+
+def test_forwarded_ip_is_ignored_when_immediate_peer_is_not_trusted(monkeypatch):
+    from security_helpers import get_client_ip, is_allowed_source
+
+    monkeypatch.setenv("PESAGUARD_TRUSTED_PROXY_COUNT", "1")
+    monkeypatch.setenv("PESAGUARD_TRUSTED_PROXY_CIDRS", "10.0.0.0/8")
+    monkeypatch.setenv("PESAGUARD_TRUSTED_FORWARDED_PROXY_CIDRS", "")
+    monkeypatch.setenv("DARAJA_ALLOWED_IPS", "203.0.113.0/24")
+    monkeypatch.setenv("DARAJA_SHARED_SECRET", "")
+    app = Flask("untrusted-forwarded-ip-test")
+
+    with app.test_request_context(
+        "/webhook/mpesa/sandbox/confirmation",
+        headers={"X-Forwarded-For": "203.0.113.22"},
+        environ_base={"REMOTE_ADDR": "192.0.2.9"},
+    ):
+        client_ip = get_client_ip(request)
+        assert client_ip == "192.0.2.9"
+        assert not is_allowed_source(client_ip, request, require_shared_secret=False)
+
+
+def test_forwarded_ip_resolves_multiple_trusted_hops_and_preserves_webhook_allowlist(
+    monkeypatch,
+):
+    from security_helpers import get_client_ip, is_allowed_source
+
+    monkeypatch.setenv("PESAGUARD_TRUSTED_PROXY_COUNT", "3")
+    monkeypatch.setenv("PESAGUARD_TRUSTED_PROXY_CIDRS", "10.0.0.0/8")
+    monkeypatch.setenv(
+        "PESAGUARD_TRUSTED_FORWARDED_PROXY_CIDRS",
+        "198.51.100.0/24,192.0.2.0/24",
+    )
+    monkeypatch.setenv("DARAJA_ALLOWED_IPS", "203.0.113.0/24")
+    monkeypatch.setenv("DARAJA_SHARED_SECRET", "")
+    app = Flask("trusted-forwarded-ip-test")
+
+    with app.test_request_context(
+        "/webhook/mpesa/sandbox/confirmation",
+        headers={
+            "X-Forwarded-For": (
+                "203.0.113.99, 203.0.113.22, 198.51.100.22, 192.0.2.9"
+            ),
+            "X-Real-IP": "198.51.100.44",
+            "CF-Connecting-IP": "192.0.2.44",
+        },
+        environ_base={"REMOTE_ADDR": "10.0.0.8"},
+    ):
+        client_ip = get_client_ip(request)
+        assert client_ip == "203.0.113.22"
+        assert is_allowed_source(client_ip, request, require_shared_secret=False)
+
+    with app.test_request_context(
+        "/webhook/mpesa/sandbox/confirmation",
+        headers={"X-Forwarded-For": "203.0.113.22, 198.51.100.22, 192.0.2.9"},
+        environ_base={"REMOTE_ADDR": "10.0.0.8"},
+    ):
+        client_ip = get_client_ip(request)
+        assert client_ip == "203.0.113.22"
+        assert is_allowed_source(client_ip, request, require_shared_secret=False)
+
+
+@pytest.mark.parametrize(
+    "forwarded_for",
+    [
+        None,
+        "203.0.113.22",
+        "203.0.113.22,,198.51.100.22",
+        "203.0.113.22,not-an-ip",
+        "203.0.113.22,192.0.2.9",
+    ],
+)
+def test_incomplete_or_malformed_proxy_chain_fails_closed_for_daraja(
+    monkeypatch,
+    forwarded_for,
+):
+    from security_helpers import get_client_ip, is_allowed_source
+
+    monkeypatch.setenv("PESAGUARD_TRUSTED_PROXY_COUNT", "2")
+    monkeypatch.setenv("PESAGUARD_TRUSTED_PROXY_CIDRS", "10.0.0.0/8")
+    monkeypatch.setenv("PESAGUARD_TRUSTED_FORWARDED_PROXY_CIDRS", "198.51.100.0/24")
+    monkeypatch.setenv("DARAJA_ALLOWED_IPS", "203.0.113.0/24")
+    monkeypatch.setenv("DARAJA_SHARED_SECRET", "")
+    app = Flask("incomplete-proxy-chain-test")
+    headers = {"X-Real-IP": "203.0.113.22", "CF-Connecting-IP": "203.0.113.22"}
+    if forwarded_for is not None:
+        headers["X-Forwarded-For"] = forwarded_for
+
+    with app.test_request_context(
+        "/webhook/mpesa/sandbox/confirmation",
+        headers=headers,
+        environ_base={"REMOTE_ADDR": "10.0.0.8"},
+    ):
+        client_ip = get_client_ip(request)
+        assert client_ip == ""
+        assert not is_allowed_source(
+            client_ip,
+            request,
+            require_shared_secret=False,
+        )
+
+
+@pytest.mark.parametrize(
+    ("allowlist", "source_ip", "expected"),
+    [
+        ("", "198.51.100.10", False),
+        ("invalid-network", "198.51.100.10", False),
+        ("198.51.100.10", "198.51.100.10", True),
+        ("203.0.113.0/24", "203.0.113.88", True),
+        ("203.0.113.0/24", "198.51.100.10", False),
+    ],
+)
+def test_native_callback_source_allowlist_fails_closed_and_parses_ip_and_cidr(
+    monkeypatch,
+    allowlist,
+    source_ip,
+    expected,
+):
+    from security_helpers import is_allowed_source
+
+    monkeypatch.setenv("PESAGUARD_TRUSTED_PROXY_COUNT", "0")
+    monkeypatch.setenv("PESAGUARD_TRUSTED_PROXY_CIDRS", "")
+    monkeypatch.setenv("PESAGUARD_TRUSTED_FORWARDED_PROXY_CIDRS", "")
+    monkeypatch.setenv("DARAJA_ALLOWED_IPS", allowlist)
+    monkeypatch.setenv("DARAJA_SHARED_SECRET", "")
+    app = Flask("daraja-source-allowlist-test")
+    with app.test_request_context(
+        "/webhook/mpesa/sandbox/confirmation",
+        environ_base={"REMOTE_ADDR": source_ip},
+    ):
+        assert is_allowed_source(
+            source_ip,
+            request,
+            require_shared_secret=False,
+        ) is expected
 
 
 def test_production_rate_limit_fails_closed_without_redis(monkeypatch):
@@ -256,6 +421,7 @@ def test_canonical_asgi_entrypoint_serves_auth_and_dashboard_contract(monkeypatc
     monkeypatch.setenv("PESAGUARD_API_AUTH_REQUIRED", "1")
     monkeypatch.setenv("PESAGUARD_PUBLIC_API_DOCS", "1")
     from fastapi.testclient import TestClient
+
     from pesaguard_backend_pipeline.canonical_app import app as canonical_app
 
     with TestClient(canonical_app) as client:

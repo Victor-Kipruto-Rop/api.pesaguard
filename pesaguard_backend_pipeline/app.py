@@ -11,21 +11,54 @@ import uuid
 from typing import Any, Dict, Optional
 
 import redis
-from flask import Flask, Response, abort, jsonify, request, g
-from sqlalchemy.exc import SQLAlchemyError
-from werkzeug.exceptions import HTTPException
-
-from environment import runtime_environment
-
-from observability import build_traceparent, init_opentelemetry, init_sentry, new_span_id, new_trace_id, trace_span
-from otel_tracing import extract_trace_context
-
+from auth_rbac import AuthRBAC, get_current_user, require_auth
 from background_tasks import enqueue_transaction_outbox_drain
+from daraja_tenant_routing import (
+    DarajaTenantResolutionError,
+    resolve_daraja_integration,
+    resolve_daraja_tenant,
+)
+from environment import (
+    runtime_environment,
+    validate_daraja_callback_environment,
+    validate_mpesa_credentials_environment,
+    validate_payload_encryption_environment,
+    validate_trusted_proxy_environment,
+)
 from event_store import EventStore, ProcessResult, provider_account_id
+from flask import Flask, Response, abort, g, jsonify, request
 from health import build_health_payload, sanitize_health_payload
 from idempotency import derive_idempotency_key
-from logging_utils import bind_observability_context, clear_observability_context, configure_logging, get_correlation_id, get_observability_context, set_correlation_id
-from metrics import build_metrics_payload, record_http_request, record_business_metric, record_pipeline_event, record_security_event
+from ingestion import IngestionError, IngestionService
+from logging_utils import (
+    bind_observability_context,
+    clear_observability_context,
+    configure_logging,
+    get_correlation_id,
+    get_observability_context,
+    set_correlation_id,
+)
+from metrics import (
+    build_metrics_payload,
+    record_business_metric,
+    record_http_request,
+    record_pipeline_event,
+    record_security_event,
+)
+from mpesa_configuration import MpesaConfigurationError, MpesaConfigurationService
+from mpesa_integration_service import MpesaIntegrationService
+from mpesa_operation_service import MpesaOperationService
+from mpesa_operation_webhooks import create_mpesa_operation_webhook_blueprint
+from mpesa_stk_service import MpesaStkService
+from observability import (
+    build_traceparent,
+    init_opentelemetry,
+    init_sentry,
+    new_span_id,
+    new_trace_id,
+    trace_span,
+)
+from otel_tracing import extract_trace_context
 from prometheus_auth import prometheus_token_matches
 from rate_limiter import RateLimiter
 from security_helpers import (
@@ -35,24 +68,29 @@ from security_helpers import (
     sanitize_error_message,
 )
 from shared.daraja.validator import validate_daraja_callback
+from sqlalchemy.exc import SQLAlchemyError
 from tenant_settings import TenantSettingsStore
-from validators import validate_daraja_payload
-from ingestion import IngestionError, IngestionService
-from daraja_tenant_routing import (
-    DarajaTenantResolutionError,
-    resolve_daraja_integration,
-    resolve_daraja_tenant,
-)
-from mpesa_configuration import MpesaConfigurationError, MpesaConfigurationService
-from mpesa_integration_service import MpesaIntegrationService
-from mpesa_operation_service import MpesaOperationService
-from mpesa_operation_webhooks import create_mpesa_operation_webhook_blueprint
-from mpesa_stk_service import MpesaStkService
-from auth_rbac import AuthRBAC, get_current_user, require_auth
 from transaction_routes import create_transaction_blueprint
+from validators import validate_daraja_payload
+from werkzeug.exceptions import HTTPException
 
 configure_logging()
 logger = logging.getLogger("pesaguard.webhook")
+
+def validate_webhook_startup_environment() -> None:
+    """Validate webhook runtime configuration before creating the Flask app."""
+    environment = runtime_environment()
+    deployed = environment in {"production", "staging"}
+    validate_daraja_callback_environment(
+        required=deployed,
+        production=environment == "production",
+    )
+    validate_trusted_proxy_environment(required=deployed)
+    validate_mpesa_credentials_environment(required=deployed)
+    validate_payload_encryption_environment(required=deployed)
+
+
+validate_webhook_startup_environment()
 
 app = Flask(__name__)
 init_opentelemetry(app=app)

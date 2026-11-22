@@ -1,7 +1,14 @@
 # Production environment
 
-Use `/opt/pesaguard/runtime/api.env`, mode `0600`, outside the repository. Generate secrets offline
-and never commit them.
+For the API-specific systemd deployment profile, use
+`/opt/pesaguard/runtime/api.env` outside the repository, owned by
+`pesaguard:pesaguard` with mode `0600`. Generate secrets offline and never
+commit them. The production validator rejects a root-owned source file.
+
+The Operations-managed unified deployment profile instead uses
+`/opt/pesaguard/shared/.env.production`. Use the matching profile's template,
+validator, and launcher; do not run both profiles or maintain unsynchronized
+copies on one host.
 
 Required groups:
 

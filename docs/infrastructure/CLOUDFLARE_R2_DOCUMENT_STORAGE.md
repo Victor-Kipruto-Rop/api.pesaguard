@@ -4,7 +4,9 @@ PesaGuard stores organization onboarding evidence in a private Cloudflare R2 buc
 `PESAGUARD_DOCUMENT_STORAGE=r2`. Documents remain application-encrypted before upload.
 
 Create an R2 API token restricted to the document bucket with object read/write/delete permission.
-Configure these server-only variables in `/opt/pesaguard/runtime/api.env`:
+For the API-specific systemd deployment profile, configure these server-only
+variables in `/opt/pesaguard/runtime/api.env` (owned by `pesaguard:pesaguard`,
+mode `0600`):
 
 ```dotenv
 PESAGUARD_DOCUMENT_STORAGE=r2

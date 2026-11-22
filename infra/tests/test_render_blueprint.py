@@ -85,7 +85,9 @@ def test_render_blueprint_is_staging_only_and_has_explicit_resource_plans():
     runtime_values = {item["key"]: item for item in runtime_group["envVars"]}
     assert runtime_values["PESAGUARD_ENVIRONMENT"]["value"] == "staging"
     assert runtime_values["JWT_SECRET_KEY"]["generateValue"] is True
-    assert runtime_values["PESAGUARD_PAYLOAD_ENCRYPTION_KEY"]["generateValue"] is True
+    assert runtime_values["PESAGUARD_PAYLOAD_ENCRYPTION_KEY"]["sync"] is False
+    assert runtime_values["PROVIDER_ENCRYPTION_KEY"]["sync"] is False
+    assert runtime_values["PROVIDER_ENCRYPTION_KEY_VERSION"]["value"] == "1"
 
 
 def test_render_blueprint_uses_internal_references_for_runtime_dependencies():

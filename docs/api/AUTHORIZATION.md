@@ -53,6 +53,10 @@ PesaGuard currently runs a Flask and SQLAlchemy backend with PostgreSQL as the p
 - A successful response must not claim durable processing when the required persistence step failed.
 - Audit entries are append-only and must not contain secret material.
 
+### M-Pesa onboarding scope
+
+Before workspace activation, an authenticated `org-admin` may read and save M-Pesa setup only when the server confirms the caller owns the draft organization in the same tenant. This setup exception does not grant tenant-wide provider access or authorize payment operations. Other M-Pesa access remains subject to provider permissions and active organization membership; cross-tenant resource lookups remain not-found responses.
+
 ## Security and privacy
 
 Use least privilege, short-lived credentials, hashed API keys, explicit scopes, expiry, revocation, rotation, and last-used metadata. Redact sensitive fields at logging boundaries. Apply retention and archival policies by tenant, legal hold, and residency requirements.

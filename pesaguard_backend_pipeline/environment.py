@@ -1,13 +1,20 @@
 """Load backend environment settings without importing application services."""
 from __future__ import annotations
 
-import os
 import base64
+import ipaddress
+import os
 import re
+from email.utils import parseaddr
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 from dotenv import load_dotenv
+
+try:
+    from proxy_config import ProxyConfigurationError, load_trusted_proxy_config
+except ImportError:  # pragma: no cover - package-only import environments
+    from .proxy_config import ProxyConfigurationError, load_trusted_proxy_config
 
 DEFAULT_ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
 _ENVIRONMENT_VARIABLES = (
@@ -124,16 +131,296 @@ def validate_mpesa_credentials_environment(*, required: bool = False) -> None:
         if required:
             raise RuntimeError("MPESA_CREDENTIALS_ENCRYPTION_KEY must be configured")
         return
-    if re.fullmatch(r"[0-9a-fA-F]{64}", configured):
-        key = bytes.fromhex(configured)
-    else:
-        try:
-            key = base64.urlsafe_b64decode(configured + "=" * (-len(configured) % 4))
-        except (ValueError, TypeError):
-            raise RuntimeError("MPESA_CREDENTIALS_ENCRYPTION_KEY must be a 32-byte key") from None
+    key = _decode_mpesa_key(configured, "MPESA_CREDENTIALS_ENCRYPTION_KEY")
     version = os.getenv("MPESA_CREDENTIALS_ENCRYPTION_KEY_VERSION", "1").strip()
     if len(key) != 32 or not version.isdigit() or int(version) < 1:
         raise RuntimeError("MPESA_CREDENTIALS_ENCRYPTION_KEY must be a 32-byte key with a positive version")
+    previous = os.getenv("MPESA_CREDENTIALS_ENCRYPTION_KEY_PREVIOUS", "").strip()
+    previous_version = os.getenv(
+        "MPESA_CREDENTIALS_ENCRYPTION_KEY_PREVIOUS_VERSION", ""
+    ).strip()
+    if bool(previous) != bool(previous_version):
+        raise RuntimeError(
+            "MPESA_CREDENTIALS_ENCRYPTION_KEY_PREVIOUS and its version must be configured together"
+        )
+    if previous:
+        previous_key = _decode_mpesa_key(
+            previous,
+            "MPESA_CREDENTIALS_ENCRYPTION_KEY_PREVIOUS",
+        )
+        if (
+            previous_key == key
+            or not previous_version.isdigit()
+            or int(previous_version) < 1
+            or previous_version == version
+        ):
+            raise RuntimeError("Previous M-Pesa encryption key and version are invalid")
+
+
+def _decode_mpesa_key(configured: str, name: str) -> bytes:
+    if re.fullmatch(r"[0-9a-fA-F]{64}", configured):
+        return bytes.fromhex(configured)
+    try:
+        key = base64.b64decode(
+            configured + "=" * (-len(configured) % 4),
+            altchars=b"-_",
+            validate=True,
+        )
+    except (ValueError, TypeError):
+        raise RuntimeError(f"{name} must be a 32-byte key") from None
+    if len(key) != 32:
+        raise RuntimeError(f"{name} must be a 32-byte key")
+    return key
+
+
+def _parse_environment_url(name: str, value: str) -> SplitResult:
+    try:
+        return urlsplit(value)
+    except ValueError:
+        raise RuntimeError(f"{name} must be a valid URL") from None
+
+
+def validate_provider_encryption_environment(*, required: bool = False) -> None:
+    """Validate tenant provider secret-encryption keys and rotation metadata."""
+    configured = os.getenv("PROVIDER_ENCRYPTION_KEY", "").strip()
+    if not configured:
+        if required:
+            raise RuntimeError("PROVIDER_ENCRYPTION_KEY must be configured")
+        return
+    if len(configured) < 32:
+        raise RuntimeError("PROVIDER_ENCRYPTION_KEY must contain at least 32 characters")
+    version = os.getenv("PROVIDER_ENCRYPTION_KEY_VERSION", "1").strip()
+    if not version.isdigit() or int(version) < 1:
+        raise RuntimeError("PROVIDER_ENCRYPTION_KEY_VERSION must be a positive integer")
+    previous = os.getenv("PROVIDER_ENCRYPTION_KEY_PREVIOUS", "").strip()
+    previous_version = os.getenv("PROVIDER_ENCRYPTION_KEY_PREVIOUS_VERSION", "").strip()
+    if bool(previous) != bool(previous_version):
+        raise RuntimeError(
+            "PROVIDER_ENCRYPTION_KEY_PREVIOUS and its version must be configured together"
+        )
+    if previous and (
+        len(previous) < 32
+        or previous == configured
+        or not previous_version.isdigit()
+        or int(previous_version) < 1
+        or int(previous_version) == int(version)
+    ):
+        raise RuntimeError("Previous provider encryption key and version are invalid")
+
+
+def validate_payload_encryption_environment(*, required: bool = False) -> None:
+    """Validate the key used to encrypt persisted webhook and event payloads."""
+    configured = os.getenv("PESAGUARD_PAYLOAD_ENCRYPTION_KEY", "").strip()
+    if not configured:
+        if required:
+            raise RuntimeError("PESAGUARD_PAYLOAD_ENCRYPTION_KEY must be configured")
+        return
+    if len(configured) < 32:
+        raise RuntimeError(
+            "PESAGUARD_PAYLOAD_ENCRYPTION_KEY must contain at least 32 characters"
+        )
+    previous = os.getenv("PESAGUARD_PAYLOAD_ENCRYPTION_KEY_PREVIOUS", "").strip()
+    if previous:
+        if len(previous) < 32:
+            raise RuntimeError(
+                "PESAGUARD_PAYLOAD_ENCRYPTION_KEY_PREVIOUS must contain at least 32 characters"
+            )
+        if previous == configured:
+            raise RuntimeError(
+                "PESAGUARD_PAYLOAD_ENCRYPTION_KEY_PREVIOUS must differ from the current key"
+            )
+
+
+def validate_ip_network_environment(
+    name: str,
+    *,
+    required: bool = False,
+    public_only: bool = False,
+) -> None:
+    """Validate a comma-separated IP/CIDR setting without echoing its values."""
+    entries = [entry.strip() for entry in os.getenv(name, "").split(",") if entry.strip()]
+    if not entries:
+        if required:
+            raise RuntimeError(f"{name} must contain at least one IP address or CIDR")
+        return
+    try:
+        networks = [ipaddress.ip_network(entry, strict=False) for entry in entries]
+    except ValueError:
+        raise RuntimeError(f"{name} must contain only valid IP addresses or CIDR networks") from None
+    if any(network.prefixlen == 0 for network in networks):
+        raise RuntimeError(f"{name} must not contain a default route")
+    if public_only and any(not network.is_global for network in networks):
+        raise RuntimeError(f"{name} must contain only public IP addresses or CIDR networks")
+
+
+def validate_trusted_proxy_environment(*, required: bool = False) -> None:
+    """Validate proxy settings independently from Daraja's callback allowlist."""
+    try:
+        proxy_config = load_trusted_proxy_config()
+    except ProxyConfigurationError as exc:
+        raise RuntimeError(str(exc)) from None
+    if required and proxy_config.hop_count == 0:
+        raise RuntimeError(
+            "PESAGUARD_TRUSTED_PROXY_COUNT must be positive in deployed environments"
+        )
+
+
+def validate_daraja_callback_environment(
+    *,
+    required: bool = False,
+    production: bool = False,
+) -> None:
+    """Validate Daraja callback source IPs independently from proxy settings."""
+    validate_ip_network_environment(
+        "DARAJA_ALLOWED_IPS",
+        required=required,
+        public_only=production,
+    )
+
+
+def validate_production_email_environment() -> None:
+    """Fail fast unless production uses Resend first and authenticated Gmail SMTP failover."""
+    if os.getenv("PESAGUARD_EMAIL_PROVIDER", "").strip().lower() != "resend":
+        raise RuntimeError("PESAGUARD_EMAIL_PROVIDER must select Resend in production")
+    if os.getenv("PESAGUARD_EMAIL_DIAGNOSTIC_PROVIDER", "").strip():
+        raise RuntimeError("PESAGUARD_EMAIL_DIAGNOSTIC_PROVIDER must be unset in production")
+
+    resend_api_key = required_env("RESEND_API_KEY")
+    if not resend_api_key.strip():
+        raise RuntimeError("RESEND_API_KEY must be configured")
+    sender_names = (
+        "RESEND_FROM_EMAIL",
+        "RESEND_FROM_OTP",
+        "RESEND_FROM_WELCOME",
+        "RESEND_FROM_SECURITY",
+        "RESEND_FROM_ONBOARDING",
+        "RESEND_FROM_ALERTS",
+        "RESEND_FROM_BILLING",
+        "RESEND_FROM_SUPPORT",
+    )
+    for name in sender_names:
+        _display_name, address = parseaddr(required_env(name).strip())
+        if not address or address.rsplit("@", 1)[-1].lower() != "pesaguard.co.ke":
+            raise RuntimeError(f"{name} must use a PesaGuard sender address")
+    if required_env("RESEND_REPLY_TO").strip().lower() != "support@pesaguard.co.ke":
+        raise RuntimeError("RESEND_REPLY_TO must be support@pesaguard.co.ke")
+    if required_env("SMTP_REPLY_TO").strip().lower() != "support@pesaguard.co.ke":
+        raise RuntimeError("SMTP_REPLY_TO must be support@pesaguard.co.ke")
+
+    smtp_host = required_env("SMTP_HOST").strip().lower()
+    smtp_port = required_env("SMTP_PORT").strip()
+    required_env("SMTP_USERNAME")
+    required_env("SMTP_PASSWORD")
+    _display_name, smtp_sender = parseaddr(required_env("SMTP_FROM_EMAIL").strip())
+    if (
+        smtp_host != "smtp.gmail.com"
+        or smtp_port != "587"
+        or not smtp_sender
+        or smtp_sender.lower() != "support@pesaguard.co.ke"
+    ):
+        raise RuntimeError("Production SMTP backup must use smtp.gmail.com:587 and the support sender")
+    if (
+        os.getenv("SMTP_USE_SSL", "false").strip().lower() not in {"0", "false", "no", "off"}
+        or os.getenv("SMTP_USE_TLS", os.getenv("SMTP_STARTTLS", "true")).strip().lower()
+        not in {"1", "true", "yes", "on"}
+    ):
+        raise RuntimeError("Production SMTP backup must use STARTTLS without implicit SSL")
+
+
+def validate_production_url_environment() -> None:
+    """Require the public production origins and live Daraja endpoint."""
+    if required_env("PESAGUARD_API_AUTH_REQUIRED").strip() != "1":
+        raise RuntimeError("PESAGUARD_API_AUTH_REQUIRED must be enabled in production")
+
+    required_origins = {
+        "PESAGUARD_API_URL": "api.pesaguard.co.ke",
+        "PESAGUARD_PUBLIC_API_BASE_URL": "api.pesaguard.co.ke",
+        "PESAGUARD_APP_URL": "app.pesaguard.co.ke",
+        "PESAGUARD_WEBAUTHN_ORIGIN": "app.pesaguard.co.ke",
+    }
+    for name, expected_host in required_origins.items():
+        value = required_env(name).strip().rstrip("/")
+        parsed = _parse_environment_url(name, value)
+        if (
+            parsed.scheme != "https"
+            or parsed.hostname != expected_host
+            or parsed.username
+            or parsed.password
+            or parsed.query
+            or parsed.fragment
+            or parsed.path
+        ):
+            raise RuntimeError(f"{name} must be the HTTPS origin for {expected_host}")
+
+    cors_origins = [
+        origin.strip()
+        for origin in os.getenv("PESAGUARD_CORS_ALLOWED_ORIGINS", "").split(",")
+        if origin.strip()
+    ]
+    for origin in cors_origins:
+        parsed = _parse_environment_url("PESAGUARD_CORS_ALLOWED_ORIGINS", origin)
+        if (
+            parsed.scheme != "https"
+            or not parsed.hostname
+            or parsed.username
+            or parsed.password
+            or parsed.path
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise RuntimeError(
+                "PESAGUARD_CORS_ALLOWED_ORIGINS must contain only HTTPS origins"
+            )
+    if "https://app.pesaguard.co.ke" not in cors_origins:
+        raise RuntimeError(
+            "PESAGUARD_CORS_ALLOWED_ORIGINS must include https://app.pesaguard.co.ke"
+        )
+
+    if required_env("PESAGUARD_COOKIE_DOMAIN").strip() != ".pesaguard.co.ke":
+        raise RuntimeError("PESAGUARD_COOKIE_DOMAIN must be .pesaguard.co.ke in production")
+
+    database_url = _parse_environment_url("DATABASE_URL", required_env("DATABASE_URL").strip())
+    if not database_url.scheme.startswith("postgresql") or not database_url.hostname:
+        raise RuntimeError("DATABASE_URL must be a PostgreSQL connection URL in production")
+
+    redis_url = _parse_environment_url("REDIS_URL", required_env("REDIS_URL").strip())
+    if redis_url.scheme not in {"redis", "rediss"} or not redis_url.hostname:
+        raise RuntimeError("REDIS_URL must be a Redis connection URL in production")
+
+    required_env("KAFKA_BOOTSTRAP_SERVERS")
+    if len(required_env("OTP_HMAC_SECRET").encode("utf-8")) < 32:
+        raise RuntimeError("OTP_HMAC_SECRET must contain at least 32 bytes")
+
+    daraja_base_url = required_env("DARAJA_BASE_URL").strip().rstrip("/")
+    daraja = _parse_environment_url("DARAJA_BASE_URL", daraja_base_url)
+    if (
+        daraja.scheme != "https"
+        or daraja.hostname != "api.safaricom.co.ke"
+        or daraja.username
+        or daraja.password
+        or daraja.path
+        or daraja.query
+        or daraja.fragment
+    ):
+        raise RuntimeError(
+            "DARAJA_BASE_URL must use the live HTTPS Daraja endpoint in production"
+        )
+
+    daraja_oauth_url = os.getenv("DARAJA_OAUTH_URL", "").strip()
+    if daraja_oauth_url:
+        oauth = _parse_environment_url("DARAJA_OAUTH_URL", daraja_oauth_url)
+        if (
+            oauth.scheme != "https"
+            or oauth.hostname != daraja.hostname
+            or oauth.username
+            or oauth.password
+            or oauth.path != "/oauth/v1/generate"
+            or oauth.query != "grant_type=client_credentials"
+            or oauth.fragment
+        ):
+            raise RuntimeError(
+                "DARAJA_OAUTH_URL must use the live Daraja OAuth endpoint"
+            )
 
 
 load_backend_env()

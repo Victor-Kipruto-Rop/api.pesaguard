@@ -26,11 +26,21 @@ Compose `env_file`, never through an image layer.
 - The test conftest disables deployment-file loading. Do not run tests from a
   shell containing production credentials or production connection URLs.
 
-Use `c:\Users\kipru\pesaguard\.env.example` as the configuration template.
-Keep real secrets only in the ignored local file or your deployment secret store.
+Use [`.env.example`](../../.env.example) for local development and
+[`.env.production.example`](../../.env.production.example) as the API production
+inventory. The production file is a template, not deployable configuration:
+replace every blank secret and placeholder through the approved secret store
+before startup. Keep real secrets only in the ignored local file or deployment
+secret store.
 Do not copy credentials into Python, frontend code, Compose YAML, or documentation.
 `.gitignore` protects environment files from Git and `.dockerignore` excludes them
 from Docker build contexts. Shell workers no longer print Redis connection URLs.
+
+On the Linux VPS, keep the populated source environment file owned by the
+dedicated deployment/service account and mode `0600`; `infra/configure.py`
+checks both before generating service-scoped runtime files. Generated directories
+are mode `0700` and generated service files are mode `0600`. Do not run API
+services as root or copy the shared source file into a container image.
 
 ## Docker validation
 
@@ -56,6 +66,14 @@ new payment adapters, or change financial matching, retention, or authentication
 rules. Existing non-secret local-service defaults and provider protocol constants
 remain where not specifically changed.
 
+See [`API_ENVIRONMENT_INVENTORY.md`](./API_ENVIRONMENT_INVENTORY.md) for the
+runtime-required settings, deployment-only variables, compatibility aliases,
+and test/operations-only variables found during the API-wide environment scan.
+Production startup requires explicit HTTPS PesaGuard origins, PostgreSQL,
+Redis, Kafka, cookie and CORS policy, OTP/encryption keys, a live Daraja base
+URL, and the configured production mail transports. Sandbox Daraja values are
+kept in the local template only and are not accepted as production endpoints.
+
 The local deployment file still requires operator review: replace unresolved
 placeholders, remove duplicate keys, confirm Redis/S3 formats, confirm CORS origins
 and listening ports, and reconcile declared data-residency regions with actual
@@ -74,6 +92,10 @@ Authentication verification email is sent through the centralized mailer:
 Resend is primary and authenticated SMTP is attempted only if Resend is
 unavailable or rejects the send. Both attempts use the same OTP and
 idempotency key. Configure both transports in the deployment secret store:
+
+`PESAGUARD_EMAIL_DIAGNOSTIC_PROVIDER` is for isolated diagnostics only. Leave
+it unset in production so normal Resend-primary, SMTP-fallback delivery runs;
+setting it to `resend` or `smtp` intentionally pins a single provider.
 
 ```dotenv
 PESAGUARD_EMAIL_PROVIDER=resend

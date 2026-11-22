@@ -3,7 +3,9 @@ services:
     image: nginx:1.27-alpine
     environment:
       API_SERVER_NAME: ${API_SERVER_NAME:?API_SERVER_NAME must be set}
-      NGINX_ENVSUBST_FILTER: ^API_SERVER_NAME\b
+      NGINX_TRUSTED_UPSTREAM_IP: ${PESAGUARD_CLOUDFLARED_INGRESS_IP:?Set the Cloudflared ingress IP}
+      NGINX_REAL_IP_HEADER: CF-Connecting-IP
+      NGINX_ENVSUBST_FILTER: '^(API_SERVER_NAME|NGINX_TRUSTED_UPSTREAM_IP|NGINX_REAL_IP_HEADER)\b'
     volumes:
       - ./nginx.conf:/etc/nginx/templates/default.conf.template:ro
     depends_on:
@@ -16,12 +18,50 @@ services:
       interval: 10s
       timeout: 5s
       retries: 6
+    networks:
+      proxy_backend:
+        ipv4_address: ${PESAGUARD_NGINX_BACKEND_IP:?Set the selected Nginx API-network IP}
+      tunnel_ingress:
+        ipv4_address: ${PESAGUARD_NGINX_TUNNEL_IP:?Set the selected Nginx tunnel-network IP}
 
   cloudflared:
     image: cloudflare/cloudflared:latest
     command: tunnel --no-autoupdate run
     environment:
       TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:?Set CLOUDFLARE_TUNNEL_TOKEN}
+    networks:
+      tunnel_ingress:
+        ipv4_address: ${PESAGUARD_CLOUDFLARED_INGRESS_IP:?Set the selected Cloudflared tunnel-network IP}
     depends_on:
       nginx:
         condition: service_healthy
+
+  webhook_receiver:
+    environment:
+      PESAGUARD_TRUSTED_PROXY_COUNT: "1"
+      PESAGUARD_TRUSTED_PROXY_CIDRS: ${PESAGUARD_NGINX_BACKEND_IP:?Set the verified Nginx API-network IP}/32
+      PESAGUARD_TRUSTED_FORWARDED_PROXY_CIDRS: ""
+    networks:
+      - default
+      - proxy_backend
+
+  dashboard_api:
+    environment:
+      PESAGUARD_TRUSTED_PROXY_COUNT: "1"
+      PESAGUARD_TRUSTED_PROXY_CIDRS: ${PESAGUARD_NGINX_BACKEND_IP:?Set the verified Nginx API-network IP}/32
+      PESAGUARD_TRUSTED_FORWARDED_PROXY_CIDRS: ""
+    networks:
+      - default
+      - proxy_backend
+
+networks:
+  proxy_backend:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${PESAGUARD_PROXY_BACKEND_SUBNET:?Set a non-overlapping proxy-network subnet}
+  tunnel_ingress:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${PESAGUARD_TUNNEL_INGRESS_SUBNET:?Set a non-overlapping tunnel-network subnet}

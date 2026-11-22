@@ -26,10 +26,8 @@ logger = logging.getLogger("pesaguard.alerting")
 
 # Environment configurations
 SLACK_WEBHOOK_URL = os.getenv("SLACK_WEBHOOK_URL", "")
-SMS_RECIPIENT = os.getenv("SMS_ALERT_RECIPIENT", "")
 # Retry configuration defaults
 SLACK_RETRIES = int(os.getenv("ALERT_SLACK_RETRIES", "2"))
-SMS_RETRIES = int(os.getenv("ALERT_SMS_RETRIES", "2"))
 EMAIL_RETRIES = int(os.getenv("ALERT_EMAIL_RETRIES", "3"))
 RETRY_BACKOFF_SECONDS = float(os.getenv("ALERT_RETRY_BACKOFF_SECONDS", "1.0"))
 
@@ -102,7 +100,7 @@ def send_slack_alert(discrepancy: Dict[str, Any], locale: str = "en", max_retrie
     return False
 
 
-def send_sms_alert(discrepancy: Dict[str, Any], locale: str = "en", max_retries: int = SMS_RETRIES) -> bool:
+def send_sms_alert(discrepancy: Dict[str, Any], locale: str = "en", max_retries: int = 0) -> bool:
     """SMS delivery is disabled."""
     return False
 

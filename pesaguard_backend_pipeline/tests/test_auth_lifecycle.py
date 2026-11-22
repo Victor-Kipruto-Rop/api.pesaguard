@@ -139,6 +139,39 @@ def test_refresh_cookie_is_http_only_secure_and_shared_by_production_subdomains(
     assert "SameSite=Lax" in cookie
 
 
+def test_access_session_cookie_uses_production_security_attributes(monkeypatch):
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "production")
+    monkeypatch.delenv("PESAGUARD_COOKIE_DOMAIN", raising=False)
+
+    with app.test_request_context("/", base_url="https://api.pesaguard.co.ke"):
+        response = app.response_class()
+        advanced_features._set_auth_session_cookie(response, "short-lived-access-token")
+
+    cookie = response.headers["Set-Cookie"]
+    assert "pesaguard_session=short-lived-access-token" in cookie
+    assert "Domain=pesaguard.co.ke" in cookie
+    assert "Path=/" in cookie
+    assert "HttpOnly" in cookie
+    assert "Secure" in cookie
+    assert "SameSite=Lax" in cookie
+
+
+def test_auth_cors_preflight_allows_credentials_only_for_configured_app_origin(client, monkeypatch):
+    monkeypatch.setenv("PESAGUARD_CORS_ALLOWED_ORIGINS", "https://app.pesaguard.co.ke")
+
+    response = client.options(
+        "/auth/refresh",
+        headers={
+            "Origin": "https://app.pesaguard.co.ke",
+            "Access-Control-Request-Method": "POST",
+        },
+    )
+
+    assert response.headers["Access-Control-Allow-Origin"] == "https://app.pesaguard.co.ke"
+    assert response.headers["Access-Control-Allow-Credentials"] == "true"
+    assert response.headers["Access-Control-Allow-Origin"] != "*"
+
+
 def test_refresh_cookie_is_host_only_and_not_secure_on_local_http(monkeypatch):
     monkeypatch.delenv("PESAGUARD_COOKIE_DOMAIN", raising=False)
     monkeypatch.delenv("PESAGUARD_REFRESH_COOKIE_SECURE", raising=False)
@@ -159,6 +192,66 @@ def test_refresh_without_a_token_is_classified_as_an_expired_session(client):
 
     assert response.status_code == 401
     assert response.get_json()["error"]["code"] == "session_expired"
+
+
+def test_refresh_cookie_takes_precedence_over_a_stale_request_body_token(client):
+    email = f"refresh-cookie-{uuid.uuid4().hex}@example.com"
+    tenant_id = f"refresh-cookie-{uuid.uuid4().hex[:8]}"
+    device_id = f"refresh-device-{uuid.uuid4().hex[:8]}"
+    registration = client.post(
+        "/auth/register",
+        json={"username": "refresh-cookie", "email": email, "password": TEST_PASSWORD, "tenant_id": tenant_id},
+    )
+    assert registration.status_code == 201
+    assert client.post(
+        "/auth/verify-email",
+        json={"email": email, "token": registration.get_json()["verification_token"], "tenant_id": tenant_id},
+    ).status_code == 200
+    login = client.post(
+        "/auth/login",
+        json={"username": email, "password": TEST_PASSWORD, "tenant_id": tenant_id, "device_id": device_id},
+    )
+    assert login.status_code == 200
+    stale_body_token = client.get_cookie("pesaguard_refresh_token").value
+    rotated = AuthRBAC.rotate_refresh_token(stale_body_token, device_id=device_id)
+    assert rotated is not None
+    _, current_cookie_token = rotated
+    client.set_cookie("pesaguard_refresh_token", current_cookie_token)
+
+    response = client.post(
+        "/auth/refresh",
+        json={"refresh_token": stale_body_token},
+    )
+
+    assert response.status_code == 200, response.get_data(as_text=True)
+    assert "refresh_token" not in response.get_json()
+    rotated_cookie = client.get_cookie("pesaguard_refresh_token").value
+    assert rotated_cookie != current_cookie_token
+    assert AuthRBAC.verify_refresh_token(rotated_cookie) is not None
+
+    user_id = login.get_json()["user"]["id"]
+    with SessionLocal() as session:
+        session.query(RefreshTokenRecord).filter_by(user_id=user_id, tenant_id=tenant_id).delete(
+            synchronize_session=False
+        )
+        session.query(UserSession).filter_by(user_id=user_id, tenant_id=tenant_id).delete(
+            synchronize_session=False
+        )
+        session.query(PasswordResetState).filter_by(user_id=user_id, tenant_id=tenant_id).delete(
+            synchronize_session=False
+        )
+        session.query(PasswordHistory).filter_by(user_id=user_id, tenant_id=tenant_id).delete(
+            synchronize_session=False
+        )
+        session.query(PasswordCredential).filter_by(user_id=user_id, tenant_id=tenant_id).delete(
+            synchronize_session=False
+        )
+        session.query(UserIdentity).filter_by(user_id=user_id, tenant_id=tenant_id).delete(
+            synchronize_session=False
+        )
+        account = session.query(UserAccount).filter_by(id=user_id, tenant_id=tenant_id).one()
+        session.delete(account)
+        session.commit()
 
 
 def test_webauthn_uses_configured_origin_and_rp_id(monkeypatch):
@@ -473,6 +566,8 @@ def test_onboarding_progress_resumes_and_completion_is_idempotent(client, monkey
     initial_state = initial.get_json()
     assert initial_state["current_step"] == "welcome"
     assert initial_state["step_statuses"]["welcome"] == "IN_PROGRESS"
+    assert initial_state["step_statuses"]["organization"] == "NOT_STARTED"
+    assert initial_state["organization_id"] is None
     assert "welcome" not in initial_state["completed_steps"]
 
     saved_data = {
@@ -485,8 +580,8 @@ def test_onboarding_progress_resumes_and_completion_is_idempotent(client, monkey
         "region": "Nairobi",
         "city": "Nairobi",
         "business_website": "https://example.co.ke",
-        "workspace_name": "Retained Name",
-        "workspace_slug": f"workspace-{uuid.uuid4().hex[:8]}",
+        "workspace_name": "Retained Workspace",
+        "workspace_slug": f"retained-workspace-{uuid.uuid4().hex[:8]}",
         "terms_accepted": True,
     }
     saved = client.post(
@@ -495,6 +590,13 @@ def test_onboarding_progress_resumes_and_completion_is_idempotent(client, monkey
         json={"current_step": "organization", "data": saved_data, "save_for_later": True},
     )
     assert saved.status_code == 200, saved.get_data(as_text=True)
+    organization_id = saved.get_json()["organization_id"]
+    assert organization_id
+    saved_status = client.get("/auth/onboarding", headers=headers).get_json()
+    assert saved_status["organization_id"] == organization_id
+    assert saved_status["data"]["workspace_name"] == "Retained Workspace"
+    assert saved_status["data"]["workspace_slug"] == saved_data["workspace_slug"]
+    assert saved_status["step_statuses"]["organization"] == "COMPLETED"
     assert [payload["template"] for payload in email_payloads] == ["onboarding_saved_reminder"]
 
     invalid_document = client.post(
@@ -554,6 +656,10 @@ def test_onboarding_progress_resumes_and_completion_is_idempotent(client, monkey
     resumed = client.get("/auth/onboarding", headers=headers).get_json()
     assert resumed["current_step"] == "review"
     assert resumed["data"]["organization_name"] == "Retained Name"
+    assert resumed["data"]["workspace_name"] == "Retained Workspace"
+    assert resumed["data"]["workspace_slug"] == saved_data["workspace_slug"]
+    assert resumed["organization_id"] == organization_id
+    assert resumed["step_statuses"]["organization"] == "COMPLETED"
     assert resumed["data"]["registration_number"] == "BR-10422"
 
     user_id = login.get_json()["user"]["id"]
@@ -1105,6 +1211,8 @@ def test_verification_sends_welcome_once_and_login_alert_failure_does_not_block(
         ),
     )
     monkeypatch.setenv("PESAGUARD_TRUSTED_PROXY_COUNT", "1")
+    monkeypatch.setenv("PESAGUARD_TRUSTED_PROXY_CIDRS", "127.0.0.1/32")
+    monkeypatch.setenv("PESAGUARD_TRUSTED_FORWARDED_PROXY_CIDRS", "")
     monkeypatch.setenv("PESAGUARD_TRUST_GEO_HEADERS", "1")
 
     registration = client.post(
@@ -1141,7 +1249,7 @@ def test_verification_sends_welcome_once_and_login_alert_failure_does_not_block(
             "X-Forwarded-For": "203.0.113.17",
             "CF-IPCountry": "KE",
         },
-        json={"username": username, "password": TEST_PASSWORD, "tenant_id": tenant_id},
+        json={"email": email, "password": TEST_PASSWORD, "tenant_id": tenant_id},
     )
     assert login.status_code == 200
     assert len(login_alert_calls) == 1
@@ -1233,7 +1341,7 @@ def test_session_expiry_step_up_issues_and_verifies_a_fresh_otp(client, monkeypa
     assert registration.status_code == 201
     unverified_login = client.post(
         "/auth/login",
-        json={"username": username, "password": TEST_PASSWORD, "tenant_id": tenant_id},
+        json={"email": email, "password": TEST_PASSWORD, "tenant_id": tenant_id},
     )
     assert unverified_login.status_code == 403
     assert unverified_login.get_json()["error"] == "email_verification_required"
@@ -1295,7 +1403,9 @@ def test_session_expiry_step_up_issues_and_verifies_a_fresh_otp(client, monkeypa
     assert login_response.status_code == 200, login_response.get_data(as_text=True)
     body = login_response.get_json()
     assert body["access_token"]
-    assert body["refresh_token"]
+    assert "refresh_token" not in body
+    assert client.get_cookie("pesaguard_refresh_token") is not None
+    assert client.get_cookie("pesaguard_session") is not None
     assert body["expires_in"] <= 15 * 60
     assert body["email_verified"] is True
     assert body["onboarding_completed"] is True
@@ -1419,7 +1529,7 @@ def test_refresh_rotation_and_reuse_revoke_the_entire_family(client):
         },
     )
     assert login.status_code == 200
-    original = login.get_json()["refresh_token"]
+    original = client.get_cookie("pesaguard_refresh_token").value
 
     rotation = AuthRBAC.rotate_refresh_token(original, device_id="refresh-device")
     assert rotation is not None

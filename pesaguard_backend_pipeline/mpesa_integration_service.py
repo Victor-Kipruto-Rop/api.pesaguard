@@ -113,16 +113,13 @@ class MpesaIntegrationService:
         self.configuration_service = configuration_service or MpesaConfigurationService(session_factory)
 
     @staticmethod
-    def _callback_url(environment: str, service_code: str, callback_type: str) -> str:
-        configured_url = os.getenv(
-            "PESAGUARD_PUBLIC_API_BASE_URL", "https://api.pesaguard.co.ke"
-        ).strip().rstrip("/")
-        if not configured_url.startswith("https://"):
-            raise MpesaConfigurationError(
-                "callback_url_not_configured",
-                "The public API callback URL must use HTTPS.",
-                503,
-            )
+    def _callback_url(
+        environment: str,
+        service_code: str,
+        callback_type: str,
+        callback_base_url: str | None = None,
+    ) -> str:
+        configured_url = MpesaConfigurationService._callback_base_url(callback_base_url)
         if service_code == "STK_PUSH":
             suffix = "stk-push"
         elif service_code == "C2B":
@@ -359,7 +356,10 @@ class MpesaIntegrationService:
                             service_code=service_code,
                             callback_type=callback_type,
                             callback_url=self._callback_url(
-                                environment, service_code, callback_type
+                                environment,
+                                service_code,
+                                callback_type,
+                                str(account.get("callback_url") or ""),
                             ),
                             status="not_registered",
                             created_at=now,
@@ -369,7 +369,10 @@ class MpesaIntegrationService:
                     else:
                         callback.organization_id = integration.organization_id
                         callback.callback_url = self._callback_url(
-                            environment, service_code, callback_type
+                            environment,
+                            service_code,
+                            callback_type,
+                            str(account.get("callback_url") or ""),
                         )
                         callback.updated_at = now
                     if service_code == "C2B":
@@ -733,6 +736,28 @@ class MpesaIntegrationService:
                 service.operational_status = "FAILED"
                 service.enabled = False
                 service.updated_at = now
+            integration = session.query(MpesaIntegration).filter_by(
+                id=log.integration_id,
+                tenant_id=tenant_id,
+                organization_id=organization_id,
+            ).with_for_update().one_or_none()
+            if integration is not None:
+                integration.status = "failed"
+                integration.updated_at = now
+                provider = session.query(PaymentProvider).filter_by(
+                    id=integration.provider_id,
+                    tenant_id=tenant_id,
+                    organization_id=organization_id,
+                    provider_type="mpesa",
+                ).with_for_update().one_or_none()
+                if provider is not None:
+                    health = dict(provider.health_details or {})
+                    health["connection_test_status"] = "failed"
+                    health["connection_test_error"] = safe_error_code[:64]
+                    provider.connection_status = "failed"
+                    provider.health_status = "degraded"
+                    provider.health_details = health
+                    provider.updated_at = now
             session.commit()
         except Exception:
             session.rollback()

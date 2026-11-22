@@ -20,6 +20,8 @@ if [ "${COMMUNICATION_WORKER_MODE:-0}" = "1" ]; then
   exec python -m pesaguard_backend_pipeline.communications.worker
 fi
 
+python -c 'from environment import runtime_environment, validate_payload_encryption_environment; validate_payload_encryption_environment(required=runtime_environment() in {"production", "staging"})'
+
 # Execute RQ worker with graceful shutdown timeout (e.g., 60 seconds)
 exec rq worker \
   --path /app \

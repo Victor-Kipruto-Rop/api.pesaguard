@@ -164,7 +164,7 @@ services:
     build:
       context: ../..
       dockerfile: infra/docker/Dockerfile
-    command: ["uvicorn", "pesaguard_backend_pipeline.fastapi_app:app", "--host", "0.0.0.0", "--port", "5001"]
+    command: ["uvicorn", "pesaguard_backend_pipeline.fastapi_app:app", "--host", "0.0.0.0", "--port", "5001", "--no-proxy-headers"]
     ports:
       - "5001:5001"
     env_file:

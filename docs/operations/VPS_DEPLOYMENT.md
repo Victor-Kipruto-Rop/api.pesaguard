@@ -6,17 +6,27 @@ and workflow services.
 
 1. Install Docker Engine, Docker Compose v2.24.4 or newer, and Python 3 with `venv`.
 2. Copy the repository to `/opt/pesaguard/api`.
-3. Create the private runtime directory and environment file, then populate
-   the file through a secure editor. Never put secret values in shell arguments
-   or copy production secrets into the repository:
+3. Ensure the dedicated non-login `pesaguard` account exists. Create the
+   private runtime directory and service-owned environment file, then populate
+   it through a secure editor. Never put secret values in shell arguments or
+   copy production secrets into the repository:
 
    ```bash
-   sudo install -d -o root -g root -m 0700 /opt/pesaguard/runtime
-   sudo install -o root -g root -m 0600 /dev/null /opt/pesaguard/runtime/api.env
+   sudo install -d -o root -g pesaguard -m 0710 /opt/pesaguard/runtime
+   sudo install -o pesaguard -g pesaguard -m 0600 /dev/null /opt/pesaguard/runtime/api.env
    sudoedit /opt/pesaguard/runtime/api.env
-   sudo chown root:root /opt/pesaguard/runtime/api.env
+   sudo chown pesaguard:pesaguard /opt/pesaguard/runtime/api.env
    sudo chmod 0600 /opt/pesaguard/runtime/api.env
    ```
+
+   The production validator requires `pesaguard:pesaguard` ownership and mode
+   `0600`; a root-owned source file fails preflight. The API-specific systemd
+   profile uses `/opt/pesaguard/runtime/api.env`. The Operations-managed unified
+   profile uses `/opt/pesaguard/shared/.env.production` instead. They are
+   separate deployment profiles: use the matching validator and launcher, and
+   do not run both profiles or maintain unsynchronized copies on one host. The
+   runtime directory grants only the dedicated `pesaguard` group search access
+   (not directory listing); keep that group limited to the service account.
 
    Include distinct, randomly generated API, status, metrics and Redis
    credentials. `WEB_CONCURRENCY` defaults to 2; size it against VPS memory

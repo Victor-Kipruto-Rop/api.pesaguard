@@ -9,7 +9,6 @@ import hmac
 import json
 import logging
 import os
-import re
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
@@ -188,7 +187,7 @@ def _verify_credentials(username: str, password: str) -> Optional[Dict[str, Any]
     try:
         computed = _hash_password(password, user["salt_hex"])
     except (KeyError, ValueError):
-        logger.exception("Malformed configured auth record")
+        logger.exception("Malformed auth record for username=%s", username)
         return None
 
     if not hmac.compare_digest(computed, user.get("password_hash_hex", "")):
@@ -204,32 +203,31 @@ if "login" not in app.view_functions and runtime_environment() not in {"staging"
     @app.route("/auth/login", methods=["POST"])
     def login():
         data = request.json or {}
-        email_value = data.get("email") if "email" in data else data.get("username")
-        email = str(email_value or "").strip().lower()
+        username = data.get("username")
         password = data.get("password")
 
-        if not re.fullmatch(r"[^@\s]{1,64}@[^@\s]{1,255}\.[^@\s]{2,63}", email) or not password:
-            return jsonify({"error": "invalid_credentials", "message": "Invalid email or password."}), 401
+        if not username or not password:
+            return jsonify({"error": "missing_credentials", "message": "Username and password are required."}), 400
 
-        user = _verify_credentials(email, password)
+        user = _verify_credentials(username, password)
         if not user:
             from metrics import record_security_event
             record_security_event()
-            logger.warning("Failed login attempt")
-            return jsonify({"error": "invalid_credentials", "message": "Invalid email or password."}), 401
+            logger.warning("Failed login attempt for username=%s", username)
+            return jsonify({"error": "invalid_credentials", "message": "Invalid username or password."}), 401
 
         token = AuthRBAC.generate_token(
-            user_id=f"user_{email}",
-            username=email,
+            user_id=f"user_{username}",
+            username=username,
             tenant_id=user["tenant_id"],
             roles=user.get("roles", ["operator"]),
         )
 
-        logger.info("Successful login for tenant_id=%s", user["tenant_id"])
+        logger.info("Successful login for username=%s tenant_id=%s", username, user["tenant_id"])
         return jsonify({
             "token": token,
-            "user_id": f"user_{email}",
-            "username": email,
+            "user_id": f"user_{username}",
+            "username": username,
             "tenant_id": user["tenant_id"],
             "roles": user.get("roles", ["operator"]),
             "expires_in": AuthRBAC.ACCESS_TOKEN_TTL_MINUTES * 60,

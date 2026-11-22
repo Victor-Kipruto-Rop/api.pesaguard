@@ -19,6 +19,7 @@ from app_4_advanced_features import (
     _totp_code,
     app,
 )
+from communications.models import CommunicationOtpChallenge
 from models import DeviceIdentity, UserAccount, UserIdentity, UserSession
 
 
@@ -37,6 +38,10 @@ def _clean(email: str, tenant_id: str):
             session.query(UserSession).filter_by(user_id=account.id, tenant_id=tenant_id).delete(synchronize_session=False)
             session.query(UserIdentity).filter_by(user_id=account.id, tenant_id=tenant_id).delete(synchronize_session=False)
             session.query(UserAccount).filter_by(id=account.id).delete(synchronize_session=False)
+        session.query(CommunicationOtpChallenge).filter_by(
+            tenant_id=tenant_id,
+            recipient=email,
+        ).delete(synchronize_session=False)
         session.commit()
 
 
@@ -186,7 +191,7 @@ def test_device_registry_lifecycle_and_owner_scoping(client):
     _clean(other_email, tenant_id)
 
 
-def test_login_risk_policy_requires_step_up_or_blocks(client, monkeypatch):
+def test_login_risk_policy_uses_email_step_up_or_blocks(client, monkeypatch):
     tenant_id = "device-risk-tenant"
     stepup_email = "risk-stepup@example.com"
     compromised_email = "risk-compromised@example.com"
@@ -194,6 +199,13 @@ def test_login_risk_policy_requires_step_up_or_blocks(client, monkeypatch):
     _clean(compromised_email, tenant_id)
     _create_user(client, "risk-stepup", stepup_email, tenant_id)
     _create_user(client, "risk-compromised", compromised_email, tenant_id)
+    delivered_codes = {}
+
+    def capture_login_otp(**kwargs):
+        delivered_codes[kwargs["user_id"]] = kwargs["code"]
+        return SimpleNamespace(ok=True)
+
+    monkeypatch.setattr(advanced_features, "send_login_security_otp_email", capture_login_otp)
 
     with SessionLocal() as session:
         stepup = session.query(UserAccount).filter_by(email=stepup_email, tenant_id=tenant_id).one()
@@ -204,8 +216,24 @@ def test_login_risk_policy_requires_step_up_or_blocks(client, monkeypatch):
 
     stepup = _login(client, stepup_email, tenant_id, "new-stepup-device", "192.0.2.101")
     assert stepup.status_code == 403
-    assert stepup.get_json()["error"] == "risk_mfa_enrollment_required"
-    assert stepup.get_json()["risk_level"] == "medium"
+    stepup_payload = stepup.get_json()
+    assert stepup_payload["error"] == "login_email_mfa_required"
+    assert stepup_payload["login_challenge_id"]
+    assert stepup_payload["login_challenge_tenant_id"] == tenant_id
+    with SessionLocal() as session:
+        stepup_user = session.query(UserAccount).filter_by(email=stepup_email, tenant_id=tenant_id).one()
+        login_code = delivered_codes[stepup_user.id]
+
+    verified = client.post(
+        "/auth/login/email-otp/verify",
+        json={
+            "challenge_id": stepup_payload["login_challenge_id"],
+            "tenant_id": tenant_id,
+            "code": login_code,
+        },
+    )
+    assert verified.status_code == 200
+    assert verified.get_json()["access_token"]
 
     blocked = _login(client, compromised_email, tenant_id, "new-compromised-device", "192.0.2.101")
     assert blocked.status_code == 403
@@ -213,6 +241,53 @@ def test_login_risk_policy_requires_step_up_or_blocks(client, monkeypatch):
 
     _clean(stepup_email, tenant_id)
     _clean(compromised_email, tenant_id)
+
+
+def test_login_email_otp_delivery_failure_is_reported_and_can_be_retried(client, monkeypatch):
+    tenant_id = "device-risk-delivery-tenant"
+    email = "risk-delivery@example.com"
+    _clean(email, tenant_id)
+    _create_user(client, "risk-delivery", email, tenant_id)
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
+        account.attributes = {**(account.attributes or {}), "failed_login_count": 3}
+        session.commit()
+
+    delivery_results = iter((
+        SimpleNamespace(ok=False, error_code="EMAIL_DELIVERY_FAILED"),
+        SimpleNamespace(ok=True),
+    ))
+    delivered_challenges = []
+
+    def deliver_login_otp(**kwargs):
+        delivered_challenges.append(kwargs["otp_window_id"])
+        return next(delivery_results)
+
+    monkeypatch.setattr(advanced_features, "send_login_security_otp_email", deliver_login_otp)
+
+    failed_delivery = _login(client, email, tenant_id, "new-delivery-device")
+    assert failed_delivery.status_code == 503
+    failed_payload = failed_delivery.get_json()["error"]
+    assert failed_payload["code"] == "login_email_delivery_failed"
+    assert failed_payload["message"] == "We couldn't send a sign-in verification code. Please try again."
+    assert "login_challenge_id" not in failed_delivery.get_json()
+
+    with SessionLocal() as session:
+        failed_challenge = session.query(CommunicationOtpChallenge).filter_by(
+            id=delivered_challenges[0],
+            tenant_id=tenant_id,
+        ).one()
+        assert failed_challenge.consumed_at is not None
+        assert failed_challenge.context_json["delivery_failed"] is True
+        assert failed_challenge.context_json["delivery_status"] == "FAILED"
+
+    retried = _login(client, email, tenant_id, "new-delivery-device")
+    assert retried.status_code == 403
+    assert retried.get_json()["error"] == "login_email_mfa_required"
+    assert retried.get_json()["login_challenge_id"] == delivered_challenges[1]
+    assert delivered_challenges[0] != delivered_challenges[1]
+
+    _clean(email, tenant_id)
 
 
 def test_risk_weights_and_actions_are_configurable(monkeypatch):

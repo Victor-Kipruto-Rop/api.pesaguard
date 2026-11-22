@@ -4,10 +4,19 @@ from __future__ import annotations
 import os
 from datetime import datetime, timedelta, timezone
 
+import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from pesaguard_backend_pipeline.communications.core.enums import CommunicationChannel, CommunicationPriority
+from pesaguard_backend_pipeline.communications.anomaly import (
+    classify_anomaly,
+    detect_otp_abuse,
+    rolling_zscore,
+)
+from pesaguard_backend_pipeline.communications.core.enums import (
+    CommunicationChannel,
+    CommunicationPriority,
+)
 from pesaguard_backend_pipeline.communications.core.error_categories import (
     ProviderErrorCategory,
     category_for_code,
@@ -18,10 +27,16 @@ from pesaguard_backend_pipeline.communications.core.exceptions import (
     PermanentCommunicationError,
     TransientCommunicationError,
 )
-from pesaguard_backend_pipeline.communications.core.interfaces import NotificationRequest, ProviderMessage
-from pesaguard_backend_pipeline.communications.anomaly import classify_anomaly, detect_otp_abuse, rolling_zscore
+from pesaguard_backend_pipeline.communications.core.interfaces import (
+    NotificationRequest,
+    ProviderMessage,
+)
 from pesaguard_backend_pipeline.communications.cost import build_cost, estimate_segments
-from pesaguard_backend_pipeline.communications.domain import OtpRateLimited, issue_otp, verify_otp
+from pesaguard_backend_pipeline.communications.domain import (
+    OtpRateLimited,
+    issue_otp,
+    verify_otp,
+)
 from pesaguard_backend_pipeline.communications.flags import is_enabled, snapshot
 from pesaguard_backend_pipeline.communications.governor import RateGovernor
 from pesaguard_backend_pipeline.communications.incidents import (
@@ -38,11 +53,19 @@ from pesaguard_backend_pipeline.communications.models import (
     CommunicationSavedFilter,
     CommunicationTenantQuota,
     CommunicationWebhookEvent,
+    utc_now,
 )
-from pesaguard_backend_pipeline.communications.models import utc_now
 from pesaguard_backend_pipeline.communications.policy import NotificationPolicyEngine
-from pesaguard_backend_pipeline.communications.providers.router import CircuitBreaker, CircuitState, ProviderRouter
-from pesaguard_backend_pipeline.communications.webhooks import ignore_webhook_event, process_delivery_webhook, replay_webhook_event
+from pesaguard_backend_pipeline.communications.providers.router import (
+    CircuitBreaker,
+    CircuitState,
+    ProviderRouter,
+)
+from pesaguard_backend_pipeline.communications.webhooks import (
+    ignore_webhook_event,
+    process_delivery_webhook,
+    replay_webhook_event,
+)
 from pesaguard_backend_pipeline.models import Base
 
 
@@ -341,8 +364,8 @@ def test_rate_governor_enforces_bucket_and_backpressure():
 
 
 def test_feature_flags_default_and_env_override(monkeypatch):
-    monkeypatch.delenv("PESAGUARD_FLAG_AFRICASTALKING_SMS", raising=False)
-    assert is_enabled("AFRICASTALKING_SMS") is True
+    with pytest.raises(ValueError, match="unknown communication feature flag"):
+        is_enabled("AFRICASTALKING_SMS")
     assert is_enabled("AFRICASTALKING_VOICE") is False
     monkeypatch.setenv("PESAGUARD_FLAG_AFRICASTALKING_VOICE", "true")
     assert is_enabled("AFRICASTALKING_VOICE") is True
@@ -412,7 +435,9 @@ def test_webhook_processing_records_payload_hash_and_inbox_status():
 # --- worker error classification ------------------------------------------------------
 
 def test_worker_classifies_errors_and_schedules_retry():
-    from pesaguard_backend_pipeline.communications.application.notification_service import NotificationService
+    from pesaguard_backend_pipeline.communications.application.notification_service import (
+        NotificationService,
+    )
     from pesaguard_backend_pipeline.communications.worker import process_outbox_once
 
     db = session()
@@ -458,7 +483,9 @@ def test_saved_filters_and_quotas_persist_per_tenant():
     assert db.query(CommunicationTenantQuota).filter_by(tenant_id="tenant-a", scope="sms_daily").one().limit_value == 10000
 
 def test_notification_event_worker_uses_policy_to_suppress_routine_sms():
-    from pesaguard_backend_pipeline.communications.worker import _enqueue_policy_sms_event
+    from pesaguard_backend_pipeline.communications.worker import (
+        _enqueue_policy_sms_event,
+    )
 
     db = session()
     provider = StubProvider("disabled")
@@ -491,7 +518,9 @@ def test_notification_event_worker_uses_policy_to_suppress_routine_sms():
 
 
 def test_resend_delivery_events_update_email_outbox_and_never_regress(monkeypatch):
-    from pesaguard_backend_pipeline.communications.webhooks import process_resend_delivery_event
+    from pesaguard_backend_pipeline.communications.webhooks import (
+        process_resend_delivery_event,
+    )
 
     db = session()
     notification = CommunicationNotification(
@@ -544,7 +573,9 @@ def test_resend_delivery_events_update_email_outbox_and_never_regress(monkeypatc
 
 
 def test_resend_delivery_event_for_unknown_message_is_retained_for_replay():
-    from pesaguard_backend_pipeline.communications.webhooks import process_resend_delivery_event
+    from pesaguard_backend_pipeline.communications.webhooks import (
+        process_resend_delivery_event,
+    )
 
     db = session()
     result = process_resend_delivery_event(
@@ -587,7 +618,9 @@ def test_notification_worker_enqueues_policy_approved_resend_email(monkeypatch):
 
 def test_terminal_sms_failure_queues_resend_email_fallback(monkeypatch):
     import pesaguard_backend_pipeline.communications.worker as worker
-    from pesaguard_backend_pipeline.communications.application.notification_service import NotificationService
+    from pesaguard_backend_pipeline.communications.application.notification_service import (
+        NotificationService,
+    )
 
     db = session()
     email_provider = StubProvider("resend")
@@ -631,7 +664,9 @@ def test_terminal_sms_failure_queues_resend_email_fallback(monkeypatch):
 
 
 def test_unmatched_resend_webhook_can_be_replayed_after_notification_is_persisted():
-    from pesaguard_backend_pipeline.communications.webhooks import process_resend_delivery_event
+    from pesaguard_backend_pipeline.communications.webhooks import (
+        process_resend_delivery_event,
+    )
 
     db = session()
     payload = {"type": "email.delivered", "data": {"email_id": "re_email_late"}}

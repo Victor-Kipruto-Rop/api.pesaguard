@@ -36,7 +36,11 @@ projects:
               - key: JWT_SECRET_KEY
                 generateValue: true
               - key: PESAGUARD_PAYLOAD_ENCRYPTION_KEY
-                generateValue: true
+                sync: false
+              - key: PROVIDER_ENCRYPTION_KEY
+                sync: false
+              - key: PROVIDER_ENCRYPTION_KEY_VERSION
+                value: "1"
               - key: PESAGUARD_ADMIN_API_TOKEN
                 generateValue: true
               - key: PESAGUARD_STATUS_MONITOR_TOKEN
@@ -227,7 +231,14 @@ projects:
                 sync: false
               - key: PESAGUARD_CONTACT_RECIPIENT
                 sync: false
+              # Provision from the observed Render socket peer and X-Forwarded-For
+              # suffix. Do not copy Cloudflare or Render outbound ranges as the
+              # immediate peer CIDR without confirming the actual app-side peer.
               - key: PESAGUARD_TRUSTED_PROXY_COUNT
+                sync: false
+              - key: PESAGUARD_TRUSTED_PROXY_CIDRS
+                sync: false
+              - key: PESAGUARD_TRUSTED_FORWARDED_PROXY_CIDRS
                 sync: false
               - key: PESAGUARD_STATUS_DEVELOPER_API_URL
                 sync: false

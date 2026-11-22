@@ -1,11 +1,10 @@
 """Africa's Talking SMS helper for critical alerts (Robust & Production-Ready)."""
 
-import os
-import logging
 import json
+import logging
+import re
 import secrets
 import time
-import re
 from contextlib import suppress
 from dataclasses import dataclass
 from time import monotonic
@@ -23,14 +22,6 @@ DEFAULT_MAX_MESSAGE_SEGMENTS = 3
 MAX_RESPONSE_BYTES = 256 * 1024
 USER_AGENT = "PesaGuard-SMS/1.0"
 KENYAN_MOBILE_RE = re.compile(r"\+254(?:1|7)\d{8}\Z")
-
-
-def _first_env(*names: str, default: str = "") -> str:
-    for name in names:
-        value = os.getenv(name)
-        if value is not None:
-            return value
-    return default
 
 
 class SmsConfigurationError(ValueError):
@@ -79,22 +70,8 @@ class AfricasTalkingClient:
         session: Optional[requests.Session] = None,
         metrics_hook: Optional[Callable[[Dict[str, Any]], None]] = None,
     ):
-        self.username = (username if username is not None else _first_env("AFRICASTALKING_USERNAME", "AFRICAS_TALKING_USERNAME")).strip()
-        self.api_key = (api_key if api_key is not None else _first_env("AFRICASTALKING_API_KEY", "AFRICAS_TALKING_API_KEY")).strip()
-        if timeout_seconds is None:
-            timeout_value = _first_env("AFRICASTALKING_TIMEOUT_SECONDS", "AFRICAS_TALKING_TIMEOUT_SECONDS")
-            if timeout_value:
-                try:
-                    timeout_seconds = float(timeout_value)
-                except ValueError as exc:
-                    raise SmsConfigurationError("AFRICASTALKING_TIMEOUT_SECONDS must be a number") from exc
-        if max_retries == DEFAULT_MAX_RETRIES:
-            retries_value = _first_env("AFRICASTALKING_MAX_RETRIES", "AFRICAS_TALKING_MAX_RETRIES")
-            if retries_value:
-                try:
-                    max_retries = int(retries_value)
-                except ValueError as exc:
-                    raise SmsConfigurationError("AFRICASTALKING_MAX_RETRIES must be an integer") from exc
+        self.username = (username or "").strip()
+        self.api_key = (api_key or "").strip()
         if timeout_seconds is not None:
             if timeout_seconds <= 0:
                 raise SmsConfigurationError("timeout_seconds must be positive")
@@ -113,7 +90,7 @@ class AfricasTalkingClient:
         self.session = session or requests.Session()
         self.metrics_hook = metrics_hook
 
-        env = (environment if environment is not None else _first_env("AFRICASTALKING_ENVIRONMENT", "AT_ENVIRONMENT", default="production")).strip().lower()
+        env = (environment or "production").strip().lower()
         if env not in {"sandbox", "production"}:
             raise SmsConfigurationError("environment must be exactly 'sandbox' or 'production'")
         self.environment = env

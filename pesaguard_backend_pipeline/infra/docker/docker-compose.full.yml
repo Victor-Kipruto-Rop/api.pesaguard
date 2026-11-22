@@ -48,7 +48,7 @@ services:
     build:
       context: ../..
       dockerfile: infra/docker/Dockerfile
-    command: uvicorn pesaguard_backend_pipeline.fastapi_app:app --host 0.0.0.0 --port 5001
+    command: uvicorn pesaguard_backend_pipeline.fastapi_app:app --host 0.0.0.0 --port 5001 --no-proxy-headers
     env_file:
       - ${PESAGUARD_COMPOSE_ENV_FILE:-../../.env}
     environment:

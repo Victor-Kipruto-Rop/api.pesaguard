@@ -33,9 +33,10 @@ REDIS_REQUIRED_FOR_OK = os.getenv(
     "1" if _environment in {"production", "staging"} else "0",
 ) == "1"
 
+DARAJA_BASE_URL = os.getenv("DARAJA_BASE_URL", "https://sandbox.safaricom.co.ke").rstrip("/")
 DARAJA_OAUTH_URL = os.getenv(
     "DARAJA_OAUTH_URL",
-    "https://sandbox.safaricom.co.ke/oauth/v1/generate?grant_type=client_credentials",
+    f"{DARAJA_BASE_URL}/oauth/v1/generate?grant_type=client_credentials",
 )
 DARAJA_CHECK_CACHE_SECONDS = int(os.getenv("PESAGUARD_DARAJA_HEALTH_CACHE_SECONDS", "180"))
 HEALTH_CHECK_TOTAL_TIMEOUT_SECONDS = 8.0

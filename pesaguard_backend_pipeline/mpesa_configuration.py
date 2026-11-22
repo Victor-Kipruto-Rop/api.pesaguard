@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -11,6 +12,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterator
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from cryptography.exceptions import InvalidTag
@@ -207,14 +209,69 @@ class MpesaConfigurationService:
         )
 
     @staticmethod
-    def _callback_urls(environment: str | None = None) -> dict[str, str]:
-        base_url = os.getenv("PESAGUARD_PUBLIC_API_BASE_URL", "https://api.pesaguard.co.ke").rstrip("/")
-        if not base_url.startswith("https://"):
+    def _callback_base_url(configured_url: str | None = None) -> str:
+        base_url = str(
+            configured_url or os.getenv(
+                "PESAGUARD_PUBLIC_API_BASE_URL", "https://api.pesaguard.co.ke"
+            )
+        ).strip().rstrip("/")
+        parsed = None
+        try:
+            parsed = urlsplit(base_url)
+            host = (parsed.hostname or "").rstrip(".").lower()
+            port = parsed.port
+        except ValueError:
+            host = ""
+            port = None
+        try:
+            ip = ipaddress.ip_address(host) if host else None
+        except ValueError:
+            ip = None
+        is_local_host = (
+            host == "localhost"
+            or host.endswith((".localhost", ".local"))
+            or (ip is not None and (
+                ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_unspecified
+            ))
+        )
+        if (
+            parsed is None
+            or parsed.scheme != "https"
+            or not host
+            or parsed.username
+            or parsed.password
+            or parsed.query
+            or parsed.fragment
+            or port == 0
+            or is_local_host
+        ):
             raise MpesaConfigurationError(
                 "callback_url_not_configured",
-                "The public API callback URL must use HTTPS.",
-                503,
+                "Use a public HTTPS callback address. For local testing, use your secure tunnel address.",
+                400,
             )
+        return base_url
+
+    @classmethod
+    def _callback_urls(
+        cls,
+        environment: str | None = None,
+        callback_base_url: str | None = None,
+    ) -> dict[str, str]:
+        configured_base = str(callback_base_url or "").strip()
+        if environment == "sandbox" and cls._is_local_development() and not configured_base:
+            configured_base = os.getenv("PESAGUARD_PUBLIC_API_BASE_URL", "").strip()
+            try:
+                configured_host = (urlsplit(configured_base).hostname or "").lower()
+            except ValueError:
+                configured_host = ""
+            if (
+                not configured_base
+                or configured_host == "pesaguard.co.ke"
+                or configured_host.endswith(".pesaguard.co.ke")
+            ):
+                return {}
+        base_url = cls._callback_base_url(configured_base or None)
         root = f"{base_url}/webhook/mpesa"
         if environment in {"sandbox", "production"}:
             root = f"{root}/{environment}"
@@ -222,6 +279,62 @@ class MpesaConfigurationService:
             "c2bConfirmation": f"{root}/confirmation",
             "c2bValidation": f"{root}/validation",
         }
+
+    @staticmethod
+    def _is_local_development() -> bool:
+        return os.getenv("PESAGUARD_ENVIRONMENT", "").strip().lower() in {
+            "development",
+            "dev",
+        }
+
+    @staticmethod
+    def _local_sandbox_credentials() -> dict[str, str] | None:
+        if not MpesaConfigurationService._is_local_development():
+            return None
+
+        sandbox_key = os.getenv("DARAJA_SANDBOX_CONSUMER_KEY", "").strip()
+        sandbox_secret = os.getenv("DARAJA_SANDBOX_CONSUMER_SECRET", "").strip()
+        sandbox_base = os.getenv("DARAJA_SANDBOX_BASE_URL", "").strip()
+        shared_base = os.getenv("DARAJA_BASE_URL", "").strip()
+
+        if sandbox_key or sandbox_secret:
+            configured_base = sandbox_base or (
+                shared_base if shared_base and not sandbox_key else ""
+            )
+        else:
+            configured_base = shared_base
+
+        if configured_base:
+            try:
+                parsed = urlsplit(configured_base)
+                base_host = (parsed.hostname or "").lower()
+            except ValueError:
+                return None
+            if parsed.scheme != "https" or base_host != "sandbox.safaricom.co.ke":
+                return None
+        elif not (sandbox_key and sandbox_secret):
+            return None
+
+        if sandbox_key or sandbox_secret:
+            if not (sandbox_key and sandbox_secret):
+                return None
+            return {
+                "consumer_key": sandbox_key,
+                "consumer_secret": sandbox_secret,
+            }
+
+        consumer_key = os.getenv("DARAJA_CONSUMER_KEY", "").strip()
+        consumer_secret = os.getenv("DARAJA_CONSUMER_SECRET", "").strip()
+        if not consumer_key or not consumer_secret:
+            return None
+        return {
+            "consumer_key": consumer_key,
+            "consumer_secret": consumer_secret,
+        }
+
+    @classmethod
+    def _has_local_sandbox_credentials(cls) -> bool:
+        return cls._local_sandbox_credentials() is not None
 
     def _public(
         self,
@@ -247,6 +360,7 @@ class MpesaConfigurationService:
                 "callbackUrls": {},
                 "callbackStatus": "not_registered",
                 "status": "not_configured",
+                "environmentCredentialsAvailable": self._has_local_sandbox_credentials(),
                 "draftSaved": False,
                 "businessName": "",
                 "callbackUrl": "",
@@ -257,12 +371,19 @@ class MpesaConfigurationService:
         configured = all(isinstance(credentials.get(field), dict) for field in _SECRET_FIELDS[:2])
         shortcode = str(account.get("shortcode") or "")
         callback_status = str((provider.health_details or {}).get("callback_status") or "not_registered")
-        status = "live_verified" if callback_status == "received" else "pending_callback" if configured else "not_configured"
+        environment = str(api.get("environment") or "sandbox")
+        status = (
+            "live_verified" if callback_status == "received" and environment == "production"
+            else "sandbox_verified" if callback_status == "received"
+            else "verification_failed" if provider.connection_status == "failed"
+            else "pending_callback" if configured
+            else "not_configured"
+        )
         last4 = str((provider.provider_metadata or {}).get("consumer_key_last4") or "")
         return {
             "id": provider.id,
             "isConfigured": configured,
-            "environment": api.get("environment", "sandbox"),
+            "environment": environment,
             "accountType": account.get("account_type", "PAYBILL"),
             "shortcode": shortcode,
             "shortcodeMasked": f"••••{shortcode[-2:]}" if shortcode else "",
@@ -274,9 +395,14 @@ class MpesaConfigurationService:
                 "callbackSecret": isinstance(credentials.get("callback_secret"), dict),
                 "securityCredential": isinstance(credentials.get("security_credential"), dict),
             },
-            "callbackUrls": self._callback_urls(str(api.get("environment") or "sandbox")),
+            "callbackUrls": self._callback_urls(
+                environment, str(account.get("callback_url") or "")
+            ),
             "callbackStatus": callback_status,
             "status": status,
+            "environmentCredentialsAvailable": (
+                environment == "sandbox" and self._has_local_sandbox_credentials()
+            ),
             "draftSaved": bool((provider.provider_metadata or {}).get("mpesa_draft")),
             "initiatorName": str(account.get("initiator_name") or ""),
             "businessName": str(account.get("business_identifier_name") or ""),
@@ -373,6 +499,9 @@ class MpesaConfigurationService:
             if "environment" in payload:
                 api["environment"] = payload["environment"]
 
+            callback_urls = self._callback_urls(
+                environment, str(account.get("callback_url") or "")
+            )
             provider.credentials = credentials
             provider.account_configuration = account
             provider.api_configuration = api
@@ -385,7 +514,7 @@ class MpesaConfigurationService:
                 ),
                 "mpesa_draft": draft,
             }
-            provider.webhook_configuration = self._callback_urls()
+            provider.webhook_configuration = callback_urls
             provider.status = "inactive"
             provider.connection_status = "unknown"
             provider.health_status = "unknown"
@@ -490,19 +619,35 @@ class MpesaConfigurationService:
                 environment not in {"sandbox", "production"}
                 or not re.fullmatch(r"[0-9]{5,7}", str(account.get("shortcode") or ""))
                 or not str(account.get("business_identifier_name") or "").strip()
-                or not all(isinstance(snapshot[field], dict) for field in _SECRET_FIELDS[:2])
             ):
                 raise MpesaConfigurationError(
                     "configuration_incomplete",
-                    "Complete the shortcode, business name, environment, Consumer Key and Consumer Secret before testing.",
+                    "Complete the shortcode, business name and environment before testing.",
                 )
             provider_id = provider.id
             shortcode = str(account["shortcode"])
-            callback_urls = self._callback_urls(environment)
-            values = {
-                field: self._decrypt(provider_id, field, snapshot[field])
-                for field in _SECRET_FIELDS[:2]
-            }
+            callback_base_url = str(account.get("callback_url") or "")
+            callback_urls = self._callback_urls(environment, callback_base_url)
+            if not callback_urls:
+                raise MpesaConfigurationError(
+                    "callback_url_not_configured",
+                    "Set the public HTTPS address of your local tunnel before testing C2B callbacks.",
+                )
+            stored_credentials_available = all(
+                isinstance(snapshot[field], dict) for field in _SECRET_FIELDS[:2]
+            )
+            if stored_credentials_available:
+                values = {
+                    field: self._decrypt(provider_id, field, snapshot[field])
+                    for field in _SECRET_FIELDS[:2]
+                }
+            elif environment == "sandbox" and self._local_sandbox_credentials():
+                values = self._local_sandbox_credentials()
+            else:
+                raise MpesaConfigurationError(
+                    "configuration_incomplete",
+                    "Add the Sandbox Consumer Key and Consumer Secret, or configure them in the local API environment.",
+                )
         finally:
             session.close()
 
@@ -511,12 +656,17 @@ class MpesaConfigurationService:
         authorization = base64.b64encode(
             f"{values['consumer_key']}:{values['consumer_secret']}".encode("utf-8")
         ).decode("ascii")
+        phase = "oauth"
         try:
-            token_request = Request(token_url, headers={"Authorization": f"Basic {authorization}"})
+            token_request = Request(
+                token_url,
+                headers={"Authorization": f"Basic {authorization}", "Accept": "application/json"},
+            )
             token_payload = json.loads(self.request_url(token_request, 10).decode("utf-8"))
             access_token = token_payload.get("access_token") if isinstance(token_payload, dict) else None
             if not isinstance(access_token, str) or not access_token:
                 raise ValueError("invalid token response")
+            phase = "callback_registration"
             register_request = Request(
                 f"https://{host}/mpesa/c2b/v2/registerurl",
                 data=json.dumps({
@@ -534,11 +684,42 @@ class MpesaConfigurationService:
             )
             registration = json.loads(self.request_url(register_request, 10).decode("utf-8"))
             if not isinstance(registration, dict) or str(registration.get("ResponseCode")) != "0":
-                raise ValueError("callback registration rejected")
-        except (HTTPError, URLError, TimeoutError, OSError, ValueError, TypeError, json.JSONDecodeError):
+                raise MpesaConfigurationError(
+                    "c2b_callback_registration_failed",
+                    "Daraja could not register these payment notifications. Check that the callback address is a public HTTPS tunnel and that this shortcode supports C2B in the selected environment.",
+                    502,
+                )
+        except MpesaConfigurationError:
+            raise
+        except HTTPError as error:
+            if phase == "oauth" and error.code in {401, 403}:
+                code = "daraja_credentials_rejected"
+                message = "Daraja Sandbox did not accept these credentials. Check that the Consumer Key and Consumer Secret are for Sandbox."
+            elif phase == "callback_registration":
+                code = "c2b_callback_registration_failed"
+                message = "Daraja could not register these payment notifications. Check that the callback address is a public HTTPS tunnel and that this shortcode supports C2B in the selected environment."
+            else:
+                code = "daraja_unavailable"
+                message = "Daraja Sandbox could not complete the connection check. Check the credentials and try again."
+            raise MpesaConfigurationError(code, message, 502) from None
+        except (URLError, TimeoutError, OSError):
+            code = "daraja_unavailable" if phase == "oauth" else "c2b_callback_registration_failed"
+            message = (
+                "Daraja Sandbox could not be reached. Check the credentials and try again."
+                if phase == "oauth"
+                else "Daraja could not reach the payment notification address. Check that it is a public HTTPS tunnel and try again."
+            )
+            raise MpesaConfigurationError(code, message, 502) from None
+        except (ValueError, TypeError, json.JSONDecodeError):
+            code = "daraja_response_invalid" if phase == "oauth" else "c2b_callback_registration_failed"
+            message = (
+                "Daraja returned an unexpected response. Check the Sandbox credentials and try again."
+                if phase == "oauth"
+                else "Daraja could not register these payment notifications. Check the callback address and try again."
+            )
             raise MpesaConfigurationError(
-                "daraja_connection_failed",
-                "Daraja could not verify the credentials or register the callback URLs. Check the environment and credentials, then retry.",
+                code,
+                message,
                 502,
             ) from None
         finally:
@@ -566,6 +747,16 @@ class MpesaConfigurationService:
                 raise MpesaConfigurationError(
                     "configuration_changed",
                     "The M-Pesa credentials changed during the connection test. Test the latest configuration again.",
+                    409,
+                )
+            current_account = dict(provider.account_configuration or {})
+            if (
+                str(current_account.get("shortcode") or "") != shortcode
+                or str(current_account.get("callback_url") or "") != callback_base_url
+            ):
+                raise MpesaConfigurationError(
+                    "configuration_changed",
+                    "The M-Pesa settings changed during the connection test. Test the latest configuration again.",
                     409,
                 )
             provider.status = "active"

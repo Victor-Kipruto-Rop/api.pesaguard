@@ -56,8 +56,10 @@ The Nginx per-client limit is now configurable with
 `PESAGUARD_NGINX_RATE_LIMIT_PER_MINUTE` (default 60 requests per minute). No
 approved partner traffic profile or staging workload was available here, so
 the policy still needs measured validation before opening production traffic.
-Configure Uvicorn's trusted proxy IPs for the VPS Nginx/Docker path; do not
-trust arbitrary forwarded headers.
+Configure `PESAGUARD_TRUSTED_PROXY_COUNT` and
+`PESAGUARD_TRUSTED_PROXY_CIDRS` only after observing the actual Nginx-to-
+container peer and forwarded chain. Uvicorn forwarded-header rewriting is
+disabled; the application resolver is authoritative.
 
 No Daraja production provider request was made. DNS/TLS validation and the
 public liveness request are not evidence that the production API is ready.

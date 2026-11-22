@@ -86,7 +86,10 @@ def test_revocation_levels_and_emergency_global_revoke(client, monkeypatch):
 
     refresh_revoked = client.post(
         "/auth/revoke/refresh",
-        json={"refresh_token": login_data["refresh_token"], "reason": "compromise suspected"},
+        json={
+            "refresh_token": client.get_cookie("pesaguard_refresh_token").value,
+            "reason": "compromise suspected",
+        },
         headers=user_headers,
     )
     assert refresh_revoked.status_code == 200

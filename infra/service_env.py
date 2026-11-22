@@ -14,6 +14,7 @@ RUNTIME_PREFIXES = (
     "GOOGLE_",
     "DARAJA_",
     "MPESA_",
+    "PROVIDER_",
     "RESEND_",
     "SMTP_",
     "SENTRY_",
@@ -28,12 +29,18 @@ RUNTIME_PREFIXES = (
     "DEPLOYMENT_",
     "BACKUP_",
     "LOG_",
+    "ANOMALY_",
+    "DATA_",
+    "OUTBOX_",
+    "QUEUE_",
+    "REST_CONNECTOR_",
 )
 
 EXCLUDED_NAMES = {
     "DATABASE_URL",
     "DATABASE_URL_DOCKER",
     "DATABASE_URL_MIGRATIONS",
+    "FORWARDED_ALLOW_IPS",
     "PESAGUARD_API_URL",
     "PESAGUARD_API_URL_DOCKER",
     "REDIS_URL",
@@ -89,6 +96,18 @@ BASE_NAMES = {
     "DEPLOYMENT_REGION",
     "BACKUP_REGION",
     "LOG_REGION",
+    "GIT_SHA",
+    "OUTBOX_MAX_ATTEMPTS",
+    "QUEUE_BACKLOG_THRESHOLD",
+    "DATA_SCHEMA_VERSION",
+    "DATA_PIPELINE_VERSION",
+    "DATA_SUPPORTED_SCHEMA_VERSIONS",
+    "ANOMALY_LARGE_AMOUNT_KES",
+    "ANOMALY_CALLBACK_DELAY_MIN",
+    "ANOMALY_SCORE_THRESHOLD",
+    "ANOMALY_OFF_HOURS_START",
+    "ANOMALY_OFF_HOURS_END",
+    "ANOMALY_OFF_HOURS_PENALTY",
 }
 
 SERVICE_NAMES = (
@@ -120,18 +139,35 @@ def service_values(service: str, values: dict[str, str | None]) -> dict[str, str
     }
 
     if service == "migrate":
-        allowed = {"PESAGUARD_ENVIRONMENT", "DB_POOL_SIZE"}
+        allowed = {
+            "PESAGUARD_ENVIRONMENT",
+            "DB_POOL_SIZE",
+            "PESAGUARD_PAYLOAD_ENCRYPTION_KEY",
+            "PROVIDER_ENCRYPTION_KEY",
+        }
     elif service == "webhook_receiver":
         allowed = BASE_NAMES | {
             "JWT_SECRET_KEY",
             "WEBHOOK_SECRET_KEY",
+            "PESAGUARD_TRUSTED_PROXY_COUNT",
+            "PESAGUARD_TRUSTED_PROXY_CIDRS",
+            "PESAGUARD_TRUSTED_FORWARDED_PROXY_CIDRS",
             "DARAJA_BASE_URL",
             "DARAJA_SHARED_SECRET",
             "DARAJA_ALLOWED_IPS",
+            "PESAGUARD_PAYLOAD_ENCRYPTION_KEY",
+            "PESAGUARD_PAYLOAD_ENCRYPTION_KEY_PREVIOUS",
+            "MPESA_CREDENTIALS_ENCRYPTION_KEY",
+            "MPESA_CREDENTIALS_ENCRYPTION_KEY_VERSION",
+            "MPESA_CREDENTIALS_ENCRYPTION_KEY_PREVIOUS",
+            "MPESA_CREDENTIALS_ENCRYPTION_KEY_PREVIOUS_VERSION",
             "PESAGUARD_ALERTMANAGER_WEBHOOK_SECRET",
         }
     elif service == "reconciliation_job":
-        allowed = BASE_NAMES
+        allowed = BASE_NAMES | {
+            "PESAGUARD_PAYLOAD_ENCRYPTION_KEY",
+            "PESAGUARD_PAYLOAD_ENCRYPTION_KEY_PREVIOUS",
+        }
     elif service == "workflow_scheduler":
         allowed = BASE_NAMES | {
             "PESAGUARD_WORKFLOW_SCHEDULER_INTERVAL_SECONDS",
@@ -141,7 +177,7 @@ def service_values(service: str, values: dict[str, str | None]) -> dict[str, str
     elif service == "communications_worker":
         allowed = BASE_NAMES | {
             name for name in selected
-            if name.startswith(("RESEND_", "SMTP_"))
+            if name.startswith(("RESEND_", "SMTP_", "PESAGUARD_FLAG_"))
         } | {
             "PESAGUARD_EMAIL_PROVIDER",
             "PESAGUARD_NOTIFICATION_TOPIC",
@@ -151,6 +187,7 @@ def service_values(service: str, values: dict[str, str | None]) -> dict[str, str
             "JWT_SECRET_KEY",
             "WEBHOOK_SECRET_KEY",
             "PESAGUARD_PAYLOAD_ENCRYPTION_KEY",
+            "PESAGUARD_PAYLOAD_ENCRYPTION_KEY_PREVIOUS",
             "DARAJA_BASE_URL",
             "DARAJA_CONSUMER_KEY",
             "DARAJA_CONSUMER_SECRET",
@@ -158,6 +195,10 @@ def service_values(service: str, values: dict[str, str | None]) -> dict[str, str
             "DARAJA_ALLOWED_IPS",
             "MPESA_CONSUMER_KEY",
             "MPESA_CONSUMER_SECRET",
+            "MPESA_CREDENTIALS_ENCRYPTION_KEY",
+            "MPESA_CREDENTIALS_ENCRYPTION_KEY_VERSION",
+            "MPESA_CREDENTIALS_ENCRYPTION_KEY_PREVIOUS",
+            "MPESA_CREDENTIALS_ENCRYPTION_KEY_PREVIOUS_VERSION",
         }
     else:
         allowed = set(selected)

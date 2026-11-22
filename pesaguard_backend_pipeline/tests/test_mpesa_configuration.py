@@ -1,4 +1,5 @@
 import json
+from urllib.error import HTTPError
 
 import pytest
 from sqlalchemy import create_engine
@@ -49,8 +50,9 @@ def _save(service, tenant_id, actor_id, payload, **kwargs):
     )
 
 
-def test_mpesa_secrets_are_encrypted_at_rest_and_round_trip(mpesa_service):
+def test_mpesa_secrets_are_encrypted_at_rest_and_round_trip(mpesa_service, monkeypatch):
     service, factory = mpesa_service
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "production")
     saved = _save(
         service,
         "tenant-a",
@@ -91,6 +93,206 @@ def test_mpesa_secrets_are_encrypted_at_rest_and_round_trip(mpesa_service):
         assert credentials["consumer_key"] == "consumer-key-secret"
         assert credentials["consumer_secret"] == "consumer-secret-secret"
         assert credentials["passkey"] == "passkey-secret"
+
+
+def test_local_sandbox_credentials_use_matching_environment_and_tunnel_callbacks(
+    mpesa_service,
+    monkeypatch,
+):
+    service, _ = mpesa_service
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "development")
+    monkeypatch.setenv("DARAJA_BASE_URL", "https://sandbox.safaricom.co.ke")
+    monkeypatch.setenv("DARAJA_CONSUMER_KEY", "local-sandbox-key")
+    monkeypatch.setenv("DARAJA_CONSUMER_SECRET", "local-sandbox-secret")
+    monkeypatch.setenv("MPESA_CREDENTIALS_ENCRYPTION_KEY", "21" * 32)
+    monkeypatch.setenv("MPESA_CREDENTIALS_ENCRYPTION_KEY_VERSION", "1")
+
+    saved = _save(
+        service,
+        "tenant-a",
+        "test-admin",
+        {
+            "account_type": "PAYBILL",
+            "shortcode": "600001",
+            "business_identifier_name": "Sandbox Merchants",
+            "environment": "sandbox",
+            "callback_url": "https://local-test.ngrok-free.app",
+        },
+        draft=True,
+    )
+    requests = []
+
+    def fake_request(request, _timeout):
+        requests.append(request)
+        if "oauth/v1/generate" in request.full_url:
+            return b'{"access_token":"sandbox-access-token"}'
+        return b'{"ResponseCode":"0","ResponseDescription":"Success"}'
+
+    service.request_url = fake_request
+    result = service.test_connection(
+        "tenant-a",
+        "test-admin",
+        environment="sandbox",
+        account_type="PAYBILL",
+        organization_id="org-a",
+    )
+
+    assert saved["environmentCredentialsAvailable"] is True
+    assert saved["credentialsConfigured"]["consumerKey"] is False
+    assert saved["callbackUrls"]["c2bConfirmation"] == (
+        "https://local-test.ngrok-free.app/webhook/mpesa/sandbox/confirmation"
+    )
+    assert result["callbackUrls"]["c2bValidation"] == (
+        "https://local-test.ngrok-free.app/webhook/mpesa/sandbox/validation"
+    )
+    assert all("sandbox.safaricom.co.ke" in request.full_url for request in requests)
+    registration = next(request for request in requests if "registerurl" in request.full_url)
+    registration_payload = json.loads(registration.data)
+    assert registration_payload["ConfirmationURL"] == result["callbackUrls"]["c2bConfirmation"]
+    assert registration_payload["ValidationURL"] == result["callbackUrls"]["c2bValidation"]
+    assert "local-sandbox-key" not in str(result)
+    assert "local-sandbox-secret" not in str(result)
+    assert "sandbox-access-token" not in str(result)
+
+
+def test_local_sandbox_requires_a_tunnel_instead_of_using_production_callbacks(
+    mpesa_service,
+    monkeypatch,
+):
+    service, _ = mpesa_service
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "development")
+    monkeypatch.setenv("DARAJA_BASE_URL", "https://sandbox.safaricom.co.ke")
+    monkeypatch.setenv("DARAJA_CONSUMER_KEY", "local-sandbox-key")
+    monkeypatch.setenv("DARAJA_CONSUMER_SECRET", "local-sandbox-secret")
+    monkeypatch.setenv(
+        "PESAGUARD_PUBLIC_API_BASE_URL", "https://api.pesaguard.co.ke"
+    )
+    saved = _save(
+        service,
+        "tenant-a",
+        "test-admin",
+        {
+            "account_type": "PAYBILL",
+            "shortcode": "600001",
+            "business_identifier_name": "Sandbox Merchants",
+            "environment": "sandbox",
+        },
+        draft=True,
+    )
+    service.request_url = lambda *_: pytest.fail(
+        "Sandbox requests must not register callbacks on the production API"
+    )
+
+    assert saved["callbackUrls"] == {}
+    with pytest.raises(MpesaConfigurationError) as error:
+        service.test_connection(
+            "tenant-a",
+            "test-admin",
+            environment="sandbox",
+            account_type="PAYBILL",
+            organization_id="org-a",
+        )
+    assert error.value.code == "callback_url_not_configured"
+    assert "local tunnel" in str(error.value)
+
+
+def test_local_environment_credentials_do_not_mix_live_endpoint_with_sandbox(
+    mpesa_service,
+    monkeypatch,
+):
+    service, _ = mpesa_service
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "development")
+    monkeypatch.setenv("DARAJA_BASE_URL", "https://api.safaricom.co.ke")
+    monkeypatch.setenv("DARAJA_CONSUMER_KEY", "live-key")
+    monkeypatch.setenv("DARAJA_CONSUMER_SECRET", "live-secret")
+    assert service._local_sandbox_credentials() is None
+
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "production")
+    monkeypatch.setenv("DARAJA_SANDBOX_CONSUMER_KEY", "sandbox-key")
+    monkeypatch.setenv("DARAJA_SANDBOX_CONSUMER_SECRET", "sandbox-secret")
+    assert service._local_sandbox_credentials() is None
+
+
+def test_sandbox_authentication_failure_has_safe_actionable_error(mpesa_service):
+    service, _ = mpesa_service
+    _save(
+        service,
+        "tenant-a",
+        "test-admin",
+        {
+            "account_type": "PAYBILL",
+            "shortcode": "600001",
+            "business_identifier_name": "Test Merchants",
+            "environment": "sandbox",
+            "consumer_key": "do-not-log-consumer-key",
+            "consumer_secret": "do-not-log-consumer-secret",
+        },
+    )
+
+    def rejected_authentication(request, _timeout):
+        assert "sandbox.safaricom.co.ke" in request.full_url
+        raise HTTPError(request.full_url, 401, "provider response must not escape", {}, None)
+
+    service.request_url = rejected_authentication
+    with pytest.raises(MpesaConfigurationError) as error:
+        service.test_connection(
+            "tenant-a",
+            "test-admin",
+            environment="sandbox",
+            account_type="PAYBILL",
+            organization_id="org-a",
+        )
+
+    assert error.value.code == "daraja_credentials_rejected"
+    assert "Sandbox" in str(error.value)
+    assert "do-not-log-consumer-key" not in str(error.value)
+    assert "do-not-log-consumer-secret" not in str(error.value)
+    assert "provider response must not escape" not in str(error.value)
+
+
+def test_callback_registration_failure_guides_to_public_tunnel_without_provider_details(mpesa_service):
+    service, _ = mpesa_service
+    _save(
+        service,
+        "tenant-a",
+        "test-admin",
+        {
+            "account_type": "PAYBILL",
+            "shortcode": "600001",
+            "business_identifier_name": "Test Merchants",
+            "environment": "sandbox",
+            "consumer_key": "consumer-key",
+            "consumer_secret": "consumer-secret",
+        },
+    )
+
+    def rejected_registration(request, _timeout):
+        if "oauth/v1/generate" in request.full_url:
+            return b'{"access_token":"do-not-return-token"}'
+        raise HTTPError(request.full_url, 400, "provider callback details", {}, None)
+
+    service.request_url = rejected_registration
+    with pytest.raises(MpesaConfigurationError) as error:
+        service.test_connection(
+            "tenant-a",
+            "test-admin",
+            environment="sandbox",
+            account_type="PAYBILL",
+            organization_id="org-a",
+        )
+
+    assert error.value.code == "c2b_callback_registration_failed"
+    assert "public HTTPS tunnel" in str(error.value)
+    assert "provider callback details" not in str(error.value)
+    assert "do-not-return-token" not in str(error.value)
+
+
+def test_callback_base_rejects_local_http_and_private_addresses(mpesa_service):
+    service, _ = mpesa_service
+    for callback_base in ("http://localhost:5000", "https://127.0.0.1:5000"):
+        with pytest.raises(MpesaConfigurationError) as error:
+            service._callback_urls("sandbox", callback_base)
+        assert error.value.code == "callback_url_not_configured"
 
 
 def test_mpesa_configuration_is_tenant_isolated(mpesa_service):
@@ -243,6 +445,56 @@ def test_mpesa_service_detection_is_tenant_scoped_and_operation_callbacks_are_co
     assert len(restored_services["STK_PUSH"]["callbacks"]) == 1
 
 
+def test_failed_verification_is_persisted_for_configuration_status(mpesa_service):
+    configuration, factory = mpesa_service
+    saved = _save(
+        configuration,
+        "tenant-a",
+        "test-admin",
+        {
+            "account_type": "PAYBILL",
+            "shortcode": "600001",
+            "business_identifier_name": "Test Merchants",
+            "environment": "sandbox",
+            "consumer_key": "test-key",
+            "consumer_secret": "test-secret",
+        },
+        draft=True,
+    )
+    integrations = MpesaIntegrationService(factory, configuration)
+    integration = integrations.sync_provider(
+        "tenant-a",
+        saved["id"],
+        actor_id="test-admin",
+        organization_id="org-a",
+        submitted_profile={"use_cases": ["receive_payments"]},
+    )
+    verification_id = integrations.start_verification(
+        "tenant-a",
+        integration["id"],
+        "test-admin",
+        organization_id="org-a",
+    )
+
+    integrations.fail_queued_verification(
+        "tenant-a",
+        verification_id,
+        "daraja_credentials_rejected",
+        organization_id="org-a",
+    )
+
+    failed = configuration.get(
+        "tenant-a", "PAYBILL", "sandbox", organization_id="org-a"
+    )
+    refreshed = integrations.get(
+        "tenant-a", integration["id"], organization_id="org-a"
+    )
+    c2b = next(item for item in refreshed["services"] if item["code"] == "C2B")
+    assert failed["status"] == "verification_failed"
+    assert c2b["verificationStatus"] == "FAILED"
+    assert c2b["enabled"] is False
+
+
 @pytest.mark.parametrize(
     ("use_case", "service_code"),
     [
@@ -339,6 +591,11 @@ def test_mpesa_connection_test_uses_saved_environment_and_registers_callbacks(
             "consumer_key": "key-a",
             "consumer_secret": "secret-a",
             "passkey": "pass-a",
+            **(
+                {"callback_url": "https://api.pesaguard.co.ke"}
+                if environment == "sandbox"
+                else {}
+            ),
             "register_callbacks": True,
         },
     )

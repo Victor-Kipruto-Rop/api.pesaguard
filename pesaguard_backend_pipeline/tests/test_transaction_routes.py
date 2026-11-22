@@ -269,6 +269,56 @@ def test_dashboard_overview_returns_persisted_metrics_for_current_tenant_only(da
     assert payload["discrepancies"]["open"] == 1
     assert payload["discrepancies"]["by_severity"] == {"warning": 1}
 
+def test_organization_principal_only_sees_its_mpesa_account_transactions(dashboard_api, monkeypatch):
+    from types import SimpleNamespace
+
+    client = dashboard_api.app.test_client()
+    assert _create(client, "tenant-org", "org-tx-a", "org-key-a").status_code == 200
+    assert _create(client, "tenant-org", "other-tx-a", "other-key-a").status_code == 200
+
+    with dashboard_api.transaction_event_store.Session() as session:
+        rows = session.query(dashboard_api.Transaction).filter_by(tenant_id="tenant-org").all()
+        for row in rows:
+            row.provider_account_id = "600001" if row.trans_id == "org-tx-a" else "600002"
+        from models import MpesaIntegration, Organization
+        session.add(Organization(
+            id="org-a",
+            tenant_id="tenant-org",
+            name="Org A",
+            slug="org-a",
+            owner_user_id="user-a",
+        ))
+        session.flush()
+        session.add(MpesaIntegration(
+            id="integration-a",
+            tenant_id="tenant-org",
+            organization_id="org-a",
+            provider_id="provider-a",
+            account_type="PAYBILL",
+            environment="sandbox",
+            shortcode="600001",
+        ))
+        session.commit()
+
+    import transaction_routes
+    monkeypatch.setattr(
+        transaction_routes,
+        "get_current_user",
+        lambda: SimpleNamespace(
+            tenant_id="tenant-org",
+            organization_id="org-a",
+            user_id="user-a",
+        ),
+    )
+    response = client.get(
+        "/api/v1/transactions/search",
+        headers={"X-Tenant-ID": "tenant-org"},
+    )
+    assert response.status_code == 200
+    items = response.get_json()["items"]
+    assert [item["trans_id"] for item in items] == ["org-tx-a"]
+
+
 def test_transaction_search_supports_server_side_lifecycle_filters(dashboard_api):
     client = dashboard_api.app.test_client()
     assert _create(client, "tenant-status", "status-tx-failed", "status-key-failed").status_code == 200
