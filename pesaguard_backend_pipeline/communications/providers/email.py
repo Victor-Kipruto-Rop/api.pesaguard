@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -11,10 +12,87 @@ from ..core.interfaces import (
     NotificationRequest,
     ProviderMessage,
 )
+from ..core.exceptions import PermanentCommunicationError, TransientCommunicationError
 from .factory import configured_email_provider_name
 from .resend import ResendEmailProvider
 from .router import ProviderRouter
 from .smtp import SMTPEmailProvider
+
+_EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+class CentralizedTransactionalEmailProvider:
+    """Outbox adapter for the shared Resend-primary, SMTP-fallback mailer."""
+
+    name = "centralized_email"
+    supported_channels = frozenset({CommunicationChannel.EMAIL})
+
+    def __init__(self, send_email=None):
+        self._send_email = send_email
+
+    def validate_recipient(self, channel: CommunicationChannel, recipient: str) -> str:
+        normalized = str(recipient or "").strip().lower()
+        if (
+            channel is not CommunicationChannel.EMAIL
+            or len(normalized) > 254
+            or not _EMAIL_PATTERN.fullmatch(normalized)
+        ):
+            raise PermanentCommunicationError(
+                "recipient is not a valid email address",
+                code="INVALID_RECIPIENT",
+            )
+        return normalized
+
+    def send(self, request: NotificationRequest) -> ProviderMessage:
+        if request.channel is not CommunicationChannel.EMAIL:
+            raise PermanentCommunicationError(
+                "centralized email provider only supports email",
+                code="UNSUPPORTED_CHANNEL",
+            )
+        if not request.idempotency_key:
+            raise PermanentCommunicationError(
+                "email idempotency key is required",
+                code="INVALID_IDEMPOTENCY_KEY",
+            )
+        variables = dict(request.variables or {})
+        subject = variables.get("subject")
+        markup = variables.get("html")
+        text = variables.get("text") or request.message
+        purpose = variables.get("purpose", "transactional")
+        if not all(isinstance(value, str) and value.strip() for value in (subject, markup, text, purpose)):
+            raise PermanentCommunicationError(
+                "transactional email content is incomplete",
+                code="VALIDATION_ERROR",
+            )
+
+        from ..mailer import send_transactional_email
+
+        send_email = self._send_email or send_transactional_email
+        result = send_email(
+            to=self.validate_recipient(request.channel, request.recipient),
+            subject=subject,
+            text=text,
+            markup=markup,
+            template_type=purpose,
+            idempotency_key=request.idempotency_key,
+        )
+        if result.ok and result.message_id and result.provider in {"resend", "smtp"}:
+            return ProviderMessage(
+                provider=result.provider,
+                provider_message_id=result.message_id,
+                status="accepted",
+                raw_response={"fallback_used": bool(result.fallback_used)},
+            )
+        error_code = result.error_code or "EMAIL_DELIVERY_FAILED"
+        if result.retryable:
+            raise TransientCommunicationError(
+                "transactional email delivery failed",
+                code=error_code,
+            )
+        raise PermanentCommunicationError(
+            "transactional email delivery was rejected",
+            code=error_code,
+        )
 
 
 class EmailProviderRegistry:

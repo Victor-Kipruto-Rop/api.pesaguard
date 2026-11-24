@@ -923,15 +923,55 @@ class UserIdentity(Base):
 
 
 class OnboardingEvidenceDocument(Base):
-    """Encrypted, user-scoped evidence uploaded during organization onboarding."""
+    """Encrypted, versioned organization evidence and its verification state."""
 
     __tablename__ = "onboarding_evidence_documents"
     __table_args__ = (
-        UniqueConstraint(
-            "tenant_id", "user_id", "document_type",
-            name="uq_onboarding_evidence_user_document_type",
+        ForeignKeyConstraint(
+            ["assisted_case_id"],
+            ["assisted_onboarding_cases.id"],
+            name="fk_onboarding_evidence_assisted_case",
         ),
         Index("ix_onboarding_evidence_user_uploaded", "tenant_id", "user_id", "uploaded_at"),
+        Index(
+            "uq_onboarding_evidence_user_document_version",
+            "tenant_id",
+            "user_id",
+            "document_type",
+            "version",
+            unique=True,
+            postgresql_where=text("assisted_case_id IS NULL"),
+            sqlite_where=text("assisted_case_id IS NULL"),
+        ),
+        Index(
+            "uq_onboarding_evidence_case_document_version",
+            "tenant_id",
+            "assisted_case_id",
+            "document_type",
+            "version",
+            unique=True,
+            postgresql_where=text("assisted_case_id IS NOT NULL"),
+            sqlite_where=text("assisted_case_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_onboarding_evidence_current",
+            "tenant_id",
+            "user_id",
+            "document_type",
+            unique=True,
+            postgresql_where=text("assisted_case_id IS NULL AND is_current = true"),
+            sqlite_where=text("assisted_case_id IS NULL AND is_current = 1"),
+        ),
+        Index(
+            "uq_onboarding_evidence_case_current",
+            "tenant_id",
+            "assisted_case_id",
+            "document_type",
+            unique=True,
+            postgresql_where=text("assisted_case_id IS NOT NULL AND is_current = true"),
+            sqlite_where=text("assisted_case_id IS NOT NULL AND is_current = 1"),
+        ),
+        Index("ix_onboarding_evidence_case_uploaded", "tenant_id", "assisted_case_id", "uploaded_at"),
         CheckConstraint(
             "document_type IN ('certificate_of_incorporation', 'memorandum_articles', "
             "'beneficial_ownership_disclosure', 'kra_pin_certificate', "
@@ -941,13 +981,28 @@ class OnboardingEvidenceDocument(Base):
         ),
         CheckConstraint("size_bytes > 0 AND size_bytes <= 10485760", name="ck_onboarding_evidence_size"),
         CheckConstraint("storage_status IN ('stored', 'failed')", name="ck_onboarding_evidence_storage_status"),
+        CheckConstraint(
+            "verification_status IN ('UPLOADED', 'UNDER_REVIEW', 'VERIFIED', "
+            "'REJECTED', 'REUPLOAD_REQUIRED', 'EXPIRED')",
+            name="ck_onboarding_evidence_verification_status",
+        ),
+        CheckConstraint("version > 0", name="ck_onboarding_evidence_version"),
     )
 
     id = Column(String(64), primary_key=True)
     tenant_id = Column(String(128), nullable=False)
     organization_id = Column(String(128), nullable=True)
+    assisted_case_id = Column(String(64), nullable=True)
     user_id = Column(String(128), nullable=False)
     document_type = Column(String(64), nullable=False)
+    version = Column(Integer, nullable=False, default=1, server_default="1")
+    is_current = Column(Boolean, nullable=False, default=True, server_default=text("true"))
+    verification_status = Column(String(24), nullable=False, default="UPLOADED", server_default="UPLOADED")
+    reviewed_by_user_id = Column(String(128), nullable=True)
+    reviewed_at = Column(DateTime(timezone=True), nullable=True)
+    review_idempotency_key = Column(String(64), nullable=True)
+    rejection_reason = Column(String(1000), nullable=True)
+    expires_at = Column(DateTime(timezone=True), nullable=True)
     file_name = Column(String(255), nullable=False)
     content_type = Column(String(80), nullable=False)
     size_bytes = Column(Integer, nullable=False)
@@ -956,6 +1011,207 @@ class OnboardingEvidenceDocument(Base):
     object_key = Column(String(1024), nullable=True)
     storage_status = Column(String(16), nullable=False, default="stored", server_default="stored")
     uploaded_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+
+
+class OnboardingSubmission(Base):
+    """One idempotent application and activation-workflow link per organization."""
+
+    __tablename__ = "onboarding_submissions"
+    __table_args__ = (
+        UniqueConstraint("application_reference", name="uq_onboarding_submission_reference"),
+        UniqueConstraint(
+            "id", "tenant_id", "organization_id",
+            name="uq_onboarding_submission_scope",
+        ),
+        ForeignKeyConstraint(
+            ["organization_id", "tenant_id"],
+            ["organizations.id", "organizations.tenant_id"],
+            name="fk_onboarding_submission_organization_scope",
+        ),
+        Index(
+            "ix_onboarding_submission_tenant_status",
+            "tenant_id",
+            "status",
+            "created_at",
+        ),
+        CheckConstraint(
+            "status IN ('queued', 'submitted', 'queue_failed', 'needs_information', 'approved', 'rejected')",
+            name="ck_onboarding_submission_status",
+        ),
+        CheckConstraint(
+            "length(trim(application_reference)) > 0",
+            name="ck_onboarding_submission_reference_nonempty",
+        ),
+        CheckConstraint(
+            "onboarding_method IN ('SELF_SERVICE', 'ASSISTED')",
+            name="ck_onboarding_submission_method",
+        ),
+        CheckConstraint(
+            "provisioning_status IN ('NOT_STARTED', 'PROVISIONING', 'PROVISIONING_FAILED', 'ACTIVE')",
+            name="ck_onboarding_submission_provisioning_status",
+        ),
+        CheckConstraint(
+            "application_status IN ('DRAFT', 'INVITED', 'IN_PROGRESS', 'SUBMITTED', "
+            "'UNDER_REVIEW', 'ACTION_REQUIRED', 'APPROVED', 'PROVISIONING', 'ACTIVE', "
+            "'REJECTED', 'PROVISIONING_FAILED', 'EXPIRED', 'WITHDRAWN')",
+            name="ck_onboarding_submission_application_status",
+        ),
+        CheckConstraint(
+            "organization_verification_status IN ('NOT_STARTED', 'IN_PROGRESS', 'SUBMITTED', "
+            "'UNDER_REVIEW', 'ACTION_REQUIRED', 'VERIFIED', 'REJECTED', 'NOT_REQUIRED')",
+            name="ck_onboarding_submission_verification_status",
+        ),
+        CheckConstraint(
+            "integration_status IN ('NOT_CONFIGURED', 'CONFIGURED', 'SKIPPED', 'FAILED')",
+            name="ck_onboarding_submission_integration_status",
+        ),
+    )
+
+    id = Column(String(64), primary_key=True)
+    tenant_id = Column(String(128), nullable=False)
+    organization_id = Column(String(128), nullable=False)
+    requested_by_user_id = Column(String(128), nullable=False)
+    application_reference = Column(String(40), nullable=False)
+    onboarding_method = Column(
+        String(32),
+        nullable=False,
+        default="SELF_SERVICE",
+        server_default="SELF_SERVICE",
+    )
+    application_status = Column(
+        String(32),
+        nullable=False,
+        default="DRAFT",
+        server_default="DRAFT",
+    )
+    current_step = Column(String(32), nullable=False, default="welcome", server_default="welcome")
+    organization_verification_status = Column(
+        String(32),
+        nullable=False,
+        default="NOT_STARTED",
+        server_default="NOT_STARTED",
+    )
+    provisioning_status = Column(
+        String(32),
+        nullable=False,
+        default="NOT_STARTED",
+        server_default="NOT_STARTED",
+    )
+    integration_status = Column(
+        String(32),
+        nullable=False,
+        default="NOT_CONFIGURED",
+        server_default="NOT_CONFIGURED",
+    )
+    assigned_reviewer_id = Column(String(128), nullable=True)
+    review_status = Column(String(32), nullable=False, default="pending", server_default="pending")
+    customer_status_explanation = Column(Text, nullable=True)
+    referral_id = Column(String(128), nullable=True)
+    invitation_id = Column(String(128), nullable=True)
+    assisted_case_id = Column(String(128), nullable=True)
+    metadata_json = Column("metadata", JSON, nullable=False, default=dict, server_default="{}")
+    activation_workflow_id = Column(String(64), nullable=False)
+    idempotency_key = Column(String(128), nullable=False)
+    queue_job_id = Column(String(80), nullable=True)
+    status = Column(String(24), nullable=False, default="queued", server_default="queued")
+    submitted_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
+
+
+class OnboardingSubmissionRevision(Base):
+    """Encrypted, immutable snapshot of each application submission attempt."""
+
+    __tablename__ = "onboarding_submission_revisions"
+    __table_args__ = (
+        UniqueConstraint(
+            "tenant_id", "submission_id", "revision_number",
+            name="uq_onboarding_submission_revision_number",
+        ),
+        UniqueConstraint(
+            "tenant_id", "submission_id", "idempotency_key",
+            name="uq_onboarding_submission_revision_idempotency",
+        ),
+        ForeignKeyConstraint(
+            ["submission_id", "tenant_id", "organization_id"],
+            [
+                "onboarding_submissions.id",
+                "onboarding_submissions.tenant_id",
+                "onboarding_submissions.organization_id",
+            ],
+            name="fk_onboarding_revision_submission_scope",
+            ondelete="CASCADE",
+        ),
+        Index(
+            "ix_onboarding_submission_revisions_org_created",
+            "tenant_id",
+            "organization_id",
+            "created_at",
+        ),
+        CheckConstraint(
+            "status IN ('QUEUING', 'SUBMITTED', 'QUEUE_FAILED')",
+            name="ck_onboarding_submission_revision_status",
+        ),
+        CheckConstraint(
+            "revision_number > 0 AND length(trim(idempotency_key)) > 0",
+            name="ck_onboarding_submission_revision_identity",
+        ),
+    )
+
+    id = Column(String(64), primary_key=True)
+    tenant_id = Column(String(128), nullable=False)
+    organization_id = Column(String(128), nullable=False)
+    submission_id = Column(String(64), nullable=False)
+    revision_number = Column(Integer, nullable=False)
+    submitted_by_user_id = Column(String(128), nullable=False)
+    idempotency_key = Column(String(64), nullable=False)
+    status = Column(String(24), nullable=False, default="QUEUING", server_default="QUEUING")
+    encrypted_snapshot = Column(Text, nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    queued_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class OnboardingAgreementAcceptance(Base):
+    """Versioned, immutable acceptance evidence for a submitted application."""
+
+    __tablename__ = "onboarding_agreement_acceptances"
+    __table_args__ = (
+        UniqueConstraint(
+            "submission_id", "agreement_id", "version",
+            name="uq_onboarding_agreement_acceptance",
+        ),
+        ForeignKeyConstraint(
+            ["submission_id", "tenant_id", "organization_id"],
+            [
+                "onboarding_submissions.id",
+                "onboarding_submissions.tenant_id",
+                "onboarding_submissions.organization_id",
+            ],
+            name="fk_onboarding_agreement_submission_scope",
+            ondelete="CASCADE",
+        ),
+        Index(
+            "ix_onboarding_agreement_org_accepted",
+            "tenant_id",
+            "organization_id",
+            "accepted_at",
+        ),
+        CheckConstraint(
+            "length(trim(agreement_id)) > 0 AND length(trim(version)) > 0",
+            name="ck_onboarding_agreement_identity_nonempty",
+        ),
+    )
+
+    id = Column(String(64), primary_key=True)
+    tenant_id = Column(String(128), nullable=False)
+    organization_id = Column(String(128), nullable=False)
+    submission_id = Column(String(64), nullable=False)
+    agreement_id = Column(String(64), nullable=False)
+    title = Column(String(160), nullable=False)
+    version = Column(String(80), nullable=False)
+    document_url = Column(String(2048), nullable=False)
+    accepted_by_user_id = Column(String(128), nullable=False)
+    accepted_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
 
 
 class OrganizationInvitation(Base):
@@ -981,6 +1237,16 @@ class OrganizationInvitation(Base):
         CheckConstraint("role IN ('admin', 'finance', 'read-only')", name="ck_org_invitations_role"),
         CheckConstraint("status IN ('pending', 'accepted', 'revoked', 'expired')", name="ck_org_invitations_status"),
         CheckConstraint("provider_status IN ('unknown', 'accepted', 'failed')", name="ck_org_invitations_provider_status"),
+        CheckConstraint(
+            "invitation_type IN ('team', 'onboarding_admin')",
+            name="ck_org_invitations_type",
+        ),
+        CheckConstraint(
+            "purpose IN ('ASSISTED_ONBOARDING_ADMIN', "
+            "'ASSISTED_ONBOARDING_ADMIN', 'TEAM_MEMBER')",
+            name="ck_org_invitations_purpose",
+        ),
+        CheckConstraint("resend_count >= 0", name="ck_org_invitations_resend_count"),
     )
 
     id = Column(String(64), primary_key=True)
@@ -988,6 +1254,12 @@ class OrganizationInvitation(Base):
     organization_id = Column(String(128), nullable=False)
     email = Column(String(254), nullable=False)
     role = Column(String(32), nullable=False)
+    invitation_type = Column(String(32), nullable=False, default="team", server_default="team")
+    assisted_case_id = Column(String(64), nullable=True)
+    purpose = Column(String(64), nullable=False, default="ASSISTED_ONBOARDING_ADMIN", server_default="ASSISTED_ONBOARDING_ADMIN")
+    intended_administrator_name = Column(String(160), nullable=True)
+    last_sent_at = Column(DateTime(timezone=True), nullable=True)
+    resend_count = Column(Integer, nullable=False, default=0, server_default="0")
     token_digest = Column(String(64), nullable=False)
     status = Column(String(16), nullable=False, default="pending", server_default="pending")
     provider_status = Column(String(16), nullable=False, default="unknown", server_default="unknown")
@@ -996,6 +1268,7 @@ class OrganizationInvitation(Base):
     created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
     expires_at = Column(DateTime(timezone=True), nullable=False)
     accepted_at = Column(DateTime(timezone=True), nullable=True)
+    revoked_at = Column(DateTime(timezone=True), nullable=True)
 
 
 class PasswordCredential(Base):
@@ -1300,7 +1573,19 @@ class Organization(Base):
         UniqueConstraint("id", "tenant_id", name="uq_organizations_id_tenant"),
         Index("ix_organizations_tenant_slug", "tenant_id", "slug", unique=True),
         Index("ix_organizations_tenant_id", "tenant_id"),
+        Index(
+            "uq_organizations_tenant_registration_digest",
+            "tenant_id",
+            "registration_number_digest",
+            unique=True,
+            postgresql_where=text("registration_number_digest IS NOT NULL"),
+            sqlite_where=text("registration_number_digest IS NOT NULL"),
+        ),
         CheckConstraint("tenant_id IS NOT NULL AND tenant_id <> ''", name="ck_organizations_tenant_id_nonempty"),
+        CheckConstraint(
+            "onboarding_method IN ('SELF_SERVICE', 'ASSISTED')",
+            name="ck_organizations_onboarding_method",
+        ),
     )
 
     id = Column(String, primary_key=True)
@@ -1308,6 +1593,8 @@ class Organization(Base):
     name = Column(String, nullable=False)
     slug = Column(String, nullable=False)
     owner_user_id = Column(String, nullable=True)
+    onboarding_method = Column(String(32), nullable=False, default="SELF_SERVICE", server_default="SELF_SERVICE")
+    registration_number_digest = Column(String(64), nullable=True)
     status = Column(String, nullable=False, default="active")
     settings = Column(JSON, nullable=False, default=dict)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
@@ -1394,6 +1681,671 @@ class OrganizationApproval(Base):
     approval_metadata = Column(JSON, nullable=True, default=dict)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
     reviewed_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class OnboardingTimelineEvent(Base):
+    """Append-only, tenant-scoped event history for onboarding applications."""
+
+    __tablename__ = "onboarding_timeline_events"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "idempotency_key", name="uq_onboarding_timeline_idempotency"),
+        Index(
+            "ix_onboarding_timeline_org_created",
+            "tenant_id",
+            "organization_id",
+            "created_at",
+        ),
+        CheckConstraint(
+            "visibility IN ('customer', 'internal', 'partner')",
+            name="ck_onboarding_timeline_visibility",
+        ),
+        CheckConstraint(
+            "length(trim(event_type)) > 0 AND length(trim(idempotency_key)) > 0",
+            name="ck_onboarding_timeline_identity",
+        ),
+    )
+
+    id = Column(String(64), primary_key=True)
+    tenant_id = Column(String(128), nullable=False)
+    organization_id = Column(String(128), nullable=False)
+    submission_id = Column(String(64), nullable=True)
+    event_type = Column(String(80), nullable=False)
+    from_status = Column(String(32), nullable=True)
+    to_status = Column(String(32), nullable=True)
+    actor_user_id = Column(String(128), nullable=True)
+    visibility = Column(String(16), nullable=False, default="customer", server_default="customer")
+    details = Column(JSON, nullable=False, default=dict, server_default="{}")
+    idempotency_key = Column(String(128), nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+
+
+class AssistedOnboardingRequest(Base):
+    """Public assisted-onboarding request with encrypted customer-provided details."""
+
+    __tablename__ = "assisted_onboarding_requests"
+    __table_args__ = (
+        UniqueConstraint("reference_number", name="uq_assisted_request_reference"),
+        UniqueConstraint("idempotency_key", name="uq_assisted_request_idempotency"),
+        Index("ix_assisted_request_status_created", "status", "created_at"),
+        CheckConstraint(
+            "status IN ('RECEIVED', 'CONTACT_PENDING', 'CONTACTED', 'IN_PROGRESS', "
+            "'CONVERTED_TO_CASE', 'CLOSED', 'DUPLICATE', 'SPAM')",
+            name="ck_assisted_request_status",
+        ),
+        CheckConstraint("length(trim(full_name)) > 0", name="ck_assisted_request_name"),
+        CheckConstraint("length(trim(work_email)) > 0", name="ck_assisted_request_email"),
+        CheckConstraint("consent_at IS NOT NULL", name="ck_assisted_request_consent"),
+    )
+
+    id = Column(String(64), primary_key=True)
+    reference_number = Column(String(40), nullable=False)
+    idempotency_key = Column(String(36), nullable=False)
+    payload_fingerprint = Column(String(64), nullable=False)
+    idempotency_client_fingerprint = Column(String(64), nullable=False)
+    full_name = Column(String(150), nullable=False)
+    work_email = Column(String(254), nullable=False)
+    organization_name = Column(String(200), nullable=False)
+    status = Column(String(32), nullable=False, default="RECEIVED", server_default="RECEIVED")
+    customer_visible_update = Column(String(1000), nullable=True)
+    encrypted_details = Column(Text, nullable=False)
+    tracking_token_hash = Column(String(64), nullable=False)
+    tracking_expires_at = Column(DateTime(timezone=True), nullable=False)
+    consent_at = Column(DateTime(timezone=True), nullable=False)
+    converted_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    updated_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+    )
+
+
+class AssistedOnboardingRequestEvent(Base):
+    """Append-only audit events for public assisted-onboarding requests."""
+
+    __tablename__ = "assisted_onboarding_request_events"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["request_id"],
+            ["assisted_onboarding_requests.id"],
+            ondelete="CASCADE",
+            name="fk_assisted_request_event_request",
+        ),
+        UniqueConstraint("request_id", "idempotency_key", name="uq_assisted_request_event_idempotency"),
+        Index("ix_assisted_request_event_created", "request_id", "created_at"),
+        CheckConstraint(
+            "length(trim(event_type)) > 0 AND length(trim(idempotency_key)) > 0",
+            name="ck_assisted_request_event_identity",
+        ),
+    )
+
+    id = Column(String(64), primary_key=True)
+    request_id = Column(String(64), nullable=False)
+    event_type = Column(String(80), nullable=False)
+    from_status = Column(String(32), nullable=True)
+    to_status = Column(String(32), nullable=True)
+    actor_user_id = Column(String(128), nullable=True)
+    details = Column(JSON, nullable=False, default=dict, server_default="{}")
+    idempotency_key = Column(String(128), nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+
+
+class AssistedOnboardingCase(Base):
+    """Internal case record whose customer information is encrypted at rest."""
+
+    __tablename__ = "assisted_onboarding_cases"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["source_request_id"],
+            ["assisted_onboarding_requests.id"],
+            name="fk_assisted_case_source_request",
+        ),
+        UniqueConstraint("source_request_id", name="uq_assisted_case_source_request"),
+        Index("ix_assisted_onboarding_tenant_status_created", "tenant_id", "status", "created_at"),
+        CheckConstraint(
+            "status IN ('open', 'information_collection', 'document_collection', "
+            "'administrator_pending', 'awaiting_administrator', 'invitation_sent', "
+            "'awaiting_admin_review', 'admin_review_in_progress', 'ready_for_submission', "
+            "'in_progress', 'submitted', 'under_review', 'action_required', 'approved', "
+            "'provisioning', 'active', 'rejected', 'withdrawn', 'closed', 'cancelled')",
+            name="ck_assisted_onboarding_status",
+        ),
+    )
+
+    id = Column(String(64), primary_key=True)
+    tenant_id = Column(String(128), nullable=False)
+    source_request_id = Column(String(64), nullable=True)
+    organization_id = Column(String(128), nullable=True)
+    assigned_to_user_id = Column(String(128), nullable=True)
+    created_by_user_id = Column(String(128), nullable=False)
+    invitation_id = Column(String(64), nullable=True)
+    status = Column(String(32), nullable=False, default="open", server_default="open")
+    encrypted_details = Column(Text, nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+
+
+class AssistedOnboardingContactActivity(Base):
+    """Encrypted, append-only business-contact record for an assisted case."""
+
+    __tablename__ = "assisted_onboarding_contact_activities"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["case_id"],
+            ["assisted_onboarding_cases.id"],
+            ondelete="CASCADE",
+            name="fk_assisted_contact_activity_case",
+        ),
+        Index(
+            "ix_assisted_contact_activity_case_time",
+            "tenant_id",
+            "case_id",
+            "occurred_at",
+        ),
+        CheckConstraint(
+            "activity_type IN ('initial_contact', 'follow_up_call', 'email', 'meeting', "
+            "'video_consultation', 'business_response', 'missed_contact', 'other')",
+            name="ck_assisted_contact_activity_type",
+        ),
+        CheckConstraint(
+            "contact_method IN ('email', 'phone', 'meeting', 'video', 'other')",
+            name="ck_assisted_contact_method",
+        ),
+        CheckConstraint(
+            "outcome IN ('contact_successful', 'no_response', 'callback_requested', "
+            "'interested', 'not_interested', 'needs_information', 'postponed', 'other')",
+            name="ck_assisted_contact_outcome",
+        ),
+    )
+
+    id = Column(String(64), primary_key=True)
+    tenant_id = Column(String(128), nullable=False)
+    case_id = Column(String(64), nullable=False)
+    actor_user_id = Column(String(128), nullable=False)
+    activity_type = Column(String(32), nullable=False)
+    contact_method = Column(String(16), nullable=False)
+    outcome = Column(String(32), nullable=False)
+    encrypted_details = Column(Text, nullable=False)
+    occurred_at = Column(DateTime(timezone=True), nullable=False)
+    follow_up_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+
+
+class AssistedOnboardingFollowUpTask(Base):
+    """Encrypted follow-up task with an explicit operational status."""
+
+    __tablename__ = "assisted_onboarding_follow_up_tasks"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["case_id"],
+            ["assisted_onboarding_cases.id"],
+            ondelete="CASCADE",
+            name="fk_assisted_follow_up_case",
+        ),
+        ForeignKeyConstraint(
+            ["source_activity_id"],
+            ["assisted_onboarding_contact_activities.id"],
+            name="fk_assisted_follow_up_activity",
+        ),
+        Index(
+            "ix_assisted_follow_up_due",
+            "tenant_id",
+            "status",
+            "due_at",
+        ),
+        Index(
+            "ix_assisted_follow_up_case",
+            "tenant_id",
+            "case_id",
+            "status",
+        ),
+        CheckConstraint(
+            "status IN ('open', 'completed', 'cancelled')",
+            name="ck_assisted_follow_up_status",
+        ),
+    )
+
+    id = Column(String(64), primary_key=True)
+    tenant_id = Column(String(128), nullable=False)
+    case_id = Column(String(64), nullable=False)
+    source_activity_id = Column(String(64), nullable=True)
+    created_by_user_id = Column(String(128), nullable=False)
+    encrypted_details = Column(Text, nullable=False)
+    due_at = Column(DateTime(timezone=True), nullable=False)
+    status = Column(String(16), nullable=False, default="open", server_default="open")
+    completed_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+
+
+class AssistedOnboardingSession(Base):
+    """Persisted scheduling record for an assisted onboarding session."""
+
+    __tablename__ = "assisted_onboarding_sessions"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["case_id"],
+            ["assisted_onboarding_cases.id"],
+            ondelete="CASCADE",
+            name="fk_assisted_session_case",
+        ),
+        Index(
+            "ix_assisted_session_representative_start",
+            "tenant_id",
+            "representative_user_id",
+            "status",
+            "starts_at",
+        ),
+        Index(
+            "ix_assisted_session_case_start",
+            "tenant_id",
+            "case_id",
+            "starts_at",
+        ),
+        CheckConstraint(
+            "session_type IN ('in_person', 'video_meeting', 'telephone', 'other')",
+            name="ck_assisted_session_type",
+        ),
+        CheckConstraint(
+            "status IN ('scheduled', 'confirmed', 'rescheduled', 'completed', 'cancelled', 'missed')",
+            name="ck_assisted_session_status",
+        ),
+        CheckConstraint("starts_at < ends_at", name="ck_assisted_session_time_range"),
+    )
+
+    id = Column(String(64), primary_key=True)
+    tenant_id = Column(String(128), nullable=False)
+    case_id = Column(String(64), nullable=False)
+    representative_user_id = Column(String(128), nullable=False)
+    created_by_user_id = Column(String(128), nullable=False)
+    starts_at = Column(DateTime(timezone=True), nullable=False)
+    ends_at = Column(DateTime(timezone=True), nullable=False)
+    time_zone = Column(String(64), nullable=False)
+    session_type = Column(String(24), nullable=False)
+    status = Column(String(16), nullable=False, default="scheduled", server_default="scheduled")
+    encrypted_details = Column(Text, nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+
+
+class OnboardingPartner(Base):
+    """Partner identity and permission state for referral attribution."""
+
+    __tablename__ = "onboarding_partners"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "user_id", name="uq_onboarding_partner_user"),
+        Index("ix_onboarding_partner_tenant_status", "tenant_id", "status"),
+        CheckConstraint(
+            "status IN ('pending', 'active', 'suspended', 'revoked')",
+            name="ck_onboarding_partner_status",
+        ),
+    )
+
+    id = Column(String(64), primary_key=True)
+    tenant_id = Column(String(128), nullable=False)
+    user_id = Column(String(128), nullable=False)
+    display_name = Column(String(160), nullable=False)
+    status = Column(String(16), nullable=False, default="pending", server_default="pending")
+    visibility_permissions = Column(JSON, nullable=False, default=list, server_default="[]")
+    created_by_user_id = Column(String(128), nullable=False)
+    approved_by_user_id = Column(String(128), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+
+
+class PartnerReferral(Base):
+    """Opaque referral link; only a digest of its public code is persisted."""
+
+    __tablename__ = "partner_referrals"
+    __table_args__ = (
+        UniqueConstraint("code_digest", name="uq_partner_referral_code_digest"),
+        Index("ix_partner_referrals_tenant_partner_status", "tenant_id", "partner_id", "status"),
+        CheckConstraint(
+            "status IN ('active', 'revoked', 'expired')",
+            name="ck_partner_referral_status",
+        ),
+    )
+
+    id = Column(String(64), primary_key=True)
+    tenant_id = Column(String(128), nullable=False)
+    partner_id = Column(String(64), nullable=False)
+    code_digest = Column(String(64), nullable=False)
+    status = Column(String(16), nullable=False, default="active", server_default="active")
+    created_by_user_id = Column(String(128), nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    revoked_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class PartnerReferralAttribution(Base):
+    """Immutable attribution of one organization to one referral link."""
+
+    __tablename__ = "partner_referral_attributions"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "organization_id", name="uq_partner_attribution_org"),
+        Index("ix_partner_attribution_partner_created", "tenant_id", "partner_id", "created_at"),
+    )
+
+    id = Column(String(64), primary_key=True)
+    tenant_id = Column(String(128), nullable=False)
+    partner_id = Column(String(64), nullable=False)
+    referral_id = Column(String(64), nullable=False)
+    organization_id = Column(String(128), nullable=False)
+    referred_user_id = Column(String(128), nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+
+
+class OnboardingProvisioningJob(Base):
+    """Retryable provisioning state, separate from application approval state."""
+
+    __tablename__ = "onboarding_provisioning_jobs"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "organization_id", name="uq_onboarding_provisioning_org"),
+        Index("ix_onboarding_provisioning_tenant_status", "tenant_id", "status", "created_at"),
+        CheckConstraint(
+            "status IN ('queued', 'processing', 'completed', 'failed')",
+            name="ck_onboarding_provisioning_status",
+        ),
+        CheckConstraint("attempt_count >= 0", name="ck_onboarding_provisioning_attempts"),
+    )
+
+    id = Column(String(64), primary_key=True)
+    tenant_id = Column(String(128), nullable=False)
+    organization_id = Column(String(128), nullable=False)
+    submission_id = Column(String(64), nullable=False)
+    status = Column(String(16), nullable=False, default="queued", server_default="queued")
+    attempt_count = Column(Integer, nullable=False, default=0, server_default="0")
+    last_error_code = Column(String(64), nullable=True)
+    idempotency_key = Column(String(128), nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    completed_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class OnboardingProvisioningStep(Base):
+    """Append-only provisioning milestone recorded for one retry attempt."""
+
+    __tablename__ = "onboarding_provisioning_steps"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["job_id"],
+            ["onboarding_provisioning_jobs.id"],
+            name="fk_onboarding_provisioning_step_job",
+            ondelete="CASCADE",
+        ),
+        UniqueConstraint(
+            "tenant_id",
+            "job_id",
+            "attempt_number",
+            "step_key",
+            name="uq_onboarding_provisioning_step_attempt",
+        ),
+        Index(
+            "ix_onboarding_provisioning_step_org_created",
+            "tenant_id",
+            "organization_id",
+            "created_at",
+        ),
+        CheckConstraint(
+            "status IN ('completed', 'failed')",
+            name="ck_onboarding_provisioning_step_status",
+        ),
+        CheckConstraint("attempt_number > 0", name="ck_onboarding_provisioning_step_attempt"),
+        CheckConstraint("step_order > 0", name="ck_onboarding_provisioning_step_order"),
+    )
+
+    id = Column(String(64), primary_key=True)
+    tenant_id = Column(String(128), nullable=False)
+    organization_id = Column(String(128), nullable=False)
+    submission_id = Column(String(64), nullable=False)
+    job_id = Column(String(64), nullable=False)
+    attempt_number = Column(Integer, nullable=False)
+    step_order = Column(Integer, nullable=False)
+    step_key = Column(String(64), nullable=False)
+    status = Column(String(16), nullable=False)
+    error_code = Column(String(64), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    completed_at = Column(DateTime(timezone=True), nullable=False)
+
+
+class OnboardingApplicationDecision(Base):
+    """Immutable application decision with separate customer and internal reasons."""
+
+    __tablename__ = "onboarding_application_decisions"
+    __table_args__ = (
+        Index(
+            "ix_onboarding_application_decision_submission",
+            "tenant_id",
+            "submission_id",
+            "decided_at",
+        ),
+        CheckConstraint(
+            "decision IN ('approve', 'reject', 'request_information', "
+            "'request_verification', 'start_review')",
+            name="ck_onboarding_application_decision_type",
+        ),
+        CheckConstraint(
+            "category IN ('not_specified', 'invalid_organization', "
+            "'incomplete_documentation', 'failed_verification', "
+            "'unauthorized_representative', 'duplicate_application', "
+            "'security_compliance', 'eligibility', 'other')",
+            name="ck_onboarding_application_decision_category",
+        ),
+    )
+
+    id = Column(String(64), primary_key=True)
+    tenant_id = Column(String(128), nullable=False)
+    organization_id = Column(String(128), nullable=False)
+    submission_id = Column(String(64), nullable=False)
+    decision = Column(String(32), nullable=False)
+    category = Column(String(32), nullable=False, default="not_specified")
+    customer_reason = Column(Text, nullable=False)
+    internal_reason = Column(Text, nullable=True)
+    reviewer_id = Column(String(128), nullable=False)
+    reapplication_allowed = Column(Boolean, nullable=False, default=False)
+    appeal_allowed = Column(Boolean, nullable=False, default=False)
+    appeal_deadline = Column(DateTime(timezone=True), nullable=True)
+    decided_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+
+
+class OnboardingInformationRequest(Base):
+    """Applicant-visible, section-scoped information request and response."""
+
+    __tablename__ = "onboarding_information_requests"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["submission_id", "tenant_id", "organization_id"],
+            [
+                "onboarding_submissions.id",
+                "onboarding_submissions.tenant_id",
+                "onboarding_submissions.organization_id",
+            ],
+            name="fk_onboarding_information_request_submission_scope",
+            ondelete="CASCADE",
+        ),
+        Index(
+            "ix_onboarding_information_request_submission_status",
+            "tenant_id",
+            "submission_id",
+            "status",
+            "requested_at",
+        ),
+        CheckConstraint(
+            "section IN ('business_information', 'organization_details', 'ownership_contacts', "
+            "'documents', 'mpesa', 'security_access', 'review')",
+            name="ck_onboarding_information_request_section",
+        ),
+        CheckConstraint(
+            "responsible_party IN ('applicant', 'representative', 'business')",
+            name="ck_onboarding_information_request_responsible_party",
+        ),
+        CheckConstraint(
+            "status IN ('open', 'responded', 'resolved', 'cancelled')",
+            name="ck_onboarding_information_request_status",
+        ),
+    )
+
+    id = Column(String(64), primary_key=True)
+    tenant_id = Column(String(128), nullable=False)
+    organization_id = Column(String(128), nullable=False)
+    submission_id = Column(String(64), nullable=False)
+    decision_id = Column(String(64), nullable=False)
+    requested_by_user_id = Column(String(128), nullable=False)
+    section = Column(String(32), nullable=False)
+    responsible_party = Column(String(16), nullable=False, default="applicant")
+    encrypted_request = Column(Text, nullable=False)
+    status = Column(String(16), nullable=False, default="open", server_default="open")
+    due_at = Column(DateTime(timezone=True), nullable=True)
+    requested_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    encrypted_response = Column(Text, nullable=True)
+    responded_at = Column(DateTime(timezone=True), nullable=True)
+    resolved_by_user_id = Column(String(128), nullable=True)
+    resolved_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class OnboardingReapplication(Base):
+    """Links a new independent application to a previous application."""
+
+    __tablename__ = "onboarding_reapplications"
+    __table_args__ = (
+        UniqueConstraint(
+            "tenant_id",
+            "previous_submission_id",
+            "new_submission_id",
+            name="uq_onboarding_reapplication_pair",
+        ),
+        CheckConstraint("length(trim(policy_snapshot)) > 0", name="ck_onboarding_reapplication_policy"),
+    )
+
+    id = Column(String(64), primary_key=True)
+    tenant_id = Column(String(128), nullable=False)
+    organization_id = Column(String(128), nullable=False)
+    previous_submission_id = Column(String(64), nullable=False)
+    new_submission_id = Column(String(64), nullable=False)
+    requested_by_user_id = Column(String(128), nullable=False)
+    policy_snapshot = Column(Text, nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+
+
+class OnboardingAppeal(Base):
+    """Independent appeal record linked to an original application rejection."""
+
+    __tablename__ = "onboarding_appeals"
+    __table_args__ = (
+        UniqueConstraint(
+            "tenant_id",
+            "original_submission_id",
+            name="uq_onboarding_original_appeal",
+        ),
+        Index("ix_onboarding_appeal_tenant_status", "tenant_id", "status", "submitted_at"),
+        CheckConstraint(
+            "status IN ('AVAILABLE', 'SUBMITTED', 'UNDER_REVIEW', 'UPHELD', 'OVERTURNED', 'CLOSED')",
+            name="ck_onboarding_appeal_status",
+        ),
+    )
+
+    id = Column(String(64), primary_key=True)
+    tenant_id = Column(String(128), nullable=False)
+    organization_id = Column(String(128), nullable=False)
+    original_submission_id = Column(String(64), nullable=False)
+    status = Column(String(24), nullable=False, default="SUBMITTED")
+    explanation = Column(Text, nullable=False)
+    evidence = Column(JSON, nullable=False, default=list)
+    submitted_by_user_id = Column(String(128), nullable=False)
+    submitted_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    assigned_reviewer_id = Column(String(128), nullable=True)
+    decision_reason = Column(Text, nullable=True)
+    decided_by_user_id = Column(String(128), nullable=True)
+    decided_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class OnboardingVerificationRequest(Base):
+    """Structured further-verification request linked to one application review."""
+
+    __tablename__ = "onboarding_verification_requests"
+    __table_args__ = (
+        UniqueConstraint(
+            "tenant_id",
+            "submission_id",
+            "decision_id",
+            name="uq_onboarding_verification_request",
+        ),
+        Index(
+            "ix_onboarding_verification_request_tenant_status",
+            "tenant_id",
+            "status",
+            "requested_at",
+        ),
+        CheckConstraint(
+            "status IN ('REQUESTED', 'SUBMITTED', 'UNDER_REVIEW', 'SATISFIED', 'REJECTED')",
+            name="ck_onboarding_verification_request_status",
+        ),
+    )
+
+    id = Column(String(64), primary_key=True)
+    tenant_id = Column(String(128), nullable=False)
+    organization_id = Column(String(128), nullable=False)
+    submission_id = Column(String(64), nullable=False)
+    decision_id = Column(String(64), nullable=False)
+    requester_user_id = Column(String(128), nullable=False)
+    status = Column(String(24), nullable=False, default="REQUESTED")
+    requirements = Column(JSON, nullable=False, default=list)
+    customer_message = Column(Text, nullable=False)
+    requested_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    submitted_at = Column(DateTime(timezone=True), nullable=True)
+    reviewed_at = Column(DateTime(timezone=True), nullable=True)
+    reviewer_user_id = Column(String(128), nullable=True)
+
+
+class TenantLifecycleEvent(Base):
+    """Append-only tenant suspension, deactivation, rejection, and reactivation event."""
+
+    __tablename__ = "tenant_lifecycle_events"
+    __table_args__ = (
+        Index("ix_tenant_lifecycle_event_tenant_created", "tenant_id", "created_at"),
+        CheckConstraint(
+            "event_type IN ('approved', 'activated', 'rejected', 'suspended', 'deactivated', 'terminated', 'reactivated')",
+            name="ck_tenant_lifecycle_event_type",
+        ),
+    )
+
+    id = Column(String(64), primary_key=True)
+    tenant_id = Column(String(128), nullable=False)
+    organization_id = Column(String(128), nullable=True)
+    submission_id = Column(String(64), nullable=True)
+    event_type = Column(String(24), nullable=False)
+    reason = Column(Text, nullable=True)
+    actor_user_id = Column(String(128), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+
+
+class OnboardingInAppNotification(Base):
+    """User-scoped in-app onboarding notification with read tracking."""
+
+    __tablename__ = "onboarding_in_app_notifications"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "idempotency_key", name="uq_onboarding_notification_idempotency"),
+        Index(
+            "ix_onboarding_notification_user_created",
+            "tenant_id",
+            "user_id",
+            "created_at",
+        ),
+        CheckConstraint("length(trim(title)) > 0", name="ck_onboarding_notification_title"),
+    )
+
+    id = Column(String(64), primary_key=True)
+    tenant_id = Column(String(128), nullable=False)
+    user_id = Column(String(128), nullable=False)
+    organization_id = Column(String(128), nullable=True)
+    notification_type = Column(String(64), nullable=False)
+    title = Column(String(160), nullable=False)
+    message = Column(String(1000), nullable=False)
+    href = Column(String(512), nullable=True)
+    idempotency_key = Column(String(128), nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    read_at = Column(DateTime(timezone=True), nullable=True)
 
 
 class TenantConfiguration(Base):
@@ -1579,6 +2531,7 @@ class DeviceIdentity(Base):
     last_ip_address = Column(String(64), nullable=True)
     session_count = Column(Integer, nullable=False, default=0, server_default="0")
     trusted = Column(Boolean, nullable=False, default=False, server_default="false")
+    trusted_expires_at = Column(DateTime(timezone=True), nullable=True)
     revoked_at = Column(DateTime(timezone=True), nullable=True)
     risk_metadata = Column(JSON, nullable=False, default=dict, server_default="{}")
     fcm_token_encrypted = Column(Text, nullable=True)

@@ -260,6 +260,99 @@ def enqueue_mpesa_verification(
         return {"status": "failed", "error": "queue_unavailable"}
 
 
+def enqueue_onboarding_submission(
+    tenant_id: str,
+    organization_id: str,
+    submission_id: str,
+) -> Dict[str, Any]:
+    """Queue an identifier-only application submission task with a stable job ID."""
+    import hashlib
+
+    try:
+        import redis
+        import rq
+    except ImportError:
+        logger.exception("RQ or Redis is unavailable for onboarding submission")
+        return {"status": "failed", "error": "queue_unavailable"}
+
+    identity = hashlib.sha256(
+        f"{tenant_id}\0{organization_id}\0{submission_id}".encode("utf-8"),
+    ).hexdigest()[:32]
+    job_id = f"onboarding-submission-{identity}"
+    try:
+        connection = redis.from_url(
+            REDIS_URL,
+            socket_connect_timeout=5,
+            socket_timeout=5,
+        )
+        queue = rq.Queue(name=RQ_QUEUE_NAME, connection=connection)
+        existing = queue.fetch_job(job_id)
+        if existing is not None:
+            status = existing.get_status(refresh=True)
+            if status in {"queued", "started", "deferred", "scheduled"}:
+                return {"status": "queued", "job_id": job_id, "queue": RQ_QUEUE_NAME}
+            existing.delete()
+
+        enqueue_kwargs: Dict[str, Any] = {
+            "job_id": job_id,
+            "job_timeout": 60,
+        }
+        retry = getattr(rq, "Retry", None)
+        if retry is not None:
+            enqueue_kwargs["retry"] = retry(max=3, interval=[10, 30, 60])
+            callback = getattr(rq, "Callback", None)
+            if callback is not None:
+                enqueue_kwargs["on_failure"] = callback(handle_onboarding_submission_failure)
+        queue.enqueue(
+            "api_core_jobs.process_onboarding_submission",
+            tenant_id,
+            organization_id,
+            submission_id,
+            **enqueue_kwargs,
+        )
+        return {"status": "queued", "job_id": job_id, "queue": RQ_QUEUE_NAME}
+    except Exception:
+        logger.exception(
+            "Failed to queue onboarding submission (tenant_id=%s, organization_id=%s).",
+            tenant_id,
+            organization_id,
+        )
+        return {"status": "failed", "error": "queue_unavailable"}
+
+
+def handle_onboarding_submission_failure(job, connection, error_type, error_value, traceback) -> None:
+    """Expose terminal submission failures for safe user retries."""
+    args = getattr(job, "args", [])
+    if len(args) >= 3 and all(isinstance(value, str) for value in args[:3]):
+        tenant_id, organization_id, submission_id = args[:3]
+        try:
+            from models import OnboardingSubmission, OrganizationApproval
+
+            with TaskSessionLocal() as session:
+                submission = session.query(OnboardingSubmission).filter_by(
+                    id=submission_id,
+                    tenant_id=tenant_id,
+                    organization_id=organization_id,
+                ).with_for_update().first()
+                if submission is not None and submission.status == "queued":
+                    submission.status = "queue_failed"
+                    submission.updated_at = datetime.now(timezone.utc)
+                    workflow = session.query(OrganizationApproval).filter_by(
+                        id=submission.activation_workflow_id,
+                        tenant_id=tenant_id,
+                        organization_id=organization_id,
+                    ).with_for_update().first()
+                    if workflow is not None and workflow.status == "pending":
+                        workflow.status = "cancelled"
+                    session.commit()
+        except Exception:
+            logger.exception(
+                "Could not persist onboarding submission job failure (submission_id=%s).",
+                submission_id,
+            )
+    handle_job_failure(job, connection, error_type, error_value, traceback)
+
+
 def enqueue_batch_import_drain() -> Dict[str, Any]:
     """Queue a bounded import drain for cron/systemd scheduled execution."""
     try:

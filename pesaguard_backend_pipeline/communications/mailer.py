@@ -12,6 +12,7 @@ from enum import Enum
 from threading import Lock
 from typing import TYPE_CHECKING, Literal, TypedDict
 from urllib.parse import parse_qsl, urlencode, urlsplit
+from zoneinfo import ZoneInfo
 
 from .core.enums import CommunicationChannel
 from .core.exceptions import CommunicationError
@@ -48,6 +49,7 @@ class EmailEvent(str, Enum):
     BILLING_EVENT = "BILLING_EVENT"
     SYSTEM_ALERT = "SYSTEM_ALERT"
     ONBOARDING_SAVED_REMINDER = "ONBOARDING_SAVED_REMINDER"
+    ONBOARDING_APPLICATION_SUBMITTED = "ONBOARDING_APPLICATION_SUBMITTED"
     WORKSPACE_ACTIVATED = "WORKSPACE_ACTIVATED"
     ACCESS_UPDATED = "ACCESS_UPDATED"
     MPESA_SOURCE_ALERT = "MPESA_SOURCE_ALERT"
@@ -340,6 +342,7 @@ _EVENT_SENDER_TYPES = {
     EmailEvent.EXCESS_OTP_ATTEMPTS.value: "security",
     EmailEvent.ORG_VERIFICATION_STATUS.value: "onboarding",
     EmailEvent.TEAM_INVITE_SENT.value: "onboarding",
+    EmailEvent.ONBOARDING_APPLICATION_SUBMITTED.value: "onboarding",
     EmailEvent.ONBOARDING_SAVED_REMINDER.value: "onboarding",
     EmailEvent.WORKSPACE_ACTIVATED.value: "welcome",
     EmailEvent.ACCESS_UPDATED.value: "security",
@@ -386,6 +389,13 @@ class MailResult:
     fallback_used: bool = False
 
 
+@dataclass(frozen=True)
+class RenderedEmail:
+    subject: str
+    text: str
+    html: str
+
+
 def mask_recipient(email: str) -> str:
     local, separator, domain = email.partition("@")
     if not separator:
@@ -426,8 +436,15 @@ def _layout(
     *,
     preheader: str = "A secure update for your PesaGuard account.",
     eyebrow: str = "PesaGuard update",
+    footer_links: tuple[tuple[str, str], ...] = (),
 ) -> str:
-    return render_branded_email(title, preheader, body, eyebrow=eyebrow)
+    return render_branded_email(
+        title,
+        preheader,
+        body,
+        eyebrow=eyebrow,
+        footer_links=footer_links,
+    )
 
 
 def _safe_workspace_url(dashboard_url: str) -> str:
@@ -436,23 +453,239 @@ def _safe_workspace_url(dashboard_url: str) -> str:
         return fallback
     try:
         parsed = urlsplit(dashboard_url.strip())
+        port = parsed.port
         if (
-            parsed.scheme != "https"
-            or parsed.hostname != "app.pesaguard.co.ke"
-            or parsed.username is not None
+            parsed.username is not None
             or parsed.password is not None
-            or parsed.port not in (None, 443)
         ):
             return fallback
     except ValueError:
         return fallback
 
+    if parsed.scheme == "https" and parsed.hostname == "app.pesaguard.co.ke" and port in (None, 443):
+        origin = "https://app.pesaguard.co.ke"
+    else:
+        deployment_environment = os.getenv(
+            "PESAGUARD_ENVIRONMENT",
+            os.getenv("PESAGUARD_ENV", "development"),
+        ).strip().lower()
+        is_development = deployment_environment not in {"prod", "production"}
+        if (
+            is_development
+            and parsed.scheme == "http"
+            and parsed.hostname in {"localhost", "127.0.0.1"}
+            and port == 3200
+        ):
+            origin = f"http://{parsed.hostname}:3200"
+        else:
+            return fallback
+
     path = parsed.path.rstrip("/") or "/"
     if path == "/":
         path = "/onboarding"
-    if path not in {"/onboarding", "/workspace", "/dashboard", "/reconciliation"}:
+    if path not in {"/onboarding", "/onboarding/status", "/workspace", "/dashboard", "/reconciliation"}:
         return fallback
-    return f"https://app.pesaguard.co.ke{path}"
+    return f"{origin}{path}"
+
+
+def _safe_policy_url(value: str) -> str:
+    try:
+        parsed = urlsplit(value.strip())
+    except (AttributeError, ValueError):
+        raise ValueError("Application agreement URL is invalid.") from None
+    if (
+        parsed.scheme != "https"
+        or parsed.hostname not in {"pesaguard.co.ke", "www.pesaguard.co.ke"}
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.port not in (None, 443)
+        or parsed.fragment
+        or len(value) > 2048
+    ):
+        raise ValueError("Application agreement URL is invalid.")
+    return value.strip()
+
+
+def render_application_submission_confirmation(
+    *,
+    user_name: str,
+    organization_name: str,
+    application_reference: str,
+    submitted_at: datetime,
+    application_status: str,
+    mpesa_accounts: list[dict[str, object]],
+    tracking_url: str,
+    privacy_url: str,
+    terms_url: str,
+    is_resubmission: bool = False,
+) -> RenderedEmail:
+    user_name = _plain_label(user_name, limit=120) or "there"
+    organization_name = _plain_label(organization_name, limit=200)
+    application_reference = _plain_label(application_reference, limit=40)
+    status_label = {
+        "submitted": "Submitted",
+    }.get(application_status.strip().lower())
+    if not organization_name or not application_reference or status_label is None:
+        raise ValueError("Application confirmation data is incomplete.")
+    if not isinstance(submitted_at, datetime):
+        raise ValueError("Application submission date is invalid.")
+    if submitted_at.tzinfo is None:
+        submitted_at = submitted_at.replace(tzinfo=UTC)
+    submission_date = submitted_at.astimezone(
+        ZoneInfo("Africa/Nairobi"),
+    ).strftime("%d %B %Y")
+
+    tracking_url = _safe_workspace_url(tracking_url)
+    if urlsplit(tracking_url).path != "/onboarding/status":
+        raise ValueError("Application tracking route is invalid.")
+    privacy_url = _safe_policy_url(privacy_url)
+    terms_url = _safe_policy_url(terms_url)
+
+    channel_names = {
+        "paybill": "Paybill",
+        "buy_goods": "Buy Goods Till",
+    }
+    environment_names = {
+        "sandbox": "Sandbox",
+        "production": "Production",
+    }
+    connection_names = {
+        "connected": "Connected",
+        "pending": "Pending verification",
+        "failed": "Not connected",
+        "unknown": "Status not yet confirmed",
+    }
+    mpesa_lines: list[str] = []
+    for account in mpesa_accounts:
+        if not isinstance(account, dict):
+            continue
+        channel = channel_names.get(str(account.get("channel") or "").lower())
+        environment = environment_names.get(str(account.get("environment") or "").lower())
+        connection = connection_names.get(str(account.get("connection_status") or "").lower())
+        if channel and environment and connection:
+            mpesa_lines.append(f"{channel} - {environment}: {connection}")
+
+    is_configured = bool(mpesa_lines)
+    subject = (
+        "PesaGuard | Your updated organization application has been received"
+        if is_resubmission
+        else "PesaGuard | Your organization application has been received"
+    )
+    heading = (
+        "Your updated application has been submitted successfully!"
+        if is_resubmission
+        else "Your application has been submitted successfully!"
+    )
+    organization_safe = html.escape(organization_name, quote=True)
+    user_safe = html.escape(user_name, quote=True)
+    reference_safe = html.escape(application_reference, quote=True)
+    date_safe = html.escape(submission_date, quote=True)
+    status_safe = html.escape(status_label, quote=True)
+    tracking_safe = html.escape(tracking_url, quote=True)
+
+    rows = (
+        ("Organization", organization_safe),
+        ("Application reference", reference_safe),
+        ("Submission date", date_safe),
+        ("Current status", status_safe),
+    )
+    detail_rows = "".join(
+        '<tr><td style="padding:11px 14px;color:#52635a;font-size:13px;line-height:1.5;'
+        'border-bottom:1px solid #e6eee9;">'
+        f"{label}</td><td align=\"right\" style=\"padding:11px 14px;color:#173a2a;"
+        f'font-size:13px;line-height:1.5;font-weight:700;word-break:break-word;'
+        f'border-bottom:1px solid #e6eee9;">{value}</td></tr>'
+        for label, value in rows
+    )
+    mpesa_text = (
+        "\n".join(mpesa_lines)
+        if is_configured
+        else "You have not configured your M-Pesa integration yet. You can complete this step after your PesaGuard workspace is activated."
+    )
+    mpesa_html = (
+        "<ul style=\"margin:8px 0 0;padding-left:20px;\">"
+        + "".join(f"<li>{html.escape(line, quote=True)}</li>" for line in mpesa_lines)
+        + "</ul>"
+        if is_configured
+        else "<p>You have not configured your M-Pesa integration yet. You can complete this step after your PesaGuard workspace is activated.</p>"
+    )
+    steps = (
+        ("1", "Organization verification", "Our team reviews your organization information and submitted documents."),
+        ("2", "Application review", "We assess your application and may contact you if additional information is required."),
+        ("3", "Workspace preparation", "After the required approvals, we prepare your organization's workspace and notify you when it is ready."),
+    )
+    next_steps_html = "".join(
+        '<tr><td width="38" valign="top" style="padding:12px 0;width:38px;">'
+        f'<span style="display:inline-block;width:28px;height:28px;border-radius:50%;'
+        f'background-color:#e4f5eb;color:#145c3d;text-align:center;line-height:28px;font-weight:700;">{number}</span>'
+        '</td><td valign="top" style="padding:12px 0;color:#40584b;font-size:14px;line-height:1.6;">'
+        f'<strong style="color:#173a2a;">{html.escape(title, quote=True)}</strong><br>'
+        f"{html.escape(description, quote=True)}</td></tr>"
+        for number, title, description in steps
+    )
+    markup = _layout(
+        heading,
+        f'<p style="margin:0 0 14px;">Hello {user_safe},</p>'
+        '<p style="margin:0 0 14px;">Thank you for choosing PesaGuard. We have successfully received '
+        f"your organization's onboarding application for <strong>{organization_safe}</strong>.</p>"
+        '<p style="margin:0 0 22px;">Our team will review the information and documents submitted. '
+        "You can follow your application's progress at any time using the button below.</p>"
+        '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" '
+        'style="width:100%;border:1px solid #e1e9e4;border-radius:10px;border-collapse:separate;'
+        'border-spacing:0;background-color:#f8fbf9;">'
+        f"{detail_rows}"
+        '<tr><td style="padding:11px 14px;color:#52635a;font-size:13px;line-height:1.5;">'
+        'M-Pesa configuration</td><td align="right" style="padding:11px 14px;color:#173a2a;'
+        'font-size:13px;line-height:1.5;font-weight:700;">'
+        f"{'Configured' if is_configured else 'Not configured'}</td></tr></table>"
+        '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" '
+        'style="width:100%;"><tr><td align="center" style="padding:26px 0;">'
+        '<table role="presentation" cellspacing="0" cellpadding="0" border="0" '
+        'style="width:100%;max-width:320px;"><tr><td align="center" bgcolor="#145c3d" '
+        'style="background-color:#145c3d;border-radius:8px;">'
+        f'<a href="{tracking_safe}" aria-label="Track application progress for {reference_safe}" '
+        'style="display:block;padding:15px 20px;color:#ffffff;font-family:Arial,Helvetica,sans-serif;'
+        'font-size:15px;line-height:20px;font-weight:700;text-decoration:none;">'
+        "Track Application Progress</a></td></tr></table></td></tr></table>"
+        '<h2 style="margin:8px 0 4px;color:#173a2a;font-size:18px;line-height:1.4;">What happens next?</h2>'
+        '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" '
+        f'style="width:100%;border-collapse:collapse;">{next_steps_html}</table>'
+        '<h2 style="margin:22px 0 6px;color:#173a2a;font-size:16px;line-height:1.4;">M-Pesa configuration</h2>'
+        f"{mpesa_html}"
+        '<h2 style="margin:22px 0 6px;color:#173a2a;font-size:16px;line-height:1.4;">Need assistance?</h2>'
+        '<p style="margin:0;">If you have questions about your application, our support team is available to assist you at '
+        '<a href="mailto:support@pesaguard.co.ke" style="color:#145c3d;font-weight:700;">support@pesaguard.co.ke</a>.</p>'
+        '<p style="margin:14px 0 0;">You do not need to submit another application. Return to your tracking page '
+        "whenever you need an update.</p>",
+        preheader="Your onboarding application was successfully submitted. Track its progress and receive updates from PesaGuard.",
+        eyebrow="Application received",
+        footer_links=(
+            ("PesaGuard website", "https://pesaguard.co.ke"),
+            ("Privacy Policy", privacy_url),
+            ("Terms of Service", terms_url),
+        ),
+    )
+    text = (
+        f"Hello {user_name},\n\n{heading}\n\nThank you for choosing PesaGuard. We have successfully received "
+        f"your organization's onboarding application for {organization_name}.\n\n"
+        "Our team will review the information and documents submitted. You can follow your application's "
+        f"progress using this secure tracking link:\nTrack Application Progress: {tracking_url}\n\n"
+        f"Organization: {organization_name}\n"
+        f"Application reference: {application_reference}\n"
+        f"Submission date: {submission_date}\n"
+        f"Current status: {status_label}\n"
+        f"M-Pesa configuration: {'Configured' if is_configured else 'Not configured'}\n"
+        f"{mpesa_text}\n\nWhat happens next?\n"
+        "1. Organization verification: Our team reviews your organization information and submitted documents.\n"
+        "2. Application review: We assess your application and may contact you if additional information is required.\n"
+        "3. Workspace preparation: After the required approvals, we prepare your organization's workspace and notify you when it is ready.\n\n"
+        "Need assistance? Contact support@pesaguard.co.ke.\n"
+        "Website: https://pesaguard.co.ke\n"
+        f"Privacy Policy: {privacy_url}\n"
+        f"Terms of Service: {terms_url}\n\n"
+        "You do not need to submit another application. Return to your tracking page whenever you need an update."
+    )
+    return RenderedEmail(subject=subject, text=text, html=markup)
 
 
 def _safe_one_time_url(value: str, *, path: str) -> str | None:

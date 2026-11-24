@@ -6,6 +6,8 @@ PesaGuard uses Resend as the email transport for the communications outbox. Emai
 
 This integration covers outbound transactional/account notifications and provider delivery lifecycle tracking. It does not create a human mailbox or implement inbound customer email replies; `RESEND_REPLY_TO` must point to a mailbox or alias that is actually monitored.
 
+Organization onboarding submissions use the reusable `onboarding.application_submission_confirmation` email template. The submission worker queues it only after the application is persisted as submitted. The communications outbox handles Resend-primary delivery, SMTP failover, retries, and signed Resend delivery webhooks. Delivery errors do not roll back the application. The tracking link points to the authenticated `/onboarding/status` route and does not contain a session token.
+
 ## Sender identities
 
 Use the verified `pesaguard.co.ke` sending domain.

@@ -45,11 +45,43 @@ The following paths are registered in the authentication Flask application. Unle
 | POST | `/auth/verify-email` |
 | POST | `/auth/verify-email/resend` |
 
+Session idle and absolute limits are enforced by the API: standard roles default to 30 minutes idle and 12 hours absolute; administrators and workspace owners default to 15 minutes idle and 8 hours absolute. An MFA-verified trusted device may use up to 7 days idle and 30 days absolute, with trust itself expiring after 30 days. The configured limits cannot exceed those maximums. Authenticated read requests do not extend idle expiry; clients renew it through `POST /auth/sessions/{session_id}/renew` after observed user activity. Renewal never extends the absolute expiry.
+
+Configure role-specific limits with `PESAGUARD_SESSION_STANDARD_IDLE_TIMEOUT_MINUTES`, `PESAGUARD_SESSION_STANDARD_ABSOLUTE_TIMEOUT_HOURS`, `PESAGUARD_SESSION_ADMIN_IDLE_TIMEOUT_MINUTES`, `PESAGUARD_SESSION_ADMIN_ABSOLUTE_TIMEOUT_HOURS`, `PESAGUARD_SESSION_TRUSTED_IDLE_TIMEOUT_HOURS`, and `PESAGUARD_SESSION_TRUSTED_ABSOLUTE_TIMEOUT_DAYS`. Values must be positive integers within the defaults/maximums shown above.
+
 ### Registration behavior for existing accounts
 
 `POST /auth/register` normalizes email addresses before looking up an account. A new account is created unverified and returns `201` with status `NEW_REGISTRATION`. An existing unverified account returns `200` with status `UNVERIFIED_ACCOUNT_RESUMED`; registration updates are staged until the latest verification code is accepted. An existing verified account returns `409` with error code `EMAIL_ALREADY_VERIFIED` and does not change the account. Clients should keep the user on the registration form and offer sign-in and password-reset links for that conflict.
 
 Verification codes are single-use, expire after five minutes, allow at most five attempts, and are subject to a 60-second resend cooldown. An unverified account remains unverified until a valid code is submitted. A login attempt with valid credentials for an unverified account returns `403 email_verification_required`, status `LOGIN_REQUIRES_VERIFICATION`, and a `/verify-email` redirect; clients should show the contextual verification message and preserve the challenge identifier and validated `next` destination. After successful verification, the API issues an authenticated session and routes the user to onboarding unless onboarding is already complete.
+
+### Organization onboarding and applications
+
+| Method | Route |
+|---|---|
+| GET | `/auth/onboarding` |
+| POST | `/auth/onboarding/progress` |
+| GET | `/auth/onboarding/verification` |
+| POST | `/auth/onboarding/verification/submit` |
+| GET, POST | `/auth/onboarding/verification-documents` |
+| DELETE | `/auth/onboarding/verification-documents/{document_id}` |
+| GET | `/auth/onboarding/verification-documents/{document_id}/download` |
+| GET | `/auth/onboarding/review/{organization_id}` |
+| POST | `/auth/onboarding/submissions` |
+| GET | `/auth/onboarding/submission/{application_reference}` |
+| POST | `/auth/onboarding/complete` |
+
+Onboarding review and submission are scoped to the authenticated owner, tenant, and organization. The review response contains only masked M-Pesa identifiers and does not return provider credentials. Submission requires uploaded verification evidence and the exact versions of all currently required agreements. Clients must send a fresh `Idempotency-Key` for a new submission; reuse the same key when retrying that submission. Queue acceptance is reported as `queued`, not as completed review or delivery.
+
+After the submission worker persists the application as `submitted`, it queues an idempotent application-confirmation email in the communications outbox. Provider delivery happens asynchronously; provider failure retries do not roll back the submitted application. The authenticated `/onboarding/status` page is the tracking destination and contains no bearer token in its URL. When signed out, users must sign in before viewing status. `needs_information` includes a bounded `review_message`; the owner may update the saved application and evidence, then submit it again. A repeated request while that resubmission is already queued does not create another submission email. Submission and onboarding completion are distinct from administrator approval: completed applicants may open the dashboard with pending-review limitations, and approval does not occur merely because the owner verified their email.
+
+The application review is intentionally blocked until authoritative, versioned legal documents are published and configured. Set the following backend environment variables from the approved legal publication and secret/configuration workflow:
+
+- `PESAGUARD_ONBOARDING_TERMS_VERSION` and `PESAGUARD_ONBOARDING_TERMS_URL`
+- `PESAGUARD_ONBOARDING_PRIVACY_VERSION` and `PESAGUARD_ONBOARDING_PRIVACY_URL`
+- `PESAGUARD_ONBOARDING_DPA_VERSION` and `PESAGUARD_ONBOARDING_DPA_URL`
+
+Each URL must use HTTPS on `pesaguard.co.ke` or `www.pesaguard.co.ke`; the backend reports the agreement unavailable and prevents submission if a version or valid URL is missing. Do not invent versions or point these values at draft documents.
 
 ### API keys, devices, and administrative controls
 

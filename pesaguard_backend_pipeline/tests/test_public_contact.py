@@ -7,8 +7,11 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
+import onboarding_workflow_routes
 import pytest
 from action_audit import ActionAuditEntry
+from assisted_onboarding_intake import create_assisted_onboarding_blueprint
+from auth_rbac import AuthRBAC, User
 from communications.models import (
     CommunicationNotification,
     CommunicationOutboxEntry,
@@ -17,7 +20,11 @@ from communications.models import (
 from communications.providers.resend import ResendEmailProvider
 from flask import Flask
 from models import (
+    AssistedOnboardingCase,
+    AssistedOnboardingRequest,
     Base,
+    OnboardingSubmission,
+    Organization,
     PublicContactEmailEvent,
     PublicContactEnquiry,
     PublicContactInternalNote,
@@ -93,6 +100,13 @@ def public_contact_client(monkeypatch):
     )
     app.register_blueprint(
         create_public_sales_support_blueprint(
+            session_factory,
+            email_provider=email_provider,
+            submission_limiter=RateLimiter(fail_closed=False),
+        )
+    )
+    app.register_blueprint(
+        create_assisted_onboarding_blueprint(
             session_factory,
             email_provider=email_provider,
             submission_limiter=RateLimiter(fail_closed=False),
@@ -1591,3 +1605,443 @@ def test_contact_hourly_limit_expires_on_a_rolling_window(monkeypatch):
         0,
         True,
     )
+
+
+def valid_assisted_onboarding_payload(**overrides):
+    return {
+        "full_name": "Amina Wanjiku",
+        "work_email": "Amina.Wanjiku@Example.com",
+        "phone": "+254712345678",
+        "preferred_contact_method": "email",
+        "job_title": "Finance manager",
+        "organization_name": "Example SACCO",
+        "organization_type": "SACCO",
+        "registration_number": "C.12345",
+        "country": "Kenya",
+        "county": "Nairobi",
+        "website": "https://example.com",
+        "organization_size": "20 employees",
+        "estimated_transaction_volume": "2,000 monthly",
+        "assistance": ["new_organization_registration", "mpesa_integration"],
+        "description": "We need help preparing our registration and integration.",
+        "preferred_contact_time": "Weekday mornings",
+        "preferred_meeting_date": "2026-12-15",
+        "preferred_meeting_time": "10:30",
+        "additional_notes": "Please contact our finance team.",
+        "consent": True,
+        "website_honeypot": "",
+        **overrides,
+    }
+
+
+def test_assisted_request_is_idempotent_and_tracking_is_authorized(public_contact_client):
+    client, session_factory, _provider = public_contact_client
+    key = str(uuid.uuid4())
+    response = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        json=valid_assisted_onboarding_payload(),
+        headers={"Idempotency-Key": key},
+    )
+    assert response.status_code == 201
+    result = response.get_json()
+    assert result["status"] == "received"
+    assert result["reference"].startswith("PG-ASSIST-")
+    assert len(result["tracking_token"]) == 64
+
+    duplicate = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        json=valid_assisted_onboarding_payload(),
+        headers={"Idempotency-Key": key},
+    )
+    assert duplicate.status_code == 201
+    assert duplicate.get_json()["reference"] == result["reference"]
+    assert duplicate.get_json()["tracking_token"] == result["tracking_token"]
+
+    unauthorized = client.post(
+        "/auth/onboarding/public/assisted-requests/status",
+        json={"reference": result["reference"], "tracking_token": "0" * 64},
+    )
+    assert unauthorized.status_code == 404
+
+    tracked = client.post(
+        "/auth/onboarding/public/assisted-requests/status",
+        json={
+            "reference": result["reference"],
+            "tracking_token": result["tracking_token"],
+        },
+    )
+    assert tracked.status_code == 200
+    assert tracked.get_json()["status"] == "RECEIVED"
+    assert tracked.get_json()["next_action"] == "PesaGuard Operations will review your request."
+    assert "email" not in tracked.get_json()
+
+    session = session_factory()
+    try:
+        stored = session.query(AssistedOnboardingRequest).one()
+        assert stored.work_email == "amina.wanjiku@example.com"
+        assert stored.tracking_token_hash != result["tracking_token"]
+        assert session.query(CommunicationOutboxEntry).count() == 2
+    finally:
+        session.close()
+
+
+def test_assisted_request_rejects_missing_consent_and_idempotency_conflict(public_contact_client):
+    client, session_factory, _provider = public_contact_client
+    missing_consent = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        json=valid_assisted_onboarding_payload(consent=False),
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert missing_consent.status_code == 400
+    assert missing_consent.get_json()["fields"]["consent"]
+
+    missing_contact_method = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        json=valid_assisted_onboarding_payload(preferred_contact_method=""),
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert missing_contact_method.status_code == 400
+    assert missing_contact_method.get_json()["fields"]["preferred_contact_method"]
+    invalid_meeting = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        json=valid_assisted_onboarding_payload(
+            preferred_meeting_date="2026-13-40",
+            preferred_meeting_time="25:99",
+        ),
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert invalid_meeting.status_code == 400
+    assert invalid_meeting.get_json()["fields"]["preferred_meeting_date"]
+    assert invalid_meeting.get_json()["fields"]["preferred_meeting_time"]
+
+    key = str(uuid.uuid4())
+    accepted = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        json=valid_assisted_onboarding_payload(),
+        headers={"Idempotency-Key": key},
+    )
+    assert accepted.status_code == 201
+    conflict = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        json=valid_assisted_onboarding_payload(organization_name="Different Organization"),
+        headers={"Idempotency-Key": key},
+    )
+    assert conflict.status_code == 409
+    session = session_factory()
+    try:
+        assert session.query(AssistedOnboardingRequest).count() == 1
+    finally:
+        session.close()
+
+
+def test_assisted_request_additional_information_is_persisted_and_notifies_operations(public_contact_client):
+    client, session_factory, _provider = public_contact_client
+    created = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        json=valid_assisted_onboarding_payload(),
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert created.status_code == 201
+    request_data = created.get_json()
+
+    updated = client.post(
+        "/auth/onboarding/public/assisted-requests/additional-information",
+        json={
+            "reference": request_data["reference"],
+            "tracking_token": request_data["tracking_token"],
+            "message": "Our registration certificate is ready for review.",
+        },
+    )
+    assert updated.status_code == 200
+    assert updated.get_json()["notification_queued"] is True
+
+    session = session_factory()
+    try:
+        assert session.query(CommunicationOutboxEntry).count() == 3
+        stored = session.query(AssistedOnboardingRequest).one()
+        assert "registration certificate is ready" not in stored.encrypted_details
+    finally:
+        session.close()
+
+
+def test_assisted_case_conversion_is_authorized_idempotent_and_tenant_scoped(
+    public_contact_client,
+    monkeypatch,
+):
+    client, session_factory, _provider = public_contact_client
+
+    def authenticate_as(principal):
+        monkeypatch.setattr(
+            AuthRBAC,
+            "verify_token",
+            classmethod(lambda _cls, _token: principal),
+        )
+        monkeypatch.setattr(
+            AuthRBAC,
+            "check_permission",
+            classmethod(lambda _cls, user, permission: permission in user.permissions),
+        )
+
+    created = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        json=valid_assisted_onboarding_payload(),
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert created.status_code == 201
+    session = session_factory()
+    try:
+        request_id = session.query(AssistedOnboardingRequest).one().id
+    finally:
+        session.close()
+    headers = {"Authorization": "Bearer assisted-test-token"}
+
+    authenticate_as(User("viewer", "viewer", "ops-tenant", ["viewer"], []))
+    denied = client.get("/auth/onboarding/admin/assisted-requests", headers=headers)
+    assert denied.status_code == 403
+
+    authenticate_as(User(
+        "operations-admin",
+        "operations-admin",
+        "ops-tenant",
+        ["platform-admin"],
+        ["manage:all_tenants"],
+    ))
+    converted = client.post(
+        f"/auth/onboarding/admin/assisted-requests/{request_id}/convert",
+        json={},
+        headers=headers,
+    )
+    assert converted.status_code == 201
+    case_id = converted.get_json()["case"]["id"]
+    repeated = client.post(
+        f"/auth/onboarding/admin/assisted-requests/{request_id}/convert",
+        json={},
+        headers=headers,
+    )
+    assert repeated.status_code == 200
+    assert repeated.get_json()["case"]["id"] == case_id
+
+    session = session_factory()
+    try:
+        case = session.query(AssistedOnboardingCase).one()
+        assert case.id == case_id
+        assert case.tenant_id == "ops-tenant"
+        assert case.organization_id is not None
+    finally:
+        session.close()
+
+    foreign_case = AssistedOnboardingCase(
+        id="assist_foreign_case",
+        tenant_id="other-tenant",
+        created_by_user_id="other-operator",
+        status="open",
+        encrypted_details="not-read-by-foreign-tenant",
+        created_at=datetime.now(UTC),
+        updated_at=datetime.now(UTC),
+    )
+    session = session_factory()
+    try:
+        session.add(foreign_case)
+        session.commit()
+    finally:
+        session.close()
+
+    tenant_app = Flask("assisted-case-tenant-scope")
+    tenant_app.register_blueprint(onboarding_workflow_routes.bp)
+    monkeypatch.setattr(onboarding_workflow_routes, "_session_factory", lambda: session_factory)
+    authenticate_as(User(
+        "other-operator",
+        "other-operator",
+        "different-tenant",
+        ["platform-admin"],
+        ["manage:all_tenants"],
+    ))
+    with tenant_app.test_client() as tenant_client:
+        inaccessible = tenant_client.patch(
+            "/auth/onboarding/admin/assisted-cases/assist_foreign_case",
+            json={"notes": "unauthorized edit"},
+            headers=headers,
+        )
+    assert inaccessible.status_code == 404
+
+
+def test_assisted_request_can_explicitly_link_only_a_matching_tenant_draft(
+    public_contact_client,
+    monkeypatch,
+):
+    client, session_factory, _provider = public_contact_client
+    principal = User(
+        "operations-admin",
+        "operations-admin",
+        "ops-tenant",
+        ["platform-admin"],
+        ["manage:all_tenants"],
+    )
+    monkeypatch.setattr(
+        AuthRBAC,
+        "verify_token",
+        classmethod(lambda _cls, _token: principal),
+    )
+    monkeypatch.setattr(
+        AuthRBAC,
+        "check_permission",
+        classmethod(lambda _cls, user, permission: permission in user.permissions),
+    )
+    created = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        json=valid_assisted_onboarding_payload(),
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert created.status_code == 201
+    session = session_factory()
+    try:
+        request_id = session.query(AssistedOnboardingRequest).one().id
+        matching = Organization(
+            id="org_existing_match",
+            tenant_id="ops-tenant",
+            name="Example SACCO",
+            slug="example-sacco",
+            owner_user_id=None,
+            onboarding_method="SELF_SERVICE",
+            registration_number_digest=onboarding_workflow_routes._registration_digest("C.12345"),
+            status="draft",
+            settings={},
+            created_at=datetime.now(UTC),
+            updated_at=datetime.now(UTC),
+        )
+        mismatch = Organization(
+            id="org_identity_mismatch",
+            tenant_id="ops-tenant",
+            name="Example SACCO Annex",
+            slug="example-sacco-annex",
+            owner_user_id=None,
+            onboarding_method="SELF_SERVICE",
+            registration_number_digest=None,
+            status="draft",
+            settings={},
+            created_at=datetime.now(UTC),
+            updated_at=datetime.now(UTC),
+        )
+        foreign = Organization(
+            id="org_foreign_match",
+            tenant_id="other-tenant",
+            name="Example SACCO",
+            slug="example-sacco",
+            owner_user_id=None,
+            onboarding_method="SELF_SERVICE",
+            registration_number_digest=None,
+            status="draft",
+            settings={},
+            created_at=datetime.now(UTC),
+            updated_at=datetime.now(UTC),
+        )
+        owned = Organization(
+            id="org_owned_draft",
+            tenant_id="ops-tenant",
+            name="Example Owned SACCO",
+            slug="example-owned-sacco",
+            owner_user_id="existing-owner",
+            onboarding_method="SELF_SERVICE",
+            registration_number_digest=None,
+            status="draft",
+            settings={},
+            created_at=datetime.now(UTC),
+            updated_at=datetime.now(UTC),
+        )
+        has_application = Organization(
+            id="org_has_application",
+            tenant_id="ops-tenant",
+            name="Example Application SACCO",
+            slug="example-application-sacco",
+            owner_user_id=None,
+            onboarding_method="SELF_SERVICE",
+            registration_number_digest=None,
+            status="draft",
+            settings={},
+            created_at=datetime.now(UTC),
+            updated_at=datetime.now(UTC),
+        )
+        session.add_all([matching, mismatch, foreign, owned, has_application])
+        session.flush()
+        session.add(OnboardingSubmission(
+            id="submission_existing_draft",
+            tenant_id="ops-tenant",
+            organization_id=has_application.id,
+            requested_by_user_id="existing-requester",
+            application_reference="PG-APP-EXISTING",
+            onboarding_method="SELF_SERVICE",
+            application_status="DRAFT",
+            current_step="welcome",
+            organization_verification_status="NOT_STARTED",
+            provisioning_status="NOT_STARTED",
+            integration_status="NOT_CONFIGURED",
+            review_status="pending",
+            metadata_json={},
+            activation_workflow_id="workflow_existing_draft",
+            idempotency_key="idempotency_existing_draft",
+            status="queued",
+        ))
+        session.commit()
+        matching_id = matching.id
+        mismatch_id = mismatch.id
+    finally:
+        session.close()
+    headers = {"Authorization": "Bearer assisted-test-token"}
+
+    matches = client.get(
+        "/auth/onboarding/admin/organizations/matches?search=Example",
+        headers=headers,
+    )
+    assert matches.status_code == 200
+    match_ids = {item["id"] for item in matches.get_json()["items"]}
+    assert matching_id in match_ids
+    assert mismatch_id in match_ids
+    assert "org_foreign_match" not in match_ids
+    assert "org_owned_draft" not in match_ids
+    assert "org_has_application" not in match_ids
+    registration_matches = client.get(
+        "/auth/onboarding/admin/organizations/matches?search=C.12345",
+        headers=headers,
+    )
+    assert [item["id"] for item in registration_matches.get_json()["items"]] == [matching_id]
+
+    rejected = client.post(
+        f"/auth/onboarding/admin/assisted-requests/{request_id}/convert",
+        json={"existing_organization_id": mismatch_id},
+        headers=headers,
+    )
+    assert rejected.status_code == 409
+    for unavailable_id in ("org_owned_draft", "org_has_application"):
+        unavailable = client.post(
+            f"/auth/onboarding/admin/assisted-requests/{request_id}/convert",
+            json={"existing_organization_id": unavailable_id},
+            headers=headers,
+        )
+        assert unavailable.status_code == 409
+    foreign_link = client.post(
+        f"/auth/onboarding/admin/assisted-requests/{request_id}/convert",
+        json={"existing_organization_id": "org_foreign_match"},
+        headers=headers,
+    )
+    assert foreign_link.status_code == 404
+
+    converted = client.post(
+        f"/auth/onboarding/admin/assisted-requests/{request_id}/convert",
+        json={"existing_organization_id": matching_id},
+        headers=headers,
+    )
+    assert converted.status_code == 201
+    case = converted.get_json()["case"]
+    assert case["organization_id"] == matching_id
+    session = session_factory()
+    try:
+        assert session.query(Organization).filter_by(tenant_id="ops-tenant").count() == 4
+        linked = session.query(Organization).filter_by(id=matching_id).one()
+        assert linked.name == "Example SACCO"
+        assert linked.onboarding_method == "ASSISTED"
+        assert session.query(AssistedOnboardingCase).filter_by(
+            source_request_id=request_id,
+            organization_id=matching_id,
+        ).count() == 1
+    finally:
+        session.close()

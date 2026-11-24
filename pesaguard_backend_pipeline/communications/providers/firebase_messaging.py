@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import uuid
-from typing import Any
 
 from ..core.enums import CommunicationChannel
 from ..core.exceptions import CommunicationError

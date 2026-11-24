@@ -19,6 +19,105 @@ def load_revision(filename):
 
 
 class BaseSchemaMigrationTests(unittest.TestCase):
+    def test_complete_customer_lifecycle_migration_round_trips(self):
+        migration = load_revision("20261123_complete_customer_lifecycle.py")
+        self.assertEqual(migration.down_revision, "20261122_post_onboarding_lifecycle")
+
+        engine = sa.create_engine("sqlite://")
+        try:
+            with engine.begin() as connection:
+                connection.execute(sa.text(
+                    "CREATE TABLE organizations "
+                    "(id VARCHAR(64) PRIMARY KEY, onboarding_method VARCHAR(32) NOT NULL, "
+                    "CONSTRAINT ck_organizations_onboarding_method "
+                    "CHECK(onboarding_method IN ('SELF_SERVICE','ASSISTED'))) "
+                ))
+                connection.execute(sa.text(
+                    "CREATE TABLE onboarding_submissions "
+                    "(id VARCHAR(64) PRIMARY KEY, onboarding_method VARCHAR(32) NOT NULL, "
+                    "CONSTRAINT ck_onboarding_submission_method "
+                    "CHECK(onboarding_method IN ('SELF_SERVICE','ASSISTED'))) "
+                ))
+                connection.execute(sa.text(
+                    "CREATE TABLE onboarding_application_decisions "
+                    "(id VARCHAR(64) PRIMARY KEY, decision VARCHAR(32), "
+                    "CONSTRAINT ck_onboarding_application_decision_type "
+                    "CHECK(1=1))"
+                ))
+                connection.execute(sa.text(
+                    "CREATE TABLE organization_invitations "
+                    "(id VARCHAR(64) PRIMARY KEY)"
+                ))
+                context = MigrationContext.configure(connection)
+                with Operations.context(context):
+                    migration.upgrade()
+
+                columns = {
+                    column["name"]
+                    for column in sa.inspect(connection).get_columns(
+                        "onboarding_verification_requests"
+                    )
+                }
+                self.assertTrue({
+                    "id",
+                    "tenant_id",
+                    "organization_id",
+                    "submission_id",
+                    "decision_id",
+                    "requester_user_id",
+                    "status",
+                    "requirements",
+                    "customer_message",
+                    "requested_at",
+                } <= columns)
+        finally:
+            engine.dispose()
+
+    def test_onboarding_provisioning_step_migration_round_trips(self):
+        migration = load_revision("20261221_onboarding_provisioning_steps.py")
+        self.assertEqual(migration.down_revision, "20261220_assisted_case_evidence")
+
+        engine = sa.create_engine("sqlite://")
+        try:
+            with engine.begin() as connection:
+                connection.execute(sa.text(
+                    "CREATE TABLE onboarding_provisioning_jobs "
+                    "(id VARCHAR(64) PRIMARY KEY)"
+                ))
+                context = MigrationContext.configure(connection)
+                with Operations.context(context):
+                    migration.upgrade()
+
+                columns = {
+                    column["name"]
+                    for column in sa.inspect(connection).get_columns(
+                        "onboarding_provisioning_steps"
+                    )
+                }
+                self.assertTrue({
+                    "id",
+                    "tenant_id",
+                    "organization_id",
+                    "submission_id",
+                    "job_id",
+                    "attempt_number",
+                    "step_order",
+                    "step_key",
+                    "status",
+                    "error_code",
+                    "created_at",
+                    "completed_at",
+                } <= columns)
+
+                with Operations.context(context):
+                    migration.downgrade()
+                self.assertNotIn(
+                    "onboarding_provisioning_steps",
+                    sa.inspect(connection).get_table_names(),
+                )
+        finally:
+            engine.dispose()
+
     def test_audit_outbox_accepts_the_full_generated_audit_id(self):
         from action_audit import AUDIT_ID_LENGTH, AuditOutboxEntry, generate_audit_id
 

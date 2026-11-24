@@ -208,6 +208,84 @@ def _jwt_verification_key(token: str) -> str:
     return key
 
 
+def session_policy_for_roles(roles: List[str], trusted_device: bool = False) -> Dict[str, int | str]:
+    """Return server-enforced idle and absolute limits for a persisted session."""
+    if trusted_device:
+        return {
+            "session_type": "trusted_device",
+            "idle_timeout_seconds": _session_policy_limit(
+                "PESAGUARD_SESSION_TRUSTED_IDLE_TIMEOUT_HOURS",
+                7 * 24,
+                maximum=30 * 24,
+            ) * 60 * 60,
+            "absolute_lifetime_seconds": _session_policy_limit(
+                "PESAGUARD_SESSION_TRUSTED_ABSOLUTE_TIMEOUT_DAYS",
+                30,
+                maximum=30,
+            ) * 24 * 60 * 60,
+        }
+
+    privileged_roles = {"admin", "org-admin", "owner", "platform-admin"}
+    normalized_roles = set(AuthRBAC._normalize_roles_for_token(roles)) if roles else set()
+    if normalized_roles.intersection(privileged_roles):
+        return {
+            "session_type": "administrator",
+            "idle_timeout_seconds": _session_policy_limit(
+                "PESAGUARD_SESSION_ADMIN_IDLE_TIMEOUT_MINUTES",
+                15,
+                maximum=15,
+            ) * 60,
+            "absolute_lifetime_seconds": _session_policy_limit(
+                "PESAGUARD_SESSION_ADMIN_ABSOLUTE_TIMEOUT_HOURS",
+                8,
+                maximum=8,
+            ) * 60 * 60,
+        }
+    return {
+        "session_type": "standard",
+        "idle_timeout_seconds": _session_policy_limit(
+            "PESAGUARD_SESSION_STANDARD_IDLE_TIMEOUT_MINUTES",
+            30,
+            maximum=30,
+        ) * 60,
+        "absolute_lifetime_seconds": _session_policy_limit(
+            "PESAGUARD_SESSION_STANDARD_ABSOLUTE_TIMEOUT_HOURS",
+            12,
+            maximum=12,
+        ) * 60 * 60,
+    }
+
+
+def _session_policy_limit(name: str, default: int, maximum: int) -> int:
+    raw_value = os.getenv(name)
+    if raw_value is None and name == "PESAGUARD_SESSION_STANDARD_IDLE_TIMEOUT_MINUTES":
+        raw_value = os.getenv("PESAGUARD_SESSION_IDLE_TIMEOUT_MINUTES")
+    if raw_value is None:
+        return default
+    try:
+        value = int(raw_value)
+    except ValueError as exc:
+        raise RuntimeError(f"{name} must be an integer from 1 to {maximum}.") from exc
+    if not 1 <= value <= maximum:
+        raise RuntimeError(f"{name} must be an integer from 1 to {maximum}.")
+    return value
+
+
+def _as_utc_datetime(value: Any) -> Optional[datetime]:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError("Persisted session timestamp is invalid.") from exc
+    if not isinstance(value, datetime):
+        raise ValueError("Persisted session timestamp is invalid.")
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
 def _session_is_active(
     session_id: Optional[str],
     user_id: str,
@@ -225,38 +303,49 @@ def _session_is_active(
     session = _RevocationSession()
     try:
         row = session.execute(
-            text("SELECT active, state, last_activity_at, expires_at, absolute_expires_at, organization_id FROM user_sessions WHERE id = :session_id AND user_id = :user_id AND tenant_id = :tenant_id"),
+            text("SELECT active, state, issued_at, last_activity_at, expires_at, absolute_expires_at, organization_id, session_metadata FROM user_sessions WHERE id = :session_id AND user_id = :user_id AND tenant_id = :tenant_id"),
             {"session_id": session_id, "user_id": user_id, "tenant_id": tenant_id},
         ).first()
         if not row or not row[0] or (row[1] or "ACTIVE") != "ACTIVE":
             return False
-        if organization_id is not None and row[5] != organization_id:
+        if organization_id is not None and row[6] != organization_id:
             return False
         now = datetime.now(timezone.utc)
-        last_activity = row[2]
-        expires_at = row[3]
-        absolute_expires_at = row[4]
-        for timestamp in (last_activity, expires_at, absolute_expires_at):
-            if timestamp is not None and timestamp.tzinfo is None:
-                timestamp = timestamp.replace(tzinfo=timezone.utc)
-        idle_minutes = max(1, int(os.getenv("PESAGUARD_SESSION_IDLE_TIMEOUT_MINUTES", "60")))
+        issued_at = _as_utc_datetime(row[2])
+        last_activity = _as_utc_datetime(row[3])
+        expires_at = _as_utc_datetime(row[4])
+        absolute_expires_at = _as_utc_datetime(row[5])
+        metadata = row[7] if isinstance(row[7], dict) else {}
+        saved_policy = metadata.get("session_policy")
+        if (
+            isinstance(saved_policy, dict)
+            and isinstance(saved_policy.get("idle_timeout_seconds"), int)
+            and isinstance(saved_policy.get("absolute_lifetime_seconds"), int)
+        ):
+            policy = saved_policy
+        else:
+            stored_roles = metadata.get("roles", [])
+            policy = session_policy_for_roles(stored_roles if isinstance(stored_roles, list) else [])
+        idle_timeout = timedelta(seconds=policy["idle_timeout_seconds"])
+        policy_absolute_expiry = None
+        if issued_at is not None:
+            policy_absolute_expiry = issued_at + timedelta(seconds=policy["absolute_lifetime_seconds"])
+        aware_absolute_expiry = absolute_expires_at
+        if policy_absolute_expiry is not None:
+            if aware_absolute_expiry is None or policy_absolute_expiry < aware_absolute_expiry:
+                aware_absolute_expiry = policy_absolute_expiry
         expired = (
-            (expires_at is not None and (expires_at.replace(tzinfo=timezone.utc) if expires_at.tzinfo is None else expires_at) <= now)
-            or (absolute_expires_at is not None and (absolute_expires_at.replace(tzinfo=timezone.utc) if absolute_expires_at.tzinfo is None else absolute_expires_at) <= now)
-            or (last_activity is not None and (last_activity.replace(tzinfo=timezone.utc) if last_activity.tzinfo is None else last_activity) + timedelta(minutes=idle_minutes) <= now)
+            (expires_at is not None and expires_at <= now)
+            or (aware_absolute_expiry is not None and aware_absolute_expiry <= now)
+            or (last_activity is not None and last_activity + idle_timeout <= now)
         )
         if expired:
             session.execute(
-                text("UPDATE user_sessions SET active = false, state = 'EXPIRED' WHERE id = :session_id"),
-                {"session_id": session_id},
+                text("UPDATE user_sessions SET active = false, state = 'EXPIRED' WHERE id = :session_id AND user_id = :user_id AND tenant_id = :tenant_id AND state = 'ACTIVE'"),
+                {"session_id": session_id, "user_id": user_id, "tenant_id": tenant_id},
             )
             session.commit()
             return False
-        session.execute(
-            text("UPDATE user_sessions SET last_activity_at = :last_activity_at WHERE id = :session_id AND state = 'ACTIVE'"),
-            {"last_activity_at": now, "session_id": session_id},
-        )
-        session.commit()
         return True
     except Exception as exc:
         session.rollback()
@@ -294,22 +383,65 @@ def _account_authorization_version(user_id: str, tenant_id: str) -> int:
         session.close()
 
 
-def _account_is_active_and_current(user_id: str, tenant_id: str, authorization_version: Any) -> bool:
+def _account_authorization_context(
+    user_id: str,
+    tenant_id: str,
+    authorization_version: Any,
+) -> Optional[Dict[str, Any]]:
     _ensure_revocation_store_ready()
     session = _RevocationSession()
     try:
-        row = session.execute(
-            text("SELECT status, authorization_version FROM user_accounts WHERE id = :user_id AND tenant_id = :tenant_id"),
-            {"user_id": user_id, "tenant_id": tenant_id},
+        try:
+            from pesaguard_backend_pipeline.models import (
+                Organization,
+                OrganizationMembership,
+                UserAccount,
+            )
+        except ImportError:
+            from models import Organization, OrganizationMembership, UserAccount
+
+        account = session.query(
+            UserAccount.status,
+            UserAccount.authorization_version,
+            UserAccount.attributes,
+        ).filter_by(
+            id=user_id,
+            tenant_id=tenant_id,
         ).first()
-        if row is None:
-            return False
-        return row[0] == "active" and int(row[1]) == authorization_version
+        if (
+            account is None
+            or account.status != "active"
+            or int(account.authorization_version) != authorization_version
+        ):
+            return None
+        attributes = account.attributes
+        context = dict(attributes) if isinstance(attributes, dict) else {}
+        organization_id = context.get("organization_id")
+        if isinstance(organization_id, str) and organization_id.strip():
+            active_membership = session.query(OrganizationMembership.id).join(
+                Organization,
+                and_(
+                    Organization.id == OrganizationMembership.organization_id,
+                    Organization.tenant_id == OrganizationMembership.tenant_id,
+                ),
+            ).filter(
+                OrganizationMembership.user_id == user_id,
+                OrganizationMembership.tenant_id == tenant_id,
+                OrganizationMembership.organization_id == organization_id,
+                OrganizationMembership.active.is_(True),
+            ).first()
+            if active_membership is None:
+                context["organization_id"] = None
+        return context
     except Exception as exc:
         session.rollback()
         raise AuthenticationUnavailable("Account authorization state is unavailable") from exc
     finally:
         session.close()
+
+
+def _account_is_active_and_current(user_id: str, tenant_id: str, authorization_version: Any) -> bool:
+    return _account_authorization_context(user_id, tenant_id, authorization_version) is not None
 
 
 def auth_required() -> bool:
@@ -603,7 +735,6 @@ class AuthRBAC:
             "export:communications",
             "manage:api_keys",
             "manage:mfa",
-            "manage:all_tenants",
             "manage:tenant_isolation",
             "manage:security",
             "manage:sso",
@@ -1045,7 +1176,39 @@ class AuthRBAC:
         now = datetime.now(timezone.utc)
         token_jti = str(uuid.uuid4())
         token_family_id = family_id or str(uuid.uuid4())
-        expires_at = now + timedelta(days=30)
+        device_is_trusted = False
+        absolute_session_expiry = None
+        if device_id:
+            _ensure_revocation_store_ready()
+            session = _RevocationSession()
+            try:
+                device_row = session.execute(
+                    text(
+                        "SELECT trusted, trusted_expires_at, revoked_at FROM user_devices "
+                        "WHERE tenant_id = :tenant_id AND user_id = :user_id AND device_id = :device_id"
+                    ),
+                    {"tenant_id": tenant_id, "user_id": user_id, "device_id": device_id},
+                ).first()
+                if device_row and device_row[0] and device_row[1] is not None and device_row[2] is None:
+                    trusted_expiry = device_row[1]
+                    trusted_expiry = trusted_expiry.replace(tzinfo=timezone.utc) if trusted_expiry.tzinfo is None else trusted_expiry
+                    device_is_trusted = trusted_expiry > now
+                if session_id:
+                    session_row = session.execute(
+                        text(
+                            "SELECT absolute_expires_at, session_metadata FROM user_sessions "
+                            "WHERE id = :session_id AND tenant_id = :tenant_id AND user_id = :user_id"
+                        ),
+                        {"session_id": session_id, "tenant_id": tenant_id, "user_id": user_id},
+                    ).first()
+                    if session_row:
+                        absolute_session_expiry = _as_utc_datetime(session_row[0])
+            finally:
+                session.close()
+        policy = session_policy_for_roles(normalized_roles, trusted_device=device_is_trusted)
+        expires_at = now + timedelta(seconds=policy["absolute_lifetime_seconds"])
+        if absolute_session_expiry is not None:
+            expires_at = min(expires_at, absolute_session_expiry)
         payload = {
             "type": "refresh",
             "iss": JWT_ISSUER,
@@ -1165,7 +1328,12 @@ class AuthRBAC:
         ):
             logger.warning("JWT payload references an inactive or unknown session")
             return None
-        if not _account_is_active_and_current(user_id, tenant_id, payload.get("auth_version")):
+        account_context = _account_authorization_context(
+            user_id,
+            tenant_id,
+            payload.get("auth_version"),
+        )
+        if account_context is None:
             logger.warning("JWT payload references a disabled or stale account")
             return None
 
@@ -1197,16 +1365,30 @@ class AuthRBAC:
             logger.warning("JWT payload contains permissions not consistent with confirmed roles for user %s", user_id)
             return None
 
+        current_organization_id = (
+            account_context.get("organization_id")
+            if "organization_id" in account_context
+            else payload.get("organization_id")
+        )
+        if not isinstance(current_organization_id, str) or not current_organization_id.strip():
+            current_organization_id = None
+        email_verified = account_context.get("email_verified")
+        if not isinstance(email_verified, bool):
+            email_verified = payload.get("email_verified")
+        onboarding_completed = account_context.get("onboarding_completed")
+        if not isinstance(onboarding_completed, bool):
+            onboarding_completed = payload.get("onboarding_completed")
+
         principal = User(
             user_id=user_id,
             username=username,
             tenant_id=tenant_id,
             roles=normalized_roles,
             permissions=trusted_permissions,
-            organization_id=payload.get("organization_id"),
+            organization_id=current_organization_id,
             session_id=payload.get("session_id"),
-            email_verified=payload.get("email_verified"),
-            onboarding_completed=payload.get("onboarding_completed"),
+            email_verified=email_verified,
+            onboarding_completed=onboarding_completed,
         )
         principal.permissions = sorted(
             set(principal.permissions).union(cls._assigned_role_permissions(principal))
@@ -1920,6 +2102,54 @@ class AuthRBAC:
             session.close()
 
 
+def _organization_verification_is_pending(user: User) -> bool:
+    _ensure_revocation_store_ready()
+    try:
+        from pesaguard_backend_pipeline.models import Organization, UserAccount
+    except ImportError:
+        from models import Organization, UserAccount
+
+    session = _RevocationSession()
+    try:
+        account = session.query(UserAccount.attributes).filter_by(
+            id=user.user_id,
+            tenant_id=user.tenant_id,
+        ).first()
+        if account is None:
+            raise AuthenticationUnavailable("Account authorization state is unavailable")
+        account_attributes = account[0]
+        attributes = account_attributes if isinstance(account_attributes, dict) else {}
+        organization_id = (
+            attributes.get("organization_id")
+            if "organization_id" in attributes
+            else user.organization_id
+        )
+        if not isinstance(organization_id, str) or not organization_id.strip():
+            return False
+        if user.organization_id and organization_id != user.organization_id:
+            return True
+
+        verification = attributes.get("organization_verification")
+        if isinstance(verification, dict) and "status" in verification:
+            return str(verification.get("status") or "").strip().lower() not in {
+                "verified",
+                "not_required",
+            }
+
+        organization = session.query(Organization.status).filter_by(
+            id=organization_id,
+            tenant_id=user.tenant_id,
+        ).first()
+        return organization is None or organization.status != "active"
+    except AuthenticationUnavailable:
+        raise
+    except Exception as exc:
+        session.rollback()
+        raise AuthenticationUnavailable("Organization authorization state is unavailable") from exc
+    finally:
+        session.close()
+
+
 def require_auth(required_permission: Optional[str] = None):
     """Route decorator enforcing JWT bearer token authentication and permission checks."""
     def is_allowed_before_onboarding(path: str) -> bool:
@@ -1933,6 +2163,8 @@ def require_auth(required_permission: Optional[str] = None):
         allowed_prefixes = (
             "/auth/onboarding",
             "/api/v1/auth/onboarding",
+            "/auth/invitations",
+            "/api/v1/auth/invitations",
             "/providers",
             "/api/v1/mpesa",
             "/mpesa",
@@ -1952,6 +2184,15 @@ def require_auth(required_permission: Optional[str] = None):
         return normalized_path in allowed_exact_paths or any(
             normalized_path == prefix or normalized_path.startswith(prefix + "/")
             for prefix in allowed_prefixes
+        )
+
+    def is_allowed_during_pending_verification(path: str) -> bool:
+        normalized_path = path.rstrip("/")
+        return (
+            normalized_path == "/auth"
+            or normalized_path.startswith("/auth/")
+            or normalized_path == "/api/v1/auth"
+            or normalized_path.startswith("/api/v1/auth/")
         )
 
     def decorator(f):
@@ -2055,6 +2296,28 @@ def require_auth(required_permission: Optional[str] = None):
                     "message": "Complete onboarding before accessing this resource.",
                     "next": "/onboarding",
                 }), 403
+
+            if (
+                getattr(user, "principal_type", "user") == "user"
+                and getattr(user, "onboarding_completed", None) is True
+                and request.method not in {"GET", "HEAD", "OPTIONS"}
+                and not is_allowed_during_pending_verification(request.path)
+            ):
+                try:
+                    verification_pending = _organization_verification_is_pending(user)
+                except AuthenticationUnavailable:
+                    _record_security_event()
+                    return jsonify({
+                        "error": "authorization_unavailable",
+                        "message": "Workspace access is temporarily unavailable.",
+                    }), 503
+                if verification_pending:
+                    _record_security_event()
+                    return jsonify({
+                        "error": "ORGANIZATION_VERIFICATION_REQUIRED",
+                        "code": "ORGANIZATION_VERIFICATION_REQUIRED",
+                        "message": "Workspace changes are unavailable until organization verification is complete.",
+                    }), 403
 
             if getattr(user, "principal_type", "") == "developer_api_key" and user.api_key_ip_allowlist:
                 try:

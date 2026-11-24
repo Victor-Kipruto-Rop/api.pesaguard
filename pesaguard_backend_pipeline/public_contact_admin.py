@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import html
-import os
 import uuid
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Any

@@ -174,8 +174,12 @@ def process_outbox_once(
                 from .providers.factory import build_default_provider_for_channel
                 provider = build_default_provider_for_channel(channel)
             elif use_configured_provider_factory and channel is CommunicationChannel.EMAIL:
-                from .providers.factory import build_default_provider_for_channel
-                provider = build_default_provider_for_channel(channel)
+                if notification.template_id == "onboarding.application_submission_confirmation":
+                    from .providers.email import CentralizedTransactionalEmailProvider
+                    provider = CentralizedTransactionalEmailProvider()
+                else:
+                    from .providers.factory import build_default_provider_for_channel
+                    provider = build_default_provider_for_channel(channel)
             else:
                 provider = provider_factory()
             variables = dict(notification.metadata_json or {})

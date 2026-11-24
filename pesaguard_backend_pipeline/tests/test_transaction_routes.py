@@ -269,6 +269,82 @@ def test_dashboard_overview_returns_persisted_metrics_for_current_tenant_only(da
     assert payload["discrepancies"]["open"] == 1
     assert payload["discrepancies"]["by_severity"] == {"warning": 1}
 
+
+def test_dashboard_overview_validates_period_and_returns_period_sections(dashboard_api, monkeypatch):
+    dashboard = dashboard_api
+    client = dashboard.app.test_client()
+    monkeypatch.setattr(
+        dashboard,
+        "runtime_config",
+        replace(dashboard.runtime_config, tenant_id="tenant-period"),
+    )
+
+    assert _create(client, "tenant-period", "period-tx", "period-key").status_code == 200
+
+    valid = client.get(
+        "/api/v1/dashboard/overview",
+        query_string={
+            "from": "2026-09-01",
+            "to": "2026-09-30",
+            "timezone": "Africa/Nairobi",
+            "interval": "day",
+        },
+    )
+    assert valid.status_code == 200
+    period_payload = valid.get_json()
+    assert period_payload["period"]["timezone"] == "Africa/Nairobi"
+    assert period_payload["period"]["interval"] == "day"
+    assert "kpis" in period_payload
+    assert "reconciliation" in period_payload
+    assert "risk" in period_payload
+    assert "mpesa" in period_payload
+    assert "processing" in period_payload
+
+    invalid_timezone = client.get(
+        "/api/v1/dashboard/overview",
+        query_string={"timezone": "Not/A-Timezone"},
+    )
+    assert invalid_timezone.status_code == 400
+    assert invalid_timezone.get_json()["error"] == "invalid_timezone"
+
+    invalid_range = client.get(
+        "/api/v1/dashboard/overview",
+        query_string={"from": "2026-10-02", "to": "2026-10-01"},
+    )
+    assert invalid_range.status_code == 400
+    assert invalid_range.get_json()["error"] == "invalid_date_range"
+
+
+def test_dashboard_unified_search_is_tenant_scoped(dashboard_api, monkeypatch):
+    dashboard = dashboard_api
+    client = dashboard.app.test_client()
+    monkeypatch.setattr(
+        dashboard,
+        "runtime_config",
+        replace(dashboard.runtime_config, tenant_id="tenant-search"),
+    )
+
+    assert _create(client, "tenant-search", "SEARCH-TENANT-A", "search-key-a").status_code == 200
+    assert _create(client, "tenant-search-b", "SEARCH-TENANT-B", "search-key-b").status_code == 200
+
+    tenant_a_search = client.get(
+        "/api/v1/search",
+        headers={"X-Tenant-ID": "tenant-search"},
+        query_string={"q": "SEARCH-TENANT"},
+    )
+    assert tenant_a_search.status_code == 200
+    tenant_a_results = tenant_a_search.get_json()["results"]
+    assert any(item["type"] == "transaction" and item["title"] == "SEARCH-TENANT-A" for item in tenant_a_results)
+    assert all(item["id"] != "SEARCH-TENANT-B" for item in tenant_a_results)
+
+    cross_tenant_header = client.get(
+        "/api/v1/search",
+        headers={"X-Tenant-ID": "tenant-search-b"},
+        query_string={"q": "SEARCH-TENANT"},
+    )
+    assert cross_tenant_header.status_code == 404
+
+
 def test_organization_principal_only_sees_its_mpesa_account_transactions(dashboard_api, monkeypatch):
     from types import SimpleNamespace
 

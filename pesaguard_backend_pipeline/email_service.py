@@ -13,7 +13,6 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
-import requests
 from email_branding import escape_email_value, render_branded_email
 from environment import load_backend_env
 from localization_utils import format_ke_currency, format_ke_datetime, normalise_locale

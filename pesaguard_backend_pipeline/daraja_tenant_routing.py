@@ -7,7 +7,6 @@ fields and request headers are never used as authority.
 from __future__ import annotations
 
 import re
-from typing import Optional
 
 from sqlalchemy.orm import sessionmaker
 

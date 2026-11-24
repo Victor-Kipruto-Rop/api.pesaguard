@@ -53,7 +53,7 @@ from webauthn.helpers.structs import (
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 from flask import Flask, Response, jsonify, redirect, request, g, send_file
-from sqlalchemy import create_engine, func
+from sqlalchemy import create_engine, func, or_
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import SQLAlchemyError
@@ -64,7 +64,7 @@ from werkzeug.utils import secure_filename
 from werkzeug.exceptions import HTTPException
 
 from pesaguard_backend_pipeline.webhook_manager import WebhookManager
-from pesaguard_backend_pipeline.auth_rbac import AuthenticationUnavailable, AuthRBAC, IdentityAccessService, RefreshTokenRotationInProgress, _jwt_signing_key, configure_revocation_store, require_auth, require_tenant_access, require_resource_access, get_current_user
+from pesaguard_backend_pipeline.auth_rbac import AuthenticationUnavailable, AuthRBAC, IdentityAccessService, RefreshTokenRotationInProgress, _jwt_signing_key, configure_revocation_store, require_auth, require_tenant_access, require_resource_access, get_current_user, session_policy_for_roles
 from pesaguard_backend_pipeline.rate_limiter import ENABLE_REDIS_RATE_LIMITING, RateLimiter, rate_limit, get_rate_limit_status
 from pesaguard_backend_pipeline.email_service import EmailService
 from pesaguard_backend_pipeline.escalation_engine import EscalationEngine
@@ -80,6 +80,14 @@ from pesaguard_backend_pipeline.models import (
     GoogleOAuthState,
     UserIdentity,
     OnboardingEvidenceDocument,
+    OnboardingSubmission,
+    OnboardingSubmissionRevision,
+    OnboardingApplicationDecision,
+    OnboardingInformationRequest,
+    OnboardingReapplication,
+    OnboardingAppeal,
+    TenantLifecycleEvent,
+    OnboardingAgreementAcceptance,
     OrganizationInvitation,
     DeviceIdentity,
     PasswordCredential,
@@ -89,7 +97,19 @@ from pesaguard_backend_pipeline.models import (
     PasswordResetRequestLimit,
     EmailNotification,
     Organization,
+    OrganizationApproval,
     OrganizationMembership,
+    AssistedOnboardingCase,
+    OnboardingTimelineEvent,
+    OnboardingPartner,
+    PartnerReferral,
+    PartnerReferralAttribution,
+    OnboardingProvisioningJob,
+    OnboardingInAppNotification,
+    MpesaIntegration,
+    MpesaServiceConfiguration,
+    PaymentProvider,
+    PublicStatusSnapshot,
     Team,
     UserSession,
     ApiKeyRecord,
@@ -146,6 +166,21 @@ from pesaguard_backend_pipeline.app import app
 
 if getattr(app, "_got_first_request", False):
     app._got_first_request = False
+
+from pesaguard_backend_pipeline.onboarding_workflow_routes import (
+    _event as _onboarding_event,
+    _notify as _onboarding_notify,
+    _serialize_information_request,
+    bp as onboarding_workflow_bp,
+)
+from pesaguard_backend_pipeline.assisted_onboarding_intake import (
+    create_assisted_onboarding_blueprint,
+)
+
+if onboarding_workflow_bp.name not in app.blueprints:
+    app.register_blueprint(onboarding_workflow_bp)
+if "assisted_onboarding_intake" not in app.blueprints:
+    app.register_blueprint(create_assisted_onboarding_blueprint())
 
 
 def _idempotent_route(rule, **options):
@@ -1058,7 +1093,10 @@ def _inject_security_headers(response: Response) -> Response:
     response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     request_path = request.path.rstrip("/")
     if "/auth/" in request_path or request_path.endswith("/auth"):
-        response.headers["Cache-Control"] = "no-store"
+        if response.cache_control.private:
+            response.cache_control.no_store = True
+        else:
+            response.headers["Cache-Control"] = "no-store"
         response.headers["Pragma"] = "no-cache"
     if request_path.endswith("/auth/logout") and response.status_code < 400:
         _delete_auth_refresh_cookie(response)
@@ -2613,10 +2651,10 @@ def _record_mfa_event(
 
 
 def _mfa_is_required(user_record: UserAccount) -> bool:
-    """Require factors for configured roles when enterprise enforcement is on."""
+    """Require factors only when tenant MFA enrollment enforcement is explicitly enabled."""
     policy = _mfa_policy_for_tenant(user_record.tenant_id)
     roles = {AuthRBAC.normalize_role_name(role) for role in (user_record.roles or [])}
-    enforced = os.getenv("PESAGUARD_MFA_ADMIN_ENFORCED", "1").strip().lower() in {"1", "true", "yes"}
+    enforced = os.getenv("PESAGUARD_MFA_ADMIN_ENFORCED", "0").strip().lower() in {"1", "true", "yes"}
     return enforced and bool(roles.intersection(policy["required_for_roles"]))
 
 
@@ -2848,9 +2886,9 @@ def _create_session_record(
     roles = AuthRBAC._normalize_roles_for_token(list(user_record.roles or []) or ["operator"])
     permissions = AuthRBAC._get_permissions_for_roles(roles)
     organization_id = organization_id or str(attributes.get("organization_id") or "").strip() or None
-    absolute_expires_at = now + timedelta(days=max(1, int(os.getenv("PESAGUARD_SESSION_ABSOLUTE_TIMEOUT_DAYS", "30"))))
     session = SessionLocal()
     try:
+        device = None
         if device_id:
             device = _upsert_device_identity(
                 session,
@@ -2863,6 +2901,14 @@ def _create_session_record(
             )
             if device.revoked_at is not None:
                 raise ValueError("revoked device cannot create a new session")
+        trusted_device = bool(
+            device
+            and device.trusted
+            and device.trusted_expires_at
+            and not _is_expired(device.trusted_expires_at)
+        )
+        session_policy = session_policy_for_roles(roles, trusted_device=trusted_device)
+        absolute_expires_at = now + timedelta(seconds=session_policy["absolute_lifetime_seconds"])
         session.add(UserSession(
             id=session_id,
             tenant_id=user_record.tenant_id,
@@ -2876,7 +2922,10 @@ def _create_session_record(
             active=True,
             issued_at=now,
             last_activity_at=now,
-            expires_at=absolute_expires_at,
+            expires_at=min(
+                now + timedelta(seconds=session_policy["idle_timeout_seconds"]),
+                absolute_expires_at,
+            ),
             absolute_expires_at=absolute_expires_at,
             authentication_method=authentication_method,
             mfa_verified=mfa_verified,
@@ -2887,6 +2936,7 @@ def _create_session_record(
                 "onboarding_completed": bool(attributes.get("onboarding_completed", False)),
                 "roles": roles,
                 "permissions": permissions,
+                "session_policy": session_policy,
                 "risk": {
                     "score": (risk_result or {}).get("risk_score", 0),
                     "level": (risk_result or {}).get("risk_level", "low"),
@@ -3700,7 +3750,7 @@ def login():
             )
         if _mfa_is_required(user_record) and not user_record.mfa_enabled:
             _authentication_audit(tenant_id, "login.failed", "denied", user_id=user_record.id, identifier=str(username), reason="mfa_enrollment_required")
-            return jsonify({"error": "mfa_enrollment_required", "message": "Administrator MFA enrollment is required before login."}), 403
+            return jsonify({"error": "mfa_enrollment_required", "message": "Additional sign-in verification is required. Contact your workspace administrator."}), 403
         mfa_verified = False
         if user_record.mfa_enabled or risk_requires_mfa:
             mfa_code = data.get("mfa_code") or data.get("totp_code") or data.get("recovery_code")
@@ -4442,7 +4492,7 @@ def verify_email():
 
 
 _ONBOARDING_STEPS = {
-    "organization", "verification", "sources", "security", "review",
+    "organization", "verification", "sources", "review",
 }
 _ONBOARDING_ORGANIZATION_FIELDS = {
     "organization_name", "organization_description", "legal_registered_name",
@@ -4464,11 +4514,21 @@ _ONBOARDING_STEP_FIELDS = {
     },
     "sources": {
         "payment_source", "record_source", "selected_source_ids",
-        "selected_service_ids", "financial_source_configurations",
+        "selected_service_ids", "financial_source_configurations", "monthly_volume",
         "mpesa_configuration_draft", "use_cases",
     },
-    "security": set(),
     "review": {"terms_accepted"},
+}
+_ONBOARDING_REPRESENTATIVE_STEP_FIELDS = {
+    "organization": _ONBOARDING_ORGANIZATION_FIELDS | {"use_cases"},
+    "verification": {
+        "ownership_records", "authorized_representatives",
+        "submitter_is_director", "license_sector",
+    },
+    "sources": {
+        "payment_source", "record_source", "selected_source_ids",
+        "use_cases", "monthly_volume",
+    },
 }
 _ONBOARDING_DOCUMENT_TYPES = {
     "certificate_of_incorporation",
@@ -4487,9 +4547,61 @@ _ONBOARDING_WIZARD_STEPS = (
     "organization",
     "verification",
     "sources",
-    "security",
     "review",
 )
+
+
+class _AssistedCaseEvidenceConflict(Exception):
+    def __init__(self, code: str):
+        self.code = code
+
+
+class _OnboardingDocumentRequirementsConfigurationError(ValueError):
+    pass
+
+
+def _validated_onboarding_evidence_upload(upload):
+    if upload is None:
+        return None, ("missing_document", "Choose a file to upload.", 400)
+    file_name = secure_filename(upload.filename or "")
+    if not file_name or len(file_name) > 255:
+        return None, ("invalid_document_name", "The file name is invalid.", 400)
+    content = upload.stream.read(_MAX_ONBOARDING_EVIDENCE_BYTES + 1)
+    if not content:
+        return None, ("empty_document", "The selected file is empty.", 400)
+    if len(content) > _MAX_ONBOARDING_EVIDENCE_BYTES:
+        return None, ("document_too_large", "Choose a file no larger than 10 MB.", 413)
+
+    content_type = (upload.mimetype or "").lower()
+    extension = file_name.rsplit(".", 1)[-1].lower() if "." in file_name else ""
+    content_matches = (
+        (content_type == "application/pdf" and extension == "pdf"
+         and content[:1024].find(b"%PDF-") >= 0 and b"%%EOF" in content[-1024:])
+        or (content_type == "image/jpeg" and extension in {"jpg", "jpeg"}
+            and content.startswith(b"\xff\xd8\xff") and content.endswith(b"\xff\xd9"))
+        or (content_type == "image/png" and extension == "png"
+            and content.startswith(b"\x89PNG\r\n\x1a\n") and b"IEND" in content[-16:])
+    )
+    if not content_matches:
+        return None, (
+            "invalid_document_content",
+            "The file extension, media type, or file signature is invalid. Upload a valid PDF, JPG, or PNG.",
+            400,
+        )
+    return (file_name, content_type, content), None
+
+
+def _assisted_case_can_collect_evidence(session, case: AssistedOnboardingCase) -> bool:
+    if case.status in {
+        "submitted", "under_review", "approved", "provisioning", "active",
+        "rejected", "withdrawn", "closed", "cancelled",
+    }:
+        return False
+    application_status = session.query(OnboardingSubmission.application_status).filter_by(
+        tenant_id=case.tenant_id,
+        organization_id=case.organization_id,
+    ).scalar()
+    return application_status is None or application_status == "ACTION_REQUIRED"
 
 
 def _default_onboarding_data(account: UserAccount, display_name: str) -> Dict[str, Any]:
@@ -4576,9 +4688,8 @@ def _onboarding_step_statuses(
             "workspace_slug",
         )),
         "verification": verification_status in {"review_required", "verified", "not_required"},
-        "sources": bool(data.get("selected_source_ids")),
-        "security": current_step in {"review", "complete"},
-        "review": bool(data.get("terms_accepted")) and verification_status == "verified",
+        "sources": bool(data.get("selected_source_ids")) or current_step in {"review", "complete"},
+        "review": bool(data.get("terms_accepted")) and verification_status in {"review_required", "verified"},
     }
     current_wizard_step = current_step if current_step in _ONBOARDING_WIZARD_STEPS else "organization"
     current_index = _ONBOARDING_WIZARD_STEPS.index(current_wizard_step)
@@ -4604,15 +4715,386 @@ def _onboarding_state(
     activation_status: str = "DRAFT",
 ) -> Dict[str, Any]:
     statuses = _onboarding_step_statuses(data, current_step, verification_status)
+    completed_count = sum(status == "COMPLETED" for status in statuses.values())
+    completion_percentage = int(round((completed_count / len(_ONBOARDING_WIZARD_STEPS)) * 100))
     return {
         "current_step": current_step,
         "completed_steps": [
             step for step, status in statuses.items() if status == "COMPLETED"
         ],
         "step_statuses": statuses,
+        "completion_percentage": completion_percentage,
         "last_saved_at": last_saved_at,
         "activation_status": activation_status,
     }
+
+
+_CANONICAL_ONBOARDING_METHODS = {
+    "SELF_SERVICE",
+    "ASSISTED",
+}
+
+
+def _canonical_application_status(status: str) -> str:
+    return {
+        "queued": "SUBMITTED",
+        "submitted": "SUBMITTED",
+        "needs_information": "ACTION_REQUIRED",
+        "approved": "APPROVED",
+        "rejected": "REJECTED",
+        "queue_failed": "PROVISIONING_FAILED",
+    }.get(str(status or "").strip().lower(), "DRAFT")
+
+
+def _onboarding_method_from_attributes(attributes: Dict[str, Any]) -> str:
+    method = str(attributes.get("onboarding_method") or "").strip().upper()
+    if method in _CANONICAL_ONBOARDING_METHODS:
+        return method
+    if method == "ADMIN_PROVISIONED":
+        return "ASSISTED"
+    return "SELF_SERVICE"
+
+
+def _onboarding_application_version(
+    organization_id: str,
+    data: Dict[str, Any],
+    agreements: Dict[str, str],
+    documents: list[Dict[str, Any]],
+    application_state: Dict[str, Any] | None = None,
+) -> str:
+    material = {
+        "organization_id": organization_id,
+        "onboarding_data": data,
+        "agreements": agreements,
+        "documents": documents,
+        "application_state": application_state or {},
+    }
+    canonical = json.dumps(
+        material,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _assigned_assisted_case_for_representative(
+    session,
+    *,
+    tenant_id: str,
+    user_id: str,
+    case_id: str,
+    lock: bool = False,
+) -> tuple[UserAccount, AssistedOnboardingCase, Organization] | None:
+    account_query = session.query(UserAccount).filter_by(
+        id=user_id,
+        tenant_id=tenant_id,
+        status="active",
+    )
+    case_query = session.query(AssistedOnboardingCase).filter_by(
+        id=case_id,
+        tenant_id=tenant_id,
+        assigned_to_user_id=user_id,
+    )
+    if lock:
+        account_query = account_query.with_for_update()
+        case_query = case_query.with_for_update()
+    account = account_query.first()
+    if account is None or not isinstance(account.roles, list):
+        return None
+    roles = {
+        role.strip().lower().replace("_", "-")
+        for role in account.roles
+        if isinstance(role, str)
+    }
+    if not roles.intersection({"operations", "operator", "platform-admin"}):
+        return None
+    case = case_query.first()
+    if case is None or not case.organization_id:
+        return None
+    organization_query = session.query(Organization).filter_by(
+        id=case.organization_id,
+        tenant_id=tenant_id,
+    )
+    if lock:
+        organization_query = organization_query.with_for_update()
+    organization = organization_query.first()
+    if organization is None:
+        return None
+    return account, case, organization
+
+
+def _assisted_case_document_access(
+    session,
+    principal,
+    *,
+    tenant_id: str,
+    user_id: str,
+    case_id: str,
+    lock: bool = False,
+):
+    try:
+        is_manager = AuthRBAC.check_permission(principal, "manage:all_tenants")
+    except AuthenticationUnavailable:
+        return None, _api_error(
+            "authorization_unavailable",
+            "Onboarding document access could not be verified. Try again.",
+            503,
+        )
+    case_query = session.query(AssistedOnboardingCase).filter_by(
+        id=case_id,
+        tenant_id=tenant_id,
+    )
+    if lock:
+        case_query = case_query.with_for_update()
+    case = case_query.first()
+    if case is None:
+        return None, _api_error("assisted_case_not_found", "The assisted onboarding case could not be found.", 404)
+    if is_manager:
+        organization_query = session.query(Organization).filter_by(
+            id=case.organization_id,
+            tenant_id=tenant_id,
+        )
+        if lock:
+            organization_query = organization_query.with_for_update()
+        organization = organization_query.first()
+    else:
+        assigned = _assigned_assisted_case_for_representative(
+            session,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            case_id=case_id,
+            lock=lock,
+        )
+        if assigned is None:
+            return None, _api_error("assisted_case_not_found", "The assisted onboarding case could not be found.", 404)
+        _representative_account, case, organization = assigned
+    if organization is None:
+        return None, _api_error("assisted_case_not_found", "The assisted onboarding case could not be found.", 404)
+    applicant_query = session.query(UserAccount).filter_by(
+        id=organization.owner_user_id,
+        tenant_id=tenant_id,
+        status="active",
+    )
+    if lock:
+        applicant_query = applicant_query.with_for_update()
+    applicant = applicant_query.first()
+    applicant_attributes = dict(applicant.attributes or {}) if applicant is not None else {}
+    assistance = applicant_attributes.get("assisted_document_assistance")
+    if (
+        not applicant_attributes.get("email_verified", False)
+        or not isinstance(assistance, dict)
+        or assistance.get("authorized") is not True
+    ):
+        return None, _api_error(
+            "document_assistance_not_authorized",
+            "The applicant must explicitly authorize representative document assistance first.",
+            403,
+        )
+    return case, None
+
+
+def _onboarding_mpesa_application_state(session, tenant_id: str, organization_id: str) -> list[dict[str, Any]]:
+    integrations = session.query(MpesaIntegration).filter_by(
+        tenant_id=tenant_id,
+        organization_id=organization_id,
+    ).order_by(MpesaIntegration.id.asc()).all()
+    services = session.query(MpesaServiceConfiguration).filter_by(
+        tenant_id=tenant_id,
+        organization_id=organization_id,
+    ).order_by(MpesaServiceConfiguration.id.asc()).all()
+    services_by_integration: dict[str, list[dict[str, Any]]] = {}
+    for service in services:
+        services_by_integration.setdefault(service.integration_id, []).append({
+            "service_code": service.service_code,
+            "requirement_status": service.requirement_status,
+            "configuration_status": service.configuration_status,
+            "authorization_status": service.authorization_status,
+            "verification_status": service.verification_status,
+            "operational_status": service.operational_status,
+            "enabled": bool(service.enabled),
+            "callback_status": service.callback_status,
+            "updated_at": service.updated_at.isoformat(),
+        })
+
+    state = [{
+        "id": integration.id,
+        "environment": integration.environment,
+        "account_type": integration.account_type,
+        "shortcode_masked": ("*" * max(0, len(str(integration.shortcode or "")) - 2))
+        + str(integration.shortcode or "")[-2:],
+        "status": integration.status,
+        "credential_version": integration.credential_version,
+        "updated_at": integration.updated_at.isoformat(),
+        "services": services_by_integration.get(integration.id, []),
+    } for integration in integrations]
+
+    providers = session.query(PaymentProvider).filter_by(
+        tenant_id=tenant_id,
+        organization_id=organization_id,
+        provider_type="mpesa",
+    ).order_by(PaymentProvider.id.asc()).all()
+    integration_provider_ids = {integration.provider_id for integration in integrations}
+    for provider in providers:
+        if provider.id in integration_provider_ids:
+            continue
+        account_configuration = provider.account_configuration or {}
+        api_configuration = provider.api_configuration or {}
+        credentials = provider.credentials or {}
+        shortcode = str(account_configuration.get("shortcode") or "")
+        state.append({
+            "id": provider.id,
+            "environment": str(api_configuration.get("environment") or "sandbox"),
+            "account_type": str(account_configuration.get("account_type") or "PAYBILL"),
+            "shortcode_masked": f"••••{shortcode[-2:]}" if shortcode else "",
+            "status": provider.connection_status,
+            "credentials_configured": all(
+                isinstance(credentials.get(field), dict)
+                for field in ("consumer_key", "consumer_secret")
+            ),
+            "callback_status": str((provider.health_details or {}).get("callback_status") or "not_registered"),
+            "updated_at": provider.updated_at.isoformat(),
+        })
+    return state
+
+
+def _required_onboarding_documents(data: Dict[str, Any]) -> set[str]:
+    default_requirements = {
+        "certificate_of_incorporation",
+        "beneficial_ownership_disclosure",
+        "kra_pin_certificate",
+        "authorized_signatory_id",
+    }
+    configured_requirements = os.getenv("PESAGUARD_ONBOARDING_DOCUMENT_REQUIREMENTS", "").strip()
+    if configured_requirements:
+        try:
+            parsed_requirements = json.loads(configured_requirements)
+        except json.JSONDecodeError as exc:
+            raise _OnboardingDocumentRequirementsConfigurationError(
+                "PESAGUARD_ONBOARDING_DOCUMENT_REQUIREMENTS must contain a JSON object.",
+            ) from exc
+        if not isinstance(parsed_requirements, dict) or len(parsed_requirements) > 32:
+            raise _OnboardingDocumentRequirementsConfigurationError(
+                "PESAGUARD_ONBOARDING_DOCUMENT_REQUIREMENTS must map organization types to document lists.",
+            )
+        requirements_by_type: dict[str, set[str]] = {}
+        for organization_type, document_types in parsed_requirements.items():
+            normalized_type = str(organization_type or "").strip().upper()
+            if (
+                not re.fullmatch(r"[A-Z0-9 _-]{1,64}", normalized_type)
+                or normalized_type in requirements_by_type
+                or not isinstance(document_types, list)
+                or len(document_types) > len(_ONBOARDING_DOCUMENT_TYPES)
+            ):
+                raise _OnboardingDocumentRequirementsConfigurationError(
+                    "PESAGUARD_ONBOARDING_DOCUMENT_REQUIREMENTS contains an invalid entry.",
+                )
+            normalized_documents = {
+                str(document_type or "").strip().lower()
+                for document_type in document_types
+            }
+            if (
+                len(normalized_documents) != len(document_types)
+                or not normalized_documents.issubset(_ONBOARDING_DOCUMENT_TYPES)
+            ):
+                raise _OnboardingDocumentRequirementsConfigurationError(
+                    "PESAGUARD_ONBOARDING_DOCUMENT_REQUIREMENTS contains an unsupported document type.",
+                )
+            requirements_by_type[normalized_type] = normalized_documents
+        organization_type = str(data.get("organization_type") or "").strip().upper()
+        required = requirements_by_type.get(
+            organization_type,
+            requirements_by_type.get("DEFAULT", default_requirements),
+        ).copy()
+    else:
+        required = default_requirements
+    if data.get("license_sector") != "not_applicable":
+        required.add("regulatory_license")
+    if data.get("submitter_is_director", True) is False:
+        required.add("authorization_letter")
+    return required
+
+
+def _configured_onboarding_agreements() -> list[dict[str, Any]]:
+    definitions = (
+        ("terms_of_service", "Terms of Service", "PESAGUARD_ONBOARDING_TERMS"),
+        ("privacy_policy", "Privacy Policy", "PESAGUARD_ONBOARDING_PRIVACY"),
+        ("data_processing_agreement", "Data Processing Agreement", "PESAGUARD_ONBOARDING_DPA"),
+    )
+    agreements: list[dict[str, Any]] = []
+    for agreement_id, title, prefix in definitions:
+        version = os.getenv(f"{prefix}_VERSION", "").strip()
+        document_url = os.getenv(f"{prefix}_URL", "").strip()
+        parsed_url = urlparse(document_url)
+        hostname = (parsed_url.hostname or "").lower()
+        valid_url = (
+            parsed_url.scheme == "https"
+            and hostname in {"pesaguard.co.ke", "www.pesaguard.co.ke"}
+            and not parsed_url.username
+            and not parsed_url.password
+            and not parsed_url.fragment
+            and len(document_url) <= 2048
+        )
+        available = bool(version and len(version) <= 80 and valid_url)
+        agreements.append({
+            "id": agreement_id,
+            "title": title,
+            "version": version if available else None,
+            "url": document_url if available else None,
+            "required": True,
+            "available": available,
+        })
+    return agreements
+
+
+def _onboarding_platform_services(session) -> list[dict[str, Any]]:
+    definitions = (
+        ("transaction-processing", "Transaction Processing"),
+        ("reconciliation", "Reconciliation Engine"),
+        ("risk-fraud", "Fraud & Anomaly Detection"),
+        ("reports-exports", "Reporting Suite"),
+        ("notifications-email", "Notifications & Alerts"),
+        ("authentication-access", "Audit & Access Control"),
+    )
+    snapshot = session.query(PublicStatusSnapshot).order_by(
+        PublicStatusSnapshot.checked_at.desc(),
+    ).first()
+    service_statuses: dict[str, str] = {}
+    checked_at = None
+    snapshot_is_current = False
+    if snapshot is not None:
+        checked_at = snapshot.checked_at
+        normalized_checked_at = (
+            checked_at.replace(tzinfo=timezone.utc)
+            if checked_at.tzinfo is None
+            else checked_at.astimezone(timezone.utc)
+        )
+        snapshot_is_current = (_now_utc() - normalized_checked_at).total_seconds() <= 300
+        raw_services = snapshot.services if isinstance(snapshot.services, list) else []
+        for service in raw_services:
+            if not isinstance(service, dict):
+                continue
+            service_id = service.get("id")
+            service_status = service.get("status")
+            if isinstance(service_id, str) and isinstance(service_status, str):
+                service_statuses[service_id] = service_status.lower()
+    safe_statuses = {"operational", "degraded", "outage"}
+    return [{
+        "id": service_id,
+        "name": name,
+        "status": (
+            service_statuses[service_id]
+            if snapshot_is_current and service_statuses.get(service_id) in safe_statuses
+            else "unknown"
+        ),
+        "checked_at": (
+            checked_at.astimezone(timezone.utc).isoformat()
+            if checked_at is not None and checked_at.tzinfo is not None
+            else checked_at.replace(tzinfo=timezone.utc).isoformat()
+            if checked_at is not None
+            else None
+        ),
+    } for service_id, name in definitions]
 
 
 def _ensure_onboarding_organization(
@@ -4623,6 +5105,7 @@ def _ensure_onboarding_organization(
 ) -> tuple[Optional[Organization], Optional[str]]:
     tenant_id = str(account.tenant_id or "default")
     user_id = str(account.id)
+    onboarding_method = _onboarding_method_from_attributes(attributes)
     organization_id = str(attributes.get("organization_id") or "").strip()
     organization = None
     if organization_id:
@@ -4656,6 +5139,20 @@ def _ensure_onboarding_organization(
     if duplicate is not None and (organization is None or duplicate.id != organization.id):
         return None, "slug_taken"
 
+    registration_number = str(data.get("registration_number") or "").strip()
+    registration_digest = None
+    if registration_number:
+        normalized_registration = re.sub(r"[^A-Za-z0-9]", "", registration_number).upper()
+        registration_digest = hashlib.sha256(normalized_registration.encode("utf-8")).hexdigest()
+        duplicate_registration = session.query(Organization).filter(
+            Organization.tenant_id == tenant_id,
+            Organization.registration_number_digest == registration_digest,
+        ).first()
+        if duplicate_registration is not None and (
+            organization is None or duplicate_registration.id != organization.id
+        ):
+            return None, "duplicate_registration"
+
     if organization is None:
         organization = Organization(
             id=f"org_{uuid.uuid4().hex[:12]}",
@@ -4663,6 +5160,8 @@ def _ensure_onboarding_organization(
             name=workspace_name[:160],
             slug=requested_slug,
             owner_user_id=user_id,
+            onboarding_method=onboarding_method,
+            registration_number_digest=registration_digest,
             status="draft",
             settings={},
             created_at=_now_utc(),
@@ -4673,10 +5172,32 @@ def _ensure_onboarding_organization(
     else:
         organization.name = workspace_name[:160]
         organization.slug = requested_slug
+        if organization.registration_number_digest is None:
+            organization.registration_number_digest = registration_digest
         if organization.status != "active":
             organization.status = "draft"
 
     attributes["organization_id"] = organization.id
+    attributes["onboarding_method"] = organization.onboarding_method
+    if organization.owner_user_id == user_id:
+        membership = session.query(OrganizationMembership).filter_by(
+            tenant_id=tenant_id,
+            organization_id=organization.id,
+            user_id=user_id,
+        ).with_for_update().first()
+        if membership is None:
+            session.add(OrganizationMembership(
+                id=f"member_{uuid.uuid4().hex[:12]}",
+                tenant_id=tenant_id,
+                user_id=user_id,
+                organization_id=organization.id,
+                role="owner",
+                active=True,
+                created_at=_now_utc(),
+            ))
+        elif not membership.active or membership.role != "owner":
+            membership.active = True
+            membership.role = "owner"
     return organization, None
 
 
@@ -4992,6 +5513,17 @@ def get_onboarding_status():
         identity = session.get(UserIdentity, account.id)
         attributes = dict(account.attributes or {})
         onboarding_completed = bool(attributes.get("onboarding_completed", False))
+        document_assistance = attributes.get("assisted_document_assistance")
+        document_assistance_authorized = (
+            isinstance(document_assistance, dict)
+            and document_assistance.get("authorized") is True
+        )
+        document_assistance_updated_at = (
+            document_assistance.get("updated_at")
+            if isinstance(document_assistance, dict)
+            and isinstance(document_assistance.get("updated_at"), str)
+            else None
+        )
         display_name = (
             (identity.display_name if identity else None)
             or " ".join(filter(None, (identity.first_name, identity.last_name))) if identity else None
@@ -5002,16 +5534,28 @@ def get_onboarding_status():
         except (ValueError, TypeError):
             logger.exception("Persisted onboarding draft is unreadable (user_id=%s).", user_id)
             return _api_error("onboarding_draft_unavailable", "Saved onboarding data could not be loaded. Contact support.", 500)
-        organization_id = str(attributes.get("organization_id") or "")
+        organization_id = _onboarding_organization_id(session, user_id, tenant_id) or ""
         organization = session.query(Organization).filter_by(
             id=organization_id,
             tenant_id=tenant_id,
-            owner_user_id=user_id,
         ).first() if organization_id else None
         organization_settings = dict(organization.settings or {}) if organization else {}
         saved_state = organization_settings.get("onboarding_state", {})
         if not isinstance(saved_state, dict):
             saved_state = {}
+        submission = session.query(OnboardingSubmission).filter_by(
+            tenant_id=tenant_id,
+            organization_id=organization.id,
+        ).order_by(OnboardingSubmission.created_at.desc()).first() if organization else None
+        activation_workflow = session.query(OrganizationApproval).filter_by(
+            id=submission.activation_workflow_id,
+            tenant_id=tenant_id,
+            organization_id=organization.id,
+        ).first() if submission and organization else None
+        decision = session.query(OnboardingApplicationDecision).filter_by(
+            tenant_id=tenant_id,
+            submission_id=submission.id,
+        ).order_by(OnboardingApplicationDecision.decided_at.desc()).first() if submission else None
         verification = attributes.get("organization_verification", {})
         verification_status = (
             str(verification.get("status", "not_started"))
@@ -5024,18 +5568,36 @@ def get_onboarding_status():
         if onboarding_completed:
             current_step = "complete"
         elif current_step == "reconciliation":
-            current_step = "security" if onboarding_data.get("selected_source_ids") else "sources"
+            current_step = "review" if onboarding_data.get("selected_source_ids") else "sources"
+        elif current_step == "security":
+            current_step = "review"
         elif current_step not in _ONBOARDING_STEPS and current_step != "welcome":
             current_step = "organization"
+        workspace_is_active = (
+            organization is not None
+            and str(organization.status or "").strip().lower() == "active"
+            and verification_status in {"verified", "not_required"}
+        )
+        if submission is not None:
+            activation_status = (
+                "ACTIVE"
+                if workspace_is_active
+                and getattr(submission, "application_status", None) == "ACTIVE"
+                and getattr(submission, "provisioning_status", None) == "ACTIVE"
+                else "PENDING_VERIFICATION"
+            )
+        else:
+            activation_status = (
+                "ACTIVE" if onboarding_completed and workspace_is_active
+                else "PENDING_VERIFICATION" if onboarding_completed
+                else str(saved_state.get("activation_status") or "DRAFT")
+            )
         state = _onboarding_state(
             onboarding_data,
             str(current_step),
             verification_status,
             last_saved_at=saved_state.get("last_saved_at"),
-            activation_status=(
-                "ACTIVE" if onboarding_completed
-                else str(saved_state.get("activation_status") or "DRAFT")
-            ),
+            activation_status=activation_status,
         )
         return jsonify({
             "onboarding_required": not onboarding_completed,
@@ -5046,14 +5608,180 @@ def get_onboarding_status():
             "organization_id": organization_id or None,
             "completed_steps": state["completed_steps"],
             "step_statuses": state["step_statuses"],
+            "completion_percentage": state["completion_percentage"],
             "last_saved_at": state["last_saved_at"],
             "activation_status": state["activation_status"],
+            "onboarding_method": _onboarding_method_from_attributes(attributes),
+            "assisted_document_assistance_authorized": document_assistance_authorized,
+            "assisted_document_assistance_updated_at": document_assistance_updated_at,
+            **({
+                "application": {
+                    "reference": submission.application_reference,
+                    "status": getattr(submission, "application_status", None) or _canonical_application_status(submission.status),
+                    "legacy_status": submission.status,
+                    "onboarding_method": getattr(submission, "onboarding_method", None) or "SELF_SERVICE",
+                    "current_step": getattr(submission, "current_step", None) or "review",
+                    "organization_verification_status": getattr(submission, "organization_verification_status", None) or "NOT_STARTED",
+                    "provisioning_status": getattr(submission, "provisioning_status", None) or "NOT_STARTED",
+                    "integration_status": getattr(submission, "integration_status", None) or "NOT_CONFIGURED",
+                    "customer_status_explanation": getattr(submission, "customer_status_explanation", None),
+                    "customer_reason": decision.customer_reason if decision else None,
+                    "reapplication_allowed": bool(decision and decision.reapplication_allowed),
+                    "appeal_allowed": bool(decision and decision.appeal_allowed),
+                    "appeal_deadline": decision.appeal_deadline.isoformat() if decision and decision.appeal_deadline else None,
+                    "workflow_status": activation_workflow.status if activation_workflow else "unavailable",
+                    "submitted_at": submission.submitted_at.isoformat() if submission.submitted_at else None,
+                    "review_message": (
+                        str(activation_workflow.reason or "")[:2000]
+                        if submission.status == "needs_information" and activation_workflow else None
+                    ),
+                }
+            } if submission else {}),
             "user": {
                 "display_name": display_name,
                 "email": account.email,
                 "email_verified": bool(attributes.get("email_verified", False)),
             },
         }), 200
+
+
+@_idempotent_route("/auth/onboarding/representative-document-assistance", methods=["POST"])
+@require_auth()
+def update_assisted_document_assistance_authorization():
+    principal = getattr(g, "user", None)
+    user_id = str(getattr(principal, "user_id", "") or "").strip()
+    tenant_id = str(getattr(principal, "tenant_id", "default") or "default").strip() or "default"
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or set(payload) != {"authorized"} or not isinstance(payload["authorized"], bool):
+        return _api_error(
+            "invalid_document_assistance_consent",
+            "Choose whether to authorize or revoke representative document assistance.",
+            400,
+            {"field": "authorized"},
+        )
+    authorized = payload["authorized"]
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(
+            id=user_id,
+            tenant_id=tenant_id,
+            status="active",
+        ).first()
+        if account is None:
+            return _api_error("user_not_found", "Authenticated user could not be resolved.", 404)
+        attributes = dict(account.attributes or {})
+        if (
+            not attributes.get("email_verified", False)
+            or str(attributes.get("onboarding_method") or "").upper() != "ASSISTED"
+        ):
+            return _api_error(
+                "assisted_applicant_required",
+                "Only a verified assisted-onboarding applicant can manage this authorization.",
+                403,
+            )
+        case_id = str(attributes.get("assisted_case_id") or "").strip()
+        organization_id = str(attributes.get("organization_id") or "").strip()
+        case = session.query(AssistedOnboardingCase).filter_by(
+            id=case_id,
+            tenant_id=tenant_id,
+            organization_id=organization_id,
+        ).with_for_update().first() if organization_id and case_id else None
+        organization = session.query(Organization).filter_by(
+            id=organization_id,
+            tenant_id=tenant_id,
+            owner_user_id=user_id,
+            onboarding_method="ASSISTED",
+        ).with_for_update().first() if organization_id else None
+        account = session.query(UserAccount).filter_by(
+            id=user_id,
+            tenant_id=tenant_id,
+            status="active",
+        ).with_for_update().first()
+        attributes = dict(account.attributes or {}) if account is not None else {}
+        if (
+            account is None
+            or not attributes.get("email_verified", False)
+            or str(attributes.get("onboarding_method") or "").upper() != "ASSISTED"
+            or str(attributes.get("organization_id") or "").strip() != organization_id
+            or str(attributes.get("assisted_case_id") or "").strip() != case_id
+        ):
+            return _api_error(
+                "assisted_applicant_required",
+                "Only a verified assisted-onboarding applicant can manage this authorization.",
+                403,
+            )
+        if organization is None or case is None:
+            return _api_error(
+                "assisted_case_not_found",
+                "The associated assisted onboarding case could not be found.",
+                404,
+            )
+        previous = attributes.get("assisted_document_assistance")
+        previous_authorized = (
+            isinstance(previous, dict) and previous.get("authorized") is True
+        )
+        if previous_authorized == authorized:
+            return jsonify({
+                "authorized": authorized,
+                "updated_at": (
+                    previous.get("updated_at")
+                    if isinstance(previous, dict) else None
+                ),
+            }), 200
+        updated_at = _now_utc()
+        attributes["assisted_document_assistance"] = {
+            "authorized": authorized,
+            "authorized_by_user_id": user_id,
+            "consent_version": "assisted-document-upload-v1",
+            "updated_at": updated_at.isoformat(),
+        }
+        account.attributes = attributes
+        case.updated_at = updated_at
+        _onboarding_event(
+            session,
+            tenant_id=tenant_id,
+            organization_id=organization.id,
+            submission_id=None,
+            event_type=(
+                "assisted_document_assistance_authorized"
+                if authorized else "assisted_document_assistance_revoked"
+            ),
+            idempotency_key=(
+                f"assisted-document-assistance:{case.id}:"
+                f"{int(authorized)}:{updated_at.isoformat()}"
+            ),
+            actor_user_id=user_id,
+            visibility="customer",
+            details={
+                "authorized": authorized,
+                "consent_version": "assisted-document-upload-v1",
+            },
+        )
+        if case.assigned_to_user_id:
+            _onboarding_notify(
+                session,
+                tenant_id=tenant_id,
+                user_id=case.assigned_to_user_id,
+                organization_id=organization.id,
+                notification_type=(
+                    "assisted_document_assistance_authorized"
+                    if authorized else "assisted_document_assistance_revoked"
+                ),
+                title=(
+                    "Document assistance authorized"
+                    if authorized else "Document assistance authorization revoked"
+                ),
+                message=(
+                    "The applicant authorized you to upload onboarding documents."
+                    if authorized else "The applicant revoked representative document upload authorization."
+                ),
+                href="/settings/representative-assisted",
+                idempotency_key=(
+                    f"assisted-document-assistance-notification:{case.id}:"
+                    f"{int(authorized)}:{updated_at.isoformat()}"
+                ),
+            )
+        session.commit()
+        return jsonify({"authorized": authorized, "updated_at": updated_at.isoformat()}), 200
 
 
 def _onboarding_organization_id(session, user_id: str, tenant_id: str) -> Optional[str]:
@@ -5069,15 +5797,34 @@ def _onboarding_organization_id(session, user_id: str, tenant_id: str) -> Option
     organization = session.query(Organization.id).filter_by(
         id=organization_id,
         tenant_id=tenant_id,
-        owner_user_id=user_id,
     ).first()
-    return organization_id if organization is not None else None
+    if organization is None:
+        return None
+    if session.query(Organization.id).filter_by(
+        id=organization_id,
+        tenant_id=tenant_id,
+        owner_user_id=user_id,
+    ).first() is not None:
+        return organization_id
+    membership = session.query(OrganizationMembership.id).filter(
+        OrganizationMembership.tenant_id == tenant_id,
+        OrganizationMembership.organization_id == organization_id,
+        OrganizationMembership.user_id == user_id,
+        OrganizationMembership.active.is_(True),
+        OrganizationMembership.role.in_(("owner", "admin")),
+    ).first()
+    return organization_id if membership is not None else None
 
 
 def _serialize_onboarding_evidence(document: OnboardingEvidenceDocument) -> Dict[str, Any]:
     return {
         "id": document.id,
         "document_type": document.document_type,
+        "version": document.version,
+        "is_current": document.is_current,
+        "verification_status": document.verification_status,
+        "rejection_reason": document.rejection_reason,
+        "expires_at": document.expires_at.isoformat() if document.expires_at else None,
         "file_name": document.file_name,
         "content_type": document.content_type,
         "size_bytes": document.size_bytes,
@@ -5085,9 +5832,288 @@ def _serialize_onboarding_evidence(document: OnboardingEvidenceDocument) -> Dict
         "uploaded_at": document.uploaded_at.isoformat(),
         "storage_status": document.storage_status,
         "organization_id": document.organization_id,
+        "assisted_case_id": document.assisted_case_id,
         "uploaded_by_user_id": document.user_id,
         "download_url": f"/auth/onboarding/verification-documents/{document.id}/download",
     }
+
+
+@_idempotent_route("/auth/onboarding/admin/document-reviews", methods=["GET"])
+@require_auth("manage:all_tenants")
+def list_onboarding_evidence_reviews():
+    try:
+        limit = min(100, max(1, int(request.args.get("limit", "50"))))
+        offset = max(0, int(request.args.get("offset", "0")))
+    except ValueError:
+        return _api_error("invalid_pagination", "Use a valid review queue limit and offset.", 400)
+    review_statuses = {"UPLOADED", "UNDER_REVIEW", "REUPLOAD_REQUIRED", "REJECTED"}
+    with SessionLocal() as session:
+        query = session.query(OnboardingEvidenceDocument, Organization).join(
+            Organization,
+            (Organization.id == OnboardingEvidenceDocument.organization_id)
+            & (Organization.tenant_id == OnboardingEvidenceDocument.tenant_id),
+        ).filter(
+            OnboardingEvidenceDocument.is_current.is_(True),
+            OnboardingEvidenceDocument.storage_status == "stored",
+            OnboardingEvidenceDocument.verification_status.in_(review_statuses),
+        )
+        total = query.count()
+        rows = query.order_by(
+            OnboardingEvidenceDocument.uploaded_at.asc(),
+        ).offset(offset).limit(limit).all()
+        return jsonify({
+            "items": [{
+                "id": document.id,
+                "tenant_id": document.tenant_id,
+                "organization_id": organization.id,
+                "assisted_case_id": document.assisted_case_id,
+                "organization_name": organization.name,
+                "uploaded_by_user_id": document.user_id,
+                "document_type": document.document_type,
+                "version": document.version,
+                "file_name": document.file_name,
+                "content_type": document.content_type,
+                "size_bytes": document.size_bytes,
+                "content_sha256": document.content_sha256,
+                "verification_status": document.verification_status,
+                "rejection_reason": document.rejection_reason,
+                "uploaded_at": document.uploaded_at.isoformat(),
+            } for document, organization in rows],
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+        }), 200
+
+
+@_idempotent_route(
+    "/auth/onboarding/admin/organizations/<organization_id>/documents/<document_id>/download",
+    methods=["GET"],
+)
+@require_auth("manage:all_tenants")
+def download_onboarding_evidence_review_document(organization_id: str, document_id: str):
+    with SessionLocal() as session:
+        document = session.query(OnboardingEvidenceDocument).filter_by(
+            id=document_id,
+            organization_id=organization_id,
+            is_current=True,
+        ).first()
+        if document is None:
+            return _api_error("document_not_found", "The verification document could not be found.", 404)
+        encrypted_payload = document.encrypted_content
+        if document.object_key:
+            try:
+                from r2_storage import R2ObjectStore
+
+                encrypted_payload = R2ObjectStore().get(document.object_key).decode("utf-8")
+            except Exception:
+                logger.exception("Onboarding evidence review download failed (document_id=%s).", document_id)
+                return _api_error("document_unavailable", "The verification document could not be opened.", 503)
+        try:
+            content = base64.b64decode(decrypt_value(encrypted_payload), validate=True)
+        except (ValueError, TypeError):
+            logger.exception("Onboarding evidence review payload could not be decrypted (document_id=%s).", document_id)
+            return _api_error("document_unavailable", "The verification document could not be opened.", 503)
+        if hashlib.sha256(content).hexdigest() != document.content_sha256:
+            return _api_error("document_integrity_failed", "The verification document failed its integrity check.", 409)
+        response = send_file(
+            BytesIO(content),
+            mimetype=document.content_type,
+            as_attachment=True,
+            download_name=document.file_name,
+            max_age=0,
+        )
+        response.headers["Cache-Control"] = "private, no-store"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        return response
+
+
+@_idempotent_route(
+    "/auth/onboarding/admin/documents/<document_id>/review",
+    methods=["POST"],
+)
+@require_auth("manage:all_tenants")
+def review_onboarding_evidence_document(document_id: str):
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or set(payload) != {"decision", "reason"}:
+        return _api_error("invalid_document_review", "Check the document review decision and try again.", 400)
+    decision = payload.get("decision")
+    reason = payload.get("reason")
+    if (
+        decision not in {"verify", "request_reupload"}
+        or not isinstance(reason, str)
+        or len(reason.strip()) > 1000
+        or (decision == "request_reupload" and not reason.strip())
+    ):
+        return _api_error("invalid_document_review", "Provide a valid decision and any required explanation.", 400)
+    idempotency_key = str(request.headers.get("Idempotency-Key") or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9._:-]{8,128}", idempotency_key):
+        return _api_error("invalid_idempotency_key", "A valid Idempotency-Key is required.", 400)
+    actor = getattr(g, "user", None)
+    actor_id = str(getattr(actor, "user_id", "") or "").strip()
+    if not actor_id:
+        return _api_error("document_review_unavailable", "The document review could not be completed.", 403)
+    try:
+        with SessionLocal() as session:
+            with session.begin():
+                document = session.query(OnboardingEvidenceDocument).filter_by(
+                    id=document_id,
+                    is_current=True,
+                    storage_status="stored",
+                ).with_for_update().first()
+                if document is None:
+                    return _api_error("document_not_found", "The verification document could not be found.", 404)
+                if document.storage_status != "stored":
+                    return _api_error("document_not_reviewable", "This document is not securely stored.", 409)
+                request_digest = hashlib.sha256(idempotency_key.encode()).hexdigest()
+                if document.review_idempotency_key == request_digest:
+                    same_decision = (
+                        document.verification_status
+                        == ("VERIFIED" if decision == "verify" else "REUPLOAD_REQUIRED")
+                        and document.rejection_reason == (reason.strip() or None)
+                    )
+                    if same_decision:
+                        return jsonify({
+                            "document_id": document.id,
+                            "status": document.verification_status,
+                            "version": document.version,
+                        }), 200
+                    return _api_error("idempotency_key_reused", "Use a new request key for a different decision.", 409)
+                if document.verification_status not in {
+                    "UPLOADED", "UNDER_REVIEW", "REUPLOAD_REQUIRED", "REJECTED",
+                }:
+                    return _api_error("document_not_reviewable", "This document cannot be reviewed in its current state.", 409)
+                organization = session.query(Organization).filter_by(
+                    id=document.organization_id,
+                    tenant_id=document.tenant_id,
+                ).with_for_update().first()
+                if organization is None:
+                    return _api_error("document_not_found", "The verification document could not be found.", 404)
+                submission = session.query(OnboardingSubmission).filter_by(
+                    tenant_id=document.tenant_id,
+                    organization_id=document.organization_id,
+                ).with_for_update().first()
+                if submission is not None and submission.application_status not in {
+                    "SUBMITTED", "UNDER_REVIEW", "ACTION_REQUIRED",
+                }:
+                    return _api_error(
+                        "document_review_not_allowed",
+                        "Document verification is closed for this application.",
+                        409,
+                    )
+                now = _now_utc()
+                status = "VERIFIED" if decision == "verify" else "REUPLOAD_REQUIRED"
+                customer_reason = reason.strip() or None
+                document.verification_status = status
+                document.reviewed_by_user_id = actor_id
+                document.reviewed_at = now
+                document.review_idempotency_key = request_digest
+                document.rejection_reason = customer_reason
+                if decision == "request_reupload" and submission is not None:
+                    submission.application_status = "ACTION_REQUIRED"
+                    submission.status = "needs_information"
+                    submission.review_status = "action_required"
+                    submission.customer_status_explanation = customer_reason
+                    submission.assigned_reviewer_id = actor_id
+                    submission.updated_at = now
+                    workflow = session.query(OrganizationApproval).filter_by(
+                        id=submission.activation_workflow_id,
+                        tenant_id=document.tenant_id,
+                        organization_id=document.organization_id,
+                    ).with_for_update().first()
+                    if workflow is not None:
+                        workflow.status = "needs_information"
+                        workflow.reason = customer_reason
+                        workflow.approver_id = actor_id
+                        workflow.reviewed_at = now
+                _onboarding_event(
+                    session,
+                    tenant_id=document.tenant_id,
+                    organization_id=document.organization_id,
+                    submission_id=submission.id if submission else None,
+                    event_type="onboarding_document_verified" if decision == "verify" else "onboarding_document_reupload_required",
+                    idempotency_key=f"evidence-review:{document.id}:{request_digest}",
+                    actor_user_id=actor_id,
+                    from_status="UNDER_REVIEW",
+                    to_status=status,
+                    visibility="customer",
+                    details={
+                        "document_type": document.document_type,
+                        "version": document.version,
+                        **({"reason": customer_reason} if customer_reason else {}),
+                    },
+                )
+                notification_user_id = document.user_id
+                if document.assisted_case_id:
+                    case = session.query(AssistedOnboardingCase).filter_by(
+                        id=document.assisted_case_id,
+                        tenant_id=document.tenant_id,
+                        organization_id=document.organization_id,
+                    ).first()
+                    accepted_invitation = session.query(OrganizationInvitation).filter_by(
+                        id=case.invitation_id if case else "",
+                        tenant_id=document.tenant_id,
+                        organization_id=document.organization_id,
+                        status="accepted",
+                        invitation_type="onboarding_admin",
+                    ).first() if case and case.invitation_id else None
+                    if accepted_invitation is not None:
+                        notification_user_id = str(accepted_invitation.accepted_by_user_id or "").strip()
+                    else:
+                        account = session.query(UserAccount).filter_by(
+                            id=document.user_id,
+                            tenant_id=document.tenant_id,
+                        ).first()
+                        account_attributes = dict(account.attributes or {}) if account is not None else {}
+                        if (
+                            account_attributes.get("assisted_case_id") != document.assisted_case_id
+                            or account_attributes.get("organization_id") != document.organization_id
+                        ):
+                            notification_user_id = ""
+                if notification_user_id:
+                    _onboarding_notify(
+                        session,
+                        tenant_id=document.tenant_id,
+                        user_id=notification_user_id,
+                        organization_id=document.organization_id,
+                        notification_type="onboarding_document_review",
+                        title="Document verified" if decision == "verify" else "Document update required",
+                        message=(
+                            f"Your {document.document_type.replace('_', ' ')} document was verified."
+                            if decision == "verify"
+                            else f"Please replace your {document.document_type.replace('_', ' ')} document. {customer_reason}"
+                        ),
+                        href="/onboarding/verification",
+                        idempotency_key=f"evidence-review-notification:{document.id}:{request_digest}",
+                    )
+                session.add(ActionAuditEntry(
+                    id=f"audit_{uuid.uuid4().hex[:32]}",
+                    tenant_id=document.tenant_id,
+                    actor=actor_id,
+                    action="onboarding.document_reviewed",
+                    category="configuration",
+                    outcome="success",
+                    resource_type="organization_document",
+                    resource_id=document.id,
+                    details={
+                        "document_type": document.document_type,
+                        "version": document.version,
+                        "decision": decision,
+                    },
+                    idempotency_key=f"onboarding.document-review:{document.id}:{request_digest}",
+                    created_at=now,
+                ))
+                return jsonify({
+                    "document_id": document.id,
+                    "status": status,
+                    "version": document.version,
+                }), 200
+    except SQLAlchemyError as error:
+        logger.error(
+            "Onboarding evidence review failed (document_id=%s error_type=%s).",
+            document_id,
+            type(error).__name__,
+        )
+        return _api_error("document_review_unavailable", "The document review could not be completed.", 503)
 
 
 @_idempotent_route("/auth/onboarding/verification-documents", methods=["GET"])
@@ -5101,18 +6127,1383 @@ def list_onboarding_verification_documents():
         if organization_id is None:
             return _api_error("onboarding_workspace_unavailable", "Save your organization profile before managing verification documents.", 409)
         documents = session.query(OnboardingEvidenceDocument).filter_by(
-            user_id=user_id, tenant_id=tenant_id, organization_id=organization_id,
-        ).order_by(OnboardingEvidenceDocument.uploaded_at.asc()).all()
+            user_id=user_id,
+            tenant_id=tenant_id,
+            organization_id=organization_id,
+            is_current=True,
+        ).order_by(
+            OnboardingEvidenceDocument.uploaded_at.asc(),
+            OnboardingEvidenceDocument.id.asc(),
+        ).all()
         legacy_documents = session.query(OnboardingEvidenceDocument).filter_by(
-            user_id=user_id, tenant_id=tenant_id, organization_id=None,
+            user_id=user_id,
+            tenant_id=tenant_id,
+            organization_id=None,
+            is_current=True,
         ).order_by(OnboardingEvidenceDocument.uploaded_at.asc()).all()
         for document in legacy_documents:
             document.organization_id = organization_id
         if legacy_documents:
             session.commit()
+        account = session.query(UserAccount).filter_by(id=user_id, tenant_id=tenant_id).first()
+        attributes = dict(account.attributes or {}) if account is not None else {}
+        case_id = str(attributes.get("assisted_case_id") or "").strip()
+        case_documents = []
+        if case_id:
+            case = session.query(AssistedOnboardingCase).filter_by(
+                id=case_id,
+                tenant_id=tenant_id,
+                organization_id=organization_id,
+            ).first()
+            if case is not None:
+                case_documents = session.query(OnboardingEvidenceDocument).filter_by(
+                    tenant_id=tenant_id,
+                    organization_id=organization_id,
+                    assisted_case_id=case_id,
+                    is_current=True,
+                ).order_by(OnboardingEvidenceDocument.uploaded_at.asc()).all()
+        all_documents = {
+            document.id: document
+            for document in documents + legacy_documents + case_documents
+        }
         return jsonify({
-            "documents": [_serialize_onboarding_evidence(item) for item in documents + legacy_documents],
+            "documents": [_serialize_onboarding_evidence(item) for item in all_documents.values()],
         }), 200
+
+
+@_idempotent_route("/auth/onboarding/review/<organization_id>", methods=["GET"])
+@require_auth()
+def get_onboarding_review(organization_id: str):
+    principal = getattr(g, "user", None)
+    user_id = str(getattr(principal, "user_id", "") or "").strip()
+    tenant_id = str(getattr(principal, "tenant_id", "default") or "default").strip() or "default"
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(
+            id=user_id,
+            tenant_id=tenant_id,
+        ).first()
+        if account is None:
+            return _api_error("workspace_not_found", "The requested workspace could not be found.", 404)
+        attributes = dict(account.attributes or {})
+        if str(attributes.get("organization_id") or "") != organization_id:
+            return _api_error("workspace_not_found", "The requested workspace could not be found.", 404)
+        organization = session.query(Organization).filter_by(
+            id=organization_id,
+            tenant_id=tenant_id,
+        ).first()
+        if organization is None:
+            return _api_error("workspace_not_found", "The requested workspace could not be found.", 404)
+        membership = session.query(OrganizationMembership).filter_by(
+            tenant_id=tenant_id,
+            organization_id=organization_id,
+            user_id=user_id,
+            active=True,
+        ).first()
+        if organization.owner_user_id != user_id and (
+            membership is None or membership.role not in {"owner", "admin"}
+        ):
+            return _api_error("workspace_not_found", "The requested workspace could not be found.", 404)
+        identity = session.get(UserIdentity, user_id)
+        display_name = (
+            (identity.display_name if identity else None)
+            or " ".join(filter(None, (identity.first_name, identity.last_name))) if identity else None
+        ) or account.username
+        try:
+            data = _default_onboarding_data(account, display_name)
+            data.update(_read_onboarding_draft(attributes))
+        except (ValueError, TypeError):
+            return _api_error("onboarding_draft_unavailable", "Saved onboarding data could not be loaded.", 500)
+
+        verification = attributes.get("organization_verification", {})
+        if not isinstance(verification, dict):
+            verification = {}
+        verification_status = str(verification.get("status") or "not_started").lower()
+        try:
+            required_documents = _required_onboarding_documents(data)
+        except _OnboardingDocumentRequirementsConfigurationError:
+            logger.exception("Onboarding document requirements configuration is invalid.")
+            return _api_error(
+                "document_requirements_unavailable",
+                "Organization document requirements are temporarily unavailable.",
+                503,
+            )
+        assisted_case_id = str(attributes.get("assisted_case_id") or "").strip()
+        if assisted_case_id and session.query(AssistedOnboardingCase.id).filter_by(
+            id=assisted_case_id,
+            tenant_id=tenant_id,
+            organization_id=organization_id,
+        ).first() is None:
+            assisted_case_id = ""
+        evidence_owner_filter = OnboardingEvidenceDocument.user_id == user_id
+        if assisted_case_id:
+            evidence_owner_filter = or_(
+                evidence_owner_filter,
+                OnboardingEvidenceDocument.assisted_case_id == assisted_case_id,
+            )
+        documents = session.query(OnboardingEvidenceDocument).filter(
+            OnboardingEvidenceDocument.tenant_id == tenant_id,
+            evidence_owner_filter,
+            OnboardingEvidenceDocument.is_current.is_(True),
+            (
+                (OnboardingEvidenceDocument.organization_id == organization_id)
+                | (OnboardingEvidenceDocument.organization_id.is_(None))
+            ),
+        ).order_by(
+            OnboardingEvidenceDocument.uploaded_at.asc(),
+            OnboardingEvidenceDocument.id.asc(),
+        ).all()
+        uploaded_types = {
+            document.document_type
+            for document in documents
+            if document.storage_status == "stored"
+        }
+        missing_documents = sorted(required_documents - uploaded_types)
+
+        agreements = _configured_onboarding_agreements()
+        expected_agreements = {
+            agreement["id"]: agreement["version"]
+            for agreement in agreements
+        }
+        review_document_snapshot = [{
+            "id": document.id,
+            "document_type": document.document_type,
+            "version": document.version,
+            "content_sha256": document.content_sha256,
+            "file_name": document.file_name,
+            "verification_status": document.verification_status,
+            "uploaded_at": document.uploaded_at.isoformat(),
+        } for document in documents if document.storage_status == "stored"]
+        application_version = _onboarding_application_version(
+            organization_id,
+            data,
+            expected_agreements,
+            review_document_snapshot,
+            {
+                "verification_status": verification_status,
+                "verification_policy_version": str(verification.get("policy_version") or ""),
+                "mpesa_configuration": _onboarding_mpesa_application_state(
+                    session,
+                    tenant_id,
+                    organization_id,
+                ),
+            },
+        )
+        missing_agreements = [
+            agreement["id"] for agreement in agreements if not agreement["available"]
+        ]
+        required_profile_fields = {
+            "organization_name": "Enter your organization name.",
+            "organization_type": "Choose an organization type.",
+            "registration_number": "Enter the business registration number.",
+            "tax_identifier": "Enter the organization tax identifier.",
+            "contact_phone": "Enter a valid contact phone number.",
+            "region": "Enter the county or region.",
+            "city": "Enter the town or city.",
+            "physical_address": "Enter the physical address.",
+            "business_email": "Enter a business contact email.",
+            "workspace_name": "Enter a workspace name.",
+            "workspace_slug": "Set a valid workspace identifier.",
+        }
+        missing_profile = [
+            field for field in required_profile_fields
+            if not str(data.get(field) or "").strip()
+        ]
+        blockers: list[dict[str, str]] = []
+        if not attributes.get("email_verified", False):
+            blockers.append({
+                "code": "email_verification_required",
+                "message": "Verify the administrator email before submitting.",
+            })
+        if missing_profile:
+            blockers.extend({
+                "code": "organization_profile_incomplete",
+                "field": field,
+                "message": required_profile_fields[field],
+            } for field in missing_profile)
+        if missing_documents:
+            blockers.append({
+                "code": "verification_documents_required",
+                "message": "Upload all required organization documents before submitting.",
+            })
+        if verification_status not in {"review_required", "verified"}:
+            blockers.append({
+                "code": "organization_verification_required",
+                "message": "Submit organization verification before sending the application.",
+            })
+        if missing_agreements:
+            blockers.append({
+                "code": "legal_documents_unavailable",
+                "message": "Required legal documents are not published with confirmed versions yet.",
+            })
+
+        integrations = session.query(MpesaIntegration).filter_by(
+            tenant_id=tenant_id,
+            organization_id=organization_id,
+        ).order_by(MpesaIntegration.environment, MpesaIntegration.account_type).all()
+        services_by_integration: dict[str, list[MpesaServiceConfiguration]] = {}
+        service_rows = session.query(MpesaServiceConfiguration).filter_by(
+            tenant_id=tenant_id,
+            organization_id=organization_id,
+        ).order_by(MpesaServiceConfiguration.service_code.asc()).all()
+        for service in service_rows:
+            services_by_integration.setdefault(service.integration_id, []).append(service)
+        mpesa_accounts = []
+        for integration in integrations:
+            shortcode = str(integration.shortcode or "")
+            mpesa_accounts.append({
+                "channel": integration.account_type.lower(),
+                "environment": integration.environment,
+                "shortcode_masked": ("*" * max(0, len(shortcode) - 2)) + shortcode[-2:],
+                "status": str(integration.status or "unknown"),
+                "services": [{
+                    "code": service.service_code,
+                    "status": str(service.operational_status or "unknown").lower(),
+                    "enabled": bool(service.enabled),
+                    "callback_status": str(service.callback_status or "unknown").lower(),
+                } for service in services_by_integration.get(integration.id, [])],
+            })
+        configured_mpesa_providers = session.query(PaymentProvider).filter_by(
+            tenant_id=tenant_id,
+            organization_id=organization_id,
+            provider_type="mpesa",
+        ).order_by(PaymentProvider.updated_at.desc()).all()
+        integration_channels = {
+            (integration.account_type, integration.environment)
+            for integration in integrations
+        }
+        for provider in configured_mpesa_providers:
+            account_configuration = provider.account_configuration or {}
+            api_configuration = provider.api_configuration or {}
+            account_type = str(account_configuration.get("account_type") or "PAYBILL")
+            environment = str(api_configuration.get("environment") or "sandbox")
+            if (account_type, environment) in integration_channels:
+                continue
+            shortcode = str(account_configuration.get("shortcode") or "")
+            callback_status = str((provider.health_details or {}).get("callback_status") or "not_registered")
+            is_configured = all(
+                isinstance((provider.credentials or {}).get(field), dict)
+                for field in ("consumer_key", "consumer_secret")
+            )
+            status = (
+                "live_verified" if callback_status == "received" and environment == "production"
+                else "sandbox_verified" if callback_status == "received"
+                else "verification_failed" if provider.connection_status == "failed"
+                else "pending_callback" if is_configured
+                else "not_configured"
+            )
+            mpesa_accounts.append({
+                "channel": "buy_goods" if account_type == "BUY_GOODS" else "paybill",
+                "environment": environment if environment in {"sandbox", "production"} else "unknown",
+                "shortcode_masked": f"••••{shortcode[-2:]}" if shortcode else "",
+                "status": status,
+                "callback_status": callback_status,
+                "services": [],
+            })
+        active_members = session.query(OrganizationMembership).filter_by(
+            tenant_id=tenant_id,
+            organization_id=organization_id,
+            active=True,
+        ).count()
+        pending_invitations = session.query(OrganizationInvitation).filter_by(
+            tenant_id=tenant_id,
+            organization_id=organization_id,
+            status="pending",
+        ).count()
+        existing_submission = session.query(OnboardingSubmission).filter_by(
+            tenant_id=tenant_id,
+            organization_id=organization_id,
+        ).first()
+        submission_payload = None
+        if existing_submission:
+            workflow = session.query(OrganizationApproval).filter_by(
+                id=existing_submission.activation_workflow_id,
+                tenant_id=tenant_id,
+                organization_id=organization_id,
+            ).first()
+            submission_payload = {
+                "reference": existing_submission.application_reference,
+                "status": getattr(existing_submission, "application_status", None) or _canonical_application_status(existing_submission.status),
+                "legacy_status": existing_submission.status,
+                "onboarding_method": getattr(existing_submission, "onboarding_method", None) or "SELF_SERVICE",
+                "current_step": getattr(existing_submission, "current_step", None) or "review",
+                "organization_verification_status": getattr(existing_submission, "organization_verification_status", None) or "NOT_STARTED",
+                "provisioning_status": getattr(existing_submission, "provisioning_status", None) or "NOT_STARTED",
+                "integration_status": getattr(existing_submission, "integration_status", None) or "NOT_CONFIGURED",
+                "workflow_status": workflow.status if workflow else "unavailable",
+                "submitted_at": existing_submission.submitted_at.isoformat()
+                if existing_submission.submitted_at else None,
+            }
+
+        return jsonify({
+            "onboarding_method": _onboarding_method_from_attributes(attributes),
+            "organization": {
+                "id": organization.id,
+                "name": str(data.get("organization_name") or organization.name),
+                "legal_name": str(data.get("legal_registered_name") or ""),
+                "type": str(data.get("organization_type") or ""),
+                "industry": str(data.get("industry") or ""),
+                "registration_number": str(data.get("registration_number") or ""),
+                "registration_status": str(data.get("registration_status") or ""),
+                "tax_identifier": str(data.get("tax_identifier") or ""),
+                "contact_phone": str(data.get("contact_phone") or ""),
+                "business_email": str(data.get("business_email") or ""),
+                "website": str(data.get("business_website") or ""),
+                "address": {
+                    "physical": str(data.get("physical_address") or ""),
+                    "postal": str(data.get("postal_address") or ""),
+                    "postal_code": str(data.get("postal_code") or ""),
+                    "city": str(data.get("city") or ""),
+                    "region": str(data.get("region") or ""),
+                    "country": str(data.get("country") or "Kenya"),
+                },
+                "workspace_name": str(data.get("workspace_name") or organization.name),
+                "workspace_slug": organization.slug,
+                "currency": str(data.get("default_currency") or "KES"),
+                "time_zone": str(data.get("time_zone") or "Africa/Nairobi"),
+                "verification_status": verification_status,
+            },
+            "administrator": {
+                "name": display_name,
+                "email": account.email,
+                "email_verified": bool(attributes.get("email_verified", False)),
+                "role": membership.role if membership else "owner",
+                "mfa_enabled": bool(account.mfa_enabled),
+                "active_member_count": active_members,
+                "pending_invitation_count": pending_invitations,
+            },
+            "documents": [{
+                "id": document.id,
+                "type": document.document_type,
+                "file_name": document.file_name,
+                "storage_status": document.storage_status,
+                "required": document.document_type in required_documents,
+                "uploaded_at": document.uploaded_at.isoformat(),
+            } for document in documents],
+            "required_documents": sorted(required_documents),
+            "missing_documents": missing_documents,
+            "verification": {
+                "status": verification_status,
+                "policy_version": str(verification.get("policy_version") or ""),
+            },
+            "mpesa": {
+                "selected": "mpesa" in data.get("selected_source_ids", []),
+                "configured": bool(mpesa_accounts),
+                "accounts": mpesa_accounts,
+            },
+            "platform_services": _onboarding_platform_services(session),
+            "agreements": agreements,
+            "application_version": application_version,
+            "blockers": blockers,
+            "can_submit": not blockers,
+            "application": submission_payload,
+        }), 200
+
+
+@_idempotent_route("/auth/onboarding/submissions", methods=["POST"])
+@require_auth()
+def submit_onboarding_application():
+    principal = getattr(g, "user", None)
+    user_id = str(getattr(principal, "user_id", "") or "").strip()
+    tenant_id = str(getattr(principal, "tenant_id", "default") or "default").strip() or "default"
+    payload = request.get_json(silent=True)
+    if (
+        not isinstance(payload, dict)
+        or set(payload) not in (
+            {"organization_id", "agreements"},
+            {"organization_id", "agreements", "confirmed_application_version"},
+        )
+        or not isinstance(payload.get("organization_id"), str)
+        or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", payload["organization_id"].strip())
+        or not isinstance(payload.get("agreements"), list)
+    ):
+        return _api_error("invalid_application", "Refresh your application details and try again.", 400)
+    confirmed_application_version = payload.get("confirmed_application_version")
+    if confirmed_application_version is not None and (
+        not isinstance(confirmed_application_version, str)
+        or not re.fullmatch(r"[a-f0-9]{64}", confirmed_application_version)
+    ):
+        return _api_error(
+            "invalid_applicant_confirmation",
+            "Review your current application details and confirm before submitting.",
+            400,
+        )
+    organization_id = payload["organization_id"].strip()
+    idempotency_key = str(request.headers.get("Idempotency-Key", "")).strip()
+    if not re.fullmatch(r"[A-Za-z0-9._:-]{8,128}", idempotency_key):
+        return _api_error("invalid_idempotency_key", "Refresh and try again with a valid request key.", 400)
+
+    submitted_agreements: dict[str, str] = {}
+    for accepted in payload["agreements"]:
+        if (
+            not isinstance(accepted, dict)
+            or set(accepted) != {"id", "version"}
+            or not isinstance(accepted.get("id"), str)
+            or not isinstance(accepted.get("version"), str)
+            or accepted["id"] in submitted_agreements
+        ):
+            return _api_error("invalid_agreement_acceptance", "Select every current agreement before submitting.", 400)
+        submitted_agreements[accepted["id"]] = accepted["version"]
+    agreements = _configured_onboarding_agreements()
+    if any(not agreement["available"] for agreement in agreements):
+        return _api_error(
+            "legal_documents_unavailable",
+            "The application cannot be submitted until all required legal documents have published versions.",
+            503,
+        )
+    expected_agreements = {
+        agreement["id"]: agreement["version"]
+        for agreement in agreements
+    }
+    if submitted_agreements != expected_agreements:
+        return _api_error(
+            "agreement_acceptance_required",
+            "Review and accept each current legal document before submitting.",
+            400,
+        )
+
+    submission_id = ""
+    submission_revision_id = ""
+    application_reference = ""
+    workflow_id = ""
+    should_enqueue = False
+    try:
+        with SessionLocal() as session:
+            with session.begin():
+                account = session.query(UserAccount).filter_by(
+                    id=user_id,
+                    tenant_id=tenant_id,
+                ).with_for_update().first()
+                if account is None:
+                    return _api_error("workspace_not_found", "The requested workspace could not be found.", 404)
+                attributes = dict(account.attributes or {})
+                is_assisted_application = _onboarding_method_from_attributes(attributes) == "ASSISTED"
+                was_onboarding_completed = bool(attributes.get("onboarding_completed", False))
+                if not attributes.get("email_verified", False):
+                    return _api_error("email_verification_required", "Verify your administrator email before submitting.", 403)
+                if str(attributes.get("organization_id") or "") != organization_id:
+                    return _api_error("workspace_not_found", "The requested workspace could not be found.", 404)
+                organization = session.query(Organization).filter_by(
+                    id=organization_id,
+                    tenant_id=tenant_id,
+                    owner_user_id=user_id,
+                ).with_for_update().first()
+                if organization is None:
+                    return _api_error("workspace_not_found", "The requested workspace could not be found.", 404)
+                membership = session.query(OrganizationMembership).filter_by(
+                    tenant_id=tenant_id,
+                    organization_id=organization_id,
+                    user_id=user_id,
+                    active=True,
+                ).with_for_update().first()
+                if membership is not None and membership.role not in {"owner", "admin"}:
+                    return _api_error("workspace_not_found", "The requested workspace could not be found.", 404)
+
+                existing = session.query(OnboardingSubmission).filter_by(
+                    tenant_id=tenant_id,
+                    organization_id=organization_id,
+                ).with_for_update().order_by(OnboardingSubmission.created_at.desc()).first()
+                was_action_required = bool(
+                    existing
+                    and (
+                        existing.application_status == "ACTION_REQUIRED"
+                        or existing.status == "needs_information"
+                        or (
+                            existing.status == "queue_failed"
+                            and isinstance(existing.metadata_json, dict)
+                            and existing.metadata_json.get("queue_failure_from_action_required") is True
+                        )
+                    )
+                )
+                if existing and (
+                    getattr(existing, "application_status", None)
+                    not in {"DRAFT", "INVITED", "IN_PROGRESS"}
+                    and existing.status not in {"queue_failed", "needs_information"}
+                ):
+                    return jsonify({
+                        "application_reference": existing.application_reference,
+                        "status": getattr(existing, "application_status", None) or _canonical_application_status(existing.status),
+                        "legacy_status": existing.status,
+                        "onboarding_method": getattr(existing, "onboarding_method", None) or "SELF_SERVICE",
+                    }), 200
+
+                agreements = _configured_onboarding_agreements()
+                if any(not agreement["available"] for agreement in agreements):
+                    return _api_error(
+                        "legal_documents_unavailable",
+                        "The application cannot be submitted until all required legal documents have published versions.",
+                        503,
+                    )
+                expected_agreements = {
+                    agreement["id"]: agreement["version"]
+                    for agreement in agreements
+                }
+                if submitted_agreements != expected_agreements:
+                    return _api_error(
+                        "agreement_acceptance_required",
+                        "Review and accept each current legal document before submitting.",
+                        400,
+                    )
+
+                if attributes.get("onboarding_completed", False) and existing is None:
+                    return _api_error("onboarding_already_completed", "Workspace setup is already complete.", 409)
+                identity = session.get(UserIdentity, user_id)
+                display_name = (
+                    (identity.display_name if identity else None)
+                    or " ".join(filter(None, (identity.first_name, identity.last_name))) if identity else None
+                ) or account.username
+                try:
+                    data = _default_onboarding_data(account, display_name)
+                    data.update(_read_onboarding_draft(attributes))
+                except (ValueError, TypeError):
+                    return _api_error("onboarding_draft_unavailable", "Saved onboarding data could not be loaded.", 500)
+                issue = _validate_onboarding_data(data)
+                if issue:
+                    return _api_error("invalid_onboarding_data", issue["message"], 400, issue)
+                required_fields = (
+                    "organization_name", "organization_type", "registration_number",
+                    "tax_identifier", "contact_phone", "region", "city",
+                    "physical_address", "business_email", "workspace_name", "workspace_slug",
+                )
+                missing_field = next(
+                    (field for field in required_fields if not str(data.get(field) or "").strip()),
+                    None,
+                )
+                if missing_field:
+                    return _api_error(
+                        "invalid_onboarding_data",
+                        "Complete the required organization details before submitting.",
+                        400,
+                        {"field": missing_field},
+                    )
+                verification = attributes.get("organization_verification", {})
+                verification_status = (
+                    str(verification.get("status") or "").strip().lower()
+                    if isinstance(verification, dict) else ""
+                )
+                field_provenance = attributes.get("onboarding_field_provenance", {})
+                if is_assisted_application and isinstance(field_provenance, dict):
+                    for field, provenance in field_provenance.items():
+                        if isinstance(provenance, dict):
+                            provenance["business_confirmed"] = True
+                            provenance["confirmed_at"] = _now_utc().isoformat()
+                    attributes["onboarding_field_provenance"] = field_provenance
+                    account.attributes = attributes
+                if verification_status not in {"review_required", "verified"}:
+                    return _api_error(
+                        "organization_verification_required",
+                        "Submit organization verification before sending the application.",
+                        409,
+                    )
+                try:
+                    required_documents = _required_onboarding_documents(data)
+                except _OnboardingDocumentRequirementsConfigurationError:
+                    logger.exception("Onboarding document requirements configuration is invalid.")
+                    return _api_error(
+                        "document_requirements_unavailable",
+                        "Organization document requirements are temporarily unavailable.",
+                        503,
+                    )
+                assisted_case_id = str(attributes.get("assisted_case_id") or "").strip()
+                if assisted_case_id and session.query(AssistedOnboardingCase.id).filter_by(
+                    id=assisted_case_id,
+                    tenant_id=tenant_id,
+                    organization_id=organization_id,
+                ).first() is None:
+                    assisted_case_id = ""
+                evidence_owner_filter = OnboardingEvidenceDocument.user_id == user_id
+                if assisted_case_id:
+                    evidence_owner_filter = or_(
+                        evidence_owner_filter,
+                        OnboardingEvidenceDocument.assisted_case_id == assisted_case_id,
+                    )
+                stored_documents = session.query(
+                    OnboardingEvidenceDocument.document_type,
+                    OnboardingEvidenceDocument.id,
+                    OnboardingEvidenceDocument.version,
+                    OnboardingEvidenceDocument.content_sha256,
+                    OnboardingEvidenceDocument.file_name,
+                    OnboardingEvidenceDocument.verification_status,
+                    OnboardingEvidenceDocument.uploaded_at,
+                ).filter(
+                    OnboardingEvidenceDocument.tenant_id == tenant_id,
+                    evidence_owner_filter,
+                    OnboardingEvidenceDocument.storage_status == "stored",
+                    OnboardingEvidenceDocument.is_current.is_(True),
+                    (
+                        (OnboardingEvidenceDocument.organization_id == organization_id)
+                        | (OnboardingEvidenceDocument.organization_id.is_(None))
+                    ),
+                ).order_by(
+                    OnboardingEvidenceDocument.uploaded_at.asc(),
+                    OnboardingEvidenceDocument.id.asc(),
+                ).all()
+                missing_documents = sorted(
+                    required_documents - {row[0] for row in stored_documents},
+                )
+                if missing_documents:
+                    return _api_error(
+                        "verification_documents_required",
+                        "Upload all required organization documents before submitting.",
+                        400,
+                        {"field": "documents", "missing_document_types": missing_documents},
+                    )
+
+                submission_document_snapshot = [{
+                    "id": row.id,
+                    "document_type": row.document_type,
+                    "version": row.version,
+                    "content_sha256": row.content_sha256,
+                    "file_name": row.file_name,
+                    "verification_status": row.verification_status,
+                    "uploaded_at": row.uploaded_at.isoformat(),
+                } for row in stored_documents]
+                current_application_version = _onboarding_application_version(
+                    organization_id,
+                    data,
+                    expected_agreements,
+                    submission_document_snapshot,
+                    {
+                        "verification_status": verification_status,
+                        "verification_policy_version": str(verification.get("policy_version") or ""),
+                        "mpesa_configuration": _onboarding_mpesa_application_state(
+                            session,
+                            tenant_id,
+                            organization_id,
+                        ),
+                    },
+                )
+                if is_assisted_application and confirmed_application_version is None:
+                    return _api_error(
+                        "applicant_confirmation_required",
+                        "Review and explicitly confirm the current application details before submission.",
+                        409,
+                    )
+                if (
+                    is_assisted_application
+                    and confirmed_application_version != current_application_version
+                ):
+                    return _api_error(
+                        "application_changed_since_confirmation",
+                        "The application changed after your review. Review the latest details and confirm again.",
+                        409,
+                    )
+
+                now = _now_utc()
+                onboarding_entry = attributes.get("onboarding_entry")
+                if not isinstance(onboarding_entry, dict):
+                    onboarding_entry = {}
+                is_new_submission = existing is None
+                if is_new_submission:
+                    application_reference = f"PG-{now:%Y%m%d}-{uuid.uuid4().hex[:12].upper()}"
+                    submission_id = f"onboard_submission_{uuid.uuid4().hex[:20]}"
+                    workflow_id = f"approval_{uuid.uuid4().hex[:16]}"
+                    workflow = OrganizationApproval(
+                        id=workflow_id,
+                        tenant_id=tenant_id,
+                        organization_id=organization_id,
+                        request_type="onboarding_submission",
+                        requested_by=user_id,
+                        status="pending",
+                        reason="Organization onboarding application submitted.",
+                        approval_metadata={
+                            "application_reference": application_reference,
+                            "submission_id": submission_id,
+                        },
+                        created_at=now,
+                    )
+                    session.add(workflow)
+                    existing = OnboardingSubmission(
+                        id=submission_id,
+                        tenant_id=tenant_id,
+                        organization_id=organization_id,
+                        requested_by_user_id=user_id,
+                        application_reference=application_reference,
+                        onboarding_method=_onboarding_method_from_attributes(attributes),
+                        application_status="SUBMITTED",
+                        current_step="review",
+                        organization_verification_status="SUBMITTED",
+                        provisioning_status="NOT_STARTED",
+                        integration_status=(
+                            "CONFIGURED"
+                            if data.get("mpesaConfigurationDraft")
+                            and data["mpesaConfigurationDraft"].get("shortcode")
+                            else "NOT_CONFIGURED"
+                        ),
+                        review_status="submitted",
+                        customer_status_explanation="Your application was submitted and is awaiting review.",
+                        invitation_id=(
+                            str(attributes.get("invitation_id") or onboarding_entry.get("invitation_id") or "").strip()
+                            or None
+                        ),
+                        assisted_case_id=(str(attributes.get("assisted_case_id") or "").strip() or None),
+                        metadata_json={
+                            "onboarding_method": _onboarding_method_from_attributes(attributes),
+                        },
+                        activation_workflow_id=workflow_id,
+                        idempotency_key=idempotency_key,
+                        status="queued",
+                        created_at=now,
+                        updated_at=now,
+                    )
+                    session.add(existing)
+                    session.flush()
+                    for agreement in agreements:
+                        session.add(OnboardingAgreementAcceptance(
+                            id=f"onboard_accept_{uuid.uuid4().hex[:20]}",
+                            tenant_id=tenant_id,
+                            organization_id=organization_id,
+                            submission_id=submission_id,
+                            agreement_id=agreement["id"],
+                            title=agreement["title"],
+                            version=agreement["version"],
+                            document_url=agreement["url"],
+                            accepted_by_user_id=user_id,
+                            accepted_at=now,
+                        ))
+                else:
+                    submission_id = existing.id
+                    application_reference = existing.application_reference
+                    workflow_id = existing.activation_workflow_id
+                    workflow = session.query(OrganizationApproval).filter_by(
+                        id=workflow_id,
+                        tenant_id=tenant_id,
+                        organization_id=organization_id,
+                    ).with_for_update().first()
+                    if workflow is None:
+                        return _api_error("activation_workflow_unavailable", "The application could not be queued. Try again.", 503)
+                    workflow.status = "pending"
+                    workflow.reviewed_at = None
+                    workflow.reason = "Organization onboarding application resubmitted for review."
+                    existing.idempotency_key = hashlib.sha256(
+                        f"{idempotency_key}\0{uuid.uuid4().hex}".encode("utf-8"),
+                    ).hexdigest()
+                    existing.status = "queued"
+                    existing.application_status = "SUBMITTED"
+                    existing.current_step = "review"
+                    existing.review_status = "resubmitted"
+                    existing.customer_status_explanation = "Your corrections were submitted and are being reviewed."
+                    existing.organization_verification_status = "SUBMITTED"
+                    existing.provisioning_status = "NOT_STARTED"
+                    existing.queue_job_id = None
+                    existing.submitted_at = None
+                    existing.updated_at = now
+                    accepted_versions = {
+                        (item.agreement_id, item.version)
+                        for item in session.query(OnboardingAgreementAcceptance).filter_by(
+                            tenant_id=tenant_id,
+                            organization_id=organization_id,
+                            submission_id=submission_id,
+                        ).all()
+                    }
+                    for agreement in agreements:
+                        if (agreement["id"], agreement["version"]) not in accepted_versions:
+                            session.add(OnboardingAgreementAcceptance(
+                                id=f"onboard_accept_{uuid.uuid4().hex[:20]}",
+                                tenant_id=tenant_id,
+                                organization_id=organization_id,
+                                submission_id=submission_id,
+                                agreement_id=agreement["id"],
+                                title=agreement["title"],
+                                version=agreement["version"],
+                                document_url=agreement["url"],
+                                accepted_by_user_id=user_id,
+                                accepted_at=now,
+                            ))
+
+                merged_data = dict(data)
+                merged_data["terms_accepted"] = True
+                revision_number = (
+                    session.query(func.max(OnboardingSubmissionRevision.revision_number))
+                    .filter_by(tenant_id=tenant_id, submission_id=submission_id)
+                    .scalar()
+                    or 0
+                ) + 1
+                submission_revision_id = f"onboard_revision_{uuid.uuid4().hex[:20]}"
+                revision_snapshot = {
+                    "revision_number": revision_number,
+                    "submitted_at": now.isoformat(),
+                    "application_version": current_application_version,
+                    "onboarding_data": merged_data,
+                    "agreements": expected_agreements,
+                    "documents": submission_document_snapshot,
+                    "applicant_confirmation": {
+                        "applicant_user_id": user_id,
+                        "application_version": current_application_version,
+                        "confirmed_at": now.isoformat(),
+                        "terms_versions": expected_agreements,
+                    } if is_assisted_application else None,
+                }
+                session.add(OnboardingSubmissionRevision(
+                    id=submission_revision_id,
+                    tenant_id=tenant_id,
+                    organization_id=organization_id,
+                    submission_id=submission_id,
+                    revision_number=revision_number,
+                    submitted_by_user_id=user_id,
+                    idempotency_key=hashlib.sha256(idempotency_key.encode()).hexdigest(),
+                    status="QUEUING",
+                    encrypted_snapshot=encrypt_value(revision_snapshot),
+                    created_at=now,
+                ))
+                if is_assisted_application:
+                    submission_metadata = dict(existing.metadata_json or {})
+                    submission_metadata["applicant_confirmation"] = {
+                        "applicant_user_id": user_id,
+                        "application_version": current_application_version,
+                        "confirmed_at": now.isoformat(),
+                        "revision_number": revision_number,
+                        "terms_versions": expected_agreements,
+                    }
+                    existing.metadata_json = submission_metadata
+                    _onboarding_event(
+                        session,
+                        tenant_id=tenant_id,
+                        organization_id=organization_id,
+                        submission_id=submission_id,
+                        event_type="applicant_application_confirmed",
+                        idempotency_key=(
+                            f"applicant-confirmation:{submission_id}:"
+                            f"{revision_number}:{current_application_version}"
+                        ),
+                        actor_user_id=user_id,
+                        to_status="SUBMITTED",
+                        visibility="customer",
+                        details={
+                            "application_version": current_application_version,
+                            "revision_number": revision_number,
+                            "terms_versions": expected_agreements,
+                        },
+                    )
+                attributes["onboarding_data"] = encrypt_value(merged_data)
+                attributes.update({
+                    "organization_id": organization_id,
+                    "onboarding_completed": was_onboarding_completed,
+                    "onboarding_current_step": (
+                        "complete" if was_onboarding_completed else "review"
+                    ),
+                    "onboarding_activation": (
+                        dict(attributes.get("onboarding_activation") or {})
+                        if was_onboarding_completed
+                        else {
+                            "status": "DRAFT",
+                            "updated_at": now.isoformat(),
+                        }
+                    ),
+                })
+                completion = attributes.get("onboarding_completion")
+                if not isinstance(completion, dict):
+                    completion = {}
+                completion.update({
+                    "idempotency_key": idempotency_key,
+                    "organization_id": organization_id,
+                    "application_reference": application_reference,
+                    "status": "QUEUING",
+                })
+                attributes["onboarding_completion"] = completion
+                account.attributes = attributes
+                if membership is None:
+                    session.add(OrganizationMembership(
+                        id=f"member_{uuid.uuid4().hex[:12]}",
+                        tenant_id=tenant_id,
+                        user_id=user_id,
+                        organization_id=organization_id,
+                        role="owner",
+                        active=True,
+                        created_at=now,
+                    ))
+                else:
+                    membership.role = "owner"
+                settings = dict(organization.settings or {})
+                settings.update({
+                    "default_currency": data.get("default_currency") or "KES",
+                    "time_zone": data.get("time_zone") or "Africa/Nairobi",
+                    "selected_source_ids": data.get("selected_source_ids", []),
+                    "selected_service_ids": data.get("selected_service_ids", []),
+                    "business_profile": {
+                        "industry": str(data.get("industry") or "")[:100],
+                        "organization_type": str(data.get("organization_type") or "")[:80],
+                        "use_cases": [
+                            item for item in data.get("use_cases", [])
+                            if isinstance(item, str)
+                        ][:20],
+                    },
+                })
+                integrations = session.query(MpesaIntegration).filter_by(
+                    tenant_id=tenant_id,
+                    organization_id=organization_id,
+                ).order_by(MpesaIntegration.environment, MpesaIntegration.account_type).all()
+                mpesa_providers = session.query(PaymentProvider).filter_by(
+                    tenant_id=tenant_id,
+                    organization_id=organization_id,
+                    provider_type="mpesa",
+                ).order_by(PaymentProvider.updated_at.desc()).all()
+                integration_channels = {
+                    (integration.account_type, integration.environment)
+                    for integration in integrations
+                }
+                mpesa_accounts = [{
+                    "channel": integration.account_type.lower(),
+                    "environment": integration.environment,
+                    "connection_status": integration.status
+                    if integration.status in {"connected", "failed"}
+                    else "unknown",
+                } for integration in integrations]
+                for provider in mpesa_providers:
+                    account_configuration = provider.account_configuration or {}
+                    api_configuration = provider.api_configuration or {}
+                    account_type = str(account_configuration.get("account_type") or "PAYBILL")
+                    environment = str(api_configuration.get("environment") or "sandbox")
+                    if (account_type, environment) in integration_channels:
+                        continue
+                    connection_status = str(provider.connection_status or "unknown").lower()
+                    mpesa_accounts.append({
+                        "channel": "buy_goods" if account_type == "BUY_GOODS" else "paybill",
+                        "environment": environment if environment in {"sandbox", "production"} else "unknown",
+                        "connection_status": connection_status
+                        if connection_status in {"connected", "failed", "pending"}
+                        else "unknown",
+                    })
+                settings["dashboard_state"] = {
+                    "currency": settings["default_currency"],
+                    "time_zone": settings["time_zone"],
+                    "mpesa": {
+                        "configuration_status": "saved" if mpesa_accounts else "not_configured",
+                        "accounts": mpesa_accounts,
+                    },
+                    "security_access": {
+                        "owner_user_id": user_id,
+                        "owner_role": "owner",
+                        "owner_email_verified": True,
+                        "mfa_enabled": bool(account.mfa_enabled),
+                    },
+                }
+                organization.settings = settings
+                if is_new_submission:
+                    session.add(ActionAuditEntry(
+                        id=f"audit_{uuid.uuid4().hex[:32]}",
+                        tenant_id=tenant_id,
+                        actor=user_id,
+                        action="onboarding.application_submitted",
+                        category="configuration",
+                        outcome="success",
+                        resource_type="organization",
+                        resource_id=organization_id,
+                        details={
+                            "application_reference": application_reference,
+                            "activation_workflow_id": workflow_id,
+                        },
+                        idempotency_key=f"onboarding.submission:{submission_id}",
+                        created_at=now,
+                    ))
+                should_enqueue = True
+
+        if not should_enqueue:
+            return _api_error("application_submission_failed", "The application could not be submitted. Try again.", 503)
+        from background_tasks import enqueue_onboarding_submission
+
+        queued = enqueue_onboarding_submission(tenant_id, organization_id, submission_id)
+        if queued.get("status") != "queued" or not isinstance(queued.get("job_id"), str):
+            with SessionLocal() as session:
+                submission = session.query(OnboardingSubmission).filter_by(
+                    id=submission_id,
+                    tenant_id=tenant_id,
+                    organization_id=organization_id,
+                ).with_for_update().first()
+                workflow = session.query(OrganizationApproval).filter_by(
+                    id=workflow_id,
+                    tenant_id=tenant_id,
+                    organization_id=organization_id,
+                ).with_for_update().first()
+                if submission is not None:
+                    submission.status = "queue_failed"
+                    submission.updated_at = _now_utc()
+                    submission_metadata = dict(submission.metadata_json or {})
+                    submission_metadata["queue_failure_from_action_required"] = was_action_required
+                    submission.metadata_json = submission_metadata
+                revision = session.query(OnboardingSubmissionRevision).filter_by(
+                    id=submission_revision_id,
+                    tenant_id=tenant_id,
+                    organization_id=organization_id,
+                    submission_id=submission_id,
+                ).with_for_update().first()
+                if revision is not None:
+                    revision.status = "QUEUE_FAILED"
+                if workflow is not None:
+                    workflow.status = "cancelled"
+                account = session.query(UserAccount).filter_by(
+                    id=user_id,
+                    tenant_id=tenant_id,
+                ).with_for_update().first()
+                if account is not None:
+                    attributes = dict(account.attributes or {})
+                    attributes["onboarding_completed"] = was_onboarding_completed
+                    attributes["onboarding_current_step"] = (
+                        "complete" if was_onboarding_completed else "review"
+                    )
+                    activation = attributes.get("onboarding_activation")
+                    if not isinstance(activation, dict):
+                        activation = {}
+                    activation["status"] = (
+                        "PENDING_VERIFICATION" if was_onboarding_completed else "DRAFT"
+                    )
+                    attributes["onboarding_activation"] = activation
+                    completion = attributes.get("onboarding_completion")
+                    if not isinstance(completion, dict):
+                        completion = {}
+                    completion["status"] = "QUEUE_FAILED"
+                    attributes["onboarding_completion"] = completion
+                    account.attributes = attributes
+                session.commit()
+            logger.error(
+                "Onboarding application queueing failed (tenant_id=%s, organization_id=%s, application_reference=%s).",
+                tenant_id,
+                organization_id,
+                application_reference,
+            )
+            return _api_error(
+                "application_submission_unavailable",
+                "Your application is saved, but could not yet be sent for review. Retry safely.",
+                503,
+            )
+        with SessionLocal() as session:
+            submission = session.query(OnboardingSubmission).filter_by(
+                id=submission_id,
+                tenant_id=tenant_id,
+                organization_id=organization_id,
+            ).with_for_update().first()
+            if submission is None:
+                return _api_error("application_submission_unavailable", "The application could not be confirmed. Retry safely.", 503)
+            submission.queue_job_id = queued["job_id"]
+            submission.updated_at = _now_utc()
+            submission_metadata = dict(submission.metadata_json or {})
+            submission_metadata.pop("queue_failure_from_action_required", None)
+            submission.metadata_json = submission_metadata
+            revision = session.query(OnboardingSubmissionRevision).filter_by(
+                id=submission_revision_id,
+                tenant_id=tenant_id,
+                organization_id=organization_id,
+                submission_id=submission_id,
+            ).with_for_update().first()
+            if revision is None:
+                return _api_error("application_submission_unavailable", "The application revision could not be confirmed. Retry safely.", 503)
+            revision.status = "SUBMITTED"
+            revision.queued_at = _now_utc()
+            account = session.query(UserAccount).filter_by(
+                id=user_id,
+                tenant_id=tenant_id,
+            ).with_for_update().first()
+            organization = session.query(Organization).filter_by(
+                id=organization_id,
+                tenant_id=tenant_id,
+            ).with_for_update().first()
+            queue_accepted_at = _now_utc()
+            if account is not None:
+                attributes = dict(account.attributes or {})
+                attributes["onboarding_completed"] = True
+                attributes["onboarding_current_step"] = "complete"
+                attributes["onboarding_activation"] = {
+                    "status": "PENDING_VERIFICATION",
+                    "completed_at": queue_accepted_at.isoformat(),
+                }
+                completion = attributes.get("onboarding_completion")
+                if not isinstance(completion, dict):
+                    completion = {}
+                completion.update({
+                    "status": "QUEUED",
+                    "completed_at": queue_accepted_at.isoformat(),
+                })
+                attributes["onboarding_completion"] = completion
+                account.attributes = attributes
+            if organization is not None:
+                settings = dict(organization.settings or {})
+                saved_state = settings.get("onboarding_state")
+                if not isinstance(saved_state, dict):
+                    saved_state = {}
+                saved_state.update({
+                    "current_step": "complete",
+                    "last_saved_at": queue_accepted_at.isoformat(),
+                    "activation_status": "PENDING_VERIFICATION",
+                })
+                settings["onboarding_state"] = saved_state
+                settings["activation"] = {
+                    "status": "PENDING_VERIFICATION",
+                    "completed_at": queue_accepted_at.isoformat(),
+                }
+                organization.settings = settings
+                organization.status = "pending_verification"
+                organization.updated_at = queue_accepted_at
+            _onboarding_event(
+                session,
+                tenant_id=tenant_id,
+                organization_id=organization_id,
+                submission_id=submission_id,
+                event_type="application_resubmitted" if was_action_required else "application_submitted",
+                idempotency_key=(
+                    f"application-resubmitted:{submission_id}:"
+                    f"{hashlib.sha256(idempotency_key.encode('utf-8')).hexdigest()[:32]}"
+                    if was_action_required
+                    else f"application-submitted:{submission_id}"
+                ),
+                actor_user_id=user_id,
+                from_status="ACTION_REQUIRED" if was_action_required else None,
+                to_status="SUBMITTED",
+                visibility="customer",
+            )
+            session.commit()
+        return jsonify({
+            "application_reference": application_reference,
+            "status": "queued",
+        }), 202
+    except SQLAlchemyError:
+        logger.exception(
+            "Onboarding application persistence failed (user_id=%s, organization_id=%s).",
+            user_id,
+            organization_id,
+        )
+        return _api_error("application_submission_unavailable", "The application could not be submitted. Retry safely.", 503)
+
+
+@_idempotent_route("/auth/onboarding/submission/<application_reference>", methods=["GET"])
+@require_auth()
+def get_onboarding_submission(application_reference: str):
+    principal = getattr(g, "user", None)
+    user_id = str(getattr(principal, "user_id", "") or "").strip()
+    tenant_id = str(getattr(principal, "tenant_id", "default") or "default").strip() or "default"
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(
+            id=user_id,
+            tenant_id=tenant_id,
+        ).first()
+        organization_id = str((account.attributes or {}).get("organization_id") or "") if account else ""
+        if not account or not organization_id:
+            return _api_error("application_not_found", "The application could not be found.", 404)
+        query = session.query(OnboardingSubmission).filter_by(
+            tenant_id=tenant_id,
+            organization_id=organization_id,
+            application_reference=application_reference,
+        )
+        submission = query.first()
+        if submission is None:
+            return _api_error("application_not_found", "The application could not be found.", 404)
+        workflow = session.query(OrganizationApproval).filter_by(
+            id=submission.activation_workflow_id,
+            tenant_id=tenant_id,
+            organization_id=organization_id,
+        ).first()
+        acceptances = session.query(OnboardingAgreementAcceptance).filter_by(
+            tenant_id=tenant_id,
+            organization_id=organization_id,
+            submission_id=submission.id,
+        ).order_by(OnboardingAgreementAcceptance.accepted_at.asc()).all()
+        decision = session.query(OnboardingApplicationDecision).filter_by(
+            tenant_id=tenant_id,
+            submission_id=submission.id,
+        ).order_by(OnboardingApplicationDecision.decided_at.desc()).first()
+        timeline_events = session.query(OnboardingTimelineEvent).filter_by(
+            tenant_id=tenant_id,
+            organization_id=organization_id,
+            submission_id=submission.id,
+            visibility="customer",
+        ).order_by(
+            OnboardingTimelineEvent.created_at.asc(),
+            OnboardingTimelineEvent.id.asc(),
+        ).all()
+        information_requests = session.query(OnboardingInformationRequest).filter_by(
+            tenant_id=tenant_id,
+            organization_id=organization_id,
+            submission_id=submission.id,
+        ).order_by(
+            OnboardingInformationRequest.requested_at.asc(),
+            OnboardingInformationRequest.id.asc(),
+        ).all()
+        return jsonify({
+            "application_reference": submission.application_reference,
+            "status": getattr(submission, "application_status", None) or _canonical_application_status(submission.status),
+            "legacy_status": submission.status,
+            "onboarding_method": getattr(submission, "onboarding_method", None) or "SELF_SERVICE",
+            "current_step": getattr(submission, "current_step", None) or "review",
+            "organization_verification_status": getattr(submission, "organization_verification_status", None) or "NOT_STARTED",
+            "provisioning_status": getattr(submission, "provisioning_status", None) or "NOT_STARTED",
+            "integration_status": getattr(submission, "integration_status", None) or "NOT_CONFIGURED",
+            "customer_status_explanation": getattr(submission, "customer_status_explanation", None),
+            "workflow_status": workflow.status if workflow else "unavailable",
+            "submitted_at": submission.submitted_at.isoformat() if submission.submitted_at else None,
+            "review_message": (
+                str(workflow.reason or "")[:2000]
+                if submission.status == "needs_information" and workflow else None
+            ),
+            "timeline": [{
+                "id": event.id,
+                "event_type": event.event_type,
+                "from_status": event.from_status,
+                "to_status": event.to_status,
+                "created_at": event.created_at.isoformat(),
+                "customer_message": (
+                    str((event.details or {}).get("reason") or "")[:2000] or None
+                    if event.event_type in {"application_request_information", "application_reject"}
+                    and isinstance(event.details, dict)
+                    else None
+                ),
+            } for event in timeline_events],
+            "information_requests": [
+                _serialize_information_request(item) for item in information_requests
+            ],
+            "agreements": [{
+                "id": item.agreement_id,
+                "title": item.title,
+                "version": item.version,
+                "url": item.document_url,
+                "accepted_at": item.accepted_at.isoformat(),
+            } for item in acceptances],
+        }), 200
+
+
+@_idempotent_route("/auth/onboarding/information-requests/<request_id>/response", methods=["POST"])
+@require_auth()
+def submit_onboarding_information_request_response(request_id: str):
+    payload = request.get_json(silent=True)
+    if (
+        not isinstance(payload, dict)
+        or set(payload) != {"response"}
+        or not isinstance(payload.get("response"), str)
+        or not payload["response"].strip()
+        or len(payload["response"].strip()) > 4000
+    ):
+        return _api_error(
+            "invalid_information_request_response",
+            "Enter a response of up to 4,000 characters.",
+            400,
+        )
+    principal = getattr(g, "user", None)
+    user_id = str(getattr(principal, "user_id", "") or "").strip()
+    tenant_id = str(getattr(principal, "tenant_id", "default") or "default").strip() or "default"
+    try:
+        with SessionLocal() as session:
+            with session.begin():
+                account = session.query(UserAccount).filter_by(
+                    id=user_id,
+                    tenant_id=tenant_id,
+                ).with_for_update().first()
+                if account is None:
+                    return _api_error("information_request_not_found", "The requested information item was not found.", 404)
+                information_request = session.query(OnboardingInformationRequest).filter_by(
+                    id=request_id,
+                    tenant_id=tenant_id,
+                ).with_for_update().first()
+                if information_request is None:
+                    return _api_error("information_request_not_found", "The requested information item was not found.", 404)
+                if information_request.status != "open":
+                    return _api_error(
+                        "information_request_not_open",
+                        "This information item can no longer accept a response.",
+                        409,
+                    )
+                organization = session.query(Organization).filter_by(
+                    id=information_request.organization_id,
+                    tenant_id=tenant_id,
+                ).with_for_update().first()
+                submission = session.query(OnboardingSubmission).filter_by(
+                    id=information_request.submission_id,
+                    tenant_id=tenant_id,
+                    organization_id=information_request.organization_id,
+                    application_status="ACTION_REQUIRED",
+                ).with_for_update().first()
+                if organization is None or submission is None:
+                    return _api_error(
+                        "application_not_awaiting_information",
+                        "The application is not currently awaiting information.",
+                        409,
+                    )
+                is_business_member = organization.owner_user_id == user_id
+                if not is_business_member:
+                    membership = session.query(OrganizationMembership).filter_by(
+                        tenant_id=tenant_id,
+                        organization_id=organization.id,
+                        user_id=user_id,
+                        active=True,
+                    ).with_for_update().first()
+                    is_business_member = bool(
+                        membership and membership.role in {"owner", "admin"}
+                    )
+                is_assigned_representative = False
+                case = None
+                if submission.assisted_case_id:
+                    case = session.query(AssistedOnboardingCase).filter_by(
+                        id=submission.assisted_case_id,
+                        tenant_id=tenant_id,
+                        organization_id=organization.id,
+                    ).with_for_update().first()
+                    account_roles = {
+                        str(role).strip().lower()
+                        for role in (account.roles or [])
+                        if isinstance(role, str)
+                    }
+                    is_assigned_representative = bool(
+                        information_request.responsible_party == "representative"
+                        and account.status == "active"
+                        and case
+                        and case.assigned_to_user_id == user_id
+                        and account_roles.intersection(ASSISTED_ONBOARDING_REPRESENTATIVE_ROLES)
+                    )
+                if not is_business_member and not is_assigned_representative:
+                    return _api_error("information_request_not_found", "The requested information item was not found.", 404)
+                now = _now_utc()
+                information_request.encrypted_response = encrypt_value({
+                    "response": payload["response"].strip(),
+                })
+                information_request.status = "responded"
+                information_request.responded_at = now
+                _onboarding_event(
+                    session,
+                    tenant_id=tenant_id,
+                    organization_id=organization.id,
+                    submission_id=submission.id,
+                    event_type="application_information_request_responded",
+                    idempotency_key=f"application-information-response:{information_request.id}:{now.isoformat()}",
+                    actor_user_id=user_id,
+                    from_status="open",
+                    to_status="responded",
+                    visibility="customer",
+                    details={"information_request_id": information_request.id},
+                )
+                if case and case.assigned_to_user_id:
+                    if user_id == case.assigned_to_user_id:
+                        _onboarding_notify(
+                            session,
+                            tenant_id=tenant_id,
+                            user_id=submission.requested_by_user_id,
+                            organization_id=organization.id,
+                            notification_type="assisted_information_request_response",
+                            title="An information request was answered",
+                            message="Your assigned representative submitted an update. Review the application when ready.",
+                            href="/onboarding/status",
+                            idempotency_key=f"information-response-notification:{information_request.id}:{now.isoformat()}",
+                        )
+                    else:
+                        _onboarding_notify(
+                            session,
+                            tenant_id=tenant_id,
+                            user_id=case.assigned_to_user_id,
+                            organization_id=organization.id,
+                            notification_type="assisted_information_request_response",
+                            title="Applicant responded to an information request",
+                            message="The applicant has submitted a response. Review it in the onboarding workspace.",
+                            href=f"/assisted-onboarding?case={case.id}",
+                            idempotency_key=f"information-response-notification:{information_request.id}:{now.isoformat()}",
+                        )
+                return jsonify({
+                    "information_request": _serialize_information_request(information_request),
+                }), 200
+    except SQLAlchemyError:
+        logger.exception(
+            "Onboarding information response failed (request_id=%s).",
+            request_id,
+        )
+        return _api_error(
+            "information_request_response_unavailable",
+            "The response could not be saved. Try again.",
+            503,
+        )
 
 
 @_idempotent_route("/auth/onboarding/verification-documents", methods=["POST"])
@@ -5126,33 +7517,23 @@ def upload_onboarding_verification_document():
     upload = request.files.get("file")
     if document_type not in _ONBOARDING_DOCUMENT_TYPES:
         return _api_error("invalid_document_type", "Choose a supported organization evidence document type.", 400, {"field": "document_type"})
-    if upload is None:
-        return _api_error("missing_document", "Choose a file to upload.", 400, {"field": "file"})
+    validated_upload, upload_error = _validated_onboarding_evidence_upload(upload)
+    if upload_error:
+        return _api_error(upload_error[0], upload_error[1], upload_error[2], {"field": "file"})
+    file_name, content_type, content = validated_upload
     with SessionLocal() as session:
         organization_id = _onboarding_organization_id(session, user_id, tenant_id)
+        account = session.query(UserAccount).filter_by(id=user_id, tenant_id=tenant_id).first()
+        attributes = dict(account.attributes or {}) if account is not None else {}
+        case_id = str(attributes.get("assisted_case_id") or "").strip()
+        if case_id and session.query(AssistedOnboardingCase.id).filter_by(
+            id=case_id,
+            tenant_id=tenant_id,
+            organization_id=organization_id,
+        ).first() is None:
+            return _api_error("assisted_case_unavailable", "The assisted onboarding case could not be found.", 409)
     if organization_id is None:
         return _api_error("onboarding_workspace_unavailable", "Save your organization profile before uploading verification documents.", 409)
-    file_name = secure_filename(upload.filename or "")
-    if not file_name or len(file_name) > 255:
-        return _api_error("invalid_document_name", "The file name is invalid.", 400, {"field": "file"})
-    content = upload.stream.read(_MAX_ONBOARDING_EVIDENCE_BYTES + 1)
-    if not content:
-        return _api_error("empty_document", "The selected file is empty.", 400, {"field": "file"})
-    if len(content) > _MAX_ONBOARDING_EVIDENCE_BYTES:
-        return _api_error("document_too_large", "Choose a file no larger than 10 MB.", 413, {"field": "file"})
-
-    content_type = (upload.mimetype or "").lower()
-    extension = file_name.rsplit(".", 1)[-1].lower() if "." in file_name else ""
-    content_matches = (
-        (content_type == "application/pdf" and extension == "pdf"
-         and content[:1024].find(b"%PDF-") >= 0 and b"%%EOF" in content[-1024:])
-        or (content_type == "image/jpeg" and extension in {"jpg", "jpeg"}
-            and content.startswith(b"\xff\xd8\xff") and content.endswith(b"\xff\xd9"))
-        or (content_type == "image/png" and extension == "png"
-            and content.startswith(b"\x89PNG\r\n\x1a\n") and b"IEND" in content[-16:])
-    )
-    if not content_matches:
-        return _api_error("invalid_document_content", "The file extension, media type, or file signature is invalid. Upload a valid PDF, JPG, or PNG.", 400, {"field": "file"})
 
     digest = hashlib.sha256(content).hexdigest()
     try:
@@ -5176,21 +7557,243 @@ def upload_onboarding_verification_document():
                 "application/octet-stream",
             )
         with SessionLocal() as session:
-            document = session.query(OnboardingEvidenceDocument).filter_by(
-                user_id=user_id,
+            account = session.query(UserAccount).filter_by(
+                id=user_id,
+                tenant_id=tenant_id,
+            ).with_for_update().first()
+            if account is None:
+                session.rollback()
+                return _api_error("user_not_found", "Authenticated user could not be resolved.", 404)
+            if case_id and session.query(AssistedOnboardingCase.id).filter_by(
+                id=case_id,
+                tenant_id=tenant_id,
+                organization_id=organization_id,
+            ).with_for_update().first() is None:
+                session.rollback()
+                return _api_error("assisted_case_unavailable", "The assisted onboarding case could not be found.", 409)
+            previous_query = session.query(OnboardingEvidenceDocument).filter_by(
                 tenant_id=tenant_id,
                 document_type=document_type,
-            ).with_for_update().first()
-            if document is not None and document.organization_id not in {None, organization_id}:
+                is_current=True,
+                assisted_case_id=case_id or None,
+            )
+            if not case_id:
+                previous_query = previous_query.filter_by(user_id=user_id)
+            previous_document = previous_query.with_for_update().first()
+            if previous_document is not None and previous_document.organization_id not in {None, organization_id}:
                 session.rollback()
                 return _api_error("document_not_found", "The verification document could not be found.", 404)
-            if document is None:
+            version_query = session.query(func.max(OnboardingEvidenceDocument.version)).filter_by(
+                tenant_id=tenant_id,
+                document_type=document_type,
+                assisted_case_id=case_id or None,
+            )
+            if not case_id:
+                version_query = version_query.filter_by(user_id=user_id)
+            version = (version_query.scalar() or 0) + 1
+            if previous_document is not None:
+                previous_document.is_current = False
+            document = OnboardingEvidenceDocument(
+                id=document_id,
+                tenant_id=tenant_id,
+                organization_id=organization_id,
+                assisted_case_id=case_id or None,
+                user_id=user_id,
+                document_type=document_type,
+                version=version,
+                is_current=True,
+                verification_status="UPLOADED",
+                file_name=file_name,
+                content_type=content_type,
+                size_bytes=len(content),
+                content_sha256=digest,
+                encrypted_content=encrypted_payload,
+                object_key=object_key,
+                storage_status="stored",
+                uploaded_at=_now_utc(),
+            )
+            session.add(document)
+            session.commit()
+            session.refresh(document)
+            return jsonify({"document": _serialize_onboarding_evidence(document)}), 201
+    except SQLAlchemyError:
+        logger.exception("Onboarding evidence persistence failed (user_id=%s, document_type=%s).", user_id, document_type)
+        return _api_error("document_storage_failed", "The document could not be stored securely. Try again.", 503)
+    except Exception:
+        logger.exception("Cloudflare R2 onboarding evidence upload failed (user_id=%s, document_type=%s).", user_id, document_type)
+        return _api_error("document_storage_failed", "The document could not be stored securely. Try again.", 503)
+
+
+@_idempotent_route(
+    "/auth/onboarding/admin/assisted-cases/<case_id>/documents",
+    methods=["GET"],
+)
+@require_auth()
+def list_assisted_case_evidence_documents(case_id: str):
+    principal = getattr(g, "user", None)
+    user_id = str(getattr(principal, "user_id", "") or "").strip()
+    tenant_id = str(getattr(principal, "tenant_id", "") or "").strip()
+    with SessionLocal() as session:
+        case, access_error = _assisted_case_document_access(
+            session,
+            principal,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            case_id=case_id,
+        )
+        if access_error is not None:
+            return access_error
+        documents = session.query(OnboardingEvidenceDocument).filter_by(
+            tenant_id=tenant_id,
+            assisted_case_id=case_id,
+            organization_id=case.organization_id,
+            is_current=True,
+        ).order_by(OnboardingEvidenceDocument.uploaded_at.asc()).all()
+        return jsonify({
+            "items": [{
+                "id": document.id,
+                "document_type": document.document_type,
+                "version": document.version,
+                "file_name": document.file_name,
+                "content_type": document.content_type,
+                "size_bytes": document.size_bytes,
+                "verification_status": document.verification_status,
+                "rejection_reason": document.rejection_reason,
+                "uploaded_at": document.uploaded_at.isoformat(),
+            } for document in documents],
+        }), 200
+
+
+@_idempotent_route(
+    "/auth/onboarding/admin/assisted-cases/<case_id>/documents",
+    methods=["POST"],
+)
+@require_auth()
+def upload_assisted_case_evidence_document(case_id: str):
+    request.max_content_length = _MAX_ONBOARDING_EVIDENCE_BYTES + 1024 * 1024
+    principal = getattr(g, "user", None)
+    actor_id = str(getattr(principal, "user_id", "") or "").strip()
+    tenant_id = str(getattr(principal, "tenant_id", "") or "").strip()
+    if not actor_id or not tenant_id:
+        return _api_error("assisted_case_document_forbidden", "The document could not be added to this case.", 403)
+    with SessionLocal() as session:
+        case, access_error = _assisted_case_document_access(
+            session,
+            principal,
+            tenant_id=tenant_id,
+            user_id=actor_id,
+            case_id=case_id,
+        )
+        if access_error is not None:
+            return access_error
+        if not case.organization_id:
+            return _api_error(
+                "assisted_case_organization_required",
+                "Create or associate the organization record before collecting documents.",
+                409,
+            )
+        if not _assisted_case_can_collect_evidence(session, case):
+            return _api_error(
+                "assisted_case_documents_locked",
+                "Documents can only be collected before submission or while information is requested.",
+                409,
+            )
+        organization = session.query(Organization).filter_by(
+            id=case.organization_id,
+            tenant_id=tenant_id,
+        ).first()
+        if organization is None:
+            return _api_error("assisted_case_organization_required", "The organization record could not be found.", 409)
+        case_organization_id = case.organization_id
+
+    document_type = str(request.form.get("document_type", "")).strip()
+    if document_type not in _ONBOARDING_DOCUMENT_TYPES:
+        return _api_error(
+            "invalid_document_type",
+            "Choose a supported organization evidence document type.",
+            400,
+            {"field": "document_type"},
+        )
+    validated_upload, upload_error = _validated_onboarding_evidence_upload(request.files.get("file"))
+    if upload_error:
+        return _api_error(upload_error[0], upload_error[1], upload_error[2], {"field": "file"})
+    file_name, content_type, content = validated_upload
+
+    digest = hashlib.sha256(content).hexdigest()
+    encrypted_payload = encrypt_value(base64.b64encode(content).decode("ascii"))
+    document_id = f"onboard_doc_{uuid.uuid4().hex[:16]}"
+    object_key = None
+    object_store = None
+    try:
+        if os.getenv("PESAGUARD_DOCUMENT_STORAGE", "database").strip().lower() == "r2":
+            validate_cloudflare_r2_environment(required=True)
+            from r2_storage import R2ObjectStore, document_object_key
+
+            object_key = document_object_key(
+                tenant_id,
+                actor_id,
+                document_id,
+                file_name,
+                organization_id=case_organization_id,
+            )
+            object_store = R2ObjectStore()
+            object_store.put(
+                object_key,
+                encrypted_payload.encode("utf-8"),
+                "application/octet-stream",
+            )
+        with SessionLocal() as session:
+            with session.begin():
+                case, access_error = _assisted_case_document_access(
+                    session,
+                    principal,
+                    tenant_id=tenant_id,
+                    user_id=actor_id,
+                    case_id=case_id,
+                    lock=True,
+                )
+                if access_error is not None:
+                    error_payload = access_error[0].get_json()
+                    error_code = (
+                        error_payload.get("error", {}).get("code")
+                        if isinstance(error_payload, dict)
+                        and isinstance(error_payload.get("error"), dict)
+                        else "assisted_case_document_forbidden"
+                    )
+                    raise _AssistedCaseEvidenceConflict(error_code)
+                if case is None or not case.organization_id or case.organization_id != case_organization_id:
+                    raise _AssistedCaseEvidenceConflict("assisted_case_not_found")
+                if not _assisted_case_can_collect_evidence(session, case):
+                    raise _AssistedCaseEvidenceConflict("assisted_case_documents_locked")
+                previous = session.query(OnboardingEvidenceDocument).filter_by(
+                    tenant_id=tenant_id,
+                    assisted_case_id=case_id,
+                    organization_id=case.organization_id,
+                    document_type=document_type,
+                    is_current=True,
+                ).with_for_update().first()
+                version = (
+                    session.query(func.max(OnboardingEvidenceDocument.version))
+                    .filter_by(
+                        tenant_id=tenant_id,
+                        assisted_case_id=case_id,
+                        document_type=document_type,
+                    )
+                    .scalar()
+                    or 0
+                ) + 1
+                if previous is not None:
+                    previous.is_current = False
                 document = OnboardingEvidenceDocument(
                     id=document_id,
                     tenant_id=tenant_id,
-                    organization_id=organization_id,
-                    user_id=user_id,
+                    organization_id=case.organization_id,
+                    assisted_case_id=case.id,
+                    user_id=actor_id,
                     document_type=document_type,
+                    version=version,
+                    is_current=True,
+                    verification_status="UPLOADED",
                     file_name=file_name,
                     content_type=content_type,
                     size_bytes=len(content),
@@ -5201,24 +7804,111 @@ def upload_onboarding_verification_document():
                     uploaded_at=_now_utc(),
                 )
                 session.add(document)
-            else:
-                document.organization_id = organization_id
-                document.file_name = file_name
-                document.content_type = content_type
-                document.size_bytes = len(content)
-                document.content_sha256 = digest
-                document.encrypted_content = encrypted_payload
-                document.object_key = object_key
-                document.storage_status = "stored"
-                document.uploaded_at = _now_utc()
-            session.commit()
-            session.refresh(document)
+                if case.status in {"open", "information_collection"}:
+                    case.status = "document_collection"
+                case.updated_at = _now_utc()
+                _onboarding_event(
+                    session,
+                    tenant_id=tenant_id,
+                    organization_id=case.organization_id,
+                    submission_id=None,
+                    event_type="assisted_case_document_available",
+                    idempotency_key=f"assisted-case-document:{document.id}",
+                    actor_user_id=actor_id,
+                    visibility="customer",
+                    details={"document_type": document_type, "version": version},
+                )
+                accepted_invitation = session.query(OrganizationInvitation).filter_by(
+                    id=case.invitation_id,
+                    tenant_id=tenant_id,
+                    organization_id=case.organization_id,
+                    status="accepted",
+                    invitation_type="onboarding_admin",
+                ).first() if case.invitation_id else None
+                invited_user_id = (
+                    str(accepted_invitation.accepted_by_user_id or "").strip()
+                    if accepted_invitation else ""
+                )
+                if invited_user_id:
+                    _onboarding_notify(
+                        session,
+                        tenant_id=tenant_id,
+                        user_id=invited_user_id,
+                        organization_id=case.organization_id,
+                        notification_type="assisted_case_document_available",
+                        title="A document is ready to review",
+                        message=f"PesaGuard Operations added a {document_type.replace('_', ' ')} document to your onboarding case.",
+                        href="/onboarding/verification",
+                        idempotency_key=f"assisted-case-document-notification:{document.id}",
+                    )
+                session.add(ActionAuditEntry(
+                    id=f"audit_{uuid.uuid4().hex[:32]}",
+                    tenant_id=tenant_id,
+                    actor=actor_id,
+                    action="assisted_onboarding.document_uploaded",
+                    category="configuration",
+                    outcome="success",
+                    resource_type="organization_document",
+                    resource_id=document.id,
+                    details={
+                        "case_id": case.id,
+                        "organization_id": case.organization_id,
+                        "document_type": document_type,
+                        "version": version,
+                    },
+                    idempotency_key=f"assisted-onboarding.document-upload:{document.id}",
+                    created_at=_now_utc(),
+                ))
             return jsonify({"document": _serialize_onboarding_evidence(document)}), 201
-    except SQLAlchemyError:
-        logger.exception("Onboarding evidence persistence failed (user_id=%s, document_type=%s).", user_id, document_type)
+    except _AssistedCaseEvidenceConflict as conflict:
+        if object_store is not None and object_key:
+            try:
+                object_store.delete(object_key)
+            except Exception:
+                logger.exception("Assisted onboarding evidence cleanup failed (document_id=%s).", document_id)
+                return _api_error("document_storage_failed", "The document could not be stored securely. Try again.", 503)
+        if conflict.code == "assisted_case_not_found":
+            return _api_error("assisted_case_not_found", "The assisted onboarding case could not be found.", 404)
+        if conflict.code == "document_assistance_not_authorized":
+            return _api_error(
+                "document_assistance_not_authorized",
+                "The applicant must explicitly authorize representative document assistance first.",
+                403,
+            )
+        if conflict.code == "authorization_unavailable":
+            return _api_error(
+                "authorization_unavailable",
+                "Onboarding document access could not be verified. Try again.",
+                503,
+            )
+        return _api_error(
+            "assisted_case_documents_locked",
+            "Documents can only be collected before submission or while information is requested.",
+            409,
+        )
+    except SQLAlchemyError as error:
+        if object_store is not None and object_key:
+            try:
+                object_store.delete(object_key)
+            except Exception:
+                logger.exception("Assisted onboarding evidence cleanup failed (document_id=%s).", document_id)
+        logger.error(
+            "Assisted onboarding evidence persistence failed (case_id=%s error_type=%s).",
+            case_id,
+            type(error).__name__,
+        )
         return _api_error("document_storage_failed", "The document could not be stored securely. Try again.", 503)
-    except Exception:
-        logger.exception("Cloudflare R2 onboarding evidence upload failed (user_id=%s, document_type=%s).", user_id, document_type)
+    except Exception as error:
+        if object_store is not None and object_key:
+            try:
+                object_store.delete(object_key)
+            except Exception:
+                logger.exception("Assisted onboarding evidence cleanup failed (document_id=%s).", document_id)
+        logger.error(
+            "Assisted onboarding evidence storage failed (case_id=%s error_type=%s).",
+            case_id,
+            type(error).__name__,
+        )
         return _api_error("document_storage_failed", "The document could not be stored securely. Try again.", 503)
 
 
@@ -5235,6 +7925,17 @@ def delete_onboarding_verification_document(document_id: str):
         ).first()
         if document is None or organization_id is None or document.organization_id not in {None, organization_id}:
             return _api_error("document_not_found", "The verification document could not be found.", 404)
+        if not document.is_current:
+            return _api_error("document_not_found", "The verification document could not be found.", 404)
+        if session.query(OnboardingSubmission.id).filter_by(
+            tenant_id=tenant_id,
+            organization_id=organization_id,
+        ).first() is not None:
+            return _api_error(
+                "document_preserved_with_submission",
+                "Submitted application evidence cannot be removed. Upload a replacement instead.",
+                409,
+            )
         if document.object_key:
             try:
                 from r2_storage import R2ObjectStore
@@ -5256,12 +7957,25 @@ def download_onboarding_verification_document(document_id: str):
     tenant_id = str(getattr(principal, "tenant_id", "default") or "default").strip() or "default"
     with SessionLocal() as session:
         organization_id = _onboarding_organization_id(session, user_id, tenant_id)
+        account = session.query(UserAccount).filter_by(id=user_id, tenant_id=tenant_id).first()
+        attributes = dict(account.attributes or {}) if account is not None else {}
+        case_id = str(attributes.get("assisted_case_id") or "").strip()
+        if case_id and session.query(AssistedOnboardingCase.id).filter_by(
+            id=case_id,
+            tenant_id=tenant_id,
+            organization_id=organization_id,
+        ).first() is None:
+            case_id = ""
         document = session.query(OnboardingEvidenceDocument).filter_by(
             id=document_id,
-            user_id=user_id,
             tenant_id=tenant_id,
         ).first()
-        if document is None or organization_id is None or document.organization_id not in {None, organization_id}:
+        if (
+            document is None
+            or organization_id is None
+            or document.organization_id not in {None, organization_id}
+            or (document.user_id != user_id and document.assisted_case_id != case_id)
+        ):
             return _api_error("document_not_found", "The verification document could not be found.", 404)
         encrypted_payload = document.encrypted_content
         if document.object_key:
@@ -5358,18 +8072,20 @@ def submit_onboarding_verification():
                 onboarding_data.update(_read_onboarding_draft(attributes))
             except (ValueError, TypeError):
                 return _api_error("onboarding_draft_unavailable", "Saved onboarding data could not be loaded.", 500)
-            required_docs = {
-                "certificate_of_incorporation",
-                "beneficial_ownership_disclosure",
-                "kra_pin_certificate",
-                "authorized_signatory_id",
-            }
-            if onboarding_data.get("license_sector") != "not_applicable":
-                required_docs.add("regulatory_license")
-            if onboarding_data.get("submitter_is_director", True) is False:
-                required_docs.add("authorization_letter")
+            try:
+                required_docs = _required_onboarding_documents(onboarding_data)
+            except _OnboardingDocumentRequirementsConfigurationError:
+                logger.exception("Onboarding document requirements configuration is invalid.")
+                return _api_error(
+                    "document_requirements_unavailable",
+                    "Organization document requirements are temporarily unavailable.",
+                    503,
+                )
             documents = session.query(OnboardingEvidenceDocument.document_type).filter_by(
-                tenant_id=tenant_id, user_id=user_id, storage_status="stored",
+                tenant_id=tenant_id,
+                user_id=user_id,
+                storage_status="stored",
+                is_current=True,
             ).all()
             available_docs = {row[0] for row in documents}
             missing = sorted(required_docs - available_docs)
@@ -5482,7 +8198,9 @@ def get_onboarding_verification_review(job_id: str):
         except (ValueError, TypeError):
             return _api_error("onboarding_draft_unavailable", "Verification details could not be loaded.", 500)
         documents = session.query(OnboardingEvidenceDocument).filter_by(
-            user_id=account.id, tenant_id=tenant_id,
+            user_id=account.id,
+            tenant_id=tenant_id,
+            is_current=True,
         ).order_by(OnboardingEvidenceDocument.uploaded_at.asc()).all()
         integrity_status = "passed"
         for document in documents:
@@ -5648,6 +8366,71 @@ def decide_onboarding_verification_review(job_id: str):
                 id=organization_id,
                 tenant_id=tenant_id,
             ).first() if organization_id else None
+            activation_status = "PENDING_VERIFICATION"
+            if organization is not None:
+                submission = session.query(OnboardingSubmission).filter_by(
+                    tenant_id=tenant_id,
+                    organization_id=organization.id,
+                ).order_by(OnboardingSubmission.created_at.desc()).first()
+                application_approved = submission is None or (
+                    submission.application_status in {"APPROVED", "ACTIVE"}
+                    or submission.status == "approved"
+                )
+                if submission is not None:
+                    submission.organization_verification_status = status.upper()
+                if status == "verified" and application_approved:
+                    if submission is None:
+                        activation_status = "ACTIVE"
+                    else:
+                        from pesaguard_backend_pipeline.onboarding_workflow_routes import _activate_workspace
+
+                        submission.provisioning_status = "PROVISIONING"
+                        activation_status = (
+                            "ACTIVE"
+                            if _activate_workspace(session, submission, reviewer_id)
+                            else "PENDING_PROVISIONING"
+                        )
+                elif status == "verified":
+                    activation_status = "PENDING_APPROVAL"
+                elif status == "rejected":
+                    activation_status = "VERIFICATION_REJECTED"
+                organization.status = (
+                    "active" if activation_status == "ACTIVE"
+                    else "rejected" if activation_status == "VERIFICATION_REJECTED"
+                    else "pending_provisioning" if activation_status == "PENDING_PROVISIONING"
+                    else "pending_approval" if activation_status == "PENDING_APPROVAL"
+                    else "pending_verification"
+                )
+                organization_settings = dict(organization.settings or {})
+                activation = {
+                    "status": activation_status,
+                    "updated_at": updated_at,
+                }
+                if activation_status == "ACTIVE":
+                    activation.update({
+                        "activated_at": updated_at,
+                        "activated_by_user_id": account.id,
+                    })
+                organization_settings["activation"] = activation
+                onboarding_state = organization_settings.get("onboarding_state")
+                if isinstance(onboarding_state, dict):
+                    onboarding_state = dict(onboarding_state)
+                    onboarding_state["activation_status"] = activation_status
+                    if attributes.get("onboarding_completed"):
+                        onboarding_state["current_step"] = "complete"
+                    organization_settings["onboarding_state"] = onboarding_state
+                organization.settings = organization_settings
+                if attributes.get("onboarding_completed"):
+                    attributes["onboarding_activation"] = {
+                        "status": activation_status,
+                        "updated_at": updated_at,
+                        **(
+                            {"activated_at": updated_at}
+                            if activation_status == "ACTIVE" else {}
+                        ),
+                    }
+                    account.attributes = dict(attributes)
+                    flag_modified(account, "attributes")
             recipient = str(account.email or "").strip().lower()
             if recipient and organization is not None:
                 verification_email = {
@@ -5657,7 +8440,7 @@ def decide_onboarding_verification_review(job_id: str):
                     "event_id": review_id,
                     "organization_name": organization.name,
                     "status": status.upper(),
-                    "dashboard_url": os.getenv("PESAGUARD_APP_URL", "https://app.pesaguard.co.ke").rstrip("/") + "/onboarding",
+                    "dashboard_url": os.getenv("PESAGUARD_APP_URL", "https://app.pesaguard.co.ke").rstrip("/") + "/dashboard",
                 }
             session.commit()
         if verification_email is not None:
@@ -5689,6 +8472,128 @@ def verify_onboarding_kra_pin():
     )
 
 
+@_idempotent_route("/auth/onboarding/representative-draft/<case_id>", methods=["GET"])
+@require_auth()
+def get_representative_assisted_onboarding_draft(case_id: str):
+    principal = getattr(g, "user", None)
+    user_id = str(getattr(principal, "user_id", "") or "").strip()
+    tenant_id = str(getattr(principal, "tenant_id", "default") or "default").strip() or "default"
+    with SessionLocal() as session:
+        assigned = _assigned_assisted_case_for_representative(
+            session,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            case_id=case_id,
+        )
+        if assigned is None:
+            return _api_error("assisted_case_not_found", "The assigned onboarding case could not be found.", 404)
+        _representative_account, case, organization = assigned
+        account = session.query(UserAccount).filter_by(
+            id=organization.owner_user_id,
+            tenant_id=tenant_id,
+            status="active",
+        ).first()
+        if account is None:
+            return _api_error("applicant_account_not_ready", "The applicant must activate and verify their account first.", 409)
+        attributes = dict(account.attributes or {})
+        if (
+            not attributes.get("email_verified", False)
+            or str(attributes.get("onboarding_method") or "").upper() != "ASSISTED"
+            or str(attributes.get("organization_id") or "") != organization.id
+        ):
+            return _api_error("applicant_account_not_ready", "The applicant must activate and verify their account first.", 409)
+        identity = session.get(UserIdentity, account.id)
+        display_name = (
+            (identity.display_name if identity else None)
+            or " ".join(filter(None, (identity.first_name, identity.last_name))) if identity else None
+        ) or account.username
+        try:
+            data = _default_onboarding_data(account, display_name)
+            data.update(_read_onboarding_draft(attributes))
+        except (ValueError, TypeError):
+            logger.exception(
+                "Assisted onboarding draft is unreadable (case_id=%s).",
+                case_id,
+            )
+            return _api_error("onboarding_draft_unavailable", "The saved applicant draft could not be loaded.", 500)
+        allowed_fields = _ONBOARDING_ORGANIZATION_FIELDS | {
+            "use_cases",
+            "monthly_volume",
+            "payment_source",
+            "record_source",
+            "selected_source_ids",
+            "verification_people",
+            "ownership_records",
+            "authorized_representatives",
+            "submitter_is_director",
+            "license_sector",
+        }
+        safe_data = {key: value for key, value in data.items() if key in allowed_fields}
+        people = safe_data.get("verification_people")
+        if isinstance(people, list):
+            safe_data["verification_people"] = [
+                {
+                    key: value
+                    for key, value in person.items()
+                    if key not in {"id_number", "idNumber"}
+                }
+                for person in people
+                if isinstance(person, dict)
+            ]
+        field_provenance = attributes.get("onboarding_field_provenance", {})
+        safe_provenance = {}
+        if isinstance(field_provenance, dict):
+            for field, value in field_provenance.items():
+                if field in allowed_fields and isinstance(value, dict):
+                    safe_provenance[field] = {
+                        "entry_method": value.get("entry_method"),
+                        "entered_at": value.get("entered_at"),
+                        "business_confirmed": bool(value.get("business_confirmed", False)),
+                    }
+        document_assistance = attributes.get("assisted_document_assistance")
+        verification = attributes.get("organization_verification", {})
+        verification_status = (
+            str(verification.get("status", "not_started"))
+            if isinstance(verification, dict) else "not_started"
+        )
+        saved_state = dict(organization.settings or {}).get("onboarding_state", {})
+        current_step = str(
+            saved_state.get("current_step")
+            if isinstance(saved_state, dict) else "organization"
+        )
+        state = _onboarding_state(
+            data,
+            current_step,
+            verification_status,
+            last_saved_at=(
+                saved_state.get("last_saved_at")
+                if isinstance(saved_state, dict) else None
+            ),
+        )
+        return jsonify({
+            "case_id": case.id,
+            "organization_id": organization.id,
+            "applicant_name": display_name,
+            "document_assistance_authorized": (
+                isinstance(document_assistance, dict)
+                and document_assistance.get("authorized") is True
+            ),
+            "document_assistance_updated_at": (
+                document_assistance.get("updated_at")
+                if isinstance(document_assistance, dict)
+                and isinstance(document_assistance.get("updated_at"), str)
+                else None
+            ),
+            "onboarding_data": safe_data,
+            "field_provenance": safe_provenance,
+            "current_step": state["current_step"],
+            "completed_steps": state["completed_steps"],
+            "step_statuses": state["step_statuses"],
+            "completion_percentage": state["completion_percentage"],
+            "last_saved_at": state["last_saved_at"],
+        }), 200
+
+
 @_idempotent_route("/auth/onboarding/progress", methods=["POST"])
 @require_auth()
 def save_onboarding_progress():
@@ -5714,19 +8619,61 @@ def save_onboarding_progress():
     save_for_later = body.get("save_for_later", False)
     if not isinstance(save_for_later, bool):
         return reject("invalid_onboarding_data", "Save for Later must be a boolean value.", "save_for_later")
+    assisted_case_id = body.get("assisted_case_id")
+    if assisted_case_id is not None and (
+        not isinstance(assisted_case_id, str)
+        or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", assisted_case_id)
+    ):
+        return reject("invalid_onboarding_data", "Choose a valid assisted onboarding case.", "assisted_case_id")
     current_step = body.get("current_step")
+    if current_step == "security":
+        current_step = "review"
     if current_step not in _ONBOARDING_STEPS:
         return reject("invalid_onboarding_step", "Choose a valid onboarding step.", "current_step")
+    if assisted_case_id and (
+        current_step not in _ONBOARDING_REPRESENTATIVE_STEP_FIELDS
+        or save_for_later
+    ):
+        return reject(
+            "assisted_representative_step_not_allowed",
+            "Representatives may prepare organization, ownership, and non-secret onboarding details only.",
+            "current_step",
+            403,
+        )
     submitted_data = body.get("data")
     issue = _validate_onboarding_data(submitted_data)
     if issue:
         return reject("invalid_onboarding_data", issue["message"], issue["field"])
+    if assisted_case_id and set(submitted_data) - set().union(
+        *_ONBOARDING_REPRESENTATIVE_STEP_FIELDS.values()
+    ):
+        return reject(
+            "assisted_representative_step_not_allowed",
+            "Representatives cannot enter applicant credentials, identity numbers, documents, or consent.",
+            "onboarding",
+            403,
+        )
 
     saved_organization_id = ""
     reminder_payload: OnboardingSavedReminderEmail | None = None
     reminder_claim_id: str | None = None
+    actor_user_id = user_id
     try:
         with SessionLocal() as session:
+            if assisted_case_id:
+                assigned = _assigned_assisted_case_for_representative(
+                    session,
+                    tenant_id=tenant_id,
+                    user_id=actor_user_id,
+                    case_id=assisted_case_id,
+                    lock=True,
+                )
+                if assigned is None:
+                    return _api_error("assisted_case_not_found", "The assigned onboarding case could not be found.", 404)
+                _representative_account, _assisted_case, assisted_organization = assigned
+                user_id = str(assisted_organization.owner_user_id or "").strip()
+                if not user_id:
+                    return _api_error("applicant_account_not_ready", "The applicant must activate and verify their account first.", 409)
             account = session.query(UserAccount).filter_by(
                 id=user_id, tenant_id=tenant_id,
             ).with_for_update().first()
@@ -5735,20 +8682,38 @@ def save_onboarding_progress():
             attributes = dict(account.attributes or {})
             if not attributes.get("email_verified", False):
                 return _api_error("email_verification_required", "Verify your email before saving onboarding progress.", 403)
+            if assisted_case_id and (
+                str(attributes.get("onboarding_method") or "").upper() != "ASSISTED"
+                or str(attributes.get("organization_id") or "") != assisted_organization.id
+                or str(attributes.get("assisted_case_id") or "") != assisted_case_id
+            ):
+                return _api_error("applicant_account_not_ready", "The applicant account is not associated with this assisted case.", 409)
+            correction_submission = None
             if attributes.get("onboarding_completed", False):
-                return _api_error("onboarding_already_completed", "Workspace setup is already complete.", 409)
+                organization_id = _onboarding_organization_id(session, user_id, tenant_id) or ""
+                correction_submission = session.query(OnboardingSubmission).filter_by(
+                    tenant_id=tenant_id,
+                    organization_id=organization_id,
+                ).with_for_update().first() if organization_id else None
+                if correction_submission is None or correction_submission.status != "needs_information":
+                    return _api_error("onboarding_already_completed", "Workspace setup is already complete.", 409)
             display_name = account.username
             identity = session.get(UserIdentity, account.id)
             if identity is not None:
                 display_name = identity.display_name or " ".join(filter(None, (identity.first_name, identity.last_name))) or display_name
             merged = _default_onboarding_data(account, display_name)
             merged.update(_read_onboarding_draft(attributes))
+            previous_data = dict(merged)
             step_data = {
                 key: value
                 for key, value in submitted_data.items()
                 if key in _ONBOARDING_STEP_FIELDS[current_step]
             }
             merged.update(step_data)
+            changed_fields = sorted(
+                key for key, value in step_data.items()
+                if previous_data.get(key) != value
+            )
             issue = _validate_onboarding_data(merged)
             if issue:
                 return reject("invalid_onboarding_data", issue["message"], issue["field"])
@@ -5768,8 +8733,25 @@ def save_onboarding_progress():
                 )
             if organization_issue == "slug_taken":
                 return _api_error("workspace_slug_unavailable", "This workspace identifier is already in use.", 409, {"field": "workspace_slug"})
+            if organization_issue == "duplicate_registration":
+                return _api_error(
+                    "organization_already_registered",
+                    "An organization with these registration details already has a workspace.",
+                    409,
+                    {"field": "registration_number"},
+                )
             if organization is None:
                 return _api_error("onboarding_workspace_unavailable", "Your workspace could not be saved. Try again.", 503)
+            assisted_case_id = str(attributes.get("assisted_case_id") or "").strip()
+            if assisted_case_id:
+                assisted_case = session.query(AssistedOnboardingCase).filter_by(
+                    id=assisted_case_id,
+                    tenant_id=tenant_id,
+                    organization_id=organization.id,
+                ).first()
+                if assisted_case is not None:
+                    assisted_case.status = "in_progress"
+                    assisted_case.updated_at = _now_utc()
             saved_organization_id = organization.id
             step_payloads = attributes.get("onboarding_step_payloads", {})
             if not isinstance(step_payloads, dict):
@@ -5777,6 +8759,18 @@ def save_onboarding_progress():
             step_payloads[current_step] = encrypt_value(step_data)
             attributes["onboarding_data"] = encrypt_value(merged)
             attributes["onboarding_step_payloads"] = step_payloads
+            provenance = attributes.get("onboarding_field_provenance", {})
+            if not isinstance(provenance, dict):
+                provenance = {}
+            entry_method = "representative" if assisted_case_id else "applicant"
+            for field in changed_fields:
+                provenance[field] = {
+                    "actor_user_id": actor_user_id,
+                    "entry_method": entry_method,
+                    "entered_at": _now_utc().isoformat(),
+                    "business_confirmed": False,
+                }
+            attributes["onboarding_field_provenance"] = provenance
             attributes["onboarding_current_step"] = current_step
             verification = attributes.get("organization_verification", {})
             verification_status = (
@@ -5789,6 +8783,11 @@ def save_onboarding_progress():
                 current_step,
                 verification_status,
                 last_saved_at=saved_at,
+                activation_status=(
+                    "PENDING_VERIFICATION"
+                    if attributes.get("onboarding_completed", False)
+                    else None
+                ),
             )
             organization_settings = dict(organization.settings or {})
             organization_settings["default_currency"] = merged.get("default_currency", "KES")
@@ -5805,6 +8804,22 @@ def save_onboarding_progress():
             }
             organization_settings["onboarding_state"] = state
             organization.settings = organization_settings
+            _onboarding_event(
+                session,
+                tenant_id=tenant_id,
+                organization_id=organization.id,
+                event_type="onboarding_step_saved",
+                idempotency_key=f"onboarding-step:{organization.id}:{current_step}:{_request_id_value()}",
+                actor_user_id=actor_user_id,
+                to_status=current_step,
+                visibility="internal",
+                details={
+                    "step": current_step,
+                    "changed_fields": changed_fields,
+                    "entry_method": entry_method,
+                    **({"assisted_case_id": assisted_case_id} if assisted_case_id else {}),
+                },
+            )
             if save_for_later:
                 recipient = str(account.email or "").strip().lower()
                 reminder_state = attributes.get("onboarding_saved_reminder")
@@ -5875,12 +8890,13 @@ def save_onboarding_progress():
                     result.error_code or "EMAIL_DELIVERY_FAILED",
                 )
         return jsonify({
-            "onboarding_required": True,
+            "onboarding_required": not bool(attributes.get("onboarding_completed", False)),
             "current_step": current_step,
             "data": merged,
             "organization_id": saved_organization_id,
             "completed_steps": state["completed_steps"],
             "step_statuses": state["step_statuses"],
+            "completion_percentage": state["completion_percentage"],
             "last_saved_at": state["last_saved_at"],
             "activation_status": state["activation_status"],
         }), 200
@@ -6046,6 +9062,8 @@ def create_onboarding_team_invitation():
                 organization_id=organization_id,
                 email=email,
                 role=role,
+                invitation_type="team",
+                purpose="TEAM_MEMBER",
                 token_digest=token_digest,
                 status="pending",
                 provider_status="unknown",
@@ -6312,27 +9330,77 @@ def accept_organization_invitation():
             ).first()
             if organization is None:
                 return _api_error("invalid_invitation", "This invitation is no longer available. Ask the workspace owner for a new one.", 404)
+            onboarding_admin_invitation = invitation.invitation_type == "onboarding_admin"
+            membership_role = "owner" if onboarding_admin_invitation else invitation.role
+            if onboarding_admin_invitation:
+                existing_organization_id = str(attributes.get("organization_id") or "").strip()
+                if existing_organization_id and existing_organization_id != organization.id:
+                    return _api_error("onboarding_already_started", "This account is already linked to another onboarding workspace.", 409)
+                if organization.owner_user_id not in {None, user_id}:
+                    return _api_error("invitation_unavailable", "This invitation is no longer available.", 409)
+                organization.owner_user_id = user_id
+                if organization.status != "active":
+                    organization.status = "draft"
+                attributes["organization_id"] = organization.id
+                attributes["onboarding_method"] = organization.onboarding_method
+                attributes["invitation_id"] = invitation.id
+                attributes["onboarding_entry"] = {
+                    "method": organization.onboarding_method,
+                    "invitation_id": invitation.id,
+                    "assisted_case_id": invitation.assisted_case_id,
+                }
+                if invitation.assisted_case_id:
+                    attributes["assisted_case_id"] = invitation.assisted_case_id
+                    assisted_case = session.query(AssistedOnboardingCase).filter_by(
+                        id=invitation.assisted_case_id,
+                        tenant_id=tenant_id,
+                        organization_id=organization.id,
+                    ).with_for_update().first()
+                    if assisted_case is not None:
+                        assisted_case.status = "in_progress"
+                        assisted_case.updated_at = _now_utc()
+                account.attributes = attributes
+                flag_modified(account, "attributes")
             existing = session.query(OrganizationMembership).filter_by(
                 organization_id=organization.id,
                 tenant_id=tenant_id,
                 user_id=user_id,
             ).with_for_update().first()
-            if existing is None:
-                session.add(OrganizationMembership(
-                    id=f"member_{uuid.uuid4().hex[:12]}",
-                    tenant_id=tenant_id,
-                    user_id=user_id,
-                    organization_id=organization.id,
-                    role=invitation.role,
-                    active=True,
-                    created_at=_now_utc(),
-                ))
+            if onboarding_admin_invitation:
+                if existing is not None:
+                    existing.active = False
             else:
-                existing.role = invitation.role
-                existing.active = True
+                if existing is None:
+                    session.add(OrganizationMembership(
+                        id=f"member_{uuid.uuid4().hex[:12]}",
+                        tenant_id=tenant_id,
+                        user_id=user_id,
+                        organization_id=organization.id,
+                        role=membership_role,
+                        active=True,
+                        created_at=_now_utc(),
+                    ))
+                else:
+                    existing.role = membership_role
+                    existing.active = True
             invitation.status = "accepted"
             invitation.accepted_by_user_id = user_id
             invitation.accepted_at = _now_utc()
+            if onboarding_admin_invitation:
+                session.add(OnboardingTimelineEvent(
+                    id=f"onboard_event_{uuid.uuid4().hex[:20]}",
+                    tenant_id=tenant_id,
+                    organization_id=organization.id,
+                    submission_id=None,
+                    event_type="invitation_accepted",
+                    from_status="INVITED",
+                    to_status="IN_PROGRESS",
+                    actor_user_id=user_id,
+                    visibility="customer",
+                    details={"invitation_id": invitation.id},
+                    idempotency_key=f"onboarding-invitation-accepted:{invitation.id}",
+                    created_at=_now_utc(),
+                ))
             _add_onboarding_audit(
                 session,
                 tenant_id,
@@ -6340,14 +9408,14 @@ def accept_organization_invitation():
                 "organization.invitation_accepted",
                 "organization_invitation",
                 invitation.id,
-                {"role": invitation.role},
+                {"role": membership_role, "type": invitation.invitation_type},
                 f"organization.invitation.accept:{invitation.id}",
             )
             session.commit()
             return jsonify({
                 "accepted": True,
                 "organization_id": organization.id,
-                "role": invitation.role,
+                "role": membership_role,
             }), 200
     except SQLAlchemyError:
         logger.exception("Organization invitation acceptance failed (user_id=%s).", user_id)
@@ -6360,6 +9428,15 @@ def complete_onboarding():
     principal = getattr(g, "user", None)
     user_id = str(getattr(principal, "user_id", "") or "").strip()
     tenant_id = str(getattr(principal, "tenant_id", "default") or "default").strip() or "default"
+    payload = request.get_json(silent=True)
+    if (
+        not isinstance(payload, dict)
+        or set(payload) != {"organization_id"}
+        or not isinstance(payload.get("organization_id"), str)
+        or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", payload["organization_id"].strip())
+    ):
+        return _api_error("invalid_organization", "Refresh your workspace details and try again.", 400)
+    requested_organization_id = payload["organization_id"].strip()
     request_key = str(request.headers.get("Idempotency-Key", "")).strip()
     if request_key and (len(request_key) > 128 or not re.fullmatch(r"[A-Za-z0-9._:-]+", request_key)):
         return _api_error("invalid_idempotency_key", "Refresh and try again with a valid idempotency key.", 400)
@@ -6380,15 +9457,35 @@ def complete_onboarding():
                 attributes = dict(account.attributes or {})
                 if not attributes.get("email_verified", False):
                     return _api_error("email_verification_required", "Verify your email before completing onboarding.", 403)
+                verification = attributes.get("organization_verification", {})
+                verification_status = (
+                    str(verification.get("status") or "").strip().lower()
+                    if isinstance(verification, dict) else ""
+                )
+                activation_status = (
+                    "ACTIVE" if verification_status in {"verified", "not_required"}
+                    else "PENDING_VERIFICATION"
+                )
+                saved_organization_id = str(attributes.get("organization_id") or "")
+                if saved_organization_id != requested_organization_id:
+                    return _api_error("workspace_not_found", "The requested workspace could not be found.", 404)
+                organization = session.query(Organization).filter_by(
+                    id=requested_organization_id,
+                    tenant_id=tenant_id,
+                    owner_user_id=user_id,
+                ).with_for_update().first()
+                if organization is None:
+                    return _api_error("workspace_not_found", "The requested workspace could not be found.", 404)
+                membership = session.query(OrganizationMembership).filter_by(
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    organization_id=requested_organization_id,
+                    active=True,
+                ).first()
+                if membership is not None and membership.role not in {"owner", "admin"}:
+                    return _api_error("workspace_not_found", "The requested workspace could not be found.", 404)
                 if attributes.get("onboarding_completed", False):
-                    organization_id = str(attributes.get("organization_id") or "")
-                    if not organization_id:
-                        return _api_error("onboarding_state_invalid", "Workspace completion state is inconsistent.", 409)
-                    organization = session.query(Organization).filter_by(
-                        id=organization_id, tenant_id=tenant_id, owner_user_id=user_id,
-                    ).first()
-                    if organization is None:
-                        return _api_error("onboarding_state_invalid", "The completed workspace could not be found.", 409)
+                    organization_id = organization.id
                     organization_name = organization.name
                 else:
                     try:
@@ -6423,14 +9520,6 @@ def complete_onboarding():
                     if not data.get("terms_accepted"):
                         issue = {"field": "terms_accepted", "message": "Accept the Terms of Service and Privacy Policy to complete setup."}
                         return _api_error("invalid_onboarding_data", issue["message"], 400, issue)
-                    verification = attributes.get("organization_verification", {})
-                    verification_status = (
-                        str(verification.get("status") or "")
-                        if isinstance(verification, dict) else ""
-                    )
-                    if verification_status not in {"verified", "not_required"}:
-                        return _api_error("organization_verification_required", "Organization verification must be approved before workspace activation.", 409)
-
                     organization_name = str(data.get("workspace_name") or data["organization_name"]).strip()
                     slug = str(data.get("workspace_slug") or "").strip().lower()
                     if not slug:
@@ -6441,14 +9530,6 @@ def complete_onboarding():
                     duplicate = session.query(Organization).filter_by(tenant_id=tenant_id, slug=slug).first()
                     if duplicate is not None and duplicate.owner_user_id != user_id:
                         return _api_error("workspace_slug_unavailable", "This workspace identifier is already in use.", 409, {"field": "workspace_slug"})
-                    existing_organization_id = str(attributes.get("organization_id") or "")
-                    organization = session.query(Organization).filter_by(
-                        id=existing_organization_id,
-                        tenant_id=tenant_id,
-                        owner_user_id=user_id,
-                    ).with_for_update().first() if existing_organization_id else None
-                    if existing_organization_id and organization is None:
-                        return _api_error("onboarding_state_invalid", "The saved workspace could not be found.", 409)
                     organization = organization or duplicate or session.query(Organization).filter_by(
                         tenant_id=tenant_id, owner_user_id=user_id,
                     ).with_for_update().first()
@@ -6459,10 +9540,10 @@ def complete_onboarding():
                             name=organization_name[:160],
                             slug=slug,
                             owner_user_id=user_id,
-                            status="active",
+                            status="active" if activation_status == "ACTIVE" else "pending_verification",
                             settings={
-                                "default_currency": data.get("default_currency", "KES"),
-                                "time_zone": data.get("time_zone", "Africa/Nairobi"),
+                                "default_currency": data.get("default_currency") or "KES",
+                                "time_zone": data.get("time_zone") or "Africa/Nairobi",
                                 "selected_source_ids": data.get("selected_source_ids", []),
                                 "selected_service_ids": data.get("selected_service_ids", []),
                                 "business_profile": {
@@ -6489,11 +9570,13 @@ def complete_onboarding():
                     else:
                         organization.name = organization_name[:160]
                         organization.slug = slug
-                        organization.status = "active"
+                        organization.status = (
+                            "active" if activation_status == "ACTIVE" else "pending_verification"
+                        )
                         organization_settings = dict(organization.settings or {})
                         organization_settings.update({
-                            "default_currency": data.get("default_currency", "KES"),
-                            "time_zone": data.get("time_zone", "Africa/Nairobi"),
+                            "default_currency": data.get("default_currency") or "KES",
+                            "time_zone": data.get("time_zone") or "Africa/Nairobi",
                             "selected_source_ids": data.get("selected_source_ids", []),
                             "selected_service_ids": data.get("selected_service_ids", []),
                             "business_profile": {
@@ -6521,20 +9604,25 @@ def complete_onboarding():
                         "complete",
                         verification_status,
                         last_saved_at=activated_at,
-                        activation_status="ACTIVE",
+                        activation_status=activation_status,
                     )
                     organization_settings["onboarding_state"] = organization_state
                     organization_settings["activation"] = {
-                        "status": "ACTIVE",
-                        "activated_at": activated_at,
-                        "activated_by_user_id": user_id,
+                        "status": activation_status,
+                        "completed_at": activated_at,
+                        **(
+                            {
+                                "activated_at": activated_at,
+                                "activated_by_user_id": user_id,
+                            }
+                            if activation_status == "ACTIVE" else {}
+                        ),
                     }
-                    organization.settings = organization_settings
                     membership = session.query(OrganizationMembership).filter_by(
                         tenant_id=tenant_id, user_id=user_id, organization_id=organization_id,
                     ).first()
                     if membership is None:
-                        session.add(OrganizationMembership(
+                        membership = OrganizationMembership(
                             id=f"member_{uuid.uuid4().hex[:12]}",
                             tenant_id=tenant_id,
                             user_id=user_id,
@@ -6542,21 +9630,60 @@ def complete_onboarding():
                             role="owner",
                             active=True,
                             created_at=_now_utc(),
-                        ))
+                        )
+                        session.add(membership)
+                    else:
+                        membership.role = "owner"
+                        membership.active = True
+                    mpesa_integrations = session.query(MpesaIntegration).filter_by(
+                        tenant_id=tenant_id,
+                        organization_id=organization_id,
+                    ).order_by(MpesaIntegration.environment, MpesaIntegration.account_type).all()
+                    organization_settings["dashboard_state"] = {
+                        "currency": organization_settings.get("default_currency") or "KES",
+                        "time_zone": organization_settings.get("time_zone") or "Africa/Nairobi",
+                        "mpesa": {
+                            "configuration_status": "saved" if mpesa_integrations else "not_configured",
+                            "accounts": [
+                                {
+                                    "channel": integration.account_type.lower()
+                                    if integration.account_type in {"PAYBILL", "BUY_GOODS"}
+                                    else "unknown",
+                                    "environment": integration.environment
+                                    if integration.environment in {"sandbox", "production"}
+                                    else "sandbox",
+                                    "connection_status": integration.status
+                                    if integration.status in {"connected", "failed"}
+                                    else "unknown",
+                                }
+                                for integration in mpesa_integrations
+                            ],
+                        },
+                        "security_access": {
+                            "owner_user_id": user_id,
+                            "owner_role": "owner",
+                            "owner_email_verified": True,
+                        },
+                    }
+                    organization.settings = organization_settings
                     session.add(ActionAuditEntry(
                         id=f"audit_{uuid.uuid4().hex[:32]}",
                         tenant_id=tenant_id,
                         actor=user_id,
-                        action="onboarding.workspace_activated",
+                        action=(
+                            "onboarding.workspace_activated"
+                            if activation_status == "ACTIVE"
+                            else "onboarding.workspace_completed"
+                        ),
                         category="configuration",
                         outcome="success",
                         resource_type="organization",
                         resource_id=organization_id,
                         details={
-                            "activation_status": "ACTIVE",
+                            "activation_status": activation_status,
                             "current_step": "complete",
                         },
-                        idempotency_key=f"onboarding.activate:{organization_id}",
+                        idempotency_key=f"onboarding.complete:{organization_id}",
                         created_at=_now_utc(),
                     ))
                     attributes.update({
@@ -6564,8 +9691,12 @@ def complete_onboarding():
                         "onboarding_completed": True,
                         "onboarding_current_step": "complete",
                         "onboarding_activation": {
-                            "status": "ACTIVE",
-                            "activated_at": activated_at,
+                            "status": activation_status,
+                            "completed_at": activated_at,
+                            **(
+                                {"activated_at": activated_at}
+                                if activation_status == "ACTIVE" else {}
+                            ),
                         },
                         "onboarding_completion": {
                             "idempotency_key": request_key or uuid.uuid4().hex,
@@ -6574,7 +9705,7 @@ def complete_onboarding():
                         },
                     })
                 recipient = account.email or ""
-                if recipient:
+                if recipient and activation_status == "ACTIVE":
                     notification = attributes.get("onboarding_notification", {})
                     if not isinstance(notification, dict):
                         notification = {}
@@ -6598,6 +9729,13 @@ def complete_onboarding():
                         attributes["onboarding_notification"] = notification
                         account.attributes = attributes
                         should_send_notification = True
+                elif recipient:
+                    attributes["onboarding_notification"] = {
+                        "status": "skipped",
+                        "reason": "verification_pending",
+                        "updated_at": _now_utc().isoformat(),
+                    }
+                    account.attributes = attributes
                 else:
                     attributes["onboarding_notification"] = {
                         "status": "skipped",
@@ -6643,6 +9781,7 @@ def complete_onboarding():
             "onboarding_required": False,
             "organization_id": organization_id,
             "onboarding_completed": True,
+            "activation_status": activation_status,
         }), 200
     except SQLAlchemyError:
         logger.exception("Atomic onboarding completion failed (user_id=%s).", user_id)
@@ -7978,9 +11117,26 @@ def renew_session_route(session_id):
         record = session.query(UserSession).filter_by(id=session_id, tenant_id=current_user.tenant_id, user_id=current_user.user_id).first()
         if record is None:
             return _api_error("resource_not_found", "Session not found.", 404)
-        if record.state != "ACTIVE" or not record.active or (record.absolute_expires_at and _is_expired(record.absolute_expires_at)):
+        if record.state != "ACTIVE" or not record.active:
             return _api_error("session_expired", "Session is no longer renewable.", 401)
-        record.last_activity_at = _now_utc()
+        now = _now_utc()
+        metadata = dict(record.session_metadata or {})
+        policy = metadata.get("session_policy")
+        if not isinstance(policy, dict):
+            policy = session_policy_for_roles(metadata.get("roles", []))
+        absolute_expires_at = record.absolute_expires_at
+        if absolute_expires_at is not None and _is_expired(absolute_expires_at):
+            record.active = False
+            record.state = "EXPIRED"
+            session.commit()
+            return _api_error("session_expired", "Session is no longer renewable.", 401)
+        if absolute_expires_at is not None and absolute_expires_at.tzinfo is None:
+            absolute_expires_at = absolute_expires_at.replace(tzinfo=timezone.utc)
+        record.last_activity_at = now
+        record.expires_at = min(
+            now + timedelta(seconds=policy["idle_timeout_seconds"]),
+            absolute_expires_at or now + timedelta(seconds=policy["absolute_lifetime_seconds"]),
+        )
         session.commit()
         return _api_success({"session_id": record.id, "state": record.state, "last_activity_at": record.last_activity_at.isoformat()}, 200)
     finally:
@@ -8358,6 +11514,8 @@ def list_devices():
                 "last_ip": row.last_ip_address,
                 "session_count": row.session_count,
                 "trusted": row.trusted,
+                "trusted_expires_at": row.trusted_expires_at.isoformat() if row.trusted_expires_at else None,
+                "trust_expired": bool(row.trusted and (row.trusted_expires_at is None or _is_expired(row.trusted_expires_at))),
                 "state": "revoked" if row.revoked_at else "active",
                 "revoked_at": row.revoked_at.isoformat() if row.revoked_at else None,
             } for row in rows]}, 200)
@@ -8465,8 +11623,13 @@ def trust_device(device_id: str):
             session.rollback()
             return _api_error("mfa_required", "A valid MFA code is required to trust a device.", 401)
         device.trusted = True
+        device.trusted_expires_at = _now_utc() + timedelta(days=30)
         session.commit()
-        return _api_success({"device_id": device.device_id, "trusted": True}, 200)
+        return _api_success({
+            "device_id": device.device_id,
+            "trusted": True,
+            "trusted_expires_at": device.trusted_expires_at.isoformat(),
+        }, 200)
     finally:
         session.close()
 
@@ -8519,6 +11682,7 @@ def revoke_managed_device(device_id: str):
         if device is None:
             return _api_error("resource_not_found", "Device not found for this user and tenant.", 404)
         device.trusted = False
+        device.trusted_expires_at = None
         device.revoked_at = device.revoked_at or _now_utc()
         device.fcm_token_encrypted = None
         device.fcm_token_updated_at = None
@@ -8767,9 +11931,9 @@ def _link_google_account(claims: Dict[str, Any]) -> tuple[UserAccount, bool]:
         user_agent = request.headers.get("User-Agent")
         ip_address = get_client_ip(request)
         onboarding_completed = bool((account.attributes or {}).get("onboarding_completed", False))
-        absolute_expires_at = now + timedelta(
-            days=max(1, int(os.getenv("PESAGUARD_SESSION_ABSOLUTE_TIMEOUT_DAYS", "30"))),
-        )
+        roles = AuthRBAC._normalize_roles_for_token(list(account.roles or []) or ["operator"])
+        session_policy = session_policy_for_roles(roles)
+        absolute_expires_at = now + timedelta(seconds=session_policy["absolute_lifetime_seconds"])
         session.add(UserSession(
             id=session_id,
             tenant_id=account.tenant_id,
@@ -8783,7 +11947,10 @@ def _link_google_account(claims: Dict[str, Any]) -> tuple[UserAccount, bool]:
             active=True,
             issued_at=now,
             last_activity_at=now,
-            expires_at=absolute_expires_at,
+            expires_at=min(
+                now + timedelta(seconds=session_policy["idle_timeout_seconds"]),
+                absolute_expires_at,
+            ),
             absolute_expires_at=absolute_expires_at,
             authentication_method="google_oidc",
             mfa_verified=False,
@@ -8792,10 +11959,9 @@ def _link_google_account(claims: Dict[str, Any]) -> tuple[UserAccount, bool]:
                 "device_id": device_id,
                 "email_verified": True,
                 "onboarding_completed": onboarding_completed,
-                "roles": AuthRBAC._normalize_roles_for_token(list(account.roles or []) or ["operator"]),
-                "permissions": AuthRBAC._get_permissions_for_roles(
-                    AuthRBAC._normalize_roles_for_token(list(account.roles or []) or ["operator"])
-                ),
+                "roles": roles,
+                "permissions": AuthRBAC._get_permissions_for_roles(roles),
+                "session_policy": session_policy,
             },
         ))
         identity = session.get(UserIdentity, account.id)

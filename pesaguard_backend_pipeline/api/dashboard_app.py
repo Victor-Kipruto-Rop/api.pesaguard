@@ -16,6 +16,7 @@ import time
 import uuid
 from collections import Counter
 from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from email.utils import parsedate_to_datetime
 from functools import wraps
 from pathlib import Path
@@ -63,8 +64,18 @@ from models import (
     ImportJob,
     LineageRecord,
     MerchantMetric,
+    ReconciliationMatch,
+    FraudRiskAssessment,
     MpesaIntegration,
     MpesaServiceConfiguration,
+    ReconciliationMatch,
+    FraudRiskAssessment,
+    MpesaCallbackEndpoint,
+    FraudRiskAssessment,
+    ProcessedTransaction,
+    ReconciliationMatch,
+    ReconciliationOutbox,
+    TransactionOutbox,
     Organization,
     PaymentProvider,
     Transaction,
@@ -155,7 +166,7 @@ runtime_config = RuntimeConfig.from_env()
 PUBLIC_API_URL = runtime_config.public_api_url
 DEFAULT_CORS_ALLOWED_ORIGINS = ",".join((
     PUBLIC_API_URL,
-    "https://www.pesaguard.co.ke",
+    "https://pesaguard.co.ke",
     "https://app.pesaguard.co.ke",
     "https://docs.pesaguard.co.ke",
     "https://status.pesaguard.co.ke",
@@ -1363,6 +1374,11 @@ def providers():
             "error": "tenant_context_required",
             "message": "Authenticated tenant context is required.",
         }), 403
+    if requested_tenant and requested_tenant != tenant_id:
+        return jsonify({
+            "error": "tenant_access_denied",
+            "message": "Workspace access was denied.",
+        }), 404
 
     payload, error = _json_object()
     if error:
@@ -4847,10 +4863,420 @@ def incident_filter_presets():
         session.close()
 
 
+@app.route("/api/v1/search/_definition", methods=["GET"])
+@require_auth()
+def tenant_unified_search_definition():
+    """Search real tenant-scoped resources for the active organization."""
+    requested_tenant = request.headers.get("X-Tenant-ID", "").strip()
+    query = str(request.args.get("q") or "").strip()
+    limit = min(max(request.args.get("limit", 12, type=int), 1), 25)
+    if len(query) < 2:
+        return jsonify({"results": [], "next_cursor": None}), 200
+    if len(query) > 200:
+        return jsonify({
+            "error": "invalid_search_query",
+            "message": "Search queries must be 200 characters or fewer.",
+        }), 400
+
+    tenant_id = _current_tenant_id()
+    organization_id = _current_organization_id()
+    if not tenant_id:
+        return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+
+    principal = get_current_user()
+    permissions = set(getattr(principal, "permissions", []) or [])
+    scope = getattr(principal, "scope", "") or ""
+    if isinstance(scope, str):
+        permissions.update(scope.split())
+
+    requested_types = [
+        str(item).strip().lower()
+        for item in str(request.args.get("types") or "").split(",")
+        if str(item).strip()
+    ]
+    allowed_types = {
+        "transaction": "read:transactions",
+        "discrepancy": "read:discrepancies",
+        "reconciliation": "read:discrepancies",
+        "risk": "read:transactions",
+        "import": "read:transactions",
+        "provider": "read:providers",
+        "mpesa": "read:providers",
+    }
+    types = requested_types or list(allowed_types)
+    types = [item for item in types if item in allowed_types and allowed_types[item] in permissions]
+    if not types:
+        return jsonify({"results": [], "next_cursor": None}), 200
+
+    pattern = f"%{query}%"
+    results: list[dict[str, Any]] = []
+    session = _open_session(read_only=True)
+    try:
+        if "transaction" in types:
+            transaction_scope = session.query(Transaction).filter(Transaction.tenant_id == tenant_id)
+            if organization_id:
+                shortcodes = {
+                    str(row.shortcode)
+                    for row in session.query(MpesaIntegration.shortcode).filter(
+                        MpesaIntegration.organization_id == organization_id,
+                        MpesaIntegration.tenant_id == tenant_id,
+                    ).all()
+                    if str(row.shortcode).strip()
+                }
+                if shortcodes:
+                    transaction_scope = transaction_scope.filter(Transaction.provider_account_id.in_(sorted(shortcodes)))
+                else:
+                    transaction_scope = transaction_scope.filter(Transaction.provider_account_id == "__no_organization_accounts__")
+            rows = transaction_scope.filter(
+                (Transaction.trans_id.ilike(pattern))
+                | (Transaction.provider_transaction_id.ilike(pattern))
+                | (Transaction.external_reference.ilike(pattern))
+                | (Transaction.status.ilike(pattern))
+            ).order_by(Transaction.created_at.desc()).limit(limit).all()
+            results.extend({
+                "id": row.id,
+                "type": "transaction",
+                "title": row.provider_transaction_id or row.external_reference or row.trans_id,
+                "description": f"{row.provider.upper()} · {row.currency} {row.trans_amount}",
+                "status": row.status,
+                "route": f"/transactions/{row.id}",
+            } for row in rows)
+
+        if "discrepancy" in types:
+            rows = session.query(Discrepancy).filter(
+                Discrepancy.tenant_id == tenant_id,
+                (
+                    Discrepancy.id.ilike(pattern)
+                    | Discrepancy.trans_id.ilike(pattern)
+                    | Discrepancy.anomaly_type.ilike(pattern)
+                    | Discrepancy.status.ilike(pattern)
+                ),
+            ).order_by(Discrepancy.detected_at.desc()).limit(limit).all()
+            results.extend({
+                "id": row.id,
+                "type": "discrepancy",
+                "title": row.id,
+                "description": f"{row.anomaly_type.replace('_', ' ').title()} · Transaction {row.trans_id}",
+                "status": row.status,
+                "route": f"/exceptions/{row.id}",
+            } for row in rows)
+
+        if "reconciliation" in types:
+            rows = session.query(ReconciliationMatch).filter(
+                ReconciliationMatch.tenant_id == tenant_id,
+                (
+                    ReconciliationMatch.id.ilike(pattern)
+                    | ReconciliationMatch.transaction_id.ilike(pattern)
+                    | ReconciliationMatch.status.ilike(pattern)
+                ),
+            ).order_by(ReconciliationMatch.created_at.desc()).limit(limit).all()
+            results.extend({
+                "id": row.id,
+                "type": "reconciliation",
+                "title": row.id,
+                "description": f"Transaction {row.transaction_id}",
+                "status": row.status,
+                "route": f"/reconciliation-results",
+            } for row in rows)
+
+        if "risk" in types:
+            rows = session.query(FraudRiskAssessment).filter(
+                FraudRiskAssessment.tenant_id == tenant_id,
+                (
+                    FraudRiskAssessment.id.ilike(pattern)
+                    | FraudRiskAssessment.transaction_id.ilike(pattern)
+                    | FraudRiskAssessment.risk_level.ilike(pattern)
+                    | FraudRiskAssessment.action.ilike(pattern)
+                ),
+            ).order_by(FraudRiskAssessment.created_at.desc()).limit(limit).all()
+            results.extend({
+                "id": row.id,
+                "type": "risk",
+                "title": row.id,
+                "description": f"{row.risk_level} risk · Transaction {row.transaction_id}",
+                "status": row.risk_level,
+                "route": f"/fraud-detection",
+            } for row in rows)
+
+        if "import" in types:
+            rows = session.query(ImportJob).filter(
+                ImportJob.tenant_id == tenant_id,
+                (
+                    ImportJob.id.ilike(pattern)
+                    | ImportJob.source.ilike(pattern)
+                    | ImportJob.filename.ilike(pattern)
+                    | ImportJob.status.ilike(pattern)
+                ),
+            ).order_by(ImportJob.created_at.desc()).limit(limit).all()
+            results.extend({
+                "id": row.id,
+                "type": "import",
+                "title": row.filename,
+                "description": f"{row.source} · {row.records_received} records",
+                "status": row.status,
+                "route": f"/import-sync-activity",
+            } for row in rows)
+
+        if "provider" in types or "mpesa" in types:
+            rows = session.query(MpesaIntegration).filter(
+                MpesaIntegration.tenant_id == tenant_id,
+                (
+                    MpesaIntegration.id.ilike(pattern)
+                    | MpesaIntegration.shortcode.ilike(pattern)
+                    | MpesaIntegration.business_name.ilike(pattern)
+                    | MpesaIntegration.status.ilike(pattern)
+                ),
+            ).order_by(MpesaIntegration.created_at.desc()).limit(limit).all()
+            results.extend({
+                "id": row.id,
+                "type": "mpesa",
+                "title": row.business_name or row.shortcode,
+                "description": f"{row.account_type} · {row.environment}",
+                "status": row.status,
+                "route": "/integrations",
+            } for row in rows)
+
+        results.sort(key=lambda item: item["title"].lower())
+        return jsonify({"results": results[:limit], "next_cursor": None}), 200
+    except SQLAlchemyError:
+        logger.exception("Tenant unified search failed")
+        return jsonify({
+            "error": "search_unavailable",
+            "message": "Search is temporarily unavailable.",
+        }), 503
+    finally:
+        session.close()
+
+
+@app.route("/api/v1/search", methods=["GET"])
+@require_auth()
+def tenant_unified_search():
+    """Search permitted, tenant-scoped records for the active organization."""
+    requested_tenant = request.headers.get("X-Tenant-ID", "").strip()
+    query = str(request.args.get("q") or "").strip()
+    if len(query) < 2:
+        return jsonify({"results": [], "next_cursor": None}), 200
+    if len(query) > 200:
+        return jsonify({
+            "error": "invalid_search_query",
+            "message": "Search queries must be 200 characters or fewer.",
+        }), 400
+    limit = min(max(request.args.get("limit", 12, type=int), 1), 25)
+    tenant_id = _current_tenant_id()
+    organization_id = _current_organization_id()
+    if not tenant_id:
+        return jsonify({
+            "error": "tenant_context_required",
+            "message": "Authenticated tenant context is required.",
+        }), 403
+    if requested_tenant and requested_tenant != tenant_id:
+        return jsonify({
+            "error": "tenant_access_denied",
+            "message": "Workspace access was denied.",
+        }), 404
+
+    principal = get_current_user()
+    permissions = set(getattr(principal, "permissions", []) or [])
+    scope = getattr(principal, "scope", "") or ""
+    if isinstance(scope, str):
+        permissions.update(scope.split())
+
+    requested_types = [
+        item.strip().lower()
+        for item in str(request.args.get("types") or "").split(",")
+        if item.strip()
+    ]
+    permission_by_type = {
+        "transaction": "read:transactions",
+        "discrepancy": "read:discrepancies",
+        "reconciliation": "read:discrepancies",
+        "risk": "read:transactions",
+        "import": "read:transactions",
+        "provider": "read:providers",
+        "mpesa": "read:providers",
+    }
+    types = requested_types or list(permission_by_type)
+    if _api_auth_required():
+        types = [
+            item for item in types
+            if item in permission_by_type and permission_by_type[item] in permissions
+        ]
+    if not types:
+        return jsonify({"results": [], "next_cursor": None}), 200
+
+    pattern = f"%{query}%"
+    results: list[dict[str, Any]] = []
+    session = _open_session(read_only=True)
+    try:
+        if "transaction" in types:
+            transaction_scope = session.query(Transaction).filter(Transaction.tenant_id == tenant_id)
+            if organization_id:
+                shortcodes = {
+                    str(row.shortcode)
+                    for row in session.query(MpesaIntegration.shortcode).filter(
+                        MpesaIntegration.organization_id == organization_id,
+                        MpesaIntegration.tenant_id == tenant_id,
+                    ).all()
+                    if str(row.shortcode).strip()
+                }
+                if shortcodes:
+                    transaction_scope = transaction_scope.filter(Transaction.provider_account_id.in_(sorted(shortcodes)))
+                else:
+                    transaction_scope = transaction_scope.filter(
+                        Transaction.provider_account_id == "__no_organization_accounts__"
+                    )
+            rows = transaction_scope.filter(
+                Transaction.trans_id.ilike(pattern)
+                | Transaction.provider_transaction_id.ilike(pattern)
+                | Transaction.external_reference.ilike(pattern)
+            ).order_by(Transaction.created_at.desc()).limit(limit).all()
+            results.extend({
+                "id": row.id,
+                "type": "transaction",
+                "title": row.trans_id or row.provider_transaction_id,
+                "description": f"{row.provider.upper()} · {row.currency} {row.trans_amount}",
+                "status": row.status,
+                "route": f"/transactions/{row.id}",
+            } for row in rows)
+
+        if "discrepancy" in types:
+            rows = session.query(Discrepancy).filter(
+                Discrepancy.tenant_id == tenant_id,
+                Discrepancy.id.ilike(pattern)
+                | Discrepancy.trans_id.ilike(pattern)
+                | Discrepancy.anomaly_type.ilike(pattern),
+            ).order_by(Discrepancy.detected_at.desc()).limit(limit).all()
+            results.extend({
+                "id": row.id,
+                "type": "discrepancy",
+                "title": row.id,
+                "description": f"{row.anomaly_type.replace('_', ' ').title()} · Transaction {row.trans_id}",
+                "status": row.status,
+                "route": f"/exceptions/{row.id}",
+            } for row in rows)
+
+        if "reconciliation" in types:
+            rows = session.query(ReconciliationMatch).filter(
+                ReconciliationMatch.tenant_id == tenant_id,
+                ReconciliationMatch.id.ilike(pattern)
+                | ReconciliationMatch.transaction_id.ilike(pattern)
+                | ReconciliationMatch.status.ilike(pattern),
+            ).order_by(ReconciliationMatch.created_at.desc()).limit(limit).all()
+            results.extend({
+                "id": row.id,
+                "type": "reconciliation",
+                "title": row.id,
+                "description": f"Transaction {row.transaction_id}",
+                "status": row.status,
+                "route": "/reconciliation-results",
+            } for row in rows)
+
+        if "risk" in types:
+            rows = session.query(FraudRiskAssessment).filter(
+                FraudRiskAssessment.tenant_id == tenant_id,
+                FraudRiskAssessment.id.ilike(pattern)
+                | FraudRiskAssessment.transaction_id.ilike(pattern)
+                | FraudRiskAssessment.risk_level.ilike(pattern),
+            ).order_by(FraudRiskAssessment.created_at.desc()).limit(limit).all()
+            results.extend({
+                "id": row.id,
+                "type": "risk",
+                "title": row.id,
+                "description": f"{row.risk_level} risk · Transaction {row.transaction_id}",
+                "status": row.risk_level,
+                "route": "/fraud-detection",
+            } for row in rows)
+
+        if "import" in types:
+            rows = session.query(ImportJob).filter(
+                ImportJob.tenant_id == tenant_id,
+                ImportJob.id.ilike(pattern)
+                | ImportJob.source.ilike(pattern)
+                | ImportJob.filename.ilike(pattern),
+            ).order_by(ImportJob.created_at.desc()).limit(limit).all()
+            results.extend({
+                "id": row.id,
+                "type": "import",
+                "title": row.filename,
+                "description": f"{row.source} · {row.records_received} records",
+                "status": row.status,
+                "route": "/import-sync-activity",
+            } for row in rows)
+
+        if "provider" in types or "mpesa" in types:
+            rows = session.query(MpesaIntegration).filter(
+                MpesaIntegration.tenant_id == tenant_id,
+                MpesaIntegration.id.ilike(pattern)
+                | MpesaIntegration.shortcode.ilike(pattern)
+                | MpesaIntegration.business_name.ilike(pattern),
+            ).order_by(MpesaIntegration.created_at.desc()).limit(limit).all()
+            results.extend({
+                "id": row.id,
+                "type": "mpesa",
+                "title": row.business_name or row.shortcode,
+                "description": f"{row.account_type} · {row.environment}",
+                "status": row.status,
+                "route": "/integrations",
+            } for row in rows)
+
+        results.sort(key=lambda item: item["title"].lower())
+        return jsonify({"results": results[:limit], "next_cursor": None}), 200
+    except SQLAlchemyError:
+        logger.exception("Tenant unified search failed")
+        return jsonify({
+            "error": "search_unavailable",
+            "message": "Search is temporarily unavailable.",
+        }), 503
+    finally:
+        session.close()
+
+
+def _parse_overview_period() -> tuple[datetime, datetime, str, str] | tuple[None, None, str, str]:
+    now = datetime.now(UTC)
+    time_zone = str(request.args.get("timezone") or "Africa/Nairobi").strip()
+    try:
+        ZoneInfo(time_zone)
+    except (ZoneInfoNotFoundError, ValueError):
+        return None, None, "invalid_timezone", ""
+
+    interval = str(request.args.get("interval") or "day").strip().lower()
+    if interval not in {"hour", "day", "week", "month"}:
+        return None, None, "invalid_interval", ""
+
+    raw_from = str(request.args.get("from") or "").strip()
+    raw_to = str(request.args.get("to") or "").strip()
+    if not raw_from and not raw_to:
+        period_to = now
+        period_from = now - timedelta(days=30)
+    else:
+        try:
+            def parse_bound(raw: str, *, end: bool) -> datetime:
+                if "T" in raw:
+                    parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                else:
+                    parsed = datetime.combine(
+                        datetime.fromisoformat(raw).date(),
+                        datetime.max.time() if end else datetime.min.time(),
+                        tzinfo=ZoneInfo(time_zone),
+                    )
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=UTC)
+                return parsed.astimezone(UTC)
+            period_from = parse_bound(raw_from, end=False) if raw_from else now - timedelta(days=30)
+            period_to = parse_bound(raw_to, end=True) if raw_to else now
+        except (TypeError, ValueError):
+            return None, None, "invalid_date_range", ""
+    if period_from > period_to:
+        return None, None, "invalid_date_range", ""
+    if period_to - period_from > timedelta(days=366):
+        return None, None, "date_range_too_large", ""
+    return period_from, period_to, time_zone, interval
+
+
 @app.route("/api/v1/dashboard/overview", methods=["GET"])
 @require_auth("read:analytics")
 def tenant_dashboard_overview():
-    """Return persisted, tenant-scoped transaction and discrepancy KPIs."""
+    """Return verified, tenant-scoped persisted Overview analytics."""
     requested_tenant = request.headers.get("X-Tenant-ID", "").strip()
     tenant_id = _current_tenant_id()
     if not tenant_id:
@@ -4863,6 +5289,13 @@ def tenant_dashboard_overview():
             "error": "tenant_access_denied",
             "message": "Workspace access was denied.",
         }), 404
+
+    period_from, period_to, time_zone, interval = _parse_overview_period()
+    if period_from is None:
+        return jsonify({
+            "error": time_zone,
+            "message": "Provide a valid, bounded reporting period.",
+        }), 400
 
     session = _open_session(read_only=True)
     try:
@@ -4898,63 +5331,406 @@ def tenant_dashboard_overview():
                 str(row.trans_id)
                 for row in transaction_scope.with_entities(Transaction.trans_id).all()
             }
-        transaction_count = transaction_scope.count()
-        transaction_amount_rows = (
-            transaction_scope.with_entities(
+
+        period_transactions = transaction_scope.filter(
+            Transaction.created_at >= period_from,
+            Transaction.created_at <= period_to,
+        )
+        period_duration = period_to - period_from
+        comparison_to = period_from
+        comparison_from = comparison_to - period_duration
+        comparison_transactions = transaction_scope.filter(
+            Transaction.created_at >= comparison_from,
+            Transaction.created_at < comparison_to,
+        )
+
+        def count_and_amount(query):
+            count = query.count()
+            amount_rows = query.with_entities(
                 Transaction.currency,
                 func.coalesce(func.sum(Transaction.trans_amount), 0),
-            )
-            .group_by(Transaction.currency)
-            .all()
-        )
-        transaction_status_rows = (
-            transaction_scope.with_entities(Transaction.status, func.count(Transaction.id))
-            .group_by(Transaction.status)
-            .all()
-        )
+            ).group_by(Transaction.currency).all()
+            return count, {str(currency): str(amount or 0) for currency, amount in amount_rows}
+
+        period_count, period_amount = count_and_amount(period_transactions)
+        comparison_count, comparison_amount = count_and_amount(comparison_transactions)
+        period_status_rows = period_transactions.with_entities(
+            Transaction.status,
+            func.count(Transaction.id),
+        ).group_by(Transaction.status).all()
+        period_status = {str(status): count for status, count in period_status_rows}
+
+        transaction_trend_rows = period_transactions.with_entities(
+            Transaction.created_at,
+            Transaction.status,
+            Transaction.trans_amount,
+            Transaction.currency,
+        ).order_by(Transaction.created_at.asc()).all()
+        trend_buckets: dict[str, dict[str, int | str]] = {}
+        for created_at, status, _amount, currency in transaction_trend_rows:
+            if created_at.tzinfo is None:
+                local_created = created_at.replace(tzinfo=UTC).astimezone(ZoneInfo(time_zone))
+            else:
+                local_created = created_at.astimezone(ZoneInfo(time_zone))
+            if interval == "hour":
+                key = local_created.strftime("%Y-%m-%dT%H:00:00")
+            elif interval == "week":
+                key = (local_created - timedelta(days=local_created.weekday())).strftime("%Y-%m-%d")
+            elif interval == "month":
+                key = local_created.strftime("%Y-%m-01")
+            else:
+                key = local_created.strftime("%Y-%m-%d")
+            bucket = trend_buckets.setdefault(key, {"timestamp": key, "count": 0, "successful": 0, "failed": 0, "pending": 0})
+            bucket["count"] = int(bucket["count"]) + 1
+            normalized = str(status).upper()
+            if normalized in {"RECONCILED", "VALIDATED"}:
+                bucket["successful"] = int(bucket["successful"]) + 1
+            elif normalized in {"FAILED", "REJECTED"}:
+                bucket["failed"] = int(bucket["failed"]) + 1
+            else:
+                bucket["pending"] = int(bucket["pending"]) + 1
+        transaction_trend = list(trend_buckets.values())
 
         discrepancy_scope = session.query(Discrepancy).filter(Discrepancy.tenant_id == tenant_id)
         if scoped_transaction_ids is not None:
             if scoped_transaction_ids:
-                discrepancy_scope = discrepancy_scope.filter(
-                    Discrepancy.trans_id.in_(sorted(scoped_transaction_ids))
-                )
+                discrepancy_scope = discrepancy_scope.filter(Discrepancy.trans_id.in_(sorted(scoped_transaction_ids)))
             else:
-                discrepancy_scope = discrepancy_scope.filter(
-                    Discrepancy.trans_id == "__no_organization_transactions__"
-                )
+                discrepancy_scope = discrepancy_scope.filter(Discrepancy.trans_id == "__no_organization_transactions__")
+        period_discrepancies = discrepancy_scope.filter(
+            Discrepancy.detected_at >= period_from,
+            Discrepancy.detected_at <= period_to,
+        )
+        comparison_discrepancies = discrepancy_scope.filter(
+            Discrepancy.detected_at >= comparison_from,
+            Discrepancy.detected_at < comparison_to,
+        )
         discrepancy_count = discrepancy_scope.count()
         open_discrepancies = discrepancy_scope.filter(Discrepancy.resolved.is_(False)).count()
         resolved_discrepancies = discrepancy_scope.filter(Discrepancy.resolved.is_(True)).count()
-        severity_rows = (
-            discrepancy_scope.with_entities(Discrepancy.severity, func.count(Discrepancy.id))
-            .group_by(Discrepancy.severity)
-            .all()
+        severity_rows = period_discrepancies.with_entities(Discrepancy.severity, func.count(Discrepancy.id)).group_by(Discrepancy.severity).all()
+        status_rows = period_discrepancies.with_entities(Discrepancy.status, func.count(Discrepancy.id)).group_by(Discrepancy.status).all()
+        discrepancy_trend_rows = period_discrepancies.with_entities(Discrepancy.detected_at, Discrepancy.resolved).all()
+
+        discrepancy_trend: dict[str, dict[str, int | str]] = {}
+        for detected_at, resolved in discrepancy_trend_rows:
+            if detected_at.tzinfo is None:
+                local_detected = detected_at.replace(tzinfo=UTC).astimezone(ZoneInfo(time_zone))
+            else:
+                local_detected = detected_at.astimezone(ZoneInfo(time_zone))
+            key = local_detected.strftime("%Y-%m-%d")
+            bucket = discrepancy_trend.setdefault(key, {"timestamp": key, "created": 0, "resolved": 0, "outstanding": 0})
+            bucket["created"] = int(bucket["created"]) + 1
+            if resolved:
+                bucket["resolved"] = int(bucket["resolved"]) + 1
+        for bucket in discrepancy_trend.values():
+            bucket["outstanding"] = max(0, int(bucket["created"]) - int(bucket["resolved"]))
+
+        reconciliation_scope = session.query(ReconciliationMatch).filter(ReconciliationMatch.tenant_id == tenant_id)
+        if scoped_transaction_ids:
+            reconciliation_scope = reconciliation_scope.filter(ReconciliationMatch.transaction_id.in_(sorted(scoped_transaction_ids)))
+        elif scoped_transaction_ids is not None:
+            reconciliation_scope = reconciliation_scope.filter(ReconciliationMatch.transaction_id == "__no_organization_transactions__")
+        period_reconciliation = reconciliation_scope.filter(
+            ReconciliationMatch.created_at >= period_from,
+            ReconciliationMatch.created_at <= period_to,
         )
+        reconciliation_status_rows = period_reconciliation.with_entities(
+            ReconciliationMatch.status,
+            func.count(ReconciliationMatch.id),
+        ).group_by(ReconciliationMatch.status).all()
+        reconciliation_outcomes = {str(status): count for status, count in reconciliation_status_rows}
+        eligible_reconciliation_count = sum(
+            count for status, count in reconciliation_outcomes.items()
+            if status not in {"PENDING", "EXCEPTION"}
+        )
+        matched_reconciliation_count = reconciliation_outcomes.get("MATCHED", 0)
+        reconciliation_rate = (
+            round((matched_reconciliation_count / eligible_reconciliation_count) * 100, 2)
+            if eligible_reconciliation_count else None
+        )
+        reconciliation_trend_rows = period_reconciliation.with_entities(
+            ReconciliationMatch.created_at,
+            ReconciliationMatch.status,
+        ).all()
+        reconciliation_trend: dict[str, dict[str, int | str]] = {}
+        for created_at, status in reconciliation_trend_rows:
+            if created_at.tzinfo is None:
+                local_created = created_at.replace(tzinfo=UTC).astimezone(ZoneInfo(time_zone))
+            else:
+                local_created = created_at.astimezone(ZoneInfo(time_zone))
+            key = local_created.strftime("%Y-%m-%d")
+            bucket = reconciliation_trend.setdefault(key, {"timestamp": key, "MATCHED": 0, "UNMATCHED": 0, "PARTIAL": 0, "PENDING": 0})
+            normalized = str(status).upper()
+            if normalized in bucket:
+                bucket[normalized] = int(bucket[normalized]) + 1
+            else:
+                bucket["UNMATCHED"] = int(bucket["UNMATCHED"]) + 1
+
+        risk_scope = session.query(FraudRiskAssessment).filter(FraudRiskAssessment.tenant_id == tenant_id)
+        if scoped_transaction_ids:
+            risk_scope = risk_scope.filter(FraudRiskAssessment.transaction_id.in_(sorted(scoped_transaction_ids)))
+        elif scoped_transaction_ids is not None:
+            risk_scope = risk_scope.filter(FraudRiskAssessment.transaction_id == "__no_organization_transactions__")
+        period_risk = risk_scope.filter(
+            FraudRiskAssessment.created_at >= period_from,
+            FraudRiskAssessment.created_at <= period_to,
+        )
+        risk_rows = period_risk.with_entities(
+            FraudRiskAssessment.risk_level,
+            func.count(FraudRiskAssessment.id),
+        ).group_by(FraudRiskAssessment.risk_level).all()
+        risk_distribution = {str(level): count for level, count in risk_rows}
+
+        processed_scope = session.query(ProcessedTransaction).filter(ProcessedTransaction.tenant_id == tenant_id)
+        if account_ids:
+            processed_scope = processed_scope.filter(ProcessedTransaction.provider_account_id.in_(sorted(account_ids)))
+        elif account_ids is not None:
+            processed_scope = processed_scope.filter(ProcessedTransaction.provider_account_id == "__no_organization_accounts__")
+        period_processed = processed_scope.filter(
+            ProcessedTransaction.received_at >= period_from,
+            ProcessedTransaction.received_at <= period_to,
+        )
+        callback_status_rows = period_processed.with_entities(
+            ProcessedTransaction.status,
+            func.count(ProcessedTransaction.id),
+        ).group_by(ProcessedTransaction.status).all()
+        callback_summary = {str(status): count for status, count in callback_status_rows}
+        callback_trend_rows = period_processed.with_entities(
+            ProcessedTransaction.received_at,
+            ProcessedTransaction.status,
+        ).all()
+        callback_trend: dict[str, dict[str, int | str]] = {}
+        for received_at, status in callback_trend_rows:
+            if received_at.tzinfo is None:
+                local_received = received_at.replace(tzinfo=UTC).astimezone(ZoneInfo(time_zone))
+            else:
+                local_received = received_at.astimezone(ZoneInfo(time_zone))
+            key = local_received.strftime("%Y-%m-%d")
+            bucket = callback_trend.setdefault(key, {"timestamp": key, "successful": 0, "failed": 0, "pending": 0})
+            normalized = str(status).lower()
+            if normalized in {"validated", "stored"}:
+                bucket["successful"] = int(bucket["successful"]) + 1
+            elif normalized == "failed":
+                bucket["failed"] = int(bucket["failed"]) + 1
+            else:
+                bucket["pending"] = int(bucket["pending"]) + 1
+
+        import_scope = session.query(ImportJob).filter(ImportJob.tenant_id == tenant_id)
+        period_imports = import_scope.filter(
+            ImportJob.created_at >= period_from,
+            ImportJob.created_at <= period_to,
+        )
+        import_status_rows = period_imports.with_entities(
+            ImportJob.status,
+            func.count(ImportJob.id),
+        ).group_by(ImportJob.status).all()
+        import_status = {str(status): count for status, count in import_status_rows}
+
+        mpesa_scope = session.query(MpesaIntegration).filter(MpesaIntegration.tenant_id == tenant_id)
+        if organization_id:
+            mpesa_scope = mpesa_scope.filter(MpesaIntegration.organization_id == organization_id)
 
         now = datetime.now(UTC)
         recent_cutoff = now - timedelta(days=30)
+        all_transaction_count = transaction_scope.count()
+        all_transaction_status_rows = transaction_scope.with_entities(
+            Transaction.status,
+            func.count(Transaction.id),
+        ).group_by(Transaction.status).all()
+        all_amount_rows = transaction_scope.with_entities(
+            Transaction.currency,
+            func.coalesce(func.sum(Transaction.trans_amount), 0),
+        ).group_by(Transaction.currency).all()
         recent_transactions = transaction_scope.filter(Transaction.created_at >= recent_cutoff).count()
         recent_discrepancies = discrepancy_scope.filter(Discrepancy.detected_at >= recent_cutoff).count()
+
+        comparison_count_value = comparison_transactions.count()
+        transaction_change = (
+            round(((period_count - comparison_count_value) / comparison_count_value) * 100, 2)
+            if comparison_count_value else None
+        )
+
+        mpesa_integrations = mpesa_scope.count()
+        mpesa_status_rows = mpesa_scope.with_entities(
+            MpesaIntegration.status,
+            func.count(MpesaIntegration.id),
+        ).group_by(MpesaIntegration.status).all()
+
+        recent_discrepancy_items = period_discrepancies.order_by(
+            Discrepancy.detected_at.desc(),
+        ).limit(8).all()
+        recent_risk_items = period_risk.order_by(
+            FraudRiskAssessment.created_at.desc(),
+        ).limit(8).all()
+        recent_transaction_items = period_transactions.order_by(
+            Transaction.created_at.desc(),
+        ).limit(8).all()
+
+        def percentage_change(current: int, previous: int) -> float | None:
+            return round(((current - previous) / previous) * 100, 2) if previous else None
+
+        discrepancy_change = percentage_change(
+            period_discrepancies.count(),
+            comparison_discrepancies.count(),
+        )
+
+        alerts: list[dict[str, Any]] = []
+        for item in recent_discrepancy_items:
+            if not item.resolved and item.severity == "critical":
+                alerts.append({
+                    "severity": "critical",
+                    "description": "Critical discrepancy requires review.",
+                    "reference": item.id,
+                    "detected_at": item.detected_at.isoformat(),
+                    "resource": "exceptions",
+                })
+        failed_import_count = import_status.get("failed", 0)
+        if failed_import_count:
+            alerts.append({
+                "severity": "high",
+                "description": f"{failed_import_count} import job(s) failed in the selected period.",
+                "reference": None,
+                "detected_at": period_to.isoformat(),
+                "resource": "processing-jobs",
+            })
+        callback_failed = callback_summary.get("failed", 0)
+        if callback_failed:
+            alerts.append({
+                "severity": "high",
+                "description": f"{callback_failed} M-Pesa callback(s) failed in the selected period.",
+                "reference": None,
+                "detected_at": period_to.isoformat(),
+                "resource": "integrations",
+            })
 
         return jsonify({
             "tenant_id": tenant_id,
             "organization_id": organization_id,
             "generated_at": now.isoformat(),
+            "data_source": "persisted_tenant_records",
+            "period": {
+                "from": period_from.isoformat(),
+                "to": period_to.isoformat(),
+                "timezone": time_zone,
+                "interval": interval,
+                "comparison_from": comparison_from.isoformat(),
+                "comparison_to": comparison_to.isoformat(),
+            },
+            "kpis": {
+                "transaction_count": {
+                    "value": period_count,
+                    "comparison_value": comparison_count_value,
+                    "change_percent": transaction_change,
+                },
+                "transaction_value": {
+                    "currency_amounts": period_amount,
+                    "comparison_currency_amounts": comparison_amount,
+                },
+                "reconciliation_rate": {
+                    "value": reconciliation_rate,
+                    "eligible_count": eligible_reconciliation_count,
+                    "matched_count": matched_reconciliation_count,
+                },
+                "open_discrepancies": {
+                    "value": open_discrepancies,
+                    "period_created": period_discrepancies.count(),
+                    "change_percent": discrepancy_change,
+                },
+                "risk": {
+                    "assessments": sum(risk_distribution.values()),
+                    "high_or_critical": risk_distribution.get("HIGH", 0) + risk_distribution.get("CRITICAL", 0),
+                },
+                "processing": {
+                    "imports": import_status,
+                    "transaction_outbox_pending": session.query(TransactionOutbox).filter(
+                        TransactionOutbox.tenant_id == tenant_id,
+                        TransactionOutbox.status.in_(["pending", "failed", "processing"]),
+                    ).count(),
+                    "reconciliation_outbox_pending": session.query(ReconciliationOutbox).filter(
+                        ReconciliationOutbox.tenant_id == tenant_id,
+                        ReconciliationOutbox.status.in_(["pending", "failed", "processing"]),
+                    ).count(),
+                },
+            },
             "transactions": {
-                "total": transaction_count,
+                "total": all_transaction_count,
                 "recent_30_days": recent_transactions,
-                "amount_by_currency": {str(currency): str(amount or 0) for currency, amount in transaction_amount_rows},
-                "by_status": {str(status): count for status, count in transaction_status_rows},
+                "amount_by_currency": {str(currency): str(amount or 0) for currency, amount in all_amount_rows},
+                "by_status": {str(status): count for status, count in all_transaction_status_rows},
+                "period_count": period_count,
+                "period_amount": period_amount,
+                "period_status": period_status,
+                "trend": transaction_trend,
+                "recent": [
+                    {
+                        "id": item.id,
+                        "trans_id": item.trans_id,
+                        "provider_transaction_id": item.provider_transaction_id,
+                        "currency": item.currency,
+                        "trans_amount": str(item.trans_amount),
+                        "status": item.status,
+                        "created_at": item.created_at.isoformat(),
+                    } for item in recent_transaction_items
+                ],
             },
             "discrepancies": {
                 "total": discrepancy_count,
+                "recent_30_days": recent_discrepancies,
                 "open": open_discrepancies,
                 "resolved": resolved_discrepancies,
-                "recent_30_days": recent_discrepancies,
+                "period_count": period_discrepancies.count(),
+                "comparison_count": comparison_discrepancies.count(),
                 "by_severity": {str(severity): count for severity, count in severity_rows},
+                "by_status": {str(status): count for status, count in status_rows},
+                "trend": list(discrepancy_trend.values()),
+                "recent": [
+                    {
+                        "id": item.id,
+                        "trans_id": item.trans_id,
+                        "anomaly_type": item.anomaly_type,
+                        "status": item.status,
+                        "severity": item.severity,
+                        "resolved": item.resolved,
+                        "assignee": item.assignee,
+                        "detected_at": item.detected_at.isoformat(),
+                        "resolved_at": item.resolved_at.isoformat() if item.resolved_at else None,
+                    } for item in recent_discrepancy_items
+                ],
             },
-            "data_source": "persisted_tenant_records",
+            "reconciliation": {
+                "outcomes": reconciliation_outcomes,
+                "rate": reconciliation_rate,
+                "eligible_count": eligible_reconciliation_count,
+                "matched_count": matched_reconciliation_count,
+                "trend": list(reconciliation_trend.values()),
+            },
+            "risk": {
+                "assessments": sum(risk_distribution.values()),
+                "high_or_critical": risk_distribution.get("HIGH", 0) + risk_distribution.get("CRITICAL", 0),
+                "distribution": risk_distribution,
+                "recent": [
+                    {
+                        "id": item.id,
+                        "transaction_id": item.transaction_id,
+                        "risk_level": item.risk_level,
+                        "risk_score": str(item.risk_score),
+                        "action": item.action,
+                        "reason_codes": item.reason_codes,
+                        "created_at": item.created_at.isoformat(),
+                    } for item in recent_risk_items
+                ],
+            },
+            "mpesa": {
+                "integration_count": mpesa_integrations,
+                "integration_status": {str(status): count for status, count in mpesa_status_rows},
+                "callback_summary": callback_summary,
+                "callback_trend": list(callback_trend.values()),
+            },
+            "processing": {
+                "import_status": import_status,
+            },
+            "alerts": alerts,
         }), 200
     except SQLAlchemyError:
         logger.exception("Tenant dashboard overview query failed")

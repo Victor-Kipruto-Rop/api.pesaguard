@@ -8,7 +8,7 @@ without changing the durable scoring/assessment boundary: callers persist first
 from __future__ import annotations
 
 import logging
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Mapping
 
 from fraud_risk_engine import MODEL_VERSION, RiskDecision
 

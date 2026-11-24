@@ -352,7 +352,10 @@ def add_correlation_id_header(response):
         or request.headers.get("Authorization", "").lower().startswith("bearer ")
         or refresh_cookie_name in request.cookies
     ):
-        response.headers["Cache-Control"] = "no-store"
+        if response.cache_control.private:
+            response.cache_control.no_store = True
+        else:
+            response.headers["Cache-Control"] = "no-store"
         response.headers["Pragma"] = "no-cache"
 
     record_http_request(
@@ -468,6 +471,22 @@ def _verify_daraja_signature(request_body: bytes, signature: str) -> None:
 def livez():
     """Process liveness only; dependency readiness is reported separately by /health."""
     return jsonify({"status": "alive"}), 200
+
+
+@app.route("/public/platform-config", methods=["GET"])
+def public_platform_config():
+    """Return only public PesaGuard ecosystem URLs and safe API metadata."""
+    return jsonify({
+        "product_name": "PesaGuard",
+        "api_version": "v1",
+        "public_website_url": "https://pesaguard.co.ke",
+        "dashboard_url": "https://app.pesaguard.co.ke",
+        "documentation_url": "https://docs.pesaguard.co.ke",
+        "status_url": "https://status.pesaguard.co.ke",
+        "developer_platform_url": "https://developers.pesaguard.co.ke",
+        "api_documentation_url": "https://docs.pesaguard.co.ke/api/",
+        "support_url": "https://pesaguard.co.ke/contact",
+    }), 200
 
 
 @app.route("/health", methods=["GET"])

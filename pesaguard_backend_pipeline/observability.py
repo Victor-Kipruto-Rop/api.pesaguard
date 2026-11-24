@@ -16,8 +16,7 @@ import secrets
 import time
 from urllib.parse import urlparse
 from contextlib import contextmanager
-from pathlib import Path
-from typing import Any, Dict, Iterable, Optional
+from typing import Any, Dict, Optional
 
 logger = logging.getLogger("pesaguard.observability")
 

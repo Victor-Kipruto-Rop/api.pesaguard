@@ -8,7 +8,15 @@ from tenant_organization_service import (
     OrganizationOwnerNotFound,
     TenantOrganizationService,
 )
-from models import Organization, OrganizationApproval, OrganizationMembership, Department, Team
+from models import (
+    Department,
+    Organization,
+    OrganizationApproval,
+    OrganizationMembership,
+    OnboardingSubmission,
+    Team,
+    UserAccount,
+)
 
 bp = Blueprint("tenant_org_routes", __name__, url_prefix="/api/v1")
 service = None
@@ -55,6 +63,14 @@ def list_organizations():
             "owner_user_id": row.owner_user_id,
             "status": row.status,
             "settings": row.settings,
+            "logo_url": (
+                (
+                    row.settings.get("logo_url")
+                    or row.settings.get("organization_logo")
+                )
+                if isinstance(row.settings, dict)
+                else None
+            ),
         } for row in rows]}), 200
     finally:
         session.close()
@@ -106,6 +122,10 @@ def organization_detail(organization_id: str):
                 "slug": org.slug,
                 "settings": org.settings,
                 "status": org.status,
+                "logo_url": (
+                    (org.settings or {}).get("logo_url")
+                    or (org.settings or {}).get("organization_logo")
+                ) if isinstance(org.settings, dict) else None,
             }}), 200
         return jsonify({
             "id": org.id,
@@ -114,6 +134,10 @@ def organization_detail(organization_id: str):
             "slug": org.slug,
             "settings": org.settings,
             "status": org.status,
+            "logo_url": (
+                (org.settings or {}).get("logo_url")
+                or (org.settings or {}).get("organization_logo")
+            ) if isinstance(org.settings, dict) else None,
         }), 200
     finally:
         session.close()
@@ -239,10 +263,59 @@ def review_approval(organization_id: str, approval_id: str):
         ).first()
         if approval is None:
             return jsonify({"error": "not_found"}), 404
-        approval.status = payload.get("status", "approved")
+        requested_status = payload.get("status", "approved")
+        submission = None
+        organization = None
+        if approval.request_type == "onboarding_submission":
+            if requested_status not in {"approved", "rejected", "needs_information"}:
+                return jsonify({"error": "invalid_review_status"}), 400
+            if approval.status == "cancelled":
+                return jsonify({"error": "approval_not_reviewable"}), 409
+            submission = session.query(OnboardingSubmission).filter_by(
+                activation_workflow_id=approval.id,
+                tenant_id=approval.tenant_id,
+                organization_id=approval.organization_id,
+            ).with_for_update().first()
+            if submission is None:
+                return jsonify({"error": "not_found"}), 404
+            organization = session.query(Organization).filter_by(
+                id=organization_id,
+                tenant_id=approval.tenant_id,
+            ).with_for_update().first()
+            if organization is None:
+                return jsonify({"error": "not_found"}), 404
+            submission.status = requested_status
+            submission.updated_at = __import__("datetime").datetime.now(__import__("datetime").timezone.utc)
+        approval.status = requested_status
         approval.approver_id = str(get_current_user().user_id)
         approval.reason = payload.get("reason") or approval.reason
         approval.reviewed_at = __import__("datetime").datetime.now(__import__("datetime").timezone.utc)
+        if submission is not None and requested_status == "approved" and organization is not None:
+            owner = session.query(UserAccount).filter_by(
+                id=organization.owner_user_id,
+                tenant_id=organization.tenant_id,
+            ).with_for_update().first()
+            verification = (owner.attributes or {}).get("organization_verification", {}) if owner else {}
+            if isinstance(verification, dict) and verification.get("status") in {"verified", "not_required"}:
+                organization.status = "active"
+                settings = dict(organization.settings or {})
+                activation = dict(settings.get("activation") or {})
+                activation.update({
+                    "status": "ACTIVE",
+                    "activated_at": __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat(),
+                    "activated_by_user_id": str(get_current_user().user_id),
+                })
+                settings["activation"] = activation
+                organization.settings = settings
+                if owner is not None:
+                    attributes = dict(owner.attributes or {})
+                    onboarding_activation = dict(attributes.get("onboarding_activation") or {})
+                    onboarding_activation.update({
+                        "status": "ACTIVE",
+                        "activated_at": activation["activated_at"],
+                    })
+                    attributes["onboarding_activation"] = onboarding_activation
+                    owner.attributes = attributes
         session.commit()
         return jsonify({"status": approval.status, "approval": {"id": approval.id, "status": approval.status}}), 200
     finally:

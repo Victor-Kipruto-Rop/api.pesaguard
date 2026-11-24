@@ -3,6 +3,7 @@ from __future__ import annotations
 from unittest.mock import Mock
 
 import email_service
+from communications.providers import resend
 
 
 def test_resend_transport_uses_api_key_idempotency_and_list_unsubscribe(monkeypatch):
@@ -17,7 +18,7 @@ def test_resend_transport_uses_api_key_idempotency_and_list_unsubscribe(monkeypa
     response.status_code = 200
     response.json.return_value = {"id": "re_status_message_123"}
     request = Mock(return_value=response)
-    monkeypatch.setattr(email_service.requests, "post", request)
+    monkeypatch.setattr(resend.requests, "post", request)
 
     mailer = email_service.EmailService(max_workers=1)
     try:
@@ -57,7 +58,7 @@ def test_resend_transport_does_not_expose_provider_error_body(monkeypatch):
     response.status_code = 401
     response.text = "secret provider diagnostic"
     request = Mock(return_value=response)
-    monkeypatch.setattr(email_service.requests, "post", request)
+    monkeypatch.setattr(resend.requests, "post", request)
 
     mailer = email_service.EmailService(max_workers=1)
     try:

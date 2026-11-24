@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from decimal import Decimal
-from statistics import mean
 from typing import Any, Callable, Dict, Mapping, Optional
 
 from ingestion import CanonicalTransaction

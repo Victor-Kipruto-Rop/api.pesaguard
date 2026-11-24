@@ -18,7 +18,7 @@ from urllib.request import Request
 from zoneinfo import ZoneInfo
 
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import sessionmaker
 
 from event_store import ProcessResult
 from ingestion import IngestionError, IngestionService

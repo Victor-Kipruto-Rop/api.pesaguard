@@ -15,7 +15,7 @@ import time
 import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 
 from alert_template_loader import load_alert_fields, render_message_template
 from email_branding import escape_email_value, render_branded_email
