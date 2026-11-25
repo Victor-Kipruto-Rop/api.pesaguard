@@ -4,15 +4,26 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import sqlalchemy as sa
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
+from sqlalchemy.orm import sessionmaker
+
+from mpesa_configuration import MpesaConfigurationService
+from provider_management_service import ProviderManagementService
 
 VERSIONS = Path(__file__).resolve().parents[1] / "alembic" / "versions"
+PROVIDER_MIGRATION_TEST_ENVIRONMENT = {
+    "MPESA_CREDENTIALS_ENCRYPTION_KEY": "11" * 32,
+    "MPESA_CREDENTIALS_ENCRYPTION_KEY_VERSION": "1",
+    "PROVIDER_ENCRYPTION_KEY": "provider-migration-test-key",
+    "PROVIDER_ENCRYPTION_KEY_VERSION": "1",
+}
 
 
-def load_revision(filename):
+def load_migration(filename):
     spec = importlib.util.spec_from_file_location(filename[:-3], VERSIONS / filename)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"Unable to load migration {filename}")
@@ -22,8 +33,54 @@ def load_revision(filename):
 
 
 class BaseSchemaMigrationTests(unittest.TestCase):
+    def test_provider_encryption_migration_preserves_mpesa_envelopes(self):
+        migration = load_migration("20260908_encrypt_provider_configuration.py")
+
+        with patch.dict(os.environ, PROVIDER_MIGRATION_TEST_ENVIRONMENT):
+            mpesa_service = MpesaConfigurationService(sessionmaker())
+            envelope = mpesa_service._encrypt(
+                "provider-migration-test",
+                "consumer_key",
+                "test-mpesa-consumer-key",
+            )
+            migrated_credentials = migration._encrypt_credentials(
+                migration._cipher(),
+                {"consumer_key": envelope},
+            )
+            migrated_envelope = migrated_credentials["consumer_key"]
+
+            self.assertIsInstance(migrated_envelope, dict)
+            self.assertEqual(migrated_envelope["algorithm"], "AES-256-GCM")
+            self.assertEqual(migrated_envelope["key_version"], 1)
+            for field in ("iv", "auth_tag", "ciphertext"):
+                self.assertEqual(migrated_envelope[field], envelope[field])
+            self.assertEqual(
+                mpesa_service._decrypt(
+                    "provider-migration-test",
+                    "consumer_key",
+                    migrated_envelope,
+                ),
+                "test-mpesa-consumer-key",
+            )
+
+    def test_provider_encryption_migration_keeps_legacy_credentials_decryptable(self):
+        migration = load_migration("20260908_encrypt_provider_configuration.py")
+
+        with patch.dict(os.environ, PROVIDER_MIGRATION_TEST_ENVIRONMENT):
+            legacy_credentials = migration._encrypt_credentials(
+                migration._cipher(),
+                {"consumer_key": "test-mpesa-consumer-key"},
+            )
+            legacy_value = legacy_credentials["consumer_key"]
+            self.assertTrue(legacy_value.startswith("enc:v1:"))
+            provider_service = ProviderManagementService(sessionmaker())
+            self.assertEqual(
+                provider_service._decrypt_value(legacy_value),
+                "test-mpesa-consumer-key",
+            )
+
     def test_auth_email_delivery_tracking_migration_round_trips(self):
-        migration = load_revision("20261234_auth_email_delivery_tracking.py")
+        migration = load_migration("20261234_auth_email_delivery_tracking.py")
         self.assertEqual(migration.down_revision, "20261233_request_attachment_review")
 
         engine = sa.create_engine("sqlite://")
@@ -68,7 +125,7 @@ class BaseSchemaMigrationTests(unittest.TestCase):
             engine.dispose()
 
     def test_phase2_runtime_reconciliation_is_the_alembic_head(self):
-        migration = load_revision("20261227_add_missing_runtime_tables.py")
+        migration = load_migration("20261227_add_missing_runtime_tables.py")
         self.assertEqual(
             migration.down_revision,
             "20261226_discrepancy_event_immutability",
@@ -117,13 +174,13 @@ class BaseSchemaMigrationTests(unittest.TestCase):
         )
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        current_head = load_revision(
+        current_head = load_migration(
             "20261234_auth_email_delivery_tracking.py"
         ).revision
         self.assertIn(f"{current_head} (head)", result.stdout)
 
     def test_discrepancy_event_immutability_migration_is_safe_without_postgres(self):
-        migration = load_revision("20261226_discrepancy_event_immutability.py")
+        migration = load_migration("20261226_discrepancy_event_immutability.py")
         self.assertEqual(migration.down_revision, "20261225_expected_ledger_imports")
 
         engine = sa.create_engine("sqlite://")
@@ -144,7 +201,7 @@ class BaseSchemaMigrationTests(unittest.TestCase):
             engine.dispose()
 
     def test_complete_customer_lifecycle_migration_round_trips(self):
-        migration = load_revision("20261123_complete_customer_lifecycle.py")
+        migration = load_migration("20261123_complete_customer_lifecycle.py")
         self.assertEqual(migration.down_revision, "20261122_post_onboarding_lifecycle")
 
         engine = sa.create_engine("sqlite://")
@@ -198,7 +255,7 @@ class BaseSchemaMigrationTests(unittest.TestCase):
             engine.dispose()
 
     def test_onboarding_provisioning_step_migration_round_trips(self):
-        migration = load_revision("20261221_onboarding_provisioning_steps.py")
+        migration = load_migration("20261221_onboarding_provisioning_steps.py")
         self.assertEqual(migration.down_revision, "20261220_assisted_case_evidence")
 
         engine = sa.create_engine("sqlite://")
@@ -245,7 +302,7 @@ class BaseSchemaMigrationTests(unittest.TestCase):
     def test_audit_outbox_accepts_the_full_generated_audit_id(self):
         from action_audit import AUDIT_ID_LENGTH, AuditOutboxEntry, generate_audit_id
 
-        migration = load_revision("20261208_expand_audit_outbox_id.py")
+        migration = load_migration("20261208_expand_audit_outbox_id.py")
         self.assertEqual(migration.down_revision, "20261207_mpesa_operations")
         self.assertEqual(AUDIT_ID_LENGTH, 38)
         self.assertEqual(len(generate_audit_id()), AUDIT_ID_LENGTH)
@@ -271,8 +328,8 @@ class BaseSchemaMigrationTests(unittest.TestCase):
             engine.dispose()
 
     def test_base_session_table_exists_before_lifecycle_migration(self):
-        base = load_revision("20260925_create_user_sessions.py")
-        lifecycle = load_revision("20260925_harden_user_sessions.py")
+        base = load_migration("20260925_create_user_sessions.py")
+        lifecycle = load_migration("20260925_harden_user_sessions.py")
         self.assertEqual(lifecycle.down_revision, base.revision)
 
         engine = sa.create_engine("sqlite://")
@@ -294,8 +351,8 @@ class BaseSchemaMigrationTests(unittest.TestCase):
             engine.dispose()
 
     def test_oidc_provider_table_exists_before_secret_encryption(self):
-        providers = load_revision("20261002_create_oidc_providers.py")
-        encryption = load_revision("20261002_encrypt_oidc_client_secrets.py")
+        providers = load_migration("20261002_create_oidc_providers.py")
+        encryption = load_migration("20261002_encrypt_oidc_client_secrets.py")
         self.assertEqual(encryption.down_revision, providers.revision)
 
         engine = sa.create_engine("sqlite://")
@@ -314,8 +371,8 @@ class BaseSchemaMigrationTests(unittest.TestCase):
             engine.dispose()
 
     def test_transaction_provenance_table_exists_before_quality_migration(self):
-        provenance = load_revision("20261018_create_transaction_provenances.py")
-        quality = load_revision("20261102_dq_measurement_semantics.py")
+        provenance = load_migration("20261018_create_transaction_provenances.py")
+        quality = load_migration("20261102_dq_measurement_semantics.py")
         self.assertIn(provenance.revision, quality.down_revision)
 
         engine = sa.create_engine("sqlite://")
