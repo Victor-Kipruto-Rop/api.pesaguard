@@ -60,11 +60,9 @@ observability stack are also disabled.
    expected to fail closed while these values are missing or invalid.
 
    Include distinct, randomly generated API, status, metrics and Redis
-   credentials. `WEB_CONCURRENCY` defaults to 2; size it against VPS memory
-   and total PostgreSQL connections because each worker owns its own pools.
-   Provision `.local-secrets/alertmanager_webhook_secret` as a root-owned
-   mode-0600 file and set the matching value in `PESAGUARD_ALERTMANAGER_WEBHOOK_SECRET`
-   in `api.env`; both are required by the Alertmanager-to-API webhook path.
+   credentials. The VPS overlay forces one Uvicorn worker and conservative
+   database pool sizes. The Alertmanager secret file is not required by this
+   lean profile because Alertmanager and the observability stack are disabled.
 4. Install the host-side environment-file helper dependency:
 
    ```bash
