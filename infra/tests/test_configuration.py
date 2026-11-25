@@ -618,9 +618,9 @@ def test_lean_vps_compose_disables_local_broker_and_observability(deployment):
                  "rq_worker", "communications_worker"):
         assert "redpanda" not in services[name].get("depends_on", {})
         assert services[name].get("mem_limit")
-    assert services["dashboard_api"]["mem_limit"] == "384m"
-    assert services["postgres"]["mem_limit"] == "384m"
-    assert services["redis"]["mem_limit"] == "128m"
+    assert str(services["dashboard_api"]["mem_limit"]).lower() in {"384m", "402653184"}
+    assert str(services["postgres"]["mem_limit"]).lower() in {"384m", "402653184"}
+    assert str(services["redis"]["mem_limit"]).lower() in {"128m", "134217728"}
 
     for service in services.values():
         for port in service.get("ports", []):
