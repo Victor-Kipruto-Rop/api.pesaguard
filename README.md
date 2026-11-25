@@ -102,6 +102,16 @@ The Docker-first Render staging stack is defined in [render.yaml](render.yaml). 
 
 The staging release workflow applies migrations, deploys the same scanned image digest to every application service, polls each Render deployment, and verifies dependency readiness at `/health`. Do not sync billable Render resources until pricing and the staging-only data scope are approved.
 
+## Linux VPS deployment
+
+The lean VPS deployment profile is documented in
+[Linux VPS deployment](docs/operations/VPS_DEPLOYMENT.md). Use the base,
+production and VPS Compose files together. It keeps PostgreSQL and authenticated
+Redis on the VPS, disables the local Redpanda and bundled observability stack,
+and requires Kafka-compatible event streaming over a private WireGuard link.
+Do not run the full local Compose stack on a small VPS or expose PostgreSQL,
+Redis or Kafka publicly.
+
 ## Production release gates
 
 A release must satisfy all of the following:

@@ -11,9 +11,9 @@ WorkingDirectory=/opt/pesaguard/api
 Environment=PESAGUARD_COMPOSE_ENV_FILE=/opt/pesaguard/runtime/api.env
 Environment=PESAGUARD_RUNTIME_ENV_DIR=/opt/pesaguard/runtime/service-env
 ExecStartPre=/opt/pesaguard/venv/bin/python /opt/pesaguard/api/infra/configure.py --env-file /opt/pesaguard/runtime/api.env prepare-runtime-env --output-directory /opt/pesaguard/runtime/service-env
-ExecStartPre=/usr/bin/docker compose --env-file /opt/pesaguard/runtime/api.env -f infra/docker/docker-compose.yml -f infra/docker/docker-compose.production.yml config --quiet
-ExecStart=/usr/bin/docker compose --env-file /opt/pesaguard/runtime/api.env -f infra/docker/docker-compose.yml -f infra/docker/docker-compose.production.yml up -d --remove-orphans
-ExecStop=/usr/bin/docker compose --env-file /opt/pesaguard/runtime/api.env -f infra/docker/docker-compose.yml -f infra/docker/docker-compose.production.yml down
+ExecStartPre=/usr/bin/docker compose --env-file /opt/pesaguard/runtime/api.env -f infra/docker/docker-compose.yml -f infra/docker/docker-compose.production.yml -f infra/docker/docker-compose.vps.yml config --quiet
+ExecStart=/usr/bin/docker compose --env-file /opt/pesaguard/runtime/api.env -f infra/docker/docker-compose.yml -f infra/docker/docker-compose.production.yml -f infra/docker/docker-compose.vps.yml up -d --remove-orphans
+ExecStop=/usr/bin/docker compose --env-file /opt/pesaguard/runtime/api.env -f infra/docker/docker-compose.yml -f infra/docker/docker-compose.production.yml -f infra/docker/docker-compose.vps.yml down
 TimeoutStartSec=0
 
 [Install]
