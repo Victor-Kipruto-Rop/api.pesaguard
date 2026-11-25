@@ -1,0 +1,199 @@
+# Lean VPS overlay. Combine in this order:
+#   docker-compose.yml, docker-compose.production.yml, docker-compose.vps.yml
+#
+# This profile keeps PostgreSQL and Redis local, but expects Kafka-compatible
+# event streaming over a private WireGuard link to a separately hosted broker.
+# It deliberately does not start Redpanda or the bundled observability stack.
+# The canonical FastAPI app already mounts the Flask Daraja webhook gateway,
+# so the separate webhook_receiver process is not needed in this profile.
+
+services:
+  prometheus:
+    profiles: ["full-stack"]
+
+  alertmanager:
+    profiles: ["full-stack"]
+
+  grafana:
+    profiles: ["full-stack"]
+
+  jaeger:
+    profiles: ["full-stack"]
+
+  otel_collector:
+    profiles: ["full-stack"]
+
+  redpanda:
+    profiles: ["full-stack"]
+
+  webhook_receiver:
+    profiles: ["full-stack"]
+
+  postgres_exporter:
+    profiles: ["full-stack"]
+
+  redis_exporter:
+    profiles: ["full-stack"]
+
+  postgres:
+    command: !override
+      - postgres
+      - -c
+      - archive_mode=on
+      - -c
+      - archive_timeout=60s
+      - -c
+      - archive_command=${POSTGRES_ARCHIVE_COMMAND:-test ! -f /var/lib/postgresql/wal_archive/%f && cp %p /var/lib/postgresql/wal_archive/%f}
+      - -c
+      - max_connections=30
+      - -c
+      - shared_buffers=128MB
+      - -c
+      - work_mem=4MB
+      - -c
+      - maintenance_work_mem=64MB
+      - -c
+      - effective_cache_size=384MB
+    mem_limit: 384m
+    cpus: "0.40"
+    shm_size: 64m
+    pids_limit: 128
+    restart: unless-stopped
+
+  redis:
+    command: !override
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --requirepass
+      - ${REDIS_PASSWORD:?REDIS_PASSWORD must be set}
+      - --maxmemory
+      - 96mb
+      - --maxmemory-policy
+      - noeviction
+    mem_limit: 128m
+    cpus: "0.15"
+    pids_limit: 64
+    restart: unless-stopped
+
+  provision_service_roles:
+    mem_limit: 128m
+    cpus: "0.25"
+    pids_limit: 64
+
+  migrate:
+    mem_limit: 320m
+    cpus: "0.50"
+    pids_limit: 128
+    environment:
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-2}
+      DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-0}
+
+  dashboard_api:
+    command: !override
+      - uvicorn
+      - pesaguard_backend_pipeline.fastapi_app:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "5001"
+      - --workers
+      - "1"
+      - --no-proxy-headers
+    environment:
+      WEB_CONCURRENCY: "1"
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-2}
+      DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-0}
+      CONNECTOR_DB_POOL_SIZE: ${CONNECTOR_DB_POOL_SIZE:-1}
+      CONNECTOR_DB_MAX_OVERFLOW: ${CONNECTOR_DB_MAX_OVERFLOW:-0}
+      PESAGUARD_SHARED_METRICS: "0"
+      OTEL_EXPORTER_OTLP_ENDPOINT: ""
+      PESAGUARD_HEALTH_REQUIRE_KAFKA: "1"
+      PESAGUARD_HEALTH_REQUIRE_REDIS: "1"
+    mem_limit: 384m
+    cpus: "0.55"
+    pids_limit: 128
+    restart: unless-stopped
+    depends_on: !override
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  reconciliation_job:
+    environment:
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-2}
+      DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-0}
+      CONNECTOR_DB_POOL_SIZE: ${CONNECTOR_DB_POOL_SIZE:-1}
+      CONNECTOR_DB_MAX_OVERFLOW: ${CONNECTOR_DB_MAX_OVERFLOW:-0}
+      PESAGUARD_SHARED_METRICS: "0"
+      OTEL_EXPORTER_OTLP_ENDPOINT: ""
+    mem_limit: 192m
+    cpus: "0.25"
+    pids_limit: 96
+    restart: unless-stopped
+    depends_on: !override
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  workflow_scheduler:
+    environment:
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-2}
+      DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-0}
+      PESAGUARD_WORKFLOW_DB_POOL_SIZE: ${PESAGUARD_WORKFLOW_DB_POOL_SIZE:-1}
+      PESAGUARD_WORKFLOW_DB_MAX_OVERFLOW: ${PESAGUARD_WORKFLOW_DB_MAX_OVERFLOW:-0}
+      PESAGUARD_SHARED_METRICS: "0"
+      OTEL_EXPORTER_OTLP_ENDPOINT: ""
+    mem_limit: 128m
+    cpus: "0.15"
+    pids_limit: 96
+    restart: unless-stopped
+    depends_on: !override
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  rq_worker:
+    environment:
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-2}
+      DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-0}
+      CONNECTOR_DB_POOL_SIZE: ${CONNECTOR_DB_POOL_SIZE:-1}
+      CONNECTOR_DB_MAX_OVERFLOW: ${CONNECTOR_DB_MAX_OVERFLOW:-0}
+      PESAGUARD_SHARED_METRICS: "0"
+      OTEL_EXPORTER_OTLP_ENDPOINT: ""
+    mem_limit: 192m
+    cpus: "0.25"
+    pids_limit: 128
+    restart: unless-stopped
+    depends_on: !override
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  communications_worker:
+    environment:
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-2}
+      DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-0}
+      PESAGUARD_SHARED_METRICS: "0"
+      OTEL_EXPORTER_OTLP_ENDPOINT: ""
+    mem_limit: 128m
+    cpus: "0.15"
+    pids_limit: 96
+    restart: unless-stopped
+    depends_on: !override
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
