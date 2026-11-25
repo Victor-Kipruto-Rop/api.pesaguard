@@ -147,11 +147,15 @@ def service_values(service: str, values: dict[str, str | None]) -> dict[str, str
     }
 
     if service == "migrate":
+        # Alembic needs table metadata, not application authentication runtime.
+        # Keep signing credentials out of the migration container.
+        selected["PESAGUARD_MIGRATION_METADATA_ONLY"] = "1"
         allowed = {
             "PESAGUARD_ENVIRONMENT",
             "DB_POOL_SIZE",
             "PESAGUARD_PAYLOAD_ENCRYPTION_KEY",
             "PROVIDER_ENCRYPTION_KEY",
+            "PESAGUARD_MIGRATION_METADATA_ONLY",
         }
     elif service == "webhook_receiver":
         allowed = BASE_NAMES | {
