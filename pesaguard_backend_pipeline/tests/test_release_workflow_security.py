@@ -26,6 +26,14 @@ def test_release_promotes_only_staging_verified_digest_after_manual_request():
     assert "inputs.promote_production" in production["if"]
     assert "github.ref == 'refs/heads/main'" in production["if"]
     assert "github.event_name == 'workflow_dispatch'" in production["if"]
+    steps = production["steps"]
+    evidence_gate = next(
+        step for step in steps if step.get("name") == "Verify release evidence for the exact staged artifact"
+    )
+    assert evidence_gate["name"] == "Verify release evidence for the exact staged artifact"
+    assert evidence_gate["env"]["PRODUCTION_RELEASE_EVIDENCE_JSON"] == "${{ vars.PRODUCTION_RELEASE_EVIDENCE_JSON }}"
+    assert "--expected-digest" in evidence_gate["run"]
+    assert "--expected-revision" in evidence_gate["run"]
 
     expected_digest = "${{ needs.publish.outputs.image }}@${{ needs.publish.outputs.digest }}"
     for deployment in (staging, production):
@@ -38,6 +46,10 @@ def test_release_promotes_only_staging_verified_digest_after_manual_request():
         assert health_step["env"]["EXPECTED_REVISION"] == "${{ github.sha }}"
         assert 'payload.get("release") == os.environ["EXPECTED_REVISION"]' in health_step["run"]
 
+    assert any(
+        step.get("name") == "Wait for the production deployment to become live"
+        for step in steps
+    )
     publish = jobs["publish"]
     build_step = next(step for step in publish["steps"] if step.get("id") == "build")
     assert "PESAGUARD_BUILD_REVISION=${{ github.sha }}" in build_step["with"]["build-args"]

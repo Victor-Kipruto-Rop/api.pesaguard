@@ -71,6 +71,7 @@ from pesaguard_backend_pipeline.escalation_engine import EscalationEngine
 from pesaguard_backend_pipeline.on_call_service import OnCallService
 from pesaguard_backend_pipeline.search_engine import AdvancedSearchEngine
 from pesaguard_backend_pipeline.action_audit import ActionAuditEntry
+from pesaguard_backend_pipeline.onboarding_roles import ASSISTED_ONBOARDING_REPRESENTATIVE_ROLES
 from pesaguard_backend_pipeline.models import (
     Base,
     Discrepancy,
@@ -1285,10 +1286,18 @@ def _password_reset_app_base_url() -> str:
         or parsed.username
         or parsed.password
     ):
-        raise RuntimeError("PESAGUARD_APP_BASE_URL must be an application origin.")
+        raise RuntimeError("PESAGUARD_APP_URL must be an application origin.")
     if runtime_environment() == "production" and parsed.scheme != "https":
-        raise RuntimeError("PESAGUARD_APP_BASE_URL must use HTTPS in production.")
+        raise RuntimeError("PESAGUARD_APP_URL must use HTTPS in production.")
     return configured
+
+
+def _password_recovery_correlation_id() -> str:
+    for header in ("X-Correlation-ID", "X-Request-ID"):
+        candidate = str(request.headers.get(header) or "").strip()
+        if re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", candidate):
+            return candidate
+    return uuid.uuid4().hex
 
 
 def _active_password_credential(session, user_id: str, tenant_id: str) -> Optional[PasswordCredential]:
@@ -1596,6 +1605,32 @@ def _allow_test_verification_tokens() -> bool:
     return not _is_production_environment() and runtime_environment() in {"test", "development", "dev", "local"}
 
 
+def _auth_email_delivery_fields(
+    result: MailResult,
+    *,
+    now: datetime,
+    correlation_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    provider = getattr(result, "provider", None)
+    if provider not in {"resend", "smtp"}:
+        provider = None
+    provider_message_id = getattr(result, "message_id", None)
+    if not isinstance(provider_message_id, str) or not provider_message_id.strip():
+        provider_message_id = None
+    else:
+        provider_message_id = provider_message_id.strip()[:255]
+    accepted = bool(result.ok)
+    return {
+        "provider": provider,
+        "provider_message_id": provider_message_id,
+        "delivery_status": "accepted" if accepted else "failed",
+        "correlation_id": correlation_id,
+        "provider_accepted_at": now if accepted else None,
+        "failed_at": None if accepted else now,
+        "delivery_updated_at": now,
+    }
+
+
 def _deliver_verification_email(
     tenant_id: str,
     user_id: str,
@@ -1621,6 +1656,7 @@ def _deliver_verification_email(
     accepted = result.ok
     error = result.error_code
     status = "sent" if accepted else "failed"
+    now = _now_utc()
 
     session = SessionLocal()
     try:
@@ -1633,8 +1669,9 @@ def _deliver_verification_email(
             status=status,
             content_hash=hashlib.sha256(f"verification:{email}".encode("utf-8")).hexdigest(),
             error_message=error,
-            sent_at=_now_utc() if accepted else None,
-            created_at=_now_utc(),
+            **_auth_email_delivery_fields(result, now=now),
+            sent_at=now if accepted else None,
+            created_at=now,
         ))
         challenge = session.query(CommunicationOtpChallenge).filter_by(
             tenant_id=tenant_id,
@@ -1729,6 +1766,7 @@ def _deliver_password_reset_email(
     delivered = result.ok
     error = result.error_code
     status = "sent" if delivered else "failed"
+    now = _now_utc()
     session = SessionLocal()
     try:
         session.add(EmailNotification(
@@ -1740,8 +1778,9 @@ def _deliver_password_reset_email(
             status=status,
             content_hash=hashlib.sha256(f"password-reset:{email or ''}".encode("utf-8")).hexdigest(),
             error_message=error,
-            sent_at=_now_utc() if delivered else None,
-            created_at=_now_utc(),
+            **_auth_email_delivery_fields(result, now=now),
+            sent_at=now if delivered else None,
+            created_at=now,
         ))
         if status == "failed":
             challenge = session.get(CommunicationOtpChallenge, otp_window_id)
@@ -1763,6 +1802,7 @@ def _deliver_password_reset_link(
     email: str,
     reset_id: str,
     reset_url: str,
+    correlation_id: Optional[str] = None,
 ) -> bool:
     result = send_password_reset_email(
         to=email,
@@ -1770,8 +1810,10 @@ def _deliver_password_reset_link(
         user_id=user_id,
         reset_id=reset_id,
         expires_in_minutes=15,
+        correlation_id=correlation_id,
     )
     delivered = result.ok
+    now = _now_utc()
     session = SessionLocal()
     try:
         session.add(EmailNotification(
@@ -1785,8 +1827,13 @@ def _deliver_password_reset_link(
                 f"password-reset-link:{user_id}:{reset_id}".encode("utf-8")
             ).hexdigest(),
             error_message=result.error_code if not delivered else None,
-            sent_at=_now_utc() if delivered else None,
-            created_at=_now_utc(),
+            **_auth_email_delivery_fields(
+                result,
+                now=now,
+                correlation_id=correlation_id,
+            ),
+            sent_at=now if delivered else None,
+            created_at=now,
         ))
         session.commit()
     except SQLAlchemyError:
@@ -1794,8 +1841,23 @@ def _deliver_password_reset_link(
         logger.exception("Password reset email audit persistence failed (user_id=%s).", user_id)
     finally:
         session.close()
+    logger.info(
+        "Password reset email provider outcome (correlation_id=%s, user_id=%s, "
+        "provider=%s, delivery_status=%s, provider_message_id=%s, error_code=%s).",
+        correlation_id or "unavailable",
+        user_id,
+        getattr(result, "provider", None) or "none",
+        "accepted" if delivered else "failed",
+        getattr(result, "message_id", None) or "none",
+        result.error_code if not delivered else "none",
+    )
     if not delivered:
-        logger.error("Password reset link delivery failed (user_id=%s).", user_id)
+        logger.error(
+            "Password reset link delivery failed (correlation_id=%s, user_id=%s, error_code=%s).",
+            correlation_id or "unavailable",
+            user_id,
+            result.error_code or "EMAIL_DELIVERY_FAILED",
+        )
     return delivered
 
 
@@ -10296,6 +10358,11 @@ def forgot_password():
     if not email:
         return jsonify({"error": "invalid_request", "message": "A valid email address is required."}), 400
 
+    correlation_id = _password_recovery_correlation_id()
+    logger.info(
+        "Password recovery request received (correlation_id=%s).",
+        correlation_id,
+    )
     app_base_url = _password_reset_app_base_url()
     now = _now_utc()
     reset_id = ""
@@ -10303,6 +10370,8 @@ def forgot_password():
     recipient = ""
     tenant_id = ""
     user_id = ""
+    token_generation_outcome = "not_issued"
+    token_generation_reason = "account_not_eligible"
     session = SessionLocal()
     try:
         request_allowed = _password_reset_request_allowed(session, email, now)
@@ -10325,6 +10394,8 @@ def forgot_password():
                 )
                 reset_id = f"reset_{uuid.uuid4().hex}"
                 reset_token = secrets.token_urlsafe(32)
+                token_generation_outcome = "generated"
+                token_generation_reason = "eligible_account"
                 session.add(PasswordResetState(
                     reset_id=reset_id,
                     user_id=user_id,
@@ -10336,13 +10407,35 @@ def forgot_password():
                     consumed_at=None,
                     attempts=0,
                 ))
+        else:
+            token_generation_reason = "request_rate_limited"
         session.commit()
     finally:
         session.close()
 
     if reset_token:
+        logger.info(
+            "Password reset token generation outcome (correlation_id=%s, user_id=%s, outcome=%s).",
+            correlation_id,
+            user_id,
+            token_generation_outcome,
+        )
         reset_url = f"{app_base_url}/reset-password?{urlencode({'token': reset_token})}"
-        _deliver_password_reset_link(tenant_id, user_id, recipient, reset_id, reset_url)
+        _deliver_password_reset_link(
+            tenant_id,
+            user_id,
+            recipient,
+            reset_id,
+            reset_url,
+            correlation_id=correlation_id,
+        )
+    else:
+        logger.info(
+            "Password reset token generation outcome (correlation_id=%s, outcome=%s, reason=%s).",
+            correlation_id,
+            token_generation_outcome,
+            token_generation_reason,
+        )
 
     response = jsonify({"status": "accepted"})
     response.headers["Cache-Control"] = "no-store"
@@ -10362,6 +10455,7 @@ def reset_password_link_confirm():
     if policy_error:
         return jsonify({"error": "weak_password", "message": policy_error}), 400
 
+    correlation_id = _password_recovery_correlation_id()
     token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
     now = _now_utc()
     invalid_token_response = (
@@ -10387,6 +10481,10 @@ def reset_password_link_confirm():
             or reset_state.consumed_at is not None
             or _is_expired(reset_state.expires_at)
         ):
+            logger.info(
+                "Password reset link validation outcome (correlation_id=%s, outcome=invalid_or_expired).",
+                correlation_id,
+            )
             return invalid_token_response
 
         account = session.query(UserAccount).filter_by(
@@ -10394,6 +10492,10 @@ def reset_password_link_confirm():
             tenant_id=reset_state.tenant_id,
         ).with_for_update().first()
         if account is None:
+            logger.info(
+                "Password reset link validation outcome (correlation_id=%s, outcome=account_unavailable).",
+                correlation_id,
+            )
             return invalid_token_response
 
         try:
@@ -10458,6 +10560,13 @@ def reset_password_link_confirm():
                 session_id,
             )
     _send_password_changed_alert(account_id, account_email, reset_id)
+    logger.info(
+        "Password reset completed (correlation_id=%s, user_id=%s, reset_id=%s, session_count=%s).",
+        correlation_id,
+        account_id,
+        reset_id,
+        len(session_ids),
+    )
     response = jsonify({"status": "success", "message": "Password reset successful."})
     response.headers["Cache-Control"] = "no-store"
     return response, 200

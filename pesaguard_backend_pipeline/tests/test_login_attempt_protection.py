@@ -1,17 +1,17 @@
-import pytest
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
+import pytest
 from test_config import configure_test_database
 
 configure_test_database()
 
 import app_4_advanced_features as advanced_features
+import rate_limiter as rate_limiter_module
+from action_audit import ActionAuditEntry
 from app_4_advanced_features import SessionLocal, app
 from auth_rbac import AuthRBAC
-from action_audit import ActionAuditEntry
 from models import UserAccount, UserIdentity, UserSession
-import rate_limiter as rate_limiter_module
 from rate_limiter import RateLimiter
 
 
@@ -62,9 +62,19 @@ def test_per_account_lockout_and_admin_unlock(client, monkeypatch):
     with SessionLocal() as session:
         user = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
         admin_user = session.query(UserAccount).filter_by(email=admin_email, tenant_id=tenant_id).one()
-        admin_token = AuthRBAC.generate_token(admin_user.id, admin_user.username, tenant_id, ["admin"])
+        user.attributes = {**(user.attributes or {}), "onboarding_completed": True}
+        admin_user.attributes = {**(admin_user.attributes or {}), "onboarding_completed": True}
+        session.commit()
+        admin_token = AuthRBAC.generate_token(
+            admin_user.id,
+            admin_user.username,
+            tenant_id,
+            ["admin"],
+            email_verified=True,
+            onboarding_completed=True,
+        )
 
-    clock = [datetime.now(timezone.utc)]
+    clock = [datetime.now(UTC)]
     monkeypatch.setattr(advanced_features, "_now_utc", lambda: clock[0])
     failed_attempts = 0
     while failed_attempts < 5:
@@ -163,7 +173,7 @@ def test_account_lockout_progresses_and_automatically_unlocks(client, monkeypatc
     with SessionLocal() as session:
         account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
         attrs = dict(account.attributes or {})
-        attrs["locked_until"] = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+        attrs["locked_until"] = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
         account.attributes = attrs
         session.commit()
 
@@ -173,14 +183,14 @@ def test_account_lockout_progresses_and_automatically_unlocks(client, monkeypatc
     )
     assert second_failure.status_code == 423
     second_deadline = datetime.fromisoformat(second_failure.get_json()["locked_until"])
-    assert (second_deadline - datetime.now(timezone.utc)).total_seconds() > (
-        first_deadline - datetime.now(timezone.utc)
+    assert (second_deadline - datetime.now(UTC)).total_seconds() > (
+        first_deadline - datetime.now(UTC)
     ).total_seconds()
 
     with SessionLocal() as session:
         account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
         attrs = dict(account.attributes or {})
-        attrs["locked_until"] = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+        attrs["locked_until"] = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
         account.attributes = attrs
         session.commit()
     success = client.post(

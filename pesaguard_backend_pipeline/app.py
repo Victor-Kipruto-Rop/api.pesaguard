@@ -479,13 +479,13 @@ def public_platform_config():
     return jsonify({
         "product_name": "PesaGuard",
         "api_version": "v1",
-        "public_website_url": "https://pesaguard.co.ke",
+        "public_website_url": "https://www.pesaguard.co.ke",
         "dashboard_url": "https://app.pesaguard.co.ke",
         "documentation_url": "https://docs.pesaguard.co.ke",
         "status_url": "https://status.pesaguard.co.ke",
         "developer_platform_url": "https://developers.pesaguard.co.ke",
         "api_documentation_url": "https://docs.pesaguard.co.ke/api/",
-        "support_url": "https://pesaguard.co.ke/contact",
+        "support_url": "https://www.pesaguard.co.ke/contact",
     }), 200
 
 

@@ -15,8 +15,9 @@ from flask import Blueprint, g, jsonify, request
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
-from auth_rbac import AuthRBAC, get_current_user, require_auth
+from auth_rbac import AuthenticationUnavailable, AuthRBAC, get_current_user, require_auth
 from pesaguard_backend_pipeline.data_protection import decrypt_value, encrypt_value
+from onboarding_roles import ASSISTED_ONBOARDING_REPRESENTATIVE_ROLES
 from models import (
     AuditEvent,
     AssistedOnboardingCase,
@@ -79,11 +80,6 @@ CASE_PROFILE_FIELD_LIMITS = {
 }
 CASE_EMAIL_FIELDS = {"administrator_email", "work_email"}
 CASE_PHONE_FIELDS = {"administrator_phone", "phone"}
-ASSISTED_ONBOARDING_REPRESENTATIVE_ROLES = {
-    "operations",
-    "operator",
-    "platform-admin",
-}
 ASSISTED_ACTIVITY_TYPES = {
     "initial_contact",
     "follow_up_call",
@@ -3329,55 +3325,90 @@ def change_tenant_lifecycle(organization_id: str):
         ).with_for_update().first()
         if organization is None:
             return jsonify({"error": "organization_not_found"}), 404
+        current_status = str(organization.status or "").strip().lower()
+        allowed_from = {
+            "suspend": {"active"},
+            "deactivate": {"active"},
+            "terminate": {"active", "suspended", "deactivated"},
+            "reactivate": {"suspended", "deactivated"},
+        }
+        if current_status not in allowed_from[action]:
+            return jsonify({"error": "invalid_lifecycle_transition"}), 409
+
         submission = session.query(OnboardingSubmission).filter_by(
             tenant_id=organization.tenant_id,
             organization_id=organization.id,
         ).order_by(OnboardingSubmission.created_at.desc()).first()
+        memberships = session.query(OrganizationMembership).filter_by(
+            tenant_id=organization.tenant_id,
+            organization_id=organization.id,
+        ).all()
+        if action == "reactivate":
+            owner_membership = next(
+                (
+                    row for row in memberships
+                    if row.user_id == organization.owner_user_id and row.active
+                ),
+                None,
+            )
+            owner = session.query(UserAccount).filter_by(
+                id=organization.owner_user_id,
+                tenant_id=organization.tenant_id,
+            ).one_or_none() if organization.owner_user_id else None
+            owner_attributes = owner.attributes if owner and isinstance(owner.attributes, dict) else {}
+            if (
+                owner_membership is None
+                or owner is None
+                or owner.status != "active"
+                or owner_attributes.get("email_verified") is not True
+                or owner_attributes.get("onboarding_completed") is not True
+            ):
+                return jsonify({"error": "reactivation_owner_not_ready"}), 409
+            if submission is None or (
+                submission.application_status != "ACTIVE"
+                or submission.provisioning_status != "ACTIVE"
+                or submission.organization_verification_status not in {"VERIFIED", "NOT_REQUIRED"}
+            ):
+                return jsonify({"error": "reactivation_approval_not_ready"}), 409
+
         status_map = {
             "suspend": "suspended",
             "deactivate": "deactivated",
             "terminate": "terminated",
             "reactivate": "active",
         }
-        event_type = f"{action if action != 'reactivate' else 'reactivated'}"
-        if action == "suspend":
-            event_type = "suspended"
-        elif action == "deactivate":
-            event_type = "deactivated"
-        elif action == "terminate":
-            event_type = "terminated"
+        event_type = {
+            "suspend": "suspended",
+            "deactivate": "deactivated",
+            "terminate": "terminated",
+            "reactivate": "reactivated",
+        }[action]
+        if action in {"suspend", "deactivate", "terminate"}:
+            try:
+                for user_id in {row.user_id for row in memberships if row.active}:
+                    AuthRBAC.revoke_user_access(
+                        user_id,
+                        organization.tenant_id,
+                        reason=f"tenant {action}",
+                    )
+            except (AuthenticationUnavailable, SQLAlchemyError) as error:
+                session.rollback()
+                logger.error(
+                    "Tenant lifecycle access restriction failed "
+                    "(organization_id=%s error_type=%s).",
+                    organization.id,
+                    type(error).__name__,
+                )
+                return jsonify({"error": "lifecycle_access_restriction_unavailable"}), 503
+
         organization.status = status_map[action]
         organization.updated_at = _now()
-        if submission is not None:
-            if action == "reactivate":
-                submission.application_status = "ACTIVE"
-                submission.provisioning_status = "ACTIVE"
-                memberships = session.query(OrganizationMembership).filter_by(
-                    tenant_id=organization.tenant_id,
-                    organization_id=organization.id,
-                ).all()
-                for row in memberships:
-                    row.active = True
-            else:
-                membership = session.query(OrganizationMembership).filter_by(
-                    tenant_id=organization.tenant_id,
-                    organization_id=organization.id,
-                ).all()
-                for row in membership:
-                    row.active = False
-                    try:
-                        AuthRBAC.revoke_user_access(
-                            row.user_id,
-                            organization.tenant_id,
-                            reason=f"tenant {event_type}",
-                        )
-                    except Exception:
-                        logger.exception(
-                            "Failed to revoke tenant member access "
-                            "(organization_id=%s, user_id=%s).",
-                            organization.id,
-                            row.user_id,
-                        )
+        if action == "reactivate" and submission is not None:
+            submission.application_status = "ACTIVE"
+            submission.provisioning_status = "ACTIVE"
+        elif action == "terminate":
+            for membership in memberships:
+                membership.active = False
         session.add(TenantLifecycleEvent(
             id=f"tenant_lifecycle_{uuid.uuid4().hex[:20]}",
             tenant_id=organization.tenant_id,

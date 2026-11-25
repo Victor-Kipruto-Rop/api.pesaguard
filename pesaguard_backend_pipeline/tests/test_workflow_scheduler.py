@@ -343,6 +343,10 @@ def test_queued_run_processes_only_pending_transactions_for_its_tenant(tmp_path,
     monkeypatch.setattr(reconciliation_job, "AuditSession", factory)
 
     class FakeRegistry:
+        @classmethod
+        def from_env(cls, **_kwargs):
+            return cls()
+
         def get_connector(self, tenant_id):
             assert tenant_id == "tenant-a"
             return object()

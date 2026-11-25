@@ -17,10 +17,20 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy.pool import StaticPool
 
 from pesaguard_backend_pipeline.communications.models import (
+    CommunicationDeliveryReport,
     CommunicationNotification,
     CommunicationWebhookEvent,
 )
-from models import Base, PublicStatusEmailWebhookEvent, PublicStatusHeartbeat, PublicStatusIncident, PublicStatusMaintenance, PublicStatusSnapshot, PublicStatusSubscription
+from models import (
+    Base,
+    EmailNotification,
+    PublicStatusEmailWebhookEvent,
+    PublicStatusHeartbeat,
+    PublicStatusIncident,
+    PublicStatusMaintenance,
+    PublicStatusSnapshot,
+    PublicStatusSubscription,
+)
 import public_status
 import public_status_operations
 
@@ -41,9 +51,11 @@ def public_status_client(monkeypatch):
         PublicStatusMaintenance.__table__,
         PublicStatusHeartbeat.__table__,
         PublicStatusEmailWebhookEvent.__table__,
+        EmailNotification.__table__,
     ])
     with engine.begin() as connection:
         connection.execute(CreateTable(CommunicationWebhookEvent.__table__))
+        connection.execute(CreateTable(CommunicationDeliveryReport.__table__))
         connection.execute(CreateTable(CommunicationNotification.__table__))
     session_factory = sessionmaker(bind=engine, expire_on_commit=False)
     health = {
@@ -635,6 +647,61 @@ def test_resend_webhook_signature_deduplicates_and_suppresses_complaints(public_
         subscription = session.get(PublicStatusSubscription, "a" * 32)
         assert subscription.confirmed is False
         assert session.query(PublicStatusEmailWebhookEvent).count() == 1
+
+
+def test_resend_webhook_updates_auth_email_delivery_with_verified_full_payload(public_status_client, monkeypatch):
+    client, _, _, session_factory = public_status_client
+    signing_key = b"auth-email-webhook-test-secret"
+    monkeypatch.setenv("RESEND_WEBHOOK_SECRET", "whsec_" + base64.b64encode(signing_key).decode("ascii"))
+    with session_factory() as session:
+        session.add(EmailNotification(
+            id="auth-reset-email-1",
+            tenant_id="auth-tenant-1",
+            recipient_email="person@example.com",
+            report_type="password_reset",
+            subject="Reset your PesaGuard password",
+            status="sent",
+            provider="resend",
+            provider_message_id="re_auth_reset_email_1",
+            delivery_status="accepted",
+            correlation_id="recovery-route-test",
+        ))
+        session.commit()
+
+    payload = {
+        "type": "email.delivered",
+        "created_at": "2025-01-01T00:00:00Z",
+        "data": {"email_id": "re_auth_reset_email_1", "to": ["person@example.com"]},
+    }
+    body = json.dumps(payload, separators=(",", ":")).encode()
+    message_id = "msg_auth_email_delivered_1"
+    timestamp = str(int(time.time()))
+    signed = message_id.encode() + b"." + timestamp.encode() + b"." + body
+    signature = base64.b64encode(hmac.new(signing_key, signed, hashlib.sha256).digest()).decode()
+    headers = {
+        "svix-id": message_id,
+        "svix-timestamp": timestamp,
+        "svix-signature": "v1," + signature,
+        "Content-Type": "application/json",
+    }
+
+    response = client.post("/webhooks/resend", data=body, headers=headers)
+    assert response.status_code == 200
+    assert response.get_json()["communications"] == "processed"
+    duplicate = client.post("/webhooks/resend", data=body, headers=headers)
+    assert duplicate.status_code == 200
+    assert duplicate.get_json()["status"] == "duplicate"
+    with session_factory() as session:
+        notification = session.get(EmailNotification, "auth-reset-email-1")
+        assert notification.delivery_status == "delivered"
+        assert notification.delivered_at is not None
+        webhook_event = session.query(CommunicationWebhookEvent).filter_by(
+            provider_event_id=message_id,
+            event_type="email.delivered",
+        ).one()
+        assert webhook_event.payload == payload
+        assert webhook_event.payload_hash == hashlib.sha256(body).hexdigest()
+        assert session.query(CommunicationDeliveryReport).count() == 1
 
 
 def test_resend_webhook_rejects_invalid_and_stale_signatures(public_status_client, monkeypatch):

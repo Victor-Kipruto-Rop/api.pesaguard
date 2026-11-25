@@ -1,4 +1,7 @@
 import importlib.util
+import os
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 
@@ -19,6 +22,127 @@ def load_revision(filename):
 
 
 class BaseSchemaMigrationTests(unittest.TestCase):
+    def test_auth_email_delivery_tracking_migration_round_trips(self):
+        migration = load_revision("20261234_auth_email_delivery_tracking.py")
+        self.assertEqual(migration.down_revision, "20261233_request_attachment_review")
+
+        engine = sa.create_engine("sqlite://")
+        try:
+            with engine.begin() as connection:
+                connection.execute(sa.text(
+                    "CREATE TABLE email_notifications "
+                    "(id VARCHAR(64) PRIMARY KEY, tenant_id VARCHAR(64), created_at DATETIME)"
+                ))
+                context = MigrationContext.configure(connection)
+                with Operations.context(context):
+                    migration.upgrade()
+
+                columns = {
+                    column["name"]
+                    for column in sa.inspect(connection).get_columns("email_notifications")
+                }
+                self.assertTrue({
+                    "provider",
+                    "provider_message_id",
+                    "delivery_status",
+                    "correlation_id",
+                    "provider_accepted_at",
+                    "delivered_at",
+                    "failed_at",
+                    "delivery_updated_at",
+                } <= columns)
+                indexes = {
+                    index["name"]: index
+                    for index in sa.inspect(connection).get_indexes("email_notifications")
+                }
+                self.assertTrue(indexes["uq_email_notifications_provider_message_id"]["unique"])
+
+                with Operations.context(context):
+                    migration.downgrade()
+                downgraded_columns = {
+                    column["name"]
+                    for column in sa.inspect(connection).get_columns("email_notifications")
+                }
+                self.assertNotIn("provider_message_id", downgraded_columns)
+        finally:
+            engine.dispose()
+
+    def test_phase2_runtime_reconciliation_is_the_alembic_head(self):
+        migration = load_revision("20261227_add_missing_runtime_tables.py")
+        self.assertEqual(
+            migration.down_revision,
+            "20261226_discrepancy_event_immutability",
+        )
+
+        engine = sa.create_engine("sqlite://")
+        try:
+            with engine.begin() as connection:
+                context = MigrationContext.configure(connection)
+                with Operations.context(context):
+                    migration.upgrade()
+
+                table_names = set(sa.inspect(connection).get_table_names())
+                required = {
+                    "communication_sms_devices",
+                    "communication_conversations",
+                    "communication_conversation_messages",
+                    "escalation_rules",
+                    "internal_records",
+                    "on_call_rotations",
+                    "quarantine_records",
+                    "service_credential_records",
+                    "tenant_limits",
+                    "tenant_usage",
+                    "webhook_deliveries",
+                }
+                self.assertTrue(required <= table_names)
+        finally:
+            engine.dispose()
+
+    def test_alembic_heads_does_not_require_application_secrets(self):
+        repository_root = Path(__file__).resolve().parents[2]
+        environment = {
+            "HOME": os.environ.get("HOME", ""),
+            "PATH": os.environ.get("PATH", ""),
+            "PYTHON_DOTENV_DISABLED": "1",
+        }
+        result = subprocess.run(
+            [sys.executable, "-m", "alembic", "heads"],
+            cwd=repository_root,
+            env=environment,
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=30,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        current_head = load_revision(
+            "20261234_auth_email_delivery_tracking.py"
+        ).revision
+        self.assertIn(f"{current_head} (head)", result.stdout)
+
+    def test_discrepancy_event_immutability_migration_is_safe_without_postgres(self):
+        migration = load_revision("20261226_discrepancy_event_immutability.py")
+        self.assertEqual(migration.down_revision, "20261225_expected_ledger_imports")
+
+        engine = sa.create_engine("sqlite://")
+        try:
+            with engine.begin() as connection:
+                connection.execute(sa.text(
+                    "CREATE TABLE discrepancy_events (id VARCHAR PRIMARY KEY)"
+                ))
+                context = MigrationContext.configure(connection)
+                with Operations.context(context):
+                    migration.upgrade()
+                    migration.downgrade()
+                self.assertIn(
+                    "discrepancy_events",
+                    sa.inspect(connection).get_table_names(),
+                )
+        finally:
+            engine.dispose()
+
     def test_complete_customer_lifecycle_migration_round_trips(self):
         migration = load_revision("20261123_complete_customer_lifecycle.py")
         self.assertEqual(migration.down_revision, "20261122_post_onboarding_lifecycle")

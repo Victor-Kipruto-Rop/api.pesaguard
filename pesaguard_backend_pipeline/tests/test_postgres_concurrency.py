@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import os
 import threading
 import uuid
@@ -23,6 +24,7 @@ def test_concurrent_same_transaction_has_one_winner():
     trans_id = f"concurrency-{uuid.uuid4().hex}"
     barrier = threading.Barrier(2)
     outcomes: list[str] = []
+    errors: list[str] = []
     lock = threading.Lock()
 
     def attempt() -> None:
@@ -33,10 +35,23 @@ def test_concurrent_same_transaction_has_one_winner():
                     barrier.wait(timeout=10)
                     cursor.execute(
                         "INSERT INTO transactions "
-                        "(id, trans_id, tenant_id, provider_account_id, trans_amount, msisdn, "
-                        "business_short_code, trans_time, raw_payload) "
-                        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
-                        (f"txn_{uuid.uuid4().hex}", trans_id, "tenant-race", "provider-race", "10.00", "tok:v1:test", "600000", "20260913120000", "{}"),
+                        "(id, trans_id, tenant_id, provider_account_id, idempotency_key, "
+                        "provider_transaction_id, trans_amount, msisdn, business_short_code, "
+                        "trans_time, raw_payload) "
+                        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                        (
+                            f"txn_{uuid.uuid4().hex}",
+                            trans_id,
+                            "tenant-race",
+                            "provider-race",
+                            f"transid:{trans_id.upper()}",
+                            trans_id,
+                            "10.00",
+                            "tok:v1:test",
+                            "600000",
+                            "20260913120000",
+                            "{}",
+                        ),
                     )
                     with lock:
                         outcomes.append("stored")
@@ -44,6 +59,10 @@ def test_concurrent_same_transaction_has_one_winner():
             connection.rollback()
             with lock:
                 outcomes.append("duplicate")
+        except Exception as exc:
+            connection.rollback()
+            with lock:
+                errors.append(type(exc).__name__)
         finally:
             connection.close()
 
@@ -61,7 +80,294 @@ def test_concurrent_same_transaction_has_one_winner():
     finally:
         cleanup.close()
 
+    assert not errors, errors
     assert sorted(outcomes) == ["duplicate", "stored"]
+
+
+def _reconciliation_case():
+    transaction_id = f"reconciliation-race-{uuid.uuid4().hex}"
+    tenant_id = f"tenant-reconciliation-{uuid.uuid4().hex[:12]}"
+    event = {
+        "TransID": transaction_id,
+        "TransAmount": "10.00",
+        "MSISDN": "tok:v1:synthetic",
+        "BusinessShortCode": "600000",
+        "TransTime": "20260913120000",
+        "tenant_id": tenant_id,
+        "provider": "mpesa",
+        "provider_account_id": "600000",
+        "currency": "KES",
+    }
+    evaluation = {
+        "trans_id": transaction_id,
+        "tenant_id": tenant_id,
+        "status": "needs_review",
+        "phase3_status": "EXCEPTION",
+        "severity": "warning",
+        "anomalies": ["ledger_connector_unavailable"],
+        "evidence": {"matching_rules": ["ledger_connector_unavailable"]},
+        "event": event,
+    }
+    return event, evaluation, transaction_id, tenant_id
+
+
+@pytest.mark.skipif(
+    os.getenv("PESAGUARD_RUN_POSTGRES_INTEGRATION") != "1"
+    or not os.getenv("PESAGUARD_POSTGRES_TEST_URL", "").startswith(("postgresql://", "postgres://")),
+    reason="set PESAGUARD_RUN_POSTGRES_INTEGRATION=1 and PESAGUARD_POSTGRES_TEST_URL",
+)
+def test_concurrent_reconciliation_persistence_leaves_one_consistent_exception(monkeypatch):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    import reconciliation_job
+    from action_audit import ActionAuditEntry
+    from event_store import ProcessResult
+    from models import Discrepancy, DiscrepancyEvent, ProcessedTransaction, ReconciliationOutbox
+
+    database_url = os.environ["PESAGUARD_POSTGRES_TEST_URL"]
+    engine = create_engine(database_url, pool_pre_ping=True, pool_size=5)
+    sessions = sessionmaker(bind=engine, expire_on_commit=False)
+    monkeypatch.setattr(reconciliation_job, "AuditSession", sessions)
+    event, evaluation, transaction_id, tenant_id = _reconciliation_case()
+    barrier = threading.Barrier(2)
+    outcomes = []
+    errors = []
+    guard = threading.Lock()
+
+    def persist() -> None:
+        try:
+            barrier.wait(timeout=10)
+            result = reconciliation_job._persist_atomically(
+                event, evaluation, transaction_id, tenant_id
+            )
+            with guard:
+                outcomes.append(result.name)
+        except Exception as exc:
+            with guard:
+                errors.append(type(exc).__name__)
+
+    workers = [threading.Thread(target=persist) for _ in range(2)]
+    try:
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=30)
+        assert all(not worker.is_alive() for worker in workers), "reconciliation race timed out"
+        assert not errors, errors
+        assert outcomes.count(ProcessResult.STORED.name) == 1
+        assert len(outcomes) == 2
+        assert set(outcomes) <= {
+            ProcessResult.STORED.name,
+            ProcessResult.DUPLICATE.name,
+            ProcessResult.ERROR.name,
+        }
+        assert reconciliation_job._persist_atomically(
+            event, evaluation, transaction_id, tenant_id
+        ) is ProcessResult.DUPLICATE
+
+        with sessions() as session:
+            assert session.query(ProcessedTransaction).filter_by(
+                tenant_id=tenant_id,
+                daraja_trans_id=transaction_id,
+            ).count() == 1
+            assert session.query(Discrepancy).filter_by(
+                tenant_id=tenant_id,
+                trans_id=transaction_id,
+            ).count() == 1
+            assert session.query(DiscrepancyEvent).filter_by(
+                tenant_id=tenant_id,
+            ).count() == 1
+            assert session.query(ActionAuditEntry).filter_by(
+                tenant_id=tenant_id,
+            ).count() == 1
+            assert session.query(ReconciliationOutbox).filter_by(
+                tenant_id=tenant_id,
+            ).count() == 1
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.skipif(
+    os.getenv("PESAGUARD_RUN_POSTGRES_INTEGRATION") != "1"
+    or not os.getenv("PESAGUARD_POSTGRES_TEST_URL", "").startswith(("postgresql://", "postgres://")),
+    reason="set PESAGUARD_RUN_POSTGRES_INTEGRATION=1 and PESAGUARD_POSTGRES_TEST_URL",
+)
+def test_reconciliation_audit_failure_rolls_back_postgres_exception_bundle(monkeypatch):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    import reconciliation_job
+    from action_audit import ActionAuditEntry
+    from models import Discrepancy, DiscrepancyEvent, ProcessedTransaction, ReconciliationOutbox
+
+    database_url = os.environ["PESAGUARD_POSTGRES_TEST_URL"]
+    engine = create_engine(database_url, pool_pre_ping=True)
+    sessions = sessionmaker(bind=engine, expire_on_commit=False)
+    monkeypatch.setattr(reconciliation_job, "AuditSession", sessions)
+
+    def fail_audit(*_args, **_kwargs):
+        raise RuntimeError("synthetic audit persistence failure")
+
+    monkeypatch.setattr(reconciliation_job, "persist_audit_event", fail_audit)
+    event, evaluation, transaction_id, tenant_id = _reconciliation_case()
+    try:
+        assert reconciliation_job._persist_atomically(
+            event, evaluation, transaction_id, tenant_id
+        ).name == "ERROR"
+        with sessions() as session:
+            assert session.query(ProcessedTransaction).filter_by(
+                tenant_id=tenant_id,
+                daraja_trans_id=transaction_id,
+            ).count() == 0
+            assert session.query(Discrepancy).filter_by(
+                tenant_id=tenant_id,
+                trans_id=transaction_id,
+            ).count() == 0
+            assert session.query(DiscrepancyEvent).filter_by(
+                tenant_id=tenant_id,
+            ).count() == 0
+            assert session.query(ActionAuditEntry).filter_by(
+                tenant_id=tenant_id,
+            ).count() == 0
+            assert session.query(ReconciliationOutbox).filter_by(
+                tenant_id=tenant_id,
+            ).count() == 0
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.skipif(
+    os.getenv("PESAGUARD_RUN_POSTGRES_INTEGRATION") != "1"
+    or not os.getenv("PESAGUARD_POSTGRES_TEST_URL", "").startswith(("postgresql://", "postgres://")),
+    reason="set PESAGUARD_RUN_POSTGRES_INTEGRATION=1 and PESAGUARD_POSTGRES_TEST_URL",
+)
+def test_reconciliation_outbox_failure_rolls_back_postgres_audit_bundle(monkeypatch):
+    from sqlalchemy import create_engine, event as sqlalchemy_event
+    from sqlalchemy.orm import sessionmaker
+
+    import reconciliation_job
+    from action_audit import ActionAuditEntry
+    from models import Discrepancy, DiscrepancyEvent, ProcessedTransaction, ReconciliationOutbox
+
+    database_url = os.environ["PESAGUARD_POSTGRES_TEST_URL"]
+    engine = create_engine(database_url, pool_pre_ping=True)
+    sessions = sessionmaker(bind=engine, expire_on_commit=False)
+    monkeypatch.setattr(reconciliation_job, "AuditSession", sessions)
+    event, evaluation, transaction_id, tenant_id = _reconciliation_case()
+
+    def reject_outbox_flush(session, _flush_context, _instances):
+        if any(isinstance(item, ReconciliationOutbox) for item in session.new):
+            raise RuntimeError("synthetic reconciliation outbox failure")
+
+    sqlalchemy_event.listen(sessions.class_, "before_flush", reject_outbox_flush)
+    try:
+        assert reconciliation_job._persist_atomically(
+            event, evaluation, transaction_id, tenant_id
+        ).name == "ERROR"
+        with sessions() as session:
+            assert session.query(ProcessedTransaction).filter_by(
+                tenant_id=tenant_id,
+                daraja_trans_id=transaction_id,
+            ).count() == 0
+            assert session.query(Discrepancy).filter_by(
+                tenant_id=tenant_id,
+                trans_id=transaction_id,
+            ).count() == 0
+            assert session.query(DiscrepancyEvent).filter_by(
+                tenant_id=tenant_id,
+            ).count() == 0
+            assert session.query(ActionAuditEntry).filter_by(
+                tenant_id=tenant_id,
+            ).count() == 0
+            assert session.query(ReconciliationOutbox).filter_by(
+                tenant_id=tenant_id,
+            ).count() == 0
+    finally:
+        sqlalchemy_event.remove(sessions.class_, "before_flush", reject_outbox_flush)
+        engine.dispose()
+
+
+@pytest.mark.skipif(
+    os.getenv("PESAGUARD_RUN_POSTGRES_INTEGRATION") != "1"
+    or not os.getenv("PESAGUARD_POSTGRES_TEST_URL", "").startswith(("postgresql://", "postgres://")),
+    reason="set PESAGUARD_RUN_POSTGRES_INTEGRATION=1 and PESAGUARD_POSTGRES_TEST_URL",
+)
+def test_concurrent_expected_ledger_import_claim_processes_one_job_once(tmp_path):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from batch_ingestion import ObjectStorage
+    from expected_ledger import ExpectedLedgerImportService
+    from models import ExpectedLedgerEntry, ImportJob
+
+    database_url = os.environ["PESAGUARD_POSTGRES_TEST_URL"]
+    engine = create_engine(database_url, pool_pre_ping=True, pool_size=5)
+    sessions = sessionmaker(bind=engine, expire_on_commit=False)
+    tenant_id = f"tenant-import-{uuid.uuid4().hex[:12]}"
+    service = ExpectedLedgerImportService(
+        ObjectStorage(str(tmp_path / "expected-ledger-objects"))
+    )
+    csv_content = (
+        b"expected_reference,amount,currency,payer_phone,expected_at\n"
+        b"invoice-race,10.00,KES,0712345678,2026-03-01T12:00:00+03:00\n"
+    )
+    try:
+        with sessions() as session:
+            job, _ = service.submit(
+                session,
+                tenant_id=tenant_id,
+                filename="ledger.csv",
+                content=io.BytesIO(csv_content),
+                idempotency_key=f"request-{uuid.uuid4().hex}",
+            )
+            import_id = job.id
+            session.commit()
+
+        barrier = threading.Barrier(2)
+        statuses = []
+        errors = []
+        guard = threading.Lock()
+
+        def process_import() -> None:
+            try:
+                with sessions() as session:
+                    barrier.wait(timeout=10)
+                    job_result = service.process(
+                        session,
+                        import_id,
+                        tenant_id=tenant_id,
+                    )
+                    with guard:
+                        statuses.append(job_result.status)
+            except Exception as exc:
+                with guard:
+                    errors.append(type(exc).__name__)
+
+        workers = [threading.Thread(target=process_import) for _ in range(2)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=30)
+        assert all(not worker.is_alive() for worker in workers), "import claim race timed out"
+        assert not errors, errors
+        assert len(statuses) == 2
+        assert "completed" in statuses
+        assert set(statuses) <= {"completed", "running"}
+
+        with sessions() as session:
+            job = session.query(ImportJob).filter_by(
+                id=import_id,
+                tenant_id=tenant_id,
+            ).one()
+            assert job.status == "completed"
+            assert job.records_valid == 1
+            assert session.query(ExpectedLedgerEntry).filter_by(
+                tenant_id=tenant_id,
+                import_id=import_id,
+            ).count() == 1
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.skipif(

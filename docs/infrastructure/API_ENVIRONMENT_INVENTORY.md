@@ -45,7 +45,8 @@ runtime code. Notable direct-reference settings added or explicitly listed are:
 | --- | --- |
 | API/worker runtime | `PESAGUARD_API_RATE_LIMIT_PER_MINUTE`, `PESAGUARD_REFRESH_ROTATION_GRACE_SECONDS`, `OUTBOX_MAX_ATTEMPTS`, `QUEUE_BACKLOG_THRESHOLD`, `WEB_CONCURRENCY`, `PROMETHEUS_MULTIPROC_DIR`, `PESAGUARD_SHARED_METRICS`. |
 | Anomaly and provenance | `ANOMALY_LARGE_AMOUNT_KES`, `ANOMALY_CALLBACK_DELAY_MIN`, `ANOMALY_SCORE_THRESHOLD`, `ANOMALY_OFF_HOURS_START`, `ANOMALY_OFF_HOURS_END`, `ANOMALY_OFF_HOURS_PENALTY`, `DATA_SCHEMA_VERSION`, `DATA_PIPELINE_VERSION`, `DATA_SUPPORTED_SCHEMA_VERSIONS`. |
-| Connectors | `GOOGLE_SERVICE_ACCOUNT_JSON`, `GOOGLE_SHEET_ID`, `GOOGLE_SHEET_WORKSHEET`, `REST_CONNECTOR_ENDPOINT`, `REST_CONNECTOR_AUTH_TYPE`, `REST_CONNECTOR_AUTH_VALUE`, `REST_MAPPING`. |
+| Connectors | `PESAGUARD_LEDGER_CONNECTORS_JSON` or `INTERNAL_LEDGER_DATABASE_URL`, plus `INTERNAL_LEDGER_TENANT_ID`, `INTERNAL_LEDGER_RECORDS_TABLE`, and `INTERNAL_LEDGER_POSTGRES_MAPPING` for the single-tenant option. These secrets are restricted to reconciliation workers. |
+| File imports | `PESAGUARD_IMPORT_STORAGE_BACKEND`, `PESAGUARD_IMPORT_MAX_BYTES`, `PESAGUARD_IMPORT_MAX_RECORDS`; production and staging also require private `CLOUDFLARE_R2_*` settings on the API and RQ worker. |
 | Daraja health | `DARAJA_OAUTH_URL` is optional and, when set, must match the configured environment's OAuth host. If unset, the health check derives its OAuth URL from `DARAJA_BASE_URL`. |
 | Legacy entrypoints | `DASHBOARD_API_PORT` and `FLASK_DEBUG` apply only to legacy standalone Flask entrypoints; the canonical API uses `PORT` and production debug is off. |
 | Communication flags | `PESAGUARD_FLAG_AFRICASTALKING_USSD`, `PESAGUARD_FLAG_AFRICASTALKING_VOICE`, `PESAGUARD_FLAG_AFRICASTALKING_WHATSAPP`, `PESAGUARD_FLAG_PROVIDER_FAILOVER`, `PESAGUARD_FLAG_SMART_ROUTING`, `PESAGUARD_FLAG_AI_COMMUNICATIONS`, and `PESAGUARD_FLAG_CAMPAIGNS`. SMS-related flags are not supported. |

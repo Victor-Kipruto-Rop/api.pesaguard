@@ -832,6 +832,235 @@
         }
       }
     },
+    "/expected-ledger/preview": {
+      "post": {
+        "tags": [
+          "Imports"
+        ],
+        "summary": "Preview an expected-ledger CSV",
+        "operationId": "previewExpectedLedgerCsv",
+        "x-required-permission": "write:transactions",
+        "x-idempotency-required": false,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "apiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantHeader"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "file"
+                ],
+                "properties": {
+                  "file": {
+                    "type": "string",
+                    "format": "binary"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Bounded schema-v1 preview; no rows are persisted"
+          },
+          "400": {
+            "description": "Missing or invalid CSV file"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Tenant or permission context unavailable"
+          }
+        }
+      }
+    },
+    "/expected-ledger/imports": {
+      "get": {
+        "tags": [
+          "Imports"
+        ],
+        "summary": "List expected-ledger imports for the authenticated tenant",
+        "operationId": "listExpectedLedgerImports",
+        "x-required-permission": "read:transactions",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "apiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantHeader"
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "queued",
+                "running",
+                "completed",
+                "failed"
+              ]
+            }
+          },
+          {
+            "$ref": "#/components/parameters/Page"
+          },
+          {
+            "$ref": "#/components/parameters/PerPage"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Paginated tenant-scoped import jobs"
+          },
+          "400": {
+            "description": "Invalid status or pagination"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Tenant or permission context unavailable"
+          },
+          "503": {
+            "description": "Import history temporarily unavailable"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "Imports"
+        ],
+        "summary": "Queue an idempotent expected-ledger CSV import",
+        "operationId": "createExpectedLedgerImport",
+        "x-required-permission": "write:transactions",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "apiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          },
+          {
+            "$ref": "#/components/parameters/TenantHeader"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "file"
+                ],
+                "properties": {
+                  "file": {
+                    "type": "string",
+                    "format": "binary"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Import queued"
+          },
+          "200": {
+            "description": "Idempotent replay of the matching prior import"
+          },
+          "400": {
+            "description": "Missing or invalid CSV file"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Tenant or user identity unavailable"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "503": {
+            "description": "Import storage or queue unavailable"
+          }
+        }
+      }
+    },
+    "/expected-ledger/imports/{import_id}": {
+      "get": {
+        "tags": [
+          "Imports"
+        ],
+        "summary": "Get expected-ledger import status",
+        "operationId": "getExpectedLedgerImport",
+        "x-required-permission": "read:transactions",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "apiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "import_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          {
+            "$ref": "#/components/parameters/TenantHeader"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Tenant-scoped import status and row error codes"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Tenant or permission context unavailable"
+          },
+          "404": {
+            "description": "Import not found for the authenticated tenant"
+          }
+        }
+      }
+    },
     "/reconciliation/results": {
       "get": {
         "tags": [

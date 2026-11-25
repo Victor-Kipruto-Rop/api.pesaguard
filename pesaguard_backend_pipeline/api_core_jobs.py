@@ -40,7 +40,9 @@ def process_reconciliation_request(tenant_id: str, transaction_id: str) -> dict[
         payload,
         consumer=None,
         producer=None,
-        connector_registry=ConnectorRegistry.from_env(),
+        connector_registry=ConnectorRegistry.from_env(
+            session_factory=reconciliation_job.AuditSession
+        ),
     )
     return {
         "status": "completed" if processed else "retryable_failure",

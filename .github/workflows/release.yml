@@ -311,6 +311,16 @@ jobs:
     runs-on: ubuntu-latest
     environment: production
     steps:
+      - uses: actions/checkout@v4
+      - name: Verify release evidence for the exact staged artifact
+        env:
+          PRODUCTION_RELEASE_EVIDENCE_JSON: ${{ vars.PRODUCTION_RELEASE_EVIDENCE_JSON }}
+          EXPECTED_REVISION: ${{ github.sha }}
+          EXPECTED_DIGEST: ${{ needs.publish.outputs.digest }}
+        run: >-
+          python scripts/verify_phase8_release.py
+          --expected-revision "$EXPECTED_REVISION"
+          --expected-digest "$EXPECTED_DIGEST"
       - name: Deploy the same scanned image digest to production
         env:
           DEPLOY_HOOK_URL: ${{ secrets.RENDER_PRODUCTION_DEPLOY_HOOK }}
@@ -321,7 +331,43 @@ jobs:
             --get --data-urlencode "imgURL=$IMAGE_REF" "$DEPLOY_HOOK_URL")"
           deploy_id="$(jq -r '.deploy.id // empty' <<< "$response")"
           test -n "$deploy_id" || { echo "Render did not return a production deployment ID"; exit 1; }
+          echo "deploy_id=$deploy_id" >> "$GITHUB_OUTPUT"
           echo "Started production deployment $deploy_id for the staging-verified image digest"
+        id: deploy
+      - name: Wait for the production deployment to become live
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          SERVICE_ID: ${{ vars.RENDER_PRODUCTION_API_SERVICE_ID }}
+          DEPLOY_ID: ${{ steps.deploy.outputs.deploy_id }}
+        run: |
+          set -euo pipefail
+          test -n "$RENDER_API_KEY" || { echo "RENDER_API_KEY is required"; exit 1; }
+          test -n "$SERVICE_ID" || { echo "RENDER_PRODUCTION_API_SERVICE_ID is required"; exit 1; }
+          test -n "$DEPLOY_ID" || { echo "Production deployment ID is missing"; exit 1; }
+          status="unknown"
+          for attempt in $(seq 1 90); do
+            response="$(curl --fail --silent --show-error --connect-timeout 10 --max-time 20 \
+              -H "Authorization: Bearer $RENDER_API_KEY" \
+              -H "Accept: application/json" \
+              "https://api.render.com/v1/services/$SERVICE_ID/deploys/$DEPLOY_ID")"
+            status="$(jq -r '.status // "unknown"' <<< "$response")"
+            case "$status" in
+              live)
+                echo "Production deployment is live"
+                exit 0
+                ;;
+              build_failed|update_failed|pre_deploy_failed|canceled|deactivated)
+                echo "::error title=Production deployment failed::Render reported status $status"
+                exit 1
+                ;;
+              *)
+                echo "Production deployment status: $status (attempt $attempt/90)"
+                sleep 10
+                ;;
+            esac
+          done
+          echo "::error title=Production deployment timeout::Render did not report a live deployment"
+          exit 1
       - name: Verify production health at this revision
         env:
           HEALTH_URL: ${{ secrets.PRODUCTION_HEALTH_URL }}

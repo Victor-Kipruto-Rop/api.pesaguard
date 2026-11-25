@@ -42,6 +42,7 @@ from batch_ingestion import MAX_IMPORT_BYTES, BatchImportError, BatchImportServi
 from data_catalog import CatalogError, load_catalog
 from environment import required_env, runtime_environment
 from event_store import EventStore
+from expected_ledger import ExpectedLedgerImportService, IdempotencyConflictError
 from export_routes import bp as export_bp
 from export_routes import sanitize_csv_cell
 from flask import Flask, Response, g, has_request_context, jsonify, request, send_file
@@ -55,16 +56,19 @@ from logging_utils import (
     get_observability_context,
     set_correlation_id,
 )
+from lifecycle import InvalidLifecycleTransition, transition_discrepancy
 from metrics import build_metrics_payload, record_security_event
 from models import (
     Base,
     DeadLetter,
     Discrepancy,
+    DiscrepancyEvent,
     DiscrepancyFilterPreset,
     ImportJob,
     LineageRecord,
     MerchantMetric,
     ReconciliationMatch,
+    ReconciliationGroundTruth,
     FraudRiskAssessment,
     MpesaIntegration,
     MpesaServiceConfiguration,
@@ -77,12 +81,15 @@ from models import (
     ReconciliationOutbox,
     TransactionOutbox,
     Organization,
+    OrganizationInvitation,
+    OrganizationMembership,
     PaymentProvider,
     Transaction,
     UserAccount,
 )
 from pesaguard_backend_pipeline.communications.mailer import send_mpesa_source_alert_email
 from observability import build_traceparent, new_span_id, new_trace_id
+from r2_storage import R2StorageError
 from otel_tracing import extract_trace_context
 from prometheus_auth import prometheus_token_matches
 from provider_management_service import ProviderManagementService
@@ -96,6 +103,8 @@ from public_contact import create_public_contact_blueprint
 from public_contact_admin import create_public_contact_admin_blueprint
 from public_contact_webhooks import create_public_contact_webhook_blueprint
 from public_sales_support import create_public_sales_support_blueprint
+from public_request_tracking import create_public_request_tracking_blueprint
+from request_management import create_request_management_blueprint
 from public_status import create_public_status_blueprint
 from public_status_operations import create_public_status_operations_blueprint
 from rate_limiter import ENABLE_REDIS_RATE_LIMITING, RateLimiter
@@ -166,7 +175,7 @@ runtime_config = RuntimeConfig.from_env()
 PUBLIC_API_URL = runtime_config.public_api_url
 DEFAULT_CORS_ALLOWED_ORIGINS = ",".join((
     PUBLIC_API_URL,
-    "https://pesaguard.co.ke",
+    "https://www.pesaguard.co.ke",
     "https://app.pesaguard.co.ke",
     "https://docs.pesaguard.co.ke",
     "https://status.pesaguard.co.ke",
@@ -176,6 +185,12 @@ LOCAL_STATUS_ORIGINS = {
     "http://localhost:4175",
     "http://127.0.0.1:4174",
     "http://127.0.0.1:4175",
+}
+LOCAL_PUBLIC_SITE_ORIGINS = {
+    "http://localhost:3002",
+    "http://127.0.0.1:3002",
+    "http://localhost:3100",
+    "http://127.0.0.1:3100",
 }
 STATUS_SITE_ORIGIN = "https://status.pesaguard.co.ke"
 DEFAULT_CORS_ALLOWED_HEADERS = (
@@ -200,13 +215,14 @@ def _cors_allowed_origins() -> set[str]:
     origins = {origin.strip() for origin in DEFAULT_CORS_ALLOWED_ORIGINS.split(",") if origin.strip()}
     if os.getenv("PESAGUARD_ENVIRONMENT", "").strip().lower() in {"development", "test"}:
         origins.update(LOCAL_STATUS_ORIGINS)
+        origins.update(LOCAL_PUBLIC_SITE_ORIGINS)
     return origins
 
 
 def _cors_origin_allowed(origin: str | None, path: str) -> bool:
     if origin in _cors_allowed_origins():
         return True
-    if origin in {"https://www.pesaguard.co.ke", "https://www.pesaguard.co.ke"} and path in {
+    if origin == "https://www.pesaguard.co.ke" and path in {
         "/contact",
         "/public/contact",
         "/sales/enquiries",
@@ -602,6 +618,7 @@ mpesa_configuration = MpesaConfigurationService(SessionLocal)
 mpesa_integrations = MpesaIntegrationService(SessionLocal, mpesa_configuration)
 transaction_event_store = EventStore(database_url=DATABASE_URL)
 batch_import_service = BatchImportService(IngestionService(transaction_event_store))
+expected_ledger_import_service = ExpectedLedgerImportService(batch_import_service.storage)
 mpesa_stk_service = MpesaStkService(
     SessionLocal,
     mpesa_configuration,
@@ -761,6 +778,7 @@ app.register_blueprint(
 )
 app.register_blueprint(create_public_contact_blueprint(SessionLocal))
 app.register_blueprint(create_public_sales_support_blueprint(SessionLocal))
+app.register_blueprint(create_public_request_tracking_blueprint(SessionLocal))
 app.register_blueprint(create_public_contact_webhook_blueprint(SessionLocal))
 app.register_blueprint(
     create_public_contact_admin_blueprint(
@@ -769,6 +787,11 @@ app.register_blueprint(
         current_user_fn=get_current_user,
     )
 )
+app.register_blueprint(create_request_management_blueprint(
+    SessionLocal,
+    require_auth_fn=require_auth,
+    current_user_fn=get_current_user,
+))
 app.register_blueprint(create_public_status_operations_blueprint(SessionLocal))
 
 
@@ -1236,6 +1259,34 @@ def _tenant_scoped_get(session, model, record_id: str, tenant_id: str | None):
     return session.query(model).filter(model.id == record_id, model.tenant_id == tenant_id).one_or_none()
 
 
+def _append_discrepancy_event(
+    session,
+    discrepancy: Discrepancy,
+    *,
+    actor: str,
+    from_state: str | None,
+    to_state: str,
+    reason: str,
+    details: dict[str, Any] | None = None,
+    event_key: str | None = None,
+) -> DiscrepancyEvent:
+    event = DiscrepancyEvent(
+        id=f"disc_evt_{uuid.uuid4().hex}",
+        tenant_id=discrepancy.tenant_id,
+        discrepancy_id=discrepancy.id,
+        event_key=event_key or f"operator:{uuid.uuid4().hex}",
+        from_state=from_state,
+        to_state=to_state,
+        actor=actor,
+        reason=reason,
+        correlation_id=get_correlation_id() or None,
+        details=details or {},
+        created_at=datetime.now(UTC),
+    )
+    session.add(event)
+    return event
+
+
 @app.route("/tenant/current", methods=["GET"])
 @require_auth("read:settings")
 def current_tenant_configuration():
@@ -1374,15 +1425,16 @@ def providers():
             "error": "tenant_context_required",
             "message": "Authenticated tenant context is required.",
         }), 403
-    if requested_tenant and requested_tenant != tenant_id:
-        return jsonify({
-            "error": "tenant_access_denied",
-            "message": "Workspace access was denied.",
-        }), 404
 
     payload, error = _json_object()
     if error:
         return error
+    requested_tenant = payload.pop("tenant_id", None)
+    if requested_tenant is not None and requested_tenant != tenant_id:
+        return jsonify({
+            "error": "tenant_access_denied",
+            "message": "Workspace access was denied.",
+        }), 404
     error, payload = _validate_provider_payload(payload)
     if error:
         return error
@@ -3963,6 +4015,153 @@ def get_import(import_id: str):
         session.close()
 
 
+@app.route("/api/v1/expected-ledger/preview", methods=["POST"])
+@require_auth(required_permission="write:transactions")
+def preview_expected_ledger_import():
+    """Validate a bounded expected-ledger CSV without persisting it."""
+    uploaded = request.files.get("file")
+    if uploaded is None or not uploaded.filename:
+        return jsonify({"error": "file_required", "message": "Multipart field 'file' is required."}), 400
+    try:
+        result = expected_ledger_import_service.preview(
+            filename=uploaded.filename,
+            content=uploaded.stream,
+        )
+        return jsonify(result), 200
+    except BatchImportError as exc:
+        return jsonify({"error": "invalid_expected_ledger", "message": str(exc)}), 400
+
+
+@app.route("/api/v1/expected-ledger/imports", methods=["GET"])
+@require_auth(required_permission="read:transactions")
+def list_expected_ledger_imports():
+    tenant_id = str(get_current_user().tenant_id or "").strip()
+    if not tenant_id:
+        return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+    status = request.args.get("status", "").strip().lower()
+    if status and status not in {"queued", "running", "completed", "failed"}:
+        return jsonify({"error": "invalid_status", "message": "status must be queued, running, completed, or failed."}), 400
+    page, error = _query_int("page", 1, 1, 1000000)
+    if error:
+        return error
+    per_page, error = _query_int("per_page", 20, 1, 100)
+    if error:
+        return error
+    session = _open_session(read_only=True)
+    try:
+        query = session.query(ImportJob).filter(
+            ImportJob.tenant_id == tenant_id,
+            ImportJob.source == "expected_ledger",
+        )
+        if status:
+            query = query.filter(ImportJob.status == status)
+        total = query.count()
+        rows = query.order_by(ImportJob.created_at.desc(), ImportJob.id.asc()).offset(
+            (page - 1) * per_page
+        ).limit(per_page).all()
+        return jsonify({
+            "items": [{
+                "import_id": job.id,
+                "filename": job.filename,
+                "status": job.status,
+                "records_received": job.records_received,
+                "records_accepted": job.records_valid,
+                "records_rejected": job.records_failed,
+                "errors": job.error_summary or [],
+                "created_at": job.created_at.isoformat() if job.created_at else None,
+                "started_at": job.started_at.isoformat() if job.started_at else None,
+                "completed_at": job.completed_at.isoformat() if job.completed_at else None,
+            } for job in rows],
+            "page": page,
+            "per_page": per_page,
+            "total": total,
+        }), 200
+    except SQLAlchemyError:
+        logger.exception("Expected-ledger import listing failed")
+        return jsonify({"error": "imports_unavailable", "message": "Import history is temporarily unavailable."}), 503
+    finally:
+        session.close()
+
+
+@app.route("/api/v1/expected-ledger/imports", methods=["POST"])
+@require_auth(required_permission="write:transactions")
+def create_expected_ledger_import():
+    """Queue an idempotent tenant-scoped expected-ledger CSV import."""
+    tenant_id = str(get_current_user().tenant_id or "").strip()
+    if not tenant_id:
+        return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+    uploaded = request.files.get("file")
+    if uploaded is None or not uploaded.filename:
+        return jsonify({"error": "file_required", "message": "Multipart field 'file' is required."}), 400
+    actor_id = str(getattr(get_current_user(), "user_id", "") or "")
+    if not actor_id:
+        return jsonify({"error": "user_identity_required", "message": "Authenticated user identity is required."}), 403
+    session = _open_session()
+    try:
+        job, replayed = expected_ledger_import_service.submit(
+            session,
+            tenant_id=tenant_id,
+            filename=uploaded.filename,
+            content=uploaded.stream,
+            idempotency_key=request.headers.get("Idempotency-Key", ""),
+            actor_id=actor_id,
+        )
+        return jsonify({
+            "import_id": job.id,
+            "status": job.status,
+            "records_received": job.records_received,
+            "records_accepted": job.records_valid,
+            "records_rejected": job.records_failed,
+            "idempotent_replay": replayed,
+        }), 200 if replayed else 202
+    except IdempotencyConflictError as exc:
+        session.rollback()
+        return jsonify({"error": "idempotency_conflict", "message": str(exc)}), 409
+    except BatchImportError as exc:
+        session.rollback()
+        return jsonify({"error": "invalid_expected_ledger", "message": str(exc)}), 400
+    except R2StorageError:
+        session.rollback()
+        logger.error("Expected-ledger import storage is unavailable")
+        return jsonify({"error": "import_storage_unavailable", "message": "Expected-ledger storage is temporarily unavailable."}), 503
+    except SQLAlchemyError:
+        session.rollback()
+        logger.exception("Expected-ledger import submission failed")
+        return jsonify({"error": "import_unavailable", "message": "Expected-ledger import could not be queued."}), 503
+    finally:
+        session.close()
+
+
+@app.route("/api/v1/expected-ledger/imports/<import_id>", methods=["GET"])
+@require_auth(required_permission="read:transactions")
+def get_expected_ledger_import(import_id: str):
+    tenant_id = str(get_current_user().tenant_id or "").strip()
+    if not tenant_id:
+        return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+    session = _open_session(read_only=True)
+    try:
+        job = session.query(ImportJob).filter(
+            ImportJob.id == import_id,
+            ImportJob.tenant_id == tenant_id,
+            ImportJob.source == "expected_ledger",
+        ).first()
+        if job is None:
+            return jsonify({"error": "not_found", "message": "Expected-ledger import not found."}), 404
+        return jsonify({
+            "import_id": job.id,
+            "status": job.status,
+            "records_received": job.records_received,
+            "records_accepted": job.records_valid,
+            "records_rejected": job.records_failed,
+            "errors": job.error_summary or [],
+            "created_at": job.created_at.isoformat() if job.created_at else None,
+            "started_at": job.started_at.isoformat() if job.started_at else None,
+            "completed_at": job.completed_at.isoformat() if job.completed_at else None,
+        }), 200
+    finally:
+        session.close()
+
+
 @app.route("/api/v1/metrics/merchants", methods=["GET"])
 @require_auth(required_permission="read:analytics")
 def merchant_metrics():
@@ -4384,9 +4583,14 @@ def assignment_queue():
 @require_auth("write:discrepancies")
 def resolve_discrepancy(discrepancy_id: str):
     tenant_id = _current_tenant_id()
+    if not tenant_id:
+        return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
     session = SessionLocal()
     try:
-        discrepancy = _tenant_scoped_get(session, Discrepancy, discrepancy_id, tenant_id)
+        discrepancy = session.query(Discrepancy).filter(
+            Discrepancy.id == discrepancy_id,
+            Discrepancy.tenant_id == tenant_id,
+        ).with_for_update().one_or_none()
         if not discrepancy:
             return jsonify({"error": "not_found", "message": "Discrepancy record not found."}), 404
 
@@ -4396,17 +4600,51 @@ def resolve_discrepancy(discrepancy_id: str):
         error = _validate_fields(payload, {"note": (str, False)})
         if error:
             return error
+        note = payload.get("note", "").strip()
+        if len(note) > 1000:
+            return jsonify({"error": "invalid_request", "message": "note must be 1000 characters or fewer."}), 400
+        if discrepancy.resolved:
+            return jsonify({"status": "resolved", "id": discrepancy.id, "idempotent_replay": True}), 200
+
         current_user = get_current_user()
-        actor = getattr(current_user, "user_id", None) or getattr(current_user, "username", None) or "system"
+        actor = str(getattr(current_user, "user_id", None) or getattr(current_user, "username", None) or "system")
+        previous_status = discrepancy.status
+        try:
+            if discrepancy.status == "needs_review":
+                discrepancy.status = transition_discrepancy(discrepancy.status, "reviewed")
+                _append_discrepancy_event(
+                    session,
+                    discrepancy,
+                    actor=actor,
+                    from_state=previous_status,
+                    to_state=discrepancy.status,
+                    reason="authorized_resolution_review",
+                    details={"action": "resolve"},
+                )
+                previous_status = discrepancy.status
+            discrepancy.status = transition_discrepancy(discrepancy.status, "resolved")
+        except InvalidLifecycleTransition:
+            session.rollback()
+            return jsonify({"error": "invalid_state_transition", "message": "Discrepancy cannot be resolved from its current state."}), 409
+
         discrepancy.resolved = True
         discrepancy.resolved_at = datetime.now(UTC)
-        discrepancy.resolution_note = payload.get("note", discrepancy.resolution_note)
+        discrepancy.resolution_note = note or discrepancy.resolution_note
+        _append_discrepancy_event(
+            session,
+            discrepancy,
+            actor=actor,
+            from_state=previous_status,
+            to_state="resolved",
+            reason="operator_resolution",
+            details={"note_present": bool(note)},
+        )
 
         persist_audit_event(session, ActionAuditRecord(
-            tenant_id=discrepancy.tenant_id or "default",
+            tenant_id=tenant_id,
             actor=actor,
             action="resolve_discrepancy",
-            details={"discrepancy_id": discrepancy.id, "note": payload.get("note", "")},
+            details={"discrepancy_id": discrepancy.id, "from_state": previous_status, "to_state": "resolved"},
         ))
         session.commit()
         logger.info("Discrepancy resolved successfully: id=%s", discrepancy_id)
@@ -4415,10 +4653,117 @@ def resolve_discrepancy(discrepancy_id: str):
         session.close()
 
 
+@app.route("/discrepancies/<discrepancy_id>/review", methods=["POST"])
+@require_auth("write:discrepancies")
+def review_discrepancy(discrepancy_id: str):
+    tenant_id = _current_tenant_id()
+    if not tenant_id:
+        return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+    session = SessionLocal()
+    try:
+        discrepancy = session.query(Discrepancy).filter(
+            Discrepancy.id == discrepancy_id,
+            Discrepancy.tenant_id == tenant_id,
+        ).with_for_update().one_or_none()
+        if discrepancy is None:
+            return jsonify({"error": "not_found", "message": "Discrepancy record not found."}), 404
+
+        payload, error = _json_object()
+        if error:
+            return error
+        error = _validate_fields(payload, {"reason": (str, True)})
+        if error:
+            return error
+        reason = payload["reason"].strip()
+        if not reason or len(reason) > 1000:
+            return jsonify({"error": "invalid_request", "message": "reason must be between 1 and 1000 characters."}), 400
+        if discrepancy.resolved:
+            return jsonify({"error": "invalid_state_transition", "message": "A resolved discrepancy cannot be reviewed."}), 409
+        if discrepancy.status == "reviewed":
+            return jsonify({"status": "reviewed", "id": discrepancy.id, "idempotent_replay": True}), 200
+
+        current_user = get_current_user()
+        actor = str(getattr(current_user, "user_id", None) or getattr(current_user, "username", None) or "system")
+        previous_status = discrepancy.status
+        try:
+            discrepancy.status = transition_discrepancy(discrepancy.status, "reviewed")
+        except InvalidLifecycleTransition:
+            session.rollback()
+            return jsonify({"error": "invalid_state_transition", "message": "Discrepancy cannot be reviewed from its current state."}), 409
+
+        _append_discrepancy_event(
+            session,
+            discrepancy,
+            actor=actor,
+            from_state=previous_status,
+            to_state="reviewed",
+            reason=reason,
+            details={"action": "review"},
+        )
+        persist_audit_event(session, ActionAuditRecord(
+            tenant_id=tenant_id,
+            actor=actor,
+            action="review_discrepancy",
+            details={"discrepancy_id": discrepancy.id, "from_state": previous_status, "to_state": "reviewed"},
+        ))
+        session.commit()
+        return jsonify({"status": "reviewed", "id": discrepancy.id}), 200
+    finally:
+        session.close()
+
+
+@app.route("/discrepancies/<discrepancy_id>/events", methods=["GET"])
+@require_auth("read:discrepancies")
+def discrepancy_event_history(discrepancy_id: str):
+    tenant_id = _current_tenant_id()
+    if not tenant_id:
+        return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+    page, error = _query_int("page", 1, 1, 1000000)
+    if error:
+        return error
+    per_page, error = _query_int("per_page", 50, 1, 100)
+    if error:
+        return error
+
+    session = _open_session()
+    try:
+        discrepancy = _tenant_scoped_get(session, Discrepancy, discrepancy_id, tenant_id)
+        if discrepancy is None:
+            return jsonify({"error": "not_found", "message": "Discrepancy record not found."}), 404
+        events = session.query(DiscrepancyEvent).filter(
+            DiscrepancyEvent.tenant_id == tenant_id,
+            DiscrepancyEvent.discrepancy_id == discrepancy.id,
+        )
+        total = events.count()
+        items = events.order_by(
+            DiscrepancyEvent.created_at.desc(),
+            DiscrepancyEvent.id.desc(),
+        ).offset((page - 1) * per_page).limit(per_page).all()
+        return jsonify({
+            "page": page,
+            "per_page": per_page,
+            "total": total,
+            "items": [{
+                "id": event.id,
+                "from_state": event.from_state,
+                "to_state": event.to_state,
+                "actor": event.actor,
+                "reason": event.reason,
+                "correlation_id": event.correlation_id,
+                "details": event.details or {},
+                "created_at": event.created_at.isoformat() if event.created_at else None,
+            } for event in items],
+        }), 200
+    finally:
+        session.close()
+
+
 @app.route("/discrepancies/bulk-resolve", methods=["POST"])
 @require_auth("bulk:operations")
 def bulk_resolve_discrepancies():
     tenant_id = _current_tenant_id()
+    if not tenant_id:
+        return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
     session = SessionLocal()
     try:
         payload, error = _json_object()
@@ -4429,26 +4774,63 @@ def bulk_resolve_discrepancies():
             return error
         ids = payload.get("ids", [])
         note = payload.get("note", "Bulk resolved")
+        if len(ids) > 100 or any(not isinstance(item, str) or not item for item in ids):
+            return jsonify({"error": "invalid_request", "message": "ids must contain at most 100 non-empty strings."}), 400
+        if len(note) > 1000:
+            return jsonify({"error": "invalid_request", "message": "note must be 1000 characters or fewer."}), 400
         current_user = get_current_user()
-        actor = getattr(current_user, "user_id", None) or getattr(current_user, "username", None) or "system"
+        actor = str(getattr(current_user, "user_id", None) or getattr(current_user, "username", None) or "system")
 
         updated = 0
         skipped_ids = []
         resolved_ids = []
-        for discrepancy_id in ids:
-            discrepancy = _tenant_scoped_get(session, Discrepancy, discrepancy_id, tenant_id)
+        for discrepancy_id in dict.fromkeys(ids):
+            discrepancy = session.query(Discrepancy).filter(
+                Discrepancy.id == discrepancy_id,
+                Discrepancy.tenant_id == tenant_id,
+            ).with_for_update().one_or_none()
             if not discrepancy:
+                skipped_ids.append(discrepancy_id)
+                continue
+            if discrepancy.resolved:
+                resolved_ids.append(discrepancy.id)
+                continue
+            previous_status = discrepancy.status
+            try:
+                if discrepancy.status == "needs_review":
+                    discrepancy.status = transition_discrepancy(discrepancy.status, "reviewed")
+                    _append_discrepancy_event(
+                        session,
+                        discrepancy,
+                        actor=actor,
+                        from_state=previous_status,
+                        to_state="reviewed",
+                        reason="authorized_bulk_resolution_review",
+                        details={"action": "bulk_resolve"},
+                    )
+                    previous_status = "reviewed"
+                discrepancy.status = transition_discrepancy(discrepancy.status, "resolved")
+            except InvalidLifecycleTransition:
                 skipped_ids.append(discrepancy_id)
                 continue
             discrepancy.resolved = True
             discrepancy.resolved_at = datetime.now(UTC)
-            discrepancy.resolution_note = note
+            discrepancy.resolution_note = note.strip() or discrepancy.resolution_note
             discrepancy.timeline = discrepancy.timeline or []
             discrepancy.timeline.append({
                 "ts": datetime.now(UTC).isoformat(),
                 "event": "bulk_resolved",
-                "message": note,
+                "message": "Discrepancy resolved by an authorized bulk operation.",
             })
+            _append_discrepancy_event(
+                session,
+                discrepancy,
+                actor=actor,
+                from_state=previous_status,
+                to_state="resolved",
+                reason="operator_bulk_resolution",
+                details={"note_present": bool(note.strip())},
+            )
             updated += 1
             resolved_ids.append(discrepancy.id)
 
@@ -4460,7 +4842,7 @@ def bulk_resolve_discrepancies():
                 tenant_id=tenant_id or "default",
                 actor=actor,
                 action="bulk_resolve_discrepancies",
-                details={"discrepancy_ids": resolved_ids, "note": note, "skipped_ids": skipped_ids},
+                details={"discrepancy_ids": resolved_ids, "note_present": bool(note.strip()), "skipped_ids": skipped_ids},
             ))
         session.commit()
         logger.info("Bulk resolved %s discrepancies successfully", updated)
@@ -4473,9 +4855,14 @@ def bulk_resolve_discrepancies():
 @require_auth("write:discrepancies")
 def save_notes(discrepancy_id: str):
     tenant_id = _current_tenant_id()
+    if not tenant_id:
+        return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
     session = SessionLocal()
     try:
-        discrepancy = _tenant_scoped_get(session, Discrepancy, discrepancy_id, tenant_id)
+        discrepancy = session.query(Discrepancy).filter(
+            Discrepancy.id == discrepancy_id,
+            Discrepancy.tenant_id == tenant_id,
+        ).with_for_update().one_or_none()
         if not discrepancy:
             return jsonify({"error": "not_found", "message": "Discrepancy record not found."}), 404
 
@@ -4486,7 +4873,32 @@ def save_notes(discrepancy_id: str):
         if error:
             return error
         note = payload.get("note", "").strip()
+        if len(note) > 2000:
+            return jsonify({"error": "invalid_request", "message": "note must be 2000 characters or fewer."}), 400
         if note:
+            idempotency_key = request.headers.get("Idempotency-Key", "").strip()
+            if len(idempotency_key) > 128 or any(ord(char) < 32 for char in idempotency_key):
+                return jsonify({"error": "invalid_request", "message": "Idempotency-Key must be 128 characters or fewer."}), 400
+            note_hash = hashlib.sha256(note.encode("utf-8")).hexdigest()
+            event_key = None
+            if idempotency_key:
+                event_key = "operator-note:" + hashlib.sha256(
+                    f"{tenant_id}\0{discrepancy.id}\0{idempotency_key}".encode("utf-8")
+                ).hexdigest()
+                existing_event = session.query(DiscrepancyEvent).filter_by(
+                    tenant_id=tenant_id,
+                    event_key=event_key,
+                ).one_or_none()
+                if existing_event is not None:
+                    if (existing_event.details or {}).get("request_hash") != note_hash:
+                        return jsonify({"error": "idempotency_key_reused", "message": "Idempotency-Key was already used with a different note."}), 409
+                    return jsonify({
+                        "status": "saved",
+                        "notes": discrepancy.notes or "",
+                        "idempotent_replay": True,
+                    }), 200
+            current_user = get_current_user()
+            actor = str(getattr(current_user, "user_id", None) or getattr(current_user, "username", None) or "system")
             discrepancy.notes = (discrepancy.notes + f"\n- {note}") if discrepancy.notes else f"- {note}"
             discrepancy.timeline = discrepancy.timeline or []
             discrepancy.timeline.append({
@@ -4494,6 +4906,22 @@ def save_notes(discrepancy_id: str):
                 "event": "note_added",
                 "message": note,
             })
+            _append_discrepancy_event(
+                session,
+                discrepancy,
+                actor=actor,
+                from_state=discrepancy.status,
+                to_state=discrepancy.status,
+                reason="operator_note_added",
+                details={"note": note, "request_hash": note_hash},
+                event_key=event_key,
+            )
+            persist_audit_event(session, ActionAuditRecord(
+                tenant_id=tenant_id,
+                actor=actor,
+                action="add_discrepancy_note",
+                details={"discrepancy_id": discrepancy.id, "note_length": len(note)},
+            ))
             session.commit()
 
         return jsonify({"status": "saved", "notes": discrepancy.notes or ""}), 200
@@ -4505,9 +4933,14 @@ def save_notes(discrepancy_id: str):
 @require_auth("write:discrepancies")
 def assign_discrepancy(discrepancy_id: str):
     tenant_id = _current_tenant_id()
+    if not tenant_id:
+        return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
     session = SessionLocal()
     try:
-        discrepancy = _tenant_scoped_get(session, Discrepancy, discrepancy_id, tenant_id)
+        discrepancy = session.query(Discrepancy).filter(
+            Discrepancy.id == discrepancy_id,
+            Discrepancy.tenant_id == tenant_id,
+        ).with_for_update().one_or_none()
         if not discrepancy:
             return jsonify({"error": "not_found", "message": "Discrepancy record not found."}), 404
 
@@ -4518,6 +4951,12 @@ def assign_discrepancy(discrepancy_id: str):
         if error:
             return error
         assignee = payload.get("assignee", "").strip()
+        if len(assignee) > 128:
+            return jsonify({"error": "invalid_request", "message": "assignee must be 128 characters or fewer."}), 400
+        if discrepancy.assignee == assignee:
+            return jsonify({"status": "assigned", "assignee": discrepancy.assignee, "idempotent_replay": True}), 200
+        current_user = get_current_user()
+        actor = str(getattr(current_user, "user_id", None) or getattr(current_user, "username", None) or "system")
         discrepancy.assignee = assignee
         discrepancy.timeline = discrepancy.timeline or []
         discrepancy.timeline.append({
@@ -4525,6 +4964,21 @@ def assign_discrepancy(discrepancy_id: str):
             "event": "assigned",
             "message": f"Assigned to {assignee}" if assignee else "Assignment cleared",
         })
+        _append_discrepancy_event(
+            session,
+            discrepancy,
+            actor=actor,
+            from_state=discrepancy.status,
+            to_state=discrepancy.status,
+            reason="assignment_updated",
+            details={"assignee": assignee or None},
+        )
+        persist_audit_event(session, ActionAuditRecord(
+            tenant_id=tenant_id,
+            actor=actor,
+            action="assign_discrepancy",
+            details={"discrepancy_id": discrepancy.id, "assignee_set": bool(assignee)},
+        ))
         session.commit()
         return jsonify({"status": "assigned", "assignee": discrepancy.assignee}), 200
     finally:
@@ -4783,8 +5237,14 @@ def auto_escalate_incidents():
         old_critical = query.all()
 
         escalated = 0
+        escalated_ids = []
         for incident in old_critical:
             if not incident.assignee:
+                previous_status = incident.status
+                try:
+                    incident.status = transition_discrepancy(incident.status, "escalated")
+                except InvalidLifecycleTransition:
+                    continue
                 incident.assignee = "On-Call Lead"
                 incident.timeline = incident.timeline or []
                 incident.timeline.append({
@@ -4792,7 +5252,25 @@ def auto_escalate_incidents():
                     "event": "auto_escalated",
                     "message": f"Auto-escalated after {escalation_minutes} minutes (critical SLA breach)",
                 })
+                _append_discrepancy_event(
+                    session,
+                    incident,
+                    actor="system:critical_sla_escalation",
+                    from_state=previous_status,
+                    to_state="escalated",
+                    reason="critical_sla_breach",
+                    details={"threshold_minutes": escalation_minutes, "assignee": incident.assignee},
+                )
                 escalated += 1
+                escalated_ids.append(incident.id)
+
+        if escalated_ids:
+            persist_audit_event(session, ActionAuditRecord(
+                tenant_id=tenant_id or "default",
+                actor="system:critical_sla_escalation",
+                action="auto_escalate_discrepancies",
+                details={"discrepancy_ids": escalated_ids, "threshold_minutes": escalation_minutes},
+            ))
 
         session.commit()
         return jsonify({"status": "escalated", "count": escalated, "threshold_minutes": escalation_minutes}), 200
@@ -5742,6 +6220,114 @@ def tenant_dashboard_overview():
         session.close()
 
 
+@app.route("/api/v1/dashboard/setup-status", methods=["GET"])
+@require_auth("read:settings")
+def tenant_dashboard_setup_status():
+    tenant_id = _current_tenant_id()
+    organization_id = _current_organization_id()
+    requested_tenant = request.headers.get("X-Tenant-ID", "").strip()
+    if not tenant_id:
+        return jsonify({
+            "error": "tenant_context_required",
+            "message": "Authenticated tenant context is required.",
+        }), 403
+    if requested_tenant and requested_tenant != tenant_id:
+        return jsonify({
+            "error": "tenant_access_denied",
+            "message": "Workspace access was denied.",
+        }), 404
+    if not organization_id:
+        return jsonify({
+            "error": "organization_context_required",
+            "message": "Authenticated organization context is required.",
+        }), 403
+
+    session = _open_session(read_only=True)
+    try:
+        organization = session.query(Organization).filter(
+            Organization.id == organization_id,
+            Organization.tenant_id == tenant_id,
+        ).one_or_none()
+        if organization is None:
+            return jsonify({
+                "error": "organization_not_found",
+                "message": "Workspace not found.",
+            }), 404
+
+        settings = organization.settings if isinstance(organization.settings, dict) else {}
+        profile_status = (
+            "complete"
+            if organization.name.strip() and organization.slug.strip() and organization.owner_user_id
+            else "needs_attention"
+        )
+        operational_fields = ("time_zone", "currency", "date_format")
+        operational_values = [settings.get(field) for field in operational_fields]
+        operational_status = (
+            "complete"
+            if all(isinstance(value, str) and value.strip() for value in operational_values)
+            else "not_started"
+        )
+
+        active_members = session.query(OrganizationMembership.id).filter(
+            OrganizationMembership.tenant_id == tenant_id,
+            OrganizationMembership.organization_id == organization_id,
+            OrganizationMembership.active.is_(True),
+        ).count()
+        pending_invitations = session.query(OrganizationInvitation.id).filter(
+            OrganizationInvitation.tenant_id == tenant_id,
+            OrganizationInvitation.organization_id == organization_id,
+            OrganizationInvitation.invitation_type == "team",
+            OrganizationInvitation.status == "pending",
+        ).count()
+        team_status = (
+            "complete" if active_members > 1
+            else "in_progress" if pending_invitations
+            else "not_started"
+        )
+
+        integrations = session.query(MpesaIntegration.status).filter(
+            MpesaIntegration.tenant_id == tenant_id,
+            MpesaIntegration.organization_id == organization_id,
+        ).all()
+        integration_states = {str(row.status or "").strip().lower() for row in integrations}
+        integration_status = (
+            "complete" if integration_states & {"active", "connected", "healthy"}
+            else "needs_attention" if integration_states & {"failed", "error", "disconnected"}
+            else "in_progress" if integration_states
+            else "not_started"
+        )
+
+        imports = session.query(ImportJob.status).filter(
+            ImportJob.tenant_id == tenant_id,
+        ).all()
+        import_states = {str(row.status or "").strip().lower() for row in imports}
+        import_status = (
+            "complete" if "completed" in import_states
+            else "needs_attention" if "failed" in import_states
+            else "in_progress" if import_states & {"queued", "running"}
+            else "not_started"
+        )
+        reconciliation_status = (
+            "complete"
+            if session.query(ReconciliationMatch.id).filter(
+                ReconciliationMatch.tenant_id == tenant_id,
+            ).first() is not None
+            else "not_started"
+        )
+        return jsonify({
+            "steps": [
+                {"id": "organization_profile", "status": profile_status},
+                {"id": "operational_settings", "status": operational_status},
+                {"id": "team_members", "status": team_status},
+                {"id": "integration", "status": integration_status},
+                {"id": "data_import", "status": import_status},
+                {"id": "first_reconciliation", "status": reconciliation_status},
+            ],
+        }), 200
+    finally:
+        session.close()
+
+
 @app.route("/analytics/reconciliation-report", methods=["GET"])
 @require_auth("read:discrepancies")
 def reconciliation_report():
@@ -5788,6 +6374,107 @@ def reconciliation_report():
             "critical_count": by_severity.get("critical", 0),
             "sla_compliant_percentage": round((resolved / max(total, 1)) * 100, 1),
         }), 200
+    finally:
+        session.close()
+
+
+@app.route("/api/v1/reconciliation/certification", methods=["GET"])
+@require_auth("read:discrepancies")
+def reconciliation_certification():
+    """Return fail-closed reconciliation holdout certification for the tenant."""
+    tenant_id = _current_tenant_id()
+    if not tenant_id:
+        return jsonify({
+            "error": "tenant_context_required",
+            "message": "Authenticated tenant context is required.",
+        }), 403
+
+    session = _open_session(read_only=True)
+    try:
+        ground_truth_rows = (
+            session.query(ReconciliationGroundTruth)
+            .filter(ReconciliationGroundTruth.tenant_id == tenant_id)
+            .all()
+        )
+        samples = []
+        for row in ground_truth_rows:
+            match = session.query(ReconciliationMatch).filter_by(
+                tenant_id=tenant_id,
+                transaction_id=row.transaction_id,
+            ).one_or_none()
+            samples.append({
+                "expected_match_id": (
+                    row.transaction_id
+                    if row.expected_status == "MATCHED"
+                    else None
+                ),
+                "predicted_match_id": (
+                    row.transaction_id
+                    if match is not None and match.status in {"MATCHED", "AUTO_MATCH", "AUTO_MATCHED"}
+                    else None
+                ),
+                "decision": (
+                    match.status
+                    if match is not None
+                    else "UNMATCHED"
+                ),
+            })
+
+        from reconciliation_evaluation import evaluate_reconciliation_predictions
+        from reconciliation_release_gate import (
+            ReleaseGatePolicy,
+            evaluate_reconciliation_release_gate,
+        )
+
+        if not samples:
+            metrics = {
+                "evaluated": False,
+                "sample_count": 0,
+                "precision": None,
+                "recall": None,
+                "false_positive_rate": None,
+                "review_rate": None,
+            }
+            dataset_version = ""
+            reviewed_by = ""
+        else:
+            metrics = evaluate_reconciliation_predictions(samples)
+            approved_references = {
+                str(row.approval_reference).strip()
+                for row in ground_truth_rows
+                if str(row.approval_reference or "").strip()
+            }
+            dataset_version = (
+                ",".join(sorted(approved_references))
+                if len(approved_references) == 1
+                else ""
+            )
+            reviewers = {
+                str(row.validated_by).strip()
+                for row in ground_truth_rows
+                if str(row.validated_by or "").strip()
+            }
+            reviewed_by = ",".join(sorted(reviewers)) if len(reviewers) == 1 else ""
+
+        gate = evaluate_reconciliation_release_gate(
+            metrics,
+            policy=ReleaseGatePolicy(),
+            dataset_version=dataset_version,
+            is_holdout=bool(samples),
+            reviewed_by=reviewed_by,
+        )
+        return jsonify({
+            "tenant_id": tenant_id,
+            "ground_truth_cases": len(samples),
+            "metrics": metrics,
+            "release_gate": gate,
+        }), 200
+    except SQLAlchemyError:
+        logger.exception("Reconciliation certification query failed")
+        return jsonify({
+            "error": "reconciliation_certification_unavailable",
+            "message": "Reconciliation certification is temporarily unavailable.",
+        }), 503
     finally:
         session.close()
 

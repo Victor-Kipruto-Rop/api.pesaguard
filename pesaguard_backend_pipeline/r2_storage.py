@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+from typing import BinaryIO
+
 from environment import validate_cloudflare_r2_environment
 
 
@@ -52,6 +54,30 @@ class R2ObjectStore:
         except Exception as exc:
             raise R2StorageError("Cloudflare R2 put failed") from exc
 
+    def put_stream(self, object_key: str, content: BinaryIO, content_type: str) -> None:
+        try:
+            from boto3.s3.transfer import TransferConfig
+        except ImportError as exc:
+            raise R2ConfigurationError("Cloudflare R2 transfer support is unavailable") from exc
+        try:
+            self._client().upload_fileobj(
+                content,
+                self.bucket,
+                object_key,
+                ExtraArgs={
+                    "ContentType": content_type,
+                    "CacheControl": "no-store",
+                },
+                Config=TransferConfig(
+                    multipart_threshold=8 * 1024 * 1024,
+                    multipart_chunksize=8 * 1024 * 1024,
+                    max_concurrency=2,
+                    use_threads=True,
+                ),
+            )
+        except Exception as exc:
+            raise R2StorageError("Cloudflare R2 stream upload failed") from exc
+
     def get(self, object_key: str) -> bytes:
         try:
             response = self._client().get_object(Bucket=self.bucket, Key=object_key)
@@ -66,6 +92,13 @@ class R2ObjectStore:
             raise
         except Exception as exc:
             raise R2StorageError("Cloudflare R2 get failed") from exc
+
+    def open_stream(self, object_key: str):
+        try:
+            response = self._client().get_object(Bucket=self.bucket, Key=object_key)
+            return response["Body"]
+        except Exception as exc:
+            raise R2StorageError("Cloudflare R2 stream read failed") from exc
 
     def delete(self, object_key: str) -> None:
         try:

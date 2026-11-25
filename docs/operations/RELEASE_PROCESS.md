@@ -79,14 +79,27 @@ At minimum, validate syntax and imports, focused unit behavior, cross-tenant iso
 2. Build and publish the backend image to GHCR with both the commit tag and immutable digest.
 3. Scan the published digest with Trivy.
 4. Pushes to `staging` and `main` deploy the immutable image digest to staging. The Render deploy hook receives the digest in the URL-encoded `imgURL` parameter. The workflow requires `status: "ok"` and the source commit in the health response's `release` field.
-5. Production promotion runs only from a manual `workflow_dispatch` on `main` with `promote_production=true`, after staging succeeds. Configure required reviewers on the GitHub `production` environment. Production receives the same scanned digest and must report healthy status and the expected commit revision.
+5. Production promotion runs only from a manual `workflow_dispatch` on `main` with `promote_production=true`, after staging succeeds. Before deployment, the workflow requires a production-environment variable named `PRODUCTION_RELEASE_EVIDENCE_JSON`. Its JSON object must identify the exact `release_revision`, `staging_revision`, and `image_digest` and include non-empty evidence references for every Phase 6/7 acceptance report, the product owner, engineering, security, finance/data, operations and legal/privacy approvals, residency decision, production secret-isolation review, monitoring approval, backup/restore and rollback evidence, incident response, and the production change window. The verifier checks presence and artifact identity only; it does not authenticate evidence references. Configure required reviewers on the GitHub `production` environment and have those reviewers verify the referenced records. Production receives the same scanned digest, waits for Render to report the deployment live, and must report healthy status and the expected commit revision.
 
-Configure these secrets in the GitHub environments:
+The evidence object must contain `release_revision`, `staging_revision`,
+`image_digest`, and non-empty references for
+`phase6_acceptance_evidence`, `staging_acceptance_evidence`,
+`pilot_acceptance_evidence`, `product_owner_approval`, `engineering_approval`,
+`security_approval`, `finance_data_approval`, `operations_approval`,
+`legal_privacy_approval`, `residency_decision`,
+`production_secret_isolation_review`, `monitoring_approval`,
+`backup_restore_evidence`, `rollback_evidence`,
+`incident_response_evidence`, and `production_change_window`.
+`release_revision` and `staging_revision` must both equal the current 40-character
+Git revision; `image_digest` must equal the published `sha256:` digest for that
+workflow run. Values are evidence references, not credentials.
+
+Configure these secrets and variables in the GitHub environments:
 
 - `staging`: `STAGING_DATABASE_URL`, `STAGING_JWT_SECRET_KEY`,
   `PROVIDER_ENCRYPTION_KEY`, `PESAGUARD_PAYLOAD_ENCRYPTION_KEY`,
   `RENDER_STAGING_DEPLOY_HOOK`, `STAGING_HEALTH_URL`
-- `production`: `RENDER_PRODUCTION_DEPLOY_HOOK`, `PRODUCTION_HEALTH_URL`
+- `production`: `PRODUCTION_RELEASE_EVIDENCE_JSON` (environment variable containing evidence references, not secrets), `RENDER_PRODUCTION_DEPLOY_HOOK`, `RENDER_API_KEY`, `PRODUCTION_HEALTH_URL`; set `RENDER_PRODUCTION_API_SERVICE_ID` as an environment variable
 
 The staging release job checks that these secrets exist, applies the reviewed
 Alembic migrations to `STAGING_DATABASE_URL`, and only then deploys the scanned
@@ -99,4 +112,4 @@ the staging database network. Configure required reviewers on the GitHub
 `staging` environment; reviewers should confirm the backup and target database
 before approving a release that may apply migrations.
 
-The deployment target must consume the digest sent as `imgURL`. A hook that ignores it is not an immutable promotion and must be corrected before production use. Configure required reviewers on the GitHub `production` environment; naming an environment alone does not enforce approval. A health failure blocks workflow completion but does not automatically roll back the platform deployment; follow [ROLLBACK.md](ROLLBACK.md). This workflow does not authorize deployment or enable live payments by itself.
+The deployment target must consume the digest sent as `imgURL`. A hook that ignores it is not an immutable promotion and must be corrected before production use. Configure required reviewers on the GitHub `production` environment; naming an environment alone does not enforce approval. Configure the production-environment variable with the evidence JSON only after the referenced acceptance records are complete and reviewed. A health failure blocks workflow completion but does not automatically roll back the platform deployment; follow [ROLLBACK.md](ROLLBACK.md). Production promotion does not apply production migrations; any required migration needs its own approved, backed-up, reversible change procedure. This workflow does not authorize deployment or enable live payments by itself. Missing staging, pilot, approval, residency, restore, rollback, incident-response or monitoring evidence must keep the production evidence gate blocked.

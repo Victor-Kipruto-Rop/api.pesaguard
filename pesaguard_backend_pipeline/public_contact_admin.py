@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import html
+import os
 import uuid
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
+from urllib.parse import quote, urlsplit
 
 from action_audit import ActionAuditRecord, persist_audit_event
 from communications.application.email_service import EmailService
@@ -13,13 +15,16 @@ from communications.core.enums import CommunicationChannel, CommunicationPriorit
 from communications.core.interfaces import NotificationRequest
 from communications.models import CommunicationNotification, CommunicationOutboxEntry
 from communications.outbox import replay_dead_letter
-from flask import Blueprint, current_app, jsonify, request
+from flask import Blueprint, current_app, jsonify, request, send_file
 from models import (
     PublicContactActivity,
     PublicContactEmailEvent,
     PublicContactEnquiry,
     PublicContactInternalNote,
     PublicContactMessage,
+    PublicContactStatusHistory,
+    RequestAttachment,
+    RequestDocumentRequirement,
     UserAccount,
 )
 from public_contact import (
@@ -28,20 +33,20 @@ from public_contact import (
     configured_contact_recipient,
     contact_reply_address,
 )
+from public_contact_lifecycle import (
+    REQUEST_STATUSES,
+    PUBLIC_STATUS_NAMES,
+    StatusTransitionError,
+    record_status_transition,
+)
 from sqlalchemy import func, or_
 from sqlalchemy.exc import SQLAlchemyError
 from support_sla import support_sla_deadline
+from r2_storage import R2ConfigurationError, R2ObjectStore, R2StorageError
+from werkzeug.utils import secure_filename
 
 CONTACT_TENANT_ID = "pesaguard-public-contact"
-ENQUIRY_STATUSES = frozenset({
-    "new",
-    "open",
-    "assigned",
-    "in_progress",
-    "waiting_for_customer",
-    "resolved",
-    "closed",
-})
+ENQUIRY_STATUSES = REQUEST_STATUSES
 ENQUIRY_PRIORITIES = frozenset({"low", "normal", "high", "urgent", "critical"})
 ENQUIRY_TYPES = frozenset({"contact", "sales", "support"})
 SALES_STAGES = frozenset({
@@ -88,6 +93,47 @@ def _message_payload(message: PublicContactMessage) -> dict[str, Any]:
         "email_message_id": message.email_message_id,
         "created_at": _iso(message.created_at),
     }
+
+
+def _document_requirement_payload(requirement: RequestDocumentRequirement) -> dict[str, Any]:
+    return {
+        "id": requirement.id,
+        "title": requirement.title,
+        "description": requirement.description,
+        "required": requirement.required,
+        "status": requirement.status,
+        "due_at": _iso(requirement.due_at),
+        "created_at": _iso(requirement.created_at),
+        "updated_at": _iso(requirement.updated_at),
+    }
+
+
+def _admin_attachment_payload(attachment: RequestAttachment) -> dict[str, Any]:
+    return {
+        "id": attachment.id,
+        "requirement_id": attachment.requirement_id,
+        "file_name": attachment.file_name,
+        "content_type": attachment.content_type,
+        "size_bytes": attachment.size_bytes,
+        "review_status": attachment.review_status,
+        "review_message": attachment.review_message,
+        "created_at": _iso(attachment.created_at),
+        "reviewed_at": _iso(attachment.reviewed_at),
+    }
+
+
+def _customer_tracking_link(reference: str, page: str) -> str | None:
+    base_url = (
+        os.getenv("PESAGUARD_PUBLIC_SITE_URL", "").strip()
+        or os.getenv("NEXT_PUBLIC_SITE_URL", "").strip()
+    ).rstrip("/")
+    parsed = urlsplit(base_url)
+    if parsed.scheme != "https" or not parsed.netloc:
+        return None
+    return (
+        f"{base_url}/track-request/{quote(reference, safe='')}"
+        f"/{quote(page, safe='')}"
+    )
 
 
 def _enquiry_payload(enquiry: PublicContactEnquiry) -> dict[str, Any]:
@@ -437,6 +483,15 @@ def create_public_contact_admin_blueprint(
                 .order_by(PublicContactActivity.created_at.asc())
                 .all()
             )
+            status_history = (
+                session.query(PublicContactStatusHistory)
+                .filter_by(enquiry_id=enquiry.id)
+                .order_by(
+                    PublicContactStatusHistory.created_at.asc(),
+                    PublicContactStatusHistory.id.asc(),
+                )
+                .all()
+            )
             email_events = (
                 session.query(PublicContactEmailEvent)
                 .filter_by(enquiry_id=enquiry.id)
@@ -489,6 +544,20 @@ def create_public_contact_admin_blueprint(
             return jsonify({
                 "enquiry": _enquiry_payload(enquiry),
                 "messages": [_message_payload(message) for message in messages],
+                "status_history": [
+                    {
+                        "from_status": PUBLIC_STATUS_NAMES.get(item.from_status)
+                        if item.from_status
+                        else None,
+                        "to_status": PUBLIC_STATUS_NAMES.get(
+                            item.to_status,
+                            item.to_status,
+                        ),
+                        "actor_type": item.actor_type,
+                        "created_at": _iso(item.created_at),
+                    }
+                    for item in status_history
+                ],
                 "notifications": [
                     {
                         "id": notification.id,
@@ -584,7 +653,12 @@ def create_public_contact_admin_blueprint(
             return _error("invalid_read_state", "Read state must be true or false.", 400)
         session = session_factory()
         try:
-            enquiry = session.query(PublicContactEnquiry).filter_by(id=enquiry_id).one_or_none()
+            enquiry = (
+                session.query(PublicContactEnquiry)
+                .filter_by(id=enquiry_id)
+                .with_for_update()
+                .one_or_none()
+            )
             if enquiry is None:
                 return _error("not_found", "Enquiry not found.", 404)
             if (
@@ -632,18 +706,29 @@ def create_public_contact_admin_blueprint(
                 field: getattr(enquiry, field)
                 for field in changed_fields
             }
+            if (
+                "status" in changed_fields
+                and previous_values["status"] != changed_fields["status"]
+            ):
+                try:
+                    record_status_transition(
+                        session,
+                        enquiry,
+                        changed_fields["status"],
+                        actor_type="administrator",
+                        actor_id=str(authorized_user().user_id),
+                    )
+                except StatusTransitionError:
+                    return _error(
+                        "invalid_transition",
+                        "The request cannot move to that status.",
+                        409,
+                    )
             for field in changed_fields:
-                if field in payload:
+                if field in payload and field != "status":
                     setattr(enquiry, field, payload[field])
             if updated_sla_due_at is not None:
                 enquiry.sla_due_at = updated_sla_due_at
-            if "status" in payload:
-                enquiry.resolved_at = (
-                    datetime.now(UTC) if payload["status"] == "resolved" else None
-                )
-                enquiry.closed_at = (
-                    datetime.now(UTC) if payload["status"] == "closed" else None
-                )
             if (
                 "sales_stage" in changed_fields
                 and previous_values["sales_stage"] != payload["sales_stage"]
@@ -883,7 +968,12 @@ def create_public_contact_admin_blueprint(
 
         session = session_factory()
         try:
-            enquiry = session.query(PublicContactEnquiry).filter_by(id=enquiry_id).one_or_none()
+            enquiry = (
+                session.query(PublicContactEnquiry)
+                .filter_by(id=enquiry_id)
+                .with_for_update()
+                .one_or_none()
+            )
             if enquiry is None:
                 return _error("not_found", "Enquiry not found.", 404)
             if enquiry.enquiry_type != "sales":
@@ -941,15 +1031,34 @@ def create_public_contact_admin_blueprint(
 
         session = session_factory()
         try:
-            enquiry = session.query(PublicContactEnquiry).filter_by(id=enquiry_id).one_or_none()
+            enquiry = (
+                session.query(PublicContactEnquiry)
+                .filter_by(id=enquiry_id)
+                .with_for_update()
+                .one_or_none()
+            )
             if enquiry is None:
                 return _error("not_found", "Enquiry not found.", 404)
             if enquiry.enquiry_type != "support":
                 return _error("invalid_enquiry_type", "Only Support tickets can be escalated.", 400)
-            if enquiry.status in {"resolved", "closed"}:
+            if enquiry.status in {"resolved", "closed", "rejected", "cancelled"}:
                 return _error("closed_support_ticket", "A resolved ticket cannot be escalated.", 409)
 
             administrator = authorized_user()
+            try:
+                record_status_transition(
+                    session,
+                    enquiry,
+                    "escalated",
+                    actor_type="administrator",
+                    actor_id=str(administrator.user_id),
+                )
+            except StatusTransitionError:
+                return _error(
+                    "invalid_transition",
+                    "The ticket cannot be escalated from its current status.",
+                    409,
+                )
             enquiry.escalation_level += 1
             if enquiry.priority == "low":
                 enquiry.priority = "normal"
@@ -1045,7 +1154,12 @@ def create_public_contact_admin_blueprint(
 
         session = session_factory()
         try:
-            enquiry = session.query(PublicContactEnquiry).filter_by(id=enquiry_id).one_or_none()
+            enquiry = (
+                session.query(PublicContactEnquiry)
+                .filter_by(id=enquiry_id)
+                .with_for_update()
+                .one_or_none()
+            )
             if enquiry is None:
                 return _error("not_found", "Enquiry not found.", 404)
             if enquiry.enquiry_type != "support":
@@ -1054,10 +1168,20 @@ def create_public_contact_admin_blueprint(
                 return jsonify(_enquiry_payload(enquiry))
 
             administrator = authorized_user()
-            now = datetime.now(UTC)
-            enquiry.status = "resolved"
-            enquiry.resolved_at = now
-            enquiry.closed_at = None
+            try:
+                record_status_transition(
+                    session,
+                    enquiry,
+                    "resolved",
+                    actor_type="administrator",
+                    actor_id=str(administrator.user_id),
+                )
+            except StatusTransitionError:
+                return _error(
+                    "invalid_transition",
+                    "The ticket cannot be resolved from its current status.",
+                    409,
+                )
             session.add(PublicContactActivity(
                 id=str(uuid.uuid4()),
                 enquiry_id=enquiry.id,
@@ -1096,7 +1220,12 @@ def create_public_contact_admin_blueprint(
             return _error("invalid_assignee", "Provide a valid assignee ID.", 400)
         session = session_factory()
         try:
-            enquiry = session.query(PublicContactEnquiry).filter_by(id=enquiry_id).one_or_none()
+            enquiry = (
+                session.query(PublicContactEnquiry)
+                .filter_by(id=enquiry_id)
+                .with_for_update()
+                .one_or_none()
+            )
             if enquiry is None:
                 return _error("not_found", "Enquiry not found.", 404)
             normalized_assignee = assignee.strip() if isinstance(assignee, str) else None
@@ -1111,12 +1240,30 @@ def create_public_contact_admin_blueprint(
                     or "manage:all_tenants" not in set(account.permissions or [])
                 ):
                     return _error("invalid_assignee", "Choose an active platform administrator.", 400)
+            target_status = (
+                "assigned"
+                if normalized_assignee is not None
+                else "open"
+                if enquiry.status == "assigned"
+                else None
+            )
+            if target_status is not None:
+                administrator = authorized_user()
+                try:
+                    record_status_transition(
+                        session,
+                        enquiry,
+                        target_status,
+                        actor_type="administrator",
+                        actor_id=str(administrator.user_id),
+                    )
+                except StatusTransitionError:
+                    return _error(
+                        "invalid_transition",
+                        "The request cannot change assignment from its current status.",
+                        409,
+                    )
             enquiry.assigned_to = normalized_assignee
-            if enquiry.enquiry_type == "support":
-                if normalized_assignee is not None:
-                    enquiry.status = "assigned"
-                elif enquiry.status == "assigned":
-                    enquiry.status = "open"
             record_admin_action(
                 session,
                 authorized_user(),
@@ -1197,7 +1344,12 @@ def create_public_contact_admin_blueprint(
         message_text = message_text.strip()
         session = session_factory()
         try:
-            enquiry = session.query(PublicContactEnquiry).filter_by(id=enquiry_id).one_or_none()
+            enquiry = (
+                session.query(PublicContactEnquiry)
+                .filter_by(id=enquiry_id)
+                .with_for_update()
+                .one_or_none()
+            )
             if enquiry is None:
                 return _error("not_found", "Enquiry not found.", 404)
             message_idempotency_key = f"admin-reply:{request_key}"
@@ -1209,6 +1361,27 @@ def create_public_contact_admin_blueprint(
                 if existing.message != message_text:
                     return _error("idempotency_key_conflict", "Refresh and try again.", 409)
                 return jsonify(_message_payload(existing)), 200
+            if enquiry.status in {"rejected", "cancelled"}:
+                return _error(
+                    "request_not_replyable",
+                    "This request is not open for staff replies.",
+                    409,
+                )
+            if enquiry.status in {"resolved", "closed"}:
+                record_status_transition(
+                    session,
+                    enquiry,
+                    "reopened",
+                    actor_type="administrator",
+                    actor_id=str(user.user_id),
+                )
+            record_status_transition(
+                session,
+                enquiry,
+                "in_progress",
+                actor_type="administrator",
+                actor_id=str(user.user_id),
+            )
 
             message = PublicContactMessage(
                 id=str(uuid.uuid4()),
@@ -1243,7 +1416,6 @@ def create_public_contact_admin_blueprint(
                 },
             )
             EmailService(session).enqueue(notification_request)
-            enquiry.status = "in_progress"
             record_admin_action(
                 session,
                 user,
@@ -1253,10 +1425,356 @@ def create_public_contact_admin_blueprint(
             )
             session.commit()
             return jsonify(_message_payload(message)), 201
+        except StatusTransitionError:
+            session.rollback()
+            return _error(
+                "invalid_transition",
+                "The request cannot be replied to from its current status.",
+                409,
+            )
         except SQLAlchemyError as error:
             session.rollback()
             current_app.logger.error("Contact reply could not be queued (%s).", type(error).__name__)
             return _error("service_unavailable", "The reply could not be saved.", 503)
+        finally:
+            session.close()
+
+    @blueprint.get("/enquiries/<enquiry_id>/documents")
+    @require_auth_fn("manage:all_tenants")
+    def list_request_documents(enquiry_id: str):
+        if denied := authorized_response():
+            return denied
+        session = session_factory()
+        try:
+            if session.query(PublicContactEnquiry.id).filter_by(id=enquiry_id).one_or_none() is None:
+                return _error("not_found", "Enquiry not found.", 404)
+            requirements = (
+                session.query(RequestDocumentRequirement)
+                .filter_by(request_id=enquiry_id)
+                .order_by(RequestDocumentRequirement.created_at.desc())
+                .limit(100)
+                .all()
+            )
+            attachments = (
+                session.query(RequestAttachment)
+                .filter_by(request_id=enquiry_id, visibility="customer", storage_status="stored")
+                .order_by(RequestAttachment.created_at.desc())
+                .limit(100)
+                .all()
+            )
+            return jsonify({
+                "requirements": [_document_requirement_payload(item) for item in requirements],
+                "items": [_admin_attachment_payload(item) for item in attachments],
+            })
+        except SQLAlchemyError as error:
+            current_app.logger.error("Request documents could not be loaded (%s).", type(error).__name__)
+            return _error("service_unavailable", "Request documents are temporarily unavailable.", 503)
+        finally:
+            session.close()
+
+    @blueprint.get("/enquiries/<enquiry_id>/documents/<attachment_id>/download")
+    @require_auth_fn("manage:all_tenants")
+    def download_request_document(enquiry_id: str, attachment_id: str):
+        if denied := authorized_response():
+            return denied
+        session = session_factory()
+        try:
+            attachment = session.query(RequestAttachment).filter_by(
+                id=attachment_id,
+                request_id=enquiry_id,
+                visibility="customer",
+                storage_status="stored",
+            ).one_or_none()
+            if attachment is None:
+                return _error("not_found", "Document not found.", 404)
+            stream = R2ObjectStore().open_stream(attachment.object_key)
+            response = send_file(
+                stream,
+                mimetype=attachment.content_type,
+                as_attachment=True,
+                download_name=secure_filename(attachment.file_name) or "request-document",
+                max_age=0,
+            )
+            response.headers["Cache-Control"] = "private, no-store"
+            response.headers["X-Content-Type-Options"] = "nosniff"
+            return response
+        except (R2ConfigurationError, R2StorageError) as error:
+            current_app.logger.error(
+                "Request document download failed (error_type=%s).",
+                type(error).__name__,
+            )
+            return _error("document_unavailable", "The document is temporarily unavailable.", 503)
+        finally:
+            session.close()
+
+    @blueprint.post("/enquiries/<enquiry_id>/document-requirements")
+    @require_auth_fn("manage:all_tenants")
+    def create_document_requirement(enquiry_id: str):
+        user = authorized_user()
+        if user is None:
+            return _error("forbidden", "Access is not permitted.", 403)
+        payload = request.get_json(silent=True)
+        if (
+            not isinstance(payload, dict)
+            or set(payload) - {"title", "description", "required", "due_at"}
+            or not isinstance(payload.get("title"), str)
+            or not payload["title"].strip()
+            or len(payload["title"].strip()) > 200
+            or not isinstance(payload.get("description"), str)
+            or not payload["description"].strip()
+            or len(payload["description"].strip()) > 1000
+            or ("required" in payload and type(payload["required"]) is not bool)
+        ):
+            return _error("invalid_requirement", "Provide a title, description, and valid required flag.", 400)
+        due_at = None
+        if payload.get("due_at") is not None:
+            due_at = _parse_scheduled_at(payload["due_at"])
+            if due_at is None or due_at <= datetime.now(UTC):
+                return _error("invalid_due_date", "Choose a future due date with a timezone.", 400)
+        try:
+            idempotency_key = str(uuid.UUID(request.headers.get("Idempotency-Key", "")))
+        except (ValueError, AttributeError):
+            return _error("invalid_idempotency_key", "Refresh and try again.", 400)
+
+        title = payload["title"].strip()
+        description = payload["description"].strip()
+        required = payload.get("required", True)
+        session = session_factory()
+        try:
+            enquiry = (
+                session.query(PublicContactEnquiry)
+                .filter_by(id=enquiry_id)
+                .with_for_update()
+                .one_or_none()
+            )
+            if enquiry is None:
+                return _error("not_found", "Enquiry not found.", 404)
+            existing = session.query(RequestDocumentRequirement).filter_by(
+                request_id=enquiry.id,
+                idempotency_key=idempotency_key,
+            ).one_or_none()
+            if existing is not None:
+                if (
+                    existing.title != title
+                    or existing.description != description
+                    or existing.required != required
+                    or existing.due_at != due_at
+                ):
+                    return _error("idempotency_key_conflict", "Refresh and try again.", 409)
+                return jsonify(_document_requirement_payload(existing)), 200
+            if enquiry.status in {"resolved", "closed", "rejected", "cancelled"}:
+                return _error("request_not_open", "This request is not open for document requests.", 409)
+
+            now = datetime.now(UTC)
+            requirement = RequestDocumentRequirement(
+                id=str(uuid.uuid4()),
+                request_id=enquiry.id,
+                idempotency_key=idempotency_key,
+                tenant_id=enquiry.tenant_id or CONTACT_TENANT_ID,
+                title=title,
+                description=description,
+                required=required,
+                status="requested",
+                requested_by=str(user.user_id),
+                due_at=due_at,
+                created_at=now,
+                updated_at=now,
+            )
+            message_text = f"Document requested: {title}. {description}"
+            if due_at is not None:
+                message_text += f" Please provide it by {due_at.strftime('%Y-%m-%d %H:%M UTC')}."
+            message = PublicContactMessage(
+                id=str(uuid.uuid4()),
+                enquiry_id=enquiry.id,
+                idempotency_key=f"document-requirement:{idempotency_key}",
+                sender_type="administrator",
+                sender_id=str(user.user_id),
+                message=message_text,
+                direction="outbound",
+                message_type="information_request",
+                email_delivery_status="queued",
+            )
+            session.add(requirement)
+            session.add(message)
+            link = _customer_tracking_link(enquiry.reference_number, "documents")
+            link_html = (
+                f'<p><a href="{html.escape(link, quote=True)}">Review document requests</a></p>'
+                if link
+                else "<p>Open PesaGuard request tracking and enter the reference shown below.</p>"
+            )
+            EmailService(session).enqueue(NotificationRequest(
+                tenant_id=CONTACT_TENANT_ID,
+                recipient=enquiry.work_email,
+                message=message_text,
+                channel=CommunicationChannel.EMAIL,
+                priority=CommunicationPriority.HIGH,
+                idempotency_key=f"customer-document-requirement:{enquiry.id}:{idempotency_key}",
+                variables={
+                    "subject": f"Documents requested for PesaGuard request {enquiry.reference_number}",
+                    "html": (
+                        f"<p>Hello {html.escape(enquiry.full_name)},</p>"
+                        f"<p>{html.escape(message_text)}</p>"
+                        f"<p>Request reference: {html.escape(enquiry.reference_number)}</p>"
+                        f"{link_html}"
+                    ),
+                    "purpose": "public_request_document_requested",
+                    "contact_enquiry_id": enquiry.id,
+                    "contact_message_id": message.id,
+                },
+            ))
+            record_admin_action(
+                session,
+                user,
+                "contact.document_requirement_created",
+                enquiry.id,
+                {"requirement_id": requirement.id},
+            )
+            session.commit()
+            return jsonify(_document_requirement_payload(requirement)), 201
+        except SQLAlchemyError as error:
+            session.rollback()
+            current_app.logger.error("Document request could not be saved (%s).", type(error).__name__)
+            return _error("service_unavailable", "The document request could not be saved.", 503)
+        finally:
+            session.close()
+
+    @blueprint.post("/enquiries/<enquiry_id>/documents/<attachment_id>/review")
+    @require_auth_fn("manage:all_tenants")
+    def review_request_document(enquiry_id: str, attachment_id: str):
+        user = authorized_user()
+        if user is None:
+            return _error("forbidden", "Access is not permitted.", 403)
+        payload = request.get_json(silent=True)
+        review_status = payload.get("status") if isinstance(payload, dict) else None
+        review_message = payload.get("message", "") if isinstance(payload, dict) else None
+        if (
+            not isinstance(payload, dict)
+            or set(payload) - {"status", "message"}
+            or review_status not in {"accepted", "rejected", "replacement_required"}
+            or not isinstance(review_message, str)
+            or len(review_message.strip()) > 1000
+            or (review_status in {"rejected", "replacement_required"} and not review_message.strip())
+        ):
+            return _error("invalid_review", "Provide a valid document decision and explanation.", 400)
+        try:
+            idempotency_key = str(uuid.UUID(request.headers.get("Idempotency-Key", "")))
+        except (ValueError, AttributeError):
+            return _error("invalid_idempotency_key", "Refresh and try again.", 400)
+        review_message = review_message.strip()
+        message_text = (
+            "Your document was accepted."
+            if review_status == "accepted"
+            else (
+                "A replacement document is required. "
+                if review_status == "replacement_required"
+                else "Your document was not accepted. "
+            ) + review_message
+        )
+        session = session_factory()
+        try:
+            enquiry = (
+                session.query(PublicContactEnquiry)
+                .filter_by(id=enquiry_id)
+                .with_for_update()
+                .one_or_none()
+            )
+            if enquiry is None:
+                return _error("not_found", "Enquiry not found.", 404)
+            key = f"document-review:{attachment_id}:{idempotency_key}"
+            existing_message = session.query(PublicContactMessage).filter_by(
+                enquiry_id=enquiry.id,
+                idempotency_key=key,
+            ).one_or_none()
+            attachment = session.query(RequestAttachment).filter_by(
+                id=attachment_id,
+                request_id=enquiry.id,
+                visibility="customer",
+                storage_status="stored",
+            ).with_for_update().one_or_none()
+            if attachment is None:
+                return _error("not_found", "Document not found.", 404)
+            if existing_message is not None:
+                if existing_message.message != message_text:
+                    return _error("idempotency_key_conflict", "Refresh and try again.", 409)
+                return jsonify({
+                    "attachment": _admin_attachment_payload(attachment),
+                    "message": _message_payload(existing_message),
+                }), 200
+            if attachment.review_status != "pending_review":
+                return _error("document_already_reviewed", "This document has already been reviewed.", 409)
+            if enquiry.status in {"rejected", "cancelled"}:
+                return _error("request_not_open", "This request is not open for document review.", 409)
+
+            now = datetime.now(UTC)
+            attachment.review_status = review_status
+            attachment.review_message = review_message or None
+            attachment.reviewed_at = now
+            requirement = None
+            if attachment.requirement_id:
+                requirement = session.query(RequestDocumentRequirement).filter_by(
+                    id=attachment.requirement_id,
+                    request_id=enquiry.id,
+                ).with_for_update().one_or_none()
+                if requirement is not None:
+                    requirement.status = (
+                        "fulfilled" if requirement.required and review_status == "accepted"
+                        else review_status
+                    )
+                    requirement.updated_at = now
+            message = PublicContactMessage(
+                id=str(uuid.uuid4()),
+                enquiry_id=enquiry.id,
+                idempotency_key=key,
+                sender_type="administrator",
+                sender_id=str(user.user_id),
+                message=message_text,
+                direction="outbound",
+                message_type="document_event",
+                email_delivery_status="queued",
+            )
+            session.add(message)
+            link = _customer_tracking_link(enquiry.reference_number, "documents")
+            link_html = (
+                f'<p><a href="{html.escape(link, quote=True)}">View your documents</a></p>'
+                if link
+                else "<p>Open PesaGuard request tracking and enter the reference shown below.</p>"
+            )
+            EmailService(session).enqueue(NotificationRequest(
+                tenant_id=CONTACT_TENANT_ID,
+                recipient=enquiry.work_email,
+                message=message_text,
+                channel=CommunicationChannel.EMAIL,
+                priority=CommunicationPriority.HIGH,
+                idempotency_key=f"customer-document-review:{enquiry.id}:{attachment.id}:{idempotency_key}",
+                variables={
+                    "subject": f"Document update for PesaGuard request {enquiry.reference_number}",
+                    "html": (
+                        f"<p>Hello {html.escape(enquiry.full_name)},</p>"
+                        f"<p>{html.escape(message_text)}</p>"
+                        f"<p>Request reference: {html.escape(enquiry.reference_number)}</p>"
+                        f"{link_html}"
+                    ),
+                    "purpose": "public_request_document_review",
+                    "contact_enquiry_id": enquiry.id,
+                    "contact_message_id": message.id,
+                },
+            ))
+            record_admin_action(
+                session,
+                user,
+                "contact.document_reviewed",
+                enquiry.id,
+                {"attachment_id": attachment.id, "status": review_status},
+            )
+            session.commit()
+            return jsonify({
+                "attachment": _admin_attachment_payload(attachment),
+                "message": _message_payload(message),
+            }), 201
+        except SQLAlchemyError as error:
+            session.rollback()
+            current_app.logger.error("Document review could not be saved (%s).", type(error).__name__)
+            return _error("service_unavailable", "The document review could not be saved.", 503)
         finally:
             session.close()
 

@@ -6,22 +6,28 @@ import csv
 import hashlib
 import io
 import json
+import logging
+import mimetypes
 import os
+import tempfile
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, BinaryIO, Dict, Iterator, Mapping, Optional
 
 from action_audit import ActionAuditRecord, persist_audit_event
+from environment import runtime_environment
 from ingestion import IngestionError, IngestionService
 from models import ImportJob
 from partitioning import raw_object_partition
 from sqlalchemy.exc import SQLAlchemyError
 from workflow_models import TenantWorkflowRecord
 
-SUPPORTED_FORMATS = {"csv", "json", "xlsx", "parquet"}
+V1_SUPPORTED_FORMATS = {"csv"}
+SUPPORTED_FORMATS = V1_SUPPORTED_FORMATS
 MAX_IMPORT_BYTES = int(os.getenv("PESAGUARD_IMPORT_MAX_BYTES", str(50 * 1024 * 1024)))
 MAX_IMPORT_RECORDS = int(os.getenv("PESAGUARD_IMPORT_MAX_RECORDS", "250000"))
+logger = logging.getLogger("pesaguard.batch_import")
 
 
 class BatchImportError(ValueError):
@@ -29,14 +35,35 @@ class BatchImportError(ValueError):
 
 
 class ObjectStorage:
-    """Small local object-store boundary used by development and tests.
-
-    Production deployments can replace this class with an S3-compatible
-    implementation without changing import job or parsing behavior.
-    """
+    """Local development storage or durable shared Cloudflare R2 storage."""
 
     def __init__(self, root: Optional[str] = None):
-        self.root = Path(root or os.getenv("PESAGUARD_IMPORT_OBJECT_STORAGE", "var/imports"))
+        environment = runtime_environment()
+        if root is not None:
+            if environment in {"production", "staging"}:
+                raise BatchImportError("local import storage is not allowed in production or staging")
+            self.backend = "local"
+            self.root: Optional[Path] = Path(root)
+            self._r2 = None
+            return
+
+        backend = os.getenv("PESAGUARD_IMPORT_STORAGE_BACKEND", "").strip().lower()
+        if not backend:
+            backend = "r2" if environment in {"production", "staging"} else "local"
+        if backend == "local":
+            if environment in {"production", "staging"}:
+                raise BatchImportError("local import storage is not allowed in production or staging")
+            self.backend = "local"
+            self.root = Path(os.getenv("PESAGUARD_IMPORT_OBJECT_STORAGE", "var/imports"))
+            self._r2 = None
+        elif backend == "r2":
+            from r2_storage import R2ObjectStore
+
+            self.backend = "r2"
+            self.root = None
+            self._r2 = R2ObjectStore()
+        else:
+            raise BatchImportError("PESAGUARD_IMPORT_STORAGE_BACKEND must be local or r2")
 
     def put(
         self,
@@ -49,40 +76,80 @@ class ObjectStorage:
         observed_at: Any = None,
     ) -> str:
         object_key = f"{raw_object_partition(tenant_id, source, observed_at)}/{job_id}/{filename}"
-        destination = self.root / object_key
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        temporary = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.tmp")
-        stream = io.BytesIO(content) if isinstance(content, bytes) else content
-        total_bytes = 0
-        try:
-            with temporary.open("xb") as target:
-                while True:
-                    chunk = stream.read(64 * 1024)
-                    if not chunk:
-                        break
-                    if not isinstance(chunk, bytes):
-                        raise BatchImportError("import file stream must be binary")
-                    total_bytes += len(chunk)
-                    if total_bytes > MAX_IMPORT_BYTES:
-                        raise BatchImportError("import file is empty or exceeds the size limit")
-                    target.write(chunk)
-            if total_bytes == 0:
-                raise BatchImportError("import file is empty or exceeds the size limit")
-            os.replace(temporary, destination)
-        finally:
-            temporary.unlink(missing_ok=True)
+        object_key = self._validate_key(object_key)
+        if self.backend == "r2":
+            with tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024, mode="w+b") as temporary:
+                self._copy_bounded(content, temporary)
+                temporary.seek(0)
+                content_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+                self._r2.put_stream(object_key, temporary, content_type)
+        else:
+            destination = self._local_path(object_key)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            temporary = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.tmp")
+            try:
+                with temporary.open("xb") as target:
+                    self._copy_bounded(content, target)
+                os.replace(temporary, destination)
+            finally:
+                temporary.unlink(missing_ok=True)
         return object_key
 
     def open(self, object_key: str) -> BinaryIO:
-        root = self.root.resolve()
-        path = (root / object_key).resolve()
-        if root not in path.parents or not path.is_file():
+        if self.backend == "r2":
+            return self._r2.open_stream(self._validate_key(object_key))
+        path = self._local_path(object_key)
+        if not path.is_file():
             raise BatchImportError("import object is not available")
         return path.open("rb")
 
     def get(self, object_key: str) -> bytes:
         with self.open(object_key) as stream:
             return stream.read()
+
+    def delete(self, object_key: str) -> None:
+        if self.backend == "r2":
+            self._r2.delete(self._validate_key(object_key))
+            return
+        self._local_path(object_key).unlink(missing_ok=True)
+
+    @staticmethod
+    def _copy_bounded(content: bytes | BinaryIO, target: BinaryIO) -> int:
+        stream = io.BytesIO(content) if isinstance(content, bytes) else content
+        total_bytes = 0
+        while True:
+            chunk = stream.read(64 * 1024)
+            if not chunk:
+                break
+            if not isinstance(chunk, bytes):
+                raise BatchImportError("import file stream must be binary")
+            total_bytes += len(chunk)
+            if total_bytes > MAX_IMPORT_BYTES:
+                raise BatchImportError("import file is empty or exceeds the size limit")
+            target.write(chunk)
+        if total_bytes == 0:
+            raise BatchImportError("import file is empty or exceeds the size limit")
+        return total_bytes
+
+    def _local_path(self, object_key: str) -> Path:
+        if self.root is None:
+            raise BatchImportError("local import storage is unavailable")
+        root = self.root.resolve()
+        path = (root / self._validate_key(object_key)).resolve()
+        if root not in path.parents:
+            raise BatchImportError("import object key is invalid")
+        return path
+
+    @staticmethod
+    def _validate_key(object_key: str) -> str:
+        if (
+            not isinstance(object_key, str)
+            or not object_key
+            or object_key.startswith(("/", "\\"))
+            or any(part in {"", ".", ".."} for part in object_key.replace("\\", "/").split("/"))
+        ):
+            raise BatchImportError("import object key is invalid")
+        return object_key
 
 
 def _format_for(filename: str) -> str:
@@ -260,8 +327,13 @@ class BatchImportService:
             session.commit()
         except SQLAlchemyError:
             session.rollback()
-            object_path = self.storage.root / object_key
-            object_path.unlink(missing_ok=True)
+            try:
+                self.storage.delete(object_key)
+            except Exception as cleanup_error:
+                logger.error(
+                    "Failed cleaning up unclaimed import object error_type=%s",
+                    type(cleanup_error).__name__,
+                )
             raise
         return job
 
@@ -272,6 +344,8 @@ class BatchImportService:
         job = query.with_for_update().first()
         if job is None:
             raise BatchImportError("import job not found")
+        if job.source == "expected_ledger":
+            raise BatchImportError("expected-ledger imports require their dedicated processor")
         if job.status != "queued":
             return job
         job.status = "running"
@@ -335,8 +409,14 @@ def process_batch_import_job(import_id: str, database_url: Optional[str] = None)
     engine = create_engine(url, connect_args={"check_same_thread": False} if url.startswith("sqlite") else {})
     session_factory = sessionmaker(bind=engine, expire_on_commit=False)
     with session_factory() as session:
-        service = BatchImportService(IngestionService(EventStore(database_url=url)))
-        job = service.process(session, import_id)
+        queued = session.query(ImportJob).filter(ImportJob.id == import_id).first()
+        if queued is not None and queued.source == "expected_ledger":
+            from expected_ledger import ExpectedLedgerImportService
+
+            job = ExpectedLedgerImportService().process(session, import_id)
+        else:
+            service = BatchImportService(IngestionService(EventStore(database_url=url)))
+            job = service.process(session, import_id)
         return {"import_id": job.id, "status": job.status, "records_received": job.records_received}
 
 
@@ -356,6 +436,11 @@ def process_queued_imports(database_url: Optional[str] = None, limit: int = 10) 
         service = BatchImportService(IngestionService(EventStore(database_url=url)))
         jobs = session.query(ImportJob).filter(ImportJob.status == "queued").order_by(ImportJob.created_at).limit(max(1, min(int(limit), 100))).all()
         for queued in jobs:
-            job = service.process(session, queued.id)
+            if queued.source == "expected_ledger":
+                from expected_ledger import ExpectedLedgerImportService
+
+                job = ExpectedLedgerImportService().process(session, queued.id)
+            else:
+                job = service.process(session, queued.id)
             processed.append({"import_id": job.id, "status": job.status})
     return {"processed": processed, "count": len(processed)}

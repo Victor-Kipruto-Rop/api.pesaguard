@@ -3,7 +3,14 @@ from sqlalchemy.orm import sessionmaker
 
 from action_audit import ActionAuditEntry
 from event_store import EventStore, ProcessResult
-from models import Base, Discrepancy, FraudRiskAssessment, ProcessedTransaction, ReconciliationOutbox
+from models import (
+    Base,
+    Discrepancy,
+    DiscrepancyEvent,
+    FraudRiskAssessment,
+    ProcessedTransaction,
+    ReconciliationOutbox,
+)
 from reconciliation_job import _persist_atomically
 from workflow_models import TenantWorkflowRecord
 
@@ -52,6 +59,12 @@ def test_reconciliation_is_separate_from_ingestion_and_replay_safe(tmp_path, mon
     with sessionmaker(bind=engine)() as session:
         assert session.query(ProcessedTransaction).one().reconciliation_status == "completed"
         assert session.query(Discrepancy).count() == 1
+        discrepancy_event = session.query(DiscrepancyEvent).one()
+        assert discrepancy_event.tenant_id == "tenant-a"
+        assert discrepancy_event.to_state == "needs_review"
+        assert discrepancy_event.reason == "missing_ledger_reference"
+        assert discrepancy_event.details["source"] == "reconciliation"
+        assert "evidence" not in discrepancy_event.details
         assert session.query(ActionAuditEntry).count() == 1
         assert session.query(ReconciliationOutbox).count() == 1
         findings = session.query(TenantWorkflowRecord).filter_by(tenant_id="tenant-a", domain="data_quality_finding").all()
@@ -98,7 +111,17 @@ def test_reconciliation_uses_tenant_anomaly_settings(monkeypatch):
     )
     monkeypatch.setattr(reconciliation_job, "_persist_atomically", lambda *args: ProcessResult.STORED)
     monkeypatch.setattr(reconciliation_job, "_publish_downstream", lambda *args: None)
-    registry = type("Registry", (), {"get_connector": lambda self, tenant_id: None})()
+    registry = type(
+        "Registry",
+        (),
+        {
+            "get_connector": lambda self, tenant_id: type(
+                "EmptyConnector",
+                (),
+                {"fetch_candidate_records": lambda self, **kwargs: []},
+            )(),
+        },
+    )()
 
     assert reconciliation_job._process_message_unbounded(
         {**_event(), "tenant_id": "tenant-a"},
@@ -107,6 +130,41 @@ def test_reconciliation_uses_tenant_anomaly_settings(monkeypatch):
         registry,
     )
     assert captured["settings"] == tenant_settings
+
+
+def test_missing_ledger_connector_is_an_exception_not_a_missing_payment(monkeypatch):
+    import reconciliation_job
+
+    captured = {}
+    monkeypatch.setattr(reconciliation_job.settings_store, "get", lambda tenant_id: {})
+    monkeypatch.setattr(reconciliation_job, "_load_active_matching_policy", lambda *args: None)
+    monkeypatch.setattr(reconciliation_job, "check_for_anomalies", lambda event, seen, settings: [])
+    monkeypatch.setattr(reconciliation_job, "evaluate_smart_reconciliation_shadow", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        reconciliation_job,
+        "_persist_atomically",
+        lambda event, evaluation, trans_id, tenant_id: captured.update(evaluation=evaluation)
+        or ProcessResult.STORED,
+    )
+    monkeypatch.setattr(reconciliation_job, "_publish_downstream", lambda *args: None)
+    monkeypatch.setattr(
+        reconciliation_job,
+        "ReconciliationEngine",
+        lambda **kwargs: (_ for _ in ()).throw(AssertionError("engine must not run")),
+    )
+    registry = type("Registry", (), {"get_connector": lambda self, tenant_id: None})()
+
+    assert reconciliation_job._process_message_unbounded(
+        {**_event(), "tenant_id": "tenant-a"},
+        None,
+        None,
+        registry,
+    )
+    evaluation = captured["evaluation"]
+    assert evaluation["phase3_status"] == "EXCEPTION"
+    assert evaluation["status"] == "needs_review"
+    assert evaluation["evidence"]["matching_rules"] == ["ledger_connector_unavailable"]
+    assert evaluation["evidence"]["automatic_match_blocked"] is True
 
 
 def test_high_risk_match_is_persisted_and_published_as_a_discrepancy(tmp_path, monkeypatch):

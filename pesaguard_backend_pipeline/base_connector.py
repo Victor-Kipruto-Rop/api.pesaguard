@@ -11,7 +11,7 @@ import json
 import logging
 import os
 import re
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from abc import ABC, abstractmethod
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional
@@ -25,6 +25,33 @@ logger = logging.getLogger("pesaguard.connectors")
 
 # Defense-in-depth SQL identifier allowlist validation
 _SAFE_IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SAFE_TENANT_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+
+
+class ConnectorError(RuntimeError):
+    """Base class for explicit ledger connector failures."""
+
+
+class ConnectorConfigurationError(ConnectorError):
+    """Raised when a tenant connector is missing or misconfigured."""
+
+
+class ConnectorUnavailableError(ConnectorError):
+    """Raised when a configured ledger cannot be queried."""
+
+
+class ConnectorResponseError(ConnectorError):
+    """Raised when a ledger response violates the normalized record contract."""
+
+
+def _decimal_amount(value: Any) -> Decimal:
+    try:
+        amount = value if isinstance(value, Decimal) else Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError) as exc:
+        raise ConnectorResponseError("ledger record contains an invalid amount") from exc
+    if not amount.is_finite():
+        raise ConnectorResponseError("ledger record contains an invalid amount")
+    return amount
 
 
 def _validate_identifier(name: str, kind: str) -> str:
@@ -63,6 +90,7 @@ class BaseConnector(ABC):
         phone_number: Optional[str] = None,
         tolerance: Optional[Decimal] = None,
         limit: int = 500,
+        event_timestamp: Optional[datetime] = None,
     ) -> Iterable[Dict[str, Any]]:
         """Return a bounded candidate set; non-SQL connectors use a capped fallback."""
         return list(self.fetch_recent_records(since_minutes=since_minutes))[:max(1, min(limit, 5000))]
@@ -110,9 +138,7 @@ class PostgresConnector(BaseConnector):
 
     def fetch_recent_records(self, since_minutes: int = 15) -> List[Dict[str, Any]]:
         """Query recent internal transactions from Postgres safely."""
-        if not self.connection_string:
-            logger.warning("PostgresConnector execution skipped: Connection string is empty.")
-            return []
+        return self.fetch_candidate_records(since_minutes=since_minutes, limit=5000)
 
     def fetch_candidate_records(
         self,
@@ -121,81 +147,75 @@ class PostgresConnector(BaseConnector):
         phone_number: Optional[str] = None,
         tolerance: Optional[Decimal] = None,
         limit: int = 500,
+        event_timestamp: Optional[datetime] = None,
     ) -> List[Dict[str, Any]]:
         """Push bounded candidate filtering into PostgreSQL before Python scoring."""
         if not self.connection_string:
-            return []
+            raise ConnectorConfigurationError("Postgres ledger connection is not configured")
         try:
+            bounded_since = max(1, min(int(since_minutes), 10080))
+            bounded_limit = max(1, min(int(limit), 5000))
             safe_table = _validate_identifier(self.table_name, "table")
-            safe_columns = {k: _validate_identifier(v, f"column mapping for '{k}'") for k, v in self.mapping.items()}
+            safe_columns = {
+                key: _validate_identifier(value, f"column mapping for '{key}'")
+                for key, value in self.mapping.items()
+            }
+        except (TypeError, ValueError) as exc:
+            logger.error("Postgres connector configuration is invalid error_type=%s", type(exc).__name__)
+            raise ConnectorConfigurationError("Postgres ledger configuration is invalid") from exc
+
+        anchor = event_timestamp or datetime.now(timezone.utc)
+        if anchor.tzinfo is None or anchor.utcoffset() is None:
+            raise ConnectorConfigurationError("Ledger event timestamp must be timezone-aware")
+        window = timedelta(minutes=bounded_since)
+        conditions = [
+            f"{safe_columns['timestamp']} >= :since",
+            f"{safe_columns['timestamp']} <= :until",
+        ]
+        params: Dict[str, Any] = {
+            "since": anchor - window,
+            "until": anchor + window,
+            "limit": bounded_limit,
+        }
+        if amount is not None and tolerance is not None:
+            conditions.append(f"{safe_columns['amount']} BETWEEN :lower_amount AND :upper_amount")
+            params["lower_amount"] = max(Decimal("0"), amount - tolerance)
+            params["upper_amount"] = amount + tolerance
+        if phone_number:
+            conditions.append(f"{safe_columns['phone_number']} = :phone_number")
+            params["phone_number"] = phone_number
+        query = text(
+            f"SELECT {safe_columns['internal_ref']}, {safe_columns['amount']}, "
+            f"{safe_columns['phone_number']}, {safe_columns['timestamp']}, "
+            f"{safe_columns['status']} FROM {safe_table} "
+            f"WHERE {' AND '.join(conditions)} "
+            f"ORDER BY {safe_columns['timestamp']} DESC LIMIT :limit"
+        )
+        try:
             engine = self._get_engine()
-            since_dt = datetime.now(timezone.utc) - timedelta(minutes=since_minutes)
-            conditions = [f"{safe_columns['timestamp']} >= :since"]
-            params: Dict[str, Any] = {"since": since_dt, "limit": max(1, min(limit, 5000))}
-            if amount is not None and tolerance is not None:
-                conditions.append(f"{safe_columns['amount']} BETWEEN :lower_amount AND :upper_amount")
-                params["lower_amount"] = max(Decimal("0"), amount - tolerance)
-                params["upper_amount"] = amount + tolerance
-            if phone_number:
-                conditions.append(f"{safe_columns['phone_number']} = :phone_number")
-                params["phone_number"] = phone_number
-            query = text(
-                f"SELECT {safe_columns['internal_ref']}, {safe_columns['amount']}, {safe_columns['phone_number']}, "  # nosec B608: all identifiers pass _validate_identifier; values are bound below.
-                f"{safe_columns['timestamp']}, {safe_columns['status']} FROM {safe_table} "
-                f"WHERE {' AND '.join(conditions)} ORDER BY {safe_columns['timestamp']} DESC LIMIT :limit"
-            )
             with engine.connect() as connection:
                 rows = connection.execute(query, params).fetchall()
-            return [{
+        except Exception as exc:
+            logger.error("Postgres ledger query failed error_type=%s", type(exc).__name__)
+            raise ConnectorUnavailableError("Postgres ledger query failed") from exc
+        records = []
+        for row in rows:
+            raw_timestamp = row[3]
+            if row[0] is None or raw_timestamp is None:
+                raise ConnectorResponseError("ledger record is missing a reference or timestamp")
+            records.append({
                 "internal_ref": str(row[0]),
-                "amount": row[1],
+                "amount": _decimal_amount(row[1]),
                 "phone_number": str(row[2] or ""),
-                "timestamp": row[3].isoformat() if hasattr(row[3], "isoformat") else str(row[3]),
+                "timestamp": (
+                    raw_timestamp.isoformat()
+                    if hasattr(raw_timestamp, "isoformat")
+                    else str(raw_timestamp)
+                ),
                 "status": str(row[4] or "pending"),
-            } for row in rows]
-        except Exception as exc:
-            logger.exception("Failed fetching bounded ledger candidates: %s", exc)
-            return []
-
-        try:
-            safe_table = _validate_identifier(self.table_name, "table")
-            safe_columns = {k: _validate_identifier(v, f"column mapping for '{k}'") for k, v in self.mapping.items()}
-        except ValueError as exc:
-            logger.error("PostgresConnector query aborted due to invalid identifier: %s", exc)
-            return []
-
-        try:
-            engine = self._get_engine()
-            since_time = datetime.now(timezone.utc).timestamp() - (since_minutes * 60)
-            since_dt = datetime.fromtimestamp(since_time, tz=timezone.utc)
-
-            query = text(
-                f"SELECT {safe_columns['internal_ref']}, {safe_columns['amount']}, {safe_columns['phone_number']}, "  # nosec B608: all identifiers pass _validate_identifier; values are bound below.
-                f"{safe_columns['timestamp']}, {safe_columns['status']} "
-                f"FROM {safe_table} WHERE {safe_columns['timestamp']} >= :since"
-            )
-
-            with engine.connect() as connection:
-                rows = connection.execute(query, {"since": since_dt}).fetchall()
-
-            records = []
-            for row in rows:
-                raw_ts = row[3]
-                formatted_ts = raw_ts.isoformat() if hasattr(raw_ts, "isoformat") else str(raw_ts)
-                records.append({
-                    "internal_ref": str(row[0]),
-                    "amount": float(row[1]) if row[1] is not None else 0.0,
-                    "phone_number": str(row[2] or ""),
-                    "timestamp": formatted_ts,
-                    "status": str(row[4] or "pending"),
-                })
-            
-            logger.info("Fetched %d internal records from Postgres table '%s'", len(records), safe_table)
-            return records
-
-        except Exception as exc:
-            logger.exception("Failed fetching records from Postgres connector: %s", exc)
-            return []
+            })
+        logger.info("Fetched %d internal records from Postgres ledger", len(records))
+        return records
 
 
 class GoogleSheetsConnector(BaseConnector):
@@ -242,8 +262,7 @@ class GoogleSheetsConnector(BaseConnector):
     def fetch_recent_records(self, since_minutes: int = 15) -> List[Dict[str, Any]]:
         """Fetch and parse records from the designated Google Sheet worksheet."""
         if not self.sheet_id:
-            logger.warning("GoogleSheetsConnector skipped: sheet_id is empty.")
-            return []
+            raise ConnectorConfigurationError("Google Sheets ledger is not configured")
 
         try:
             client = self._get_client()
@@ -262,6 +281,8 @@ class GoogleSheetsConnector(BaseConnector):
             status_col = self.mapping["status"]
 
             for row in rows:
+                if not any(value not in (None, "") for value in row.values()):
+                    continue
                 raw_time = str(row.get(time_col, "")).strip()
                 record_dt = None
 
@@ -281,18 +302,20 @@ class GoogleSheetsConnector(BaseConnector):
 
                 records.append({
                     "internal_ref": str(row.get(ref_col, "")),
-                    "amount": float(row.get(amount_col, 0) or 0),
+                    "amount": _decimal_amount(row.get(amount_col)),
                     "phone_number": str(row.get(phone_col, "")),
                     "timestamp": record_dt.isoformat() if record_dt else raw_time,
                     "status": str(row.get(status_col, "pending")),
                 })
 
-            logger.info("Fetched %d internal records from Google Sheet '%s'", len(records), self.sheet_id)
+            logger.info("Fetched %d internal records from Google Sheets ledger", len(records))
             return records
 
         except Exception as exc:
-            logger.exception("Failed to fetch Google Sheets records: %s", exc)
-            return []
+            if isinstance(exc, ConnectorError):
+                raise
+            logger.error("Google Sheets ledger query failed error_type=%s", type(exc).__name__)
+            raise ConnectorUnavailableError("Google Sheets ledger query failed") from exc
 
 
 class RestConnector(BaseConnector):
@@ -333,8 +356,7 @@ class RestConnector(BaseConnector):
     def fetch_recent_records(self, since_minutes: int = 15) -> List[Dict[str, Any]]:
         """Execute REST query to retrieve recent order payload."""
         if not self.endpoint:
-            logger.warning("REST connector execution skipped: Endpoint URL is empty.")
-            return []
+            raise ConnectorConfigurationError("REST ledger endpoint is not configured")
 
         headers = {"Accept": "application/json"}
         if self.auth_type == "bearer" and self.auth_value:
@@ -357,16 +379,15 @@ class RestConnector(BaseConnector):
             items = payload.get("items", payload) if isinstance(payload, dict) else payload
 
             if not isinstance(items, list):
-                logger.error("REST connector expected list payload, got: %s", type(items))
-                return []
+                raise ConnectorResponseError("REST ledger response must contain a list")
 
             records = []
             for item in items:
                 if not isinstance(item, dict):
-                    continue
+                    raise ConnectorResponseError("REST ledger response contains an invalid record")
                 records.append({
                     "internal_ref": str(item.get(self.mapping["internal_ref"], "")),
-                    "amount": float(item.get(self.mapping["amount"], 0) or 0),
+                    "amount": _decimal_amount(item.get(self.mapping["amount"])),
                     "phone_number": str(item.get(self.mapping["phone_number"], "")),
                     "timestamp": str(item.get(self.mapping["timestamp"], "")),
                     "status": str(item.get(self.mapping["status"], "pending")),
@@ -377,48 +398,140 @@ class RestConnector(BaseConnector):
 
         except requests.RequestException as exc:
             logger.error("REST connector HTTP request failed: error_type=%s", type(exc).__name__)
-            return []
+            raise ConnectorUnavailableError("REST ledger request failed") from exc
+        except ConnectorError:
+            raise
         except Exception as exc:
-            logger.exception("Unexpected error processing REST connector response: %s", exc)
-            return []
+            logger.error("REST ledger response processing failed error_type=%s", type(exc).__name__)
+            raise ConnectorResponseError("REST ledger response is invalid") from exc
 
 
 class ConnectorRegistry:
     """Multi-tenant connector registry supporting dynamic per-tenant configuration."""
 
-    def __init__(self, connectors: Optional[Dict[str, BaseConnector]] = None):
+    def __init__(
+        self,
+        connectors: Optional[Dict[str, BaseConnector]] = None,
+        *,
+        session_factory: Any = None,
+    ):
         self.connectors: Dict[str, BaseConnector] = connectors or {}
+        self.session_factory = session_factory
 
     @classmethod
-    def from_env(cls) -> "ConnectorRegistry":
-        """Build connector registry initialized from active environment configuration."""
-        connector_type = os.getenv("CONNECTOR_TYPE", "postgres").lower()
-        tenant_id = os.getenv("TENANT_ID", "default")
+    def from_env(cls, *, session_factory: Any = None) -> "ConnectorRegistry":
+        """Build explicitly tenant-scoped ledger connectors without reusing the PesaGuard DB URL."""
+        encoded = os.getenv("PESAGUARD_LEDGER_CONNECTORS_JSON", "").strip()
+        if encoded:
+            try:
+                configuration = json.loads(encoded)
+            except json.JSONDecodeError as exc:
+                raise ConnectorConfigurationError(
+                    "PESAGUARD_LEDGER_CONNECTORS_JSON is invalid"
+                ) from exc
+            if not isinstance(configuration, dict) or not configuration:
+                raise ConnectorConfigurationError(
+                    "PESAGUARD_LEDGER_CONNECTORS_JSON must be a non-empty tenant map"
+                )
+            connectors = {}
+            for tenant_id, connector_config in configuration.items():
+                if not isinstance(tenant_id, str) or not _SAFE_TENANT_ID.fullmatch(tenant_id):
+                    raise ConnectorConfigurationError("Ledger connector tenant ID is invalid")
+                if not isinstance(connector_config, dict):
+                    raise ConnectorConfigurationError("Ledger connector configuration is invalid")
+                connectors[tenant_id] = cls._from_config(connector_config)
+            return cls(connectors, session_factory=session_factory)
 
-        connector: Optional[BaseConnector] = None
+        connection_string = os.getenv("INTERNAL_LEDGER_DATABASE_URL", "").strip()
+        if not connection_string:
+            return cls({}, session_factory=session_factory)
+        tenant_id = (
+            os.getenv("INTERNAL_LEDGER_TENANT_ID")
+            or os.getenv("TENANT_ID")
+            or "default"
+        ).strip()
+        if not _SAFE_TENANT_ID.fullmatch(tenant_id):
+            raise ConnectorConfigurationError("Ledger connector tenant ID is invalid")
+        mapping_value = os.getenv("INTERNAL_LEDGER_POSTGRES_MAPPING", "").strip()
+        try:
+            mapping = json.loads(mapping_value) if mapping_value else None
+        except json.JSONDecodeError as exc:
+            raise ConnectorConfigurationError(
+                "INTERNAL_LEDGER_POSTGRES_MAPPING is invalid"
+            ) from exc
+        if mapping is not None and (
+            not isinstance(mapping, dict)
+            or any(not isinstance(key, str) or not isinstance(value, str) for key, value in mapping.items())
+        ):
+            raise ConnectorConfigurationError("Internal ledger mapping is invalid")
+        return cls({
+            tenant_id: PostgresConnector(
+                connection_string=connection_string,
+                table_name=os.getenv("INTERNAL_LEDGER_RECORDS_TABLE", "orders"),
+                mapping=mapping,
+            )
+        }, session_factory=session_factory)
 
+    @staticmethod
+    def _from_config(configuration: Dict[str, Any]) -> BaseConnector:
+        connector_type = configuration.get("type")
         if connector_type == "postgres":
-            connector = PostgresConnector(
-                connection_string=os.getenv("DATABASE_URL", ""),
-                table_name=os.getenv("INTERNAL_RECORDS_TABLE", "orders"),
-                mapping=json.loads(os.getenv("POSTGRES_MAPPING", "{}")) if os.getenv("POSTGRES_MAPPING") else None,
+            allowed = {"type", "connection_string", "table_name", "mapping"}
+            if set(configuration) - allowed:
+                raise ConnectorConfigurationError("Postgres ledger configuration has unsupported fields")
+            connection_string = configuration.get("connection_string")
+            table_name = configuration.get("table_name", "orders")
+            mapping = configuration.get("mapping")
+            if not isinstance(connection_string, str) or not connection_string.strip():
+                raise ConnectorConfigurationError("Postgres ledger connection is not configured")
+            if not isinstance(table_name, str):
+                raise ConnectorConfigurationError("Postgres ledger table configuration is invalid")
+            if mapping is not None and (
+                not isinstance(mapping, dict)
+                or any(not isinstance(key, str) or not isinstance(value, str) for key, value in mapping.items())
+            ):
+                raise ConnectorConfigurationError("Postgres ledger mapping is invalid")
+            return PostgresConnector(connection_string, table_name, mapping)
+        if connector_type == "google_sheets":
+            allowed = {"type", "sheet_id", "worksheet_name", "credentials_json"}
+            if set(configuration) - allowed:
+                raise ConnectorConfigurationError("Google Sheets ledger configuration has unsupported fields")
+            return GoogleSheetsConnector(
+                sheet_id=str(configuration.get("sheet_id") or ""),
+                worksheet_name=str(configuration.get("worksheet_name") or "Orders"),
+                credentials_json=str(configuration.get("credentials_json") or ""),
             )
-        elif connector_type == "google_sheets":
-            connector = GoogleSheetsConnector(
-                sheet_id=os.getenv("GOOGLE_SHEET_ID", ""),
-                worksheet_name=os.getenv("GOOGLE_SHEET_WORKSHEET", "Orders"),
-                credentials_json=os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", ""),
+        if connector_type == "rest":
+            allowed = {"type", "endpoint", "auth_type", "auth_value", "mapping", "timeout_seconds"}
+            if set(configuration) - allowed:
+                raise ConnectorConfigurationError("REST ledger configuration has unsupported fields")
+            mapping = configuration.get("mapping")
+            if mapping is not None and (
+                not isinstance(mapping, dict)
+                or any(not isinstance(key, str) or not isinstance(value, str) for key, value in mapping.items())
+            ):
+                raise ConnectorConfigurationError("REST ledger mapping is invalid")
+            timeout = configuration.get("timeout_seconds", 10)
+            if not isinstance(timeout, int) or isinstance(timeout, bool) or not 1 <= timeout <= 30:
+                raise ConnectorConfigurationError("REST ledger timeout is invalid")
+            return RestConnector(
+                endpoint=str(configuration.get("endpoint") or ""),
+                auth_type=str(configuration.get("auth_type") or "api_key"),
+                auth_value=str(configuration.get("auth_value") or ""),
+                mapping=mapping,
+                timeout_seconds=timeout,
             )
-        elif connector_type == "rest":
-            connector = RestConnector(
-                endpoint=os.getenv("REST_CONNECTOR_ENDPOINT", ""),
-                auth_type=os.getenv("REST_CONNECTOR_AUTH_TYPE", "api_key"),
-                auth_value=os.getenv("REST_CONNECTOR_AUTH_VALUE", ""),
-                mapping=json.loads(os.getenv("REST_MAPPING", "{}")) if os.getenv("REST_MAPPING") else None,
-            )
-
-        return cls({tenant_id: connector}) if connector else cls({})
+        raise ConnectorConfigurationError("Ledger connector type is unsupported")
 
     def get_connector(self, tenant_id: str) -> Optional[BaseConnector]:
-        """Retrieve the configured connector instance for a tenant."""
-        return self.connectors.get(tenant_id)
+        """Retrieve an explicit connector or the tenant's imported expected ledger."""
+        connector = self.connectors.get(tenant_id)
+        if connector is not None or self.session_factory is None:
+            return connector
+        if not isinstance(tenant_id, str) or not _SAFE_TENANT_ID.fullmatch(tenant_id):
+            raise ConnectorConfigurationError("Ledger connector tenant ID is invalid")
+        from expected_ledger import ExpectedLedgerConnector
+
+        connector = ExpectedLedgerConnector(tenant_id, self.session_factory)
+        self.connectors[tenant_id] = connector
+        return connector

@@ -522,7 +522,9 @@ def process_queued_reconciliation_runs(
 
                 import reconciliation_job
 
-                registry = reconciliation_job.ConnectorRegistry()
+                registry = reconciliation_job.ConnectorRegistry.from_env(
+                    session_factory=reconciliation_job.AuditSession
+                )
                 connector = registry.get_connector(tenant_id)
                 if connector is None:
                     raise RuntimeError("ledger_connector_unavailable")

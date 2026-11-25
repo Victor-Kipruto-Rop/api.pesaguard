@@ -670,3 +670,72 @@ def test_last_auth_delivery_errors_preserve_sanitized_provider_details(monkeypat
     assert errors["smtp"]["errorName"] == "OSError"
     assert errors["smtp"]["statusCode"] is None
     assert "Network is unreachable" in errors["smtp"]["message"]
+
+
+@pytest.mark.parametrize(
+    ("send_email", "kwargs", "expected_event"),
+    [
+        (
+            "send_password_reset_otp_email",
+            {
+                "to": "alex@example.test",
+                "code": "483921",
+                "expires_in_minutes": 5,
+                "user_id": "user-7",
+                "otp_window_id": "window-reset",
+            },
+            "PASSWORD_RESET_OTP",
+        ),
+        (
+            "send_login_security_otp_email",
+            {
+                "to": "alex@example.test",
+                "code": "483921",
+                "ip_address": "192.0.2.1",
+                "device": "test device",
+                "user_id": "user-7",
+                "otp_window_id": "window-login",
+            },
+            "LOGIN_2FA_OTP",
+        ),
+        (
+            "send_password_reset_email",
+            {
+                "to": "alex@example.test",
+                "reset_url": "https://app.pesaguard.co.ke/reset-password?token=sample-reset-token-0123456789-abcdefgh",
+                "user_id": "user-7",
+                "reset_id": "reset-7",
+            },
+            "password_reset_link",
+        ),
+    ],
+)
+def test_auth_delivery_diagnostics_capture_reset_and_login_email_failures(
+    monkeypatch, send_email, kwargs, expected_event
+):
+    from communications import mailer
+    from communications.core.exceptions import TransientCommunicationError
+
+    monkeypatch.setitem(mailer._LAST_AUTH_DELIVERY_ERRORS, "resend", None)
+    monkeypatch.setitem(mailer._LAST_AUTH_DELIVERY_ERRORS, "smtp", None)
+
+    class FailedProvider:
+        def send(self, _request):
+            raise TransientCommunicationError(
+                "Provider unavailable",
+                code="PROVIDER_UNAVAILABLE",
+            )
+
+    monkeypatch.setenv("RESEND_API_KEY", "test-resend-key")
+    monkeypatch.delenv("PESAGUARD_EMAIL_DIAGNOSTIC_PROVIDER", raising=False)
+    monkeypatch.setattr(mailer, "build_resend_email_provider", lambda **_kwargs: FailedProvider())
+    monkeypatch.setattr(mailer, "build_smtp_email_provider", lambda: FailedProvider())
+
+    result = getattr(mailer, send_email)(**kwargs)
+
+    errors = mailer.last_auth_delivery_errors()
+    assert result.ok is False
+    assert errors["resend"]["event"] == expected_event
+    assert errors["smtp"]["event"] == expected_event
+    assert "483921" not in str(errors)
+    assert "sample-reset-token" not in str(errors)

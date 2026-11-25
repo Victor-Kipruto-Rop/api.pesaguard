@@ -201,6 +201,20 @@ projects:
             maxShutdownDelaySeconds: 120
             envVars:
               - fromGroup: pesaguard-staging-runtime
+              - key: PESAGUARD_IMPORT_STORAGE_BACKEND
+                value: r2
+              - key: PESAGUARD_IMPORT_MAX_BYTES
+                value: "52428800"
+              - key: PESAGUARD_IMPORT_MAX_RECORDS
+                value: "250000"
+              - key: CLOUDFLARE_R2_ACCOUNT_ID
+                sync: false
+              - key: CLOUDFLARE_R2_ACCESS_KEY_ID
+                sync: false
+              - key: CLOUDFLARE_R2_SECRET_ACCESS_KEY
+                sync: false
+              - key: CLOUDFLARE_R2_BUCKET
+                sync: false
               - key: PESAGUARD_STATUS_OPERATIONS_TOKEN
                 generateValue: true
               - key: DATABASE_URL
@@ -318,6 +332,20 @@ projects:
             dockerCommand: python scripts/run_status_monitored_worker.py --service-id transaction-processing --service-id background-processing --service-id webhook-ingestion -- /bin/sh pesaguard_backend_pipeline/worker_entrypoint.sh
             envVars:
               - fromGroup: pesaguard-staging-runtime
+              - key: PESAGUARD_IMPORT_STORAGE_BACKEND
+                value: r2
+              - key: PESAGUARD_IMPORT_MAX_BYTES
+                value: "52428800"
+              - key: PESAGUARD_IMPORT_MAX_RECORDS
+                value: "250000"
+              - key: CLOUDFLARE_R2_ACCOUNT_ID
+                sync: false
+              - key: CLOUDFLARE_R2_ACCESS_KEY_ID
+                sync: false
+              - key: CLOUDFLARE_R2_SECRET_ACCESS_KEY
+                sync: false
+              - key: CLOUDFLARE_R2_BUCKET
+                sync: false
               - key: DATABASE_URL
                 fromDatabase:
                   name: pesaguard-staging-postgres

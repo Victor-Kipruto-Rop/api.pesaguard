@@ -58,6 +58,31 @@ URL, user, database, TLS settings, and deployed service ports before starting.
 Backup scripts now depend on the shared backend environment module and its dotenv
 dependency; deploy them with the backend, not as a copied standalone Python file.
 
+## Imports and ledger connectors
+
+Local development may use `PESAGUARD_IMPORT_STORAGE_BACKEND=local` with
+`PESAGUARD_IMPORT_OBJECT_STORAGE` under a private workspace path. Production and
+staging must use `PESAGUARD_IMPORT_STORAGE_BACKEND=r2`; provide
+`CLOUDFLARE_R2_ACCOUNT_ID`, `CLOUDFLARE_R2_ACCESS_KEY_ID`,
+`CLOUDFLARE_R2_SECRET_ACCESS_KEY`, and `CLOUDFLARE_R2_BUCKET` to both
+`dashboard_api` and `rq_worker`. Production environment scoping intentionally
+withholds these credentials from unrelated workers.
+
+`PESAGUARD_IMPORT_MAX_BYTES` and `PESAGUARD_IMPORT_MAX_RECORDS` bound uploads.
+Expected-ledger CSV contract version 1 and its API routes are in
+[`RECONCILIATION_WORKFLOW.md`](../product/RECONCILIATION_WORKFLOW.md). Existing
+explicit tenant connector configuration uses
+`PESAGUARD_LEDGER_CONNECTORS_JSON` or the single-tenant
+`INTERNAL_LEDGER_DATABASE_URL`; never point a ledger connector at the PesaGuard
+application `DATABASE_URL`. If a tenant has no explicit connector, completed
+expected-ledger CSV imports provide its candidates. Existing connector
+configuration takes precedence.
+
+Changing an existing production deployment from local import objects to R2
+requires an explicit queue drain or object migration first. Keep the existing
+shared Docker volume until that work has been verified; this implementation
+does not migrate or delete existing objects.
+
 ## Important limits
 
 Loading a key does not implement its feature. Settings for integrations that have

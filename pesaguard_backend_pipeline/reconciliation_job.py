@@ -40,13 +40,30 @@ except ImportError:
 
 from pesaguard_backend_pipeline.action_audit import ActionAuditRecord, persist_audit_event
 from anomaly_rules import check_for_anomalies
-from base_connector import ConnectorRegistry
+from base_connector import (
+    ConnectorConfigurationError,
+    ConnectorError,
+    ConnectorRegistry,
+    ConnectorResponseError,
+)
 from event_store import EventStore, ProcessResult, provider_account_id
 from fraud_risk_engine import assess_transaction, persist_assessment
 from logging_utils import configure_logging
-from models import Base, Discrepancy, ProcessedTransaction, ReconciliationMatch, ReconciliationOutbox, Transaction
+from models import (
+    Base,
+    Discrepancy,
+    DiscrepancyEvent,
+    ProcessedTransaction,
+    ReconciliationMatch,
+    ReconciliationOutbox,
+    Transaction,
+)
 from workflow_models import TenantWorkflowRecord
-from reconciliation_engine import ReconciliationEngine, evaluate_smart_reconciliation_shadow
+from reconciliation_engine import (
+    ReconciliationEngine,
+    _parse_event_time,
+    evaluate_smart_reconciliation_shadow,
+)
 from tenant_settings import TenantSettingsStore
 from communications.events import discrepancy_notification_event
 from background_tasks import enqueue_notification_event
@@ -251,6 +268,7 @@ def _persist_atomically(event: Dict[str, Any], evaluation: Dict[str, Any], trans
                 if risk_decision.risk_level == "CRITICAL" or result_payload.get("severity") == "critical"
                 else "warning"
             )
+            created_discrepancy = False
         if is_discrepancy:
             discrepancy_id = f"{tenant_id}:{trans_id}:reconciliation"
             discrepancy = session.get(Discrepancy, discrepancy_id)
@@ -274,6 +292,7 @@ def _persist_atomically(event: Dict[str, Any], evaluation: Dict[str, Any], trans
                     detected_at=datetime.now(timezone.utc),
                 )
                 session.add(discrepancy)
+                created_discrepancy = True
 
         shadow = evaluation.get("smart_analysis") or {}
         shadow_ranking = shadow.get("candidate_ranking") or {}
@@ -302,6 +321,33 @@ def _persist_atomically(event: Dict[str, Any], evaluation: Dict[str, Any], trans
             trace_context = get_observability_context()
         except Exception:
             logger.debug("Could not read trace identifiers for reconciliation audit", exc_info=True)
+        if created_discrepancy:
+            evidence = evaluation.get("evidence") or {}
+            quality_findings = evidence.get("transaction_quality_findings") or []
+            reason_candidates = (
+                evidence.get("matching_rules")
+                or [finding.get("code") for finding in quality_findings if isinstance(finding, dict) and finding.get("code")]
+                or evaluation.get("anomalies")
+                or [evaluation.get("status", "reconciliation_exception")]
+            )
+            reason = str(reason_candidates[0])[:128]
+            session.add(DiscrepancyEvent(
+                id=f"disc_evt_{event_key[:32]}",
+                tenant_id=tenant_id,
+                discrepancy_id=discrepancy.id,
+                event_key=f"reconciliation:{event_key}:created",
+                from_state=None,
+                to_state=discrepancy.status,
+                actor="reconciliation_job",
+                reason=reason,
+                correlation_id=trace_context.get("correlation_id") or None,
+                details={
+                    "source": "reconciliation",
+                    "phase3_status": phase3_status,
+                    "evidence_keys": sorted(str(key) for key in evidence),
+                },
+                created_at=datetime.now(timezone.utc),
+            ))
         persist_audit_event(session, ActionAuditRecord(
             tenant_id=tenant_id,
             actor="reconciliation_job",
@@ -536,35 +582,80 @@ def _process_message_unbounded(event: Dict[str, Any], consumer: Any, producer: A
                 matching_policy["time_window_minutes"]
                 if matching_policy else WINDOW_MINUTES
             )
-            if connector and hasattr(connector, "fetch_candidate_records"):
-                raw_amount = event.get("TransAmount") or event.get("amount")
-                try:
-                    amount = Decimal(str(raw_amount)) if raw_amount is not None else None
-                except Exception:
-                    amount = None
-                tolerance = (amount * tolerance_percent / Decimal("100")) if amount is not None else None
-                internal_records = connector.fetch_candidate_records(
-                    since_minutes=window_minutes,
-                    amount=amount,
-                    phone_number=str(event.get("MSISDN") or event.get("phone_number") or "").strip() or None,
-                    tolerance=tolerance,
-                    limit=500,
+            try:
+                if connector is None:
+                    raise ConnectorConfigurationError(
+                        "No ledger connector is configured for this tenant"
+                    )
+                if hasattr(connector, "fetch_candidate_records"):
+                    raw_amount = event.get("TransAmount") or event.get("amount")
+                    try:
+                        amount = Decimal(str(raw_amount)) if raw_amount is not None else None
+                    except (InvalidOperation, TypeError, ValueError):
+                        amount = None
+                    tolerance = (
+                        amount * tolerance_percent / Decimal("100")
+                        if amount is not None else None
+                    )
+                    internal_records = connector.fetch_candidate_records(
+                        since_minutes=window_minutes,
+                        amount=amount,
+                        phone_number=str(
+                            event.get("MSISDN") or event.get("phone_number") or ""
+                        ).strip() or None,
+                        tolerance=tolerance,
+                        limit=500,
+                        event_timestamp=_parse_event_time(
+                            event.get("TransTime") or event.get("timestamp")
+                        ),
+                    )
+                else:
+                    internal_records = connector.fetch_recent_records(
+                        since_minutes=window_minutes
+                    )
+                if (
+                    not isinstance(internal_records, (list, tuple))
+                    or any(not isinstance(record, dict) for record in internal_records)
+                ):
+                    raise ConnectorResponseError(
+                        "Ledger connector returned an invalid record collection"
+                    )
+            except ConnectorError as exc:
+                reason_code = (
+                    "ledger_connector_unavailable"
+                    if isinstance(exc, (ConnectorConfigurationError,))
+                    else "ledger_connector_invalid_response"
+                    if isinstance(exc, ConnectorResponseError)
+                    else "ledger_connector_query_failed"
                 )
+                logger.warning(
+                    "Ledger connector unavailable tenant_id=%s reason_code=%s",
+                    tenant_id,
+                    reason_code,
+                )
+                internal_records = []
+                phase3_result = {
+                    "status": "EXCEPTION",
+                    "evidence": {
+                        "matching_rules": [reason_code],
+                        "connector_status": "unavailable",
+                        "automatic_match_blocked": True,
+                    },
+                    "processing_latency_ms": 0,
+                }
             else:
-                internal_records = connector.fetch_recent_records(since_minutes=window_minutes) if connector else []
-
-            active_engine = (
-                ReconciliationEngine(
-                    tolerance_percent=tolerance_percent,
-                    window_seconds=window_minutes * 60,
+                active_engine = (
+                    ReconciliationEngine(
+                        tolerance_percent=tolerance_percent,
+                        window_seconds=window_minutes * 60,
+                    )
+                    if matching_policy else reconciliation_engine
                 )
-                if matching_policy else reconciliation_engine
-            )
-            phase3_result = active_engine.reconcile(
-                event,
-                internal_records,
-                seen_transaction_ids=seen_trans_ids,
-            )
+                phase3_result = active_engine.reconcile(
+                    event,
+                    internal_records,
+                    seen_transaction_ids=seen_trans_ids,
+                )
 
         phase3_evidence = dict(phase3_result.get("evidence") or {})
         if matching_policy and not matching_policy.get("error"):
@@ -805,7 +896,7 @@ def run():
         acks="all",
     )
 
-    connector_registry = ConnectorRegistry.from_env()
+    connector_registry = ConnectorRegistry.from_env(session_factory=AuditSession)
     logger.info("Reconciliation worker active and listening for M-Pesa callbacks...")
     last_outbox_publish = 0.0
 

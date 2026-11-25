@@ -115,6 +115,17 @@ def test_organization_scoped_roles_do_not_receive_tenant_wide_provider_access():
     assert {"read:providers", "manage:providers"} <= tenant_operator_permissions
 
 
+def test_discrepancy_replay_permission_is_limited_to_operator_roles():
+    from auth_rbac import AuthRBAC
+
+    permitted_roles = {"owner", "admin", "operations", "operator", "platform-admin"}
+    for role in permitted_roles:
+        assert "resolve:discrepancies" in AuthRBAC._get_permissions_for_roles([role])
+
+    for role in ("finance", "analyst", "auditor", "read-only", "customer-user"):
+        assert "resolve:discrepancies" not in AuthRBAC._get_permissions_for_roles([role])
+
+
 @pytest.mark.parametrize(
     ("legacy_role", "canonical_role"),
     [
@@ -152,7 +163,7 @@ def _read_route_audit():
 def test_route_inventory_has_explicit_permissions_or_exemptions():
     counts = validate_route_audit_records(_read_route_audit())
 
-    assert counts == {"routes": 212, "mapped": 164, "exempt": 48}
+    assert counts == {"routes": 215, "mapped": 167, "exempt": 48}
     assert not (set(ENDPOINT_PERMISSIONS) & set(ENDPOINT_EXEMPTIONS))
     assert all(
         required_permission_for(*endpoint.split(" ", 1)) is None

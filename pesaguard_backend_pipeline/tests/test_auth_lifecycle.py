@@ -4447,6 +4447,225 @@ def test_rejected_application_reapplication_appeal_and_tenant_lifecycle():
         assert appeal.status == "OVERTURNED"
 
 
+def test_tenant_lifecycle_preserves_membership_state_and_blocks_suspended_access(monkeypatch):
+    tenant_id = f"lifecycle-guard-{uuid.uuid4().hex[:10]}"
+    owner_id = f"owner-{uuid.uuid4().hex[:10]}"
+    organization_id = f"org-{uuid.uuid4().hex[:10]}"
+    now = datetime.now(UTC)
+    owner = User(
+        user_id=owner_id,
+        username="lifecycle-owner",
+        tenant_id=tenant_id,
+        roles=["owner"],
+        permissions=["read:settings"],
+        organization_id=organization_id,
+        email_verified=True,
+        onboarding_completed=True,
+    )
+    administrator = User(
+        user_id="lifecycle-platform-admin",
+        username="lifecycle-platform-admin",
+        tenant_id="platform-system",
+        roles=["platform-admin"],
+        permissions=["manage:all_tenants"],
+    )
+    organization_slug = f"lifecycle-{uuid.uuid4().hex[:8]}"
+
+    with SessionLocal() as session:
+        session.add_all([
+            UserAccount(
+                id=owner_id,
+                tenant_id=tenant_id,
+                username="lifecycle-owner",
+                email="owner@example.com",
+                attributes={
+                    "email_verified": True,
+                    "onboarding_completed": True,
+                    "organization_id": organization_id,
+                },
+                roles=["owner"],
+                permissions=["read:settings"],
+                status="active",
+                authorization_version=1,
+            ),
+            Organization(
+                id=organization_id,
+                tenant_id=tenant_id,
+                name="Lifecycle Guard Organization",
+                slug=organization_slug,
+                owner_user_id=owner_id,
+                status="active",
+            ),
+            OrganizationMembership(
+                id=f"membership-owner-{uuid.uuid4().hex[:8]}",
+                tenant_id=tenant_id,
+                user_id=owner_id,
+                organization_id=organization_id,
+                role="owner",
+                active=True,
+            ),
+            OrganizationMembership(
+                id=f"membership-revoked-{uuid.uuid4().hex[:8]}",
+                tenant_id=tenant_id,
+                user_id=f"revoked-{uuid.uuid4().hex[:8]}",
+                organization_id=organization_id,
+                role="member",
+                active=False,
+            ),
+            OnboardingSubmission(
+                id=f"submission-{uuid.uuid4().hex[:8]}",
+                tenant_id=tenant_id,
+                organization_id=organization_id,
+                requested_by_user_id=owner_id,
+                application_reference=f"PG-{uuid.uuid4().hex[:12].upper()}",
+                onboarding_method="SELF_SERVICE",
+                application_status="ACTIVE",
+                current_step="complete",
+                organization_verification_status="VERIFIED",
+                provisioning_status="ACTIVE",
+                integration_status="NOT_CONFIGURED",
+                review_status="approved",
+                activation_workflow_id=f"workflow-{uuid.uuid4().hex[:8]}",
+                idempotency_key=f"idempotency-{uuid.uuid4().hex}",
+                status="approved",
+                created_at=now,
+                updated_at=now,
+            ),
+        ])
+        session.commit()
+
+    revoked_users = []
+    monkeypatch.setattr(
+    AuthRBAC,
+    "verify_token",
+    classmethod(lambda _cls, _token: administrator),
+    )
+    monkeypatch.setattr(
+        AuthRBAC,
+        "check_permission",
+        classmethod(lambda _cls, user, permission: permission in user.permissions),
+    )
+    monkeypatch.setattr(
+        AuthRBAC,
+        "revoke_user_access",
+        classmethod(
+            lambda _cls, user_id, _tenant_id, reason="": revoked_users.append((user_id, reason))
+        ),
+    )
+
+    suspended = app.test_client().post(
+        f"/auth/onboarding/admin/organizations/{organization_id}/lifecycle",
+        headers={"Authorization": "Bearer lifecycle-admin-token"},
+        json={"action": "suspend", "reason": "Customer requested a temporary pause."},
+    )
+    assert suspended.status_code == 200
+    assert suspended.get_json()["status"] == "suspended"
+    assert revoked_users == [(owner_id, "tenant suspend")]
+
+    with SessionLocal() as session:
+        memberships = session.query(OrganizationMembership).filter_by(
+            tenant_id=tenant_id,
+            organization_id=organization_id,
+        ).order_by(OrganizationMembership.user_id.asc()).all()
+        assert sorted(row.active for row in memberships) == [False, True]
+
+    from flask import Flask, jsonify
+
+    access_app = Flask("organization-lifecycle-access-test")
+
+    @access_app.get("/protected")
+    @require_auth("read:settings")
+    def protected_workspace():
+        return jsonify({"status": "available"}), 200
+
+    monkeypatch.setattr(
+        AuthRBAC,
+        "verify_token",
+        classmethod(lambda _cls, _token: owner),
+    )
+    with access_app.test_client() as access_client:
+        denied = access_client.get(
+            "/protected",
+            headers={"Authorization": "Bearer owner-access-token"},
+        )
+    assert denied.status_code == 403
+    assert denied.get_json()["code"] == "ORGANIZATION_ACCESS_RESTRICTED"
+
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(id=owner_id, tenant_id=tenant_id).one()
+        account.attributes = {**account.attributes, "email_verified": False}
+        session.commit()
+    monkeypatch.setattr(
+        AuthRBAC,
+        "verify_token",
+        classmethod(lambda _cls, _token: administrator),
+    )
+    reactivation_blocked = app.test_client().post(
+        f"/auth/onboarding/admin/organizations/{organization_id}/lifecycle",
+        headers={"Authorization": "Bearer lifecycle-admin-token"},
+        json={"action": "reactivate", "reason": "Temporary issue resolved."},
+    )
+    assert reactivation_blocked.status_code == 409
+    assert reactivation_blocked.get_json()["error"] == "reactivation_owner_not_ready"
+
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(id=owner_id, tenant_id=tenant_id).one()
+        account.attributes = {**account.attributes, "email_verified": True}
+        session.commit()
+    reactivated = app.test_client().post(
+        f"/auth/onboarding/admin/organizations/{organization_id}/lifecycle",
+        headers={"Authorization": "Bearer lifecycle-admin-token"},
+        json={"action": "reactivate", "reason": "Temporary issue resolved."},
+    )
+    assert reactivated.status_code == 200
+    assert reactivated.get_json()["status"] == "active"
+
+    with SessionLocal() as session:
+        memberships = session.query(OrganizationMembership).filter_by(
+            tenant_id=tenant_id,
+            organization_id=organization_id,
+        ).order_by(OrganizationMembership.user_id.asc()).all()
+        assert sorted(row.active for row in memberships) == [False, True]
+
+    monkeypatch.setattr(
+        AuthRBAC,
+        "verify_token",
+        classmethod(lambda _cls, _token: owner),
+    )
+    with access_app.test_client() as access_client:
+        restored = access_client.get(
+            "/protected",
+            headers={"Authorization": "Bearer owner-access-token"},
+        )
+    assert restored.status_code == 200
+
+    monkeypatch.setattr(
+        AuthRBAC,
+        "verify_token",
+        classmethod(lambda _cls, _token: administrator),
+    )
+    suspended_again = app.test_client().post(
+        f"/auth/onboarding/admin/organizations/{organization_id}/lifecycle",
+        headers={"Authorization": "Bearer lifecycle-admin-token"},
+        json={"action": "suspend", "reason": "Revalidation test."},
+    )
+    assert suspended_again.status_code == 200
+    with SessionLocal() as session:
+        submission = session.query(OnboardingSubmission).filter_by(
+            tenant_id=tenant_id,
+            organization_id=organization_id,
+        ).one()
+        session.delete(submission)
+        session.commit()
+    reactivation_without_submission = app.test_client().post(
+        f"/auth/onboarding/admin/organizations/{organization_id}/lifecycle",
+        headers={"Authorization": "Bearer lifecycle-admin-token"},
+        json={"action": "reactivate", "reason": "No approved application remains."},
+    )
+    assert reactivation_without_submission.status_code == 409
+    assert reactivation_without_submission.get_json()["error"] == "reactivation_approval_not_ready"
+
+
 def test_assisted_case_assignment_requires_active_staff_and_records_audit_and_notification():
     import json
 
@@ -4870,6 +5089,8 @@ def test_assisted_review_separation_and_information_requests():
     application_reference = f"PG-{uuid.uuid4().hex[:12].upper()}"
     applicant_id = f"applicant-{uuid.uuid4().hex[:12]}"
     reviewer_id = f"reviewer-{uuid.uuid4().hex[:12]}"
+    representative_id = f"operator-{uuid.uuid4().hex[:12]}"
+    unassigned_representative_id = f"operator-{uuid.uuid4().hex[:12]}"
     foreign_user_id = f"foreign-{uuid.uuid4().hex[:12]}"
     now = datetime.now(UTC)
     with SessionLocal() as session:
@@ -4897,11 +5118,29 @@ def test_assisted_review_separation_and_information_requests():
             email=f"{foreign_user_id}@example.com",
             attributes={},
         ))
+        session.add_all([
+            UserAccount(
+                id=representative_id,
+                tenant_id=tenant_id,
+                username=representative_id,
+                status="active",
+                roles=["operator"],
+                attributes={},
+            ),
+            UserAccount(
+                id=unassigned_representative_id,
+                tenant_id=tenant_id,
+                username=unassigned_representative_id,
+                status="active",
+                roles=["operator"],
+                attributes={},
+            ),
+        ])
         session.add(AssistedOnboardingCase(
             id=case_id,
             tenant_id=tenant_id,
             organization_id=organization_id,
-            assigned_to_user_id=None,
+            assigned_to_user_id=representative_id,
             created_by_user_id=f"operations-{uuid.uuid4().hex[:8]}",
             status="submitted",
             encrypted_details="encrypted-assisted-case",
@@ -4957,6 +5196,11 @@ def test_assisted_review_separation_and_information_requests():
             "requested_information": "Confirm the authorized signatory.",
             "responsible_party": "applicant",
             "due_at": (now + timedelta(days=2)).isoformat(),
+        }, {
+            "section": "security_access",
+            "requested_information": "Confirm the assigned representative.",
+            "responsible_party": "representative",
+            "due_at": (now + timedelta(days=2)).isoformat(),
         }],
     }
     with app.test_request_context(
@@ -5003,14 +5247,17 @@ def test_assisted_review_separation_and_information_requests():
         )
     assert review_status == 200
     with SessionLocal() as session:
-        information_request = session.query(OnboardingInformationRequest).filter_by(
+        information_requests = session.query(OnboardingInformationRequest).filter_by(
             tenant_id=tenant_id,
             submission_id=submission_id,
-        ).one()
-        information_request_id = information_request.id
-        assert information_request.status == "open"
-        assert information_request.section == "ownership_contacts"
-        assert "Confirm the authorized signatory." not in information_request.encrypted_request
+        ).all()
+        applicant_request = next(item for item in information_requests if item.responsible_party == "applicant")
+        representative_request = next(item for item in information_requests if item.responsible_party == "representative")
+        information_request_id = applicant_request.id
+        representative_request_id = representative_request.id
+        assert applicant_request.status == "open"
+        assert applicant_request.section == "ownership_contacts"
+        assert "Confirm the authorized signatory." not in applicant_request.encrypted_request
 
     foreign = User(
         user_id=foreign_user_id,
@@ -5067,6 +5314,48 @@ def test_assisted_review_separation_and_information_requests():
         assert information_request.status == "responded"
         assert "The signatory is listed" not in information_request.encrypted_response
 
+    unassigned_representative = User(
+        user_id=unassigned_representative_id,
+        username=unassigned_representative_id,
+        tenant_id=tenant_id,
+        roles=["operator"],
+        permissions=[],
+    )
+    with app.test_request_context(
+        f"/auth/onboarding/information-requests/{representative_request_id}/response",
+        method="POST",
+        json={"response": "An unassigned representative must be denied."},
+    ):
+        g.user = unassigned_representative
+        unassigned_response, unassigned_status = (
+            advanced_features.submit_onboarding_information_request_response.__wrapped__(
+                representative_request_id,
+            )
+        )
+    assert unassigned_status == 404
+    assert unassigned_response.get_json()["error"]["code"] == "information_request_not_found"
+
+    assigned_representative = User(
+        user_id=representative_id,
+        username=representative_id,
+        tenant_id=tenant_id,
+        roles=["operator"],
+        permissions=[],
+    )
+    with app.test_request_context(
+        f"/auth/onboarding/information-requests/{representative_request_id}/response",
+        method="POST",
+        json={"response": "The assigned representative provided the requested detail."},
+    ):
+        g.user = assigned_representative
+        representative_response, representative_status = (
+            advanced_features.submit_onboarding_information_request_response.__wrapped__(
+                representative_request_id,
+            )
+        )
+    assert representative_status == 200
+    assert representative_response.get_json()["information_request"]["status"] == "responded"
+
     with app.test_request_context(
         f"/auth/onboarding/admin/information-requests/{information_request_id}/resolve",
         method="POST",
@@ -5114,7 +5403,7 @@ def test_assisted_review_separation_and_information_requests():
             tenant_id=tenant_id,
             submission_id=submission_id,
             event_type="application_information_request_responded",
-        ).count() == 1
+        ).count() == 2
         assert session.query(OnboardingTimelineEvent).filter_by(
             tenant_id=tenant_id,
             submission_id=submission_id,

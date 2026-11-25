@@ -3,6 +3,7 @@ GET /activity-feed -> read:discrepancies
 GET /analytics/incident-trends -> read:discrepancies
 GET /analytics/operator-stats -> read:discrepancies
 GET /analytics/reconciliation-report -> read:discrepancies
+GET /api/v1/reconciliation/certification -> read:discrepancies
 GET /analytics/resolution-times -> read:discrepancies
 GET /analytics/sla-metrics -> read:discrepancies
 GET /api/v1/catalog/datasets -> read:analytics
@@ -55,6 +56,7 @@ GET /auth/sso/providers -> manage:sso
 GET /auth/users -> manage:users
 GET /auth/verify -> UNMAPPED
 GET /discrepancies -> read:discrepancies
+GET /discrepancies/<discrepancy_id>/events -> read:discrepancies
 GET /discrepancies/export/csv -> read:discrepancies
 GET /docs -> UNMAPPED
 GET /emails/history -> read:discrepancies
@@ -183,6 +185,7 @@ POST /bulk/escalate -> bulk:operations
 POST /discrepancies/<discrepancy_id>/assign -> write:discrepancies
 POST /discrepancies/<discrepancy_id>/notes -> write:discrepancies
 POST /discrepancies/<discrepancy_id>/resolve -> write:discrepancies
+POST /discrepancies/<discrepancy_id>/review -> write:discrepancies
 POST /discrepancies/bulk-resolve -> bulk:operations
 POST /emails/escalation -> write:discrepancies
 POST /emails/reconciliation -> write:discrepancies

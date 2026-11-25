@@ -32,6 +32,7 @@ logger = logging.getLogger("pesaguard.communications.mailer")
 class EmailEvent(str, Enum):
     EMAIL_VERIFY = "EMAIL_VERIFY"
     RESEND_OTP = "RESEND_OTP"
+    REQUEST_TRACKING_OTP = "REQUEST_TRACKING_OTP"
     SESSION_STEP_UP_OTP = "SESSION_STEP_UP_OTP"
     PASSWORD_RESET_OTP = "PASSWORD_RESET_OTP"
     LOGIN_2FA_OTP = "LOGIN_2FA_OTP"
@@ -318,6 +319,14 @@ DEFAULT_REPLY_TO = "support@pesaguard.co.ke"
 _AUTH_DELIVERY_EVENTS = {
     EmailEvent.EMAIL_VERIFY.value,
     EmailEvent.RESEND_OTP.value,
+    EmailEvent.SESSION_STEP_UP_OTP.value,
+    EmailEvent.PASSWORD_RESET_OTP.value,
+    EmailEvent.LOGIN_2FA_OTP.value,
+    EmailEvent.REQUEST_TRACKING_OTP.value,
+    EmailEvent.NEW_LOGIN_DETECTED.value,
+    EmailEvent.PASSWORD_CHANGED.value,
+    EmailEvent.CREDENTIALS_CHANGED.value,
+    "password_reset_link",
     "verification_otp",
     "verification_otp_resend",
 }
@@ -333,6 +342,7 @@ _EVENT_SENDER_TYPES = {
     EmailEvent.SESSION_STEP_UP_OTP.value: "otp",
     EmailEvent.PASSWORD_RESET_OTP.value: "otp",
     EmailEvent.LOGIN_2FA_OTP.value: "otp",
+    EmailEvent.REQUEST_TRACKING_OTP.value: "otp",
     EmailEvent.FIRST_TIME_EMAIL_VERIFIED.value: "welcome",
     EmailEvent.ONBOARDING_COMPLETED.value: "welcome",
     EmailEvent.NEW_LOGIN_DETECTED.value: "security",
@@ -405,7 +415,7 @@ def mask_recipient(email: str) -> str:
 
 
 def last_auth_delivery_errors() -> dict[str, dict[str, object] | None]:
-    """Return sanitized last provider failures for registration and OTP resend."""
+    """Return sanitized last provider failures for authentication emails."""
     with _AUTH_DELIVERY_ERRORS_LOCK:
         return {
             provider: dict(record) if record is not None else None
@@ -660,7 +670,7 @@ def render_application_submission_confirmation(
         preheader="Your onboarding application was successfully submitted. Track its progress and receive updates from PesaGuard.",
         eyebrow="Application received",
         footer_links=(
-            ("PesaGuard website", "https://pesaguard.co.ke"),
+            ("PesaGuard website", "https://www.pesaguard.co.ke"),
             ("Privacy Policy", privacy_url),
             ("Terms of Service", terms_url),
         ),
@@ -680,7 +690,7 @@ def render_application_submission_confirmation(
         "2. Application review: We assess your application and may contact you if additional information is required.\n"
         "3. Workspace preparation: After the required approvals, we prepare your organization's workspace and notify you when it is ready.\n\n"
         "Need assistance? Contact support@pesaguard.co.ke.\n"
-        "Website: https://pesaguard.co.ke\n"
+        "Website: https://www.pesaguard.co.ke\n"
         f"Privacy Policy: {privacy_url}\n"
         f"Terms of Service: {terms_url}\n\n"
         "You do not need to submit another application. Return to your tracking page whenever you need an update."
@@ -739,6 +749,7 @@ def _send(
     reply_to: str | None = None,
     headers: dict[str, str] | None = None,
     tags: list[dict[str, str]] | None = None,
+    correlation_id: str | None = None,
     provider_send: Callable | None = None,
 ) -> MailResult:
     sender = from_email or sender_address(purpose)
@@ -753,6 +764,11 @@ def _send(
             retryable=False,
             error_reason="Email idempotency keys must contain 1 to 256 characters.",
         )
+    if not isinstance(correlation_id, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", correlation_id):
+        correlation_id = None
+    provider_headers = dict(headers or {})
+    if correlation_id:
+        provider_headers.setdefault("X-PesaGuard-Correlation-ID", correlation_id)
     request = NotificationRequest(
         tenant_id="system",
         recipient=to,
@@ -765,9 +781,10 @@ def _send(
             "reply_to": DEFAULT_REPLY_TO,
             "purpose": purpose_name,
             "from_email": sender,
-            **({"headers": headers} if headers else {}),
+            **({"headers": provider_headers} if provider_headers else {}),
             **({"tags": tags} if tags else {}),
         },
+        correlation_id=correlation_id,
     )
     resend_error: Exception | None = None
     diagnostic_provider = os.getenv("PESAGUARD_EMAIL_DIAGNOSTIC_PROVIDER", "").strip().lower()
@@ -789,6 +806,7 @@ def _send(
         _log_delivery_failure(
             purpose_name, "resend_primary", "resend", to, resend_error,
             fallback_message="RESEND_API_KEY is not configured.",
+            correlation_id=correlation_id,
         )
     elif diagnostic_provider != "smtp":
         try:
@@ -835,15 +853,23 @@ def _send(
                     error_name=provider_error_name,
                     provider_message=reason,
                 )
-                _log_delivery_failure(purpose_name, "resend_primary", "resend", to, resend_error)
+                _log_delivery_failure(
+                    purpose_name,
+                    "resend_primary",
+                    "resend",
+                    to,
+                    resend_error,
+                    correlation_id=correlation_id,
+                )
             else:
                 logger.info(
                     "Transactional email accepted (event=%s, step=resend_primary, provider=resend, "
-                    "sender=%s, recipient=%s, message_id=%s).",
+                    "sender=%s, recipient=%s, message_id=%s, correlation_id=%s).",
                     purpose_name,
                     sender,
                     mask_recipient(to),
                     message_id,
+                    correlation_id or "unavailable",
                 )
                 return MailResult(True, message_id=message_id, provider="resend")
         except Exception as exc:  # noqa: BLE001 - any Resend exception must trigger logged SMTP failover
@@ -893,7 +919,14 @@ def _send(
         )
     except Exception as exc:  # noqa: BLE001 - any SMTP exception must be logged and surfaced as failure
         step = "smtp_diagnostic" if diagnostic_provider == "smtp" else "smtp_fallback"
-        _log_delivery_failure(purpose_name, step, "smtp", to, exc)
+        _log_delivery_failure(
+            purpose_name,
+            step,
+            "smtp",
+            to,
+            exc,
+            correlation_id=correlation_id,
+        )
         if diagnostic_provider == "smtp":
             return MailResult(
                 False,
@@ -938,6 +971,7 @@ def _log_delivery_failure(
     error: Exception,
     *,
     fallback_message: str | None = None,
+    correlation_id: str | None = None,
 ) -> None:
     cause = error.__cause__
     error_code = getattr(error, "code", "EMAIL_PROVIDER_EXCEPTION")
@@ -960,12 +994,13 @@ def _log_delivery_failure(
                 "errorName": error_name,
                 "statusCode": status_code,
                 "recipient": masked_recipient,
+                "correlationId": correlation_id,
                 "message": message,
                 "occurredAt": datetime.now(UTC).isoformat(),
             }
     logger.error(
         "Email delivery diagnostic (event=%s, step=%s, provider=%s, errorCode=%s, "
-        "errorName=%s, statusCode=%s, recipient=%s, message=%s).",
+        "errorName=%s, statusCode=%s, recipient=%s, correlation_id=%s, message=%s).",
         event,
         step,
         provider,
@@ -973,6 +1008,7 @@ def _log_delivery_failure(
         error_name,
         status_code,
         masked_recipient,
+        correlation_id or "unavailable",
         message,
     )
 
@@ -1050,6 +1086,42 @@ def send_verification_otp_email(
     )
 
 
+def send_request_tracking_otp_email(
+    *, to: str, code: str, reference: str, challenge_id: str,
+) -> MailResult:
+    if not re.fullmatch(r"[0-9]{6}", code):
+        raise ValueError("Request tracking codes must contain six digits.")
+    if not re.fullmatch(r"[A-Z0-9-]{8,32}", reference):
+        raise ValueError("Request reference is invalid.")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", challenge_id):
+        raise ValueError("Request tracking challenge ID is invalid.")
+
+    subject = "Your PesaGuard request tracking code"
+    text = (
+        f"Use this six-digit code to access request {reference}: {code}\n\n"
+        "The code expires in five minutes and can only be used once. "
+        "If you did not request it, you can safely ignore this email."
+    )
+    markup = _layout(
+        "Track your request",
+        "<p>Use this six-digit code to securely access your PesaGuard request:</p>"
+        f'<p style="font-size:32px;font-weight:700;letter-spacing:8px">{html.escape(code)}</p>'
+        f"<p>Request reference: <strong>{html.escape(reference)}</strong></p>"
+        "<p>This code expires in five minutes and can only be used once. "
+        "Never share it with anyone.</p>",
+        preheader="Your secure PesaGuard request tracking code.",
+        eyebrow="Request Update",
+    )
+    return _send(
+        to=to,
+        subject=subject,
+        text=text,
+        markup=markup,
+        purpose=EmailEvent.REQUEST_TRACKING_OTP,
+        idempotency_key=f"request-tracking-otp-{challenge_id}",
+    )
+
+
 def send_resend_otp_email(
     *, to: str, code: str, expires_in_minutes: int, user_id: str, otp_window_id: str,
 ) -> MailResult:
@@ -1090,6 +1162,7 @@ def send_password_reset_email(
     user_id: str,
     reset_id: str,
     expires_in_minutes: int = 15,
+    correlation_id: str | None = None,
 ) -> MailResult:
     safe_reset_url = _safe_one_time_url(reset_url, path="/reset-password")
     if safe_reset_url is None:
@@ -1132,6 +1205,7 @@ def send_password_reset_email(
         idempotency_key=f"password-reset-link/{user_id}/{reset_id}",
         from_email="PesaGuard Security <security@pesaguard.co.ke>",
         reply_to=DEFAULT_REPLY_TO,
+        correlation_id=correlation_id,
     )
 
 

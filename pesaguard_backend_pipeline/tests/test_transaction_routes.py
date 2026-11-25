@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib
 import io
 from dataclasses import replace
+from datetime import UTC
 
 import pytest
 
@@ -470,8 +471,90 @@ def test_import_history_is_paginated_and_tenant_scoped(dashboard_api, monkeypatc
     assert failed.status_code == 200
     assert failed.get_json()["total"] == 1
 
+
+def test_expected_ledger_routes_preview_idempotency_and_tenant_scope(dashboard_api, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from action_audit import ActionAuditEntry
+    from batch_ingestion import ObjectStorage
+    from expected_ledger import ExpectedLedgerImportService
+    from models import ExpectedLedgerEntry
+
+    dashboard = dashboard_api
+    client = dashboard.app.test_client()
+    principal = SimpleNamespace(tenant_id="tenant-upload", user_id="user-upload")
+    monkeypatch.setattr(dashboard, "get_current_user", lambda: principal)
+    dashboard.AuditBase.metadata.create_all(dashboard.primary_engine)
+    monkeypatch.setattr(
+        dashboard,
+        "expected_ledger_import_service",
+        ExpectedLedgerImportService(ObjectStorage(str(tmp_path / "objects"))),
+    )
+    csv_bytes = (
+        b"expected_reference,amount,currency,payer_phone,expected_at\n"
+        b"invoice-1,12.30,KES,0712345678,2026-03-01T12:00:00+03:00\n"
+    )
+
+    preview = client.post(
+        "/api/v1/expected-ledger/preview",
+        data={"file": (io.BytesIO(csv_bytes), "ledger.csv")},
+        content_type="multipart/form-data",
+    )
+    assert preview.status_code == 200
+    assert preview.json["records_accepted"] == 1
+
+    headers = {"Idempotency-Key": "expected-ledger-request-1"}
+    created = client.post(
+        "/api/v1/expected-ledger/imports",
+        data={"file": (io.BytesIO(csv_bytes), "ledger.csv")},
+        headers=headers,
+        content_type="multipart/form-data",
+    )
+    replay = client.post(
+        "/api/v1/expected-ledger/imports",
+        data={"file": (io.BytesIO(csv_bytes), "ledger.csv")},
+        headers=headers,
+        content_type="multipart/form-data",
+    )
+    conflict = client.post(
+        "/api/v1/expected-ledger/imports",
+        data={
+            "file": (
+                io.BytesIO(csv_bytes.replace(b"12.30", b"13.30")),
+                "ledger.csv",
+            )
+        },
+        headers=headers,
+        content_type="multipart/form-data",
+    )
+    assert created.status_code == 202
+    assert replay.status_code == 200
+    assert replay.json["idempotent_replay"] is True
+    assert replay.json["import_id"] == created.json["import_id"]
+    assert conflict.status_code == 409
+    assert conflict.json["error"] == "idempotency_conflict"
+
+    listing = client.get("/api/v1/expected-ledger/imports")
+    assert listing.status_code == 200
+    assert listing.json["total"] == 1
+    assert listing.json["items"][0]["import_id"] == created.json["import_id"]
+
+    principal.tenant_id = "tenant-other"
+    hidden = client.get(
+        f"/api/v1/expected-ledger/imports/{created.json['import_id']}"
+    )
+    assert hidden.status_code == 404
+
+    with dashboard.transaction_event_store.Session() as session:
+        assert session.query(ExpectedLedgerEntry).count() == 0
+        assert session.query(ActionAuditEntry).filter_by(
+            tenant_id="tenant-upload",
+            resource_type="expected_ledger_import",
+        ).count() == 1
+
+
 def test_reconciliation_results_collection_is_paginated_filtered_and_tenant_scoped(dashboard_api):
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     from models import ReconciliationMatch
 
@@ -481,13 +564,13 @@ def test_reconciliation_results_collection_is_paginated_filtered_and_tenant_scop
             ReconciliationMatch(
                 id="match-a", tenant_id="tenant-a", transaction_id="txn-a",
                 matched_record={"phone_number": "254700000000"}, matching_rules=["amount_exact"],
-                match_score=0.98, match_timestamp=datetime.now(timezone.utc),
+                match_score=0.98, match_timestamp=datetime.now(UTC),
                 engine_version="test", status="MATCHED", processing_latency_ms=12.5,
             ),
             ReconciliationMatch(
                 id="match-b", tenant_id="tenant-b", transaction_id="txn-b",
                 matched_record=None, matching_rules=[], match_score=0.0,
-                match_timestamp=datetime.now(timezone.utc), engine_version="test",
+                match_timestamp=datetime.now(UTC), engine_version="test",
                 status="UNMATCHED", processing_latency_ms=15.0,
             ),
         ])
@@ -517,15 +600,15 @@ def test_reconciliation_results_collection_is_paginated_filtered_and_tenant_scop
     assert invalid.get_json()["error"] == "invalid_status_filter"
 
 def test_fraud_assessment_collection_is_tenant_scoped_and_filters_risk_level(dashboard_api):
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     from models import FraudRiskAssessment
 
     session = dashboard_api.transaction_event_store.Session()
     try:
         session.add_all([
-            FraudRiskAssessment(id="risk-a", tenant_id="tenant-a", transaction_id="txn-a", risk_score=0.91, risk_level="HIGH", action="review", reason_codes=["velocity"], model_version="test-v1", rules_triggered=["velocity"], features={}, created_at=datetime.now(timezone.utc)),
-            FraudRiskAssessment(id="risk-b", tenant_id="tenant-b", transaction_id="txn-b", risk_score=0.99, risk_level="CRITICAL", action="review", reason_codes=["velocity"], model_version="test-v1", rules_triggered=["velocity"], features={}, created_at=datetime.now(timezone.utc)),
+            FraudRiskAssessment(id="risk-a", tenant_id="tenant-a", transaction_id="txn-a", risk_score=0.91, risk_level="HIGH", action="review", reason_codes=["velocity"], model_version="test-v1", rules_triggered=["velocity"], features={}, created_at=datetime.now(UTC)),
+            FraudRiskAssessment(id="risk-b", tenant_id="tenant-b", transaction_id="txn-b", risk_score=0.99, risk_level="CRITICAL", action="review", reason_codes=["velocity"], model_version="test-v1", rules_triggered=["velocity"], features={}, created_at=datetime.now(UTC)),
         ])
         session.commit()
     finally:

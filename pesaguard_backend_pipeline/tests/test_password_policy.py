@@ -1,5 +1,4 @@
 import pytest
-
 from test_config import configure_test_database
 
 configure_test_database()
@@ -42,12 +41,27 @@ def test_passphrase_policy_change_and_admin_reset(client, monkeypatch):
         json={"email": email, "token": registration.get_json()["verification_token"], "tenant_id": tenant_id},
     )
     assert verification.status_code == 200
-    access_token = verification.get_json()["access_token"]
-    headers = {"Authorization": f"Bearer {access_token}"}
-
     with SessionLocal() as session:
         account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
-        admin_token = AuthRBAC.generate_token(account.id, account.username, tenant_id, ["admin"])
+        account.attributes = {**(account.attributes or {}), "onboarding_completed": True}
+        session.commit()
+        access_token = AuthRBAC.generate_token(
+            account.id,
+            account.username,
+            tenant_id,
+            ["customer-user"],
+            email_verified=True,
+            onboarding_completed=True,
+        )
+        admin_token = AuthRBAC.generate_token(
+            account.id,
+            account.username,
+            tenant_id,
+            ["admin"],
+            email_verified=True,
+            onboarding_completed=True,
+        )
+    headers = {"Authorization": f"Bearer {access_token}"}
     policy_update = client.put(
         "/api/v1/iam/password-policy",
         headers={"Authorization": f"Bearer {admin_token}"},
@@ -70,7 +84,14 @@ def test_passphrase_policy_change_and_admin_reset(client, monkeypatch):
 
     with SessionLocal() as session:
         account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
-        admin_token = AuthRBAC.generate_token(account.id, account.username, tenant_id, ["admin"])
+        admin_token = AuthRBAC.generate_token(
+            account.id,
+            account.username,
+            tenant_id,
+            ["admin"],
+            email_verified=True,
+            onboarding_completed=True,
+        )
     reset = client.post(
         f"/auth/admin/users/{account.id}/password-reset",
         headers={"Authorization": f"Bearer {admin_token}"},

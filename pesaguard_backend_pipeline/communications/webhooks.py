@@ -10,6 +10,8 @@ from typing import Any, Mapping
 
 from sqlalchemy.orm import Session
 
+from models import EmailNotification
+
 from .core.enums import NotificationStatus
 from .models import CommunicationDeliveryReport, CommunicationNotification, CommunicationWebhookEvent
 from .core.state_machine import transition
@@ -353,12 +355,22 @@ def process_resend_delivery_event(
     notification = session.query(CommunicationNotification).filter_by(
         provider="resend", provider_message_id=provider_message_id
     ).one_or_none()
+    auth_email = None
+    if notification is None:
+        auth_email = session.query(EmailNotification).filter_by(
+            provider="resend",
+            provider_message_id=provider_message_id,
+        ).one_or_none()
     now = datetime.now(timezone.utc)
-    event_payload = {"type": event_type, "data": dict(data)}
+    event_payload = dict(payload)
     if existing is None:
         event = CommunicationWebhookEvent(
             id=f"communication_webhook_{uuid.uuid4().hex}",
-            tenant_id=notification.tenant_id if notification is not None else None,
+            tenant_id=(
+                notification.tenant_id if notification is not None
+                else auth_email.tenant_id if auth_email is not None
+                else None
+            ),
             provider="resend",
             provider_event_id=provider_event_id,
             event_type=event_type,
@@ -376,9 +388,11 @@ def process_resend_delivery_event(
         event.attempt_count = (event.attempt_count or 0) + 1
         if notification is not None:
             event.tenant_id = notification.tenant_id
+        elif auth_email is not None:
+            event.tenant_id = auth_email.tenant_id
         event.status = "received"
         event.last_error = None
-    if notification is None:
+    if notification is None and auth_email is None:
         event.processing_status = "unprocessed"
         event.status = "unmatched"
         event.last_error = "Resend callback does not reference a known PesaGuard email notification"
@@ -386,32 +400,59 @@ def process_resend_delivery_event(
         return {"status": "pending_review", "event_id": event.id}
 
     status = _RESEND_EVENT_STATUSES[event_type]
-    current = NotificationStatus(notification.status)
+    if notification is not None:
+        current = NotificationStatus(notification.status)
     # Provider events can arrive out of order. Never regress a delivered/opened
     # message because a delayed "sent" event arrived afterwards. A bounce or
     # complaint is authoritative and may supersede a prior delivery/open event.
     terminal = {NotificationStatus.BOUNCED, NotificationStatus.COMPLAINED,
                 NotificationStatus.FAILED, NotificationStatus.REJECTED}
-    if current not in terminal:
-        if status in terminal:
-            notification.status = status.value
-        else:
-            try:
-                notification.status = transition(current, status)
-            except ValueError:
-                pass
-    if status == NotificationStatus.DELIVERED and notification.delivered_at is None:
-        notification.delivered_at = now
-        if notification.submitted_at is None:
-            notification.submitted_at = now
-    if status in {NotificationStatus.FAILED, NotificationStatus.BOUNCED, NotificationStatus.COMPLAINED,
-                  NotificationStatus.REJECTED} and notification.failed_at is None:
-        notification.failed_at = now
-    notification.updated_at = now
+    if notification is not None:
+        if current not in terminal:
+            if status in terminal:
+                notification.status = status.value
+            else:
+                try:
+                    notification.status = transition(current, status)
+                except ValueError:
+                    pass
+        if status == NotificationStatus.DELIVERED and notification.delivered_at is None:
+            notification.delivered_at = now
+            if notification.submitted_at is None:
+                notification.submitted_at = now
+        if status in {NotificationStatus.FAILED, NotificationStatus.BOUNCED, NotificationStatus.COMPLAINED,
+                      NotificationStatus.REJECTED} and notification.failed_at is None:
+            notification.failed_at = now
+        notification.updated_at = now
+    if auth_email is not None:
+        current_delivery_status = auth_email.delivery_status
+        terminal_delivery_statuses = {
+            NotificationStatus.BOUNCED,
+            NotificationStatus.COMPLAINED,
+            NotificationStatus.FAILED,
+            NotificationStatus.REJECTED,
+        }
+        delivery_order = {
+            "unknown": -1,
+            NotificationStatus.ACCEPTED.value: 0,
+            NotificationStatus.SUBMITTED.value: 1,
+            NotificationStatus.SENT.value: 2,
+            NotificationStatus.DELIVERED.value: 3,
+            NotificationStatus.OPENED.value: 4,
+            NotificationStatus.CLICKED.value: 5,
+        }
+        if current_delivery_status not in {status.value for status in terminal_delivery_statuses}:
+            if status in terminal_delivery_statuses or delivery_order.get(status.value, -1) >= delivery_order.get(current_delivery_status, -1):
+                auth_email.delivery_status = status.value
+        auth_email.delivery_updated_at = now
+        if status == NotificationStatus.DELIVERED and auth_email.delivered_at is None:
+            auth_email.delivered_at = now
+        if status in terminal_delivery_statuses and auth_email.failed_at is None:
+            auth_email.failed_at = now
     session.add(CommunicationDeliveryReport(
         id=f"delivery_{uuid.uuid4().hex}",
-        notification_id=notification.id,
-        tenant_id=notification.tenant_id,
+        notification_id=notification.id if notification is not None else None,
+        tenant_id=notification.tenant_id if notification is not None else auth_email.tenant_id,
         provider="resend",
         provider_event_id=provider_event_id,
         status=status.value,
@@ -423,6 +464,18 @@ def process_resend_delivery_event(
     event.status = "processed"
     event.processed_at = now
     session.flush()
-    _publish_status_event(notification, "resend", provider_message_id)
-    return {"status": "processed", "event_id": event.id, "notification_id": notification.id,
-            "delivery_status": notification.status}
+    if notification is not None:
+        _publish_status_event(notification, "resend", provider_message_id)
+        tracked_id = notification.id
+        delivery_status = notification.status
+    else:
+        tracked_id = auth_email.id
+        delivery_status = auth_email.delivery_status
+    return {
+        "status": "processed",
+        "event_id": event.id,
+        "notification_id": notification.id if notification is not None else None,
+        "email_notification_id": auth_email.id if auth_email is not None else None,
+        "tracked_id": tracked_id,
+        "delivery_status": delivery_status,
+    }

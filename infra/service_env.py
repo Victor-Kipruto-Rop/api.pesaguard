@@ -33,8 +33,16 @@ RUNTIME_PREFIXES = (
     "DATA_",
     "OUTBOX_",
     "QUEUE_",
-    "REST_CONNECTOR_",
+    "INTERNAL_LEDGER_",
 )
+
+LEDGER_CONNECTOR_NAMES = {
+    "PESAGUARD_LEDGER_CONNECTORS_JSON",
+    "INTERNAL_LEDGER_DATABASE_URL",
+    "INTERNAL_LEDGER_TENANT_ID",
+    "INTERNAL_LEDGER_RECORDS_TABLE",
+    "INTERNAL_LEDGER_POSTGRES_MAPPING",
+}
 
 EXCLUDED_NAMES = {
     "DATABASE_URL",
@@ -164,12 +172,12 @@ def service_values(service: str, values: dict[str, str | None]) -> dict[str, str
             "PESAGUARD_ALERTMANAGER_WEBHOOK_SECRET",
         }
     elif service == "reconciliation_job":
-        allowed = BASE_NAMES | {
+        allowed = BASE_NAMES | LEDGER_CONNECTOR_NAMES | {
             "PESAGUARD_PAYLOAD_ENCRYPTION_KEY",
             "PESAGUARD_PAYLOAD_ENCRYPTION_KEY_PREVIOUS",
         }
     elif service == "workflow_scheduler":
-        allowed = BASE_NAMES | {
+        allowed = BASE_NAMES | LEDGER_CONNECTOR_NAMES | {
             "PESAGUARD_WORKFLOW_SCHEDULER_INTERVAL_SECONDS",
             "PESAGUARD_WORKFLOW_SCHEDULER_BATCH",
             "PESAGUARD_STATUS_MONITOR_INTERVAL_SECONDS",
@@ -183,11 +191,20 @@ def service_values(service: str, values: dict[str, str | None]) -> dict[str, str
             "PESAGUARD_NOTIFICATION_TOPIC",
         }
     elif service == "rq_worker":
-        allowed = BASE_NAMES | {
+        allowed = BASE_NAMES | LEDGER_CONNECTOR_NAMES | {
             "JWT_SECRET_KEY",
             "WEBHOOK_SECRET_KEY",
+            "PESAGUARD_IMPORT_STORAGE_BACKEND",
+            "PESAGUARD_IMPORT_MAX_BYTES",
+            "PESAGUARD_IMPORT_MAX_RECORDS",
             "PESAGUARD_PAYLOAD_ENCRYPTION_KEY",
             "PESAGUARD_PAYLOAD_ENCRYPTION_KEY_PREVIOUS",
+            "CLOUDFLARE_R2_ACCOUNT_ID",
+            "CLOUDFLARE_R2_ACCESS_KEY_ID",
+            "CLOUDFLARE_R2_SECRET_ACCESS_KEY",
+            "CLOUDFLARE_R2_BUCKET",
+            "CLOUDFLARE_R2_REGION",
+            "CLOUDFLARE_R2_ENDPOINT",
             "DARAJA_BASE_URL",
             "DARAJA_CONSUMER_KEY",
             "DARAJA_CONSUMER_SECRET",
@@ -200,6 +217,8 @@ def service_values(service: str, values: dict[str, str | None]) -> dict[str, str
             "MPESA_CREDENTIALS_ENCRYPTION_KEY_PREVIOUS",
             "MPESA_CREDENTIALS_ENCRYPTION_KEY_PREVIOUS_VERSION",
         }
+    elif service == "dashboard_api":
+        allowed = set(selected) - LEDGER_CONNECTOR_NAMES
     else:
         allowed = set(selected)
 

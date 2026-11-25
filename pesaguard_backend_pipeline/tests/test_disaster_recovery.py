@@ -1,6 +1,8 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from pesaguard_backend_pipeline import backup_postgres
 
 
@@ -29,8 +31,8 @@ def test_restore_validation_checks_structural_and_business_gates(monkeypatch):
         "SELECT count(*) FROM pg_indexes WHERE tablename IN ('transactions', 'processed_transactions', 'transaction_outbox')": "9",
         "SELECT count(*) FROM processed_transactions pt LEFT JOIN transactions t ON pt.transaction_id = t.id WHERE t.id IS NULL": "0",
         "SELECT count(*) FROM discrepancies d WHERE NOT EXISTS (SELECT 1 FROM action_audit_entries a WHERE a.details::text LIKE '%' || d.id::text || '%')": "0",
-        "SELECT COALESCE(SUM(trans_amount), 0) FROM transactions": "150.00",
-        "SELECT COALESCE(SUM(amount), 0) FROM reconciliation_matches WHERE amount IS NOT NULL": "150.00",
+        "SELECT COALESCE(SUM(trans_amount), 0) FROM transactions": "9007199254740993.01",
+        "SELECT COALESCE(SUM(amount), 0) FROM reconciliation_matches WHERE amount IS NOT NULL": "9007199254740993.01",
     }
     monkeypatch.setattr(validate_restore, "_query", lambda _url, sql: responses[sql])
     result = validate_restore.validate("postgresql://test")
@@ -38,6 +40,16 @@ def test_restore_validation_checks_structural_and_business_gates(monkeypatch):
     assert result["counts"]["transactions"] == 10
     assert result["audit_rows"] == 10
     assert result["reconciliation_rows"] == 8
+    assert result["transaction_amount_sum"] == "9007199254740993.01"
+    assert result["reconciliation_amount_sum"] == "9007199254740993.01"
+
+
+@pytest.mark.parametrize("value", ["not-a-number", "NaN", "Infinity"])
+def test_restore_validation_rejects_invalid_financial_totals(value):
+    from pesaguard_backend_pipeline.operations.validate_restore import _financial_total
+
+    with pytest.raises(RuntimeError, match="invalid financial total"):
+        _financial_total(value)
 
 
 def test_restore_validation_detects_integrity_violation(monkeypatch):

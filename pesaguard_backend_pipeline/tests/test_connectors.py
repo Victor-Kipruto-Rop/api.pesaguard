@@ -1,9 +1,19 @@
+import json
 from datetime import datetime, timezone
+from decimal import Decimal
 from types import SimpleNamespace
 
 import requests
+import pytest
 
-from base_connector import GoogleSheetsConnector, RestConnector
+from base_connector import (
+    ConnectorConfigurationError,
+    ConnectorUnavailableError,
+    ConnectorRegistry,
+    GoogleSheetsConnector,
+    PostgresConnector,
+    RestConnector,
+)
 from connectors.registry import get_connector
 from event_store import ProcessResult
 from ingestion import IngestionService
@@ -75,8 +85,96 @@ def test_rest_connector_does_not_log_credentials_from_endpoint_or_exception(capl
 
     connector._session.get = fail_request
     with caplog.at_level("ERROR", logger="pesaguard.connectors"):
-        assert connector.fetch_recent_records() == []
+        with pytest.raises(ConnectorUnavailableError):
+            connector.fetch_recent_records()
 
     assert secret not in caplog.text
     assert "ledger.example.test" not in caplog.text
     assert "error_type=ConnectionError" in caplog.text
+
+
+def test_postgres_connector_returns_decimal_records_and_bounds_candidates(monkeypatch):
+    observed = {}
+    timestamp = datetime.now(timezone.utc)
+
+    class Result:
+        def fetchall(self):
+            return [("order-1", Decimal("12.30"), "254700000000", timestamp, "paid")]
+
+    class Connection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def execute(self, query, parameters):
+            observed["query"] = str(query)
+            observed["parameters"] = parameters
+            return Result()
+
+    class Engine:
+        def connect(self):
+            return Connection()
+
+    connector = PostgresConnector("postgresql://ledger.invalid/test")
+    monkeypatch.setattr(connector, "_get_engine", lambda: Engine())
+
+    records = connector.fetch_candidate_records(
+        amount=Decimal("12.30"),
+        tolerance=Decimal("0.10"),
+        limit=10_000,
+    )
+
+    assert records == [{
+        "internal_ref": "order-1",
+        "amount": Decimal("12.30"),
+        "phone_number": "254700000000",
+        "timestamp": timestamp.isoformat(),
+        "status": "paid",
+    }]
+    assert isinstance(records[0]["amount"], Decimal)
+    assert observed["parameters"]["limit"] == 5000
+    assert "LIMIT :limit" in observed["query"]
+    assert observed["parameters"]["lower_amount"] == Decimal("12.20")
+
+
+def test_missing_postgres_connection_is_not_a_successful_empty_result():
+    connector = PostgresConnector("")
+
+    with pytest.raises(ConnectorConfigurationError):
+        connector.fetch_recent_records()
+
+
+def test_connector_registry_never_uses_application_database_url(monkeypatch):
+    monkeypatch.delenv("PESAGUARD_LEDGER_CONNECTORS_JSON", raising=False)
+    monkeypatch.delenv("INTERNAL_LEDGER_DATABASE_URL", raising=False)
+    monkeypatch.setenv("DATABASE_URL", "postgresql://application.invalid/pesaguard")
+
+    registry = ConnectorRegistry.from_env()
+
+    assert registry.get_connector("default") is None
+
+
+def test_connector_registry_loads_explicit_tenant_mapping(monkeypatch):
+    monkeypatch.delenv("INTERNAL_LEDGER_DATABASE_URL", raising=False)
+    monkeypatch.setenv(
+        "PESAGUARD_LEDGER_CONNECTORS_JSON",
+        json.dumps({
+            "tenant-a": {
+                "type": "postgres",
+                "connection_string": "postgresql://ledger.invalid/tenant_a",
+            },
+            "tenant-b": {
+                "type": "rest",
+                "endpoint": "https://ledger.example.test/api",
+                "auth_value": "secret-value",
+            },
+        }),
+    )
+
+    registry = ConnectorRegistry.from_env()
+
+    assert isinstance(registry.get_connector("tenant-a"), PostgresConnector)
+    assert registry.get_connector("tenant-a") is not registry.get_connector("tenant-b")
+    assert registry.get_connector("tenant-c") is None

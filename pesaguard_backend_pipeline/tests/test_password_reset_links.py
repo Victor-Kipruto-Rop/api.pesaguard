@@ -9,7 +9,7 @@ import pytest
 from action_audit import ActionAuditEntry
 from app_4_advanced_features import SessionLocal, app
 from communications import mailer
-from models import PasswordCredential, PasswordResetState, UserAccount, UserSession
+from models import EmailNotification, PasswordCredential, PasswordResetState, UserAccount, UserSession
 
 
 @pytest.fixture
@@ -89,7 +89,7 @@ def test_forgot_password_is_generic_normalizes_email_and_throttles_per_email(cli
 
 
 def test_forgot_password_stays_generic_when_email_delivery_fails(client, monkeypatch):
-    email, _tenant_id = _register_verified_user(client, monkeypatch)
+    email, tenant_id = _register_verified_user(client, monkeypatch)
     monkeypatch.setattr(
         advanced_features,
         "send_password_reset_email",
@@ -98,11 +98,112 @@ def test_forgot_password_stays_generic_when_email_delivery_fails(client, monkeyp
             error_code="EMAIL_DELIVERY_FAILED",
         ),
     )
+    correlation_id = "recovery-provider-failure-01"
 
-    response = client.post("/auth/forgot-password", json={"email": email})
+    response = client.post(
+        "/auth/forgot-password",
+        json={"email": email},
+        headers={"X-Correlation-ID": correlation_id},
+    )
 
     assert response.status_code == 202
     assert response.get_json() == {"status": "accepted"}
+    with SessionLocal() as session:
+        notification = session.query(EmailNotification).filter_by(
+            tenant_id=tenant_id,
+            recipient_email=email,
+            report_type="password_reset",
+        ).one()
+        assert notification.delivery_status == "failed"
+        assert notification.provider_message_id is None
+        assert notification.correlation_id == correlation_id
+
+
+def test_reset_email_provider_acceptance_and_resend_delivery_are_tracked(client, monkeypatch):
+    email, tenant_id = _register_verified_user(client, monkeypatch)
+    monkeypatch.setattr(
+        advanced_features,
+        "send_password_reset_email",
+        lambda **_kwargs: SimpleNamespace(
+            ok=True,
+            message_id="re_password_reset_delivery",
+            provider="resend",
+            error_code=None,
+        ),
+    )
+    correlation_id = "recovery-correlation-01"
+
+    response = client.post(
+        "/auth/forgot-password",
+        json={"email": email},
+        headers={"X-Correlation-ID": correlation_id},
+    )
+
+    assert response.status_code == 202
+    with SessionLocal() as session:
+        notification = session.query(EmailNotification).filter_by(
+            tenant_id=tenant_id,
+            recipient_email=email,
+            report_type="password_reset",
+        ).one()
+        assert notification.provider == "resend"
+        assert notification.provider_message_id == "re_password_reset_delivery"
+        assert notification.delivery_status == "accepted"
+        assert notification.correlation_id == correlation_id
+
+        from communications.webhooks import process_resend_delivery_event
+
+        payload = {
+            "type": "email.delivered",
+            "created_at": "2025-01-01T00:00:00Z",
+            "data": {"email_id": "re_password_reset_delivery"},
+        }
+        delivered = process_resend_delivery_event(
+            session,
+            provider_event_id="recovery-delivery-event-01",
+            event_type="email.delivered",
+            payload=payload,
+            raw_body=b'{"type":"email.delivered","created_at":"2025-01-01T00:00:00Z","data":{"email_id":"re_password_reset_delivery"}}',
+        )
+        assert delivered["status"] == "processed"
+        assert delivered["delivery_status"] == "delivered"
+        from communications.models import CommunicationWebhookEvent
+
+        webhook_event = session.query(CommunicationWebhookEvent).filter_by(
+            provider="resend",
+            provider_event_id="recovery-delivery-event-01",
+            event_type="email.delivered",
+        ).one()
+        assert webhook_event.payload == payload
+        late_sent = process_resend_delivery_event(
+            session,
+            provider_event_id="recovery-delivery-event-02",
+            event_type="email.sent",
+            payload={
+                "type": "email.sent",
+                "data": {"email_id": "re_password_reset_delivery"},
+            },
+            raw_body=b'{"type":"email.sent","data":{"email_id":"re_password_reset_delivery"}}',
+        )
+        assert late_sent["delivery_status"] == "delivered"
+        duplicate = process_resend_delivery_event(
+            session,
+            provider_event_id="recovery-delivery-event-01",
+            event_type="email.delivered",
+            payload=payload,
+            raw_body=b'{"type":"email.delivered","created_at":"2025-01-01T00:00:00Z","data":{"email_id":"re_password_reset_delivery"}}',
+        )
+        assert duplicate["status"] == "duplicate"
+        session.commit()
+
+    with SessionLocal() as session:
+        notification = session.query(EmailNotification).filter_by(
+            tenant_id=tenant_id,
+            recipient_email=email,
+            report_type="password_reset",
+        ).one()
+        assert notification.delivery_status == "delivered"
+        assert notification.delivered_at is not None
 
 
 def test_forgot_password_applies_ip_rate_limit(client, monkeypatch):
@@ -308,7 +409,7 @@ def test_reset_email_payload_uses_security_sender_and_sequential_resend_smtp_fal
     assert "15 minutes" in email_request.message
     assert "ignore this email" in email_request.message
     assert "Reset your password" in payload["html"]
-    assert 'background-color:#eaf7f0' in payload["html"]
+    assert 'background-color:#145c3d' in payload["html"]
     assert 'background-color:#0B0F14' not in payload["html"]
     assert 'background-color:#121212' not in payload["html"]
     assert 'href="https://app.pesaguard.co.ke/reset-password?token=sample-secret-token-0123456789-abcdefgh"' in payload["html"]

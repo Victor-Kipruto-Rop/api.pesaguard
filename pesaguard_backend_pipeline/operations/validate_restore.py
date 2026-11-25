@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import subprocess
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
@@ -27,6 +28,16 @@ def _query(database_url: str, sql: str) -> str:
     if result.returncode:
         raise RuntimeError(result.stderr.strip())
     return result.stdout.strip()
+
+
+def _financial_total(value: str) -> str:
+    try:
+        total = Decimal(value or "0")
+    except InvalidOperation:
+        raise RuntimeError("restore validation returned an invalid financial total") from None
+    if not total.is_finite():
+        raise RuntimeError("restore validation returned an invalid financial total")
+    return format(total, "f")
 
 
 def validate(database_url: str) -> dict[str, object]:
@@ -59,9 +70,11 @@ def validate(database_url: str) -> dict[str, object]:
     )
 
     # Financial integrity: transaction and reconciliation totals must remain readable.
-    transaction_amount_sum = float(_query(database_url, "SELECT COALESCE(SUM(trans_amount), 0) FROM transactions") or 0)
-    reconciliation_amount_sum = float(
-        _query(database_url, "SELECT COALESCE(SUM(amount), 0) FROM reconciliation_matches WHERE amount IS NOT NULL") or 0
+    transaction_amount_sum = _financial_total(
+        _query(database_url, "SELECT COALESCE(SUM(trans_amount), 0) FROM transactions")
+    )
+    reconciliation_amount_sum = _financial_total(
+        _query(database_url, "SELECT COALESCE(SUM(amount), 0) FROM reconciliation_matches WHERE amount IS NOT NULL")
     )
 
     integrity_ok = (

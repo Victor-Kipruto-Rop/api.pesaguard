@@ -1,6 +1,8 @@
 import importlib
+import io
 import os
 import tempfile
+import uuid
 
 import pytest
 from auth_rbac import AuthRBAC
@@ -88,6 +90,163 @@ def test_workflow_records_are_persisted_and_tenant_scoped(workflow_client):
     listed = client.get("/api/v1/data-quality-findings", headers=headers)
     assert listed.get_json()["total"] == 1
     assert all(row["tenant_id"] == "tenant-a" for row in listed.get_json()["items"])
+
+
+def test_support_request_submission_queues_notification_and_admin_queue_is_restricted(workflow_client, monkeypatch):
+    client, app_module, headers = workflow_client
+    import workflow_api
+
+    invalid = client.post(
+        "/api/v1/support-cases",
+        headers=headers,
+        json={
+            "title": "Workspace access",
+            "description": "We cannot sign in to the workspace.",
+            "payload": {"category": "account_access", "request_type": "unknown"},
+        },
+    )
+    assert invalid.status_code == 400
+
+    created = client.post(
+        "/api/v1/support-cases",
+        headers=headers,
+        json={
+            "title": "Workspace access",
+            "description": "We cannot sign in to the workspace.",
+            "payload": {"category": "account_access", "request_type": "issue"},
+        },
+    )
+    assert created.status_code == 201
+    draft = created.get_json()["item"]
+    assert draft["status"] == "draft"
+    assert draft["payload"]["attachments"] == []
+
+    monkeypatch.setenv("PESAGUARD_SUPPORT_RECIPIENT", "support@example.com")
+    queued = []
+
+    class StubEmailService:
+        def __init__(self, _session, provider=None):
+            pass
+
+        def enqueue(self, notification):
+            queued.append(notification)
+
+    monkeypatch.setattr(workflow_api, "EmailService", StubEmailService)
+    monkeypatch.setattr(workflow_api, "build_default_provider_for_channel", lambda _channel: object())
+
+    submitted = client.post(
+        f"/api/v1/support-cases/{draft['id']}/submit",
+        headers=headers,
+    )
+    assert submitted.status_code == 201
+    submitted_item = submitted.get_json()["item"]
+    assert submitted_item["status"] == "open"
+    assert submitted_item["payload"]["request_reference"].startswith("PG-SUP-")
+    assert len(queued) == 1
+    assert queued[0].recipient == "support@example.com"
+    assert queued[0].idempotency_key == f"support-case-submission:{draft['id']}"
+
+    replay = client.post(f"/api/v1/support-cases/{draft['id']}/submit", headers=headers)
+    assert replay.status_code == 200
+    assert replay.get_json()["idempotent_replay"] is True
+    assert len(queued) == 1
+
+    denied = client.get("/api/v1/admin/support-cases", headers=headers)
+    assert denied.status_code == 403
+
+    from auth_seed import seed_account
+
+    seed_account(
+        app_module.SessionLocal,
+        user_id="support-platform-admin",
+        tenant_id="platform",
+        roles=["platform-admin"],
+    )
+    admin_token = AuthRBAC.generate_token(
+        user_id="support-platform-admin",
+        username="support-platform-admin",
+        tenant_id="platform",
+        roles=["platform-admin"],
+    )
+    admin_queue = client.get(
+        "/api/v1/admin/support-cases",
+        headers={"Authorization": f"Bearer {admin_token}"},
+    )
+    assert admin_queue.status_code == 200
+    assert admin_queue.get_json()["total"] == 1
+    assert admin_queue.get_json()["items"][0]["id"] == draft["id"]
+
+
+def test_support_request_attachments_use_tenant_scoped_storage(workflow_client, monkeypatch):
+    client, _, headers = workflow_client
+    import workflow_api
+
+    created = client.post(
+        "/api/v1/support-cases",
+        headers=headers,
+        json={
+            "title": "Upload supporting document",
+            "description": "Please review the attached report for this workspace.",
+            "payload": {"category": "data_import", "request_type": "question"},
+        },
+    )
+    assert created.status_code == 201
+    record_id = created.get_json()["item"]["id"]
+    stored = {}
+
+    class StubR2Storage:
+        def put_stream(self, key, stream, _content_type):
+            stored[key] = stream.read()
+
+        def open_stream(self, key):
+            return io.BytesIO(stored[key])
+
+        def delete(self, key):
+            stored.pop(key, None)
+
+    monkeypatch.setattr(workflow_api, "R2ObjectStore", StubR2Storage)
+    invalid = client.post(
+        f"/api/v1/support-cases/{record_id}/attachments",
+        headers=headers,
+        data={
+            "upload_id": str(uuid.uuid4()),
+            "file": (io.BytesIO(b"not a pdf"), "report.pdf", "application/pdf"),
+        },
+        content_type="multipart/form-data",
+    )
+    assert invalid.status_code == 400
+
+    upload_id = str(uuid.uuid4())
+    uploaded = client.post(
+        f"/api/v1/support-cases/{record_id}/attachments",
+        headers=headers,
+        data={
+            "upload_id": upload_id,
+            "file": (io.BytesIO(b"%PDF-1.7\nsafe report"), "report.pdf", "application/pdf"),
+        },
+        content_type="multipart/form-data",
+    )
+    assert uploaded.status_code == 201
+    attachment = uploaded.get_json()["attachment"]
+    download = client.get(
+        f"/api/v1/support-cases/{record_id}/attachments/{attachment['id']}",
+        headers=headers,
+    )
+    assert download.status_code == 200
+    assert download.data.startswith(b"%PDF-1.7")
+    assert download.headers["Cache-Control"] == "private, no-store"
+
+    other_tenant_token = AuthRBAC.generate_token(
+        user_id="workflow-admin-b",
+        username="workflow-admin-b",
+        tenant_id="tenant-b",
+        roles=["admin"],
+    )
+    cross_tenant = client.get(
+        f"/api/v1/support-cases/{record_id}/attachments/{attachment['id']}",
+        headers={"Authorization": f"Bearer {other_tenant_token}"},
+    )
+    assert cross_tenant.status_code == 404
 
 
 def test_settlement_and_refund_apis_only_record_review_requests(workflow_client):

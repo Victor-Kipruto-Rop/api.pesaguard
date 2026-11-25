@@ -22,6 +22,10 @@ def test_loads_literal_values(env_file):
     assert os.environ["ENV_LOADER_TEST"] == "literal ${UNCHANGED} # value"
 
 
+def test_default_environment_file_is_repository_root():
+    assert environment.DEFAULT_ENV_FILE == Path(environment.__file__).resolve().parents[1] / ".env"
+
+
 @pytest.mark.parametrize("value", ["runtime-value", ""])
 def test_process_values_win(monkeypatch, env_file, value):
     monkeypatch.setenv("ENV_LOADER_TEST", value)

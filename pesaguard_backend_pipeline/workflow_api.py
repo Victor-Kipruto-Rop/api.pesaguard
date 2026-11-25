@@ -7,18 +7,27 @@ at the configured time. Report runs execute a bounded persisted-data summary.
 """
 from __future__ import annotations
 
+import html
+import os
+import re
 from datetime import datetime, timezone
 import uuid
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from typing import Any
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, Response, current_app, jsonify, request, stream_with_context
 from sqlalchemy import func
+from werkzeug.utils import secure_filename
 
 from auth_rbac import get_current_user, require_auth
 from action_audit import ActionAuditRecord, persist_audit_event
+from communications.application.email_service import EmailService
+from communications.core.enums import CommunicationChannel, CommunicationPriority
+from communications.core.interfaces import NotificationRequest
+from communications.providers.factory import build_default_provider_for_channel
 from models import DeletionRequest, Discrepancy, Transaction
 from deletion_workflow import DeletionWorkflow, DeletionWorkflowError
+from r2_storage import R2ConfigurationError, R2ObjectStore, R2StorageError
 from workflow_models import TenantWorkflowRecord
 
 DOMAIN_PATHS = {
@@ -45,7 +54,7 @@ VALID_STATUSES = {
     "report_run": {"requested", "queued", "running", "completed", "failed", "cancelled"},
     "fraud_investigation": {"open", "triage", "in_progress", "needs_information", "resolved", "closed"},
     "privacy_request": {"requested", "pending_review", "approved", "rejected", "completed", "failed"},
-    "support_case": {"open", "triage", "in_progress", "needs_information", "resolved", "closed"},
+    "support_case": {"draft", "open", "triage", "in_progress", "needs_information", "resolved", "closed"},
 }
 # Client-supplied status is restricted to safe initial states. Terminal/review states
 # must be reached through the versioned transition path and its role checks.
@@ -60,10 +69,27 @@ INITIAL_STATUSES = {
     "report_run": {"requested"},
     "fraud_investigation": {"open"},
     "privacy_request": {"requested"},
-    "support_case": {"open"},
+    "support_case": {"draft"},
 }
 TITLE_LIMIT = 200
 DESCRIPTION_LIMIT = 4000
+SUPPORT_CATEGORIES = {
+    "account_access",
+    "data_import",
+    "reconciliation",
+    "integrations",
+    "billing",
+    "other",
+}
+SUPPORT_REQUEST_TYPES = {"question", "issue", "feature_request", "data_correction", "other"}
+SUPPORT_ATTACHMENT_LIMIT = 5
+SUPPORT_ATTACHMENT_MAX_BYTES = 10 * 1024 * 1024
+SUPPORT_ATTACHMENT_TYPES = {
+    "pdf": ("application/pdf", b"%PDF-"),
+    "jpg": ("image/jpeg", b"\xff\xd8\xff"),
+    "jpeg": ("image/jpeg", b"\xff\xd8\xff"),
+    "png": ("image/png", b"\x89PNG\r\n\x1a\n"),
+}
 
 ALLOWED_TRANSITIONS = {
     "reconciliation_run": {
@@ -317,6 +343,20 @@ def create_workflow_blueprint(session_factory):
                 return None, "evidence must be a list with at most 100 items"
             if any(not isinstance(item, dict) for item in evidence):
                 return None, "each evidence item must be an object"
+        elif domain == "support_case":
+            if not isinstance(description, str) or len(description.strip()) < 10:
+                return None, "description must be at least 10 characters"
+            if payload.get("category") not in SUPPORT_CATEGORIES:
+                return None, "category must be a supported request category"
+            if payload.get("request_type") not in SUPPORT_REQUEST_TYPES:
+                return None, "request_type must be a supported request type"
+            if creating:
+                if set(payload) != {"category", "request_type"}:
+                    return None, "only category and request_type may be supplied"
+            elif set(payload) - {
+                "category", "request_type", "request_reference", "attachments", "submitted_at",
+            }:
+                return None, "support request payload contains unsupported fields"
         return {"title": title.strip() if isinstance(title, str) else None,
                 "description": description,
                 "payload": payload,
@@ -398,7 +438,7 @@ def create_workflow_blueprint(session_factory):
             "report_run": "requested",
             "fraud_investigation": "open",
             "privacy_request": "requested",
-            "support_case": "open",
+            "support_case": "draft",
         }[domain]
         if domain == "scheduled_reconciliation" and status == "scheduled" and valid["payload"].get("enabled", True) is not True:
             return jsonify({"error": "schedule_disabled", "message": "A disabled schedule cannot be created in scheduled status."}), 400
@@ -434,6 +474,12 @@ def create_workflow_blueprint(session_factory):
                 session.close()
         session = session_factory()
         try:
+            if domain == "support_case":
+                valid["payload"] = {
+                    "category": valid["payload"]["category"],
+                    "request_type": valid["payload"]["request_type"],
+                    "attachments": [],
+                }
             record = TenantWorkflowRecord(
                 tenant_id=tenant_id, domain=domain, status=status,
                 title=valid["title"], description=valid["description"],
@@ -477,6 +523,8 @@ def create_workflow_blueprint(session_factory):
             return error
         session, record = result
         try:
+            if domain == "support_case" and "payload" in body:
+                return jsonify({"error": "support_payload_read_only", "message": "Support request details and attachment metadata cannot be replaced."}), 400
             if body.get("version") is not None and body["version"] != record.version:
                 return jsonify({"error": "version_conflict", "message": "The record changed; reload it before retrying.", "current_version": record.version}), 409
             validation_body = body
@@ -561,7 +609,8 @@ def create_workflow_blueprint(session_factory):
         bp.add_url_rule(f"/api/v1/{slug}", endpoint=f"list_{endpoint}", view_func=require_auth(read_permission)(_make_list(domain, _list_domain)), methods=["GET"])
         bp.add_url_rule(f"/api/v1/{slug}", endpoint=f"create_{endpoint}", view_func=require_auth(write_permission)(_make_create(domain, _create_domain)), methods=["POST"])
         bp.add_url_rule(f"/api/v1/{slug}/<record_id>", endpoint=f"get_{endpoint}", view_func=require_auth(read_permission)(_make_get(domain, _get_domain_record, _serialize)), methods=["GET"])
-        bp.add_url_rule(f"/api/v1/{slug}/<record_id>", endpoint=f"update_{endpoint}", view_func=require_auth(write_permission)(_make_update(domain, _update_domain)), methods=["PATCH"])
+        if domain != "support_case":
+            bp.add_url_rule(f"/api/v1/{slug}/<record_id>", endpoint=f"update_{endpoint}", view_func=require_auth(write_permission)(_make_update(domain, _update_domain)), methods=["PATCH"])
 
     @bp.post("/api/v1/privacy-requests/<record_id>/execute")
     @require_auth("write:settings")
@@ -774,6 +823,468 @@ def create_workflow_blueprint(session_factory):
         except Exception:
             session.rollback()
             return jsonify({"error": "evidence_persistence_failed", "message": "Evidence could not be attached."}), 500
+        finally:
+            session.close()
+
+    def support_attachment_key(tenant_id: str, record_id: str, attachment_id: str) -> str:
+        safe_tenant = re.sub(r"[^A-Za-z0-9._-]", "_", tenant_id)
+        return f"support-case-attachments/{safe_tenant}/{record_id}/{attachment_id}"
+
+    @bp.patch("/api/v1/support-cases/<record_id>")
+    @require_auth("write:settings")
+    def update_support_case_draft(record_id: str):
+        tenant_id, user_id = _tenant_user()
+        if not tenant_id:
+            return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+        body, error = _json_object()
+        if error:
+            return error
+        if set(body) - {"title", "description", "category", "request_type", "version"}:
+            return jsonify({"error": "unsupported_field", "message": "Only draft request details can be changed."}), 400
+        if not {"title", "description", "category", "request_type"}.issubset(body):
+            return jsonify({"error": "validation_error", "message": "Title, description, category, and request type are required."}), 400
+        validation, message = _validate("support_case", {
+            "title": body.get("title"),
+            "description": body.get("description"),
+            "payload": {
+                "category": body.get("category"),
+                "request_type": body.get("request_type"),
+            },
+        })
+        if message:
+            return jsonify({"error": "validation_error", "message": message}), 400
+        with session_factory() as session:
+            record = session.query(TenantWorkflowRecord).filter_by(
+                id=record_id, tenant_id=tenant_id, domain="support_case",
+            ).with_for_update().one_or_none()
+            if record is None:
+                return jsonify({"error": "not_found", "message": "Support request was not found."}), 404
+            if record.status != "draft":
+                return jsonify({"error": "request_already_submitted", "message": "Only draft requests can be changed."}), 409
+            if body.get("version") is not None and body["version"] != record.version:
+                return jsonify({"error": "version_conflict", "message": "The draft changed; reload it before retrying.", "current_version": record.version}), 409
+            record.title = validation["title"]
+            record.description = validation["description"].strip()
+            payload = dict(record.payload or {})
+            payload.update(validation["payload"])
+            record.payload = payload
+            record.updated_by = user_id
+            record.updated_at = datetime.now(timezone.utc)
+            record.version += 1
+            _record_workflow_audit(
+                session, tenant_id=tenant_id, user_id=user_id,
+                action="configuration.updated", domain="support_case", record_id=record.id,
+                operation="draft_updated", version=record.version,
+            )
+            try:
+                session.commit()
+            except Exception as error:
+                session.rollback()
+                current_app.logger.error(
+                    "Support request draft could not be updated (record_id=%s error_type=%s).",
+                    record_id,
+                    type(error).__name__,
+                )
+                return jsonify({"error": "support_request_update_failed", "message": "The draft request could not be updated."}), 500
+            return jsonify({"item": _serialize(record)})
+
+    def authorized_platform_admin():
+        user = get_current_user()
+        return bool(
+            user
+            and getattr(user, "principal_type", "user") == "user"
+            and "platform-admin" in set(getattr(user, "roles", []) or [])
+            and "manage:all_tenants" in set(getattr(user, "permissions", []) or [])
+        )
+
+    @bp.get("/api/v1/admin/support-cases/<record_id>/attachments/<attachment_id>")
+    @require_auth("manage:all_tenants")
+    def download_admin_support_case_attachment(record_id: str, attachment_id: str):
+        if not authorized_platform_admin():
+            return jsonify({"error": "forbidden", "message": "Access is not permitted."}), 403
+        with session_factory() as session:
+            record = session.query(TenantWorkflowRecord).filter_by(
+                id=record_id, domain="support_case",
+            ).one_or_none()
+            if record is None or record.status == "draft":
+                return jsonify({"error": "not_found", "message": "Support request was not found."}), 404
+            attachment = next(
+                (item for item in (record.payload or {}).get("attachments", []) if item.get("id") == attachment_id),
+                None,
+            )
+            if attachment is None:
+                return jsonify({"error": "not_found", "message": "Document was not found."}), 404
+            object_key = support_attachment_key(record.tenant_id, record_id, attachment_id)
+            filename = secure_filename(attachment["file_name"]) or "support-document"
+            content_type = attachment["content_type"]
+        try:
+            stream = R2ObjectStore().open_stream(object_key)
+        except (R2ConfigurationError, R2StorageError) as error:
+            current_app.logger.error(
+                "Support request attachment retrieval failed (record_id=%s error_type=%s).",
+                record_id,
+                type(error).__name__,
+            )
+            return jsonify({"error": "attachment_unavailable", "message": "This document is temporarily unavailable."}), 503
+        return Response(
+            stream,
+            mimetype=content_type,
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Cache-Control": "private, no-store",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    @bp.post("/api/v1/support-cases/<record_id>/attachments")
+    @require_auth("write:settings")
+    def upload_support_case_attachment(record_id: str):
+        tenant_id, user_id = _tenant_user()
+        if not tenant_id:
+            return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+        if request.content_length is None or request.content_length > SUPPORT_ATTACHMENT_MAX_BYTES + 65536:
+            return jsonify({"error": "attachment_too_large", "message": "Each attachment must be 10 MB or smaller."}), 413
+        uploaded = request.files.get("file")
+        try:
+            upload_id = str(uuid.UUID(request.form.get("upload_id", "")))
+        except (ValueError, AttributeError):
+            return jsonify({"error": "invalid_upload_id", "message": "Refresh the page and try again."}), 400
+        if uploaded is None or not uploaded.filename:
+            return jsonify({"error": "file_required", "message": "Choose a document to attach."}), 400
+        filename = secure_filename(os.path.basename(uploaded.filename))[:180]
+        extension = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+        expected = SUPPORT_ATTACHMENT_TYPES.get(extension)
+        if not filename or expected is None:
+            return jsonify({"error": "unsupported_file_type", "message": "Attach a PDF, JPEG, or PNG document."}), 400
+        try:
+            uploaded.stream.seek(0, os.SEEK_END)
+            size = uploaded.stream.tell()
+            uploaded.stream.seek(0)
+        except (AttributeError, OSError):
+            return jsonify({"error": "invalid_file", "message": "This document could not be read."}), 400
+        if size <= 0 or size > SUPPORT_ATTACHMENT_MAX_BYTES:
+            return jsonify({"error": "attachment_too_large", "message": "Each attachment must be between 1 byte and 10 MB."}), 413
+        signature = uploaded.stream.read(len(expected[1]))
+        uploaded.stream.seek(0)
+        if uploaded.mimetype != expected[0] or not signature.startswith(expected[1]):
+            return jsonify({"error": "invalid_file_type", "message": "The document content does not match its file type."}), 400
+
+        with session_factory() as session:
+            record = session.query(TenantWorkflowRecord).filter_by(
+                id=record_id, tenant_id=tenant_id, domain="support_case",
+            ).one_or_none()
+            if record is None:
+                return jsonify({"error": "not_found", "message": "Support request was not found."}), 404
+            payload = dict(record.payload or {})
+            attachments = list(payload.get("attachments") or [])
+            existing = next((item for item in attachments if item.get("upload_id") == upload_id), None)
+            if existing is not None:
+                if existing.get("file_name") != filename or existing.get("size_bytes") != size:
+                    return jsonify({"error": "upload_id_conflict", "message": "Choose the file again before retrying."}), 409
+                return jsonify({"item": _serialize(record), "attachment": existing}), 200
+            if record.status != "draft":
+                return jsonify({"error": "request_already_submitted", "message": "Documents can only be attached to a draft request."}), 409
+            if len(attachments) >= SUPPORT_ATTACHMENT_LIMIT:
+                return jsonify({"error": "attachment_limit_reached", "message": "A request can include at most five documents."}), 409
+
+        object_key = support_attachment_key(tenant_id, record_id, upload_id)
+        try:
+            R2ObjectStore().put_stream(object_key, uploaded.stream, expected[0])
+        except (R2ConfigurationError, R2StorageError) as error:
+            current_app.logger.error(
+                "Support request attachment storage failed (record_id=%s error_type=%s).",
+                record_id,
+                type(error).__name__,
+            )
+            return jsonify({"error": "attachment_storage_unavailable", "message": "Document storage is temporarily unavailable. Try again shortly."}), 503
+
+        with session_factory() as session:
+            record = session.query(TenantWorkflowRecord).filter_by(
+                id=record_id, tenant_id=tenant_id, domain="support_case",
+            ).with_for_update().one_or_none()
+            if record is None or record.status != "draft":
+                try:
+                    R2ObjectStore().delete(object_key)
+                except (R2ConfigurationError, R2StorageError) as error:
+                    current_app.logger.error(
+                        "Unattached support document cleanup failed (record_id=%s error_type=%s).",
+                        record_id,
+                        type(error).__name__,
+                    )
+                return jsonify({"error": "request_unavailable", "message": "The draft request is no longer available."}), 409
+            payload = dict(record.payload or {})
+            attachments = list(payload.get("attachments") or [])
+            if len(attachments) >= SUPPORT_ATTACHMENT_LIMIT:
+                try:
+                    R2ObjectStore().delete(object_key)
+                except (R2ConfigurationError, R2StorageError) as error:
+                    current_app.logger.error(
+                        "Unattached support document cleanup failed (record_id=%s error_type=%s).",
+                        record_id,
+                        type(error).__name__,
+                    )
+                return jsonify({"error": "attachment_limit_reached", "message": "A request can include at most five documents."}), 409
+            attachment = {
+                "id": upload_id,
+                "upload_id": upload_id,
+                "file_name": filename,
+                "content_type": expected[0],
+                "size_bytes": size,
+                "uploaded_at": datetime.now(timezone.utc).isoformat(),
+            }
+            attachments.append(attachment)
+            payload["attachments"] = attachments
+            record.payload = payload
+            record.updated_by = user_id
+            record.updated_at = datetime.now(timezone.utc)
+            record.version += 1
+            _record_workflow_audit(
+                session, tenant_id=tenant_id, user_id=user_id,
+                action="configuration.updated", domain="support_case", record_id=record.id,
+                operation="attachment_added", version=record.version,
+            )
+            try:
+                session.commit()
+            except Exception as error:
+                session.rollback()
+                try:
+                    R2ObjectStore().delete(object_key)
+                except (R2ConfigurationError, R2StorageError) as cleanup_error:
+                    current_app.logger.error(
+                        "Unattached support document cleanup failed (record_id=%s error_type=%s).",
+                        record_id,
+                        type(cleanup_error).__name__,
+                    )
+                current_app.logger.error(
+                    "Support request attachment metadata could not be saved (record_id=%s error_type=%s).",
+                    record_id,
+                    type(error).__name__,
+                )
+                return jsonify({"error": "attachment_persistence_failed", "message": "The document could not be attached. Try again."}), 500
+            return jsonify({"item": _serialize(record), "attachment": attachment}), 201
+
+    @bp.get("/api/v1/support-cases/<record_id>/attachments/<attachment_id>")
+    @require_auth("read:settings")
+    def download_support_case_attachment(record_id: str, attachment_id: str):
+        tenant_id, _ = _tenant_user()
+        if not tenant_id:
+            return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+        with session_factory() as session:
+            record = session.query(TenantWorkflowRecord).filter_by(
+                id=record_id, tenant_id=tenant_id, domain="support_case",
+            ).one_or_none()
+            if record is None:
+                return jsonify({"error": "not_found", "message": "Support request was not found."}), 404
+            attachment = next(
+                (item for item in (record.payload or {}).get("attachments", []) if item.get("id") == attachment_id),
+                None,
+            )
+            if attachment is None:
+                return jsonify({"error": "not_found", "message": "Document was not found."}), 404
+            object_key = support_attachment_key(tenant_id, record_id, attachment_id)
+            filename = secure_filename(attachment["file_name"]) or "support-document"
+            content_type = attachment["content_type"]
+        try:
+            stream = R2ObjectStore().open_stream(object_key)
+        except (R2ConfigurationError, R2StorageError) as error:
+            current_app.logger.error(
+                "Support request attachment retrieval failed (record_id=%s error_type=%s).",
+                record_id,
+                type(error).__name__,
+            )
+            return jsonify({"error": "attachment_unavailable", "message": "This document is temporarily unavailable."}), 503
+        return Response(
+            stream,
+            mimetype=content_type,
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Cache-Control": "private, no-store",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    @bp.post("/api/v1/support-cases/<record_id>/submit")
+    @require_auth("write:settings")
+    def submit_support_case(record_id: str):
+        tenant_id, user_id = _tenant_user()
+        if not tenant_id:
+            return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+        from public_contact import configured_contact_recipient
+
+        with session_factory() as session:
+            record = session.query(TenantWorkflowRecord).filter_by(
+                id=record_id, tenant_id=tenant_id, domain="support_case",
+            ).with_for_update().one_or_none()
+            if record is None:
+                return jsonify({"error": "not_found", "message": "Support request was not found."}), 404
+            if record.status != "draft":
+                if record.status == "open":
+                    return jsonify({"item": _serialize(record), "idempotent_replay": True}), 200
+                return jsonify({"error": "request_already_submitted", "message": "This support request is no longer a draft."}), 409
+            recipient = configured_contact_recipient("support")
+            if not recipient:
+                return jsonify({"error": "support_notification_unavailable", "message": "Support request delivery is temporarily unavailable. Please try again later."}), 503
+            payload = dict(record.payload or {})
+            now = datetime.now(timezone.utc)
+            reference = f"PG-SUP-{now:%Y}-{uuid.uuid4().hex[:10].upper()}"
+            subject = f"New PesaGuard support request: {reference}"
+            text = (
+                "A new support request is ready in the PesaGuard support queue.\n\n"
+                f"Reference: {reference}\n"
+                f"Category: {payload['category']}\n"
+                f"Request type: {payload['request_type']}\n"
+                f"Title: {record.title}\n"
+            )
+            markup = (
+                "<h2>New PesaGuard support request</h2>"
+                f"<p><strong>Reference:</strong> {html.escape(reference)}</p>"
+                f"<p><strong>Category:</strong> {html.escape(payload['category'])}</p>"
+                f"<p><strong>Request type:</strong> {html.escape(payload['request_type'])}</p>"
+                f"<p><strong>Title:</strong> {html.escape(record.title)}</p>"
+                "<p>Open the authenticated PesaGuard support request queue to review the request.</p>"
+            )
+            try:
+                provider = build_default_provider_for_channel(CommunicationChannel.EMAIL)
+                EmailService(session, provider=provider).enqueue(NotificationRequest(
+                    tenant_id="pesaguard-platform-support",
+                    recipient=recipient,
+                    message=text,
+                    channel=CommunicationChannel.EMAIL,
+                    priority=CommunicationPriority.HIGH,
+                    idempotency_key=f"support-case-submission:{record.id}",
+                    correlation_id=record.id,
+                    variables={
+                        "subject": subject,
+                        "html": markup,
+                        "reply_to": "support@pesaguard.co.ke",
+                        "purpose": "tenant_support_case",
+                        "support_case_id": record.id,
+                    },
+                ))
+            except Exception as error:
+                session.rollback()
+                current_app.logger.error(
+                    "Support request notification could not be queued (record_id=%s error_type=%s).",
+                    record.id,
+                    type(error).__name__,
+                )
+                return jsonify({"error": "support_notification_unavailable", "message": "Support request delivery is temporarily unavailable. Please try again later."}), 503
+            payload["request_reference"] = reference
+            payload["submitted_at"] = now.isoformat()
+            record.payload = payload
+            record.status = "open"
+            record.updated_by = user_id
+            record.updated_at = now
+            record.version += 1
+            _record_workflow_audit(
+                session, tenant_id=tenant_id, user_id=user_id,
+                action="configuration.updated", domain="support_case", record_id=record.id,
+                operation="submitted", version=record.version,
+            )
+            try:
+                session.commit()
+            except Exception as error:
+                session.rollback()
+                current_app.logger.error(
+                    "Support request submission could not be committed (record_id=%s error_type=%s).",
+                    record_id,
+                    type(error).__name__,
+                )
+                return jsonify({"error": "support_request_submission_failed", "message": "The support request could not be submitted. Please try again."}), 500
+            return jsonify({"item": _serialize(record), "idempotent_replay": False}), 201
+
+    @bp.get("/api/v1/admin/support-cases")
+    @require_auth("manage:all_tenants")
+    def list_admin_support_cases():
+        user = get_current_user()
+        if not (
+            user
+            and getattr(user, "principal_type", "user") == "user"
+            and "platform-admin" in set(getattr(user, "roles", []) or [])
+            and "manage:all_tenants" in set(getattr(user, "permissions", []) or [])
+        ):
+            return jsonify({"error": "forbidden", "message": "Access is not permitted."}), 403
+        try:
+            page = max(1, min(1_000_000, int(request.args.get("page", "1"))))
+            per_page = max(1, min(100, int(request.args.get("per_page", "25"))))
+        except ValueError:
+            return jsonify({"error": "invalid_pagination", "message": "page and per_page must be integers."}), 400
+        status = request.args.get("status", "").strip()
+        if status and status not in VALID_STATUSES["support_case"] - {"draft"}:
+            return jsonify({"error": "invalid_status", "message": "Unsupported support request status."}), 400
+        session = session_factory()
+        try:
+            query = session.query(TenantWorkflowRecord).filter(
+                TenantWorkflowRecord.domain == "support_case",
+                TenantWorkflowRecord.status != "draft",
+            )
+            if status:
+                query = query.filter(TenantWorkflowRecord.status == status)
+            total = query.count()
+            records = query.order_by(
+                TenantWorkflowRecord.created_at.desc(),
+                TenantWorkflowRecord.id.desc(),
+            ).offset((page - 1) * per_page).limit(per_page).all()
+            return jsonify({
+                "items": [_serialize(item) for item in records],
+                "page": page,
+                "per_page": per_page,
+                "total": total,
+            })
+        finally:
+            session.close()
+
+    @bp.patch("/api/v1/admin/support-cases/<record_id>")
+    @require_auth("manage:all_tenants")
+    def update_admin_support_case(record_id: str):
+        user = get_current_user()
+        if not (
+            user
+            and getattr(user, "principal_type", "user") == "user"
+            and "platform-admin" in set(getattr(user, "roles", []) or [])
+            and "manage:all_tenants" in set(getattr(user, "permissions", []) or [])
+        ):
+            return jsonify({"error": "forbidden", "message": "Access is not permitted."}), 403
+        body, error = _json_object()
+        if error:
+            return error
+        if set(body) != {"status", "version"} or not isinstance(body.get("version"), int) or isinstance(body.get("version"), bool):
+            return jsonify({"error": "invalid_request", "message": "A support status and current version are required."}), 400
+        status = body.get("status")
+        if status not in VALID_STATUSES["support_case"] - {"draft"}:
+            return jsonify({"error": "invalid_status", "message": "Choose a supported support request status."}), 400
+        session = session_factory()
+        record = session.query(TenantWorkflowRecord).filter_by(
+            id=record_id, domain="support_case",
+        ).with_for_update().one_or_none()
+        if record is None:
+            session.close()
+            return jsonify({"error": "not_found", "message": "Support request was not found."}), 404
+        try:
+            if body["version"] != record.version:
+                return jsonify({"error": "version_conflict", "message": "The support request changed; reload it before retrying.", "current_version": record.version}), 409
+            if status != record.status and status not in ALLOWED_TRANSITIONS["support_case"].get(record.status, set()):
+                return jsonify({"error": "invalid_status_transition", "message": "This support request cannot move to the selected status."}), 409
+            if status != record.status:
+                record.status = status
+                record.updated_by = str(getattr(user, "user_id", "") or "")
+                record.updated_at = datetime.now(timezone.utc)
+                record.version += 1
+                _record_workflow_audit(
+                    session, tenant_id=record.tenant_id, user_id=record.updated_by,
+                    action="configuration.updated", domain="support_case", record_id=record.id,
+                    operation="admin_status_updated", version=record.version,
+                )
+            session.commit()
+            return jsonify({"item": _serialize(record)})
+        except Exception as error:
+            session.rollback()
+            current_app.logger.error(
+                "Support request review could not be saved (record_id=%s error_type=%s).",
+                record_id,
+                type(error).__name__,
+            )
+            return jsonify({"error": "support_request_update_failed", "message": "The support request could not be updated."}), 500
         finally:
             session.close()
 

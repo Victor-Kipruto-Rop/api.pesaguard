@@ -17,6 +17,9 @@ def test_authoritative_openapi_contract_covers_required_domains():
         "/transactions/search",
         "/reconciliation/requests",
         "/reconciliation/{transaction_id}",
+        "/expected-ledger/preview",
+        "/expected-ledger/imports",
+        "/expected-ledger/imports/{import_id}",
         "/fraud/analyse",
         "/fraud/{transaction_id}",
         "/auth/login",
@@ -75,7 +78,7 @@ def test_authoritative_contract_operations_match_registered_routes():
                     parameter.get("$ref")
                     for parameter in operation.get("parameters", [])
                 } >= {"#/components/parameters/TenantHeader"}
-                if method == "post":
+                if method == "post" and operation.get("x-idempotency-required", True):
                     assert "#/components/parameters/IdempotencyKey" in {
                         parameter.get("$ref")
                         for parameter in operation["parameters"]

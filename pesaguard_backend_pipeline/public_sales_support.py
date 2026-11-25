@@ -28,6 +28,7 @@ from public_contact import (
     _release_hourly_reservations,
     _reserve_hourly_submission,
 )
+from public_contact_lifecycle import record_initial_status
 from rate_limiter import RateLimiter, rate_limit
 from security_helpers import get_client_ip
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -66,6 +67,7 @@ SALES_INTERESTS = frozenset({
     "Enterprise partnership",
 })
 SUPPORT_CATEGORIES = frozenset({
+    "Technical support",
     "Login and account access",
     "M-Pesa integration",
     "Transaction reconciliation",
@@ -75,11 +77,14 @@ SUPPORT_CATEGORIES = frozenset({
     "Reports",
     "API and webhooks",
     "Notifications and email",
-    "Security concerns",
-    "Security",
     "Other",
 })
-SUPPORT_PRIORITIES = frozenset({"low", "normal", "high", "critical"})
+SUPPORT_CUSTOMER_IMPACTS = frozenset({
+    "routine",
+    "workaround_available",
+    "workflow_disrupted",
+    "production_blocked",
+})
 
 
 def _optional_text(payload: dict[str, Any], key: str, maximum: int) -> tuple[str, str | None]:
@@ -192,9 +197,9 @@ def _validate_support(payload: dict[str, Any]) -> tuple[dict[str, str], dict[str
     category = _clean_text(payload.get("issue_category"))
     if category not in SUPPORT_CATEGORIES:
         errors["issue_category"] = "Choose an issue category."
-    priority = _clean_text(payload.get("priority"))
-    if priority not in SUPPORT_PRIORITIES:
-        errors["priority"] = "Choose a valid priority."
+    customer_impact = _clean_text(payload.get("customer_impact", "routine"))
+    if customer_impact not in SUPPORT_CUSTOMER_IMPACTS:
+        errors["customer_impact"] = "Choose a valid impact description."
     subject = _clean_text(payload.get("subject"))
     if not subject or len(subject) < 3 or len(subject) > 160 or "\n" in subject or "\r" in subject:
         errors["subject"] = "Enter a subject between 3 and 160 characters."
@@ -217,6 +222,7 @@ def _validate_support(payload: dict[str, Any]) -> tuple[dict[str, str], dict[str
         "message": message or "",
     }, {
         "issue_category": category or "",
+        "customer_reported_impact": customer_impact or "",
         "tenant_reference": tenant_reference,
         "external_reference": external_reference,
     }, errors
@@ -268,7 +274,7 @@ def create_public_sales_support_blueprint(
         try:
             sla_due_at = enquiry_sla_deadline(
                 enquiry_type,
-                payload.get("priority", "normal"),
+                "normal",
             )
         except ValueError as error:
             current_app.logger.error(
@@ -373,10 +379,15 @@ def create_public_sales_support_blueprint(
                     subject=values["subject"],
                     message=values["message"],
                     status="open" if enquiry_type == "support" else "new",
-                    priority=payload.get("priority", "normal"),
+                    priority="normal",
                     sla_due_at=sla_due_at,
                 )
                 session.add(enquiry)
+                record_initial_status(
+                    session,
+                    enquiry,
+                    actor_type="customer",
+                )
                 session.add(PublicContactMessage(
                     id=str(uuid.uuid4()),
                     enquiry_id=enquiry_id,

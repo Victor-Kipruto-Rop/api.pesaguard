@@ -2,6 +2,30 @@
 
 **Final release decision: NOT READY**
 
+The Phase 8 workflow now has a fail-closed evidence-presence gate tied to the
+exact source revision and scanned image digest that passed staging, and waits
+for Render's production deployment status before health checks. This is release
+control code only; it does not establish that the referenced approvals or
+external evidence exist. The production environment must still be configured
+with required reviewers and reviewed evidence references.
+
+## Phase 8 external-gate recheck — 2026-11-24
+
+Read-only inspection of the GitHub `production` environment found:
+
+- No required reviewers in the environment protection rules.
+- No production environment variables or secrets configured, including the
+  release evidence JSON, Render deployment hook/API key, health URL, or service ID.
+- A deployment branch policy limited to `main`.
+- The latest recorded `PesaGuard Release` run (2026-11-06, commit
+  `b3fc083c8df08ad8b99519ff6757e8d87500e61f`) failed in verification and
+  integration job startup; staging, image publication, and production jobs were
+  skipped. GitHub provided no failed-step logs for that run.
+
+No production deployment was attempted. These environment configuration and
+workflow failures remain release blockers; the old failed run is not evidence
+about the current worktree revision.
+
 ## Mandatory gate matrix
 
 | Gate | Result | Evidence |

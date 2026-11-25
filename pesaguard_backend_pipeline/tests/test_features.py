@@ -195,6 +195,22 @@ def test_auto_escalate(test_client):
     assert data['threshold_minutes'] == 40
     # Should escalate the test-1 incident (50 minutes old, unassigned)
     assert data['count'] >= 1
+    import app_2
+    from models import DiscrepancyEvent
+
+    session = app_2.SessionLocal()
+    try:
+        incident = session.query(app_2.Discrepancy).filter_by(id="test-1").one()
+        assert incident.status == "escalated"
+        event = session.query(DiscrepancyEvent).filter_by(
+            tenant_id="default",
+            discrepancy_id="test-1",
+        ).one()
+        assert event.from_state == "needs_review"
+        assert event.to_state == "escalated"
+        assert event.reason == "critical_sla_breach"
+    finally:
+        session.close()
 
 
 def test_bulk_assign(test_client):

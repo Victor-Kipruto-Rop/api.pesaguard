@@ -34,6 +34,7 @@ from public_contact import (
     _enqueue_contact_email,
     configured_contact_recipient,
 )
+from public_contact_lifecycle import record_status_transition
 from sqlalchemy.exc import SQLAlchemyError
 
 _DELIVERY_STATUSES = {
@@ -313,6 +314,22 @@ def process_resend_inbound_contact_event(
             reason="email does not match an active customer conversation",
         )
 
+    enquiry = (
+        session.query(PublicContactEnquiry)
+        .filter_by(id=enquiry.id)
+        .with_for_update()
+        .one_or_none()
+    )
+    if enquiry is None:
+        return _quarantine_received_email(
+            session,
+            payload=payload,
+            content=content,
+            event_id=event_id,
+            raw_body=raw_body,
+            reason="request is no longer available",
+        )
+
     inbound_idempotency_key = f"resend-inbound:{email_id}"
     if session.query(PublicContactMessage).filter_by(
         enquiry_id=enquiry.id,
@@ -358,8 +375,26 @@ def process_resend_inbound_contact_event(
         )
     )
     enquiry.is_read = False
-    enquiry.status = "in_progress"
-    enquiry.updated_at = datetime.now(UTC)
+    if enquiry.status == "resolved":
+        record_status_transition(
+            session,
+            enquiry,
+            "reopened",
+            actor_type="customer",
+        )
+        record_status_transition(
+            session,
+            enquiry,
+            "in_progress",
+            actor_type="customer",
+        )
+    elif enquiry.status not in {"closed", "rejected", "cancelled"}:
+        record_status_transition(
+            session,
+            enquiry,
+            "in_progress",
+            actor_type="customer",
+        )
 
     team_recipient = configured_contact_recipient(
         enquiry.enquiry_type,

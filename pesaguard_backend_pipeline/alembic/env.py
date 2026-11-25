@@ -45,11 +45,13 @@ if config.config_file_name is not None:
 project_root = str(Path(__file__).resolve().parents[1])
 if project_root not in sys.path:
     sys.path.insert(0, project_root)
+alembic_dir = str(Path(__file__).resolve().parent)
+if alembic_dir not in sys.path:
+    sys.path.insert(0, alembic_dir)
 
-from pesaguard_backend_pipeline.models import Base
-from pesaguard_backend_pipeline.communications import models as communications_models  # noqa: F401
+from migration_metadata import build_migration_metadata
 
-target_metadata = Base.metadata
+target_metadata = build_migration_metadata()
 
 
 def get_database_url() -> str:

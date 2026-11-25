@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from flask import Blueprint, g, jsonify, request
 from auth_rbac import AuthRBAC, get_current_user, require_auth
@@ -98,7 +100,7 @@ def create_organization():
     return jsonify({"status": "created", "organization": org}), 201
 
 
-@bp.route("/organizations/<organization_id>", methods=["GET", "PATCH"])
+@bp.get("/organizations/<organization_id>")
 @require_auth("read:settings")
 def organization_detail(organization_id: str):
     session = _resolve_session_factory()()
@@ -106,27 +108,6 @@ def organization_detail(organization_id: str):
         org = session.query(Organization).filter_by(id=organization_id, tenant_id=_tenant_scope()).first()
         if org is None:
             return jsonify({"error": "not_found"}), 404
-        if request.method == "PATCH":
-            payload = request.get_json(silent=True) or {}
-            if "name" in payload:
-                org.name = payload["name"]
-            if "settings" in payload:
-                org.settings = payload["settings"]
-            if "status" in payload:
-                org.status = payload["status"]
-            session.commit()
-            return jsonify({"status": "updated", "organization": {
-                "id": org.id,
-                "tenant_id": org.tenant_id,
-                "name": org.name,
-                "slug": org.slug,
-                "settings": org.settings,
-                "status": org.status,
-                "logo_url": (
-                    (org.settings or {}).get("logo_url")
-                    or (org.settings or {}).get("organization_logo")
-                ) if isinstance(org.settings, dict) else None,
-            }}), 200
         return jsonify({
             "id": org.id,
             "tenant_id": org.tenant_id,
@@ -139,6 +120,103 @@ def organization_detail(organization_id: str):
                 or (org.settings or {}).get("organization_logo")
             ) if isinstance(org.settings, dict) else None,
         }), 200
+    finally:
+        session.close()
+
+
+@bp.patch("/organizations/<organization_id>")
+@require_auth("manage:organizations")
+def update_organization_detail(organization_id: str):
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or not payload or set(payload) - {"name", "settings"}:
+        return jsonify({"error": "invalid_organization_update"}), 400
+    if "name" in payload and (
+        not isinstance(payload["name"], str)
+        or not payload["name"].strip()
+        or len(payload["name"].strip()) > 160
+    ):
+        return jsonify({"error": "invalid_organization_name"}), 400
+    editable_settings = {
+        "organization_logo",
+        "logo_url",
+        "time_zone",
+        "currency",
+        "date_format",
+        "contact_email",
+        "daily_digest",
+        "exception_alerts",
+    }
+    settings_update = payload.get("settings", {})
+    if not isinstance(settings_update, dict) or set(settings_update) - editable_settings:
+        return jsonify({"error": "invalid_organization_settings"}), 400
+    settings_update = dict(settings_update)
+    if "time_zone" in settings_update:
+        time_zone = settings_update["time_zone"]
+        if not isinstance(time_zone, str) or not time_zone.strip() or len(time_zone) > 64:
+            return jsonify({"error": "invalid_organization_settings"}), 400
+        try:
+            ZoneInfo(time_zone.strip())
+        except (ValueError, ZoneInfoNotFoundError):
+            return jsonify({"error": "invalid_organization_settings"}), 400
+        settings_update["time_zone"] = time_zone.strip()
+    if "currency" in settings_update:
+        currency = settings_update["currency"]
+        if not isinstance(currency, str) or currency not in {"KES", "USD", "EUR"}:
+            return jsonify({"error": "invalid_organization_settings"}), 400
+    if "date_format" in settings_update:
+        date_format = settings_update["date_format"]
+        if not isinstance(date_format, str) or date_format not in {
+            "DD MMM YYYY", "YYYY-MM-DD", "MM/DD/YYYY",
+        }:
+            return jsonify({"error": "invalid_organization_settings"}), 400
+    if "contact_email" in settings_update:
+        contact_email = settings_update["contact_email"]
+        if not isinstance(contact_email, str) or len(contact_email.strip()) > 254:
+            return jsonify({"error": "invalid_organization_settings"}), 400
+        contact_email = contact_email.strip().lower()
+        if contact_email and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", contact_email):
+            return jsonify({"error": "invalid_organization_settings"}), 400
+        settings_update["contact_email"] = contact_email
+    for key in ("daily_digest", "exception_alerts"):
+        if key in settings_update and not isinstance(settings_update[key], bool):
+            return jsonify({"error": "invalid_organization_settings"}), 400
+    for key in ("organization_logo", "logo_url"):
+        if key in settings_update:
+            value = settings_update[key]
+            if value is not None and (
+                not isinstance(value, str)
+                or len(value) > 2048
+                or (value and not value.startswith(("https://", "http://")))
+            ):
+                return jsonify({"error": "invalid_organization_settings"}), 400
+            settings_update[key] = value.strip() if isinstance(value, str) and value else None
+
+    session = _resolve_session_factory()()
+    try:
+        organization = session.query(Organization).filter_by(
+            id=organization_id,
+            tenant_id=_tenant_scope(),
+        ).first()
+        if organization is None:
+            return jsonify({"error": "not_found"}), 404
+        if "name" in payload:
+            organization.name = payload["name"].strip()
+        if "settings" in payload:
+            organization.settings = {
+                **(organization.settings if isinstance(organization.settings, dict) else {}),
+                **settings_update,
+            }
+        session.commit()
+        settings = organization.settings if isinstance(organization.settings, dict) else {}
+        return jsonify({"status": "updated", "organization": {
+            "id": organization.id,
+            "tenant_id": organization.tenant_id,
+            "name": organization.name,
+            "slug": organization.slug,
+            "settings": settings,
+            "status": organization.status,
+            "logo_url": settings.get("logo_url") or settings.get("organization_logo"),
+        }}), 200
     finally:
         session.close()
 
@@ -196,16 +274,10 @@ def organization_departments(organization_id: str):
 @bp.route("/organizations/<organization_id>/members", methods=["POST"])
 @require_auth("manage:organizations")
 def add_member(organization_id: str):
-    payload = request.get_json(silent=True) or {}
-    membership = _get_service().add_user_to_organization(
-        user_id=payload.get("user_id"),
-        tenant_id=_tenant_scope(),
-        organization_id=organization_id,
-        team_id=payload.get("team_id"),
-        department_id=payload.get("department_id"),
-        role=payload.get("role", "member"),
-    )
-    return jsonify({"status": "added", "membership": membership}), 201
+    return jsonify({
+        "error": "invitation_required",
+        "message": "Invite the user and require verified invitation acceptance before granting membership.",
+    }), 410
 
 
 @bp.route("/organizations/<organization_id>/usage", methods=["GET"])

@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
-import os
+import sys
 import uuid
+from pathlib import Path
 
-from alembic import context, op
 import sqlalchemy as sa
+from alembic import context, op
 
-from pesaguard_backend_pipeline.data_protection import encrypt_value
+
+def _encrypt_legacy_secret(value: str) -> str:
+    backend_root = str(Path(__file__).resolve().parents[2])
+    if backend_root not in sys.path:
+        sys.path.insert(0, backend_root)
+    from data_protection import encrypt_value
+
+    return encrypt_value(value)
 
 
 revision = "20261003_mfa_factor_architecture"
@@ -153,7 +161,7 @@ def upgrade() -> None:
         if legacy_secret:
             protected_secret = (
                 legacy_secret if str(legacy_secret).startswith("enc:v1:")
-                else encrypt_value(str(legacy_secret))
+                else _encrypt_legacy_secret(str(legacy_secret))
             )
             factor_id = f"mfa_factor_{uuid.uuid4().hex}"
             is_active = active_secret is not None

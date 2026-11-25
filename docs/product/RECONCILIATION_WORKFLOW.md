@@ -53,6 +53,86 @@ PesaGuard currently runs a Flask and SQLAlchemy backend with PostgreSQL as the p
 - A successful response must not claim durable processing when the required persistence step failed.
 - Audit entries are append-only and must not contain secret material.
 
+## Expected-ledger CSV contract (schema version 1)
+
+Expected payment records are stored in `expected_ledger_entries`; they are not
+provider transactions and do not create or alter M-Pesa callback records.
+Tenant identity comes only from the authenticated principal.
+
+The CSV header must contain exactly these columns:
+
+```csv
+expected_reference,amount,currency,payer_phone,expected_at
+```
+
+- `expected_reference`: non-empty merchant/invoice reference, at most 128 characters.
+- `amount`: positive decimal with no more than two fractional digits; stored as
+  `NUMERIC(18,2)`, never binary floating point.
+- `currency`: three-letter ISO currency; no currency conversion is performed.
+- `payer_phone`: Kenyan mobile number, accepting local `07…`/`01…` or `+254…`
+  notation and storing only normalized digits.
+- `expected_at`: ISO-8601 timestamp with an explicit UTC offset.
+
+`POST /api/v1/expected-ledger/preview` validates a bounded upload without
+persisting rows. `POST /api/v1/expected-ledger/imports` requires an
+`Idempotency-Key` header and queues the immutable source object. The same key and
+same file returns the existing job; reuse with different content returns HTTP
+409. `GET /api/v1/expected-ledger/imports` and
+`GET /api/v1/expected-ledger/imports/{import_id}` expose only the authenticated
+tenant's jobs. Row rejection details contain row numbers and stable error codes,
+not source row contents. A completed job can include rejected rows; inspect its
+accepted/rejected counters and bounded error list before relying on its data.
+
+The queued worker uses the same durable object storage as the API and writes
+accepted rows in bounded batches. Database uniqueness scopes rows and references
+to the tenant and import. Reconciliation uses a tenant-scoped expected-ledger
+connector only when no explicit tenant connector is configured. Candidate
+queries are bounded by amount, payer phone and the event-time window; final
+matching remains subject to the configured reconciliation policy.
+
+This schema is a conservative engineering contract pending product and finance
+approval of reference, currency, phone and correction semantics. Apply migration
+`20261225_expected_ledger_imports` before enabling these routes. Production and
+staging must set `PESAGUARD_IMPORT_STORAGE_BACKEND=r2` and provide private R2
+credentials to both API and RQ worker. Before switching an existing deployment,
+drain or explicitly migrate any queued objects held in the legacy local volume;
+do not remove that volume as part of this code change.
+
+## Exception investigation and recovery
+
+Connector outages and invalid connector responses are persisted as review
+exceptions with stable reason codes; they are not classified as missing
+payments. Reconciliation-created discrepancy records retain tenant-scoped
+source context, and their creation event is stored in the same transaction as
+the discrepancy and reconciliation outbox record.
+
+Operators with `write:discrepancies` may use
+`POST /discrepancies/{discrepancy_id}/review` with a required reason, add notes,
+assign a reviewer, and resolve a discrepancy. State changes and operator
+actions append tenant-scoped `DiscrepancyEvent` records. Read the paginated
+history through `GET /discrepancies/{discrepancy_id}/events`; cross-tenant
+requests return not-found. Resolving a `needs_review` item records the review
+transition before resolution. Repeated resolution and review actions are
+no-ops; note submissions can use `Idempotency-Key` to make request retries
+safe. Bulk resolution is limited to 100 IDs per request.
+
+On PostgreSQL, migration `20261226_discrepancy_event_immutability` prevents
+event updates, deletes, and truncation. Apply it before deploying these writes;
+the application also rejects ORM-level updates and deletes on all supported
+test databases.
+
+These review actions update discrepancy workflow state only. They do not
+initiate payments, create provider transactions, or mutate the ledger. The
+tenant-scoped dead-letter replay endpoint is separately permissioned and limits
+each entry to three replay attempts. Reversal lifecycle assessment is
+review-only (`can_auto_post` is always false); any future posting flow must
+independently enforce provider confirmation, tenant/account scope, idempotency,
+and cumulative amount limits atomically.
+
+Event history is not backfilled for discrepancies created before this change;
+existing `timeline` content remains legacy mutable display data and is not
+proof of a complete immutable state history.
+
 ## Security and privacy
 
 Use least privilege, short-lived credentials, hashed API keys, explicit scopes, expiry, revocation, rotation, and last-used metadata. Redact sensitive fields at logging boundaries. Apply retention and archival policies by tenant, legal hold, and residency requirements.

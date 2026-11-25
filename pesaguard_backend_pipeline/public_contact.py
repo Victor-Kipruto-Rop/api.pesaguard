@@ -23,6 +23,7 @@ from flask import Blueprint, current_app, jsonify, request
 from models import PublicContactEnquiry, PublicContactMessage
 from rate_limiter import RateLimiter, rate_limit
 from security_helpers import get_client_ip
+from public_contact_lifecycle import record_initial_status
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from support_sla import enquiry_sla_deadline
 
@@ -34,6 +35,9 @@ CONTACT_SUBJECTS = (
     "M-Pesa integration",
     "Partnership",
     "Security and compliance",
+    "Security incident",
+    "Fraud report",
+    "Compliance inquiry",
     "Other",
 )
 EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -56,7 +60,13 @@ RECIPIENT_ENV_NAMES = {
 def configured_contact_recipient(enquiry_type: str, *, subject: str | None = None) -> str:
     recipient_kind = (
         "security"
-        if enquiry_type == "contact" and subject == "Security and compliance"
+        if enquiry_type == "contact"
+        and subject in {
+            "Security and compliance",
+            "Security incident",
+            "Fraud report",
+            "Compliance inquiry",
+        }
         else enquiry_type
     )
     for name in RECIPIENT_ENV_NAMES.get(recipient_kind, ()):
@@ -473,14 +483,21 @@ def create_public_contact_blueprint(
                     idempotency_key=idempotency_key,
                     payload_fingerprint=fingerprint,
                     idempotency_client_fingerprint=client_fingerprint,
+                    enquiry_type="contact",
                     full_name=values["full_name"],
                     work_email=values["work_email"],
                     organization=values["organization"] or None,
                     subject=values["subject"],
                     message=values["message"],
+                    status="new",
                     sla_due_at=sla_due_at,
                 )
                 session.add(enquiry)
+                record_initial_status(
+                    session,
+                    enquiry,
+                    actor_type="customer",
+                )
                 session.add(
                     PublicContactMessage(
                         id=str(uuid.uuid4()),

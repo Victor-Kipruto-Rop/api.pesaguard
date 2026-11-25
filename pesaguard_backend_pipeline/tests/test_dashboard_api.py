@@ -1,6 +1,7 @@
 import importlib
 import os
 import tempfile
+from datetime import datetime, timezone
 
 import pytest
 from auth_rbac import AuthRBAC
@@ -124,9 +125,496 @@ def test_dashboard_filters_and_resolves_discrepancies(dashboard_app, dashboard_a
     try:
         discrepancy = session.get(app_module.Discrepancy, payload["items"][0]["id"])
         assert discrepancy.resolved is True
+        assert discrepancy.status == "resolved"
         assert discrepancy.resolution_note == "Manual investigation complete"
+        assert session.query(app_module.DiscrepancyEvent).filter_by(
+            tenant_id="tenant-a",
+            discrepancy_id=discrepancy.id,
+        ).count() == 2
     finally:
         session.close()
+
+
+def test_dashboard_setup_status_reports_tenant_scoped_onboarding_progress(
+    dashboard_app,
+    dashboard_auth_token,
+):
+    client, app_module = dashboard_app
+    headers = {"Authorization": f"Bearer {dashboard_auth_token}"}
+
+    empty_status = client.get("/api/v1/dashboard/setup-status", headers=headers)
+    assert empty_status.status_code == 200
+    assert empty_status.get_json()["steps"] == [
+        {"id": "organization_profile", "status": "needs_attention"},
+        {"id": "operational_settings", "status": "not_started"},
+        {"id": "team_members", "status": "not_started"},
+        {"id": "integration", "status": "not_started"},
+        {"id": "data_import", "status": "not_started"},
+        {"id": "first_reconciliation", "status": "not_started"},
+    ]
+
+    wrong_tenant = client.get(
+        "/api/v1/dashboard/setup-status",
+        headers={**headers, "X-Tenant-ID": "tenant-b"},
+    )
+    assert wrong_tenant.status_code == 404
+
+    with app_module.SessionLocal() as session:
+        organization = session.query(app_module.Organization).filter_by(
+            id="org-a",
+            tenant_id="tenant-a",
+        ).one()
+        organization.owner_user_id = "test-admin"
+        organization.settings = {
+            "time_zone": "Africa/Nairobi",
+            "currency": "KES",
+            "date_format": "DD MMM YYYY",
+        }
+        session.add_all([
+            app_module.OrganizationMembership(
+                id="membership-owner",
+                tenant_id="tenant-a",
+                organization_id="org-a",
+                user_id="test-admin",
+                role="owner",
+                active=True,
+            ),
+            app_module.OrganizationMembership(
+                id="membership-analyst",
+                tenant_id="tenant-a",
+                organization_id="org-a",
+                user_id="analyst-a",
+                role="member",
+                active=True,
+            ),
+            app_module.ImportJob(
+                id="import-complete",
+                tenant_id="tenant-a",
+                source="transactions",
+                filename="transactions.csv",
+                file_format="csv",
+                object_key="tenant-a/imports/transactions.csv",
+                status="completed",
+            ),
+            app_module.ReconciliationMatch(
+                id="match-complete",
+                tenant_id="tenant-a",
+                transaction_id="transaction-a",
+                matched_record={},
+                matching_rules=[],
+                match_score=1,
+                match_timestamp=datetime.now(timezone.utc),
+                engine_version="test",
+                status="MATCHED",
+                processing_latency_ms=0,
+            ),
+        ])
+        session.commit()
+
+    completed_status = client.get("/api/v1/dashboard/setup-status", headers=headers)
+    assert completed_status.status_code == 200
+    assert completed_status.get_json()["steps"] == [
+        {"id": "organization_profile", "status": "complete"},
+        {"id": "operational_settings", "status": "complete"},
+        {"id": "team_members", "status": "complete"},
+        {"id": "integration", "status": "not_started"},
+        {"id": "data_import", "status": "complete"},
+        {"id": "first_reconciliation", "status": "complete"},
+    ]
+
+
+def test_organization_updates_cannot_bypass_lifecycle_or_invitation_acceptance(
+    dashboard_app,
+    dashboard_auth_token,
+):
+    client, app_module = dashboard_app
+    headers = {"Authorization": f"Bearer {dashboard_auth_token}"}
+    with app_module.SessionLocal() as session:
+        organization = session.query(app_module.Organization).filter_by(
+            id="org-a",
+            tenant_id="tenant-a",
+        ).one()
+        organization.settings = {
+            "activation": {"status": "DRAFT"},
+            "onboarding_state": {"current_step": "organization"},
+        }
+        session.commit()
+
+    status_bypass = client.patch(
+        "/api/v1/organizations/org-a",
+        headers=headers,
+        json={"status": "active"},
+    )
+    assert status_bypass.status_code == 400
+
+    invalid_settings = client.patch(
+        "/api/v1/organizations/org-a",
+        headers=headers,
+        json={"settings": {"time_zone": "Mars/Olympus"}},
+    )
+    assert invalid_settings.status_code == 400
+
+    updated = client.patch(
+        "/api/v1/organizations/org-a",
+        headers=headers,
+        json={
+            "name": "Organization A Updated",
+            "settings": {
+                "time_zone": "Africa/Nairobi",
+                "currency": "KES",
+                "date_format": "DD MMM YYYY",
+                "contact_email": " FINANCE@EXAMPLE.COM ",
+            },
+        },
+    )
+    assert updated.status_code == 200
+    assert updated.get_json()["organization"]["status"] == "active"
+    assert updated.get_json()["organization"]["settings"]["contact_email"] == "finance@example.com"
+    assert updated.get_json()["organization"]["settings"]["activation"] == {"status": "DRAFT"}
+
+    add_member_bypass = client.post(
+        "/api/v1/organizations/org-a/members",
+        headers=headers,
+        json={
+            "user_id": "unverified-user",
+            "role": "owner",
+        },
+    )
+    assert add_member_bypass.status_code == 410
+    with app_module.SessionLocal() as session:
+        assert session.query(app_module.OrganizationMembership).filter_by(
+            tenant_id="tenant-a",
+            organization_id="org-a",
+            user_id="unverified-user",
+        ).count() == 0
+
+
+def test_discrepancy_review_resolution_history_is_tenant_scoped_and_review_only(
+    dashboard_app, dashboard_auth_token
+):
+    client, app_module = dashboard_app
+    headers = {"Authorization": f"Bearer {dashboard_auth_token}"}
+
+    review = client.post(
+        "/discrepancies/tx-1-missing/review",
+        headers=headers,
+        json={"reason": "Compared the provider callback with the imported expected ledger."},
+    )
+    assert review.status_code == 200
+    assert review.get_json()["status"] == "reviewed"
+
+    resolution = client.post(
+        "/discrepancies/tx-1-missing/resolve",
+        headers=headers,
+        json={"note": "The unmatched callback was investigated."},
+    )
+    assert resolution.status_code == 200
+    replay = client.post(
+        "/discrepancies/tx-1-missing/resolve",
+        headers=headers,
+        json={"note": "The unmatched callback was investigated."},
+    )
+    assert replay.status_code == 200
+    assert replay.get_json()["idempotent_replay"] is True
+
+    history = client.get("/discrepancies/tx-1-missing/events", headers=headers)
+    assert history.status_code == 200
+    items = history.get_json()["items"]
+    assert [item["to_state"] for item in reversed(items)] == ["reviewed", "resolved"]
+    assert items[0]["reason"] == "operator_resolution"
+
+    foreign_history = client.get("/discrepancies/tx-2-duplicate/events", headers=headers)
+    assert foreign_history.status_code == 404
+
+    with app_module.SessionLocal() as session:
+        discrepancy = session.get(app_module.Discrepancy, "tx-1-missing")
+        assert discrepancy.status == "resolved"
+        assert discrepancy.resolved is True
+        assert session.query(app_module.Transaction).count() == 0
+
+
+def test_discrepancy_assignment_and_notes_write_auditable_events(dashboard_app, dashboard_auth_token):
+    client, app_module = dashboard_app
+    headers = {"Authorization": f"Bearer {dashboard_auth_token}"}
+
+    assignment = client.post(
+        "/discrepancies/tx-1-missing/assign",
+        headers=headers,
+        json={"assignee": "finance-reviewer"},
+    )
+    assert assignment.status_code == 200
+    note = client.post(
+        "/discrepancies/tx-1-missing/notes",
+        headers=headers,
+        json={"note": "Requested source evidence from the finance reviewer."},
+    )
+    assert note.status_code == 200
+    replayed_note = client.post(
+        "/discrepancies/tx-1-missing/notes",
+        headers={**headers, "Idempotency-Key": "note-request-1"},
+        json={"note": "Idempotent note replay."},
+    )
+    assert replayed_note.status_code == 200
+    replay = client.post(
+        "/discrepancies/tx-1-missing/notes",
+        headers={**headers, "Idempotency-Key": "note-request-1"},
+        json={"note": "Idempotent note replay."},
+    )
+    assert replay.status_code == 200
+    assert replay.get_json()["idempotent_replay"] is True
+    key_conflict = client.post(
+        "/discrepancies/tx-1-missing/notes",
+        headers={**headers, "Idempotency-Key": "note-request-1"},
+        json={"note": "Different note under reused key."},
+    )
+    assert key_conflict.status_code == 409
+
+    history = client.get("/discrepancies/tx-1-missing/events", headers=headers)
+    assert history.status_code == 200
+    assert {item["reason"] for item in history.get_json()["items"]} == {
+        "assignment_updated",
+        "operator_note_added",
+    }
+
+    with app_module.SessionLocal() as session:
+        assert session.query(app_module.DiscrepancyEvent).filter_by(
+            tenant_id="tenant-a",
+            discrepancy_id="tx-1-missing",
+        ).count() == 3
+
+
+def test_reconciliation_certification_is_tenant_scoped_and_blocks_without_ground_truth(
+    dashboard_app, dashboard_auth_token
+):
+    client, app_module = dashboard_app
+    headers = {"Authorization": f"Bearer {dashboard_auth_token}"}
+
+    empty = client.get("/api/v1/reconciliation/certification", headers=headers)
+    assert empty.status_code == 200
+    empty_payload = empty.get_json()
+    assert empty_payload["tenant_id"] == "tenant-a"
+    assert empty_payload["ground_truth_cases"] == 0
+    assert empty_payload["release_gate"]["status"] == "BLOCKED"
+    assert "evaluation_unavailable" in empty_payload["release_gate"]["reason_codes"]
+
+    with app_module.SessionLocal() as session:
+        session.add_all([
+            app_module.ReconciliationGroundTruth(
+                id="truth-a",
+                tenant_id="tenant-a",
+                transaction_id="case-a",
+                expected_status="MATCHED",
+                actual_status="MATCHED",
+                source="approved_business_case",
+                approved_by="finance-a",
+                approval_reference="FINANCE-A",
+                approved_at=__import__("datetime").datetime.now(__import__("datetime").timezone.utc),
+                validated_by="reviewer-a",
+                validated_at=__import__("datetime").datetime.now(__import__("datetime").timezone.utc),
+            ),
+            app_module.ReconciliationGroundTruth(
+                id="truth-b",
+                tenant_id="tenant-b",
+                transaction_id="case-b",
+                expected_status="MATCHED",
+                approved_by="finance-b",
+                approval_reference="FINANCE-B",
+                approved_at=__import__("datetime").datetime.now(__import__("datetime").timezone.utc),
+            ),
+            app_module.ReconciliationMatch(
+                id="match-a",
+                tenant_id="tenant-a",
+                transaction_id="case-a",
+                matched_record={"internal_ref": "case-a"},
+                matching_rules=["reference_exact"],
+                match_score=1,
+                match_timestamp=__import__("datetime").datetime.now(__import__("datetime").timezone.utc),
+                engine_version="test",
+                status="MATCHED",
+                processing_latency_ms=1,
+            ),
+        ])
+        session.commit()
+
+    scoped = client.get("/api/v1/reconciliation/certification", headers=headers)
+    assert scoped.status_code == 200
+    payload = scoped.get_json()
+    assert payload["tenant_id"] == "tenant-a"
+    assert payload["ground_truth_cases"] == 1
+    assert payload["release_gate"]["status"] == "BLOCKED"
+    assert "insufficient_holdout_samples" in payload["release_gate"]["reason_codes"]
+    assert "holdout_dataset_required" not in payload["release_gate"]["reason_codes"]
+
+
+def test_dead_letter_replay_is_tenant_scoped_and_attempt_bounded(dashboard_app, dashboard_auth_token):
+    client, app_module = dashboard_app
+    with app_module.SessionLocal() as session:
+        session.add_all([
+            app_module.DeadLetter(
+                id="dead-letter-limit",
+                tenant_id="tenant-a",
+                reason="reconciliation_retry_exhausted",
+                attempts=3,
+                replay_status="failed",
+                payload={},
+            ),
+            app_module.DeadLetter(
+                id="dead-letter-foreign",
+                tenant_id="tenant-b",
+                reason="reconciliation_retry_exhausted",
+                attempts=0,
+                replay_status="idle",
+                payload={},
+            ),
+        ])
+        session.commit()
+
+    headers = {"Authorization": f"Bearer {dashboard_auth_token}"}
+    exhausted = client.post(
+        "/api/v1/operations/dead-letters/dead-letter-limit/replay",
+        headers=headers,
+        json={"reason": "bounded recovery test"},
+    )
+    assert exhausted.status_code == 409
+    assert exhausted.get_json()["error"] == "replay_limit"
+
+    foreign = client.post(
+        "/api/v1/operations/dead-letters/dead-letter-foreign/replay",
+        headers=headers,
+        json={"reason": "should not access another tenant"},
+    )
+    assert foreign.status_code == 404
+
+    with app_module.SessionLocal() as session:
+        entry = session.get(app_module.DeadLetter, "dead-letter-limit")
+        assert entry.attempts == 3
+        assert entry.replay_status == "failed"
+
+
+def test_dead_letter_replay_records_and_enqueues_tenant_scoped_job(
+    dashboard_app, dashboard_auth_token, monkeypatch
+):
+    from types import SimpleNamespace
+
+    import background_tasks
+    import redis
+    import rq
+    from action_audit import ActionAuditEntry
+
+    client, app_module = dashboard_app
+    entry_id = "dead-letter-replay-success"
+    with app_module.SessionLocal() as session:
+        session.add(app_module.DeadLetter(
+            id=entry_id,
+            tenant_id="tenant-a",
+            reason="reconciliation_retry_exhausted",
+            attempts=0,
+            replay_status="idle",
+            payload={"protected": "payload"},
+        ))
+        session.commit()
+
+    redis_connection = object()
+    redis_calls = []
+    enqueued_jobs = []
+
+    def fake_from_url(url, **kwargs):
+        redis_calls.append((url, kwargs))
+        return redis_connection
+
+    class FakeQueue:
+        def __init__(self, *, name, connection):
+            assert connection is redis_connection
+            self.name = name
+
+        def enqueue(self, function, *args, **kwargs):
+            enqueued_jobs.append((self.name, function, args, kwargs))
+            return SimpleNamespace(id="dead-letter-job-1")
+
+    monkeypatch.setattr(redis, "from_url", fake_from_url)
+    monkeypatch.setattr(rq, "Queue", FakeQueue)
+
+    response = client.post(
+        f"/api/v1/operations/dead-letters/{entry_id}/replay",
+        headers={"Authorization": f"Bearer {dashboard_auth_token}"},
+        json={"reason": "verified operator retry"},
+    )
+
+    assert response.status_code == 200
+    assert response.get_json() == {
+        "id": entry_id,
+        "status": "queued",
+        "attempts": 1,
+    }
+    assert redis_calls == [(
+        background_tasks.REDIS_URL,
+        {"socket_connect_timeout": 5, "socket_timeout": 5},
+    )]
+    assert enqueued_jobs == [(
+        background_tasks.RQ_QUEUE_NAME,
+        background_tasks.replay_dead_letter_job,
+        (entry_id, "tenant-a"),
+        {"job_timeout": 60},
+    )]
+
+    with app_module.SessionLocal() as session:
+        entry = session.query(app_module.DeadLetter).filter_by(
+            id=entry_id, tenant_id="tenant-a"
+        ).one()
+        assert entry.processed is False
+        assert entry.attempts == 1
+        assert entry.replay_status == "queued"
+        assert entry.replay_reason == "verified operator retry"
+        audit = session.query(ActionAuditEntry).filter_by(
+            tenant_id="tenant-a",
+            action="dead_letter_replayed",
+            resource_id=entry_id,
+        ).one()
+        assert audit.details["attempt"] == 1
+        assert audit.details["reason"] == "verified operator retry"
+
+
+def test_dead_letter_replay_worker_publishes_and_marks_entry_processed(
+    dashboard_app, monkeypatch
+):
+    import background_tasks
+    import data_protection
+    import producer
+
+    _, app_module = dashboard_app
+    entry_id = "dead-letter-worker-success"
+    with app_module.SessionLocal() as session:
+        session.add(app_module.DeadLetter(
+            id=entry_id,
+            tenant_id="tenant-a",
+            reason="reconciliation_retry_exhausted",
+            attempts=1,
+            replay_status="queued",
+            payload={"protected": "payload"},
+        ))
+        session.commit()
+
+    expected_payload = {"transaction_id": "tx-replay-1", "amount": "125.00"}
+    published = []
+    monkeypatch.setattr(background_tasks, "_task_db_engine", app_module.engine)
+    monkeypatch.setattr(data_protection, "unprotect_payload", lambda _payload: expected_payload)
+    monkeypatch.setattr(
+        producer,
+        "publish_transaction_event",
+        lambda topic, payload: published.append((topic, payload)),
+    )
+    monkeypatch.setenv("KAFKA_TOPIC_TRANSACTIONS", "test.transactions")
+
+    background_tasks.replay_dead_letter_job(entry_id, "tenant-a")
+
+    assert published == [("test.transactions", expected_payload)]
+    with app_module.SessionLocal() as session:
+        entry = session.query(app_module.DeadLetter).filter_by(
+            id=entry_id, tenant_id="tenant-a"
+        ).one()
+        assert entry.replay_status == "published"
+        assert entry.processed is True
+        assert entry.processed_at is not None
 
 
 def test_dashboard_assigned_discrepancy_filter_uses_assignee_field(dashboard_app, dashboard_auth_token):
@@ -177,6 +665,12 @@ def test_dashboard_supports_pagination_and_bulk_resolve(dashboard_app, dashboard
     )
     assert bulk_response.status_code == 200
     assert bulk_response.get_json()["updated"] == 2
+    with app_module.SessionLocal() as session:
+        assert session.query(app_module.DiscrepancyEvent).filter(
+            app_module.DiscrepancyEvent.discrepancy_id.in_(
+                [item["id"] for item in paged_payload["items"]]
+            )
+        ).count() == 4
 
     session = app_module.SessionLocal()
     try:
@@ -260,6 +754,8 @@ def test_dashboard_exposes_openapi_docs(dashboard_app):
     spec_payload = spec_response.get_json()
     assert spec_payload["openapi"] == "3.0.3"
     assert "/discrepancies" in spec_payload["paths"]
+    assert "/discrepancies/{discrepancy_id}/events" in spec_payload["paths"]
+    assert "/discrepancies/{discrepancy_id}/review" in spec_payload["paths"]
 
     docs_response = client.get("/docs")
     assert docs_response.status_code == 200
@@ -469,6 +965,22 @@ def test_provider_creation_uses_tenant_context_and_redacts_configuration(dashboa
     assert provider["credentials"]["configured"] is True
     assert "secret-value" not in str(provider)
     assert provider["supported_currencies"] == ["KES"]
+
+
+def test_provider_creation_rejects_a_different_requested_tenant(dashboard_app, dashboard_auth_token):
+    client, _ = dashboard_app
+    response = client.post(
+        "/providers",
+        headers={"Authorization": f"Bearer {dashboard_auth_token}"},
+        json={
+            "tenant_id": "tenant-b",
+            "name": "Cross-tenant provider",
+            "provider_type": "payment",
+        },
+    )
+
+    assert response.status_code == 404
+    assert response.get_json()["error"] == "tenant_access_denied"
 
 
 @pytest.mark.parametrize("role", ["org-admin", "org-manager"])

@@ -56,16 +56,31 @@ REQUEST_STATUSES = {
     "CONTACT_PENDING",
     "CONTACTED",
     "IN_PROGRESS",
+    "ON_HOLD",
+    "APPROVED",
+    "REJECTED",
     "CONVERTED_TO_CASE",
     "CLOSED",
     "DUPLICATE",
     "SPAM",
 }
 REQUEST_TRANSITIONS = {
-    "RECEIVED": {"CONTACT_PENDING", "CONTACTED", "IN_PROGRESS", "CLOSED", "DUPLICATE", "SPAM"},
-    "CONTACT_PENDING": {"CONTACTED", "IN_PROGRESS", "CLOSED", "DUPLICATE", "SPAM"},
-    "CONTACTED": {"CONTACT_PENDING", "IN_PROGRESS", "CLOSED", "DUPLICATE", "SPAM"},
-    "IN_PROGRESS": {"CONTACT_PENDING", "CONTACTED", "CLOSED"},
+    "RECEIVED": {
+        "CONTACT_PENDING", "CONTACTED", "IN_PROGRESS", "ON_HOLD",
+        "CLOSED", "DUPLICATE", "SPAM",
+    },
+    "CONTACT_PENDING": {
+        "CONTACTED", "IN_PROGRESS", "ON_HOLD", "CLOSED", "DUPLICATE", "SPAM",
+    },
+    "CONTACTED": {
+        "CONTACT_PENDING", "IN_PROGRESS", "ON_HOLD", "CLOSED", "DUPLICATE", "SPAM",
+    },
+    "IN_PROGRESS": {
+        "CONTACT_PENDING", "CONTACTED", "ON_HOLD", "APPROVED", "REJECTED", "CLOSED",
+    },
+    "ON_HOLD": {"CONTACT_PENDING", "CONTACTED", "IN_PROGRESS", "CLOSED"},
+    "APPROVED": {"CONVERTED_TO_CASE", "CLOSED"},
+    "REJECTED": set(),
     "CONVERTED_TO_CASE": set(),
     "CLOSED": set(),
     "DUPLICATE": set(),
@@ -120,6 +135,13 @@ def _clean(value: Any, *, limit: int, required: bool = False) -> str | None:
 
 def _validate_payload(payload: dict[str, Any]) -> tuple[dict[str, Any] | None, dict[str, str]]:
     errors: dict[str, str] = {}
+    request_type = payload.get("request_type", "assisted_onboarding")
+    if not isinstance(request_type, str) or request_type not in {
+        "assisted_onboarding",
+        "access_application",
+    }:
+        errors["request_type"] = "Choose a valid request type."
+        request_type = "assisted_onboarding"
     full_name = _clean(payload.get("full_name"), limit=120, required=True)
     work_email = _email(payload.get("work_email"))
     phone = _clean(payload.get("phone"), limit=16, required=True)
@@ -129,10 +151,13 @@ def _validate_payload(payload: dict[str, Any]) -> tuple[dict[str, Any] | None, d
         required=True,
     )
     job_title = _clean(payload.get("job_title"), limit=120, required=True)
+    department = _clean(payload.get("department"), limit=120)
     organization_name = _clean(payload.get("organization_name"), limit=200, required=True)
+    trading_name = _clean(payload.get("trading_name"), limit=200)
     organization_type = _clean(payload.get("organization_type"), limit=80, required=True)
     country = _clean(payload.get("country"), limit=80, required=True)
     county = _clean(payload.get("county"), limit=80, required=True)
+    operating_address = _clean(payload.get("operating_address"), limit=500)
     registration_number = _clean(payload.get("registration_number"), limit=80)
     website = _clean(payload.get("website"), limit=2048)
     organization_size = _clean(payload.get("organization_size"), limit=120)
@@ -143,6 +168,15 @@ def _validate_payload(payload: dict[str, Any]) -> tuple[dict[str, Any] | None, d
     preferred_meeting_time = _clean(payload.get("preferred_meeting_time"), limit=8)
     additional_notes = _clean(payload.get("additional_notes"), limit=2000)
     assistance = payload.get("assistance")
+    has_used_reconciliation_system = payload.get("has_used_reconciliation_system")
+    if not isinstance(has_used_reconciliation_system, bool):
+        errors["has_used_reconciliation_system"] = "Choose whether your organization has used a reconciliation system."
+        has_used_reconciliation_system = False
+    reconciliation_system_details = _clean(
+        payload.get("reconciliation_system_details"),
+        limit=2000,
+        required=has_used_reconciliation_system,
+    )
 
     if not full_name or len(full_name) < 2:
         errors["full_name"] = "Enter your full name."
@@ -154,14 +188,22 @@ def _validate_payload(payload: dict[str, Any]) -> tuple[dict[str, Any] | None, d
         errors["preferred_contact_method"] = "Choose a valid preferred contact method."
     if not job_title:
         errors["job_title"] = "Enter your job title or position."
+    if department is None:
+        errors["department"] = "Enter a department or team of 120 characters or fewer."
     if not organization_name:
         errors["organization_name"] = "Enter your organization name."
+    if not registration_number and (
+        request_type != "access_application" or organization_type != "Other"
+    ):
+        errors["registration_number"] = "Enter your registration number."
     if not organization_type:
         errors["organization_type"] = "Choose your organization type."
     if not country:
         errors["country"] = "Enter your country."
     if not county:
         errors["county"] = "Enter your county or region."
+    if has_used_reconciliation_system and not reconciliation_system_details:
+        errors["reconciliation_system_details"] = "Tell us which reconciliation system you used."
     if not description or len(description) < 10:
         errors["description"] = "Describe the help you need in at least 10 characters."
     if website and not re.fullmatch(r"https?://[^\s]+", website, re.IGNORECASE):
@@ -179,29 +221,44 @@ def _validate_payload(payload: dict[str, Any]) -> tuple[dict[str, Any] | None, d
         errors["assistance"] = "Choose valid assistance options."
     if payload.get("consent") is not True:
         errors["consent"] = "Confirm the privacy notice and contact consent to continue."
+    if request_type == "access_application":
+        if payload.get("terms_acknowledgement") is not True:
+            errors["terms_acknowledgement"] = "Confirm that you agree to the Terms of Service."
+        if payload.get("authorized_submission") is not True:
+            errors["authorized_submission"] = "Confirm that you are authorized to submit this request."
     if errors:
         return None, errors
 
     return {
+        "request_type": request_type,
         "full_name": full_name,
         "work_email": work_email,
         "phone": phone,
         "preferred_contact_method": preferred_contact_method,
         "job_title": job_title,
+        "department": department or "",
         "organization_name": organization_name,
+        "trading_name": trading_name,
         "organization_type": organization_type,
         "registration_number": registration_number,
         "country": country,
         "county": county,
+        "operating_address": operating_address,
         "website": website,
         "organization_size": organization_size,
         "estimated_transaction_volume": transaction_volume,
+        "has_used_reconciliation_system": has_used_reconciliation_system,
+        "reconciliation_system_details": (
+            reconciliation_system_details if has_used_reconciliation_system else ""
+        ),
         "assistance": list(dict.fromkeys(assistance)),
         "description": description,
         "preferred_contact_time": preferred_contact_time,
         "preferred_meeting_date": preferred_meeting_date,
         "preferred_meeting_time": preferred_meeting_time,
         "additional_notes": additional_notes,
+        "terms_acknowledgement": payload.get("terms_acknowledgement") is True,
+        "authorized_submission": payload.get("authorized_submission") is True,
     }, {}
 
 
@@ -239,7 +296,10 @@ def _status_next_action(status: str) -> str:
         "RECEIVED": "PesaGuard Operations will review your request.",
         "CONTACT_PENDING": "PesaGuard Operations will contact you about the next steps.",
         "CONTACTED": "Follow the instructions shared by PesaGuard Operations.",
-        "IN_PROGRESS": "PesaGuard Operations is preparing your onboarding case.",
+        "IN_PROGRESS": "PesaGuard Operations is reviewing your request.",
+        "ON_HOLD": "Your request is on hold. Review the update from PesaGuard Operations.",
+        "APPROVED": "Your request is approved. PesaGuard Operations will guide the next onboarding steps.",
+        "REJECTED": "PesaGuard Operations has completed its review. Read the update for next steps.",
         "CONVERTED_TO_CASE": "Your administrator will receive a separate secure invitation when the case is ready.",
         "CLOSED": "Contact PesaGuard support if you need help with this request.",
         "DUPLICATE": "This request was marked as a duplicate. Contact PesaGuard support if that is incorrect.",
@@ -284,16 +344,79 @@ def _enqueue_email(
     )
 
 
+def _request_summary_fields(values: dict[str, Any]) -> list[tuple[str, str]]:
+    assistance_labels = {
+        "new_organization_registration": "Registering a new organization",
+        "organization_information": "Completing organization information",
+        "document_collection": "Collecting verification documents",
+        "mpesa_integration": "Configuring M-Pesa integration",
+        "reconciliation_configuration": "Setting up reconciliation",
+        "general_onboarding": "General onboarding guidance",
+    }
+    contact_method_labels = {
+        "email": "Email",
+        "phone": "Phone call",
+        "whatsapp": "WhatsApp",
+    }
+    assistance = values.get("assistance", [])
+    assistance_text = ", ".join(
+        assistance_labels.get(item, item.replace("_", " ").capitalize())
+        for item in assistance
+    ) if isinstance(assistance, list) else ""
+    has_used_reconciliation_system = values.get("has_used_reconciliation_system")
+    summary = [
+        ("Request type", "Access application" if values.get("request_type") == "access_application" else "Assisted onboarding"),
+        ("Organization", values.get("organization_name")),
+        ("Organization type", values.get("organization_type")),
+        ("Trading name", values.get("trading_name")),
+        ("Registration number", values.get("registration_number")),
+        ("Country", values.get("country")),
+        ("County or region", values.get("county")),
+        ("Business operating address", values.get("operating_address")),
+        ("Website", values.get("website")),
+        ("Organization size", values.get("organization_size")),
+        ("Approximate monthly transaction volume", values.get("estimated_transaction_volume")),
+        ("Contact name", values.get("full_name")),
+        ("Work email", values.get("work_email")),
+        ("Phone", values.get("phone")),
+        ("Position", values.get("job_title")),
+        ("Department or team", values.get("department")),
+        ("Preferred contact method", contact_method_labels.get(values.get("preferred_contact_method"))),
+        ("Assistance requested", assistance_text),
+        ("Request details", values.get("description")),
+        (
+            "Previously used a reconciliation system",
+            "Yes" if has_used_reconciliation_system is True else "No" if has_used_reconciliation_system is False else "",
+        ),
+        (
+            "Reconciliation system details",
+            values.get("reconciliation_system_details")
+            if has_used_reconciliation_system is True
+            else "",
+        ),
+        ("Preferred contact time", values.get("preferred_contact_time")),
+        ("Preferred meeting date", values.get("preferred_meeting_date")),
+        ("Preferred meeting time", values.get("preferred_meeting_time")),
+        ("Additional notes", values.get("additional_notes")),
+    ]
+    return [
+        (label, value.strip())
+        for label, value in summary
+        if isinstance(value, str) and value.strip()
+    ]
+
+
 def _queue_request_emails(
     session_factory: Callable[[], Any],
     provider: CommunicationProvider,
     record: AssistedOnboardingRequest,
     tracking_token: str,
+    request_values: dict[str, Any],
 ) -> bool:
     base_url = (
         os.getenv("NEXT_PUBLIC_SITE_URL")
         or os.getenv("PESAGUARD_PUBLIC_SITE_URL")
-        or "https://pesaguard.co.ke"
+        or "https://www.pesaguard.co.ke"
     ).rstrip("/")
     track_url = (
         f"{base_url}/assisted-onboarding/track"
@@ -306,6 +429,12 @@ def _queue_request_emails(
     recipient = (
         os.getenv("ASSISTED_ONBOARDING_NOTIFICATION_EMAIL", "").strip()
         or configured_contact_recipient("sales")
+    )
+    summary_fields = _request_summary_fields(request_values)
+    summary_text = "\n".join(f"- {label}: {value}" for label, value in summary_fields)
+    summary_markup = "".join(
+        f"<li><strong>{html.escape(label)}:</strong> {html.escape(value)}</li>"
+        for label, value in summary_fields
     )
     messages = [
         (
@@ -330,19 +459,21 @@ def _queue_request_emails(
         ),
         (
             record.work_email,
-            "We received your assisted onboarding request",
+            f"We received your PesaGuard request {record.reference_number}",
             (
                 f"Hello {record.full_name},\n\n"
-                "Your request has been received. PesaGuard Operations will review it and contact you.\n\n"
-                f"Reference: {record.reference_number}\n"
-                f"Track your request securely: {track_url}\n\n"
+                "Your request has been received. The PesaGuard team will review your request and contact you using your preferred contact method.\n\n"
+                f"Reference: {record.reference_number}\n\n"
+                f"Request summary:\n{summary_text}\n\n"
+                f"Track My Request: {track_url}\n\n"
                 "Approval is required before tenant dashboard access is available.\n\nPesaGuard"
             ),
             (
                 f"<p>Hello {html.escape(record.full_name)},</p>"
-                "<p>Your request has been received. PesaGuard Operations will review it and contact you.</p>"
+                "<p>Your request has been received. The PesaGuard team will review your request and contact you using your preferred contact method.</p>"
                 f"<p>Reference: <strong>{html.escape(record.reference_number)}</strong></p>"
-                f'<p><a href="{html.escape(track_url, quote=True)}">Track your request securely</a></p>'
+                f"<h3>Request summary</h3><ul>{summary_markup}</ul>"
+                f'<p><a href="{html.escape(track_url, quote=True)}" style="display:inline-block;background:#2cb34a;color:#15392d;padding:12px 20px;border-radius:8px;font-weight:700;text-decoration:none;">Track My Request</a></p>'
                 "<p>Approval is required before tenant dashboard access is available.</p><p>PesaGuard</p>"
             ),
             "assisted_onboarding_request_acknowledgement",
@@ -496,6 +627,115 @@ def _queue_customer_update_email(
         return False
 
 
+def _enqueue_customer_status_email(
+    session,
+    provider: CommunicationProvider,
+    item: AssistedOnboardingRequest,
+    *,
+    update_id: str,
+) -> bool:
+    if item.status == "SPAM":
+        return False
+    try:
+        token = _tracking_token(_tracking_secret(), item.id, item.idempotency_key)
+    except ValueError as error:
+        logger.error(
+            "Assisted onboarding status notification is unavailable (request_id=%s error_type=%s).",
+            item.id,
+            type(error).__name__,
+        )
+        return False
+    base_url = (
+        os.getenv("NEXT_PUBLIC_SITE_URL")
+        or os.getenv("PESAGUARD_PUBLIC_SITE_URL")
+        or "https://www.pesaguard.co.ke"
+    ).rstrip("/")
+    track_url = (
+        f"{base_url}/assisted-onboarding/track"
+        f"?reference={quote(item.reference_number, safe='')}#token={quote(token, safe='')}"
+    )
+    update = item.customer_visible_update or _status_next_action(item.status)
+    status_label = item.status.replace("_", " ")
+    _enqueue_email(
+        session,
+        provider,
+        recipient=item.work_email,
+        subject=f"Update on your PesaGuard request {item.reference_number}",
+        text=(
+            f"Hello {item.full_name},\n\n"
+            "PesaGuard Operations updated your assisted onboarding request.\n"
+            f"Status: {status_label}\n\n{update}\n\n"
+            f"Track your request securely: {track_url}\n\nPesaGuard"
+        ),
+        markup=(
+            f"<p>Hello {html.escape(item.full_name)},</p>"
+            "<p>PesaGuard Operations updated your assisted onboarding request.</p>"
+            f"<p><strong>Status:</strong> {html.escape(status_label)}</p>"
+            f"<p>{html.escape(update)}</p>"
+            f'<p><a href="{html.escape(track_url, quote=True)}">Track your request securely</a></p>'
+            "<p>PesaGuard</p>"
+        ),
+        purpose="assisted_onboarding_request_status_update",
+        idempotency_key=f"assisted-request:{item.id}:review:{update_id}",
+        reply_to="support@pesaguard.co.ke",
+    )
+    return True
+
+
+def _queue_tracking_link_email(
+    session_factory: Callable[[], Any],
+    provider: CommunicationProvider,
+    item: AssistedOnboardingRequest,
+    tracking_token: str,
+) -> bool:
+    base_url = (
+        os.getenv("NEXT_PUBLIC_SITE_URL")
+        or os.getenv("PESAGUARD_PUBLIC_SITE_URL")
+        or "https://www.pesaguard.co.ke"
+    ).rstrip("/")
+    track_url = (
+        f"{base_url}/assisted-onboarding/track"
+        f"?reference={quote(item.reference_number, safe='')}#token={quote(tracking_token, safe='')}"
+    )
+    minute_key = _now().strftime("%Y%m%d%H%M")
+    try:
+        with session_factory() as session:
+            _enqueue_email(
+                session,
+                provider,
+                recipient=item.work_email,
+                subject=f"Your secure PesaGuard tracking link {item.reference_number}",
+                text=(
+                    f"Hello {item.full_name},\n\n"
+                    "A secure link was requested for your PesaGuard request. "
+                    "Use the link below to view its current status.\n\n"
+                    f"Reference: {item.reference_number}\n"
+                    f"Track your request securely: {track_url}\n\n"
+                    "If you did not request this link, you can ignore this message.\n\nPesaGuard"
+                ),
+                markup=(
+                    f"<p>Hello {html.escape(item.full_name)},</p>"
+                    "<p>A secure link was requested for your PesaGuard request. "
+                    "Use the link below to view its current status.</p>"
+                    f"<p>Reference: <strong>{html.escape(item.reference_number)}</strong></p>"
+                    f'<p><a href="{html.escape(track_url, quote=True)}">Track your request securely</a></p>'
+                    "<p>If you did not request this link, you can ignore this message.</p><p>PesaGuard</p>"
+                ),
+                purpose="assisted_onboarding_tracking_link",
+                idempotency_key=f"assisted-request:{item.id}:tracking-link:{minute_key}",
+                reply_to="support@pesaguard.co.ke",
+            )
+            session.commit()
+        return True
+    except (SQLAlchemyError, ValueError) as error:
+        logger.error(
+            "Assisted onboarding tracking link could not be queued (request_id=%s error_type=%s).",
+            item.id,
+            type(error).__name__,
+        )
+        return False
+
+
 def create_assisted_onboarding_blueprint(
     session_factory: Callable[[], Any] | None = None,
     email_provider: CommunicationProvider | None = None,
@@ -550,7 +790,6 @@ def create_assisted_onboarding_blueprint(
         reservations: list[tuple[str, str, str]] = []
         record = None
         token = ""
-        created = False
         notifications_queued = True
         try:
             record = session.query(AssistedOnboardingRequest).filter_by(
@@ -629,7 +868,6 @@ def create_assisted_onboarding_blueprint(
                     to_status="RECEIVED",
                 )
                 session.commit()
-                created = True
             else:
                 token = _tracking_token(secret, record.id, idempotency_key)
         except IntegrityError:
@@ -663,8 +901,14 @@ def create_assisted_onboarding_blueprint(
         finally:
             session.close()
 
-        if record is not None and created:
-            notifications_queued = _queue_request_emails(session_factory, provider, record, token)
+        if record is not None:
+            notifications_queued = _queue_request_emails(
+                session_factory,
+                provider,
+                record,
+                token,
+                values,
+            )
         return jsonify({
             "status": "received",
             "reference": record.reference_number,
@@ -698,6 +942,15 @@ def create_assisted_onboarding_blueprint(
                 token_hash,
             ):
                 return _error("request_unavailable", "This request could not be found.", 404)
+            events = session.query(AssistedOnboardingRequestEvent).filter(
+                AssistedOnboardingRequestEvent.request_id == record.id,
+                AssistedOnboardingRequestEvent.event_type.in_({
+                    "request_received",
+                    "request_updated",
+                    "customer_information_added",
+                    "case_created",
+                }),
+            ).order_by(AssistedOnboardingRequestEvent.created_at.asc()).all()
             return jsonify({
                 "reference": record.reference_number,
                 "organization_name": record.organization_name,
@@ -706,7 +959,74 @@ def create_assisted_onboarding_blueprint(
                 "updated_at": record.updated_at.isoformat(),
                 "customer_visible_update": record.customer_visible_update,
                 "next_action": _status_next_action(record.status),
+                "timeline": [{
+                    "event_type": event.event_type,
+                    "from_status": event.from_status,
+                    "to_status": event.to_status,
+                    "created_at": event.created_at.isoformat(),
+                } for event in events],
             }), 200
+
+    @blueprint.post("/public/assisted-requests/tracking-link")
+    @rate_limit(max_requests_per_minute=5, endpoint_name="assisted_onboarding_tracking_link", fail_closed=True)
+    def request_assisted_tracking_link():
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return _error("invalid_request", "Check the details and try again.", 400)
+        reference = payload.get("reference")
+        email = _email(payload.get("email"))
+        try:
+            secret = _tracking_secret()
+        except ValueError:
+            current_app.logger.error("Assisted onboarding tracking secret is missing or too short.")
+            return _error(
+                "tracking_link_unavailable",
+                "The tracking service is temporarily unavailable.",
+                503,
+            )
+        match = re.fullmatch(r"PG-ASSIST-\d{4}-[A-F0-9]{10}", reference, re.IGNORECASE) if isinstance(reference, str) else None
+        if match and email:
+            try:
+                with session_factory() as session:
+                    record = session.query(AssistedOnboardingRequest).filter(
+                        AssistedOnboardingRequest.reference_number == reference.upper(),
+                        func.lower(AssistedOnboardingRequest.work_email) == email,
+                    ).one_or_none()
+                if record is not None and not _is_tracking_expired(record):
+                    try:
+                        reservations, _retry_after = _reserve_hourly_submission(
+                            hourly_limiter,
+                            client_ip=get_client_ip(request),
+                            email=email,
+                            idempotency_key=str(uuid.uuid4()),
+                            enquiry_type="assisted_tracking_link",
+                        )
+                    except RuntimeError as error:
+                        logger.error(
+                            "Assisted onboarding tracking link limiter is unavailable (error_type=%s).",
+                            type(error).__name__,
+                        )
+                        reservations = None
+                    if reservations is not None:
+                        token = _tracking_token(
+                            secret,
+                            record.id,
+                            record.idempotency_key,
+                        )
+                        _queue_tracking_link_email(session_factory, provider, record, token)
+            except (SQLAlchemyError, ValueError) as error:
+                logger.error(
+                    "Assisted onboarding tracking link request failed (error_type=%s).",
+                    type(error).__name__,
+                )
+                return _error(
+                    "tracking_link_unavailable",
+                    "The tracking service is temporarily unavailable.",
+                    503,
+                )
+        return jsonify({
+            "message": "If a request matches those details, a secure tracking link will be sent to its contact email.",
+        }), 202
 
     @blueprint.post("/public/assisted-requests/additional-information")
     @rate_limit(max_requests_per_minute=10, endpoint_name="assisted_onboarding_additional_info", fail_closed=True)
@@ -871,6 +1191,11 @@ def create_assisted_onboarding_blueprint(
         payload = request.get_json(silent=True)
         if not isinstance(payload, dict):
             return _error("invalid_request_update", "Check the request update and try again.", 400)
+        raw_idempotency_key = request.headers.get("Idempotency-Key", "").strip()
+        try:
+            idempotency_key = str(uuid.UUID(raw_idempotency_key))
+        except (ValueError, AttributeError):
+            return _error("invalid_idempotency_key", "Refresh the page and try again.", 400)
         requested_status = payload.get("status")
         update = payload.get("customer_visible_update")
         if requested_status is not None and (
@@ -879,6 +1204,17 @@ def create_assisted_onboarding_blueprint(
             return _error("invalid_status", "Choose a valid request status.", 400)
         if update is not None and (not isinstance(update, str) or len(update.strip()) > 1000):
             return _error("invalid_customer_update", "Use 1,000 characters or fewer.", 400)
+        if (
+            isinstance(requested_status, str)
+            and requested_status.upper() in {"APPROVED", "REJECTED", "ON_HOLD"}
+            and (not isinstance(update, str) or not update.strip())
+        ):
+            return _error(
+                "decision_update_required",
+                "Add a customer-visible explanation for this decision.",
+                400,
+                {"customer_visible_update": "Add the update that will be shared with the applicant."},
+            )
         actor = _principal()
         with session_factory() as session:
             item = session.query(AssistedOnboardingRequest).filter_by(
@@ -886,7 +1222,21 @@ def create_assisted_onboarding_blueprint(
             ).with_for_update().one_or_none()
             if item is None:
                 return _error("request_not_found", "This request could not be found.", 404)
+            event_key = f"request-update:{idempotency_key}"
+            replay = session.query(AssistedOnboardingRequestEvent).filter_by(
+                request_id=item.id,
+                idempotency_key=event_key,
+            ).one_or_none()
+            if replay is not None:
+                details = replay.details if isinstance(replay.details, dict) else {}
+                return jsonify({
+                    "reference": item.reference_number,
+                    "status": item.status,
+                    "notification_queued": details.get("notification_queued") is True,
+                    "idempotent_replay": True,
+                }), 200
             before = item.status
+            prior_update = item.customer_visible_update
             if requested_status:
                 status = requested_status.upper()
                 if status == "CONVERTED_TO_CASE":
@@ -896,16 +1246,43 @@ def create_assisted_onboarding_blueprint(
                 item.status = status
             if update is not None:
                 item.customer_visible_update = update.strip() or None
-            item.updated_at = _now()
+            changed = before != item.status or prior_update != item.customer_visible_update
+            if changed:
+                item.updated_at = _now()
+            notification_queued = False
+            if changed and item.status != "SPAM":
+                try:
+                    with session.begin_nested():
+                        notification_queued = _enqueue_customer_status_email(
+                            session,
+                            provider,
+                            item,
+                            update_id=idempotency_key,
+                        )
+                except (SQLAlchemyError, ValueError) as error:
+                    logger.error(
+                        "Assisted onboarding status notification could not be queued "
+                        "(request_id=%s error_type=%s).",
+                        item.id,
+                        type(error).__name__,
+                    )
             _record_request_event(
                 session,
                 request_id=item.id,
                 event_type="request_updated",
-                idempotency_key=f"request-update:{uuid.uuid4().hex}",
+                idempotency_key=event_key,
                 actor_user_id=_user_id(actor),
                 from_status=before,
                 to_status=item.status,
-                details={"customer_update_changed": update is not None},
+                details={
+                    "customer_update_changed": prior_update != item.customer_visible_update,
+                    "notification_queued": notification_queued,
+                    "decision_reason": (
+                        item.customer_visible_update
+                        if before != item.status and item.status in {"APPROVED", "REJECTED", "ON_HOLD"}
+                        else None
+                    ),
+                },
             )
             try:
                 session.commit()
@@ -917,7 +1294,12 @@ def create_assisted_onboarding_blueprint(
                     type(error).__name__,
                 )
                 return _error("request_update_unavailable", "This request could not be updated.", 503)
-            return jsonify({"reference": item.reference_number, "status": item.status}), 200
+            return jsonify({
+                "reference": item.reference_number,
+                "status": item.status,
+                "notification_queued": notification_queued,
+                "idempotent_replay": False,
+            }), 200
 
     @blueprint.get("/admin/organizations/matches")
     @require_auth("manage:all_tenants")
@@ -995,7 +1377,7 @@ def create_assisted_onboarding_blueprint(
                     ).one_or_none()
                     if existing is not None:
                         return jsonify({"case": _serialize_case(existing, include_details=True)}), 200
-                    if item.status in {"CLOSED", "DUPLICATE", "SPAM", "CONVERTED_TO_CASE"}:
+                    if item.status not in {"IN_PROGRESS", "APPROVED"}:
                         return _error("request_not_convertible", "This request cannot be converted to a case.", 409)
                     details = json.loads(decrypt_value(item.encrypted_details))
                     registration_digest = _registration_digest(details.get("registration_number"))

@@ -54,6 +54,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import declarative_base, sessionmaker
 from sqlalchemy.pool import StaticPool
+from sqlalchemy.exc import SQLAlchemyError
 
 logger = logging.getLogger("pesaguard.auth_rbac")
 
@@ -712,6 +713,7 @@ class AuthRBAC:
         "owner": [
             "read:discrepancies",
             "write:discrepancies",
+            "resolve:discrepancies",
             "delete:discrepancies",
             "read:analytics",
             "write:escalation_rules",
@@ -742,6 +744,7 @@ class AuthRBAC:
         "admin": [
             "read:discrepancies",
             "write:discrepancies",
+            "resolve:discrepancies",
             "delete:discrepancies",
             "read:analytics",
             "write:escalation_rules",
@@ -782,6 +785,7 @@ class AuthRBAC:
         "operations": [
             "read:discrepancies",
             "write:discrepancies",
+            "resolve:discrepancies",
             "read:analytics",
             "read:settings",
             "read:providers",
@@ -821,6 +825,7 @@ class AuthRBAC:
         "platform-admin": [
             "read:discrepancies",
             "write:discrepancies",
+            "resolve:discrepancies",
             "delete:discrepancies",
             "read:analytics",
             "write:escalation_rules",
@@ -850,6 +855,7 @@ class AuthRBAC:
         "operator": [
             "read:discrepancies",
             "write:discrepancies",
+            "resolve:discrepancies",
             "read:analytics",
             "read:providers",
             "manage:providers",
@@ -2150,6 +2156,57 @@ def _organization_verification_is_pending(user: User) -> bool:
         session.close()
 
 
+def _organization_lifecycle_restricts_access(user: User) -> bool:
+    if getattr(user, "principal_type", "user") != "user":
+        return False
+    try:
+        try:
+            from pesaguard_backend_pipeline.models import Organization, UserAccount
+        except ImportError:
+            from models import Organization, UserAccount
+
+        _ensure_revocation_store_ready()
+        session = _RevocationSession()
+        try:
+            account = session.query(UserAccount.attributes).filter_by(
+                id=user.user_id,
+                tenant_id=user.tenant_id,
+            ).first()
+            account_attributes = account[0] if account and isinstance(account[0], dict) else {}
+            account_organization_id = account_attributes.get("organization_id")
+            token_organization_id = getattr(user, "organization_id", None)
+            if (
+                isinstance(token_organization_id, str)
+                and token_organization_id
+                and isinstance(account_organization_id, str)
+                and account_organization_id
+                and token_organization_id != account_organization_id
+            ):
+                return True
+            organization_id = (
+                token_organization_id
+                if isinstance(token_organization_id, str) and token_organization_id
+                else account_organization_id
+            )
+            if not isinstance(organization_id, str) or not organization_id:
+                return False
+            status = session.query(Organization.status).filter_by(
+                id=organization_id,
+                tenant_id=user.tenant_id,
+            ).scalar()
+            return str(status or "").strip().lower() in {
+                "suspended",
+                "deactivated",
+                "terminated",
+            }
+        finally:
+            session.close()
+    except AuthenticationUnavailable:
+        raise
+    except SQLAlchemyError as exc:
+        raise AuthenticationUnavailable("Organization lifecycle state is unavailable") from exc
+
+
 def require_auth(required_permission: Optional[str] = None):
     """Route decorator enforcing JWT bearer token authentication and permission checks."""
     def is_allowed_before_onboarding(path: str) -> bool:
@@ -2296,6 +2353,23 @@ def require_auth(required_permission: Optional[str] = None):
                     "message": "Complete onboarding before accessing this resource.",
                     "next": "/onboarding",
                 }), 403
+
+            if required_permission != "manage:all_tenants":
+                try:
+                    lifecycle_restricted = _organization_lifecycle_restricts_access(user)
+                except AuthenticationUnavailable:
+                    _record_security_event()
+                    return jsonify({
+                        "error": "authorization_unavailable",
+                        "message": "Workspace access is temporarily unavailable.",
+                    }), 503
+                if lifecycle_restricted:
+                    _record_security_event()
+                    return jsonify({
+                        "error": "organization_access_restricted",
+                        "code": "ORGANIZATION_ACCESS_RESTRICTED",
+                        "message": "Workspace access is unavailable. Contact PesaGuard support.",
+                    }), 403
 
             if (
                 getattr(user, "principal_type", "user") == "user"

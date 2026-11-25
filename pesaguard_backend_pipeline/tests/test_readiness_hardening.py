@@ -556,7 +556,11 @@ def test_public_contact_cors_preflight_accepts_public_website(dashboard_client, 
     assert "POST" in response.headers["Access-Control-Allow-Methods"]
     assert "Idempotency-Key" in response.headers["Access-Control-Allow-Headers"]
 
-    for old_origin in ("https://ww.pesaguard.co.ke", "https://untrusted.example"):
+    for old_origin in (
+        "https://pesaguard.co.ke",
+        "https://ww.pesaguard.co.ke",
+        "https://untrusted.example",
+    ):
         rejected_origin = client.options(
             "/public/contact",
             headers={
@@ -662,6 +666,35 @@ def test_development_status_site_origins_are_allowed_without_widening_production
 
     monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "production")
     assert "http://localhost:4175" not in dashboard_app._cors_allowed_origins()
+
+
+def test_development_public_site_origins_are_allowed_for_assisted_onboarding(
+    dashboard_client,
+    monkeypatch,
+):
+    from api import dashboard_app
+
+    client, _ = dashboard_client
+    monkeypatch.delenv("PESAGUARD_CORS_ALLOWED_ORIGINS", raising=False)
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "development")
+    for origin in ("http://localhost:3002", "http://127.0.0.1:3002"):
+        response = client.options(
+            "/public/status",
+            headers={
+                "Origin": origin,
+                "Access-Control-Request-Method": "GET",
+                "Access-Control-Request-Headers": "content-type,idempotency-key",
+            },
+        )
+        assert response.status_code == 200
+        assert response.headers["Access-Control-Allow-Origin"] == origin
+        assert "idempotency-key" in response.headers["Access-Control-Allow-Headers"].lower()
+
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "production")
+    assert "http://localhost:3002" not in dashboard_app._cors_allowed_origins()
+    assert "http://127.0.0.1:3002" not in dashboard_app._cors_allowed_origins()
+
+
 def test_check_kafka_connectivity_returns_failed_when_kafka_dependency_is_missing(monkeypatch):
     monkeypatch.setitem(sys.modules, "kafka", types.ModuleType("kafka"))
     import health as health_module

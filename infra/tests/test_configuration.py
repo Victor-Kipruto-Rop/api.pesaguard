@@ -14,6 +14,22 @@ LAUNCHER = ROOT / "infra/configure.py"
 COMPOSE = ROOT / "infra/docker"
 
 
+def test_environment_templates_define_each_variable_once():
+    templates = (
+        ROOT / ".env.example",
+        ROOT / ".env.staging.example",
+        ROOT / ".env.production.example",
+    )
+    for template in templates:
+        keys = [
+            line.partition("=")[0]
+            for line in template.read_text(encoding="utf-8").splitlines()
+            if line and not line.startswith("#") and "=" in line
+        ]
+        duplicates = sorted({key for key in keys if keys.count(key) > 1})
+        assert not duplicates, f"{template.name} contains duplicate keys: {duplicates}"
+
+
 def test_runtime_image_defaults_to_production_health_gates():
     dockerfile = (COMPOSE / "Dockerfile").read_text(encoding="utf-8")
     assert "PESAGUARD_ENVIRONMENT=production" in dockerfile
@@ -191,7 +207,8 @@ def test_runtime_tuning_and_provenance_settings_are_available_to_workers():
         "DATA_SCHEMA_VERSION": "1.0",
         "OUTBOX_MAX_ATTEMPTS": "5",
         "QUEUE_BACKLOG_THRESHOLD": "1000",
-        "REST_CONNECTOR_AUTH_VALUE": "isolated-connector-test-secret",
+        "PESAGUARD_LEDGER_CONNECTORS_JSON": '{"tenant-a":{"type":"rest","endpoint":"https://ledger.invalid","auth_value":"isolated-connector-test-secret"}}',
+        "INTERNAL_LEDGER_DATABASE_URL": "postgresql://ledger:secret@ledger.invalid/db",
         "RESTORE_DATABASE_URL": "postgresql://restore:secret@restore/db",
     }
 
@@ -200,11 +217,44 @@ def test_runtime_tuning_and_provenance_settings_are_available_to_workers():
     assert selected["DATA_SCHEMA_VERSION"] == "1.0"
     assert selected["OUTBOX_MAX_ATTEMPTS"] == "5"
     assert selected["QUEUE_BACKLOG_THRESHOLD"] == "1000"
-    assert selected["REST_CONNECTOR_AUTH_VALUE"] == "isolated-connector-test-secret"
+    assert "PESAGUARD_LEDGER_CONNECTORS_JSON" not in selected
+    assert "INTERNAL_LEDGER_DATABASE_URL" not in selected
     assert "RESTORE_DATABASE_URL" not in selected
-    assert "REST_CONNECTOR_AUTH_VALUE" not in service_values(
-        "communications_worker", values
-    )
+    assert "PESAGUARD_LEDGER_CONNECTORS_JSON" not in service_values("communications_worker", values)
+
+
+def test_tenant_ledger_connector_credentials_reach_only_reconciliation_workers():
+    sys.path.insert(0, str(ROOT))
+    from infra.service_env import service_values
+
+    values = {
+        "PESAGUARD_LEDGER_CONNECTORS_JSON": '{"tenant-a":{"type":"rest","endpoint":"https://ledger.invalid","auth_value":"test-secret"}}',
+        "INTERNAL_LEDGER_DATABASE_URL": "postgresql://ledger:secret@ledger.invalid/db",
+    }
+
+    for service in ("reconciliation_job", "workflow_scheduler", "rq_worker"):
+        assert service_values(service, values) == values
+    for service in ("migrate", "webhook_receiver", "dashboard_api", "communications_worker"):
+        assert not service_values(service, values)
+
+
+def test_import_storage_credentials_reach_only_api_and_import_worker():
+    sys.path.insert(0, str(ROOT))
+    from infra.service_env import service_values
+
+    values = {
+        "PESAGUARD_IMPORT_STORAGE_BACKEND": "r2",
+        "PESAGUARD_IMPORT_MAX_BYTES": "52428800",
+        "CLOUDFLARE_R2_ACCOUNT_ID": "account-id",
+        "CLOUDFLARE_R2_ACCESS_KEY_ID": "access-key",
+        "CLOUDFLARE_R2_SECRET_ACCESS_KEY": "secret-key",
+        "CLOUDFLARE_R2_BUCKET": "private-imports",
+    }
+
+    assert service_values("dashboard_api", values) == values
+    assert service_values("rq_worker", values) == values
+    for service in ("migrate", "webhook_receiver", "reconciliation_job", "workflow_scheduler", "communications_worker"):
+        assert not service_values(service, values)
 
 
 def test_generated_service_environment_files_are_private_and_scoped(tmp_path):

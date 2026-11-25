@@ -1,5 +1,6 @@
 import os
 from types import SimpleNamespace
+import uuid
 
 import pytest
 
@@ -47,7 +48,10 @@ def stub_resend_requests(monkeypatch):
 
     def fake_resend(endpoint, *args, **kwargs):
         if endpoint == "https://api.resend.com/emails":
-            return SimpleNamespace(status_code=200, json=lambda: {"id": "test-resend-message"})
+            return SimpleNamespace(
+                status_code=200,
+                json=lambda: {"id": f"test-resend-message-{uuid.uuid4().hex}"},
+            )
         return post(endpoint, *args, **kwargs)
 
     monkeypatch.setattr(requests, "post", fake_resend)
