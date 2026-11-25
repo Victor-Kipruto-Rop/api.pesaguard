@@ -355,6 +355,7 @@ def test_systemd_prepares_runtime_environment_and_checks_compose_before_start():
     unit = (ROOT / "infra/systemd/pesaguard-api.service").read_text(encoding="utf-8")
     assert "prepare-runtime-env" in unit
     assert "config --quiet" in unit
+    assert unit.count("docker-compose.vps.yml") == 3
     assert unit.index("prepare-runtime-env") < unit.index("config --quiet") < unit.index(" up -d ")
 
 
@@ -571,6 +572,59 @@ def test_production_compose_scopes_secrets_authenticates_redis_and_persists_impo
         for name in ("dashboard_api", "rq_worker")
     )
     assert not list((ROOT / "infra/docker/runtime-env").glob("run-*"))
+
+
+@pytest.mark.skipif(not shutil.which("docker"), reason="Docker CLI unavailable")
+def test_lean_vps_compose_disables_local_broker_and_observability(deployment):
+    result = invoke(
+        deployment,
+        "compose",
+        "--",
+        "-f",
+        str(COMPOSE / "docker-compose.yml"),
+        "-f",
+        str(COMPOSE / "docker-compose.production.yml"),
+        "-f",
+        str(COMPOSE / "docker-compose.vps.yml"),
+        "config",
+        "--format",
+        "json",
+    )
+    assert result.returncode == 0, result.stderr
+    services = json.loads(result.stdout)["services"]
+
+    # The API mounts the Daraja Flask gateway; do not run a duplicate server.
+    assert services["webhook_receiver"]["profiles"] == ["full-stack"]
+    assert services["redpanda"]["profiles"] == ["full-stack"]
+    for name in ("prometheus", "alertmanager", "grafana", "jaeger", "otel_collector",
+                 "postgres_exporter", "redis_exporter"):
+        assert services[name]["profiles"] == ["full-stack"]
+
+    assert services["postgres"].get("ports", []) == []
+    assert services["redis"].get("ports", []) == []
+    assert "--maxmemory" in services["redis"]["command"]
+    assert "96mb" in services["redis"]["command"]
+    assert "--requirepass" in services["redis"]["command"]
+
+    api = services["dashboard_api"]
+    assert api["command"][api["command"].index("--workers") + 1] == "1"
+    assert api["environment"]["DB_POOL_SIZE"] == "2"
+    assert api["environment"]["DB_MAX_OVERFLOW"] == "0"
+    assert api["environment"]["PESAGUARD_HEALTH_REQUIRE_KAFKA"] == "1"
+    assert api["environment"]["PESAGUARD_HEALTH_REQUIRE_REDIS"] == "1"
+    assert api["environment"]["PESAGUARD_IMPORT_OBJECT_STORAGE"] == "/var/lib/pesaguard/imports"
+
+    for name in ("dashboard_api", "reconciliation_job", "workflow_scheduler",
+                 "rq_worker", "communications_worker"):
+        assert "redpanda" not in services[name].get("depends_on", {})
+        assert services[name].get("mem_limit")
+    assert services["dashboard_api"]["mem_limit"] == "384m"
+    assert services["postgres"]["mem_limit"] == "384m"
+    assert services["redis"]["mem_limit"] == "128m"
+
+    for service in services.values():
+        for port in service.get("ports", []):
+            assert port.get("host_ip") == "127.0.0.1"
 
 
 @pytest.mark.skipif(not shutil.which("docker"), reason="Docker CLI unavailable")
