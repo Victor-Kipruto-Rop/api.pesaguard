@@ -4,6 +4,8 @@ This module intentionally contains no JWT runtime configuration so Alembic can
 load the token tables without requiring application signing credentials.
 """
 
+from datetime import datetime, timezone
+
 from sqlalchemy import Boolean, Column, DateTime, String, Text
 from sqlalchemy.orm import declarative_base
 
@@ -15,7 +17,7 @@ class RevokedToken(_RevocationBase):
     __tablename__ = "revoked_tokens"
 
     jti = Column(String, primary_key=True)
-    revoked_at = Column(DateTime, nullable=False)
+    revoked_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
     reason = Column(Text, nullable=True)
 
 
