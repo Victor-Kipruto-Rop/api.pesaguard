@@ -1,8 +1,11 @@
 # Linux VPS deployment
 
-The supported target is a Linux VPS under `/opt/pesaguard/api`. Docker Compose starts PostgreSQL,
-Redis, Redpanda, migrations, the FastAPI API, webhook gateway, reconciliation, RQ, communications,
-and workflow services.
+The supported target is a Linux VPS under `/opt/pesaguard/api`. Use the three-file Compose profile
+`docker-compose.yml` + `docker-compose.production.yml` + `docker-compose.vps.yml`. It runs local
+PostgreSQL and authenticated Redis, the FastAPI API, migrations, reconciliation, RQ, communications,
+and workflow services. The FastAPI entry point already mounts the Daraja webhook gateway, so the
+separate `webhook_receiver` container is disabled in this profile. The bundled Redpanda and
+observability stack are also disabled.
 
 1. Install Docker Engine, Docker Compose v2.24.4 or newer, and Python 3 with `venv`.
 2. Copy the repository to `/opt/pesaguard/api`.
@@ -27,6 +30,34 @@ and workflow services.
    do not run both profiles or maintain unsynchronized copies on one host. The
    runtime directory grants only the dedicated `pesaguard` group search access
    (not directory listing); keep that group limited to the service account.
+
+   For this 1-vCPU / 2-GB VPS profile, set conservative database pools and one
+   API worker in `api.env` (the Compose overlay also forces one Uvicorn worker):
+
+   ```dotenv
+   WEB_CONCURRENCY=1
+   DB_POOL_SIZE=2
+   DB_MAX_OVERFLOW=0
+   CONNECTOR_DB_POOL_SIZE=1
+   CONNECTOR_DB_MAX_OVERFLOW=0
+   PESAGUARD_WORKFLOW_DB_POOL_SIZE=1
+   PESAGUARD_WORKFLOW_DB_MAX_OVERFLOW=0
+   ```
+
+   Replace `KAFKA_BOOTSTRAP_SERVERS_DOCKER=redpanda:9092` with the broker's
+   actual WireGuard-private address, for example `10.x.x.x:9092`. Do not use a
+   public plaintext Kafka endpoint. The current Kafka client constructors do
+   not configure SASL/TLS; WireGuard must encrypt the entire broker path, and
+   the broker's advertised listener must return an address reachable over that
+   same tunnel. The broker host, VPN peer addresses, firewall rules and data
+   residency must be approved before starting the application.
+
+   Keep `PESAGUARD_TRUSTED_PROXY_COUNT=1`, but do not guess
+   `PESAGUARD_TRUSTED_PROXY_CIDRS`. Determine the actual Nginx-to-container
+   socket peer after the Docker network is created, then set the exact peer
+   CIDR. Keep `PESAGUARD_TRUSTED_FORWARDED_PROXY_CIDRS` empty unless an
+   additional trusted proxy hop is actually observed. The application is
+   expected to fail closed while these values are missing or invalid.
 
    Include distinct, randomly generated API, status, metrics and Redis
    credentials. `WEB_CONCURRENCY` defaults to 2; size it against VPS memory
@@ -54,9 +85,10 @@ and workflow services.
 
    The systemd unit repeats this step before every start so environment
    rotations propagate to containers.
-6. Install `infra/systemd/pesaguard-api.service`, then enable it. Its pre-start
-   checks validate the production Compose configuration before starting the
-   stack; migrations run through the one-shot Compose migration service.
+6. Install `infra/systemd/pesaguard-api.service`, then enable it. The unit
+   validates and starts the base, production and VPS Compose files together;
+   migrations run through the one-shot Compose migration service. It does not
+   build an alternate all-in-one stack or enable the full monitoring profile.
 7. Configure the per-client Nginx limit in `api.env` using
    `PESAGUARD_NGINX_RATE_LIMIT_PER_MINUTE` (default `60`). Render the Nginx
    template with `infra/configure.py render-nginx`, install the result, and
@@ -96,6 +128,17 @@ and workflow services.
    encrypted upload.
 10. Verify `/livez`, `/readyz`, `/health`, DNS, HTTPS, and worker health before
     opening traffic. The container health status tracks `/readyz`; `/livez`
-    remains a process-only probe.
+    remains a process-only probe. Confirm that the API reports healthy database,
+    Redis, Kafka and Daraja dependencies, and that the reconciliation and
+    communications queues drain correctly.
+
+This is a resource-constrained, low-volume pilot profile, not evidence that the
+2-GB VPS is suitable for sustained production payment traffic. The Compose
+limits are ceilings, not reserved capacity. Watch host and container memory,
+CPU, PostgreSQL connections, queue lag and disk use under a representative
+staging workload. Swap does not replace RAM. If the host swaps continuously,
+restarts workers, or approaches OOM, stop the rollout and move worker/database
+load to appropriately sized infrastructure. Do not reduce the worker set or
+bypass Kafka/Redis readiness to make health checks green.
 
 Do not publish PostgreSQL or Redis host ports. Permit public ingress only on TCP 80 and 443.
