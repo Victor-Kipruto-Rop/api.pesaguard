@@ -12209,6 +12209,8 @@ def google_auth_start():
 def google_auth_callback():
     cookie_value = request.cookies.get(_GOOGLE_OAUTH_COOKIE, "")
     returned_state = request.args.get("state", "")
+    if not cookie_value or not returned_state:
+        return _google_error_response("missing_state", 400)
     try:
         cookie_data = _google_oauth_serializer().loads(
             cookie_value,
@@ -12259,20 +12261,23 @@ def google_auth_callback():
             allow_redirects=False,
         )
     except requests.RequestException:
-        logger.warning("Google OAuth token endpoint could not be reached.")
-        return _clear_google_oauth_cookie(_google_login_redirect("oauth_error"))
+        return _google_error_response("code_exchange_failed", 502)
     if token_response.status_code != 200:
-        logger.warning("Google OAuth token endpoint rejected a code (status=%s).", token_response.status_code)
-        return _clear_google_oauth_cookie(_google_login_redirect("oauth_error"))
+        logger.warning(
+            "Google OAuth code exchange failed (reason=code_exchange_failed, status=%s, request_id=%s).",
+            token_response.status_code,
+            _request_id_value(),
+        )
+        return _google_error_response("code_exchange_failed", 502)
     try:
         token_payload = token_response.json()
     except ValueError:
-        return _clear_google_oauth_cookie(_google_login_redirect("oauth_error"))
+        return _google_error_response("code_exchange_failed", 502)
     if not isinstance(token_payload, dict):
-        return _clear_google_oauth_cookie(_google_login_redirect("oauth_error"))
+        return _google_error_response("code_exchange_failed", 502)
     id_token = token_payload.get("id_token") or token_payload.get("oidcJwt")
     if not isinstance(id_token, str) or not id_token:
-        return _clear_google_oauth_cookie(_google_login_redirect("oauth_error"))
+        return _google_error_response("code_exchange_failed", 502)
     try:
         claims = _google_userinfo_from_id_token(id_token, client_id)
     except GoogleOIDCError as exc:
