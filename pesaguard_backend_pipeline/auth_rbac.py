@@ -2268,13 +2268,13 @@ def _workspace_approval_is_granted(user: User) -> bool:
                 and isinstance(activation.get("activated_by_user_id"), str)
                 and bool(activation.get("activated_by_user_id").strip())
             )
+            if legacy_approved:
+                return True
             if submission is None:
-                return legacy_approved
+                return False
             application_status = str(submission.application_status or "").upper()
             provisioning_status = str(submission.provisioning_status or "").upper()
-            if application_status == "ACTIVE" and provisioning_status == "ACTIVE":
-                return True
-            return application_status == "APPROVED" and legacy_approved
+            return application_status == "ACTIVE" and provisioning_status == "ACTIVE"
         finally:
             session.close()
     except AuthenticationUnavailable:
