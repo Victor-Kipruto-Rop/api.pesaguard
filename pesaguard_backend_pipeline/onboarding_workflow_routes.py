@@ -3845,6 +3845,8 @@ def resolve_onboarding_access():
                 "destination": "email_verification",
                 "code": "EMAIL_UNVERIFIED",
             }), 200
+        if "manage:all_tenants" in set(getattr(actor, "permissions", []) or []):
+            return jsonify({"destination": "dashboard", "code": "PLATFORM_ADMIN"}), 200
 
         active_memberships = session.query(OrganizationMembership).filter_by(
             tenant_id=tenant_id,
