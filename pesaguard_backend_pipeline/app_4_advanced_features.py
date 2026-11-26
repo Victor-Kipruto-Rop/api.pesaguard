@@ -1989,13 +1989,14 @@ def _apply_pending_registration_update(
     return profile
 
 
-def _lock_normalized_account_email(session, email: str) -> None:
-    """Serialize account creation/linking for one normalized email across API workers."""
+def _lock_auth_identity(session, namespace: str, value: str) -> None:
+    """Serialize competing account creation/linking for one identity across API workers."""
     bind = session.get_bind()
     if bind.dialect.name != "postgresql":
         return
+    identity_key = f"{namespace}:{value.strip().lower()}"
     lock_key = int.from_bytes(
-        hashlib.sha256(email.strip().lower().encode("utf-8")).digest()[:8],
+        hashlib.sha256(identity_key.encode("utf-8")).digest()[:8],
         byteorder="big",
         signed=True,
     )
@@ -2029,7 +2030,7 @@ def _register_local_user(data: Dict[str, Any]) -> Dict[str, Any]:
     try:
         # The same identity must not be created through Google and password
         # registration in parallel, even when the account row does not exist yet.
-        _lock_normalized_account_email(session, email)
+        _lock_auth_identity(session, "email", email)
         email_matches = session.query(UserAccount).filter(
             func.lower(func.trim(UserAccount.email)) == email,
         ).with_for_update().all()
@@ -12005,7 +12006,8 @@ def _link_google_account(claims: Dict[str, Any]) -> tuple[UserAccount, bool]:
     try:
         # Use the same transaction-scoped lock as password registration. This
         # closes the no-row-yet race that SELECT ... FOR UPDATE cannot cover.
-        _lock_normalized_account_email(session, email)
+        _lock_auth_identity(session, "email", email)
+        _lock_auth_identity(session, "google-sub", subject)
         subject_match = session.query(UserAccount).filter_by(
             google_sub=subject,
         ).with_for_update().first()
