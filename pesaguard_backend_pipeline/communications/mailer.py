@@ -1396,27 +1396,50 @@ def send_new_login_detected_email(
     ip_address: str,
     country: str,
     device: str,
+    occurred_at: datetime | None = None,
 ) -> MailResult:
     ip_address = _plain_label(ip_address, limit=64)
     country = _plain_label(country, limit=80)
     device = _plain_label(device, limit=120)
+    event_time = occurred_at or datetime.now(UTC)
+    if event_time.tzinfo is None:
+        event_time = event_time.replace(tzinfo=UTC)
+    event_time = event_time.astimezone(UTC)
+    utc_label = event_time.strftime("%d %b %Y, %H:%M:%S UTC")
+    try:
+        nairobi_label = event_time.astimezone(ZoneInfo("Africa/Nairobi")).strftime("%d %b %Y, %H:%M:%S EAT")
+    except Exception:
+        nairobi_label = "Unavailable"
     subject = "New sign-in detected on your PesaGuard account"
     security_url = _account_security_url()
     text = (
-        "A new sign-in to your PesaGuard account was detected.\n"
-        f"Device: {device}\nIP address: {ip_address}\nLocation: {country}\n\n"
-        "If you don't recognize this activity, review account security, change your password, "
+        "A new sign-in to your PesaGuard account was completed from a device or location not previously recorded.\n\n"
+        f"Device: {device}\nIP address: {ip_address}\nLocation: {country}\n"
+        f"Time (East Africa): {nairobi_label}\nTime (UTC): {utc_label}\n\n"
+        "If you do not recognize this completed sign-in, review your active sessions, secure your account, "
         f"and contact support: {security_url}"
     )
     markup = _layout(
         "New sign-in detected",
-        '<p>A new sign-in to your PesaGuard account was detected.</p>'
-        f"<p><strong>Device:</strong> {html.escape(device)}</p>"
-        f"<p><strong>IP address:</strong> {html.escape(ip_address)}</p>"
-        f"<p><strong>Location:</strong> {html.escape(country)}</p>"
-        f"{_email_action_button('Review account security', security_url)}"
-        '<p style="margin-top:18px;">If you do not recognize this activity, change your password '
+        '<p>A sign-in to your PesaGuard account was completed from a device or location not previously recorded.</p>'
+        '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" '
+        'style="border-collapse:collapse;background:#f4f8f5;border:1px solid #dce8df;border-radius:8px;">'
+        f'<tr><td style="padding:12px 16px;color:#52635a;font-size:12px;">DEVICE</td>'
+        f'<td style="padding:12px 16px;color:#15251b;font-size:14px;font-weight:600;">{html.escape(device)}</td></tr>'
+        f'<tr><td style="padding:12px 16px;color:#52635a;font-size:12px;">IP ADDRESS</td>'
+        f'<td style="padding:12px 16px;color:#15251b;font-size:14px;">{html.escape(ip_address)}</td></tr>'
+        f'<tr><td style="padding:12px 16px;color:#52635a;font-size:12px;">LOCATION</td>'
+        f'<td style="padding:12px 16px;color:#15251b;font-size:14px;">{html.escape(country)}</td></tr>'
+        f'<tr><td style="padding:12px 16px;color:#52635a;font-size:12px;">TIME (EAT)</td>'
+        f'<td style="padding:12px 16px;color:#15251b;font-size:14px;">{html.escape(nairobi_label)}</td></tr>'
+        f'<tr><td style="padding:12px 16px;color:#52635a;font-size:12px;">TIME (UTC)</td>'
+        f'<td style="padding:12px 16px;color:#15251b;font-size:14px;">{html.escape(utc_label)}</td></tr>'
+        '</table>'
+        f"{_email_action_button('Review active sessions', security_url)}"
+        '<p style="margin-top:18px;">If you did not complete this sign-in, change your password, revoke unfamiliar sessions, '
         'and contact <a href="mailto:support@pesaguard.co.ke">PesaGuard support</a>.</p>',
+        preheader="A new device or location completed a sign-in to your PesaGuard account.",
+        eyebrow="Account security",
     )
     return _send(
         to=to,
