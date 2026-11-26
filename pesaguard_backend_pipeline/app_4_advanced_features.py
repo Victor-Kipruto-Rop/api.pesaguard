@@ -635,6 +635,7 @@ def _send_login_detected_alert_for_email(user_id: str, email: Optional[str], log
         ip_address=ip_address,
         country=_login_alert_country(),
         device=_login_alert_device(request.headers.get("User-Agent")),
+        occurred_at=_now_utc(),
     )
     if not result.ok:
         logger.error(
@@ -643,6 +644,14 @@ def _send_login_detected_alert_for_email(user_id: str, email: Optional[str], log
             login_session_id,
             result.error_code or "EMAIL_DELIVERY_FAILED",
         )
+
+
+def _should_send_new_login_alert(risk_result: Dict[str, Any]) -> bool:
+    """Notify only after a completed authentication from a new device or location."""
+    signals = risk_result.get("signals") if isinstance(risk_result, dict) else {}
+    if not isinstance(signals, dict):
+        return False
+    return bool(signals.get("new_device") or signals.get("new_location"))
 
 
 def _send_login_detected_alert(user_record: UserAccount, login_session_id: str) -> None:
@@ -2333,6 +2342,51 @@ def _reset_account_login_throttle(tenant_id: str, user_id: str) -> None:
     client_id = _login_throttle_scope("account", tenant_id, user_id)
     _LOGIN_PROTECTION_LIMITERS["account"].reset(client_id, "login:account")
 
+ 
+def _reserve_login_attempt(
+    *,
+    tenant_id: str,
+    identifier: str,
+    user_id: Optional[str],
+    ip_address: Optional[str],
+    device_id: Optional[str],
+) -> Dict[str, Any]:
+    """Reserve one login attempt across account, IP and device buckets.
+
+    Run before password verification so challenge and unknown-account requests
+    consume the same protection budget as invalid-password requests.
+    """
+    account_key = str(user_id or identifier or "unknown").strip().casefold()
+    sources = {
+        "account": account_key,
+        "ip": (ip_address or "unknown").strip() or "unknown",
+        "device": (device_id or "unknown").strip() or "unknown",
+    }
+    retry_after = 0
+    limited_scopes: list[str] = []
+    for scope, source in sources.items():
+        limiter = _LOGIN_PROTECTION_LIMITERS[scope]
+        limit = _login_protection_int(f"PESAGUARD_LOGIN_{scope.upper()}_RATE_LIMIT", 5)
+        limiter.set_limits(limit)
+        client_id = _login_throttle_scope(scope, tenant_id, source)
+        try:
+            allowed, status = limiter.is_allowed(client_id, f"login:{scope}")
+        except RuntimeError:
+            allowed, status = False, {"unavailable": True, "retry_after": 1}
+        if status.get("unavailable"):
+            return {"allowed": False, "unavailable": True, "retry_after": 1, "scope": scope}
+        if not allowed:
+            limited_scopes.append(scope)
+            retry_after = max(retry_after, int(status.get("retry_after", 1) or 1))
+    if limited_scopes:
+        return {
+            "allowed": False,
+            "unavailable": False,
+            "retry_after": max(1, retry_after),
+            "scope": limited_scopes[0],
+        }
+    return {"allowed": True, "unavailable": False, "retry_after": 0, "scope": None}
+
 
 def _record_login_failure(
     user_record: UserAccount,
@@ -2381,27 +2435,6 @@ def _record_login_failure(
 
     throttled_scopes = []
     retry_after = 0
-    for scope, limit in throttle_limits.items():
-        _LOGIN_PROTECTION_LIMITERS[scope].set_limits(limit)
-        scope_value = {"account": account_key, "ip": ip_key, "device": device_key}[scope]
-        client_id = _login_throttle_scope(scope, tenant_key, scope_value)
-        try:
-            is_allowed, status = _LOGIN_PROTECTION_LIMITERS[scope].is_allowed(client_id, f"login:{scope}")
-        except RuntimeError:
-            is_allowed, status = False, {"unavailable": True, "retry_after": 1}
-        if status.get("unavailable"):
-            return {
-                "locked": False,
-                "failed_login_count": 0,
-                "retry_after": int(status.get("retry_after", 1) or 1),
-                "throttle_reason": scope,
-                "account_locked": False,
-                "rate_limited": False,
-                "limiter_unavailable": True,
-            }
-        if not is_allowed:
-            throttled_scopes.append(scope)
-            retry_after = max(retry_after, int(status.get("retry_after", 0) or 0))
 
     account_locked = False
     count = 0
@@ -3702,6 +3735,43 @@ def login():
     if user_record is not None:
         tenant_id = user_record.tenant_id
 
+    attempt_state = _reserve_login_attempt(
+        tenant_id=tenant_id,
+        identifier=str(username),
+        user_id=str(user_record.id) if user_record is not None else None,
+        ip_address=get_client_ip(request),
+        device_id=device_throttle_id,
+    )
+    if attempt_state.get("unavailable"):
+        _authentication_audit(
+            tenant_id, "login.failed", "unavailable",
+            user_id=user_record.id if user_record is not None else None,
+            identifier=str(username), reason="rate_limiter_unavailable",
+        )
+        response = jsonify({
+            "error": "rate_limiter_unavailable",
+            "message": "Authentication is temporarily unavailable.",
+            "retry_after": attempt_state.get("retry_after", 1),
+        })
+        response.headers["Retry-After"] = "1"
+        return response, 503
+    if not attempt_state.get("allowed"):
+        retry_after = max(1, int(attempt_state.get("retry_after", 1) or 1))
+        _authentication_audit(
+            tenant_id, "login.failed", "denied",
+            user_id=user_record.id if user_record is not None else None,
+            identifier=str(username),
+            reason=f"rate_limited:{attempt_state.get('scope')}",
+        )
+        response = jsonify({
+            "error": "rate_limit_exceeded",
+            "message": "Too many login attempts. Please wait before trying again.",
+            "retry_after": retry_after,
+            "throttle_reason": attempt_state.get("scope"),
+        })
+        response.headers["Retry-After"] = str(retry_after)
+        return response, 429
+
     if user_record is not None:
         if user_record.status in {"suspended", "deactivated", "deleted"}:
             _authentication_audit(tenant_id, "login.failed", "denied", user_id=user_record.id, identifier=str(username), reason="account_unavailable")
@@ -3949,7 +4019,8 @@ def login():
             location_info=location_info,
             risk_result=risk_result,
         )
-        _send_login_detected_alert(user_record, session_id)
+        if _should_send_new_login_alert(risk_result):
+            _send_login_detected_alert(user_record, session_id)
         _authentication_audit(tenant_id, "login.succeeded", "success", user_id=user_record.id, identifier=str(username), reason="password_verified")
         principal = _build_local_jwt_user(user_record)
         return jsonify({
@@ -4065,7 +4136,7 @@ def login():
     )
 
     legacy_email = user.get("email") or (username if "@" in str(username) else None)
-    _send_login_detected_alert_for_email(user_id, legacy_email, session_id)
+    # Legacy credentials have no persisted device-risk evidence; suppress unverified new-device alerts.
     logger.info("Successful login for user_id=%s tenant_id=%s", user_id, user["tenant_id"])
     _authentication_audit(user["tenant_id"], "login.succeeded", "success", user_id=f"user_{username}", identifier=str(username), reason="password_verified")
     return jsonify({
@@ -4140,7 +4211,8 @@ def verify_login_email_otp():
             risk_result=risk_result,
         )
         _clear_login_failures(account)
-        _send_login_detected_alert(account, session_id)
+        if _should_send_new_login_alert(risk_result):
+            _send_login_detected_alert(account, session_id)
         principal = _build_local_jwt_user(account)
         onboarding_completed = bool((account.attributes or {}).get("onboarding_completed", False))
         requested_next = _validated_post_otp_path(context.get("next_path"))
