@@ -690,6 +690,112 @@ def test_workspace_approval_gate_recognizes_platform_admin_role(monkeypatch):
     assert _workspace_approval_is_granted(principal) is True
 
 
+def test_access_resolution_keeps_unapproved_owner_on_status_until_admin_activation():
+    suffix = uuid.uuid4().hex[:12]
+    tenant_id = f"access-resolution-{suffix}"
+    user_id = f"access-owner-{suffix}"
+    organization_id = f"access-org-{suffix}"
+    now = datetime.now(UTC)
+    applicant = User(
+        user_id,
+        f"access-owner-{suffix}",
+        tenant_id,
+        ["owner"],
+        [],
+        email_verified=True,
+        onboarding_completed=True,
+        organization_id=organization_id,
+    )
+
+    try:
+        with SessionLocal() as session:
+            session.add_all([
+                Organization(
+                    id=organization_id,
+                    tenant_id=tenant_id,
+                    name="Pending Approval Workspace",
+                    slug=f"pending-approval-{suffix}",
+                    owner_user_id=user_id,
+                    status="active",
+                    settings={},
+                    created_at=now,
+                    updated_at=now,
+                ),
+                UserAccount(
+                    id=user_id,
+                    tenant_id=tenant_id,
+                    username=f"access-owner-{suffix}",
+                    email=f"access-owner-{suffix}@example.invalid",
+                    status="active",
+                    roles=["owner"],
+                    attributes={
+                        "email_verified": True,
+                        "onboarding_completed": True,
+                        "organization_id": organization_id,
+                    },
+                ),
+                OrganizationMembership(
+                    id=f"access-membership-{suffix}",
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    organization_id=organization_id,
+                    role="owner",
+                    active=True,
+                ),
+            ])
+            session.commit()
+
+        with app.test_request_context(
+            "/auth/onboarding/access-resolution",
+            method="GET",
+            headers={"Authorization": "Bearer test"},
+        ):
+            g.user = applicant
+            response = onboarding_workflow_routes.resolve_onboarding_access()
+            body = response[0].get_json() if isinstance(response, tuple) else response.get_json()
+            assert body["destination"] == "pending_admin_approval"
+            assert body["code"] == "ADMIN_APPROVAL_REQUIRED"
+
+        with SessionLocal() as session:
+            organization = session.query(Organization).filter_by(
+                id=organization_id,
+                tenant_id=tenant_id,
+            ).one()
+            organization.settings = {
+                "activation": {
+                    "status": "ACTIVE",
+                    "activated_by_user_id": f"reviewer-{suffix}",
+                },
+            }
+            session.commit()
+
+        with app.test_request_context(
+            "/auth/onboarding/access-resolution",
+            method="GET",
+            headers={"Authorization": "Bearer test"},
+        ):
+            g.user = applicant
+            response = onboarding_workflow_routes.resolve_onboarding_access()
+            body = response[0].get_json() if isinstance(response, tuple) else response.get_json()
+            assert body["destination"] == "dashboard"
+            assert body["code"] == "ACTIVE_LEGACY_APPROVAL"
+    finally:
+        with SessionLocal() as session:
+            session.query(OrganizationMembership).filter_by(
+                tenant_id=tenant_id,
+                user_id=user_id,
+            ).delete()
+            session.query(Organization).filter_by(
+                id=organization_id,
+                tenant_id=tenant_id,
+            ).delete()
+            session.query(UserAccount).filter_by(
+                id=user_id,
+                tenant_id=tenant_id,
+            ).delete()
+            session.commit()
+
+
 def test_onboarding_progress_validation_logs_only_safe_metadata(client, caplog):
     email = f"onboarding-validation-{uuid.uuid4().hex}@example.com"
     tenant_id = f"onboarding-validation-{uuid.uuid4().hex[:8]}"
