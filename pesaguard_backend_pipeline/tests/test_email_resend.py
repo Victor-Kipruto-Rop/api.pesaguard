@@ -838,6 +838,14 @@ def test_email_action_buttons_use_registered_dashboard_routes_and_match_plain_te
             assert parsed.scheme == "https"
             assert parsed.netloc == "app.pesaguard.co.ke"
             assert parsed.fragment == ""
+            query = parse_qs(parsed.query)
+            if parsed.path in {"/reset-password", "/accept-invite"}:
+                assert set(query) == {"token"}
+                assert len(query["token"]) == 1
+            elif parsed.path == "/login":
+                assert query == {"next": ["/security"]}
+            else:
+                assert query == {}
             observed.add(parsed.path)
             assert href in text
 
