@@ -684,7 +684,7 @@ def test_workspace_approval_gate_recognizes_platform_admin_role(monkeypatch):
     )
     monkeypatch.setattr(
         "auth_rbac.AuthRBAC.check_permission",
-        lambda _user, permission: permission == "manage:all_tenants",
+        classmethod(lambda _cls, _user, permission: permission == "manage:all_tenants"),
     )
 
     assert _workspace_approval_is_granted(principal) is True
