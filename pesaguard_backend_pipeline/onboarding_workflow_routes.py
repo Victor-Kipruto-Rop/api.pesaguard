@@ -3867,6 +3867,15 @@ def resolve_onboarding_access():
             user_id=user_id,
             active=True,
         ).all()
+        if not organization_id and len(active_memberships) == 1:
+            organization_id = str(active_memberships[0].organization_id or "").strip()
+        if not organization_id:
+            latest_submission = session.query(OnboardingSubmission).filter_by(
+                tenant_id=tenant_id,
+                requested_by_user_id=user_id,
+            ).order_by(OnboardingSubmission.created_at.desc()).first()
+            if latest_submission is not None:
+                organization_id = str(latest_submission.organization_id or "").strip()
         active_organization_ids = {
             row.organization_id for row in active_memberships
             if session.query(Organization.status).filter_by(
@@ -3902,6 +3911,16 @@ def resolve_onboarding_access():
                 "destination": "suspended_tenant",
                 "code": f"TENANT_{organization.status.upper()}",
             }), 200
+        if (
+            organization is not None
+            and organization.status == "active"
+            and membership is not None
+            and membership.active
+            and organization.owner_user_id != user_id
+        ):
+            # An active membership in an active workspace is the owning
+            # administrator's approval for an invited member.
+            return jsonify({"destination": "dashboard", "code": "ACTIVE_MEMBERSHIP"}), 200
         if submission is not None:
             status = submission.application_status
             appeal = session.query(OnboardingAppeal).filter_by(
@@ -3990,7 +4009,9 @@ def resolve_onboarding_access():
             # Owners may only enter after the application was approved and
             # provisioning completed. The activation record is a compatibility
             # path for workspaces approved by the legacy admin workflow.
-            activation = dict((organization.settings or {}).get("activation") or {})
+            organization_settings = organization.settings if isinstance(organization.settings, dict) else {}
+            activation_value = organization_settings.get("activation")
+            activation = activation_value if isinstance(activation_value, dict) else {}
             legacy_approved = (
                 str(activation.get("status") or "").upper() == "ACTIVE"
                 and bool(str(activation.get("activated_by_user_id") or "").strip())
