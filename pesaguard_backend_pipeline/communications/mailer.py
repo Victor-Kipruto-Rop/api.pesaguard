@@ -1414,7 +1414,7 @@ def send_new_login_detected_email(
     security_url = _account_security_url()
     text = (
         "A new sign-in to your PesaGuard account was completed from a device or location not previously recorded.\n\n"
-        f"Device: {device}\nIP address: {ip_address}\nLocation: {country}\n"
+        f"Device: {device}\nIP address: {ip_address}\nCountry/region code: {country}\n"
         f"Time (East Africa): {nairobi_label}\nTime (UTC): {utc_label}\n\n"
         "If you do not recognize this completed sign-in, review your active sessions, secure your account, "
         f"and contact support: {security_url}"
