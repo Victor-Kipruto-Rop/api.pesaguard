@@ -528,7 +528,7 @@ def _refresh_rotation_grace_is_valid(
     try:
         grace_seconds = min(10, max(0, int(os.getenv("PESAGUARD_REFRESH_ROTATION_GRACE_SECONDS", "8"))))
     except ValueError:
-        grace_seconds = 5
+        grace_seconds = 8
     used_at = record.used_at
     if grace_seconds == 0 or used_at is None or record.family_revoked:
         return False
