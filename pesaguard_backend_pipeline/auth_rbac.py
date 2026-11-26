@@ -2258,22 +2258,23 @@ def _workspace_approval_is_granted(user: User) -> bool:
                 organization_id=organization_id,
                 requested_by_user_id=user.user_id,
             ).order_by(OnboardingSubmission.created_at.desc()).first()
-            if submission is not None:
-                return (
-                    str(submission.application_status or "").upper() == "ACTIVE"
-                    and str(submission.provisioning_status or "").upper() == "ACTIVE"
-                )
-
             # Compatibility for workspaces activated by the legacy approval
-            # workflow before onboarding submissions were centralized.
+            # workflow before provisioning state was centralized.
             settings = organization.settings if isinstance(organization.settings, dict) else {}
             activation = settings.get("activation")
             activation = activation if isinstance(activation, dict) else {}
-            return (
+            legacy_approved = (
                 str(activation.get("status") or "").upper() == "ACTIVE"
                 and isinstance(activation.get("activated_by_user_id"), str)
                 and bool(activation.get("activated_by_user_id").strip())
             )
+            if submission is None:
+                return legacy_approved
+            application_status = str(submission.application_status or "").upper()
+            provisioning_status = str(submission.provisioning_status or "").upper()
+            if application_status == "ACTIVE" and provisioning_status == "ACTIVE":
+                return True
+            return application_status == "APPROVED" and legacy_approved
         finally:
             session.close()
     except AuthenticationUnavailable:
