@@ -925,3 +925,33 @@ def test_organization_verification_email_uses_the_requested_dashboard_origin(mon
     markup = captured[0].variables["html"]
     assert 'href="https://app.pesaguard.co.ke/onboarding/documents"' in markup
     assert "https://app.pesaguard.co.ke/onboarding/documents" in captured[0].message
+
+def test_onboarding_completed_email_links_to_review_status_not_dashboard(monkeypatch):
+    from communications import mailer
+
+    captured = []
+
+    def deliver(request):
+        captured.append(request)
+        return type("ProviderResult", (), {"provider_message_id": "mail-review-1"})()
+
+    _stub_mailer_provider(monkeypatch, mailer, deliver)
+    result = mailer.send_onboarding_completed_email(
+        to="person@example.test",
+        user_id="user-review-1",
+        event_id="event-review-1",
+        workspace_name="Pending Workspace",
+        dashboard_url="https://app.pesaguard.co.ke/dashboard",
+    )
+
+    assert result.ok is True
+    assert len(captured) == 1
+    html = captured[0].variables["html"]
+    text = captured[0].message
+    expected_url = "https://app.pesaguard.co.ke/onboarding/status"
+    assert expected_url in html
+    assert expected_url in text
+    assert "administrator approval" in text.lower()
+    assert "workspace is active and ready" not in text.lower()
+    assert "/dashboard" not in html
+
