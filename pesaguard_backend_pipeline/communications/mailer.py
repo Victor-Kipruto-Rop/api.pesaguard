@@ -1954,11 +1954,12 @@ def send_reconciliation_mismatch_email(
     transaction_reference = _plain_label(transaction_reference, limit=120)
     safe_reference = html.escape(transaction_reference, quote=True)
     subject = "PesaGuard reconciliation mismatch detected"
+    review_url = _safe_workspace_url("https://app.pesaguard.co.ke/reconciliation")
     text = (
         f"A payment needs review before reconciliation can be completed. "
-        f"Payment reference: {transaction_reference}. Review your workspace or contact support."
+        f"Payment reference: {transaction_reference}. Review reconciliation: {review_url}. "
+        "Contact support if you need assistance."
     )
-    review_url = _safe_workspace_url("https://app.pesaguard.co.ke/reconciliation")
     markup = _layout(
         "A payment needs review",
         f"<p>A payment needs review before reconciliation can be completed. "
