@@ -2664,13 +2664,17 @@ def _normalize_mfa_policy(
     return None if strict and invalid else policy
 
 
+def _reject_nonstandard_json_constant(value: str) -> None:
+    raise ValueError(f"non-standard JSON constant {value}")
+
+
 def _mfa_policy_for_tenant(tenant_id: Optional[str]) -> Dict[str, Any]:
     """Resolve and bound environment-backed defaults and persisted tenant MFA policy."""
     policy = dict(_DEFAULT_MFA_POLICY)
     raw = os.getenv("PESAGUARD_MFA_POLICY", "").strip()
     if raw:
         try:
-            configured = json.loads(raw)
+            configured = json.loads(raw, parse_constant=_reject_nonstandard_json_constant)
             if not isinstance(configured, dict):
                 raise ValueError("expected a JSON object")
             policy.update(configured)
