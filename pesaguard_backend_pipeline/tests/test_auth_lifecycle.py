@@ -5897,6 +5897,13 @@ def test_mfa_policy_valid_json_empty_and_malformed_values(monkeypatch, caplog):
         for record in caplog.records
     )
 
+    caplog.clear()
+    monkeypatch.setenv("PESAGUARD_MFA_POLICY", '{"attempt_limit":NaN}')
+    with caplog.at_level("WARNING", logger="pesaguard.advanced_features"):
+        nonstandard = advanced_features._mfa_policy_for_tenant(None)
+    assert nonstandard == defaults
+    assert any("non-standard JSON constant NaN" in record.message for record in caplog.records)
+
 
 def test_refresh_endpoint_grace_accepts_a_parallel_stale_cookie_without_revoking_family(client):
     email = f"refresh-race-{uuid.uuid4().hex}@example.com"
