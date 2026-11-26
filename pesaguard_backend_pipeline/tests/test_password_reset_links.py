@@ -73,6 +73,12 @@ def test_forgot_password_is_generic_normalizes_email_and_throttles_per_email(cli
     assert existing.get_json() == unknown.get_json() == {"status": "accepted"}
     assert len(delivered) == 1
     assert delivered[0]["to"] == email
+    reset_url = delivered[0]["reset_url"]
+    parsed_reset_url = urlparse(reset_url)
+    assert f"{parsed_reset_url.scheme}://{parsed_reset_url.netloc}" == "https://app.pesaguard.co.ke"
+    assert parsed_reset_url.path == "/reset-password"
+    assert set(parse_qs(parsed_reset_url.query)) == {"token"}
+    assert _reset_token(reset_url)
 
     immediate_retry = client.post("/auth/forgot-password", json={"email": email})
     assert immediate_retry.status_code == 202
