@@ -5867,3 +5867,32 @@ def test_assisted_session_scheduling_detects_conflicts_and_allows_reschedule():
             tenant_id=tenant_id,
         ).delete(synchronize_session=False)
         session.commit()
+
+
+def test_mfa_policy_valid_json_empty_and_malformed_values(monkeypatch, caplog):
+    monkeypatch.delenv("PESAGUARD_MFA_POLICY", raising=False)
+    defaults = advanced_features._mfa_policy_for_tenant(None)
+
+    monkeypatch.setenv("PESAGUARD_MFA_POLICY", "")
+    with caplog.at_level("WARNING", logger="pesaguard.advanced_features"):
+        empty = advanced_features._mfa_policy_for_tenant(None)
+    assert empty == defaults
+    assert not any("PESAGUARD_MFA_POLICY" in record.message for record in caplog.records)
+
+    caplog.clear()
+    monkeypatch.setenv("PESAGUARD_MFA_POLICY", '{"attempt_limit":7,"email_otp_for_login":false}')
+    with caplog.at_level("WARNING", logger="pesaguard.advanced_features"):
+        configured = advanced_features._mfa_policy_for_tenant(None)
+    assert configured["attempt_limit"] == 7
+    assert configured["email_otp_for_login"] is False
+    assert not any("PESAGUARD_MFA_POLICY" in record.message for record in caplog.records)
+
+    caplog.clear()
+    monkeypatch.setenv("PESAGUARD_MFA_POLICY", "required_for_privileged")
+    with caplog.at_level("WARNING", logger="pesaguard.advanced_features"):
+        malformed = advanced_features._mfa_policy_for_tenant(None)
+    assert malformed == defaults
+    assert any(
+        "PESAGUARD_MFA_POLICY is malformed" in record.message and "reason=" in record.message
+        for record in caplog.records
+    )
