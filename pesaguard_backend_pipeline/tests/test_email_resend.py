@@ -2,6 +2,7 @@
 
 import email_service as email_module
 import pytest
+from datetime import UTC, datetime
 
 
 @pytest.fixture(autouse=True)
@@ -156,6 +157,7 @@ def test_welcome_and_new_login_mailers_use_deterministic_keys_and_context(monkey
         ip_address="203.0.113.9",
         country="KE",
         device="Chrome on Windows",
+        occurred_at=datetime(2026, 11, 26, 2, 30, 0, tzinfo=UTC),
     )
 
     assert welcome.ok is True
@@ -166,6 +168,10 @@ def test_welcome_and_new_login_mailers_use_deterministic_keys_and_context(monkey
     assert captured[0].variables["from_email"] == "PesaGuard <welcome@pesaguard.co.ke>"
     assert captured[1].variables["from_email"] == "PesaGuard Security <security@pesaguard.co.ke>"
     assert all(value in captured[1].message for value in ("203.0.113.9", "KE", "Chrome on Windows"))
+    assert "26 Nov 2026, 02:30:00 UTC" in captured[1].message
+    assert "26 Nov 2026, 05:30:00 EAT" in captured[1].message
+    assert "Review active sessions" in captured[1].variables["html"]
+    assert "mock" not in captured[1].message.lower()
 
 
 def test_welcome_email_renders_safe_actionable_html_and_plain_text(monkeypatch, caplog):
