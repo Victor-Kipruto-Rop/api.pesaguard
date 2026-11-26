@@ -3979,7 +3979,22 @@ def resolve_onboarding_access():
                     "appeal_deadline": decision.appeal_deadline.isoformat() if decision and decision.appeal_deadline else None,
                     "customer_reason": decision.customer_reason if decision else submission.customer_status_explanation,
                 }), 200
-            if status in {"APPROVED", "PROVISIONING_FAILED"}:
+            if status == "APPROVED":
+                organization_settings = organization.settings if organization is not None and isinstance(organization.settings, dict) else {}
+                activation_value = organization_settings.get("activation")
+                activation = activation_value if isinstance(activation_value, dict) else {}
+                legacy_approved = (
+                    organization is not None
+                    and organization.status == "active"
+                    and membership is not None
+                    and membership.active
+                    and str(activation.get("status") or "").upper() == "ACTIVE"
+                    and bool(str(activation.get("activated_by_user_id") or "").strip())
+                )
+                if legacy_approved:
+                    return jsonify({"destination": "dashboard", "code": "ACTIVE_LEGACY_APPROVAL"}), 200
+                return jsonify({"destination": "activation_status", "code": status}), 200
+            if status == "PROVISIONING_FAILED":
                 return jsonify({"destination": "activation_status", "code": status}), 200
             if status == "ACTIVE":
                 if (
