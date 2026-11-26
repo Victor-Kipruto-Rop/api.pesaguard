@@ -672,6 +672,24 @@ def test_workspace_approval_requires_admin_activation_and_active_membership():
             session.commit()
 
 
+def test_workspace_approval_gate_recognizes_platform_admin_role(monkeypatch):
+    principal = User(
+        "platform-admin-approval",
+        "platform-admin-approval",
+        "platform-admin-tenant",
+        ["platform-admin"],
+        [],
+        email_verified=True,
+        onboarding_completed=False,
+    )
+    monkeypatch.setattr(
+        "auth_rbac.AuthRBAC.check_permission",
+        lambda _user, permission: permission == "manage:all_tenants",
+    )
+
+    assert _workspace_approval_is_granted(principal) is True
+
+
 def test_onboarding_progress_validation_logs_only_safe_metadata(client, caplog):
     email = f"onboarding-validation-{uuid.uuid4().hex}@example.com"
     tenant_id = f"onboarding-validation-{uuid.uuid4().hex[:8]}"
