@@ -407,7 +407,7 @@ def test_google_callback_missing_or_reused_state_redirects_to_sign_in(client, go
         base_url="https://api.pesaguard.co.ke",
     )
     assert missing.status_code == 302
-    assert missing.headers["Location"] == "https://app.pesaguard.co.ke/login?error=invalid_state"
+    assert missing.headers["Location"] == "https://app.pesaguard.co.ke/login?error=missing_state"
 
     _, parameters, cookie_data = _start_flow(client)
     state = parameters["state"][0]
@@ -420,3 +420,23 @@ def test_google_callback_missing_or_reused_state_redirects_to_sign_in(client, go
     )
     assert replayed.status_code == 302
     assert replayed.headers["Location"] == "https://app.pesaguard.co.ke/login?error=invalid_state"
+
+
+def test_google_callback_code_exchange_failure_redirects_with_safe_reason(
+    client, google_configuration, monkeypatch,
+):
+    _, parameters, _ = _start_flow(client)
+
+    def fail_exchange(*_args, **_kwargs):
+        raise advanced.requests.RequestException("upstream failure with no secrets")
+
+    monkeypatch.setattr(advanced.requests, "post", fail_exchange)
+    response = client.get(
+        "/api/v1/auth/google/callback",
+        query_string={"code": "authorization-code", "state": parameters["state"][0]},
+        base_url="https://api.pesaguard.co.ke",
+    )
+
+    assert response.status_code == 302
+    assert response.headers["Location"] == "https://app.pesaguard.co.ke/login?error=code_exchange_failed"
+    assert response.headers["Cache-Control"] == "no-store"
