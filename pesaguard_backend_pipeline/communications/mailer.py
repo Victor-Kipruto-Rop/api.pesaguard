@@ -457,9 +457,28 @@ def _layout(
     )
 
 
-def _safe_workspace_url(dashboard_url: str) -> str:
-    """Return only a known dashboard route; never forward arbitrary query strings."""
-    fallback = "https://app.pesaguard.co.ke/onboarding"
+def _safe_workspace_url(dashboard_url: str, *, fallback_path: str = "/onboarding") -> str:
+    """Return a known dashboard route; invalid producer URLs use the action's safe landing page."""
+    allowed_paths = {
+        "/dashboard",
+        "/onboarding",
+        "/onboarding/organization",
+        "/onboarding/documents",
+        "/onboarding/mpesa",
+        "/onboarding/review",
+        "/onboarding/status",
+        "/onboarding/complete",
+        "/reconciliation",
+        "/integrations",
+        "/security",
+        "/security-settings",
+        "/active-sessions",
+        "/team-members",
+        "/reports",
+    }
+    if fallback_path not in allowed_paths:
+        fallback_path = "/onboarding"
+    fallback = f"https://app.pesaguard.co.ke{fallback_path}"
     if not isinstance(dashboard_url, str):
         return fallback
     try:
@@ -500,23 +519,6 @@ def _safe_workspace_url(dashboard_url: str) -> str:
     # dashboard route. Preserve the intent by redirecting it to the real home.
     if path == "/workspace":
         path = "/dashboard"
-    allowed_paths = {
-        "/dashboard",
-        "/onboarding",
-        "/onboarding/organization",
-        "/onboarding/documents",
-        "/onboarding/mpesa",
-        "/onboarding/review",
-        "/onboarding/status",
-        "/onboarding/complete",
-        "/reconciliation",
-        "/integrations",
-        "/security",
-        "/security-settings",
-        "/active-sessions",
-        "/team-members",
-        "/reports",
-    }
     if path not in allowed_paths:
         return fallback
     return f"{origin}{path}"
@@ -1452,7 +1454,7 @@ def send_onboarding_completed_email(
 ) -> MailResult:
     workspace_name = _plain_label(workspace_name)
     safe_workspace = html.escape(workspace_name, quote=True)
-    workspace_url = _safe_workspace_url(dashboard_url)
+    workspace_url = _safe_workspace_url(dashboard_url, fallback_path="/dashboard")
     safe_url = html.escape(workspace_url, quote=True)
     subject = "Your PesaGuard workspace is ready"
     text = (
@@ -1593,7 +1595,12 @@ def send_org_verification_status_email(
     organization_name = _plain_label(organization_name)
     safe_name = html.escape(organization_name, quote=True)
     action_path = "/onboarding/status" if status_key == "VERIFIED" else "/onboarding/documents"
-    workspace_url = _safe_workspace_url(f"https://app.pesaguard.co.ke{action_path}")
+    safe_base = _safe_workspace_url(dashboard_url, fallback_path=action_path)
+    safe_origin = urlsplit(safe_base)
+    workspace_url = _safe_workspace_url(
+        f"{safe_origin.scheme}://{safe_origin.netloc}{action_path}",
+        fallback_path=action_path,
+    )
     safe_url = html.escape(workspace_url, quote=True)
     subject = f"PesaGuard organization verification: {display_status}"
     text = f"Verification for {organization_name} {display_status}. {next_step} Open your workspace: {workspace_url}"
@@ -1719,7 +1726,7 @@ def send_onboarding_saved_reminder_email(
 ) -> MailResult:
     workspace_name = _plain_label(workspace_name)
     safe_name = html.escape(workspace_name, quote=True)
-    workspace_url = _safe_workspace_url(dashboard_url)
+    workspace_url = _safe_workspace_url(dashboard_url, fallback_path="/onboarding")
     safe_url = html.escape(workspace_url, quote=True)
     subject = "Continue setting up your PesaGuard workspace"
     text = (
@@ -1755,7 +1762,7 @@ def send_workspace_activated_email(
 ) -> MailResult:
     workspace_name = _plain_label(workspace_name)
     safe_name = html.escape(workspace_name, quote=True)
-    workspace_url = _safe_workspace_url(dashboard_url or "https://app.pesaguard.co.ke/dashboard")
+    workspace_url = _safe_workspace_url(dashboard_url or "https://app.pesaguard.co.ke/dashboard", fallback_path="/dashboard")
     safe_url = html.escape(workspace_url, quote=True)
     subject = "Your PesaGuard workspace is active"
     text = (
@@ -1861,7 +1868,7 @@ def send_mpesa_source_alert_email(
     workspace_name = _plain_label(workspace_name)
     safe_name = html.escape(workspace_name, quote=True)
     safe_source = html.escape(source_type, quote=True)
-    workspace_url = _safe_workspace_url(dashboard_url or "https://app.pesaguard.co.ke/integrations")
+    workspace_url = _safe_workspace_url(dashboard_url or "https://app.pesaguard.co.ke/integrations", fallback_path="/integrations")
     safe_url = html.escape(workspace_url, quote=True)
     subject = "Your PesaGuard M-Pesa source needs attention"
     text = (
@@ -1907,7 +1914,7 @@ def send_reconciliation_digest_email(
     workspace_name = _plain_label(workspace_name)
     safe_name = html.escape(workspace_name, quote=True)
     safe_period = html.escape(period_label, quote=True)
-    workspace_url = _safe_workspace_url(dashboard_url)
+    workspace_url = _safe_workspace_url(dashboard_url, fallback_path="/reconciliation")
     safe_url = html.escape(workspace_url, quote=True)
     subject = f"Your PesaGuard reconciliation summary for {period_label}"
     text = (
@@ -1991,14 +1998,20 @@ def send_webhook_failure_email(
     error_summary: str,
 ) -> MailResult:
     subject = "A PesaGuard connection needs attention"
+    integrations_url = _safe_workspace_url(
+        "https://app.pesaguard.co.ke/integrations",
+        fallback_path="/integrations",
+    )
     text = (
         "One of your connected services could not receive an update. Review the connection "
-        "in your workspace or contact support@pesaguard.co.ke."
+        f"in your PesaGuard integrations: {integrations_url}. "
+        "Contact support@pesaguard.co.ke if you need help."
     )
     markup = _layout(
         "A connection needs attention",
         "<p>One of your connected services could not receive an update.</p>"
-        '<p>Review the connection in your workspace or contact '
+        f"{_email_action_button('Review integrations', integrations_url)}"
+        '<p style="margin-top:18px;">If you need help, contact '
         '<a href="mailto:support@pesaguard.co.ke" style="color:#145c3d;font-weight:700;">'
         "support@pesaguard.co.ke</a>.</p>",
         eyebrow="Workspace Update",
