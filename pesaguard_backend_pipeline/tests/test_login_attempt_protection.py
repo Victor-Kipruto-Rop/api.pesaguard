@@ -378,3 +378,43 @@ def test_production_login_fails_closed_without_distributed_rate_limiter(client, 
     )
     assert response.status_code == 503
     assert response.get_json()["error"] == "rate_limiter_unavailable"
+
+def test_login_attempt_budget_applies_before_password_and_challenge(client, monkeypatch):
+    tenant_id = f"preauth-budget-{uuid4().hex}"
+    identifier = f"preauth-budget-{uuid4().hex}@example.com"
+    ip_address = "198.51.100.88"
+    device_id = f"preauth-device-{uuid4().hex}"
+    for limiter in advanced_features._LOGIN_PROTECTION_LIMITERS.values():
+        monkeypatch.setattr(limiter, "fail_closed", False)
+        monkeypatch.setattr(limiter, "_redis", None)
+    monkeypatch.setenv("PESAGUARD_LOGIN_ACCOUNT_RATE_LIMIT", "5")
+    monkeypatch.setenv("PESAGUARD_LOGIN_IP_RATE_LIMIT", "100")
+    monkeypatch.setenv("PESAGUARD_LOGIN_DEVICE_RATE_LIMIT", "100")
+
+    outcomes = [
+        advanced_features._reserve_login_attempt(
+            tenant_id=tenant_id,
+            identifier=identifier,
+            user_id=None,
+            ip_address=ip_address,
+            device_id=device_id,
+        )
+        for _ in range(6)
+    ]
+    assert [item["allowed"] for item in outcomes] == [True, True, True, True, True, False]
+    assert outcomes[-1]["scope"] == "account"
+    assert outcomes[-1]["retry_after"] >= 1
+
+
+def test_new_login_alert_requires_new_device_or_location():
+    assert advanced_features._should_send_new_login_alert({
+        "signals": {"new_device": True, "new_location": False},
+    })
+    assert advanced_features._should_send_new_login_alert({
+        "signals": {"new_device": False, "new_location": True},
+    })
+    assert not advanced_features._should_send_new_login_alert({
+        "signals": {"new_device": False, "new_location": False},
+    })
+    assert not advanced_features._should_send_new_login_alert({})
+
