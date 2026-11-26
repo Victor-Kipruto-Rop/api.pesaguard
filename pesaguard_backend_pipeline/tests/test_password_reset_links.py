@@ -56,6 +56,7 @@ def _reset_token(reset_url):
 
 
 def test_forgot_password_is_generic_normalizes_email_and_throttles_per_email(client, monkeypatch):
+    monkeypatch.setenv("PESAGUARD_APP_URL", "https://app.pesaguard.co.ke")
     email, _tenant_id = _register_verified_user(client, monkeypatch)
     delivered = []
     monkeypatch.setattr(
