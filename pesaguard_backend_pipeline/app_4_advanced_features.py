@@ -2667,14 +2667,20 @@ def _normalize_mfa_policy(
 def _mfa_policy_for_tenant(tenant_id: Optional[str]) -> Dict[str, Any]:
     """Resolve and bound environment-backed defaults and persisted tenant MFA policy."""
     policy = dict(_DEFAULT_MFA_POLICY)
-    raw = os.getenv("PESAGUARD_MFA_POLICY", "")
+    raw = os.getenv("PESAGUARD_MFA_POLICY", "").strip()
     if raw:
         try:
             configured = json.loads(raw)
-            if isinstance(configured, dict):
-                policy.update(configured)
-        except (TypeError, json.JSONDecodeError):
-            logger.error("PESAGUARD_MFA_POLICY is invalid JSON; using defaults")
+            if not isinstance(configured, dict):
+                raise ValueError("expected a JSON object")
+            policy.update(configured)
+        except (TypeError, ValueError) as exc:
+            logger.warning(
+                "PESAGUARD_MFA_POLICY is malformed; using defaults "
+                "(reason=%s, error_type=%s)",
+                str(exc)[:160],
+                type(exc).__name__,
+            )
 
     if tenant_id:
         with SessionLocal() as session:
