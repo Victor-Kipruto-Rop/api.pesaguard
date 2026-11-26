@@ -705,7 +705,7 @@ def _send_mpesa_source_alert_if_due(tenant_id: str, provider_id: str, issue: str
         workspace_name=workspace_name,
         source_type=source_type,
         issue=issue,
-        dashboard_url=os.getenv("PESAGUARD_APP_URL", "https://app.pesaguard.co.ke").rstrip("/") + "/workspace",
+        dashboard_url=os.getenv("PESAGUARD_APP_URL", "https://app.pesaguard.co.ke").rstrip("/") + "/integrations",
     )
     try:
         with SessionLocal() as session:

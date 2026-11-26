@@ -53,7 +53,7 @@ from webauthn.helpers.structs import (
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 from flask import Flask, Response, jsonify, redirect, request, g, send_file
-from sqlalchemy import create_engine, func, or_
+from sqlalchemy import create_engine, func, or_, text
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import SQLAlchemyError
@@ -1989,6 +1989,23 @@ def _apply_pending_registration_update(
     return profile
 
 
+def _lock_auth_identity(session, namespace: str, value: str) -> None:
+    """Serialize competing account creation/linking for one identity across API workers."""
+    bind = session.get_bind()
+    if bind.dialect.name != "postgresql":
+        return
+    identity_key = f"{namespace}:{value.strip().lower()}"
+    lock_key = int.from_bytes(
+        hashlib.sha256(identity_key.encode("utf-8")).digest()[:8],
+        byteorder="big",
+        signed=True,
+    )
+    session.execute(
+        text("SELECT pg_advisory_xact_lock(:lock_key)"),
+        {"lock_key": lock_key},
+    )
+
+
 def _register_local_user(data: Dict[str, Any]) -> Dict[str, Any]:
     username = str(data.get("username") or "").strip()
     email = _normalize_registration_email(data.get("email"))
@@ -2011,11 +2028,20 @@ def _register_local_user(data: Dict[str, Any]) -> Dict[str, Any]:
 
     session = SessionLocal()
     try:
-        existing = session.query(UserAccount).filter_by(
-            tenant_id=tenant_id,
-            email=email,
-        ).with_for_update().first()
+        # The same identity must not be created through Google and password
+        # registration in parallel, even when the account row does not exist yet.
+        _lock_auth_identity(session, "email", email)
+        email_matches = session.query(UserAccount).filter(
+            func.lower(func.trim(UserAccount.email)) == email,
+        ).with_for_update().all()
+        if len(email_matches) > 1:
+            return {
+                "error": "account_unavailable",
+                "message": "This email is associated with more than one account. Contact support before continuing.",
+            }
+        existing = email_matches[0] if email_matches else None
         if existing is not None:
+            tenant_id = existing.tenant_id
             existing_attributes = dict(existing.attributes or {})
             if bool(existing_attributes.get("email_verified", False)):
                 _registration_audit(session, existing, "registration.duplicate", "denied")
@@ -11978,6 +12004,10 @@ def _link_google_account(claims: Dict[str, Any]) -> tuple[UserAccount, bool]:
     now = _now_utc()
     session = SessionLocal()
     try:
+        # Use the same transaction-scoped lock as password registration. This
+        # closes the no-row-yet race that SELECT ... FOR UPDATE cannot cover.
+        _lock_auth_identity(session, "email", email)
+        _lock_auth_identity(session, "google-sub", subject)
         subject_match = session.query(UserAccount).filter_by(
             google_sub=subject,
         ).with_for_update().first()

@@ -150,7 +150,7 @@ def _send_test_messages(run_id: str) -> list[tuple[str, str, mailer.MailResult]]
                 invitation_id=run_id,
                 workspace_name="PesaGuard Test Workspace",
                 invited_by="PesaGuard test runner",
-                invite_url="https://example.invalid/pesaguard-test-invitation",
+                invite_url="https://app.pesaguard.co.ke/accept-invite?token=live-test-invitation-token-0123456789abcdefgh",
             ),
         ),
         (
