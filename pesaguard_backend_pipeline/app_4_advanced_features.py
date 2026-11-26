@@ -11888,9 +11888,16 @@ def _google_login_redirect(error_code: str) -> Response:
 
 
 def _google_error_response(code: str, status_code: int) -> Response:
-    response = jsonify({"error": code, "code": code})
-    response.status_code = status_code
-    return _clear_google_oauth_cookie(response)
+    safe_code = code if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", str(code or "")) else "oauth_error"
+    logger.warning(
+        "Google OAuth callback redirected to sign-in "
+        "(reason=%s, upstream_status=%s, request_id=%s).",
+        safe_code,
+        status_code,
+        _request_id_value(),
+    )
+    response = _google_login_redirect(safe_code)
+    return _clear_google_oauth_cookie(_google_no_store_response(response))
 
 
 def _google_userinfo_from_id_token(token: str, client_id: str) -> Dict[str, Any]:
