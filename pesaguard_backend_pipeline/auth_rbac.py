@@ -400,13 +400,12 @@ def _account_authorization_context(
     try:
         try:
             from pesaguard_backend_pipeline.models import (
-                OnboardingSubmission,
                 Organization,
                 OrganizationMembership,
                 UserAccount,
             )
         except ImportError:
-            from models import OnboardingSubmission, Organization, OrganizationMembership, UserAccount
+            from models import Organization, OrganizationMembership, UserAccount
 
         account = session.query(
             UserAccount.status,
