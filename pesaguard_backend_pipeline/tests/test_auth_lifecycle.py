@@ -465,6 +465,10 @@ def test_unapproved_user_cannot_access_dashboard_after_email_and_onboarding_comp
         "auth_rbac._workspace_approval_is_granted",
         lambda _user: False,
     )
+    monkeypatch.setattr(
+        "auth_rbac._organization_lifecycle_restricts_access",
+        lambda _user: False,
+    )
 
     with app.test_request_context(
         "/api/v1/dashboard",
@@ -505,6 +509,10 @@ def test_platform_admin_is_not_blocked_by_customer_workspace_approval(monkeypatc
     monkeypatch.setattr(
         "auth_rbac._workspace_approval_is_granted",
         lambda _user: (_ for _ in ()).throw(AssertionError("admin approval lookup must be bypassed")),
+    )
+    monkeypatch.setattr(
+        "auth_rbac._organization_lifecycle_restricts_access",
+        lambda _user: False,
     )
 
     with app.test_request_context(
