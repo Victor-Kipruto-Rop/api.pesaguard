@@ -739,3 +739,127 @@ def test_auth_delivery_diagnostics_capture_reset_and_login_email_failures(
     assert errors["smtp"]["event"] == expected_event
     assert "483921" not in str(errors)
     assert "sample-reset-token" not in str(errors)
+
+
+def test_email_action_buttons_use_registered_dashboard_routes_and_match_plain_text(monkeypatch):
+    from urllib.parse import parse_qs, urlsplit
+    import re
+
+    from communications import mailer
+
+    captured = []
+
+    def deliver(request):
+        captured.append(request)
+        return type("ProviderResult", (), {"provider_message_id": f"mail-{len(captured)}"})()
+
+    _stub_mailer_provider(monkeypatch, mailer, deliver)
+    token = "A" * 48
+
+    mailer.send_welcome_onboarding_email(
+        to="person@example.test", full_name="Person",
+        dashboard_url="https://app.pesaguard.co.ke/onboarding", user_id="user-1",
+    )
+    mailer.send_password_reset_email(
+        to="person@example.test",
+        reset_url=f"https://app.pesaguard.co.ke/reset-password?token={token}",
+        user_id="user-1", reset_id="reset-1",
+    )
+    mailer.send_team_invite_email(
+        to="person@example.test", invitation_id="invite-1",
+        workspace_name="Workspace", invited_by="Admin",
+        invite_url=f"https://app.pesaguard.co.ke/accept-invite?token={token}",
+    )
+    mailer.send_org_verification_status_email(
+        to="person@example.test", organization_id="org-1", event_id="event-1",
+        organization_name="Workspace", status="NEEDS_ATTENTION", details="",
+        dashboard_url="https://app.pesaguard.co.ke/onboarding",
+    )
+    mailer.send_workspace_activated_email(
+        to="person@example.test", user_id="user-1", event_id="event-2",
+        workspace_name="Workspace", dashboard_url="https://app.pesaguard.co.ke/workspace",
+    )
+    mailer.send_new_login_detected_email(
+        to="person@example.test", user_id="user-1", login_event_id="event-3",
+        ip_address="203.0.113.1", country="KE", device="Chrome",
+    )
+    mailer.send_password_changed_email(to="person@example.test", user_id="user-1", event_id="event-4")
+    mailer.send_credentials_changed_email(
+        to="person@example.test", user_id="user-1", event_id="event-5",
+        credential_label="API key",
+    )
+    mailer.send_security_alert_email(
+        to="person@example.test", user_id="user-1", event_id="event-6",
+        alert_type="security_event",
+    )
+    mailer.send_onboarding_saved_reminder_email(
+        to="person@example.test", user_id="user-1", event_id="event-7",
+        workspace_name="Workspace", dashboard_url="https://app.pesaguard.co.ke/onboarding",
+    )
+    mailer.send_mpesa_source_alert_email(
+        to="person@example.test", tenant_id="tenant-1", event_id="event-8",
+        workspace_name="Workspace", source_type="Paybill", issue="credentials",
+        dashboard_url="https://app.pesaguard.co.ke/integrations",
+    )
+    mailer.send_reconciliation_digest_email(
+        to="person@example.test", tenant_id="tenant-1", event_id="event-9",
+        workspace_name="Workspace", period_label="2026-11",
+        matched_count=4, unmatched_count=1, exception_count=1,
+        dashboard_url="https://app.pesaguard.co.ke/reconciliation",
+    )
+    mailer.send_reconciliation_mismatch_email(
+        to="person@example.test", tenant_id="tenant-1", event_id="event-10",
+        transaction_reference="MPESA-123", summary="Needs review",
+    )
+
+    assert len(captured) == 12
+    expected = {
+        "/onboarding",
+        "/reset-password",
+        "/accept-invite",
+        "/onboarding/documents",
+        "/dashboard",
+        "/login",
+        "/integrations",
+        "/reconciliation",
+    }
+    observed = set()
+    for request in captured:
+        markup = request.variables["html"]
+        text = request.message
+        for href in re.findall(r'href="([^"]+)"', markup):
+            if not href.startswith("https://app.pesaguard.co.ke"):
+                continue
+            parsed = urlsplit(href)
+            assert parsed.scheme == "https"
+            assert parsed.netloc == "app.pesaguard.co.ke"
+            assert parsed.fragment == ""
+            observed.add(parsed.path)
+            assert href in text
+
+    assert expected.issubset(observed)
+    security_handoffs = [
+        urlsplit(href)
+        for request in captured
+        for href in re.findall(r'href="([^"]+)"', request.variables["html"])
+        if href.startswith("https://app.pesaguard.co.ke/login?")
+    ]
+    assert security_handoffs
+    assert all(parse_qs(url.query).get("next") == ["/security"] for url in security_handoffs)
+
+
+def test_workspace_email_url_maps_legacy_workspace_to_registered_dashboard_route(monkeypatch):
+    from communications import mailer
+
+    assert mailer._safe_workspace_url("https://app.pesaguard.co.ke/workspace") == (
+        "https://app.pesaguard.co.ke/dashboard"
+    )
+    assert mailer._safe_workspace_url("https://app.pesaguard.co.ke/integrations") == (
+        "https://app.pesaguard.co.ke/integrations"
+    )
+    assert mailer._safe_workspace_url("https://app.pesaguard.co.ke/reconciliation") == (
+        "https://app.pesaguard.co.ke/reconciliation"
+    )
+    assert mailer._safe_workspace_url(
+        "https://app.pesaguard.co.ke/onboarding?access_token=should-not-leak"
+    ) == "https://app.pesaguard.co.ke/onboarding"
