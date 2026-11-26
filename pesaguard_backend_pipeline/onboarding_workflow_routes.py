@@ -3921,6 +3921,21 @@ def resolve_onboarding_access():
             # An active membership in an active workspace is the owning
             # administrator's approval for an invited member.
             return jsonify({"destination": "dashboard", "code": "ACTIVE_MEMBERSHIP"}), 200
+        if (
+            organization is not None
+            and organization.status == "active"
+            and membership is not None
+            and membership.active
+            and organization.owner_user_id == user_id
+        ):
+            organization_settings = organization.settings if isinstance(organization.settings, dict) else {}
+            activation_value = organization_settings.get("activation")
+            activation = activation_value if isinstance(activation_value, dict) else {}
+            if (
+                str(activation.get("status") or "").upper() == "ACTIVE"
+                and bool(str(activation.get("activated_by_user_id") or "").strip())
+            ):
+                return jsonify({"destination": "dashboard", "code": "ACTIVE_LEGACY_APPROVAL"}), 200
         if submission is not None:
             status = submission.application_status
             appeal = session.query(OnboardingAppeal).filter_by(
