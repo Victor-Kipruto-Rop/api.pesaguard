@@ -5867,3 +5867,78 @@ def test_assisted_session_scheduling_detects_conflicts_and_allows_reschedule():
             tenant_id=tenant_id,
         ).delete(synchronize_session=False)
         session.commit()
+
+
+def test_mfa_policy_valid_json_empty_and_malformed_values(monkeypatch, caplog):
+    monkeypatch.delenv("PESAGUARD_MFA_POLICY", raising=False)
+    defaults = advanced_features._mfa_policy_for_tenant(None)
+
+    monkeypatch.setenv("PESAGUARD_MFA_POLICY", "")
+    with caplog.at_level("WARNING", logger="pesaguard.advanced_features"):
+        empty = advanced_features._mfa_policy_for_tenant(None)
+    assert empty == defaults
+    assert not any("PESAGUARD_MFA_POLICY" in record.message for record in caplog.records)
+
+    caplog.clear()
+    monkeypatch.setenv("PESAGUARD_MFA_POLICY", '{"attempt_limit":7,"email_otp_for_login":false}')
+    with caplog.at_level("WARNING", logger="pesaguard.advanced_features"):
+        configured = advanced_features._mfa_policy_for_tenant(None)
+    assert configured["attempt_limit"] == 7
+    assert configured["email_otp_for_login"] is False
+    assert not any("PESAGUARD_MFA_POLICY" in record.message for record in caplog.records)
+
+    caplog.clear()
+    monkeypatch.setenv("PESAGUARD_MFA_POLICY", "required_for_privileged")
+    with caplog.at_level("WARNING", logger="pesaguard.advanced_features"):
+        malformed = advanced_features._mfa_policy_for_tenant(None)
+    assert malformed == defaults
+    assert any(
+        "PESAGUARD_MFA_POLICY is malformed" in record.message and "reason=" in record.message
+        for record in caplog.records
+    )
+
+    caplog.clear()
+    monkeypatch.setenv("PESAGUARD_MFA_POLICY", '{"attempt_limit":NaN}')
+    with caplog.at_level("WARNING", logger="pesaguard.advanced_features"):
+        nonstandard = advanced_features._mfa_policy_for_tenant(None)
+    assert nonstandard == defaults
+    assert any("non-standard JSON constant NaN" in record.message for record in caplog.records)
+
+
+def test_refresh_endpoint_grace_accepts_a_parallel_stale_cookie_without_revoking_family(client):
+    email = f"refresh-race-{uuid.uuid4().hex}@example.com"
+    tenant_id = f"refresh-race-{uuid.uuid4().hex[:8]}"
+    registration = client.post(
+        "/auth/register",
+        json={"username": "refresh-race", "email": email, "password": TEST_PASSWORD, "tenant_id": tenant_id},
+    )
+    assert registration.status_code == 201
+    assert client.post(
+        "/auth/verify-email",
+        json={"email": email, "token": registration.get_json()["verification_token"], "tenant_id": tenant_id},
+    ).status_code == 200
+    login = client.post(
+        "/auth/login",
+        json={
+            "username": email,
+            "password": TEST_PASSWORD,
+            "tenant_id": tenant_id,
+            "device_id": "refresh-race-device",
+        },
+    )
+    assert login.status_code == 200
+    original_cookie = client.get_cookie("pesaguard_refresh_token").value
+
+    first_refresh = client.post("/auth/refresh", json={})
+    assert first_refresh.status_code == 200
+    replacement_cookie = client.get_cookie("pesaguard_refresh_token").value
+    assert replacement_cookie != original_cookie
+
+    # Model a second tab that submitted the cookie it read just before the first
+    # tab's Set-Cookie response arrived.
+    client.set_cookie("pesaguard_refresh_token", original_cookie)
+    racing_refresh = client.post("/auth/refresh", json={})
+    assert racing_refresh.status_code == 409
+    assert racing_refresh.get_json()["code"] == "refresh_rotation_in_progress"
+
+    assert AuthRBAC.verify_refresh_token(replacement_cookie) is not None

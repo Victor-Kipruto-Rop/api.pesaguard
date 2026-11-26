@@ -53,7 +53,7 @@ from webauthn.helpers.structs import (
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 from flask import Flask, Response, jsonify, redirect, request, g, send_file
-from sqlalchemy import create_engine, func, or_
+from sqlalchemy import create_engine, func, or_, text
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import SQLAlchemyError
@@ -1989,6 +1989,23 @@ def _apply_pending_registration_update(
     return profile
 
 
+def _lock_auth_identity(session, namespace: str, value: str) -> None:
+    """Serialize competing account creation/linking for one identity across API workers."""
+    bind = session.get_bind()
+    if bind.dialect.name != "postgresql":
+        return
+    identity_key = f"{namespace}:{value.strip().lower()}"
+    lock_key = int.from_bytes(
+        hashlib.sha256(identity_key.encode("utf-8")).digest()[:8],
+        byteorder="big",
+        signed=True,
+    )
+    session.execute(
+        text("SELECT pg_advisory_xact_lock(:lock_key)"),
+        {"lock_key": lock_key},
+    )
+
+
 def _register_local_user(data: Dict[str, Any]) -> Dict[str, Any]:
     username = str(data.get("username") or "").strip()
     email = _normalize_registration_email(data.get("email"))
@@ -2011,11 +2028,20 @@ def _register_local_user(data: Dict[str, Any]) -> Dict[str, Any]:
 
     session = SessionLocal()
     try:
-        existing = session.query(UserAccount).filter_by(
-            tenant_id=tenant_id,
-            email=email,
-        ).with_for_update().first()
+        # The same identity must not be created through Google and password
+        # registration in parallel, even when the account row does not exist yet.
+        _lock_auth_identity(session, "email", email)
+        email_matches = session.query(UserAccount).filter(
+            func.lower(func.trim(UserAccount.email)) == email,
+        ).with_for_update().all()
+        if len(email_matches) > 1:
+            return {
+                "error": "account_unavailable",
+                "message": "This email is associated with more than one account. Contact support before continuing.",
+            }
+        existing = email_matches[0] if email_matches else None
         if existing is not None:
+            tenant_id = existing.tenant_id
             existing_attributes = dict(existing.attributes or {})
             if bool(existing_attributes.get("email_verified", False)):
                 _registration_audit(session, existing, "registration.duplicate", "denied")
@@ -2664,17 +2690,27 @@ def _normalize_mfa_policy(
     return None if strict and invalid else policy
 
 
+def _reject_nonstandard_json_constant(value: str) -> None:
+    raise ValueError(f"non-standard JSON constant {value}")
+
+
 def _mfa_policy_for_tenant(tenant_id: Optional[str]) -> Dict[str, Any]:
     """Resolve and bound environment-backed defaults and persisted tenant MFA policy."""
     policy = dict(_DEFAULT_MFA_POLICY)
-    raw = os.getenv("PESAGUARD_MFA_POLICY", "")
+    raw = os.getenv("PESAGUARD_MFA_POLICY", "").strip()
     if raw:
         try:
-            configured = json.loads(raw)
-            if isinstance(configured, dict):
-                policy.update(configured)
-        except (TypeError, json.JSONDecodeError):
-            logger.error("PESAGUARD_MFA_POLICY is invalid JSON; using defaults")
+            configured = json.loads(raw, parse_constant=_reject_nonstandard_json_constant)
+            if not isinstance(configured, dict):
+                raise ValueError("expected a JSON object")
+            policy.update(configured)
+        except (TypeError, ValueError) as exc:
+            logger.warning(
+                "PESAGUARD_MFA_POLICY is malformed; using defaults "
+                "(reason=%s, error_type=%s)",
+                str(exc)[:160],
+                type(exc).__name__,
+            )
 
     if tenant_id:
         with SessionLocal() as session:
@@ -11882,9 +11918,16 @@ def _google_login_redirect(error_code: str) -> Response:
 
 
 def _google_error_response(code: str, status_code: int) -> Response:
-    response = jsonify({"error": code, "code": code})
-    response.status_code = status_code
-    return _clear_google_oauth_cookie(response)
+    safe_code = code if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", str(code or "")) else "oauth_error"
+    logger.warning(
+        "Google OAuth callback redirected to sign-in "
+        "(reason=%s, upstream_status=%s, request_id=%s).",
+        safe_code,
+        status_code,
+        _request_id_value(),
+    )
+    response = _google_login_redirect(safe_code)
+    return _clear_google_oauth_cookie(_google_no_store_response(response))
 
 
 def _google_userinfo_from_id_token(token: str, client_id: str) -> Dict[str, Any]:
@@ -11961,6 +12004,10 @@ def _link_google_account(claims: Dict[str, Any]) -> tuple[UserAccount, bool]:
     now = _now_utc()
     session = SessionLocal()
     try:
+        # Use the same transaction-scoped lock as password registration. This
+        # closes the no-row-yet race that SELECT ... FOR UPDATE cannot cover.
+        _lock_auth_identity(session, "email", email)
+        _lock_auth_identity(session, "google-sub", subject)
         subject_match = session.query(UserAccount).filter_by(
             google_sub=subject,
         ).with_for_update().first()
@@ -12196,6 +12243,8 @@ def google_auth_start():
 def google_auth_callback():
     cookie_value = request.cookies.get(_GOOGLE_OAUTH_COOKIE, "")
     returned_state = request.args.get("state", "")
+    if not cookie_value or not returned_state:
+        return _google_error_response("missing_state", 400)
     try:
         cookie_data = _google_oauth_serializer().loads(
             cookie_value,
@@ -12246,20 +12295,23 @@ def google_auth_callback():
             allow_redirects=False,
         )
     except requests.RequestException:
-        logger.warning("Google OAuth token endpoint could not be reached.")
-        return _clear_google_oauth_cookie(_google_login_redirect("oauth_error"))
+        return _google_error_response("code_exchange_failed", 502)
     if token_response.status_code != 200:
-        logger.warning("Google OAuth token endpoint rejected a code (status=%s).", token_response.status_code)
-        return _clear_google_oauth_cookie(_google_login_redirect("oauth_error"))
+        logger.warning(
+            "Google OAuth code exchange failed (reason=code_exchange_failed, status=%s, request_id=%s).",
+            token_response.status_code,
+            _request_id_value(),
+        )
+        return _google_error_response("code_exchange_failed", 502)
     try:
         token_payload = token_response.json()
     except ValueError:
-        return _clear_google_oauth_cookie(_google_login_redirect("oauth_error"))
+        return _google_error_response("code_exchange_failed", 502)
     if not isinstance(token_payload, dict):
-        return _clear_google_oauth_cookie(_google_login_redirect("oauth_error"))
+        return _google_error_response("code_exchange_failed", 502)
     id_token = token_payload.get("id_token") or token_payload.get("oidcJwt")
     if not isinstance(id_token, str) or not id_token:
-        return _clear_google_oauth_cookie(_google_login_redirect("oauth_error"))
+        return _google_error_response("code_exchange_failed", 502)
     try:
         claims = _google_userinfo_from_id_token(id_token, client_id)
     except GoogleOIDCError as exc:
