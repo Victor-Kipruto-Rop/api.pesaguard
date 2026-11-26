@@ -75,7 +75,7 @@ def _payloads():
             "user_id": "user-1",
             "event_id": "event-5",
             "workspace_name": _INJECTION,
-            "dashboard_url": "https://app.pesaguard.co.ke/workspace",
+            "dashboard_url": "https://app.pesaguard.co.ke/dashboard",
         },
         {
             "template": "team_invite",
