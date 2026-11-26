@@ -10,7 +10,14 @@ import onboarding_workflow_routes
 import pytest
 from action_audit import ActionAuditEntry
 from app_4_advanced_features import SessionLocal, _totp_code, app
-from auth_rbac import AuthRBAC, RefreshTokenRecord, RefreshTokenRotationInProgress, User, require_auth
+from auth_rbac import (
+    AuthRBAC,
+    RefreshTokenRecord,
+    RefreshTokenRotationInProgress,
+    User,
+    _workspace_approval_is_granted,
+    require_auth,
+)
 from communications.models import (
     CommunicationNotification,
     CommunicationOtpChallenge,
@@ -445,6 +452,348 @@ def test_unverified_user_is_limited_to_verification_endpoints():
         denied_response, denied_status = protected_resource()
     assert denied_status == 403
     assert denied_response.get_json()["code"] == "EMAIL_VERIFICATION_REQUIRED"
+
+
+def test_unapproved_user_cannot_access_dashboard_after_email_and_onboarding_completion(monkeypatch):
+    @require_auth()
+    def protected_resource():
+        return {"ok": True}, 200
+
+    principal = User(
+        "pending-approval-user",
+        "pending-approval-user",
+        "pending-approval-tenant",
+        ["operator"],
+        [],
+        email_verified=True,
+        onboarding_completed=True,
+    )
+    monkeypatch.setattr(
+        "auth_rbac._workspace_approval_is_granted",
+        lambda _user: False,
+    )
+    monkeypatch.setattr(
+        "auth_rbac._organization_lifecycle_restricts_access",
+        lambda _user: False,
+    )
+
+    with app.test_request_context(
+        "/api/v1/dashboard",
+        headers={"Authorization": "Bearer test"},
+    ):
+        g.user = principal
+        denied_response, denied_status = protected_resource()
+
+    assert denied_status == 403
+    assert denied_response.get_json()["code"] == "ACCOUNT_PENDING_APPROVAL"
+    assert denied_response.get_json()["next"] == "/onboarding/status"
+
+    with app.test_request_context(
+        "/api/v1/auth/onboarding/status",
+        headers={"Authorization": "Bearer test"},
+    ):
+        g.user = principal
+        status_response, status_code = protected_resource()
+
+    assert status_code == 200
+    assert status_response == {"ok": True}
+
+
+def test_platform_admin_is_not_blocked_by_customer_workspace_approval(monkeypatch):
+    @require_auth()
+    def protected_resource():
+        return {"ok": True}, 200
+
+    principal = User(
+        "platform-admin",
+        "platform-admin",
+        "platform-tenant",
+        ["platform-admin"],
+        ["manage:all_tenants"],
+        email_verified=True,
+        onboarding_completed=True,
+    )
+    monkeypatch.setattr(
+        "auth_rbac._workspace_approval_is_granted",
+        lambda _user: (_ for _ in ()).throw(AssertionError("admin approval lookup must be bypassed")),
+    )
+    monkeypatch.setattr(
+        "auth_rbac._organization_lifecycle_restricts_access",
+        lambda _user: False,
+    )
+
+    with app.test_request_context(
+        "/api/v1/dashboard",
+        headers={"Authorization": "Bearer test"},
+    ):
+        g.user = principal
+        response, status_code = protected_resource()
+
+    assert status_code == 200
+    assert response == {"ok": True}
+
+
+def test_workspace_approval_requires_admin_activation_and_active_membership():
+    suffix = uuid.uuid4().hex[:12]
+    tenant_id = f"approval-gate-{suffix}"
+    user_id = f"approval-user-{suffix}"
+    organization_id = f"approval-org-{suffix}"
+    submission_id = f"approval-submission-{suffix}"
+    now = datetime.now(UTC)
+    principal = User(
+        user_id,
+        f"approval-user-{suffix}",
+        tenant_id,
+        ["owner"],
+        [],
+        email_verified=True,
+        onboarding_completed=True,
+    )
+
+    try:
+        with SessionLocal() as session:
+            session.add_all([
+                Organization(
+                    id=organization_id,
+                    tenant_id=tenant_id,
+                    name="Approval Gate Test Organization",
+                    slug=f"approval-gate-{suffix}",
+                    owner_user_id=user_id,
+                    status="active",
+                    settings={},
+                    created_at=now,
+                    updated_at=now,
+                ),
+                UserAccount(
+                    id=user_id,
+                    tenant_id=tenant_id,
+                    username=f"approval-user-{suffix}",
+                    email=f"approval-user-{suffix}@example.invalid",
+                    status="active",
+                    roles=["owner"],
+                    attributes={
+                        "email_verified": True,
+                        "onboarding_completed": True,
+                        "organization_id": organization_id,
+                    },
+                ),
+                OrganizationMembership(
+                    id=f"approval-membership-{suffix}",
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    organization_id=organization_id,
+                    role="owner",
+                    active=True,
+                ),
+                OnboardingSubmission(
+                    id=submission_id,
+                    tenant_id=tenant_id,
+                    organization_id=organization_id,
+                    requested_by_user_id=user_id,
+                    application_reference=f"PG-{suffix.upper()}",
+                    onboarding_method="SELF_SERVICE",
+                    application_status="SUBMITTED",
+                    current_step="review",
+                    organization_verification_status="SUBMITTED",
+                    provisioning_status="NOT_STARTED",
+                    integration_status="NOT_CONFIGURED",
+                    review_status="submitted",
+                    activation_workflow_id=f"approval-workflow-{suffix}",
+                    idempotency_key=f"approval-idempotency-{suffix}",
+                    status="submitted",
+                    submitted_at=now,
+                    created_at=now,
+                    updated_at=now,
+                ),
+            ])
+            session.commit()
+
+        assert _workspace_approval_is_granted(principal) is False
+
+        # The legacy administrator approval workflow records an explicit
+        # activation actor on the organization instead of advancing the
+        # centralized submission provisioning fields.
+        with SessionLocal() as session:
+            organization = session.query(Organization).filter_by(
+                id=organization_id,
+                tenant_id=tenant_id,
+            ).one()
+            organization.settings = {
+                "activation": {
+                    "status": "ACTIVE",
+                    "activated_by_user_id": f"admin-{suffix}",
+                },
+            }
+            session.commit()
+        assert _workspace_approval_is_granted(principal) is True
+
+        with SessionLocal() as session:
+            organization = session.query(Organization).filter_by(
+                id=organization_id,
+                tenant_id=tenant_id,
+            ).one()
+            organization.settings = {}
+            submission = session.query(OnboardingSubmission).filter_by(
+                id=submission_id,
+                tenant_id=tenant_id,
+            ).one()
+            submission.application_status = "ACTIVE"
+            submission.provisioning_status = "ACTIVE"
+            session.commit()
+        assert _workspace_approval_is_granted(principal) is True
+
+        with SessionLocal() as session:
+            membership = session.query(OrganizationMembership).filter_by(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                organization_id=organization_id,
+            ).one()
+            membership.active = False
+            session.commit()
+        assert _workspace_approval_is_granted(principal) is False
+    finally:
+        with SessionLocal() as session:
+            session.query(OnboardingSubmission).filter_by(
+                id=submission_id,
+                tenant_id=tenant_id,
+            ).delete()
+            session.query(OrganizationMembership).filter_by(
+                tenant_id=tenant_id,
+                user_id=user_id,
+            ).delete()
+            session.query(Organization).filter_by(
+                id=organization_id,
+                tenant_id=tenant_id,
+            ).delete()
+            session.query(UserAccount).filter_by(
+                id=user_id,
+                tenant_id=tenant_id,
+            ).delete()
+            session.commit()
+
+
+def test_workspace_approval_gate_recognizes_platform_admin_role(monkeypatch):
+    principal = User(
+        "platform-admin-approval",
+        "platform-admin-approval",
+        "platform-admin-tenant",
+        ["platform-admin"],
+        [],
+        email_verified=True,
+        onboarding_completed=False,
+    )
+    monkeypatch.setattr(
+        "auth_rbac.AuthRBAC.check_permission",
+        classmethod(lambda _cls, _user, permission: permission == "manage:all_tenants"),
+    )
+
+    assert _workspace_approval_is_granted(principal) is True
+
+
+def test_access_resolution_keeps_unapproved_owner_on_status_until_admin_activation():
+    suffix = uuid.uuid4().hex[:12]
+    tenant_id = f"access-resolution-{suffix}"
+    user_id = f"access-owner-{suffix}"
+    organization_id = f"access-org-{suffix}"
+    now = datetime.now(UTC)
+    applicant = User(
+        user_id,
+        f"access-owner-{suffix}",
+        tenant_id,
+        ["owner"],
+        [],
+        email_verified=True,
+        onboarding_completed=True,
+        organization_id=organization_id,
+    )
+
+    try:
+        with SessionLocal() as session:
+            session.add_all([
+                Organization(
+                    id=organization_id,
+                    tenant_id=tenant_id,
+                    name="Pending Approval Workspace",
+                    slug=f"pending-approval-{suffix}",
+                    owner_user_id=user_id,
+                    status="active",
+                    settings={},
+                    created_at=now,
+                    updated_at=now,
+                ),
+                UserAccount(
+                    id=user_id,
+                    tenant_id=tenant_id,
+                    username=f"access-owner-{suffix}",
+                    email=f"access-owner-{suffix}@example.invalid",
+                    status="active",
+                    roles=["owner"],
+                    attributes={
+                        "email_verified": True,
+                        "onboarding_completed": True,
+                        "organization_id": organization_id,
+                    },
+                ),
+                OrganizationMembership(
+                    id=f"access-membership-{suffix}",
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    organization_id=organization_id,
+                    role="owner",
+                    active=True,
+                ),
+            ])
+            session.commit()
+
+        with app.test_request_context(
+            "/auth/onboarding/access-resolution",
+            method="GET",
+            headers={"Authorization": "Bearer test"},
+        ):
+            g.user = applicant
+            response = onboarding_workflow_routes.resolve_onboarding_access()
+            body = response[0].get_json() if isinstance(response, tuple) else response.get_json()
+            assert body["destination"] == "pending_admin_approval"
+            assert body["code"] == "ADMIN_APPROVAL_REQUIRED"
+
+        with SessionLocal() as session:
+            organization = session.query(Organization).filter_by(
+                id=organization_id,
+                tenant_id=tenant_id,
+            ).one()
+            organization.settings = {
+                "activation": {
+                    "status": "ACTIVE",
+                    "activated_by_user_id": f"reviewer-{suffix}",
+                },
+            }
+            session.commit()
+
+        with app.test_request_context(
+            "/auth/onboarding/access-resolution",
+            method="GET",
+            headers={"Authorization": "Bearer test"},
+        ):
+            g.user = applicant
+            response = onboarding_workflow_routes.resolve_onboarding_access()
+            body = response[0].get_json() if isinstance(response, tuple) else response.get_json()
+            assert body["destination"] == "dashboard"
+            assert body["code"] == "ACTIVE_LEGACY_APPROVAL"
+    finally:
+        with SessionLocal() as session:
+            session.query(OrganizationMembership).filter_by(
+                tenant_id=tenant_id,
+                user_id=user_id,
+            ).delete()
+            session.query(Organization).filter_by(
+                id=organization_id,
+                tenant_id=tenant_id,
+            ).delete()
+            session.query(UserAccount).filter_by(
+                id=user_id,
+                tenant_id=tenant_id,
+            ).delete()
+            session.commit()
 
 
 def test_onboarding_progress_validation_logs_only_safe_metadata(client, caplog):

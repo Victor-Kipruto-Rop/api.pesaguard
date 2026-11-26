@@ -2397,7 +2397,11 @@ def _record_login_failure(
     device_id: Optional[str] = None,
     persist_account: bool = True,
 ) -> Dict[str, Any]:
-    """Apply distributed account/IP/device throttles and persist progressive lockout state."""
+    """Record a failed login and progressive lockout state.
+
+    The pre-authentication reservation enforces shared account/IP/device rate
+    limits before credential verification.
+    """
     tenant_key = str(tenant_id or user_record.tenant_id or "default").strip() or "default"
     ip_key = (ip_address or "unknown").strip() or "unknown"
     device_key = (device_id or "unknown").strip() or "unknown"
@@ -2424,12 +2428,8 @@ def _record_login_failure(
             "retry_after": 1,
             "throttle_reason": "distributed_limiter",
             "account_locked": False,
-            "rate_limited": False,
             "limiter_unavailable": True,
         }
-
-    throttled_scopes = []
-    retry_after = 0
 
     account_locked = False
     count = 0
@@ -2487,11 +2487,8 @@ def _record_login_failure(
     finally:
         session.close()
 
-    throttle_reason = throttled_scopes[0] if throttled_scopes else None
-    retry_after = max(
-        retry_after,
-        int((locked_until - _now_utc()).total_seconds()) if locked_until else 0,
-    )
+    throttle_reason = None
+    retry_after = int((locked_until - _now_utc()).total_seconds()) if locked_until else 0
     if not locked_until and stored is not None:
         retry_after = max(retry_after, delay_seconds)
     return {
@@ -2500,11 +2497,10 @@ def _record_login_failure(
         "retry_after": retry_after,
         "throttle_reason": throttle_reason,
         "account_locked": account_locked,
-        "rate_limited": bool(throttled_scopes),
         "credential_stuffing_detected": any(
             value >= stuffing_threshold for value in distinct_accounts.values()
         ),
-        "brute_force_detected": account_locked or "account" in throttled_scopes,
+        "brute_force_detected": account_locked,
         "distinct_account_counts": distinct_accounts,
         "progressive_delay_seconds": delay_seconds if stored is not None else 0,
     }
@@ -3716,11 +3712,8 @@ def login():
     device_id = str(supplied_device_id or fallback_device_id).strip()
     if len(device_id) > 255 or not re.fullmatch(r"[A-Za-z0-9._:-]+", device_id):
         return jsonify({"error": "invalid_request", "message": "device_id has an invalid format."}), 400
-    device_throttle_id = str(supplied_device_id or "").strip()
-    if not device_throttle_id:
-        device_throttle_id = hashlib.sha256(
-            f"{request.headers.get('User-Agent', '')}\0{get_client_ip(request) or ''}".encode("utf-8")
-        ).hexdigest()
+    # Use the same stable device fingerprint for risk assessment and rate limiting.
+    device_throttle_id = device_id
     location_info = _trusted_location_from_request()
 
     if runtime_environment() == "production" and not ENABLE_REDIS_RATE_LIMITING:
@@ -3861,16 +3854,6 @@ def login():
                 })
                 response.headers["Retry-After"] = str(max(1, int(failure_state.get("retry_after", 1) or 1)))
                 return response, 423
-            if failure_state.get("rate_limited"):
-                _authentication_audit(tenant_id, "login.failed", "denied", user_id=user_record.id, identifier=str(username), reason=f"rate_limited:{failure_state.get('throttle_reason')}")
-                response = jsonify({
-                    "error": "rate_limit_exceeded",
-                    "message": "Too many login attempts from this account, device, or IP. Please retry later.",
-                    "retry_after": failure_state.get("retry_after", 0),
-                    "throttle_reason": failure_state.get("throttle_reason"),
-                })
-                response.headers["Retry-After"] = str(max(1, int(failure_state.get("retry_after", 1) or 1)))
-                return response, 429
             _authentication_audit(tenant_id, "login.failed", "failure", user_id=user_record.id, identifier=str(username), reason="invalid_password")
             response = jsonify({"error": "invalid_credentials", "message": "Invalid email or password."})
             response.headers["Retry-After"] = str(max(1, int(failure_state.get("progressive_delay_seconds", 1) or 1)))
@@ -4098,20 +4081,6 @@ def login():
                     identifier=str(username),
                     reason=failure_state.get("throttle_reason") or "account_rate_limit",
                 )
-            if failure_state.get("rate_limited"):
-                _authentication_audit(
-                    tenant_id,
-                    "login.failed",
-                    "denied",
-                    identifier=str(username),
-                    reason=f"rate_limited:{failure_state.get('throttle_reason')}",
-                )
-                return jsonify({
-                    "error": "rate_limit_exceeded",
-                    "message": "Too many login attempts for this IP or device.",
-                    "retry_after": failure_state.get("retry_after", 0),
-                    "throttle_reason": failure_state.get("throttle_reason"),
-                }), 429
         _authentication_audit(tenant_id, "login.failed", "failure", identifier=str(username), reason="invalid_credentials")
         return jsonify({"error": "invalid_credentials", "message": "Invalid email or password."}), 401
 

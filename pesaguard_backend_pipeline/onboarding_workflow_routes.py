@@ -3845,6 +3845,8 @@ def resolve_onboarding_access():
                 "destination": "email_verification",
                 "code": "EMAIL_UNVERIFIED",
             }), 200
+        if AuthRBAC.check_permission(actor, "manage:all_tenants"):
+            return jsonify({"destination": "dashboard", "code": "PLATFORM_ADMIN"}), 200
 
         active_memberships = session.query(OrganizationMembership).filter_by(
             tenant_id=tenant_id,
@@ -3867,6 +3869,15 @@ def resolve_onboarding_access():
             user_id=user_id,
             active=True,
         ).all()
+        if not organization_id and len(active_memberships) == 1:
+            organization_id = str(active_memberships[0].organization_id or "").strip()
+        if not organization_id:
+            latest_submission = session.query(OnboardingSubmission).filter_by(
+                tenant_id=tenant_id,
+                requested_by_user_id=user_id,
+            ).order_by(OnboardingSubmission.created_at.desc()).first()
+            if latest_submission is not None:
+                organization_id = str(latest_submission.organization_id or "").strip()
         active_organization_ids = {
             row.organization_id for row in active_memberships
             if session.query(Organization.status).filter_by(
@@ -3902,6 +3913,31 @@ def resolve_onboarding_access():
                 "destination": "suspended_tenant",
                 "code": f"TENANT_{organization.status.upper()}",
             }), 200
+        if (
+            organization is not None
+            and organization.status == "active"
+            and membership is not None
+            and membership.active
+            and organization.owner_user_id != user_id
+        ):
+            # An active membership in an active workspace is the owning
+            # administrator's approval for an invited member.
+            return jsonify({"destination": "dashboard", "code": "ACTIVE_MEMBERSHIP"}), 200
+        if (
+            organization is not None
+            and organization.status == "active"
+            and membership is not None
+            and membership.active
+            and organization.owner_user_id == user_id
+        ):
+            organization_settings = organization.settings if isinstance(organization.settings, dict) else {}
+            activation_value = organization_settings.get("activation")
+            activation = activation_value if isinstance(activation_value, dict) else {}
+            if (
+                str(activation.get("status") or "").upper() == "ACTIVE"
+                and bool(str(activation.get("activated_by_user_id") or "").strip())
+            ):
+                return jsonify({"destination": "dashboard", "code": "ACTIVE_LEGACY_APPROVAL"}), 200
         if submission is not None:
             status = submission.application_status
             appeal = session.query(OnboardingAppeal).filter_by(
@@ -3960,15 +3996,68 @@ def resolve_onboarding_access():
                     "appeal_deadline": decision.appeal_deadline.isoformat() if decision and decision.appeal_deadline else None,
                     "customer_reason": decision.customer_reason if decision else submission.customer_status_explanation,
                 }), 200
-            if status in {"APPROVED", "PROVISIONING_FAILED"}:
+            if status == "APPROVED":
+                organization_settings = organization.settings if organization is not None and isinstance(organization.settings, dict) else {}
+                activation_value = organization_settings.get("activation")
+                activation = activation_value if isinstance(activation_value, dict) else {}
+                legacy_approved = (
+                    organization is not None
+                    and organization.status == "active"
+                    and membership is not None
+                    and membership.active
+                    and str(activation.get("status") or "").upper() == "ACTIVE"
+                    and bool(str(activation.get("activated_by_user_id") or "").strip())
+                )
+                if legacy_approved:
+                    return jsonify({"destination": "dashboard", "code": "ACTIVE_LEGACY_APPROVAL"}), 200
+                return jsonify({"destination": "activation_status", "code": status}), 200
+            if status == "PROVISIONING_FAILED":
                 return jsonify({"destination": "activation_status", "code": status}), 200
             if status == "ACTIVE":
-                if organization is not None and organization.status == "active":
+                if (
+                    organization is not None
+                    and organization.status == "active"
+                    and membership is not None
+                    and membership.active
+                    and submission.provisioning_status == "ACTIVE"
+                ):
                     return jsonify({"destination": "dashboard", "code": "ACTIVE"}), 200
+                return jsonify({
+                    "destination": "activation_status",
+                    "code": "WORKSPACE_ACTIVATION_PENDING",
+                }), 200
         if not attributes.get("onboarding_completed", False):
             return jsonify({"destination": "onboarding", "code": "ONBOARDING_INCOMPLETE"}), 200
         if organization is None:
             return jsonify({"destination": "account_setup", "code": "NO_MEMBERSHIP"}), 200
+        if organization.status != "active":
+            return jsonify({
+                "destination": "pending_admin_approval",
+                "code": "ADMIN_APPROVAL_REQUIRED",
+            }), 200
+        if membership is None or not membership.active:
+            return jsonify({"destination": "membership_revoked", "code": "MEMBERSHIP_REVOKED"}), 200
+        if organization.owner_user_id == user_id:
+            # Owners may only enter after the application was approved and
+            # provisioning completed. The activation record is a compatibility
+            # path for workspaces approved by the legacy admin workflow.
+            organization_settings = organization.settings if isinstance(organization.settings, dict) else {}
+            activation_value = organization_settings.get("activation")
+            activation = activation_value if isinstance(activation_value, dict) else {}
+            legacy_approved = (
+                str(activation.get("status") or "").upper() == "ACTIVE"
+                and bool(str(activation.get("activated_by_user_id") or "").strip())
+            )
+            submission_approved = (
+                submission is not None
+                and submission.application_status == "ACTIVE"
+                and submission.provisioning_status == "ACTIVE"
+            )
+            if not (submission_approved or legacy_approved):
+                return jsonify({
+                    "destination": "pending_admin_approval",
+                    "code": "ADMIN_APPROVAL_REQUIRED",
+                }), 200
         return jsonify({"destination": "dashboard", "code": "ACTIVE"}), 200
 
 

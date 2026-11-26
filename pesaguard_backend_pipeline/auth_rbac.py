@@ -2177,6 +2177,111 @@ def _organization_lifecycle_restricts_access(user: User) -> bool:
         raise AuthenticationUnavailable("Organization lifecycle state is unavailable") from exc
 
 
+
+def _workspace_approval_is_granted(user: User) -> bool:
+    """Require a real approved/activated organization before customer dashboard access.
+
+    Organization owners must have an ACTIVE onboarding application and an ACTIVE
+    provisioning state (or a recorded legacy administrator activation). Invited
+    members may enter an already-active organization only through an active
+    organization membership. Platform-wide administrators and machine principals
+    are governed by their own permission/scope checks.
+    """
+    if getattr(user, "principal_type", "user") != "user":
+        return True
+
+    try:
+        if AuthRBAC.check_permission(user, "manage:all_tenants"):
+            return True
+        _ensure_revocation_store_ready()
+        try:
+            from pesaguard_backend_pipeline.models import (
+                OnboardingSubmission,
+                Organization,
+                OrganizationMembership,
+                UserAccount,
+            )
+        except ImportError:
+            from models import OnboardingSubmission, Organization, OrganizationMembership, UserAccount
+
+        session = _RevocationSession()
+        try:
+            account = session.query(UserAccount.attributes).filter_by(
+                id=user.user_id,
+                tenant_id=user.tenant_id,
+            ).first()
+            if account is None:
+                raise AuthenticationUnavailable("Account approval state is unavailable")
+            attributes = account[0] if isinstance(account[0], dict) else {}
+            organization_id = str(
+                attributes.get("organization_id") or getattr(user, "organization_id", None) or ""
+            ).strip()
+
+            active_memberships = session.query(OrganizationMembership).filter_by(
+                tenant_id=user.tenant_id,
+                user_id=user.user_id,
+                active=True,
+            ).all()
+            if not organization_id:
+                membership_organization_ids = {
+                    str(item.organization_id) for item in active_memberships
+                    if item.organization_id
+                }
+                if len(membership_organization_ids) != 1:
+                    return False
+                organization_id = next(iter(membership_organization_ids))
+
+            membership = next(
+                (
+                    item for item in active_memberships
+                    if str(item.organization_id) == organization_id
+                ),
+                None,
+            )
+            if membership is None:
+                return False
+
+            organization = session.query(Organization).filter_by(
+                id=organization_id,
+                tenant_id=user.tenant_id,
+            ).first()
+            if organization is None or str(organization.status or "").strip().lower() != "active":
+                return False
+
+            if organization.owner_user_id != user.user_id:
+                # An active membership in an active organization is the
+                # organization administrator's approval for an invited member.
+                return True
+
+            submission = session.query(OnboardingSubmission).filter_by(
+                tenant_id=user.tenant_id,
+                organization_id=organization_id,
+                requested_by_user_id=user.user_id,
+            ).order_by(OnboardingSubmission.created_at.desc()).first()
+            # Compatibility for workspaces activated by the legacy approval
+            # workflow before provisioning state was centralized.
+            settings = organization.settings if isinstance(organization.settings, dict) else {}
+            activation = settings.get("activation")
+            activation = activation if isinstance(activation, dict) else {}
+            legacy_approved = (
+                str(activation.get("status") or "").upper() == "ACTIVE"
+                and isinstance(activation.get("activated_by_user_id"), str)
+                and bool(activation.get("activated_by_user_id").strip())
+            )
+            if legacy_approved:
+                return True
+            if submission is None:
+                return False
+            application_status = str(submission.application_status or "").upper()
+            provisioning_status = str(submission.provisioning_status or "").upper()
+            return application_status == "ACTIVE" and provisioning_status == "ACTIVE"
+        finally:
+            session.close()
+    except AuthenticationUnavailable:
+        raise
+    except Exception as exc:
+        raise AuthenticationUnavailable("Workspace approval state is unavailable") from exc
+
 def require_auth(required_permission: Optional[str] = None):
     """Route decorator enforcing JWT bearer token authentication and permission checks."""
     def is_allowed_before_onboarding(path: str) -> bool:
@@ -2190,6 +2295,10 @@ def require_auth(required_permission: Optional[str] = None):
         allowed_prefixes = (
             "/auth/onboarding",
             "/api/v1/auth/onboarding",
+            "/auth/applications",
+            "/api/v1/auth/applications",
+            "/auth/access-resolution",
+            "/api/v1/auth/access-resolution",
             "/auth/invitations",
             "/api/v1/auth/invitations",
             "/providers",
@@ -2211,6 +2320,18 @@ def require_auth(required_permission: Optional[str] = None):
         return normalized_path in allowed_exact_paths or any(
             normalized_path == prefix or normalized_path.startswith(prefix + "/")
             for prefix in allowed_prefixes
+        )
+
+    def is_allowed_before_approval(path: str) -> bool:
+        normalized_path = path.rstrip("/")
+        return is_allowed_before_onboarding(normalized_path) or any(
+            normalized_path == prefix or normalized_path.startswith(prefix + "/")
+            for prefix in (
+                "/auth/applications",
+                "/api/v1/auth/applications",
+                "/auth/access-resolution",
+                "/api/v1/auth/access-resolution",
+            )
         )
 
     def is_allowed_during_pending_verification(path: str) -> bool:
@@ -2323,6 +2444,29 @@ def require_auth(required_permission: Optional[str] = None):
                     "message": "Complete onboarding before accessing this resource.",
                     "next": "/onboarding",
                 }), 403
+
+            if (
+                getattr(user, "principal_type", "user") == "user"
+                and required_permission != "manage:all_tenants"
+                and "manage:all_tenants" not in set(getattr(user, "permissions", []) or [])
+                and not is_allowed_before_approval(request.path)
+            ):
+                try:
+                    approval_granted = _workspace_approval_is_granted(user)
+                except AuthenticationUnavailable:
+                    _record_security_event()
+                    return jsonify({
+                        "error": "authorization_unavailable",
+                        "message": "Workspace approval state is temporarily unavailable.",
+                    }), 503
+                if not approval_granted:
+                    _record_security_event()
+                    return jsonify({
+                        "error": "account_pending_approval",
+                        "code": "ACCOUNT_PENDING_APPROVAL",
+                        "message": "Your account is verified, but workspace access is waiting for administrator approval.",
+                        "next": "/onboarding/status",
+                    }), 403
 
             if required_permission != "manage:all_tenants":
                 try:
