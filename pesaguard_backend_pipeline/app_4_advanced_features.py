@@ -2397,7 +2397,11 @@ def _record_login_failure(
     device_id: Optional[str] = None,
     persist_account: bool = True,
 ) -> Dict[str, Any]:
-    """Apply distributed account/IP/device throttles and persist progressive lockout state."""
+    """Record a failed login and progressive lockout state.
+
+    The pre-authentication reservation enforces shared account/IP/device rate
+    limits before credential verification.
+    """
     tenant_key = str(tenant_id or user_record.tenant_id or "default").strip() or "default"
     ip_key = (ip_address or "unknown").strip() or "unknown"
     device_key = (device_id or "unknown").strip() or "unknown"
@@ -2424,7 +2428,6 @@ def _record_login_failure(
             "retry_after": 1,
             "throttle_reason": "distributed_limiter",
             "account_locked": False,
-            "rate_limited": False,
             "limiter_unavailable": True,
         }
 
