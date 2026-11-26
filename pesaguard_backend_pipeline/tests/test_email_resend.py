@@ -52,7 +52,7 @@ def test_email_service_uses_shared_transport_and_deterministic_idempotency(monke
 
 
 def test_otp_mailer_uses_window_scoped_idempotency_and_never_logs_code(monkeypatch, caplog):
-    from communications import mailer
+    import communications.mailer as mailer
 
     captured = []
     monkeypatch.setenv("RESEND_OTP_FROM_EMAIL", "PesaGuard Verification <otp@pesaguard.co.ke>")
