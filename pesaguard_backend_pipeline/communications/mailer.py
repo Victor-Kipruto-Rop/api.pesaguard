@@ -1475,27 +1475,29 @@ def send_event_email(
 def send_onboarding_completed_email(
     *, to: str, user_id: str, event_id: str, workspace_name: str, dashboard_url: str,
 ) -> MailResult:
+    """Confirm onboarding receipt without implying administrator approval."""
     workspace_name = _plain_label(workspace_name)
     safe_workspace = html.escape(workspace_name, quote=True)
-    workspace_url = _safe_workspace_url(dashboard_url, fallback_path="/dashboard")
-    safe_url = html.escape(workspace_url, quote=True)
-    subject = "Your PesaGuard workspace is ready"
+    safe_base = _safe_workspace_url(dashboard_url, fallback_path="/onboarding/status")
+    parsed_base = urlsplit(safe_base)
+    workspace_url = _safe_workspace_url(
+        f"{parsed_base.scheme}://{parsed_base.netloc}/onboarding/status",
+        fallback_path="/onboarding/status",
+    )
+    subject = "Your PesaGuard onboarding is complete"
     text = (
-        f"Your PesaGuard workspace {workspace_name} is active and ready for M-Pesa reconciliation "
-        f"in KES and Africa/Nairobi. Open your workspace: {workspace_url}"
+        f"Your onboarding details for {workspace_name} have been received. "
+        "The PesaGuard review team will assess your application. Dashboard access remains "
+        f"restricted until administrator approval and workspace activation. Check your application status: {workspace_url}"
     )
     markup = _layout(
-        "Your workspace is ready",
-        f'<p>Your PesaGuard workspace, <strong>{safe_workspace}</strong>, is active and ready for '
-        "M-Pesa reconciliation in KES and Africa/Nairobi.</p>"
-        '<table role="presentation" cellspacing="0" cellpadding="0" border="0" '
-        'style="border-collapse:collapse;"><tr><td align="center" bgcolor="#145c3d" '
-        'style="background-color:#145c3d;border-radius:7px;">'
-        f'<a href="{safe_url}" style="display:inline-block;padding:13px 20px;color:#ffffff;'
-        'font-family:Arial,Helvetica,sans-serif;font-size:14px;font-weight:700;'
-        'text-decoration:none;">Open your workspace</a></td></tr></table>',
-        preheader="Your PesaGuard workspace is active and ready.",
-        eyebrow="Workspace Activated",
+        "Your onboarding is complete",
+        f'<p>Your onboarding details for <strong>{safe_workspace}</strong> have been received.</p>'
+        "<p>The PesaGuard review team will assess your application. Dashboard access remains "
+        "restricted until administrator approval and workspace activation.</p>"
+        f"{_email_action_button('Check application status', workspace_url)}",
+        preheader="Your onboarding details have been received for review.",
+        eyebrow="Application Review",
     )
     return _send(
         to=to,
