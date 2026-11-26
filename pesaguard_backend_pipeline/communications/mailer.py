@@ -1592,7 +1592,8 @@ def send_org_verification_status_email(
     display_status, next_step = status_copy
     organization_name = _plain_label(organization_name)
     safe_name = html.escape(organization_name, quote=True)
-    workspace_url = _safe_workspace_url(dashboard_url)
+    action_path = "/onboarding/status" if status_key == "VERIFIED" else "/onboarding/documents"
+    workspace_url = _safe_workspace_url(f"https://app.pesaguard.co.ke{action_path}")
     safe_url = html.escape(workspace_url, quote=True)
     subject = f"PesaGuard organization verification: {display_status}"
     text = f"Verification for {organization_name} {display_status}. {next_step} Open your workspace: {workspace_url}"
@@ -1600,7 +1601,7 @@ def send_org_verification_status_email(
         "Organization verification update",
         f"<p>Verification for <strong>{safe_name}</strong> {html.escape(display_status)}.</p>"
         f"<p>{html.escape(next_step)}</p>"
-        '<p><a href="' + safe_url + '" style="color:#145c3d;font-weight:700;">Open your workspace</a></p>',
+        f"{_email_action_button('Review organization status' if status_key == 'VERIFIED' else 'Review organization documents', workspace_url)}",
         preheader="An update is available for your organization verification.",
         eyebrow="Organization Verification",
     )
@@ -1957,11 +1958,13 @@ def send_reconciliation_mismatch_email(
         f"A payment needs review before reconciliation can be completed. "
         f"Payment reference: {transaction_reference}. Review your workspace or contact support."
     )
+    review_url = _safe_workspace_url("https://app.pesaguard.co.ke/reconciliation")
     markup = _layout(
         "A payment needs review",
         f"<p>A payment needs review before reconciliation can be completed. "
         f"Payment reference: <strong>{safe_reference}</strong>.</p>"
-        '<p>Review your workspace or contact '
+        f"{_email_action_button('Review reconciliation', review_url)}"
+        '<p style="margin-top:18px;">If you need help, contact '
         '<a href="mailto:support@pesaguard.co.ke" style="color:#145c3d;font-weight:700;">'
         "support@pesaguard.co.ke</a>.</p>",
         eyebrow="Reconciliation Update",
