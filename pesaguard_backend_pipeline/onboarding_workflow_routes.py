@@ -3963,12 +3963,48 @@ def resolve_onboarding_access():
             if status in {"APPROVED", "PROVISIONING_FAILED"}:
                 return jsonify({"destination": "activation_status", "code": status}), 200
             if status == "ACTIVE":
-                if organization is not None and organization.status == "active":
+                if (
+                    organization is not None
+                    and organization.status == "active"
+                    and membership is not None
+                    and membership.active
+                    and submission.provisioning_status == "ACTIVE"
+                ):
                     return jsonify({"destination": "dashboard", "code": "ACTIVE"}), 200
+                return jsonify({
+                    "destination": "activation_status",
+                    "code": "WORKSPACE_ACTIVATION_PENDING",
+                }), 200
         if not attributes.get("onboarding_completed", False):
             return jsonify({"destination": "onboarding", "code": "ONBOARDING_INCOMPLETE"}), 200
         if organization is None:
             return jsonify({"destination": "account_setup", "code": "NO_MEMBERSHIP"}), 200
+        if organization.status != "active":
+            return jsonify({
+                "destination": "pending_admin_approval",
+                "code": "ADMIN_APPROVAL_REQUIRED",
+            }), 200
+        if membership is None or not membership.active:
+            return jsonify({"destination": "membership_revoked", "code": "MEMBERSHIP_REVOKED"}), 200
+        if organization.owner_user_id == user_id:
+            # Owners may only enter after the application was approved and
+            # provisioning completed. The activation record is a compatibility
+            # path for workspaces approved by the legacy admin workflow.
+            activation = dict((organization.settings or {}).get("activation") or {})
+            legacy_approved = (
+                str(activation.get("status") or "").upper() == "ACTIVE"
+                and bool(str(activation.get("activated_by_user_id") or "").strip())
+            )
+            submission_approved = (
+                submission is not None
+                and submission.application_status == "ACTIVE"
+                and submission.provisioning_status == "ACTIVE"
+            )
+            if not (submission_approved or legacy_approved):
+                return jsonify({
+                    "destination": "pending_admin_approval",
+                    "code": "ADMIN_APPROVAL_REQUIRED",
+                }), 200
         return jsonify({"destination": "dashboard", "code": "ACTIVE"}), 200
 
 
