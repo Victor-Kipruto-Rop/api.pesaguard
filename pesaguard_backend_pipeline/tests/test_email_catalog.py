@@ -107,7 +107,7 @@ def _payloads():
             "workspace_name": _INJECTION,
             "source_type": "Paybill",
             "issue": "credentials",
-            "dashboard_url": "https://app.pesaguard.co.ke/workspace",
+            "dashboard_url": "https://app.pesaguard.co.ke/integrations",
         },
         {
             "template": "reconciliation_digest",
@@ -119,7 +119,7 @@ def _payloads():
             "matched_count": 8,
             "unmatched_count": 2,
             "exception_count": 1,
-            "dashboard_url": "https://app.pesaguard.co.ke/workspace",
+            "dashboard_url": "https://app.pesaguard.co.ke/reconciliation",
         },
     ]
 
