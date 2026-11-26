@@ -370,8 +370,8 @@ def test_unverified_google_email_is_rejected(client, google_configuration, monke
         base_url="https://api.pesaguard.co.ke",
     )
 
-    assert response.status_code == 403
-    assert response.get_json()["code"] == "EMAIL_NOT_VERIFIED"
+    assert response.status_code == 302
+    assert response.headers["Location"] == "https://app.pesaguard.co.ke/login?error=EMAIL_NOT_VERIFIED"
     assert response.headers["Cache-Control"] == "no-store"
 
 
