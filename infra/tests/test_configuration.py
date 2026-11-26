@@ -103,7 +103,9 @@ def test_jwt_signing_key_is_limited_to_api_request_and_job_services():
     assert "JWT_SECRET_KEY" not in service_values("reconciliation_job", values)
     assert "JWT_SECRET_KEY" not in service_values("workflow_scheduler", values)
     assert "JWT_SECRET_KEY" not in service_values("communications_worker", values)
-    assert "JWT_SECRET_KEY" not in service_values("migrate", values)
+    migrate_values = service_values("migrate", values)
+    assert "JWT_SECRET_KEY" not in migrate_values
+    assert migrate_values["PESAGUARD_MIGRATION_METADATA_ONLY"] == "1"
 
 
 def test_mpesa_encryption_key_is_scoped_to_services_that_decrypt_credentials():
@@ -736,3 +738,49 @@ def test_second_env_file_cannot_desynchronize_compose(deployment):
     result = invoke(deployment, "compose", "--", "--env-file=other.env", "config", "--quiet")
     assert result.returncode == 2
     assert "Select --env-file before" in result.stderr
+
+
+def test_migration_metadata_import_does_not_require_jwt_secret():
+    import os
+    import subprocess
+
+    environment = os.environ.copy()
+    environment.pop("JWT_SECRET_KEY", None)
+    environment["PESAGUARD_MIGRATION_METADATA_ONLY"] = "1"
+    script = (
+        "import sys; "
+        "from pesaguard_backend_pipeline.alembic.migration_metadata "
+        "import build_migration_metadata; "
+        "metadata = build_migration_metadata(); "
+        "assert 'revoked_tokens' in metadata.tables; "
+        "assert 'refresh_token_records' in metadata.tables; "
+        "assert 'pesaguard_backend_pipeline.auth_rbac' not in sys.modules"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=ROOT,
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_auth_runtime_still_requires_jwt_secret():
+    import os
+    import subprocess
+
+    environment = os.environ.copy()
+    environment.pop("JWT_SECRET_KEY", None)
+    environment.pop("PESAGUARD_MIGRATION_METADATA_ONLY", None)
+    result = subprocess.run(
+        [sys.executable, "-c", "import pesaguard_backend_pipeline.auth_rbac"],
+        cwd=ROOT,
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "JWT_SECRET_KEY environment variable is required" in result.stderr

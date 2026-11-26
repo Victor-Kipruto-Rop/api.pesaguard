@@ -34,6 +34,11 @@ for module_name in [
     "tenant_settings",
     "validators",
 ]:
+    if (
+        os.getenv("PESAGUARD_MIGRATION_METADATA_ONLY") == "1"
+        and module_name not in {"models", "action_audit"}
+    ):
+        continue
     try:
         module = importlib.import_module(f"pesaguard_backend_pipeline.{module_name}")
     except ImportError:
