@@ -2189,11 +2189,11 @@ def _workspace_approval_is_granted(user: User) -> bool:
     """
     if getattr(user, "principal_type", "user") != "user":
         return True
-    if "manage:all_tenants" in set(getattr(user, "permissions", []) or []):
-        return True
 
-    _ensure_revocation_store_ready()
     try:
+        if AuthRBAC.check_permission(user, "manage:all_tenants"):
+            return True
+        _ensure_revocation_store_ready()
         try:
             from pesaguard_backend_pipeline.models import (
                 OnboardingSubmission,
