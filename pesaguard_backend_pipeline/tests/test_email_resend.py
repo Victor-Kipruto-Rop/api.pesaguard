@@ -811,8 +811,12 @@ def test_email_action_buttons_use_registered_dashboard_routes_and_match_plain_te
         to="person@example.test", tenant_id="tenant-1", event_id="event-10",
         transaction_reference="MPESA-123", summary="Needs review",
     )
+    mailer.send_webhook_failure_email(
+        to="person@example.test", tenant_id="tenant-1", event_id="event-11",
+        webhook_id="webhook-1", attempts=3, error_summary="Delivery failed",
+    )
 
-    assert len(captured) == 12
+    assert len(captured) == 13
     expected = {
         "/onboarding",
         "/reset-password",
@@ -838,6 +842,13 @@ def test_email_action_buttons_use_registered_dashboard_routes_and_match_plain_te
             assert href in text
 
     assert expected.issubset(observed)
+    webhook_request = next(
+        request for request in captured
+        if request.variables.get("subject") == "A PesaGuard connection needs attention"
+    )
+    assert 'href="https://app.pesaguard.co.ke/integrations"' in webhook_request.variables["html"]
+    assert "https://app.pesaguard.co.ke/integrations" in webhook_request.message
+
     security_handoffs = [
         urlsplit(href)
         for request in captured
@@ -863,3 +874,40 @@ def test_workspace_email_url_maps_legacy_workspace_to_registered_dashboard_route
     assert mailer._safe_workspace_url(
         "https://app.pesaguard.co.ke/onboarding?access_token=should-not-leak"
     ) == "https://app.pesaguard.co.ke/onboarding"
+    assert mailer._safe_workspace_url(
+        "https://app.pesaguard.co.ke/not-a-real-route",
+        fallback_path="/integrations",
+    ) == "https://app.pesaguard.co.ke/integrations"
+    assert mailer._safe_workspace_url(
+        "https://attacker.example/integrations",
+        fallback_path="/reconciliation",
+    ) == "https://app.pesaguard.co.ke/reconciliation"
+    assert mailer._safe_workspace_url(
+        "https://app.pesaguard.co.ke/reconciliation?token=private",
+        fallback_path="/reconciliation",
+    ) == "https://app.pesaguard.co.ke/reconciliation"
+
+
+def test_organization_verification_email_uses_the_requested_dashboard_origin(monkeypatch):
+    from communications import mailer
+
+    captured = []
+
+    def deliver(request):
+        captured.append(request)
+        return type("ProviderResult", (), {"provider_message_id": "mail-org"})()
+
+    _stub_mailer_provider(monkeypatch, mailer, deliver)
+    mailer.send_org_verification_status_email(
+        to="person@example.test",
+        organization_id="org-1",
+        event_id="event-1",
+        organization_name="Workspace",
+        status="NEEDS_ATTENTION",
+        details="",
+        dashboard_url="https://app.pesaguard.co.ke/onboarding",
+    )
+
+    markup = captured[0].variables["html"]
+    assert 'href="https://app.pesaguard.co.ke/onboarding/documents"' in markup
+    assert "https://app.pesaguard.co.ke/onboarding/documents" in captured[0].message
