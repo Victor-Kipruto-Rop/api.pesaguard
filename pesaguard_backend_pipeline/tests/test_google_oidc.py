@@ -11,7 +11,7 @@ import pytest
 
 import app_4_advanced_features as advanced
 from app_4_advanced_features import SessionLocal, app
-from models import UserAccount, UserIdentity, UserSession
+from models import PasswordCredential, UserAccount, UserIdentity, UserSession
 
 
 _SIGNING_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -440,3 +440,109 @@ def test_google_callback_code_exchange_failure_redirects_with_safe_reason(
     assert response.status_code == 302
     assert response.headers["Location"] == "https://app.pesaguard.co.ke/login?error=code_exchange_failed"
     assert response.headers["Cache-Control"] == "no-store"
+
+
+def test_google_sign_in_reuses_existing_password_account_and_password_signup_cannot_duplicate(
+    google_configuration,
+):
+    email = f"shared-identity-{uuid.uuid4().hex}@example.test"
+    tenant_id = f"tenant-{uuid.uuid4().hex}"
+    user_id = f"user-{uuid.uuid4().hex}"
+    google_subject = f"google-sub-{uuid.uuid4().hex}"
+    password_hash = advanced._argon2_hash_password("StrongPassword!2026")
+
+    with SessionLocal() as session:
+        account = UserAccount(
+            id=user_id,
+            tenant_id=tenant_id,
+            username=f"shared-{uuid.uuid4().hex[:10]}",
+            email=email,
+            password_hash=None,
+            password_salt="argon2id",
+            roles=["operator"],
+            permissions=advanced.AuthRBAC._get_permissions_for_roles(["operator"]),
+            attributes={
+                "email_verified": True,
+                "email_verified_at": datetime.now(UTC).isoformat(),
+                "onboarding_completed": True,
+                "failed_login_count": 0,
+            },
+            mfa_enabled=False,
+            status="active",
+        )
+        session.add(account)
+        session.add(UserIdentity(
+            user_id=user_id,
+            tenant_id=tenant_id,
+            external_id=f"external-{uuid.uuid4().hex}",
+            email=email,
+            email_verified=True,
+            email_verified_at=datetime.now(UTC),
+            status="ACTIVE",
+        ))
+        session.add(PasswordCredential(
+            credential_id=f"credential-{uuid.uuid4().hex}",
+            user_id=user_id,
+            tenant_id=tenant_id,
+            password_hash=password_hash,
+            algorithm="argon2id",
+            parameters={},
+            version=1,
+            status="ACTIVE",
+        ))
+        session.commit()
+
+    try:
+        with app.test_request_context(
+            "/api/v1/auth/google/callback",
+            base_url="https://api.pesaguard.co.ke",
+            headers={"User-Agent": "PesaGuard identity-linking test"},
+        ):
+            linked, _welcome_required = advanced._link_google_account({
+                "email": email,
+                "sub": google_subject,
+                "email_verified": True,
+                "name": "Shared Identity",
+            })
+            linked_again, _ = advanced._link_google_account({
+                "email": email,
+                "sub": google_subject,
+                "email_verified": True,
+                "name": "Shared Identity",
+            })
+
+        assert linked.id == user_id
+        assert linked_again.id == user_id
+
+        # Password registration must discover the account globally, even if
+        # Google's account was provisioned in a different tenant namespace.
+        registration = advanced._register_local_user({
+            "username": f"duplicate-{uuid.uuid4().hex[:8]}",
+            "email": email.upper(),
+            "password": "StrongPassword!2026",
+            "tenant_id": "default",
+        })
+        assert registration["error"] == "EMAIL_ALREADY_VERIFIED"
+
+        with SessionLocal() as session:
+            accounts = session.query(UserAccount).filter(
+                advanced.func.lower(advanced.func.trim(UserAccount.email)) == email,
+            ).all()
+            assert len(accounts) == 1
+            assert accounts[0].id == user_id
+            assert accounts[0].google_sub == google_subject
+            credentials = session.query(PasswordCredential).filter_by(
+                user_id=user_id,
+                tenant_id=tenant_id,
+                status="ACTIVE",
+            ).all()
+            assert len(credentials) == 1
+            assert credentials[0].password_hash == password_hash
+            assert session.query(UserSession).filter_by(user_id=user_id).count() == 2
+    finally:
+        with SessionLocal() as session:
+            session.query(UserSession).filter_by(user_id=user_id).delete(synchronize_session=False)
+            session.query(PasswordCredential).filter_by(user_id=user_id).delete(synchronize_session=False)
+            session.query(UserIdentity).filter_by(user_id=user_id).delete(synchronize_session=False)
+            session.query(UserAccount).filter_by(id=user_id).delete(synchronize_session=False)
+            session.commit()
