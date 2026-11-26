@@ -1601,7 +1601,6 @@ def send_org_verification_status_email(
         f"{safe_origin.scheme}://{safe_origin.netloc}{action_path}",
         fallback_path=action_path,
     )
-    safe_url = html.escape(workspace_url, quote=True)
     subject = f"PesaGuard organization verification: {display_status}"
     text = f"Verification for {organization_name} {display_status}. {next_step} Open your workspace: {workspace_url}"
     markup = _layout(
