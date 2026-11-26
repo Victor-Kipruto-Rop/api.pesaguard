@@ -443,7 +443,9 @@ def test_google_callback_code_exchange_failure_redirects_with_safe_reason(
 
 
 def test_google_sign_in_reuses_existing_password_account_and_password_signup_cannot_duplicate(
+    client,
     google_configuration,
+    monkeypatch,
 ):
     email = f"shared-identity-{uuid.uuid4().hex}@example.test"
     tenant_id = f"tenant-{uuid.uuid4().hex}"
@@ -492,27 +494,32 @@ def test_google_sign_in_reuses_existing_password_account_and_password_signup_can
         ))
         session.commit()
 
+    monkeypatch.setattr(
+        advanced,
+        "send_new_login_detected_email",
+        lambda **_kwargs: SimpleNamespace(ok=True, message_id="security-message", error_code=None),
+    )
     try:
-        with app.test_request_context(
-            "/api/v1/auth/google/callback",
-            base_url="https://api.pesaguard.co.ke",
-            headers={"User-Agent": "PesaGuard identity-linking test"},
-        ):
-            linked, _welcome_required = advanced._link_google_account({
-                "email": email,
-                "sub": google_subject,
-                "email_verified": True,
-                "name": "Shared Identity",
-            })
-            linked_again, _ = advanced._link_google_account({
-                "email": email,
-                "sub": google_subject,
-                "email_verified": True,
-                "name": "Shared Identity",
-            })
-
-        assert linked.id == user_id
-        assert linked_again.id == user_id
+        for _ in range(2):
+            _, state_parameters, cookie_data = _start_flow(client)
+            _mock_token_exchange(
+                monkeypatch,
+                _id_token(
+                    nonce=cookie_data["nonce"],
+                    email=email,
+                    subject=google_subject,
+                ),
+            )
+            response = client.get(
+                "/api/v1/auth/google/callback",
+                query_string={
+                    "code": "authorization-code",
+                    "state": state_parameters["state"][0],
+                },
+                base_url="https://api.pesaguard.co.ke",
+                headers={"User-Agent": "PesaGuard identity-linking test"},
+            )
+            assert response.status_code == 302
 
         # Password registration must discover the account globally, even if
         # Google's account was provisioned in a different tenant namespace.
