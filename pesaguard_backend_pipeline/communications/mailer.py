@@ -458,6 +458,7 @@ def _layout(
 
 
 def _safe_workspace_url(dashboard_url: str) -> str:
+    """Return only a known dashboard route; never forward arbitrary query strings."""
     fallback = "https://app.pesaguard.co.ke/onboarding"
     if not isinstance(dashboard_url, str):
         return fallback
@@ -467,6 +468,8 @@ def _safe_workspace_url(dashboard_url: str) -> str:
         if (
             parsed.username is not None
             or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
         ):
             return fallback
     except ValueError:
@@ -492,10 +495,50 @@ def _safe_workspace_url(dashboard_url: str) -> str:
 
     path = parsed.path.rstrip("/") or "/"
     if path == "/":
-        path = "/onboarding"
-    if path not in {"/onboarding", "/onboarding/status", "/workspace", "/dashboard", "/reconciliation"}:
+        path = "/dashboard"
+    # /workspace was used by older email producers but is not a registered
+    # dashboard route. Preserve the intent by redirecting it to the real home.
+    if path == "/workspace":
+        path = "/dashboard"
+    allowed_paths = {
+        "/dashboard",
+        "/onboarding",
+        "/onboarding/organization",
+        "/onboarding/documents",
+        "/onboarding/mpesa",
+        "/onboarding/review",
+        "/onboarding/status",
+        "/onboarding/complete",
+        "/reconciliation",
+        "/integrations",
+        "/security",
+        "/security-settings",
+        "/active-sessions",
+        "/team-members",
+        "/reports",
+    }
+    if path not in allowed_paths:
         return fallback
     return f"{origin}{path}"
+
+
+def _account_security_url() -> str:
+    """Build a fixed sign-in handoff to the registered account-security page."""
+    origin = _safe_workspace_url("https://app.pesaguard.co.ke/dashboard").removesuffix("/dashboard")
+    return f"{origin}/login?{urlencode({'next': '/security'})}"
+
+
+def _email_action_button(label: str, url: str) -> str:
+    safe_label = html.escape(label, quote=True)
+    safe_url = html.escape(url, quote=True)
+    return (
+        '<table role="presentation" cellspacing="0" cellpadding="0" border="0" '
+        'style="border-collapse:collapse;"><tr><td align="center" bgcolor="#145c3d" '
+        'style="background-color:#145c3d;border-radius:7px;">'
+        f'<a href="{safe_url}" style="display:inline-block;padding:13px 20px;color:#ffffff;'
+        'font-family:Arial,Helvetica,sans-serif;font-size:14px;font-weight:700;'
+        f'text-decoration:none;">{safe_label}</a></td></tr></table>'
+    )
 
 
 def _safe_policy_url(value: str) -> str:
@@ -1356,10 +1399,12 @@ def send_new_login_detected_email(
     country = _plain_label(country, limit=80)
     device = _plain_label(device, limit=120)
     subject = "New sign-in detected on your PesaGuard account"
+    security_url = _account_security_url()
     text = (
         "A new sign-in to your PesaGuard account was detected.\n"
         f"Device: {device}\nIP address: {ip_address}\nLocation: {country}\n\n"
-        "If you don't recognize this activity, reset your password and contact PesaGuard support."
+        "If you don't recognize this activity, review account security, change your password, "
+        f"and contact support: {security_url}"
     )
     markup = _layout(
         "New sign-in detected",
@@ -1367,8 +1412,9 @@ def send_new_login_detected_email(
         f"<p><strong>Device:</strong> {html.escape(device)}</p>"
         f"<p><strong>IP address:</strong> {html.escape(ip_address)}</p>"
         f"<p><strong>Location:</strong> {html.escape(country)}</p>"
-        '<p>If you don&#39;t recognize this activity, reset your password and contact '
-        '<a href="mailto:support@pesaguard.co.ke">PesaGuard support</a>.</p>',
+        f"{_email_action_button('Review account security', security_url)}"
+        '<p style="margin-top:18px;">If you do not recognize this activity, change your password '
+        'and contact <a href="mailto:support@pesaguard.co.ke">PesaGuard support</a>.</p>',
     )
     return _send(
         to=to,
@@ -1442,10 +1488,13 @@ def send_password_changed_email(*, to: str, user_id: str, event_id: str) -> Mail
         "Your PesaGuard password was changed. If you did not make this change, "
         "reset your password and contact support@pesaguard.co.ke immediately."
     )
+    security_url = _account_security_url()
+    text += f" Review account security: {security_url}"
     markup = _layout(
         "Password changed",
         '<p>Your PesaGuard password was changed.</p>'
-        '<p>If you did not make this change, reset your password and contact '
+        f"{_email_action_button('Review account security', security_url)}"
+        '<p style="margin-top:18px;">If you did not make this change, reset your password and contact '
         '<a href="mailto:support@pesaguard.co.ke">PesaGuard support</a> immediately.</p>',
     )
     return send_event_email(
@@ -1468,10 +1517,13 @@ def send_credentials_changed_email(
         f"{credential_label} was created, rotated, or revoked on your PesaGuard account. "
         "If you did not make this change, contact support@pesaguard.co.ke."
     )
+    security_url = _account_security_url()
+    text += f" Review account security: {security_url}"
     markup = _layout(
         "Credential changed",
         f"<p>{safe_label} was created, rotated, or revoked on your PesaGuard account.</p>"
-        '<p>If you did not make this change, contact '
+        f"{_email_action_button('Review account security', security_url)}"
+        '<p style="margin-top:18px;">If you did not make this change, contact '
         '<a href="mailto:support@pesaguard.co.ke">PesaGuard support</a>.</p>',
     )
     return send_event_email(
@@ -1635,10 +1687,13 @@ def send_security_alert_email(
         f"{description} If you do not recognize this activity, change your password "
         "and contact support@pesaguard.co.ke immediately."
     )
+    security_url = _account_security_url()
+    text += f" Review account security: {security_url}"
     markup = _layout(
         title,
         f"<p>{html.escape(description)}</p>"
-        '<p>If you do not recognize this activity, change your password and contact '
+        f"{_email_action_button('Review account security', security_url)}"
+        '<p style="margin-top:18px;">If you do not recognize this activity, change your password and contact '
         '<a href="mailto:support@pesaguard.co.ke" style="color:#145c3d;font-weight:700;">'
         "support@pesaguard.co.ke</a> immediately.</p>",
         eyebrow="Security Alert",
@@ -1699,7 +1754,7 @@ def send_workspace_activated_email(
 ) -> MailResult:
     workspace_name = _plain_label(workspace_name)
     safe_name = html.escape(workspace_name, quote=True)
-    workspace_url = _safe_workspace_url(dashboard_url)
+    workspace_url = _safe_workspace_url(dashboard_url or "https://app.pesaguard.co.ke/dashboard")
     safe_url = html.escape(workspace_url, quote=True)
     subject = "Your PesaGuard workspace is active"
     text = (
@@ -1805,7 +1860,7 @@ def send_mpesa_source_alert_email(
     workspace_name = _plain_label(workspace_name)
     safe_name = html.escape(workspace_name, quote=True)
     safe_source = html.escape(source_type, quote=True)
-    workspace_url = _safe_workspace_url(dashboard_url)
+    workspace_url = _safe_workspace_url(dashboard_url or "https://app.pesaguard.co.ke/integrations")
     safe_url = html.escape(workspace_url, quote=True)
     subject = "Your PesaGuard M-Pesa source needs attention"
     text = (
