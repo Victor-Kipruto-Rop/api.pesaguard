@@ -2404,11 +2404,6 @@ def _record_login_failure(
     account_key = (
         str(user_record.id) if persist_account else str(identifier or "unknown").strip().casefold()
     )
-    throttle_limits = {
-        "account": _login_protection_int("PESAGUARD_LOGIN_ACCOUNT_RATE_LIMIT", 5),
-        "ip": _login_protection_int("PESAGUARD_LOGIN_IP_RATE_LIMIT", 5),
-        "device": _login_protection_int("PESAGUARD_LOGIN_DEVICE_RATE_LIMIT", 5),
-    }
     detection_window = _login_protection_int("PESAGUARD_LOGIN_DETECTION_WINDOW_SECONDS", 600, maximum=86_400)
     stuffing_threshold = _login_protection_int("PESAGUARD_LOGIN_STUFFING_ACCOUNT_THRESHOLD", 5, maximum=10_000)
     account_fingerprint = hashlib.sha256(account_key.encode("utf-8")).hexdigest()
@@ -3709,7 +3704,16 @@ def login():
     requested_tenant_id = str(data.get("tenant_id") or "").strip() or None
     tenant_id = requested_tenant_id or "default"
     supplied_device_id = data.get("device_id")
-    device_id = str(supplied_device_id or uuid.uuid4().hex).strip()
+    # Keep a stable per-browser fallback when older clients do not yet send a
+    # persisted device_id. A random UUID here would classify every login as a
+    # brand-new device and generate misleading security notifications.
+    device_fingerprint = "\\0".join((
+        str(request.headers.get("User-Agent") or ""),
+        str(request.headers.get("Sec-CH-UA") or ""),
+        str(request.headers.get("Accept-Language") or ""),
+    ))
+    fallback_device_id = hashlib.sha256(device_fingerprint.encode("utf-8")).hexdigest()
+    device_id = str(supplied_device_id or fallback_device_id).strip()
     if len(device_id) > 255 or not re.fullmatch(r"[A-Za-z0-9._:-]+", device_id):
         return jsonify({"error": "invalid_request", "message": "device_id has an invalid format."}), 400
     device_throttle_id = str(supplied_device_id or "").strip()
