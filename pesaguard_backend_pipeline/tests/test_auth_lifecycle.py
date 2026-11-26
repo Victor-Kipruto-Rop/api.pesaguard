@@ -447,6 +447,77 @@ def test_unverified_user_is_limited_to_verification_endpoints():
     assert denied_response.get_json()["code"] == "EMAIL_VERIFICATION_REQUIRED"
 
 
+def test_unapproved_user_cannot_access_dashboard_after_email_and_onboarding_completion(monkeypatch):
+    @require_auth()
+    def protected_resource():
+        return {"ok": True}, 200
+
+    principal = User(
+        "pending-approval-user",
+        "pending-approval-user",
+        "pending-approval-tenant",
+        ["operator"],
+        [],
+        email_verified=True,
+        onboarding_completed=True,
+    )
+    monkeypatch.setattr(
+        "auth_rbac._workspace_approval_is_granted",
+        lambda _user: False,
+    )
+
+    with app.test_request_context(
+        "/api/v1/dashboard",
+        headers={"Authorization": "Bearer test"},
+    ):
+        g.user = principal
+        denied_response, denied_status = protected_resource()
+
+    assert denied_status == 403
+    assert denied_response.get_json()["code"] == "ACCOUNT_PENDING_APPROVAL"
+    assert denied_response.get_json()["next"] == "/onboarding/status"
+
+    with app.test_request_context(
+        "/api/v1/auth/onboarding/status",
+        headers={"Authorization": "Bearer test"},
+    ):
+        g.user = principal
+        status_response, status_code = protected_resource()
+
+    assert status_code == 200
+    assert status_response == {"ok": True}
+
+
+def test_platform_admin_is_not_blocked_by_customer_workspace_approval(monkeypatch):
+    @require_auth()
+    def protected_resource():
+        return {"ok": True}, 200
+
+    principal = User(
+        "platform-admin",
+        "platform-admin",
+        "platform-tenant",
+        ["platform-admin"],
+        ["manage:all_tenants"],
+        email_verified=True,
+        onboarding_completed=True,
+    )
+    monkeypatch.setattr(
+        "auth_rbac._workspace_approval_is_granted",
+        lambda _user: (_ for _ in ()).throw(AssertionError("admin approval lookup must be bypassed")),
+    )
+
+    with app.test_request_context(
+        "/api/v1/dashboard",
+        headers={"Authorization": "Bearer test"},
+    ):
+        g.user = principal
+        response, status_code = protected_resource()
+
+    assert status_code == 200
+    assert response == {"ok": True}
+
+
 def test_onboarding_progress_validation_logs_only_safe_metadata(client, caplog):
     email = f"onboarding-validation-{uuid.uuid4().hex}@example.com"
     tenant_id = f"onboarding-validation-{uuid.uuid4().hex[:8]}"
