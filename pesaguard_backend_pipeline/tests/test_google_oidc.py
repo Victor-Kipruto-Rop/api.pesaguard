@@ -162,8 +162,8 @@ def test_google_callback_rejects_state_and_nonce_mismatches(client, google_confi
         query_string={"code": "authorization-code", "state": "not-the-returned-state"},
         base_url="https://api.pesaguard.co.ke",
     )
-    assert state_mismatch.status_code == 400
-    assert state_mismatch.get_json()["code"] == "invalid_state"
+    assert state_mismatch.status_code == 302
+    assert state_mismatch.headers["Location"] == "https://app.pesaguard.co.ke/login?error=invalid_state"
     assert state_mismatch.headers["Cache-Control"] == "no-store"
     assert not called
 
@@ -176,8 +176,9 @@ def test_google_callback_rejects_state_and_nonce_mismatches(client, google_confi
         base_url="https://api.pesaguard.co.ke",
     )
     assert cookie_data["nonce"] != "different-nonce"
-    assert nonce_mismatch.status_code == 401
-    assert nonce_mismatch.get_json()["code"] == "invalid_nonce"
+    assert nonce_mismatch.status_code == 302
+    assert nonce_mismatch.headers["Location"] == "https://app.pesaguard.co.ke/login?error=invalid_nonce"
+    assert nonce_mismatch.headers["Cache-Control"] == "no-store"
 
 
 @pytest.mark.parametrize(
@@ -398,3 +399,24 @@ def test_auth_session_responses_are_never_cached(client):
 
     assert response.status_code == 401
     assert response.headers["Cache-Control"] == "no-store"
+
+
+def test_google_callback_missing_or_reused_state_redirects_to_sign_in(client, google_configuration):
+    missing = client.get(
+        "/api/v1/auth/google/callback",
+        base_url="https://api.pesaguard.co.ke",
+    )
+    assert missing.status_code == 302
+    assert missing.headers["Location"] == "https://app.pesaguard.co.ke/login?error=invalid_state"
+
+    _, parameters, cookie_data = _start_flow(client)
+    state = parameters["state"][0]
+    assert advanced._consume_google_oauth_state(state, cookie_data["nonce"]) == "/reports?q=recent"
+
+    replayed = client.get(
+        "/api/v1/auth/google/callback",
+        query_string={"code": "authorization-code", "state": state},
+        base_url="https://api.pesaguard.co.ke",
+    )
+    assert replayed.status_code == 302
+    assert replayed.headers["Location"] == "https://app.pesaguard.co.ke/login?error=invalid_state"
