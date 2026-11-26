@@ -1428,7 +1428,7 @@ def send_new_login_detected_email(
         f'<td style="padding:12px 16px;color:#15251b;font-size:14px;font-weight:600;">{html.escape(device)}</td></tr>'
         f'<tr><td style="padding:12px 16px;color:#52635a;font-size:12px;">IP ADDRESS</td>'
         f'<td style="padding:12px 16px;color:#15251b;font-size:14px;">{html.escape(ip_address)}</td></tr>'
-        f'<tr><td style="padding:12px 16px;color:#52635a;font-size:12px;">LOCATION</td>'
+        f'<tr><td style="padding:12px 16px;color:#52635a;font-size:12px;">COUNTRY / REGION CODE</td>'
         f'<td style="padding:12px 16px;color:#15251b;font-size:14px;">{html.escape(country)}</td></tr>'
         f'<tr><td style="padding:12px 16px;color:#52635a;font-size:12px;">TIME (EAT)</td>'
         f'<td style="padding:12px 16px;color:#15251b;font-size:14px;">{html.escape(nairobi_label)}</td></tr>'
