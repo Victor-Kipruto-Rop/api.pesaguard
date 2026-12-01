@@ -129,7 +129,7 @@ test seam justifies one; do not add pass-through repositories as scaffolding.
 
 A read-only AST scan of the earlier 569-file inventory found 1,287 static
 internal import edges and 383 production-path files with no detected internal
-importer. The current inventory is 572 Python files after the M-Pesa
+importer. The current inventory is 574 Python files after the M-Pesa
 configuration extraction; all 572 parse without syntax/decode errors.
 Regenerate the import graph before using the previous edge/no-importer counts.
 In either scan, modules without static importers are only candidates because
@@ -297,6 +297,11 @@ directory scaffolding was added.
 - **After M-Pesa STK move:** the focused configuration, operation, and STK
   selector passed **37 tests** after Ruff style fixes. The legacy STK class
   resolves to the same implementation in the integration package.
+- **After M-Pesa integration-lifecycle move:** the focused configuration,
+  operation, STK, and Daraja tenant-routing selector passed **48 tests**.
+  Canonical `pesaguard.main:app` and compatibility
+  `pesaguard_backend_pipeline.fastapi_app:app` imports resolved to the same
+  object in a dotenv-disabled development smoke.
 - **Production:** no staging deployment, provider callback, Google OAuth flow,
   production database, or live worker was exercised here. Local image and
   container checks do not establish deployment compatibility on a production

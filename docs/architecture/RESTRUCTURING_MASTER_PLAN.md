@@ -37,7 +37,7 @@ deleting the local files.
 The tracked backend is concentrated in `pesaguard_backend_pipeline/`, which
 contains over 140 root-level Python modules, an `api/` package, a
 `communications/` package, connectors, workers, migrations, and 180 test
-modules/files. The checkout currently exposes 572 tracked and untracked Python
+modules/files. The checkout currently exposes 574 tracked and untracked Python
 files when the local changes are included. There are also 331 Markdown files,
 36 YAML files, 12 JavaScript files, 56 untracked database files, and deployment,
 SQL, shell, and PowerShell assets. Cache directories and virtual environments
@@ -51,8 +51,8 @@ can be completed without treating the large flat package as a single module.
 
 A read-only AST pass parsed the previous 569 Python paths with no syntax/decode
 errors and found 1,287 static internal import edges. The inventory now contains
-572 Python paths after adding the M-Pesa integration package and compatibility
-adapter; a fresh AST parse found no syntax/decode errors, but the static import
+574 Python paths after adding the M-Pesa integration package and compatibility
+adapters; a fresh AST parse found no syntax/decode errors, but the static import
 graph must be regenerated for this snapshot. The previous scan found 383
 production-path modules without a detected internal
 importer; that set includes migration revisions, scripts, process entrypoints,
@@ -183,6 +183,11 @@ post-move configuration, operations, and STK tests passed **37 tests**.
 The M-Pesa integration lifecycle and deterministic service detection moved under
 `src/pesaguard/integrations/mpesa/integrations.py`. Focused configuration and
 integration tests passed **25 tests** after the compatibility identity checks.
+
+All focused M-Pesa configuration, operation, STK, and tenant-routing tests
+completed with **48 passed**. The canonical and compatibility app imports
+resolved to the same object in a dotenv-disabled development smoke. These
+checks do not establish production callbacks or provider delivery.
 
 ## B. Target architecture
 
@@ -363,7 +368,7 @@ for this work. Local checks cannot establish those external contracts.
 
 ## H. Per-file Python inventory (provisional)
 
-The following 572 Python paths are explicitly accounted for. The
+The following 574 Python paths are explicitly accounted for. The
 target column is provisional, not approval to move files. Each stays at its
 current path until its callers, runtime registrations, and tests are traced.
 Static imports are resolved from the checked-out Python AST; this can miss
