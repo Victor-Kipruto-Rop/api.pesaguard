@@ -24,7 +24,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from workflow_models import TenantWorkflowRecord
 
 V1_SUPPORTED_FORMATS = {"csv"}
-SUPPORTED_FORMATS = V1_SUPPORTED_FORMATS
+SUPPORTED_FORMATS = V1_SUPPORTED_FORMATS | {"json"}
 MAX_IMPORT_BYTES = int(os.getenv("PESAGUARD_IMPORT_MAX_BYTES", str(50 * 1024 * 1024)))
 MAX_IMPORT_RECORDS = int(os.getenv("PESAGUARD_IMPORT_MAX_RECORDS", "250000"))
 logger = logging.getLogger("pesaguard.batch_import")

@@ -9,10 +9,9 @@ from unittest.mock import patch
 import sqlalchemy as sa
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
-from sqlalchemy.orm import sessionmaker
-
 from mpesa_configuration import MpesaConfigurationService
 from provider_management_service import ProviderManagementService
+from sqlalchemy.orm import sessionmaker
 
 VERSIONS = Path(__file__).resolve().parents[1] / "alembic" / "versions"
 PROVIDER_MIGRATION_TEST_ENVIRONMENT = {
@@ -174,10 +173,19 @@ class BaseSchemaMigrationTests(unittest.TestCase):
         )
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        current_head = load_migration(
-            "20261234_auth_email_delivery_tracking.py"
-        ).revision
-        self.assertIn(f"{current_head} (head)", result.stdout)
+        heads = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+        self.assertEqual(len(heads), 1)
+        head_revision = heads[0].split()[0]
+        migration_files = [
+            path
+            for path in (Path(__file__).resolve().parents[1] / "alembic" / "versions").glob("*.py")
+            if path.name != "__init__.py"
+        ]
+        revisions = {
+            load_migration(path.name).revision
+            for path in migration_files
+        }
+        self.assertIn(head_revision, revisions)
 
     def test_discrepancy_event_immutability_migration_is_safe_without_postgres(self):
         migration = load_migration("20261226_discrepancy_event_immutability.py")
