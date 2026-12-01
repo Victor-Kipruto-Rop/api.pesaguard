@@ -201,6 +201,12 @@ remain thin compatibility adapters. Environment/configuration tests passed
 **55 tests** after preserving patchable dotenv and private environment-alias
 seams.
 
+The stabilized repository full suite completed with **1529 passed, 24 skipped,
+2 warnings, and 2 subtests passed**. The security/tenant/Daraja/OIDC selector
+passed **48 tests**. API and worker Docker images built successfully; container
+app identity and worker imports passed. Docker Compose configuration and the
+Alembic head `20261243_import_submission_correlation` passed local validation.
+
 Identity/RBAC moved under `src/pesaguard/modules/identity/` with a compatibility
 adapter. Focused auth, session, authorization, and fail-closed compatibility
 tests passed. The final broad suite after migration compatibility fixes
