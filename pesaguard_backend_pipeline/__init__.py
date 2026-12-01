@@ -8,11 +8,6 @@ PACKAGE_ROOT = os.path.dirname(__file__)
 if PACKAGE_ROOT not in sys.path:
     sys.path.insert(0, PACKAGE_ROOT)
 
-try:
-    _api_package = importlib.import_module("pesaguard_backend_pipeline.api")
-    sys.modules.setdefault("api", _api_package)
-except ImportError:
-    pass
 
 # Load deployment values before compatibility imports read configuration.
 from . import environment as _environment

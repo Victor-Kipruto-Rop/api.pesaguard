@@ -3631,7 +3631,7 @@ def _get_unique_login_account_by_email(
 
 
 @_idempotent_route("/auth/login", methods=["POST"])
-@rate_limit(max_requests_per_minute=30, tokens_per_request=1, endpoint_name="auth_login", fail_closed=False)
+@rate_limit(max_requests_per_minute=30, tokens_per_request=1, endpoint_name="auth_login", fail_closed=True)
 def login():
     """Authenticate users by email and issue secure signed session tokens."""
     if dev_auth_bypass_active_for_request():
@@ -4198,7 +4198,7 @@ def verify_login_email_otp():
 
 
 @_idempotent_route("/auth/refresh", methods=["POST"])
-@rate_limit(max_requests_per_minute=30, tokens_per_request=1, endpoint_name="auth_refresh", fail_closed=False)
+@rate_limit(max_requests_per_minute=30, tokens_per_request=1, endpoint_name="auth_refresh", fail_closed=True)
 def refresh_auth_tokens():
     """Rotate a single-use refresh token using the HttpOnly refresh cookie."""
     payload = request.get_json(silent=True)
