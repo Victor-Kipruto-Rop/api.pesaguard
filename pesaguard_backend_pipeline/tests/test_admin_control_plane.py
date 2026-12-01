@@ -11,6 +11,10 @@ pytest.importorskip("sqlalchemy")
 
 from fastapi.testclient import TestClient
 from flask import Flask
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+from sqlalchemy.pool import StaticPool
+
 from pesaguard_backend_pipeline.auth_rbac import User
 from pesaguard_backend_pipeline.models import (
     Base,
@@ -18,9 +22,6 @@ from pesaguard_backend_pipeline.models import (
     Organization,
     Transaction,
 )
-from sqlalchemy import create_engine
-from sqlalchemy.orm import Session
-from sqlalchemy.pool import StaticPool
 
 MODULE = "pesaguard_backend_pipeline.fastapi_app"
 DASHBOARD = "pesaguard_backend_pipeline.api.dashboard_app"
@@ -62,6 +63,12 @@ def _authorize_as(monkeypatch, control_plane, principal):
         lambda _user, permission: permission == "manage:all_tenants"
         and "manage:all_tenants" in principal.permissions,
     )
+
+
+def test_legacy_admin_module_is_platform_domain_module():
+    legacy = importlib.import_module("pesaguard_backend_pipeline.admin_api")
+    platform_admin = importlib.import_module("pesaguard.modules.platform_admin.api")
+    assert legacy is platform_admin
 
 
 def test_admin_routes_reject_missing_and_invalid_sessions(control_plane, monkeypatch):

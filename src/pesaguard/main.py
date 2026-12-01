@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+from pesaguard.modules.platform_admin.api import router as admin_router
 from pesaguard_backend_pipeline import app as _webhook_gateway
 from pesaguard_backend_pipeline import app_4_advanced_features as _advanced_features
-from pesaguard_backend_pipeline.admin_api import router as admin_router
 from pesaguard_backend_pipeline.api.dashboard_app import (
     create_app as create_dashboard_app,
 )

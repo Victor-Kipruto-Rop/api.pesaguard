@@ -2,11 +2,13 @@
 
 **Audit date:** 2026-12-01
 **Scope:** local `api.pesaguard` checkout and checked-in deployment/test configuration
-**Status:** audit completed; ASGI composition extracted; broader domain extraction remains in progress
+**Status:** initial runtime/topology audit completed; per-file inventory and broader domain extraction remain in progress
 
 This report distinguishes source/configuration evidence from runtime claims. The
 production topology below is inferred from the checked-in Compose and systemd
 configuration; no live production host, provider, or deployment was accessed.
+The controlled migration sequence and current phase statuses are recorded in
+[RESTRUCTURING_MASTER_PLAN.md](./RESTRUCTURING_MASTER_PLAN.md).
 
 ## Executive summary
 
@@ -24,7 +26,9 @@ The production FastAPI object now has one composition root at
 `src/pesaguard/bootstrap.py`. The production-compatible
 `pesaguard_backend_pipeline.fastapi_app:app` import remains available. This
 consolidates ASGI composition; it does not yet extract the existing Flask
-domains or change the deployed process topology.
+domains or change the deployed process topology. The expanded file-by-file ownership
+ledger remains incomplete: the current checkout contains hundreds of source
+files and user-owned untracked artifacts, so no broad cleanup is safe yet.
 
 ## Runtime applications and entry points
 
@@ -68,6 +72,9 @@ was removed or rewritten.
 ### API, identity, and tenant behavior
 
 - FastAPI composition and health endpoints: `src/pesaguard/`.
+- Platform administration routes and permissions:
+  `src/pesaguard/modules/platform_admin/api.py`; the legacy `admin_api.py`
+  import resolves to the same module.
 - M-Pesa operation callback route implementation:
   `src/pesaguard/modules/transactions/mpesa_webhooks.py`; the legacy
   `mpesa_operation_webhooks.py` module remains as a compatibility import.
@@ -173,6 +180,7 @@ unchanged by the ASGI extraction.
 | `pesaguard_backend_pipeline/fastapi_app.py` | Reduced to a compatibility export of `pesaguard.main:app` |
 | FastAPI mounting, system metadata, health, and security headers formerly in `fastapi_app.py` | `src/pesaguard/bootstrap.py` |
 | Application dependency wiring and imports of existing WSGI/domain modules | `src/pesaguard/main.py` |
+| Platform administration API routes and permissions | `src/pesaguard/modules/platform_admin/api.py`; `pesaguard_backend_pipeline/admin_api.py` remains a compatibility alias |
 | M-Pesa operation callback route implementation | `src/pesaguard/modules/transactions/mpesa_webhooks.py`; existing Flask apps still register one blueprint each through the compatibility import |
 | `canonical_app.py`, Docker Uvicorn target, Compose service names, and worker commands | Retained unchanged as deployment compatibility interfaces |
 | `api/dashboard_app.py`, `app.py`, `app_2.py`, and `app_4_advanced_features.py` | Retained; extraction is deferred until callers and production contracts can be migrated and verified |
@@ -208,11 +216,16 @@ directory scaffolding was added.
   `fastapi_app:app` resolve to the same object; `/livez` returned
   `{"status":"alive"}`, and unauthenticated `/api/v1/admin/session` returned
   401.
-- **Post-refactor full suite:** after both the ASGI composition extraction and
-  transaction callback move, **1496 passed, 11 skipped, 4 failed**, with the
+- **Post-refactor full suite before platform-admin move:** after both the ASGI
+  composition extraction and transaction callback move, **1496 passed,
+  11 skipped, 4 failed**, with the
   same four baseline failures listed above and 1 warning. The three-test
   increase in passing cases includes the new composition and compatibility
   checks; no new failures were observed.
+- **After platform-admin move:** the focused admin/ASGI selector passed
+  **22 tests**, and the container import smoke passed. The full suite completed
+  with **1497 passed, 11 skipped, 4 failed**, and 1 warning. It reports the same
+  four baseline failures and no new failures.
 - **Production:** no staging deployment, provider callback, Google OAuth flow,
   production database, or live worker was exercised here. Local image and
   container checks do not establish deployment compatibility on a production
