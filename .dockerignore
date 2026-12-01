@@ -11,6 +11,9 @@
 **/.pytest_cache
 **/.next
 *.log
+*.db
+*.sqlite
+*.sqlite3
 playwright-report
 test-results
 htmlcov

@@ -2,7 +2,7 @@
 set -eu
 
 # Ensure Python path includes application root directories
-export PYTHONPATH="${PYTHONPATH:-}:/app:/app/pesaguard_backend_pipeline"
+export PYTHONPATH="${PYTHONPATH:-}:/app/src:/app:/app/pesaguard_backend_pipeline"
 
 # Resolve Redis URL from environment or default to local service
 REDIS_URL="${REDIS_URL:-redis://redis:6379/0}"

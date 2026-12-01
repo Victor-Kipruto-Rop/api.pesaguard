@@ -191,7 +191,9 @@ def test_import_creates_missing_prometheus_multiprocess_directory(tmp_path):
             "PESAGUARD_API_URL": "https://api.example.invalid",
             "PESAGUARD_ENVIRONMENT": "test",
             "PROMETHEUS_MULTIPROC_DIR": str(multiprocess_dir),
-            "PYTHONPATH": os.pathsep.join((str(repository_root), str(pipeline_root))),
+            "PYTHONPATH": os.pathsep.join(
+                (str(repository_root / "src"), str(repository_root), str(pipeline_root))
+            ),
             "PYTHON_DOTENV_DISABLED": "1",
         }
     )

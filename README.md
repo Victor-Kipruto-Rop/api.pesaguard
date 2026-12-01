@@ -17,6 +17,30 @@ The repository contains the production application, migrations, Docker deploymen
 - Docker and GitHub Actions
 - Safaricom Daraja integrations
 
+## Backend architecture
+
+The canonical ASGI composition root is `src/pesaguard/main.py`; framework
+composition and WSGI mounting live in `src/pesaguard/bootstrap.py`. The existing
+`pesaguard_backend_pipeline.fastapi_app:app` import remains a compatibility
+entry point used by Docker and deployment configuration. Flask business routes
+and several domain modules are still in `pesaguard_backend_pipeline/`; this is
+an incremental migration, not a rewrite or a claim that every domain has moved.
+
+The production Compose topology still runs a standalone webhook receiver and a
+FastAPI dashboard/API process. Preserve both until deployment routing and
+callback behavior have been deliberately migrated. New domain code should live
+with its owning module under `src/pesaguard/modules/` as that domain is
+extracted; add only directories containing implemented, owned code. Keep
+cross-module calls behind small interfaces, reuse existing models and
+application logic, and retain old import paths as compatibility adapters while
+callers are migrated.
+
+See [the API architecture audit](docs/architecture/API_ARCHITECTURE_AUDIT.md)
+for the current inventory, production-entrypoint evidence, restructuring map,
+test baseline, deployment compatibility, rollback procedure, and outstanding
+work. Validate imports and focused contracts after each module migration; do
+not infer production readiness from a passing unit suite alone.
+
 ## Expected-ledger CSV workflow
 
 The authenticated API provides a tenant-scoped CSV preview, idempotent import,
@@ -37,7 +61,7 @@ source .venv/bin/activate
 pip install -r pesaguard_backend_pipeline/requirements-dev.txt
 cp .env.example .env
 
-export PYTHONPATH=.
+export PYTHONPATH=.:src
 pytest -v --tb=short --durations=10
 python -m compileall -q pesaguard_backend_pipeline
 ```

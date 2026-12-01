@@ -1,0 +1,259 @@
+# API architecture audit and restructuring record
+
+**Audit date:** 2026-12-01
+**Scope:** local `api.pesaguard` checkout and checked-in deployment/test configuration
+**Status:** audit completed; ASGI composition extracted; broader domain extraction remains in progress
+
+This report distinguishes source/configuration evidence from runtime claims. The
+production topology below is inferred from the checked-in Compose and systemd
+configuration; no live production host, provider, or deployment was accessed.
+
+## Executive summary
+
+The backend is a modular monolith in behavior but not yet in code layout. Most
+business and infrastructure code lives in the flat
+`pesaguard_backend_pipeline` package (over 140 top-level Python modules, plus
+domain subpackages). `communications/` is the clearest existing domain package.
+The dashboard Flask module composes many business routes directly, while
+authentication is attached to the webhook Flask app as an import-time side
+effect. Database engines, sessions, Redis clients, and configuration are
+created in multiple modules.
+
+The production FastAPI object now has one composition root at
+`src/pesaguard/main.py`, with framework mounting and route composition in
+`src/pesaguard/bootstrap.py`. The production-compatible
+`pesaguard_backend_pipeline.fastapi_app:app` import remains available. This
+consolidates ASGI composition; it does not yet extract the existing Flask
+domains or change the deployed process topology.
+
+## Runtime applications and entry points
+
+| Module / command | Observed responsibility | Production evidence |
+|---|---|---|
+| `pesaguard_backend_pipeline.fastapi_app:app` | Compatibility import of the canonical FastAPI app; mounted health/docs/admin routes and WSGI apps | `infra/docker/Dockerfile`, `infra/docker/docker-compose.yml`, `docker-compose.full.yml`, and the deployment runbook |
+| `pesaguard_backend_pipeline.app:app` | Daraja webhook gateway, transaction routes, M-Pesa operation callbacks, tenant endpoints | Compose starts `python pesaguard_backend_pipeline/app.py` as `webhook_receiver`; the canonical ASGI app also mounts this app under `/webhook` |
+| `pesaguard_backend_pipeline.api.dashboard_app:app` | Main Flask dashboard/API, authorization hooks, database/session configuration, route registration and job submission | `create_app()` is mounted at `/` by the ASGI app; `app_2.py` aliases this module for compatibility |
+| `pesaguard_backend_pipeline.app_4_advanced_features` | Authentication, Google OAuth, session/MFA and onboarding routes; imports and extends `app.py`'s Flask object | Mounted at `/auth`, `/api/v1/auth`, and `/api/auth`; exercised by authentication/OIDC tests |
+| `pesaguard_backend_pipeline.app_2` | Compatibility alias to `api.dashboard_app` | Imported by existing tests, scripts, and route modules; not a separate Flask server |
+| `pesaguard_backend_pipeline.app_1:app` | Older standalone discrepancy dashboard with its own engine and admin-token auth | No production command or runtime import found in the checked-in Compose/systemd configuration; retained pending external-use confirmation |
+| `pesaguard_backend_pipeline.app_3_features:app` | Older standalone features API with webhook, escalation, email, on-call, and search routes | No production command or runtime import found in the checked-in deployment configuration; retained pending external-use confirmation |
+| `pesaguard_backend_pipeline.canonical_app` | Python/Uvicorn launcher importing `fastapi_app:app` | Kept for compatibility; the primary Compose command invokes Uvicorn directly |
+| `pesaguard_backend_pipeline.app_4_advanced_features:app` | Does not define an independent Flask app; it imports the `app.py` Flask app and adds routes | Import behavior is guarded for blueprint registration and route reloads |
+
+The active Compose topology has distinct `webhook_receiver` and `dashboard_api`
+containers, in addition to reconciliation, workflow-scheduler, RQ, and
+communications workers. Therefore “one canonical FastAPI app” means one
+canonical ASGI application object and entry point, not one web container for the
+entire existing production stack. Do not remove the standalone webhook process
+as part of this refactor without an approved topology migration.
+
+## M-Pesa operation webhook registration
+
+`create_mpesa_operation_webhook_blueprint()` is called once while building
+`app.py` and once while building `api/dashboard_app.py`. These are distinct
+Flask application objects: the former serves the standalone webhook process and
+is mounted below `/webhook` by FastAPI; the latter is part of the dashboard
+application. `app_4_advanced_features.py` imports the former app and checks
+whether the blueprint already exists before registering related onboarding
+blueprints. The evidence does not show two M-Pesa operation blueprint
+registrations on either individual Flask app.
+
+Both application route maps intentionally retain the callback rule and service
+construction. A focused architecture test now verifies one registration per
+Flask app. No callback route, signature, idempotency, or service implementation
+was removed or rewritten.
+
+## Dependency and ownership inventory
+
+### API, identity, and tenant behavior
+
+- FastAPI composition and health endpoints: `src/pesaguard/`.
+- Flask route aggregation and dashboard request hooks: `api/dashboard_app.py`.
+- Authentication and session lifecycle: `app_4_advanced_features.py`,
+  `auth_rbac.py`, and `authorization_policy.py`.
+- Tenant organizations and settings: `tenant_org_routes.py`,
+  `tenant_organization_service.py`, `tenant_settings.py`, and
+  `tenant_settings_store.py`.
+- Dashboard blueprint registration includes tenant organizations, CSV exports,
+  workflow and registry data-source routes, M-Pesa operation callbacks,
+  communications webhooks/product/operations, public status/contact/sales/
+  request routes, request management, and transaction routes. Their factories
+  are in `tenant_org_routes.py`, `export_routes.py`, `workflow_api.py`,
+  `registry_datasource_routes.py`, `mpesa_operation_webhooks.py`,
+  `communications/*_routes.py`, `public_*`, `request_management.py`, and
+  `transaction_routes.py`.
+- The webhook Flask app owns Daraja transaction/operation callback routes,
+  tenant settings, metrics, and operational endpoints. The auth module adds
+  authentication and onboarding rules to that same app. The separate,
+  unconfigured `app_3_features.py` contains older webhook-management,
+  escalation, email, on-call, and search endpoints.
+
+### Persistence access patterns and repositories
+
+There is no single `repositories/` package or consistent repository interface.
+Persistence is implemented by application/service modules and direct
+SQLAlchemy queries: `event_store.py`, `discrepancy_dao.py`,
+`tenant_settings_store.py`, `workflow_api.py`, and route modules. This is a
+candidate for domain-owned repositories only where a real second adapter or
+test seam justifies one; do not add pass-through repositories as scaffolding.
+
+### Persistence, models, and migrations
+
+- `models.py` defines the primary SQLAlchemy `Base`. Authentication revocation
+  uses a separate metadata base; audit, workflow, and communications modules
+  may alias the primary Base depending on import mode.
+- `alembic/migration_metadata.py` explicitly gathers the metadata from core
+  models, audit, auth revocation, workflow, and communications into one
+  Alembic target. Keep this explicit aggregation intact during module moves.
+- Engines/session factories are independently constructed in
+  `api/dashboard_app.py`, `app_4_advanced_features.py`, `app_1.py`,
+  `app.py`/`event_store.py`, health checks, and worker/task code.
+- The Alembic environment and revision files live under
+  `pesaguard_backend_pipeline/alembic/`; the migration tree reported one head
+  (`20261235_access_request_duplicate_review`) at audit time. That revision
+  was already untracked in the worktree before restructuring began. No schema
+  migration or production database operation was part of this change.
+
+### Integrations and business processing
+
+- Daraja/M-Pesa: `shared/daraja/`, `mpesa_*`, `daraja_tenant_routing.py`,
+  `transaction_routes.py`, `app.py`, and the connector package.
+- Transaction ingestion and event processing: `ingestion.py`, `event_store.py`,
+  `event_bus.py`, `producer.py`, `batch_ingestion.py`, and outbox modules.
+- Reconciliation: `reconciliation_*`, `expected_ledger.py`, discrepancy and
+  matching algorithms, and the standalone reconciliation job.
+- Communications/email/push: the `communications/` package, plus legacy
+  `email_service.py`, `notifier.py`, and alerting modules.
+- Google OAuth/OIDC: identity routes in `app_4_advanced_features.py` and
+  provider/session models in `models.py`.
+- Webhooks: Daraja callbacks, generic webhook delivery, communications
+  webhooks, and public-contact webhooks have separate handlers and contracts.
+
+### Workers and scheduled work
+
+| Runtime | Startup command | Observed work |
+|---|---|---|
+| Reconciliation consumer | `python pesaguard_backend_pipeline/reconciliation_job.py` | Kafka-driven reconciliation |
+| Workflow scheduler | `python pesaguard_backend_pipeline/workflow_scheduler.py` (status wrapper in Compose) | Database-backed workflow scheduling |
+| RQ worker | `pesaguard_backend_pipeline/worker_entrypoint.sh` | RQ queues; script fallback order is `critical_alerts transaction_events webhooks default`, overridden by `RQ_QUEUE_NAME` |
+| Communications worker | `python -m pesaguard_backend_pipeline.communications.worker` | Communications event consumption and delivery |
+| Scheduled reports | `infra/scheduled_reports.service` / `.timer` and `operations/scheduled_reports.py` | Daily scheduled reports; `scheduled_reports.py` is a compatibility entry point |
+| Retention cleanup | `retention_cleanup.py` and background-task/RQ functions | Retention and maintenance jobs |
+
+Other worker-shaped modules include `realtime_worker.py` (separate Kafka
+validation/normalization/enrichment/processing stages), `workflow_worker.py`,
+and `alerting_consumer.py` (an in-process message processor, not a standalone
+consumer). They are not listed as services in the default Compose file.
+`reconciliation_job.py` and `realtime_worker.py` are distinct Kafka processing
+paths and must not be collapsed without comparing topics, groups, and
+acknowledgment behavior. Queue names and configured production commands remain
+unchanged by the ASGI extraction.
+
+### Shared infrastructure and configuration
+
+- PostgreSQL configuration is read through `environment.py`,
+  `runtime_config.py`, Compose environment, and service environment generation.
+- Redis clients are cached or created in rate limiting, health, event state,
+  internal service auth, Daraja OAuth, queue submission, and workers. A single
+  shared cache/connection module is not yet established.
+- Logging is configured by `logging_utils.py` and per-process startup; metrics,
+  Sentry, and OpenTelemetry are implemented in several shared modules and
+  instrumented separately for Flask/ASGI processes.
+- Deployment configuration is under `infra/`, `infra/docker/`, `monitoring/`,
+  `render.yaml`, `.gitlab-ci.yml`, and GitHub workflows. Runtime environment
+  examples are separate from the ignored `.env`; secret files were not read.
+
+## Restructure mapping
+
+| Existing source | New ownership / compatibility state |
+|---|---|
+| `pesaguard_backend_pipeline/fastapi_app.py` | Reduced to a compatibility export of `pesaguard.main:app` |
+| FastAPI mounting, system metadata, health, and security headers formerly in `fastapi_app.py` | `src/pesaguard/bootstrap.py` |
+| Application dependency wiring and imports of existing WSGI/domain modules | `src/pesaguard/main.py` |
+| `canonical_app.py`, Docker Uvicorn target, Compose service names, and worker commands | Retained unchanged as deployment compatibility interfaces |
+| `api/dashboard_app.py`, `app.py`, `app_2.py`, and `app_4_advanced_features.py` | Retained; extraction is deferred until callers and production contracts can be migrated and verified |
+| `app_1.py` and `app_3_features.py` | Not removed; no active production reference was found in the inspected configuration, but absence of repository references does not prove external non-use |
+| Alembic versions and model metadata | Unchanged |
+
+Only directories with implemented code were added. Domain packages for identity,
+transactions, ingestion, reconciliation, and other capabilities remain future
+work; this change does not add empty directory scaffolding.
+
+## Compatibility, data, and security assessment
+
+- **API:** FastAPI metadata, liveness/readiness routes, admin router, auth mount
+  paths, webhook mount path/prefix restoration, and dashboard catch-all mount
+  remain. `fastapi_app:app` still resolves to the same canonical application.
+- **Database:** no model or migration was changed; no database was migrated.
+- **Workers:** entry points, queue selection, job implementations, and retry
+  behavior were not changed. The Docker Python path was extended to include
+  `src/`.
+- **Security scope:** focused tests cover the existing route and mount contract,
+  including the one-per-app M-Pesa callback registration. This is not a
+  vulnerability assessment and does not establish production tenant-isolation
+  behavior. Existing separate session factories and route modules remain areas
+  for later security-focused consolidation.
+- **Local verification:** 33 focused ASGI/compatibility tests passed; Ruff and
+  CI selectors passed; Compose configuration validated with `.env.example`;
+  Alembic reported the single current head noted above. The Docker image built
+  successfully, and a container smoke check confirmed both
+  `pesaguard.main:app` and `fastapi_app:app` resolve to the same object,
+  `/livez` responds with `{"status":"alive"}`, and unauthenticated
+  `/api/v1/admin/session` returns 401.
+- **Post-refactor full suite:** **1496 passed, 11 skipped, 4 failed**, with the
+  same four baseline failures listed above and 1 warning. The three-test
+  increase in passing cases includes the new composition and compatibility
+  checks; no new failures were observed.
+- **Production:** no staging deployment, provider callback, Google OAuth flow,
+  production database, or live worker was exercised here. Local image and
+  container checks do not establish deployment compatibility on a production
+  host.
+
+## Baseline and verification record
+
+Before implementation, `.venv/bin/pytest -q` completed with **1493 passed,
+11 skipped, 4 failed**, and 1 warning. The failures were:
+
+1. `infra/tests/test_configuration.py::test_environment_templates_define_each_variable_once` — the pre-existing edited `.env.example` contains duplicate `PESAGUARD_ENVIRONMENT`.
+2. `test_base_schema_migrations::test_alembic_heads_does_not_require_application_secrets` — the test expects the old `20261234` head while the already-present untracked `20261235` revision is the current head.
+3. `test_base_schema_migrations::test_provider_encryption_migration_preserves_mpesa_envelopes` — expected an `AES-256-GCM` algorithm label but received the existing `enc:v1:` envelope.
+4. `test_elt_transforms_loaded_raw_records_without_mutating_object` — the existing import parser rejects the test's `.json` input.
+
+These failures predate the ASGI composition change and remain outstanding; the
+post-refactor full-suite run produced the same four failures. A separate
+`tests`/`infra/tests` run had 44 passed and the same environment-template
+failure.
+
+## Target ownership and remaining work
+
+The current extraction establishes the new composition seam; it is not the
+complete target modular monolith. Remaining high-value work, in dependency
+order:
+
+1. Introduce one database engine/session provider without changing transaction
+   boundaries, read-replica routing, or migration metadata.
+2. Extract identity/session/OIDC route and application behavior while retaining
+   existing `/auth`, `/api/auth`, and `/api/v1/auth` contracts.
+3. Move tenant, transaction, ingestion, reconciliation, and matching route
+   factories and business rules into domain-owned modules; use compatibility
+   imports during migration.
+4. Consolidate M-Pesa callback composition only after selecting whether the
+   standalone webhook process or the ASGI mount is authoritative in deployment.
+5. Centralize Redis and queue connection creation while keeping queue names,
+   job IDs, retry policy, and idempotency stable.
+6. Reconcile observability/configuration adapters and remove stale apps only
+   after deployment and external-caller evidence is available.
+
+## Deployment and rollback
+
+Use the existing image and Compose contract; keep
+`pesaguard_backend_pipeline.fastapi_app:app` as the Uvicorn target. Validate the
+Compose configuration with the repository's non-production example environment
+and build the image in CI/staging before release. Do not apply a database
+migration for this change.
+
+If a deployed application fails after a future rollout, restore the previous
+known-good image/release and the unchanged Compose/systemd configuration. Since
+this refactor changes no schema, no database rollback is required. In source,
+revert only the restructuring commit with `git revert <commit>`; do not reset
+the branch or remove the independent uncommitted changes present at audit time.
