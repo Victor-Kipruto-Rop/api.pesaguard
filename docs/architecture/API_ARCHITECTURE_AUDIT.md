@@ -107,6 +107,12 @@ SQLAlchemy queries: `event_store.py`, `discrepancy_dao.py`,
 candidate for domain-owned repositories only where a real second adapter or
 test seam justifies one; do not add pass-through repositories as scaffolding.
 
+A read-only AST scan parsed 567 Python paths and found 1,252 static internal
+import edges. It reported 381 production-path files with no detected internal
+importer, including migrations and scripts; this is only a candidate list
+because Compose/systemd commands, Alembic, dynamic imports, and external callers
+are not fully represented by static Python imports.
+
 ### Persistence, models, and migrations
 
 - `models.py` defines the primary SQLAlchemy `Base`. Authentication revocation
@@ -118,6 +124,10 @@ test seam justifies one; do not add pass-through repositories as scaffolding.
 - Engines/session factories are independently constructed in
   `api/dashboard_app.py`, `app_4_advanced_features.py`, `app_1.py`,
   `app.py`/`event_store.py`, health checks, and worker/task code.
+- A repository search found 263 engine/session factory occurrences across 76
+  Python files, including tests and operations scripts. This count is not the
+  number of live pools; classify process ownership and test-only factories
+  before consolidating.
 - The Alembic environment and revision files live under
   `pesaguard_backend_pipeline/alembic/`; the migration tree reported one head
   (`20261235_access_request_duplicate_review`) at audit time. That revision
@@ -166,6 +176,9 @@ unchanged by the ASGI extraction.
 - Redis clients are cached or created in rate limiting, health, event state,
   internal service auth, Daraja OAuth, queue submission, and workers. A single
   shared cache/connection module is not yet established.
+- Direct Redis/RQ construction appears in 13 runtime Python files, in addition
+  to test fakes. A shared client should be introduced only after distinguishing
+  process-owned clients from lazy or operation-specific connections.
 - Logging is configured by `logging_utils.py` and per-process startup; metrics,
   Sentry, and OpenTelemetry are implemented in several shared modules and
   instrumented separately for Flask/ASGI processes.
