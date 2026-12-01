@@ -51,6 +51,25 @@ canonical ASGI application object and entry point, not one web container for the
 entire existing production stack. Do not remove the standalone webhook process
 as part of this refactor without an approved topology migration.
 
+The checked-in production systemd unit starts the base and production Compose
+files together. The base Compose commands identify the current process
+contracts: `app.py` for webhooks, `reconciliation_job.py`, Uvicorn at
+`fastapi_app:app`, `workflow_scheduler.py` behind the status monitor,
+`worker_entrypoint.sh` for RQ, and `communications.worker` for delivery. The
+RQ entrypoint preserves the priority queue contract
+(`critical_alerts transaction_events webhooks default`, overridden by
+`RQ_QUEUE_NAME`); the separate communications worker uses the same repository
+image. Production Compose shares the durable `api_import_data` volume between
+the dashboard and RQ worker. Redpanda is configured as a dependency for
+webhook/reconciliation processing and must not be removed as an assumed
+duplicate of Redis.
+
+Other checked-in execution evidence is not equivalent to current production
+use: `scheduled_reports.service` points to a different historical checkout
+path (`/home/pesaguard/Desktop/pesaguard`), and the standalone backup unit runs
+outside Compose. Keep these operational scripts intact pending host-level
+verification. No live host or running-container inspection was performed.
+
 ## M-Pesa operation webhook registration
 
 `create_mpesa_operation_webhook_blueprint()` is called once while building
