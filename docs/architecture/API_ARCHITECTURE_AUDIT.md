@@ -196,6 +196,13 @@ not fully represented by Python imports.
   `email_service.py`, `notifier.py`, and alerting modules.
 - Google OAuth/OIDC: identity routes in `app_4_advanced_features.py` and
   provider/session models in `models.py`.
+- Authentication and RBAC implementation now lives in
+  `src/pesaguard/modules/identity/auth_rbac.py`; the legacy
+  `pesaguard_backend_pipeline.auth_rbac` module delegates public and private
+  names to that implementation. Seventy-nine focused auth suites and fifty
+  auth lifecycle tests pass after the move; OAuth route and onboarding behavior
+  remain in their existing compatibility module until route extraction is
+  safely dependency-mapped.
 - Webhooks: Daraja callbacks, generic webhook delivery, communications
   webhooks, and public-contact webhooks have separate handlers and contracts.
 

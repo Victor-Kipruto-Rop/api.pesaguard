@@ -5867,3 +5867,11 @@ def test_assisted_session_scheduling_detects_conflicts_and_allows_reschedule():
             tenant_id=tenant_id,
         ).delete(synchronize_session=False)
         session.commit()
+import importlib
+
+
+def test_legacy_auth_import_uses_identity_module():
+    legacy = importlib.import_module("pesaguard_backend_pipeline.auth_rbac")
+    canonical = importlib.import_module("pesaguard.modules.identity.auth_rbac")
+    assert legacy.AuthRBAC is canonical.AuthRBAC
+    assert legacy._jwt_signing_key is canonical._jwt_signing_key
