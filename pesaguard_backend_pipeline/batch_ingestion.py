@@ -307,6 +307,9 @@ class BatchImportService:
         if not tenant:
             raise BatchImportError("tenant context is required")
         safe_name = _safe_filename(filename)
+        v1_format = _format_for(safe_name)
+        if v1_format not in V1_SUPPORTED_FORMATS:
+            raise BatchImportError(f"unsupported import format: {v1_format}")
         file_format = _format_for(safe_name)
         provider = str(source or "").strip().lower()
         if provider not in self.ingestion_service.adapters:
