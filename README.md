@@ -33,7 +33,9 @@ with its owning module under `src/pesaguard/modules/` as that domain is
 extracted; add only directories containing implemented, owned code. Keep
 cross-module calls behind small interfaces, reuse existing models and
 application logic, and retain old import paths as compatibility adapters while
-callers are migrated.
+callers are migrated. The first extracted transaction route module owns the
+M-Pesa operation callback implementation; existing Flask registrations remain
+unchanged through its compatibility import.
 
 See [the API architecture audit](docs/architecture/API_ARCHITECTURE_AUDIT.md)
 for the current inventory, production-entrypoint evidence, restructuring map,

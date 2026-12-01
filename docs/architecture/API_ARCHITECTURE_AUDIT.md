@@ -68,6 +68,9 @@ was removed or rewritten.
 ### API, identity, and tenant behavior
 
 - FastAPI composition and health endpoints: `src/pesaguard/`.
+- M-Pesa operation callback route implementation:
+  `src/pesaguard/modules/transactions/mpesa_webhooks.py`; the legacy
+  `mpesa_operation_webhooks.py` module remains as a compatibility import.
 - Flask route aggregation and dashboard request hooks: `api/dashboard_app.py`.
 - Authentication and session lifecycle: `app_4_advanced_features.py`,
   `auth_rbac.py`, and `authorization_policy.py`.
@@ -170,20 +173,24 @@ unchanged by the ASGI extraction.
 | `pesaguard_backend_pipeline/fastapi_app.py` | Reduced to a compatibility export of `pesaguard.main:app` |
 | FastAPI mounting, system metadata, health, and security headers formerly in `fastapi_app.py` | `src/pesaguard/bootstrap.py` |
 | Application dependency wiring and imports of existing WSGI/domain modules | `src/pesaguard/main.py` |
+| M-Pesa operation callback route implementation | `src/pesaguard/modules/transactions/mpesa_webhooks.py`; existing Flask apps still register one blueprint each through the compatibility import |
 | `canonical_app.py`, Docker Uvicorn target, Compose service names, and worker commands | Retained unchanged as deployment compatibility interfaces |
 | `api/dashboard_app.py`, `app.py`, `app_2.py`, and `app_4_advanced_features.py` | Retained; extraction is deferred until callers and production contracts can be migrated and verified |
 | `app_1.py` and `app_3_features.py` | Not removed; no active production reference was found in the inspected configuration, but absence of repository references does not prove external non-use |
 | Alembic versions and model metadata | Unchanged |
 
-Only directories with implemented code were added. Domain packages for identity,
-transactions, ingestion, reconciliation, and other capabilities remain future
-work; this change does not add empty directory scaffolding.
+Only directories with implemented code were added. Identity, ingestion,
+reconciliation, and other domain extractions remain future work; no empty
+directory scaffolding was added.
 
 ## Compatibility, data, and security assessment
 
 - **API:** FastAPI metadata, liveness/readiness routes, admin router, auth mount
   paths, webhook mount path/prefix restoration, and dashboard catch-all mount
   remain. `fastapi_app:app` still resolves to the same canonical application.
+- **M-Pesa:** callback route logic now lives in the transaction module; existing
+  Flask app registrations, callback path, verification, response, and service
+  behavior remain unchanged through the compatibility import.
 - **Database:** no model or migration was changed; no database was migrated.
 - **Workers:** entry points, queue selection, job implementations, and retry
   behavior were not changed. The Docker Python path was extended to include
@@ -193,14 +200,16 @@ work; this change does not add empty directory scaffolding.
   vulnerability assessment and does not establish production tenant-isolation
   behavior. Existing separate session factories and route modules remain areas
   for later security-focused consolidation.
-- **Local verification:** 33 focused ASGI/compatibility tests passed; Ruff and
+- **Local verification:** 33 focused ASGI/compatibility tests and 34 focused
+  transaction callback/configuration/route compatibility tests passed. Ruff and
   CI selectors passed; Compose configuration validated with `.env.example`;
   Alembic reported the single current head noted above. The Docker image built
-  successfully, and a container smoke check confirmed both
-  `pesaguard.main:app` and `fastapi_app:app` resolve to the same object,
-  `/livez` responds with `{"status":"alive"}`, and unauthenticated
-  `/api/v1/admin/session` returns 401.
-- **Post-refactor full suite:** **1496 passed, 11 skipped, 4 failed**, with the
+  successfully. Container checks confirmed both `pesaguard.main:app` and
+  `fastapi_app:app` resolve to the same object; `/livez` returned
+  `{"status":"alive"}`, and unauthenticated `/api/v1/admin/session` returned
+  401.
+- **Post-refactor full suite:** after both the ASGI composition extraction and
+  transaction callback move, **1496 passed, 11 skipped, 4 failed**, with the
   same four baseline failures listed above and 1 warning. The three-test
   increase in passing cases includes the new composition and compatibility
   checks; no new failures were observed.
