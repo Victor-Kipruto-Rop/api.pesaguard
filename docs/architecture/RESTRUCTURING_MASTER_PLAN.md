@@ -195,6 +195,18 @@ remain thin compatibility adapters. Environment/configuration tests passed
 **55 tests** after preserving patchable dotenv and private environment-alias
 seams.
 
+Identity/RBAC moved under `src/pesaguard/modules/identity/` with a compatibility
+adapter. Focused auth, session, authorization, and fail-closed compatibility
+tests passed. The final broad suite after migration compatibility fixes
+completed with **1491 passed, 24 skipped, 5 failed**, 1 warning, and 2 subtests
+passed. The migration/import failures observed during the earlier broad run
+were resolved; the remaining failures are: the four established baseline
+failures, plus `test_authoritative_contract_operations_match_registered_routes`.
+The manual-matching route itself is implemented and passed its focused route
+test at `/api/v1/manual-matching/candidates`; the remaining contract failure
+is in cross-source contract registration/comparison and was not rewritten
+because OpenAPI and runtime files have unrelated dirty edits in the checkout.
+
 ## B. Target architecture
 
 Adopt a package-first modular monolith, not a microservice split. Add directories
