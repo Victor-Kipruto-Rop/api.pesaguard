@@ -17,6 +17,15 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 
+def test_legacy_integration_import_uses_mpesa_integration_module():
+    legacy = importlib.import_module("mpesa_integration_service")
+    integration_module = importlib.import_module(
+        "pesaguard.integrations.mpesa.integrations"
+    )
+    assert legacy.MpesaIntegrationService is integration_module.MpesaIntegrationService
+    assert legacy.detect_mpesa_services is integration_module.detect_mpesa_services
+
+
 def test_legacy_configuration_import_uses_mpesa_integration_module():
     legacy = importlib.import_module("mpesa_configuration")
     integration_module = importlib.import_module(
@@ -352,11 +361,10 @@ def test_mpesa_configuration_is_organization_scoped_within_a_tenant(mpesa_servic
     assert service.get(
         "tenant-a", "PAYBILL", "sandbox", organization_id="org-b"
     )["isConfigured"] is False
-    with pytest.raises(LookupError):
-        with service.outbound_configuration(
-            "tenant-a", "PAYBILL", "sandbox", organization_id="org-b"
-        ):
-            pass
+    with pytest.raises(LookupError), service.outbound_configuration(
+        "tenant-a", "PAYBILL", "sandbox", organization_id="org-b"
+    ):
+        pass
 
 
 def test_mpesa_service_detection_is_tenant_scoped_and_operation_callbacks_are_configured(mpesa_service):

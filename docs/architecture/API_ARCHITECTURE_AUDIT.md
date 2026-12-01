@@ -177,9 +177,11 @@ not fully represented by Python imports.
 - Daraja/M-Pesa: `shared/daraja/`, `mpesa_*`, `daraja_tenant_routing.py`,
   `transaction_routes.py`, `app.py`, and the connector package. Operation
   orchestration lives in `modules/transactions/application/`; configuration
-  and encryption now live in `integrations/mpesa/configuration.py` behind a
-  compatibility import. Provider integration lifecycle, STK, and other routes
-  remain in legacy modules pending their own dependency migration.
+  and encryption live in `integrations/mpesa/configuration.py`; STK Push lives
+  in `integrations/mpesa/stk.py`; integration lifecycle and deterministic
+  service detection live in `integrations/mpesa/integrations.py`. These legacy
+  imports remain thin compatibility adapters. Other Daraja routes and provider
+  code remain pending their own dependency migration.
 - Transaction ingestion and event processing: `ingestion.py`, `event_store.py`,
   `event_bus.py`, `producer.py`, `batch_ingestion.py`, and outbox modules.
 - Reconciliation: `reconciliation_*`, `expected_ledger.py`, discrepancy and
