@@ -8,6 +8,17 @@ from datetime import UTC
 import pytest
 
 
+def test_legacy_transaction_routes_use_transaction_module():
+    legacy = importlib.import_module("transaction_routes")
+    transaction_module = importlib.import_module(
+        "pesaguard.modules.transactions.presentation.routes"
+    )
+    assert (
+        legacy.create_transaction_blueprint
+        is transaction_module.create_transaction_blueprint
+    )
+
+
 @pytest.fixture()
 def dashboard_api(tmp_path, monkeypatch):
     database_url = f"sqlite:///{tmp_path / 'transactions.db'}"
@@ -157,6 +168,11 @@ def test_reconciliation_request_is_idempotent_and_tenant_scoped(dashboard_api, m
         headers={"X-Tenant-ID": "tenant-b", "Idempotency-Key": "other-tenant-key"},
         json=body,
     )
+    forced = client.post(
+        "/api/v1/reconciliation/requests",
+        headers={"X-Tenant-ID": "tenant-a", "Idempotency-Key": "recon-force-key"},
+        json={"transaction_id": transaction_id, "force": True},
+    )
 
     assert first.status_code == replay.status_code == 202
     assert first.json["job_id"] == replay.json["job_id"] == "reconciliation-test-job"
@@ -164,6 +180,9 @@ def test_reconciliation_request_is_idempotent_and_tenant_scoped(dashboard_api, m
     assert conflict.status_code == 409
     assert conflict.json["error"] == "idempotency_conflict"
     assert hidden.status_code == 404
+    assert forced.status_code == 409
+    assert forced.json["error"] == "force_reconciliation_unsupported"
+    assert len(enqueued) == 2
     status = client.get(
         f"/api/v1/reconciliation/{transaction_id}",
         headers={"X-Tenant-ID": "tenant-a"},
@@ -573,6 +592,13 @@ def test_reconciliation_results_collection_is_paginated_filtered_and_tenant_scop
                 match_timestamp=datetime.now(UTC), engine_version="test",
                 status="UNMATCHED", processing_latency_ms=15.0,
             ),
+            ReconciliationMatch(
+                id="match-c", tenant_id="tenant-a", transaction_id="txn-c",
+                matched_record=None, matching_rules=["amount_tolerance"],
+                match_score=0.75, match_timestamp=datetime.now(UTC),
+                engine_version="test", status="PARTIAL",
+                processing_latency_ms=18.0,
+            ),
         ])
         session.commit()
     finally:
@@ -595,9 +621,86 @@ def test_reconciliation_results_collection_is_paginated_filtered_and_tenant_scop
     assert hidden.get_json()["total"] == 1
     assert hidden.get_json()["items"][0]["transaction_id"] == "txn-b"
 
+    candidates = client.get(
+        "/api/v1/reconciliation/results?status=UNMATCHED,PARTIAL,MISMATCH",
+        headers={"X-Tenant-ID": "tenant-a"},
+    )
+    assert candidates.status_code == 200
+    assert candidates.get_json()["total"] == 1
+    assert candidates.get_json()["items"][0]["transaction_id"] == "txn-c"
+
     invalid = client.get("/api/v1/reconciliation/results?status=SETTLED", headers={"X-Tenant-ID": "tenant-a"})
     assert invalid.status_code == 400
     assert invalid.get_json()["error"] == "invalid_status_filter"
+
+
+def test_manual_matching_candidates_are_bounded_tenant_scoped_and_redacted(dashboard_api):
+    from decimal import Decimal
+
+    from models import ExpectedLedgerEntry, ImportJob
+
+    client = dashboard_api.app.test_client()
+    created = _create(client, "tenant-a", "manual-candidate-tx", "manual-candidate-key")
+    assert created.status_code == 200
+    with dashboard_api.transaction_event_store.Session() as session:
+        transaction = session.query(dashboard_api.Transaction).filter_by(
+            tenant_id="tenant-a",
+            trans_id="manual-candidate-tx",
+        ).one()
+        transaction_id = transaction.id
+        transaction_time = transaction.created_at
+        session.add_all([
+            ImportJob(
+                id="ledger-import-a", tenant_id="tenant-a", source="expected_ledger",
+                filename="ledger-a.csv", file_format="csv",
+                object_key="tenant-a/ledger-a.csv", records_valid=1, status="completed",
+            ),
+            ImportJob(
+                id="ledger-import-b", tenant_id="tenant-b", source="expected_ledger",
+                filename="ledger-b.csv", file_format="csv",
+                object_key="tenant-b/ledger-b.csv", records_valid=1, status="completed",
+            ),
+        ])
+        session.flush()
+        session.add_all([
+            ExpectedLedgerEntry(
+                id="ledger-entry-a", tenant_id="tenant-a", import_id="ledger-import-a",
+                row_number=1, expected_reference="ledger-ref-a",
+                expected_amount=Decimal("25.00"), currency="KES",
+                payer_phone="254700000000", expected_at=transaction_time,
+            ),
+            ExpectedLedgerEntry(
+                id="ledger-entry-b", tenant_id="tenant-b", import_id="ledger-import-b",
+                row_number=1, expected_reference="ledger-ref-b",
+                expected_amount=Decimal("25.00"), currency="KES",
+                payer_phone="254711111111", expected_at=transaction_time,
+            ),
+        ])
+        session.commit()
+
+    response = client.get(
+        f"/api/v1/manual-matching/candidates?transaction_id={transaction_id}",
+        headers={"X-Tenant-ID": "tenant-a"},
+    )
+    assert response.status_code == 200
+    payload = response.get_json()
+    assert payload["total"] == 1
+    assert payload["items"][0]["id"] == "ledger-entry-a"
+    assert payload["items"][0]["transaction_amount"] == "25.00"
+    assert payload["items"][0]["expected_amount"] == "25.00"
+    assert "payer_phone" not in payload["items"][0]
+
+    hidden = client.get(
+        f"/api/v1/manual-matching/candidates?transaction_id={transaction_id}",
+        headers={"X-Tenant-ID": "tenant-b"},
+    )
+    invalid_window = client.get(
+        f"/api/v1/manual-matching/candidates?transaction_id={transaction_id}&window_hours=169",
+        headers={"X-Tenant-ID": "tenant-a"},
+    )
+    assert hidden.status_code == 404
+    assert invalid_window.status_code == 400
+
 
 def test_fraud_assessment_collection_is_tenant_scoped_and_filters_risk_level(dashboard_api):
     from datetime import datetime

@@ -1,5 +1,6 @@
 import csv
 import io
+import importlib
 
 import pytest
 
@@ -11,6 +12,14 @@ from models import Base
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from workflow_models import TenantWorkflowRecord
+
+
+def test_legacy_batch_ingestion_import_uses_transaction_module():
+    legacy = importlib.import_module("batch_ingestion")
+    canonical = importlib.import_module(
+        "pesaguard.modules.transactions.application.batch_ingestion"
+    )
+    assert legacy.BatchImportService is canonical.BatchImportService
 
 
 class FakeIngestionService:

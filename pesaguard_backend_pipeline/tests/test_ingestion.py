@@ -1,5 +1,14 @@
 from ingestion import IngestionError, IngestionService, ProcessResult
 from connectors.registry import get_connector
+import importlib
+
+
+def test_legacy_ingestion_import_uses_transaction_module():
+    legacy = importlib.import_module("ingestion")
+    canonical = importlib.import_module(
+        "pesaguard.modules.transactions.application.ingestion"
+    )
+    assert legacy.IngestionService is canonical.IngestionService
 
 
 def mpesa_payload(reference="R-1"):
