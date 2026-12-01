@@ -1,4 +1,14 @@
+import importlib
+
 from reconciliation_engine import evaluate_transaction
+
+
+def test_legacy_reconciliation_imports_use_domain_modules():
+    legacy = importlib.import_module("reconciliation_engine")
+    canonical = importlib.import_module(
+        "pesaguard.modules.reconciliation.application.engine"
+    )
+    assert legacy.ReconciliationEngine is canonical.ReconciliationEngine
 
 
 def make_event(trans_id="T1", amount="100", phone="254700000000", trans_time="20240601120000"):
@@ -124,3 +134,4 @@ def test_missing_timestamp_evidence_requires_review():
 
     assert result["status"] == "needs_review"
     assert result["match"]["match_type"] == "fuzzy_exact"
+import importlib
