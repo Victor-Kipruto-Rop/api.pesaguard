@@ -189,6 +189,12 @@ completed with **48 passed**. The canonical and compatibility app imports
 resolved to the same object in a dotenv-disabled development smoke. These
 checks do not establish production callbacks or provider delivery.
 
+Environment and runtime settings moved under
+`src/pesaguard/core/config/`. Legacy `environment` and `runtime_config` modules
+remain thin compatibility adapters. Environment/configuration tests passed
+**55 tests** after preserving patchable dotenv and private environment-alias
+seams.
+
 ## B. Target architecture
 
 Adopt a package-first modular monolith, not a microservice split. Add directories
@@ -284,7 +290,7 @@ marked complete.
 | 2. Baseline and compatibility | Establish baseline and separate pre-existing failures from regressions; capture active deployment interfaces | Checkout contains pre-existing dirty changes and extra migration | Full pytest, Alembic heads/history, Compose config, Docker baseline | **Baseline and local post-change full-suite verification recorded; four pre-existing failures remain** |
 | 3. Master plan | Save and maintain this codebase-specific plan before remaining moves | Initial two commits predate the expanded plan requirement | Review plan against audit and update statuses after each phase | **Draft saved; inventory/ownership refinement pending** |
 | 4. Canonical composition | One canonical FastAPI object, compatibility import, health/docs/security and explicit route composition | Avoid removing Flask capabilities or changing production process topology | Import identity, route parity, health, Docker startup | **Partial: composition root and compatibility path implemented; lifespan/resource ownership remains** |
-| 5. Configuration, security, lifecycle | One typed settings source, startup validation, centralized auth policy and lifecycle ownership | Secret requirements, import-time startup, environment compatibility | Required/missing config matrix, OAuth/state, auth/session, startup/shutdown tests | **Not started** |
+| 5. Configuration, security, lifecycle | One typed settings source, startup validation, centralized auth policy and lifecycle ownership | Secret requirements, import-time startup, environment compatibility | Required/missing config matrix, OAuth/state, auth/session, startup/shutdown tests | **Partial: environment/settings implementation moved; validators and startup lifecycle remain under legacy modules** |
 | 6. Database and persistence | One engine/session provider and explicit transaction policy; domain model ownership without rewriting history | Multiple metadata bases/session factories, read-only routing, migration drift | Alembic graph, model metadata, rollback, concurrent/tenant tests | **Not started** |
 | 7. Identity, organizations, onboarding | Extract account/session/OAuth, membership, onboarding workflows and policies | Google OAuth, existing sessions, staged registration, dirty user changes | OAuth contract, session revocation, onboarding lifecycle, cross-tenant tests | **Not started** |
 | 8. Transactions, ingestion, Daraja | Extract transaction/ingestion domains and provider adapters; preserve callbacks and retries | Webhook source validation, idempotency, parser contracts, external provider | Callback replay, malformed payloads, import boundaries, route parity | **Partial: operation orchestration, callback implementation, M-Pesa configuration, STK, and integration lifecycle moved with compatibility adapters; transaction routes and ingestion remain** |

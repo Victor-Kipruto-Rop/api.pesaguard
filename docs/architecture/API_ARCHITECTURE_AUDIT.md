@@ -215,6 +215,11 @@ unchanged by the ASGI extraction.
 
 ### Shared infrastructure and configuration
 
+- Central configuration implementation now lives at
+  `src/pesaguard/core/config/environment.py` and
+  `src/pesaguard/core/config/settings.py`; legacy `environment.py` and
+  `runtime_config.py` are compatibility adapters. The 55 environment/config
+  tests pass against the compatibility seams.
 - PostgreSQL configuration is read through `environment.py`,
   `runtime_config.py`, Compose environment, and service environment generation.
 - Redis clients are cached or created in rate limiting, health, event state,
