@@ -127,11 +127,14 @@ SQLAlchemy queries: `event_store.py`, `discrepancy_dao.py`,
 candidate for domain-owned repositories only where a real second adapter or
 test seam justifies one; do not add pass-through repositories as scaffolding.
 
-A read-only AST scan parsed 569 Python paths and found 1,287 static internal
-import edges. It reported 383 production-path files with no detected internal
-importer, including migrations and scripts; this is only a candidate list
-because Compose/systemd commands, Alembic, dynamic imports, and external callers
-are not fully represented by static Python imports.
+A read-only AST scan of the earlier 569-file inventory found 1,287 static
+internal import edges and 383 production-path files with no detected internal
+importer. The current inventory is 572 Python files after the M-Pesa
+configuration extraction; all 572 parse without syntax/decode errors.
+Regenerate the import graph before using the previous edge/no-importer counts.
+In either scan, modules without static importers are only candidates because
+Compose/systemd commands, Alembic, dynamic imports, and external callers are
+not fully represented by Python imports.
 
 ### Persistence, models, and migrations
 
@@ -173,9 +176,10 @@ are not fully represented by static Python imports.
 
 - Daraja/M-Pesa: `shared/daraja/`, `mpesa_*`, `daraja_tenant_routing.py`,
   `transaction_routes.py`, `app.py`, and the connector package. Operation
-  orchestration now lives in `modules/transactions/application/`; provider
-  configuration and integration lifecycle remain in legacy modules pending
-  their own dependency migration.
+  orchestration lives in `modules/transactions/application/`; configuration
+  and encryption now live in `integrations/mpesa/configuration.py` behind a
+  compatibility import. Provider integration lifecycle, STK, and other routes
+  remain in legacy modules pending their own dependency migration.
 - Transaction ingestion and event processing: `ingestion.py`, `event_store.py`,
   `event_bus.py`, `producer.py`, `batch_ingestion.py`, and outbox modules.
 - Reconciliation: `reconciliation_*`, `expected_ledger.py`, discrepancy and
@@ -284,6 +288,10 @@ directory scaffolding was added.
   4 failed**, 1 warning, and 2 subtests passed. The same four baseline failures
   remain, with no new failures. Ruff and `git diff --check` passed for the
   moved implementation.
+- **After M-Pesa configuration move:** the focused configuration, operation,
+  and STK selector passed **36 tests**. The full suite completed with
+  **1499 passed, 11 skipped, 4 failed**, 1 warning, and 2 subtests passed.
+  The same four baseline failures remained and no new failure was observed.
 - **Production:** no staging deployment, provider callback, Google OAuth flow,
   production database, or live worker was exercised here. Local image and
   container checks do not establish deployment compatibility on a production

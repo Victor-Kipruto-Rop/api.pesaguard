@@ -1,14 +1,29 @@
+import importlib
 import json
 from urllib.error import HTTPError
 
 import pytest
+from action_audit import Base as AuditBase
+from models import (
+    Base,
+    MpesaCallbackEndpoint,
+    MpesaServiceConfiguration,
+    Organization,
+    PaymentProvider,
+)
+from mpesa_configuration import MpesaConfigurationError, MpesaConfigurationService
+from mpesa_integration_service import MpesaIntegrationService, detect_mpesa_services
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from action_audit import Base as AuditBase
-from models import Base, MpesaCallbackEndpoint, MpesaServiceConfiguration, Organization, PaymentProvider
-from mpesa_configuration import MpesaConfigurationError, MpesaConfigurationService
-from mpesa_integration_service import MpesaIntegrationService, detect_mpesa_services
+
+def test_legacy_configuration_import_uses_mpesa_integration_module():
+    legacy = importlib.import_module("mpesa_configuration")
+    integration_module = importlib.import_module(
+        "pesaguard.integrations.mpesa.configuration"
+    )
+    assert legacy.MpesaConfigurationService is integration_module.MpesaConfigurationService
+    assert legacy.MpesaConfigurationError is integration_module.MpesaConfigurationError
 
 
 @pytest.fixture

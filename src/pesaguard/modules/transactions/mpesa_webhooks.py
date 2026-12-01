@@ -7,8 +7,9 @@ from typing import Any
 
 from flask import Blueprint, jsonify, request
 from metrics import record_security_event
-from mpesa_configuration import MpesaConfigurationError
 from sqlalchemy.exc import SQLAlchemyError
+
+from pesaguard.integrations.mpesa.configuration import MpesaConfigurationError
 
 logger = logging.getLogger("pesaguard.mpesa.operation_callbacks")
 

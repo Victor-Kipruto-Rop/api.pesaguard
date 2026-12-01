@@ -28,9 +28,13 @@ from models import (
     PaymentProvider,
     Transaction,
 )
-from mpesa_configuration import MpesaConfigurationError, MpesaConfigurationService
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
+
+from pesaguard.integrations.mpesa.configuration import (
+    MpesaConfigurationError,
+    MpesaConfigurationService,
+)
 
 _IDEMPOTENCY_KEY = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
 _CALLBACK_TOKEN = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
