@@ -1,10 +1,27 @@
 from __future__ import annotations
 
+import importlib
+
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from models import Base, UserAccount
 from tenant_organization_service import TenantOrganizationService
+
+
+def test_legacy_organization_imports_use_domain_modules():
+    legacy_service = importlib.import_module("tenant_organization_service")
+    canonical_service = importlib.import_module(
+        "pesaguard.modules.organizations.application.service"
+    )
+    assert legacy_service.TenantOrganizationService is (
+        canonical_service.TenantOrganizationService
+    )
+    legacy_routes = importlib.import_module("tenant_org_routes")
+    canonical_routes = importlib.import_module(
+        "pesaguard.modules.organizations.presentation.routes"
+    )
+    assert legacy_routes is canonical_routes
 
 
 def _build_service():
