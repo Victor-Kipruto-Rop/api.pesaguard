@@ -217,7 +217,14 @@ def process_outbox_once(
                                  worker_id=worker_id, started_at=started_at, publish_events=publish_events,
                                  provider_failures=provider_failures)
         except Exception as exc:
-            wrapped = CommunicationError(str(exc), code="PROVIDER_UNAVAILABLE", retryable=True)
+            code = str(getattr(exc, "code", "") or "PROVIDER_UNAVAILABLE")
+            retryable = bool(getattr(exc, "retryable", True))
+            wrapped = CommunicationError(
+                str(exc),
+                code=code,
+                retryable=retryable,
+                status_code=getattr(exc, "status_code", None),
+            )
             _handle_send_failure(session, notification=notification, entry=entry, attempt=attempt, exc=wrapped,
                                  worker_id=worker_id, started_at=started_at, publish_events=publish_events,
                                  provider_failures=provider_failures)
