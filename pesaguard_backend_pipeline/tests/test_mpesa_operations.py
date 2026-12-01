@@ -1,3 +1,4 @@
+import importlib
 import json
 from datetime import datetime
 from types import SimpleNamespace
@@ -5,9 +6,6 @@ from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
 import pytest
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
-
 from action_audit import Base as AuditBase
 from event_store import ProcessResult
 from models import (
@@ -21,6 +19,16 @@ from models import (
 from mpesa_configuration import MpesaConfigurationError, MpesaConfigurationService
 from mpesa_integration_service import MpesaIntegrationService
 from mpesa_operation_service import MpesaOperationService
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+
+def test_legacy_operation_service_import_uses_transaction_module():
+    legacy = importlib.import_module("mpesa_operation_service")
+    transaction_module = importlib.import_module(
+        "pesaguard.modules.transactions.application.mpesa_operations"
+    )
+    assert legacy.MpesaOperationService is transaction_module.MpesaOperationService
 
 
 @pytest.fixture

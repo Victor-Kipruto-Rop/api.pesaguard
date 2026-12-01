@@ -75,9 +75,10 @@ was removed or rewritten.
 - Platform administration routes and permissions:
   `src/pesaguard/modules/platform_admin/api.py`; the legacy `admin_api.py`
   import resolves to the same module.
-- M-Pesa operation callback route implementation:
-  `src/pesaguard/modules/transactions/mpesa_webhooks.py`; the legacy
-  `mpesa_operation_webhooks.py` module remains as a compatibility import.
+- M-Pesa operation orchestration and callback presentation:
+  `src/pesaguard/modules/transactions/application/mpesa_operations.py` and
+  `src/pesaguard/modules/transactions/mpesa_webhooks.py`; the legacy flat
+  module paths remain as compatibility imports.
 - Flask route aggregation and dashboard request hooks: `api/dashboard_app.py`.
 - Authentication and session lifecycle: `app_4_advanced_features.py`,
   `auth_rbac.py`, and `authorization_policy.py`.
@@ -107,8 +108,8 @@ SQLAlchemy queries: `event_store.py`, `discrepancy_dao.py`,
 candidate for domain-owned repositories only where a real second adapter or
 test seam justifies one; do not add pass-through repositories as scaffolding.
 
-A read-only AST scan parsed 567 Python paths and found 1,252 static internal
-import edges. It reported 381 production-path files with no detected internal
+A read-only AST scan parsed 569 Python paths and found 1,287 static internal
+import edges. It reported 383 production-path files with no detected internal
 importer, including migrations and scripts; this is only a candidate list
 because Compose/systemd commands, Alembic, dynamic imports, and external callers
 are not fully represented by static Python imports.
@@ -137,7 +138,10 @@ are not fully represented by static Python imports.
 ### Integrations and business processing
 
 - Daraja/M-Pesa: `shared/daraja/`, `mpesa_*`, `daraja_tenant_routing.py`,
-  `transaction_routes.py`, `app.py`, and the connector package.
+  `transaction_routes.py`, `app.py`, and the connector package. Operation
+  orchestration now lives in `modules/transactions/application/`; provider
+  configuration and integration lifecycle remain in legacy modules pending
+  their own dependency migration.
 - Transaction ingestion and event processing: `ingestion.py`, `event_store.py`,
   `event_bus.py`, `producer.py`, `batch_ingestion.py`, and outbox modules.
 - Reconciliation: `reconciliation_*`, `expected_ledger.py`, discrepancy and
@@ -194,7 +198,7 @@ unchanged by the ASGI extraction.
 | FastAPI mounting, system metadata, health, and security headers formerly in `fastapi_app.py` | `src/pesaguard/bootstrap.py` |
 | Application dependency wiring and imports of existing WSGI/domain modules | `src/pesaguard/main.py` |
 | Platform administration API routes and permissions | `src/pesaguard/modules/platform_admin/api.py`; `pesaguard_backend_pipeline/admin_api.py` remains a compatibility alias |
-| M-Pesa operation callback route implementation | `src/pesaguard/modules/transactions/mpesa_webhooks.py`; existing Flask apps still register one blueprint each through the compatibility import |
+| M-Pesa operation orchestration and callback route | `src/pesaguard/modules/transactions/application/mpesa_operations.py` and `src/pesaguard/modules/transactions/mpesa_webhooks.py`; existing Flask apps still register one blueprint each through compatibility imports |
 | `canonical_app.py`, Docker Uvicorn target, Compose service names, and worker commands | Retained unchanged as deployment compatibility interfaces |
 | `api/dashboard_app.py`, `app.py`, `app_2.py`, and `app_4_advanced_features.py` | Retained; extraction is deferred until callers and production contracts can be migrated and verified |
 | `app_1.py` and `app_3_features.py` | Not removed; no active production reference was found in the inspected configuration, but absence of repository references does not prove external non-use |
@@ -235,10 +239,17 @@ directory scaffolding was added.
   same four baseline failures listed above and 1 warning. The three-test
   increase in passing cases includes the new composition and compatibility
   checks; no new failures were observed.
-- **After platform-admin move:** the focused admin/ASGI selector passed
-  **22 tests**, and the container import smoke passed. The full suite completed
-  with **1497 passed, 11 skipped, 4 failed**, and 1 warning. It reports the same
-  four baseline failures and no new failures.
+- **After platform-admin move and before the transaction-service move:** the
+  focused admin/ASGI selector passed **22 tests**, and the container import
+  smoke passed. The full suite completed with **1497 passed, 11 skipped,
+  4 failed**, and 1 warning. It reports the same four baseline failures and no
+  new failures.
+- **After transaction-service move:** the focused M-Pesa/configuration/
+  dashboard-route selector passed **93 tests** before style-only lint fixes.
+  The full suite after those fixes completed with **1498 passed, 11 skipped,
+  4 failed**, 1 warning, and 2 subtests passed. The same four baseline failures
+  remain, with no new failures. Ruff and `git diff --check` passed for the
+  moved implementation.
 - **Production:** no staging deployment, provider callback, Google OAuth flow,
   production database, or live worker was exercised here. Local image and
   container checks do not establish deployment compatibility on a production
