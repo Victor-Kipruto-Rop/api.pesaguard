@@ -8,15 +8,19 @@ at the configured time. Report runs execute a bounded persisted-data summary.
 from __future__ import annotations
 
 import html
+import hashlib
+import json
 import os
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 import uuid
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from typing import Any
 
 from flask import Blueprint, Response, current_app, jsonify, request, stream_with_context
-from sqlalchemy import func
+from sqlalchemy import func, or_
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from werkzeug.utils import secure_filename
 
 from auth_rbac import get_current_user, require_auth
@@ -25,10 +29,17 @@ from communications.application.email_service import EmailService
 from communications.core.enums import CommunicationChannel, CommunicationPriority
 from communications.core.interfaces import NotificationRequest
 from communications.providers.factory import build_default_provider_for_channel
-from models import DeletionRequest, Discrepancy, Transaction
+from models import (
+    DeletionRequest,
+    Discrepancy,
+    ExpectedLedgerEntry,
+    IdempotencyRecord,
+    ImportJob,
+    Transaction,
+)
 from deletion_workflow import DeletionWorkflow, DeletionWorkflowError
 from r2_storage import R2ConfigurationError, R2ObjectStore, R2StorageError
-from workflow_models import TenantWorkflowRecord
+from workflow_models import ManualMatchAssociation, TenantWorkflowRecord
 
 DOMAIN_PATHS = {
     "reconciliation-runs": "reconciliation_run",
@@ -42,6 +53,9 @@ DOMAIN_PATHS = {
     "fraud-investigations": "fraud_investigation",
     "privacy-requests": "privacy_request",
     "support-cases": "support_case",
+    "manual-match-proposals": "manual_match_proposal",
+    "column-mappings": "column_mapping",
+    "validation-rules": "validation_rule",
 }
 VALID_STATUSES = {
     "reconciliation_run": {"draft", "requested", "queued", "running", "completed", "failed", "cancelled"},
@@ -55,6 +69,9 @@ VALID_STATUSES = {
     "fraud_investigation": {"open", "triage", "in_progress", "needs_information", "resolved", "closed"},
     "privacy_request": {"requested", "pending_review", "approved", "rejected", "completed", "failed"},
     "support_case": {"draft", "open", "triage", "in_progress", "needs_information", "resolved", "closed"},
+    "manual_match_proposal": {"pending_review", "approved", "rejected"},
+    "column_mapping": {"draft"},
+    "validation_rule": {"draft"},
 }
 # Client-supplied status is restricted to safe initial states. Terminal/review states
 # must be reached through the versioned transition path and its role checks.
@@ -70,6 +87,9 @@ INITIAL_STATUSES = {
     "fraud_investigation": {"open"},
     "privacy_request": {"requested"},
     "support_case": {"draft"},
+    "manual_match_proposal": {"pending_review"},
+    "column_mapping": {"draft"},
+    "validation_rule": {"draft"},
 }
 TITLE_LIMIT = 200
 DESCRIPTION_LIMIT = 4000
@@ -90,6 +110,20 @@ SUPPORT_ATTACHMENT_TYPES = {
     "jpeg": ("image/jpeg", b"\xff\xd8\xff"),
     "png": ("image/png", b"\x89PNG\r\n\x1a\n"),
 }
+VALIDATION_RULE_CONDITIONS = {
+    "provider_transaction_id": {"required"},
+    "amount": {"required", "positive_decimal"},
+    "currency": {"required", "iso_currency_code"},
+    "transaction_time": {"required", "iso8601_timestamp"},
+}
+VALIDATION_RULE_SEVERITIES = {"blocking", "review", "warning"}
+
+
+def _normalize_utc(value: datetime) -> datetime:
+    if value.tzinfo is None or value.utcoffset() is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
 
 ALLOWED_TRANSITIONS = {
     "reconciliation_run": {
@@ -139,6 +173,13 @@ ALLOWED_TRANSITIONS = {
         "in_progress": {"needs_information", "resolved", "closed"},
         "needs_information": {"in_progress", "closed"}, "resolved": {"closed"}, "closed": set(),
     },
+    "manual_match_proposal": {
+        "pending_review": {"approved", "rejected"},
+        "approved": set(),
+        "rejected": set(),
+    },
+    "column_mapping": {"draft": set()},
+    "validation_rule": {"draft": set()},
 }
 
 
@@ -166,7 +207,7 @@ def create_workflow_blueprint(session_factory):
             return None, None
         return tenant_id, user_id
 
-    def _record_workflow_audit(session, *, tenant_id: str, user_id: str, action: str, domain: str, record_id: str, operation: str, version: int) -> None:
+    def _record_workflow_audit(session, *, tenant_id: str, user_id: str, action: str, domain: str, record_id: str, operation: str, version: int, details: dict[str, Any] | None = None) -> None:
         """Persist an append-only audit event in the same transaction as a workflow mutation."""
         request_id = (request.headers.get("X-Request-ID") or "").strip()[:128] or None
         correlation_id = (request.headers.get("X-Correlation-ID") or "").strip()[:128] or None
@@ -183,7 +224,12 @@ def create_workflow_blueprint(session_factory):
             request_id=request_id,
             correlation_id=correlation_id,
             idempotency_key=f"workflow:{record_id}:{operation}:{version}",
-            details={"domain": domain, "operation": operation, "status_version": version},
+            details={
+                "domain": domain,
+                "operation": operation,
+                "status_version": version,
+                **(details or {}),
+            },
         )
         persist_audit_event(session, audit, event_type=f"workflow.{operation}")
 
@@ -357,6 +403,85 @@ def create_workflow_blueprint(session_factory):
                 "category", "request_type", "request_reference", "attachments", "submitted_at",
             }:
                 return None, "support request payload contains unsupported fields"
+        elif domain == "manual_match_proposal":
+            if creating and set(payload) != {
+                "transaction_id", "expected_ledger_entry_id", "reason",
+            }:
+                return None, "transaction_id, expected_ledger_entry_id and reason are required"
+            if set(payload) - {
+                "transaction_id", "expected_ledger_entry_id", "reason",
+                "transaction_reference", "transaction_amount", "transaction_currency",
+                "transaction_created_at", "expected_reference", "expected_amount",
+                "expected_currency", "expected_at",
+                "review_decision", "review_decision_at", "reviewed_by",
+                "transition_reason", "manual_association",
+            }:
+                return None, "manual match proposal contains unsupported fields"
+            for field_name in ("transaction_id", "expected_ledger_entry_id"):
+                value = payload.get(field_name)
+                if not isinstance(value, str) or not value.strip() or len(value) > 200:
+                    return None, f"{field_name} must be a non-empty string of at most 200 characters"
+            reason = payload.get("reason")
+            if not isinstance(reason, str) or len(reason.strip()) < 10 or len(reason.strip()) > 1000:
+                return None, "reason must be between 10 and 1000 characters"
+        elif domain == "column_mapping":
+            if set(payload) != {
+                "source", "fields", "timestamp_format", "decimal_separator", "thousands_separator",
+            }:
+                return None, "source, fields and supported parsing formats are required"
+            source = payload.get("source")
+            if (
+                not isinstance(source, str)
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._ -]{0,63}", source.strip())
+            ):
+                return None, "source must be a short label containing letters, numbers, spaces, dots, underscores or hyphens"
+            fields = payload.get("fields")
+            required_fields = {"provider_transaction_id", "amount", "currency", "transaction_time"}
+            optional_fields = {"account_id", "phone_number", "status"}
+            if not isinstance(fields, dict) or not required_fields.issubset(fields) or set(fields) - required_fields - optional_fields:
+                return None, "fields must map all required canonical fields and only supported optional fields"
+            source_columns = []
+            for field_name, column_name in fields.items():
+                if (
+                    not isinstance(column_name, str)
+                    or not column_name.strip()
+                    or len(column_name.strip()) > 128
+                    or any(ord(character) < 32 for character in column_name)
+                ):
+                    return None, f"{field_name} must map to a non-empty source column name of at most 128 characters"
+                source_columns.append(column_name.strip().casefold())
+            if len(source_columns) != len(set(source_columns)):
+                return None, "each canonical field must map to a different source column"
+            if payload.get("timestamp_format") not in {"iso8601", "dd/MM/yyyy", "MM/dd/yyyy", "yyyy-MM-dd"}:
+                return None, "timestamp_format must be a supported format"
+            decimal_separator = payload.get("decimal_separator")
+            thousands_separator = payload.get("thousands_separator")
+            if decimal_separator not in {".", ","}:
+                return None, "decimal_separator must be a period or comma"
+            if thousands_separator not in {"", ",", ".", " "}:
+                return None, "thousands_separator must be empty, a comma, period or space"
+            if thousands_separator == decimal_separator:
+                return None, "thousands_separator must differ from decimal_separator"
+        elif domain == "validation_rule":
+            if set(payload) != {"source", "field", "condition", "severity"}:
+                return None, "source, field, condition and severity are required"
+            source = payload.get("source")
+            if (
+                not isinstance(source, str)
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._ -]{0,63}", source.strip())
+            ):
+                return None, "source must be a short label containing letters, numbers, spaces, dots, underscores or hyphens"
+            field_name = payload.get("field")
+            if not isinstance(field_name, str):
+                return None, "field must be a supported canonical transaction field"
+            if field_name not in VALIDATION_RULE_CONDITIONS:
+                return None, "field must be a supported canonical transaction field"
+            condition = payload.get("condition")
+            if not isinstance(condition, str) or condition not in VALIDATION_RULE_CONDITIONS[field_name]:
+                return None, "condition is not supported for the selected field"
+            severity = payload.get("severity")
+            if not isinstance(severity, str) or severity not in VALIDATION_RULE_SEVERITIES:
+                return None, "severity must be blocking, review or warning"
         return {"title": title.strip() if isinstance(title, str) else None,
                 "description": description,
                 "payload": payload,
@@ -366,6 +491,13 @@ def create_workflow_blueprint(session_factory):
         tenant_id, _ = _tenant_user()
         if not tenant_id:
             return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+        if domain in {"manual_match_proposal", "column_mapping", "validation_rule"}:
+            principal = get_current_user()
+            if str(getattr(principal, "organization_id", "") or "").strip():
+                return jsonify({
+                    "error": "organization_scope_unsupported",
+                    "message": "This workflow is tenant-scoped and cannot be safely narrowed to this organization.",
+                }), 409
         try:
             page = max(1, min(1000000, int(request.args.get("page", "1"))))
             per_page = max(1, min(100, int(request.args.get("per_page", "25"))))
@@ -396,6 +528,11 @@ def create_workflow_blueprint(session_factory):
         tenant_id, user_id = _tenant_user()
         if not tenant_id:
             return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+        if domain in {"column_mapping", "validation_rule"} and str(getattr(get_current_user(), "organization_id", "") or "").strip():
+            return jsonify({
+                "error": "organization_scope_unsupported",
+                "message": "This workflow is tenant-scoped and cannot be safely narrowed to this organization.",
+            }), 409
         body, error = _json_object()
         if error:
             return error
@@ -439,6 +576,9 @@ def create_workflow_blueprint(session_factory):
             "fraud_investigation": "open",
             "privacy_request": "requested",
             "support_case": "draft",
+            "manual_match_proposal": "pending_review",
+            "column_mapping": "draft",
+            "validation_rule": "draft",
         }[domain]
         if domain == "scheduled_reconciliation" and status == "scheduled" and valid["payload"].get("enabled", True) is not True:
             return jsonify({"error": "schedule_disabled", "message": "A disabled schedule cannot be created in scheduled status."}), 400
@@ -473,7 +613,106 @@ def create_workflow_blueprint(session_factory):
             finally:
                 session.close()
         session = session_factory()
+        manual_idempotency_key = None
+        manual_request_hash = None
         try:
+            if domain == "manual_match_proposal":
+                manual_idempotency_key = request.headers.get("Idempotency-Key", "").strip()
+                if not manual_idempotency_key or len(manual_idempotency_key) > 200:
+                    return jsonify({
+                        "error": "invalid_idempotency_key",
+                        "message": "A valid Idempotency-Key header of at most 200 characters is required.",
+                    }), 400
+                principal = get_current_user()
+                if str(getattr(principal, "organization_id", "") or "").strip():
+                    return jsonify({
+                        "error": "organization_scope_unsupported",
+                        "message": "Expected-ledger imports are tenant-scoped and cannot be safely narrowed to this organization.",
+                    }), 409
+                transaction = session.query(Transaction).filter(
+                    Transaction.id == valid["payload"]["transaction_id"],
+                    Transaction.tenant_id == tenant_id,
+                ).one_or_none()
+                expected_entry = session.query(ExpectedLedgerEntry).join(
+                    ImportJob,
+                    (ImportJob.id == ExpectedLedgerEntry.import_id)
+                    & (ImportJob.tenant_id == ExpectedLedgerEntry.tenant_id),
+                ).filter(
+                    ExpectedLedgerEntry.id == valid["payload"]["expected_ledger_entry_id"],
+                    ExpectedLedgerEntry.tenant_id == tenant_id,
+                    ImportJob.source == "expected_ledger",
+                    ImportJob.status == "completed",
+                ).one_or_none()
+                if transaction is None or expected_entry is None:
+                    return jsonify({
+                        "error": "candidate_not_found",
+                        "message": "The transaction or completed expected-ledger candidate was not found.",
+                    }), 404
+                transaction_time = _normalize_utc(transaction.created_at)
+                expected_time = _normalize_utc(expected_entry.expected_at)
+                if abs((expected_time - transaction_time).total_seconds()) > 24 * 60 * 60:
+                    return jsonify({
+                        "error": "candidate_outside_window",
+                        "message": "The expected-ledger entry is outside the 24-hour manual-match candidate window.",
+                    }), 409
+                valid["payload"] = {
+                    **valid["payload"],
+                    "transaction_reference": transaction.trans_id,
+                    "transaction_amount": str(transaction.trans_amount),
+                    "transaction_currency": transaction.currency,
+                    "transaction_created_at": transaction_time.isoformat(),
+                    "expected_reference": expected_entry.expected_reference,
+                    "expected_amount": str(expected_entry.expected_amount),
+                    "expected_currency": expected_entry.currency,
+                    "expected_at": expected_time.isoformat(),
+                }
+                request_facts = {
+                    "tenant_id": tenant_id,
+                    "title": valid["title"],
+                    "description": valid["description"],
+                    "payload": valid["payload"],
+                }
+                manual_request_hash = hashlib.sha256(
+                    json.dumps(
+                        request_facts,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+                ).hexdigest()
+                idempotency_provider = "manual-match-review"
+                existing_idempotency = session.query(IdempotencyRecord).filter(
+                    IdempotencyRecord.tenant_id == tenant_id,
+                    IdempotencyRecord.provider == idempotency_provider,
+                    IdempotencyRecord.idempotency_key == manual_idempotency_key,
+                ).one_or_none()
+                if existing_idempotency is not None:
+                    if existing_idempotency.request_hash != manual_request_hash:
+                        return jsonify({
+                            "error": "idempotency_conflict",
+                            "message": "This Idempotency-Key was already used for a different proposal.",
+                        }), 409
+                    if isinstance(existing_idempotency.response, dict):
+                        return jsonify({
+                            **existing_idempotency.response,
+                            "idempotent_replay": True,
+                        }), 200
+                    return jsonify({
+                        "error": "idempotency_conflict",
+                        "message": "The original proposal response is unavailable; use a new Idempotency-Key.",
+                    }), 409
+                existing_association = session.query(ManualMatchAssociation.id).filter(
+                    ManualMatchAssociation.tenant_id == tenant_id,
+                    or_(
+                        ManualMatchAssociation.transaction_id == transaction.id,
+                        ManualMatchAssociation.expected_ledger_entry_id == expected_entry.id,
+                    ),
+                ).first()
+                if existing_association is not None:
+                    return jsonify({
+                        "error": "candidate_already_associated",
+                        "message": "The transaction or expected-ledger entry already has a manual association.",
+                    }), 409
             if domain == "support_case":
                 valid["payload"] = {
                     "category": valid["payload"]["category"],
@@ -487,25 +726,81 @@ def create_workflow_blueprint(session_factory):
             )
             session.add(record)
             session.flush()
+            response_body = {"item": _serialize(record)}
             _record_workflow_audit(
                 session, tenant_id=tenant_id, user_id=user_id,
                 action="configuration.created", domain=domain, record_id=record.id,
                 operation="created", version=record.version,
             )
+            if domain == "manual_match_proposal":
+                session.add(IdempotencyRecord(
+                    id="idem_" + uuid.uuid4().hex,
+                    tenant_id=tenant_id,
+                    provider="manual-match-review",
+                    idempotency_key=manual_idempotency_key,
+                    provider_transaction_id=f"manual-match-proposal:{manual_idempotency_key}",
+                    request_hash=manual_request_hash,
+                    response=response_body,
+                ))
             session.commit()
-            return jsonify({"item": _serialize(record)}), 201
+            return jsonify(response_body), 201
+        except IntegrityError:
+            session.rollback()
+            if domain == "manual_match_proposal":
+                replay_session = session_factory()
+                try:
+                    existing = replay_session.query(IdempotencyRecord).filter(
+                        IdempotencyRecord.tenant_id == tenant_id,
+                        IdempotencyRecord.provider == "manual-match-review",
+                        IdempotencyRecord.idempotency_key == manual_idempotency_key,
+                    ).one_or_none()
+                    if (
+                        existing is not None
+                        and existing.request_hash == manual_request_hash
+                        and isinstance(existing.response, dict)
+                    ):
+                        return jsonify({
+                            **existing.response,
+                            "idempotent_replay": True,
+                        }), 200
+                    if existing is not None:
+                        return jsonify({
+                            "error": "idempotency_conflict",
+                            "message": "This Idempotency-Key was already used for a different proposal.",
+                        }), 409
+                finally:
+                    replay_session.close()
+                return jsonify({
+                    "error": "workflow_persistence_failed",
+                    "message": "The proposal could not be saved.",
+                }), 500
+            return jsonify({"error": "workflow_persistence_failed", "message": "Workflow record could not be saved."}), 500
         except Exception:
             session.rollback()
             return jsonify({"error": "workflow_persistence_failed", "message": "Workflow record could not be saved."}), 500
         finally:
             session.close()
 
-    def _get_domain_record(domain, record_id):
+    def _get_domain_record(domain, record_id, *, for_update=False):
         tenant_id, _ = _tenant_user()
         if not tenant_id:
             return None, (jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403)
+        if domain in {"manual_match_proposal", "column_mapping", "validation_rule"}:
+            principal = get_current_user()
+            if str(getattr(principal, "organization_id", "") or "").strip():
+                return None, (jsonify({
+                    "error": "organization_scope_unsupported",
+                    "message": "This workflow is tenant-scoped and cannot be safely narrowed to this organization.",
+                }), 409)
         session = session_factory()
-        record = session.query(TenantWorkflowRecord).filter_by(id=record_id, tenant_id=tenant_id, domain=domain).first()
+        query = session.query(TenantWorkflowRecord).filter_by(
+            id=record_id,
+            tenant_id=tenant_id,
+            domain=domain,
+        )
+        if for_update:
+            query = query.with_for_update()
+        record = query.first()
         if record is None:
             session.close()
             return None, (jsonify({"error": "not_found", "message": "Workflow record was not found."}), 404)
@@ -518,11 +813,29 @@ def create_workflow_blueprint(session_factory):
         body, error = _json_object()
         if error:
             return error
-        result, error = _get_domain_record(domain, record_id)
+        result, error = _get_domain_record(domain, record_id, for_update=True)
         if error:
             return error
         session, record = result
         try:
+            if domain == "manual_match_proposal" and set(body) - {
+                "status", "version", "transition_reason",
+            }:
+                return jsonify({
+                    "error": "proposal_immutable",
+                    "message": "Manual match proposal evidence is immutable after creation.",
+                }), 400
+            if domain == "manual_match_proposal":
+                if not isinstance(body.get("version"), int) or isinstance(body.get("version"), bool):
+                    return jsonify({
+                        "error": "version_required",
+                        "message": "A current integer record version is required for review.",
+                    }), 400
+                if body.get("status") not in {"approved", "rejected"}:
+                    return jsonify({
+                        "error": "review_decision_required",
+                        "message": "A proposal may only be approved or rejected through the review workflow.",
+                    }), 400
             if domain == "support_case" and "payload" in body:
                 return jsonify({"error": "support_payload_read_only", "message": "Support request details and attachment metadata cannot be replaced."}), 400
             if body.get("version") is not None and body["version"] != record.version:
@@ -570,11 +883,116 @@ def create_workflow_blueprint(session_factory):
                 allowed = ALLOWED_TRANSITIONS[domain].get(record.status, set())
                 if valid["status"] not in allowed:
                     return jsonify({"error": "invalid_status_transition", "message": f"Cannot transition {domain} from {record.status} to {valid['status']}."}), 409
-                if domain in {"settlement_review", "refund_reversal_request", "privacy_request"}:
+                if domain in {"settlement_review", "refund_reversal_request", "privacy_request", "manual_match_proposal"}:
                     current_user = get_current_user()
                     roles = {str(role).lower() for role in (getattr(current_user, "roles", []) or [])}
                     if not roles.intersection({"admin", "owner", "finance_manager", "compliance_officer", "security_admin"}):
                         return jsonify({"error": "review_permission_required", "message": "A privileged reviewer is required to change this request status."}), 403
+                if domain == "manual_match_proposal":
+                    transition_reason = body.get("transition_reason")
+                    if not isinstance(transition_reason, str) or not 10 <= len(transition_reason.strip()) <= 1000:
+                        return jsonify({
+                            "error": "transition_reason_required",
+                            "message": "A transition reason between 10 and 1000 characters is required.",
+                        }), 400
+                    if user_id == record.created_by:
+                        return jsonify({
+                            "error": "separation_of_duties_required",
+                            "message": "The proposal creator cannot review their own manual match proposal.",
+                        }), 403
+                    if valid["status"] == "approved":
+                        payload = dict(record.payload or {})
+                        transaction = session.query(Transaction).filter(
+                            Transaction.id == payload.get("transaction_id"),
+                            Transaction.tenant_id == tenant_id,
+                        ).with_for_update().one_or_none()
+                        expected_entry = session.query(ExpectedLedgerEntry).join(
+                            ImportJob,
+                            (ImportJob.id == ExpectedLedgerEntry.import_id)
+                            & (ImportJob.tenant_id == ExpectedLedgerEntry.tenant_id),
+                        ).filter(
+                            ExpectedLedgerEntry.id == payload.get("expected_ledger_entry_id"),
+                            ExpectedLedgerEntry.tenant_id == tenant_id,
+                            ImportJob.source == "expected_ledger",
+                            ImportJob.status == "completed",
+                        ).with_for_update().one_or_none()
+                        if transaction is None or expected_entry is None:
+                            return jsonify({
+                                "error": "proposal_evidence_unavailable",
+                                "message": "The transaction or completed ledger evidence is no longer available.",
+                            }), 409
+                        try:
+                            amounts_match = Decimal(str(transaction.trans_amount)) == Decimal(str(expected_entry.expected_amount))
+                        except (InvalidOperation, TypeError, ValueError):
+                            amounts_match = False
+                        transaction_time = _normalize_utc(transaction.created_at)
+                        expected_time = _normalize_utc(expected_entry.expected_at)
+                        if (
+                            not amounts_match
+                            or transaction.currency != expected_entry.currency
+                            or payload.get("transaction_amount") != str(transaction.trans_amount)
+                            or payload.get("expected_amount") != str(expected_entry.expected_amount)
+                            or payload.get("transaction_currency") != transaction.currency
+                            or payload.get("expected_currency") != expected_entry.currency
+                            or payload.get("transaction_reference") != transaction.trans_id
+                            or payload.get("expected_reference") != expected_entry.expected_reference
+                            or payload.get("transaction_created_at") != transaction_time.isoformat()
+                            or payload.get("expected_at") != expected_time.isoformat()
+                        ):
+                            return jsonify({
+                                "error": "proposal_evidence_mismatch",
+                                "message": "Approval requires exact amount and currency matches plus unchanged evidence.",
+                            }), 409
+                        existing_association = session.query(ManualMatchAssociation.id).filter(
+                            ManualMatchAssociation.tenant_id == tenant_id,
+                            or_(
+                                ManualMatchAssociation.transaction_id == transaction.id,
+                                ManualMatchAssociation.expected_ledger_entry_id == expected_entry.id,
+                            ),
+                        ).with_for_update().first()
+                        if existing_association is not None:
+                            return jsonify({
+                                "error": "manual_match_association_conflict",
+                                "message": "The transaction or expected-ledger entry is already associated with another manual match.",
+                            }), 409
+                        association = ManualMatchAssociation(
+                            tenant_id=tenant_id,
+                            proposal_id=record.id,
+                            transaction_id=transaction.id,
+                            expected_ledger_entry_id=expected_entry.id,
+                            transaction_reference=transaction.trans_id,
+                            expected_reference=expected_entry.expected_reference,
+                            amount=str(transaction.trans_amount),
+                            currency=transaction.currency,
+                            created_by=record.created_by,
+                            reviewed_by=user_id,
+                            review_reason=transition_reason.strip(),
+                        )
+                        session.add(association)
+                        session.flush()
+                    record.payload = {
+                        **(record.payload or {}),
+                        "transition_reason": transition_reason.strip(),
+                        "review_decision_at": datetime.now(timezone.utc).isoformat(),
+                        "reviewed_by": user_id,
+                        "review_decision": valid["status"],
+                        **(
+                            {
+                                "manual_association": {
+                                    "id": association.id,
+                                    "transaction_id": association.transaction_id,
+                                    "expected_ledger_entry_id": association.expected_ledger_entry_id,
+                                    "transaction_reference": association.transaction_reference,
+                                    "expected_reference": association.expected_reference,
+                                    "amount": association.amount,
+                                    "currency": association.currency,
+                                    "created_at": association.created_at.isoformat(),
+                                },
+                            }
+                            if valid["status"] == "approved"
+                            else {}
+                        ),
+                    }
                 if domain == "privacy_request" and valid["status"] == "completed":
                     return jsonify({"error": "separate_execution_required", "message": "A privacy request cannot be marked completed until an approved export/deletion execution workflow confirms completion."}), 409
                 record.status = valid["status"]
@@ -593,19 +1011,194 @@ def create_workflow_blueprint(session_factory):
                 session, tenant_id=tenant_id, user_id=user_id,
                 action="configuration.updated", domain=domain, record_id=record.id,
                 operation="updated", version=record.version,
+                details=(
+                    {
+                        "review_decision": record.status,
+                        **(
+                            {"manual_association_id": record.payload["manual_association"]["id"]}
+                            if record.status == "approved"
+                            else {}
+                        ),
+                    }
+                    if domain == "manual_match_proposal"
+                    else None
+                ),
             )
             session.commit()
             return jsonify({"item": _serialize(record)})
+        except IntegrityError:
+            session.rollback()
+            if domain == "manual_match_proposal":
+                return jsonify({
+                    "error": "manual_match_association_conflict",
+                    "message": "The transaction or expected-ledger entry was concurrently associated with another proposal.",
+                }), 409
+            return jsonify({"error": "workflow_update_failed", "message": "Workflow record could not be updated."}), 500
         except Exception:
             session.rollback()
             return jsonify({"error": "workflow_update_failed", "message": "Workflow record could not be updated."}), 500
         finally:
             session.close()
 
+    @bp.get("/api/v1/approvals")
+    @require_auth("read:discrepancies")
+    def list_tenant_approval_reviews():
+        tenant_id, _ = _tenant_user()
+        if not tenant_id:
+            return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+        try:
+            page = int(request.args.get("page", "1"))
+            per_page = int(request.args.get("per_page", "25"))
+        except ValueError:
+            return jsonify({"error": "invalid_pagination", "message": "page and per_page must be integers."}), 400
+        if page < 1 or per_page < 1 or per_page > 100:
+            return jsonify({"error": "invalid_pagination", "message": "page must be positive and per_page must be between 1 and 100."}), 400
+
+        supported_statuses = {"open", "requested", "pending_review"}
+        statuses = [
+            item.strip()
+            for item in request.args.get("status", "").split(",")
+            if item.strip()
+        ]
+        if any(status not in supported_statuses for status in statuses):
+            return jsonify({"error": "invalid_status", "message": "Unsupported approval queue status."}), 400
+        search = request.args.get("q", "").strip()[:200]
+
+        session = session_factory()
+        try:
+            query = session.query(TenantWorkflowRecord).filter(
+                TenantWorkflowRecord.tenant_id == tenant_id,
+                TenantWorkflowRecord.domain.in_({"settlement_review", "refund_reversal_request"}),
+                TenantWorkflowRecord.status.in_(statuses or supported_statuses),
+            )
+            if search:
+                query = query.filter(TenantWorkflowRecord.title.ilike(f"%{search}%"))
+            total = query.count()
+            records = (
+                query.order_by(
+                    TenantWorkflowRecord.created_at.desc(),
+                    TenantWorkflowRecord.id.asc(),
+                )
+                .offset((page - 1) * per_page)
+                .limit(per_page)
+                .all()
+            )
+            return jsonify({
+                "items": [{
+                    "id": record.id,
+                    "domain": record.domain,
+                    "status": record.status,
+                    "title": record.title,
+                    "description": record.description,
+                    "version": record.version,
+                    "created_by": record.created_by,
+                    "created_at": record.created_at.isoformat() if record.created_at else None,
+                    "updated_at": record.updated_at.isoformat() if record.updated_at else None,
+                } for record in records],
+                "page": page,
+                "per_page": per_page,
+                "total": total,
+            })
+        finally:
+            session.close()
+
+    @bp.get("/api/v1/analytics/data-quality-trends")
+    @require_auth("read:analytics")
+    def data_quality_trends():
+        tenant_id, _ = _tenant_user()
+        if not tenant_id:
+            return jsonify({
+                "error": "tenant_context_required",
+                "message": "Authenticated tenant context is required.",
+            }), 403
+        try:
+            days = int(request.args.get("days", "30"))
+        except ValueError:
+            return jsonify({
+                "error": "invalid_window",
+                "message": "days must be one of 7, 30, or 90.",
+            }), 400
+        if days not in {7, 30, 90}:
+            return jsonify({
+                "error": "invalid_window",
+                "message": "days must be one of 7, 30, or 90.",
+            }), 400
+
+        today = datetime.now(timezone.utc).date()
+        start_day = today - timedelta(days=days - 1)
+        window_start = datetime.combine(start_day, datetime.min.time(), tzinfo=timezone.utc)
+        window_end = window_start + timedelta(days=days)
+        session = session_factory()
+        try:
+            query_scope = (
+                TenantWorkflowRecord.tenant_id == tenant_id,
+                TenantWorkflowRecord.domain == "data_quality_finding",
+            )
+            status_rows = session.query(
+                TenantWorkflowRecord.status,
+                func.count(TenantWorkflowRecord.id),
+            ).filter(*query_scope).group_by(TenantWorkflowRecord.status).all()
+            status_counts = {
+                status: 0
+                for status in ("open", "triage", "in_progress", "resolved", "closed")
+            }
+            total_findings = 0
+            for status, count in status_rows:
+                total_findings += int(count or 0)
+                if status in status_counts:
+                    status_counts[status] = int(count or 0)
+
+            created_day = func.date(TenantWorkflowRecord.created_at)
+            if session.get_bind().dialect.name == "postgresql":
+                created_day = func.date(func.timezone("UTC", TenantWorkflowRecord.created_at))
+            daily_rows = session.query(
+                created_day,
+                func.count(TenantWorkflowRecord.id),
+            ).filter(
+                *query_scope,
+                TenantWorkflowRecord.created_at >= window_start,
+                TenantWorkflowRecord.created_at < window_end,
+            ).group_by(created_day).all()
+            daily_counts = {str(day): int(count or 0) for day, count in daily_rows}
+            series = [
+                {
+                    "date": (start_day + timedelta(days=offset)).isoformat(),
+                    "new_findings": daily_counts.get(
+                        (start_day + timedelta(days=offset)).isoformat(),
+                        0,
+                    ),
+                }
+                for offset in range(days)
+            ]
+            return jsonify({
+                "window_days": days,
+                "window_start": window_start.isoformat(),
+                "window_end": window_end.isoformat(),
+                "total_findings": total_findings,
+                "status_counts": status_counts,
+                "series": series,
+            })
+        except SQLAlchemyError:
+            current_app.logger.exception("Data-quality trend query failed")
+            return jsonify({
+                "error": "data_quality_trends_unavailable",
+                "message": "Data-quality trends are temporarily unavailable.",
+            }), 503
+        finally:
+            session.close()
+
     for slug, domain in DOMAIN_PATHS.items():
         endpoint = slug.replace("-", "_")
-        read_permission = "read:analytics" if domain in {"report_definition", "report_run"} else ("read:settings" if domain in {"privacy_request", "support_case"} else "read:discrepancies")
-        write_permission = "write:settings" if domain in {"privacy_request", "support_case", "report_definition", "report_run"} else "write:discrepancies"
+        read_permission = (
+            "read:discrepancies" if domain == "manual_match_proposal"
+            else "read:settings" if domain in {"column_mapping", "validation_rule"}
+            else "read:analytics" if domain in {"report_definition", "report_run"}
+            else "read:settings" if domain in {"privacy_request", "support_case"}
+            else "read:discrepancies"
+        )
+        write_permission = "write:discrepancies"
+        if domain in {"privacy_request", "support_case", "report_definition", "report_run", "column_mapping", "validation_rule"}:
+            write_permission = "write:settings"
         bp.add_url_rule(f"/api/v1/{slug}", endpoint=f"list_{endpoint}", view_func=require_auth(read_permission)(_make_list(domain, _list_domain)), methods=["GET"])
         bp.add_url_rule(f"/api/v1/{slug}", endpoint=f"create_{endpoint}", view_func=require_auth(write_permission)(_make_create(domain, _create_domain)), methods=["POST"])
         bp.add_url_rule(f"/api/v1/{slug}/<record_id>", endpoint=f"get_{endpoint}", view_func=require_auth(read_permission)(_make_get(domain, _get_domain_record, _serialize)), methods=["GET"])
