@@ -163,7 +163,7 @@ def _read_route_audit():
 def test_route_inventory_has_explicit_permissions_or_exemptions():
     counts = validate_route_audit_records(_read_route_audit())
 
-    assert counts == {"routes": 215, "mapped": 167, "exempt": 48}
+    assert counts == {"routes": 221, "mapped": 173, "exempt": 48}
     assert not (set(ENDPOINT_PERMISSIONS) & set(ENDPOINT_EXEMPTIONS))
     assert all(
         required_permission_for(*endpoint.split(" ", 1)) is None

@@ -215,3 +215,7 @@ GET /api/v1/reconciliation/results -> read:transactions
 GET /api/v1/fraud/assessments -> read:transactions
 GET /api/v1/approvals -> read:discrepancies
 GET /api/v1/manual-matching/candidates -> read:transactions
+GET /api/v1/manual-match-proposals -> read:discrepancies
+GET /api/v1/manual-match-proposals/<record_id> -> read:discrepancies
+PATCH /api/v1/manual-match-proposals/<record_id> -> write:discrepancies
+POST /api/v1/manual-match-proposals -> write:discrepancies
