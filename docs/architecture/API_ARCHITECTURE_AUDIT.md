@@ -148,6 +148,21 @@ are not fully represented by static Python imports.
   Python files, including tests and operations scripts. This count is not the
   number of live pools; classify process ownership and test-only factories
   before consolidating.
+- In the active dashboard import path, `api/dashboard_app.py` creates the
+  primary engine at module import, optionally creates a read replica, builds a
+  compatibility `SessionLocal` that makes a new `sessionmaker` per call, and
+  configures auth revocation separately. It also constructs an `EventStore`
+  from the database URL, which owns its own engine/session factory. The
+  standalone webhook `app.py` separately constructs an `EventStore`; worker
+  entrypoints such as `workflow_worker.py`, `reconciliation_job.py`, and
+  `background_tasks.py` create process-specific engines and factories. These
+  are concrete consolidation targets, but shared settings and per-process
+  lifecycle semantics must be preserved rather than replacing them with one
+  global engine.
+- `models.py`, `auth_rbac.py`, and `action_audit.py` each define independent
+  metadata bases; communications may use its own base depending on import
+  mode. Alembic aggregates these metadata sources explicitly. Model ownership
+  and module identity must be resolved before attempting to unify metadata.
 - The Alembic environment and revision files live under
   `pesaguard_backend_pipeline/alembic/`; the migration tree reported one head
   (`20261235_access_request_duplicate_review`) at audit time. That revision
