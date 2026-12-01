@@ -9,6 +9,7 @@ if str(_SRC_ROOT) not in sys.path:
 
 from pesaguard.modules.transactions.application import batch_ingestion as _batch_ingestion
 from pesaguard.modules.transactions.application.batch_ingestion import (
+    BatchImportDraftConflictError,
     BatchImportIdempotencyConflictError,
 )
 
