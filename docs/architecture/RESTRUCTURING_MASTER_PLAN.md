@@ -176,6 +176,10 @@ class identity. The subsequent full regression run completed with
 **1499 passed, 11 skipped, 4 failed**, 1 warning, and 2 subtests passed. The
 same four baseline failures remained and no new failure was observed.
 
+The STK Push implementation moved under
+`src/pesaguard/integrations/mpesa/stk.py` with a legacy adapter. Focused
+post-move configuration, operations, and STK tests passed **37 tests**.
+
 ## B. Target architecture
 
 Adopt a package-first modular monolith, not a microservice split. Add directories

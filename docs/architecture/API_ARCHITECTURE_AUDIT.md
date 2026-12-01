@@ -292,6 +292,9 @@ directory scaffolding was added.
   and STK selector passed **36 tests**. The full suite completed with
   **1499 passed, 11 skipped, 4 failed**, 1 warning, and 2 subtests passed.
   The same four baseline failures remained and no new failure was observed.
+- **After M-Pesa STK move:** the focused configuration, operation, and STK
+  selector passed **37 tests** after Ruff style fixes. The legacy STK class
+  resolves to the same implementation in the integration package.
 - **Production:** no staging deployment, provider callback, Google OAuth flow,
   production database, or live worker was exercised here. Local image and
   container checks do not establish deployment compatibility on a production
