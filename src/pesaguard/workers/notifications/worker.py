@@ -14,16 +14,16 @@ from typing import Any, Callable
 from sqlalchemy.orm import Session
 
 import time
-from pesaguard_backend_pipeline.communications.core.enums import CommunicationChannel, CommunicationPriority
-from pesaguard_backend_pipeline.communications.core.error_categories import ProviderErrorCategory, category_for_exception, is_retryable
-from pesaguard_backend_pipeline.communications.core.interfaces import NotificationRequest
-from pesaguard_backend_pipeline.communications.core.state_machine import transition
-from pesaguard_backend_pipeline.communications.core.exceptions import CommunicationError, PermanentCommunicationError
-from pesaguard_backend_pipeline.communications.cost import build_cost
-from pesaguard_backend_pipeline.communications.incidents import report_incident, sla_breach
-from pesaguard_backend_pipeline.communications.models import CommunicationAttempt, CommunicationNotification
-from pesaguard_backend_pipeline.communications.outbox import claim_entries, complete_entry, fail_entry
-from pesaguard_backend_pipeline.communications.providers.factory import build_default_provider_for_channel
+from communications.core.enums import CommunicationChannel, CommunicationPriority
+from communications.core.error_categories import ProviderErrorCategory, category_for_exception, is_retryable
+from communications.core.interfaces import NotificationRequest
+from communications.core.state_machine import transition
+from communications.core.exceptions import CommunicationError, PermanentCommunicationError
+from communications.cost import build_cost
+from communications.incidents import report_incident, sla_breach
+from communications.models import CommunicationAttempt, CommunicationNotification
+from communications.outbox import claim_entries, complete_entry, fail_entry
+from communications.providers.factory import build_default_provider_for_channel
 
 
 def _enqueue_policy_sms_event(session: Session, event: dict[str, Any], provider_factory: Callable[[], Any]) -> bool:
@@ -32,8 +32,8 @@ def _enqueue_policy_sms_event(session: Session, event: dict[str, Any], provider_
     This is the final guard against accidentally turning high-volume ingestion
     or successful transaction events into one message per ledger row.
     """
-    from pesaguard_backend_pipeline.communications.application.notification_service import NotificationService
-    from pesaguard_backend_pipeline.communications.policy import NotificationPolicyEngine
+    from communications.application.notification_service import NotificationService
+    from communications.policy import NotificationPolicyEngine
 
     tenant_id = str(event.get("tenant_id") or "").strip()
     event_name = str(event.get("event") or "").strip()
@@ -84,7 +84,7 @@ def _enqueue_policy_sms_event(session: Session, event: dict[str, Any], provider_
 
 def _enqueue_policy_email_event(session: Session, event: dict[str, Any]) -> bool:
     """Queue targeted policy-approved email using the shared durable outbox."""
-    from pesaguard_backend_pipeline.communications.application.notification_service import NotificationService
+    from communications.application.notification_service import NotificationService
 
     tenant_id = str(event.get("tenant_id") or "").strip()
     event_name = str(event.get("event") or "").strip()
@@ -93,7 +93,7 @@ def _enqueue_policy_email_event(session: Session, event: dict[str, Any]) -> bool
     recipient = str(event.get("recipient_email") or context.get("recipient_email") or (generic_recipient if "@" in generic_recipient else "")).strip().lower()
     if not tenant_id or not event_name or not recipient:
         return False
-    from pesaguard_backend_pipeline.communications.policy import NotificationPolicyEngine
+    from communications.policy import NotificationPolicyEngine
     decision = NotificationPolicyEngine().decide(event_name, tenant_id=tenant_id, context=context)
     if CommunicationChannel.EMAIL not in decision.channels:
         return False
@@ -127,7 +127,7 @@ def _enqueue_policy_email_event(session: Session, event: dict[str, Any]) -> bool
         trace_id=event.get("trace_id"),
     ))
     return True
-from pesaguard_backend_pipeline.communications.providers.factory import build_sms_provider, build_resend_email_provider
+from communications.providers.factory import build_sms_provider, build_resend_email_provider
 
 logger = logging.getLogger(__name__)
 
@@ -171,14 +171,14 @@ def process_outbox_once(
                     code="SMS_NOT_SUPPORTED",
                 )
             if channel is CommunicationChannel.PUSH:
-                from pesaguard_backend_pipeline.communications.providers.factory import build_default_provider_for_channel
+                from communications.providers.factory import build_default_provider_for_channel
                 provider = build_default_provider_for_channel(channel)
             elif use_configured_provider_factory and channel is CommunicationChannel.EMAIL:
                 if notification.template_id == "onboarding.application_submission_confirmation":
-                    from pesaguard_backend_pipeline.communications.providers.email import CentralizedTransactionalEmailProvider
+                    from communications.providers.email import CentralizedTransactionalEmailProvider
                     provider = CentralizedTransactionalEmailProvider()
                 else:
-                    from pesaguard_backend_pipeline.communications.providers.factory import build_default_provider_for_channel
+                    from communications.providers.factory import build_default_provider_for_channel
                     provider = build_default_provider_for_channel(channel)
             else:
                 provider = provider_factory()
@@ -326,7 +326,7 @@ def _handle_send_failure(
         and fallback_email
     ):
         try:
-            from pesaguard_backend_pipeline.communications.application.notification_service import NotificationService
+            from communications.application.notification_service import NotificationService
             variables = dict(notification.metadata_json or {})
             subject = str(variables.get("fallback_email_subject") or "PesaGuard transaction alert")[:200]
             message = str(variables.get("fallback_email_message") or notification.message)[:12000]
@@ -393,7 +393,7 @@ def _report_sla_breach_if_needed(session: Session, notification: CommunicationNo
 
 def _publish_transition(notification: CommunicationNotification, provider: str, provider_message_id: str | None) -> None:
     try:
-        from pesaguard_backend_pipeline.communications.events import build_status_event, publish_status_event
+        from communications.events import build_status_event, publish_status_event
 
         publish_status_event(build_status_event(
             notification.status,
@@ -425,7 +425,7 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
         try:
             event = message.value
             if event.get("recipient"):
-                from pesaguard_backend_pipeline.communications.application.notification_service import NotificationService
+                from communications.application.notification_service import NotificationService
                 event_name = str(event.get("event") or "")
                 push_event_types = {
                     "transaction.failed": "transaction_failed",
@@ -444,8 +444,8 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
                 event_id = str(event.get("event_id") or event.get("id") or
                                 f"{message.topic}:{message.partition}:{message.offset}")
                 if event.get("delivery_channel") == "push" and push_event_type:
-                    from pesaguard_backend_pipeline.communications.core.enums import CommunicationChannel
-                    from pesaguard_backend_pipeline.communications.providers.factory import build_default_provider_for_channel
+                    from communications.core.enums import CommunicationChannel
+                    from communications.providers.factory import build_default_provider_for_channel
                     title_body = {
                         "transaction_failed": ("Transaction failed", "A transaction failed and requires review. Open PesaGuard for details."),
                         "reconciliation_exception": ("Reconciliation needs attention", "A reconciliation exception requires review. Open PesaGuard to investigate."),
@@ -485,7 +485,7 @@ def consume_notification_events(session_factory: Callable[[], Session], *, provi
 
 def run_worker(session_factory: Callable[[], Session], *, provider_factory: Callable[[], Any] | None = None) -> None:
     """Run the durable outbox loop; Kafka ingestion is enabled separately by configuration."""
-    from pesaguard_backend_pipeline.communications.governor import RateGovernor, default_provider_rate_per_minute
+    from communications.governor import RateGovernor, default_provider_rate_per_minute
 
     worker_id = f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
     interval = max(1, int(os.getenv("PESAGUARD_OUTBOX_POLL_SECONDS", "5")))
