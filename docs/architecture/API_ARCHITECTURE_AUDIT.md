@@ -166,6 +166,12 @@ not fully represented by Python imports.
   metadata bases; communications may use its own base depending on import
   mode. Alembic aggregates these metadata sources explicitly. Model ownership
   and module identity must be resolved before attempting to unify metadata.
+- A canonical database engine/session factory seam now exists at
+  `src/pesaguard/infrastructure/database/engine.py` and `session.py`.
+  It provides process-owned SQLite/PostgreSQL construction and default
+  `expire_on_commit=False` sessions. Existing API and worker processes retain
+  their established factories until read-replica and lifecycle behavior can be
+  migrated with explicit tests.
 - The Alembic environment and revision files live under
   `pesaguard_backend_pipeline/alembic/`; the migration tree reported one head
   (`20261235_access_request_duplicate_review`) at audit time. That revision
