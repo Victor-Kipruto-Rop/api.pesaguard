@@ -37,7 +37,7 @@ deleting the local files.
 The tracked backend is concentrated in `pesaguard_backend_pipeline/`, which
 contains over 140 root-level Python modules, an `api/` package, a
 `communications/` package, connectors, workers, migrations, and 180 test
-modules/files. The checkout currently exposes 574 tracked and untracked Python
+modules/files. The checkout currently exposes 585 tracked and untracked Python
 files when the local changes are included. There are also 331 Markdown files,
 36 YAML files, 12 JavaScript files, 56 untracked database files, and deployment,
 SQL, shell, and PowerShell assets. Cache directories and virtual environments
@@ -51,8 +51,8 @@ can be completed without treating the large flat package as a single module.
 
 A read-only AST pass parsed the previous 569 Python paths with no syntax/decode
 errors and found 1,287 static internal import edges. The inventory now contains
-574 Python paths after adding the M-Pesa integration package and compatibility
-adapters; a fresh AST parse found no syntax/decode errors, but the static import
+585 Python paths after adding the M-Pesa, core, infrastructure, and identity
+domain packages; a fresh AST parse found no syntax/decode errors, but the static import
 graph must be regenerated for this snapshot. The previous scan found 383
 production-path modules without a detected internal
 importer; that set includes migration revisions, scripts, process entrypoints,
@@ -301,7 +301,7 @@ marked complete.
 | 13. Observability and health | Centralize logging/metrics/tracing/health with existing semantics | Per-process instrumentation and multiprocess metrics | `/livez`, `/readyz`, `/health`, sanitized logs, metrics checks | **Partial: current endpoints composed; shared ownership pending** |
 | 14. Security and tenant isolation | Review auth, permissions, CORS/proxy, callback authenticity, tenant data access | Broad attack surface; code inspection alone is insufficient | Negative cross-tenant and privilege tests; OAuth/callback contracts | **Not started as a complete review** |
 | 15. Cleanup | Remove only proven unused code/dependencies and publish cleanup report | External callers and deployment references not exhaustively known | Reference graph, tests, deployment evidence, `FILE_CLEANUP_REPORT.md` | **Not started** |
-| 16. Regression/integration | Run domain, integration, security, worker, migration, API and Docker checks | Local baseline failures and external infrastructure unavailable | Full suite and controlled integration environment | **Partial: post-provider full suite recorded (1499 passed, 11 skipped, same 4 baseline failures); integration/security/worker and production evidence remain** |
+| 16. Regression/integration | Run domain, integration, security, worker, migration, API and Docker checks | Local baseline failures and external infrastructure unavailable | Full suite and controlled integration environment | **Partial: migration compatibility fixes passed 61 tests plus 2 subtests; broad-suite final rerun and integration/security/worker evidence remain** |
 | 17. Final audit | Re-run inventory and verify every file disposition and compatibility contract | Depends on all migrations and cleanup | No unresolved imports, route/worker/migration checks | **Not started** |
 | 18. Final reporting | Produce truthful final status and release/rollback instructions | No deployment authorization or live VPS access | Final report links to executed evidence only | **Not started** |
 
@@ -374,7 +374,7 @@ for this work. Local checks cannot establish those external contracts.
 
 ## H. Per-file Python inventory (provisional)
 
-The following 574 Python paths are explicitly accounted for. The
+The following 585 Python paths are explicitly accounted for. The
 target column is provisional, not approval to move files. Each stays at its
 current path until its callers, runtime registrations, and tests are traced.
 Static imports are resolved from the checked-out Python AST; this can miss
