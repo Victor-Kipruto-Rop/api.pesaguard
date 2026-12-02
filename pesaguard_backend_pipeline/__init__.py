@@ -20,6 +20,7 @@ for module_name in [
     "models",
     "action_audit",
     "auth_rbac",
+    "data_protection",
     "event_store",
     "export_routes",
     "health",
