@@ -1,6 +1,9 @@
 from __future__ import annotations
 
-from environment import required_env
+from collections.abc import Iterator
+from contextlib import contextmanager
+
+from pesaguard_backend_pipeline.environment import required_env
 
 import json
 import logging
@@ -14,6 +17,7 @@ from typing import Any, Callable
 from sqlalchemy.orm import Session
 
 import time
+from pesaguard.infrastructure.database import create_database_engine, create_session_factory
 from communications.core.enums import CommunicationChannel, CommunicationPriority
 from communications.core.error_categories import ProviderErrorCategory, category_for_exception, is_retryable
 from communications.core.interfaces import NotificationRequest
@@ -239,7 +243,7 @@ def _mark_public_contact_delivery(session: Session, notification: CommunicationN
     if notification.tenant_id != "pesaguard-public-contact" or not enquiry_id:
         return
 
-    from models import PublicContactEnquiry, PublicContactMessage
+    from pesaguard_backend_pipeline.models import PublicContactEnquiry, PublicContactMessage
 
     enquiry = session.query(PublicContactEnquiry).filter_by(id=enquiry_id).one_or_none()
     if enquiry is None:
@@ -273,7 +277,7 @@ def _mark_public_contact_delivery_failure(
     if notification.tenant_id != "pesaguard-public-contact" or not enquiry_id or not message_id:
         return
 
-    from models import PublicContactMessage
+    from pesaguard_backend_pipeline.models import PublicContactMessage
 
     message = session.query(PublicContactMessage).filter_by(
         id=message_id,
@@ -510,17 +514,29 @@ def run_worker(session_factory: Callable[[], Session], *, provider_factory: Call
         time.sleep(interval)
 
 
-def _session_factory() -> Session:
-    from sqlalchemy import create_engine
-    from sqlalchemy.orm import sessionmaker
-
-    engine = create_engine(required_env("DATABASE_URL"), pool_pre_ping=True)
+@contextmanager
+def _database_session_factory(database_url: str) -> Iterator[Callable[[], Session]]:
+    engine = create_database_engine(
+        database_url,
+        pool_size=5,
+        max_overflow=10,
+        connect_timeout=None,
+        sqlite_pool_mode="sqlalchemy_default",
+    )
     try:
         from metrics import instrument_engine_query_timing
         instrument_engine_query_timing(engine)
     except Exception:
         logger.debug("Communications worker engine query timing instrumentation skipped.", exc_info=True)
-    return sessionmaker(bind=engine, expire_on_commit=False)()
+    try:
+        yield create_session_factory(engine)
+    finally:
+        engine.dispose()
+
+
+def main() -> None:
+    with _database_session_factory(required_env("DATABASE_URL")) as session_factory:
+        run_worker(session_factory)
 
 
 def _retry_delay(attempt: int) -> int:
@@ -532,4 +548,4 @@ def _retry_delay(attempt: int) -> int:
 
 
 if __name__ == "__main__":
-    run_worker(lambda: _session_factory())
+    main()

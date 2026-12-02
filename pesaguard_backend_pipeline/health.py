@@ -12,9 +12,10 @@ import time
 from typing import Any, Dict, Optional
 
 import requests
-from sqlalchemy import create_engine, text
+from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.pool import StaticPool
+
+from pesaguard.infrastructure.database import create_database_engine
 
 logger = logging.getLogger("pesaguard.health")
 BUILD_REVISION = os.getenv("PESAGUARD_BUILD_REVISION", "unknown")
@@ -43,14 +44,6 @@ HEALTH_CHECK_TOTAL_TIMEOUT_SECONDS = 8.0
 _health_check_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="health-check")
 
 
-def _database_connect_args(database_url: str, timeout: int) -> Dict[str, Any]:
-    if database_url.startswith("sqlite"):
-        return {"check_same_thread": False}
-    if database_url.startswith("postgresql"):
-        return {"connect_timeout": timeout}
-    return {}
-
-
 _db_engines: Dict[str, Any] = {}
 _db_engine_lock = threading.Lock()
 
@@ -60,16 +53,13 @@ def _get_or_create_engine(database_url: str, timeout: int):
     with _db_engine_lock:
         engine = _db_engines.get(cache_key)
         if engine is None:
-            engine_kwargs = {
-                "pool_pre_ping": True,
-                "connect_args": _database_connect_args(database_url, timeout),
-            }
-            if database_url.startswith("sqlite"):
-                if database_url in {"sqlite://", "sqlite:///:memory:"}:
-                    engine_kwargs["poolclass"] = StaticPool
-            else:
-                engine_kwargs.update({"pool_size": 2, "max_overflow": 0})
-            engine = create_engine(database_url, **engine_kwargs)
+            engine = create_database_engine(
+                database_url,
+                pool_size=None if database_url.startswith("sqlite") else 2,
+                max_overflow=None if database_url.startswith("sqlite") else 0,
+                connect_timeout=timeout if database_url.startswith("postgresql") else None,
+                sqlite_pool_mode="sqlalchemy_default",
+            )
             try:
                 from metrics import instrument_engine_query_timing
                 instrument_engine_query_timing(engine)

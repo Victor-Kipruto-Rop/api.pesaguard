@@ -9,19 +9,30 @@ import json
 import logging
 import mimetypes
 import os
+import re
 import tempfile
 import uuid
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, BinaryIO, Dict, Iterator, Mapping, Optional
 
-from action_audit import ActionAuditRecord, persist_audit_event
+from pesaguard_backend_pipeline.action_audit import ActionAuditRecord, persist_audit_event
+from pesaguard_backend_pipeline.logging_utils import correlation_context
+from pesaguard_backend_pipeline.models import ImportJob
+from pesaguard_backend_pipeline.partitioning import raw_object_partition
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from pesaguard_backend_pipeline.workflow_models import TenantWorkflowRecord
+
 from pesaguard.core.config.environment import runtime_environment
-from pesaguard.modules.transactions.application.ingestion import IngestionError, IngestionService
-from models import ImportJob
-from partitioning import raw_object_partition
-from sqlalchemy.exc import SQLAlchemyError
-from workflow_models import TenantWorkflowRecord
+from pesaguard.modules.transactions.application.ingestion import (
+    IngestionError,
+    IngestionService,
+)
+from pesaguard.modules.transactions.application.validation_rules import (
+    validate_validation_rule_payload,
+    validation_rule_matches,
+)
 
 V1_SUPPORTED_FORMATS = {"csv"}
 SUPPORTED_FORMATS = V1_SUPPORTED_FORMATS | {"json"}
@@ -32,6 +43,205 @@ logger = logging.getLogger("pesaguard.batch_import")
 
 class BatchImportError(ValueError):
     """Raised when an import cannot be safely submitted or parsed."""
+
+
+class BatchImportIdempotencyConflictError(BatchImportError):
+    """Raised when an import key is reused for different content or mapping."""
+
+
+class BatchImportDraftConflictError(BatchImportError):
+    """Raised when a selected draft no longer matches its expected version."""
+
+
+class ColumnMappingRowError(ValueError):
+    """Raised when a source row cannot be converted by its pinned mapping."""
+
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+def _validated_column_mapping(value: Any) -> Dict[str, Any]:
+    if not isinstance(value, dict):
+        raise BatchImportError("column mapping draft is invalid")
+    source = value.get("source")
+    fields = value.get("fields")
+    required = {
+        "provider_transaction_id",
+        "amount",
+        "currency",
+        "transaction_time",
+    }
+    optional = {"account_id", "phone_number", "status"}
+    if (
+        not isinstance(source, str)
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._ -]{0,63}", source.strip())
+        or not isinstance(fields, dict)
+        or not required.issubset(fields)
+        or set(fields) - required - optional
+    ):
+        raise BatchImportError("column mapping draft is invalid")
+    normalized_fields: Dict[str, str] = {}
+    source_columns = set()
+    for field_name, column_name in fields.items():
+        if (
+            not isinstance(column_name, str)
+            or not column_name.strip()
+            or len(column_name.strip()) > 128
+            or any(ord(character) < 32 for character in column_name)
+        ):
+            raise BatchImportError("column mapping draft is invalid")
+        normalized_column = column_name.strip()
+        if normalized_column.casefold() in source_columns:
+            raise BatchImportError("column mapping draft is invalid")
+        source_columns.add(normalized_column.casefold())
+        normalized_fields[field_name] = normalized_column
+    timestamp_format = value.get("timestamp_format")
+    decimal_separator = value.get("decimal_separator")
+    thousands_separator = value.get("thousands_separator")
+    if (
+        not isinstance(timestamp_format, str)
+        or timestamp_format not in {"iso8601", "dd/MM/yyyy", "MM/dd/yyyy", "yyyy-MM-dd"}
+        or not isinstance(decimal_separator, str)
+        or decimal_separator not in {".", ","}
+        or not isinstance(thousands_separator, str)
+        or thousands_separator not in {"", ",", ".", " "}
+        or thousands_separator == decimal_separator
+    ):
+        raise BatchImportError("column mapping draft is invalid")
+    return {
+        "source": source.strip(),
+        "fields": normalized_fields,
+        "timestamp_format": timestamp_format,
+        "decimal_separator": decimal_separator,
+        "thousands_separator": thousands_separator,
+    }
+
+
+def _validated_validation_rule_snapshots(value: Any, source: str) -> list[Dict[str, Any]]:
+    if value is None:
+        return []
+    if not isinstance(value, list) or len(value) > 10:
+        raise BatchImportError("import validation rules are invalid")
+    snapshots = []
+    seen_ids = set()
+    for snapshot in value:
+        if not isinstance(snapshot, dict) or set(snapshot) != {"id", "version", "payload"}:
+            raise BatchImportError("import validation rules are invalid")
+        rule_id = snapshot.get("id")
+        version = snapshot.get("version")
+        if (
+            not isinstance(rule_id, str)
+            or not rule_id.strip()
+            or len(rule_id) > 200
+            or rule_id in seen_ids
+            or not isinstance(version, int)
+            or isinstance(version, bool)
+            or version < 1
+        ):
+            raise BatchImportError("import validation rules are invalid")
+        try:
+            payload = validate_validation_rule_payload(snapshot.get("payload"))
+        except ValueError as exc:
+            raise BatchImportError("import validation rules are invalid") from exc
+        if payload["source"].casefold() != source.casefold():
+            raise BatchImportError("validation rule source does not match the import source")
+        snapshots.append({"id": rule_id, "version": version, "payload": payload})
+        seen_ids.add(rule_id)
+    return snapshots
+
+
+def _mapped_amount(value: Any, mapping: Mapping[str, Any]) -> str:
+    text = str(value or "").strip()
+    decimal_separator = mapping["decimal_separator"]
+    thousands_separator = mapping["thousands_separator"]
+    integer_text, separator, fraction_text = text.partition(decimal_separator)
+    if (separator and decimal_separator in fraction_text) or (fraction_text and not fraction_text.isdigit()):
+        raise ColumnMappingRowError("invalid_amount")
+    sign = integer_text[:1] if integer_text.startswith(("+", "-")) else ""
+    unsigned_integer = integer_text[len(sign):]
+    if thousands_separator and thousands_separator in unsigned_integer:
+        groups = unsigned_integer.split(thousands_separator)
+        if not (
+            1 <= len(groups[0]) <= 3
+            and groups[0].isdigit()
+            and all(len(group) == 3 and group.isdigit() for group in groups[1:])
+        ):
+            raise ColumnMappingRowError("invalid_amount")
+        integer_digits = "".join(groups)
+    else:
+        if not re.fullmatch(r"\d+", unsigned_integer):
+            raise ColumnMappingRowError("invalid_amount")
+        integer_digits = unsigned_integer
+    if separator and not fraction_text:
+        raise ColumnMappingRowError("invalid_amount")
+    normalized = sign + integer_digits
+    if separator:
+        normalized += "." + fraction_text
+    try:
+        amount = Decimal(normalized)
+        if not amount.is_finite():
+            raise InvalidOperation
+    except (InvalidOperation, ValueError):
+        raise ColumnMappingRowError("invalid_amount") from None
+    return format(amount, "f")
+
+
+def _mapped_timestamp(value: Any, mapping: Mapping[str, Any]) -> str:
+    text = str(value or "").strip()
+    try:
+        if mapping["timestamp_format"] == "iso8601":
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        else:
+            date_format = {
+                "dd/MM/yyyy": "%d/%m/%Y",
+                "MM/dd/yyyy": "%m/%d/%Y",
+                "yyyy-MM-dd": "%Y-%m-%d",
+            }[mapping["timestamp_format"]]
+            parsed = datetime.strptime(text, date_format)
+    except (ValueError, OverflowError):
+        raise ColumnMappingRowError("invalid_transaction_time") from None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).isoformat()
+
+
+def _apply_column_mapping(
+    row: Mapping[str, Any],
+    mapping: Mapping[str, Any],
+) -> Dict[str, Any]:
+    fields = mapping["fields"]
+    normalized_row: Dict[str, Any] = {}
+    for key, value in row.items():
+        if key is None:
+            continue
+        normalized_key = str(key).strip()
+        if normalized_key in normalized_row:
+            raise ColumnMappingRowError("duplicate_source_column")
+        normalized_row[normalized_key] = value
+    if any(column not in normalized_row for column in fields.values()):
+        raise ColumnMappingRowError("mapped_source_column_missing")
+    reference = str(normalized_row[fields["provider_transaction_id"]] or "").strip()
+    if not reference or len(reference) > 200:
+        raise ColumnMappingRowError("invalid_provider_transaction_id")
+    currency = str(normalized_row[fields["currency"]] or "").strip()
+    if not re.fullmatch(r"[A-Za-z]{3}", currency):
+        raise ColumnMappingRowError("invalid_currency")
+
+    mapped = {
+        "provider_transaction_id": reference,
+        "amount": _mapped_amount(normalized_row[fields["amount"]], mapping),
+        "currency": currency.upper(),
+        "transaction_time": _mapped_timestamp(
+            normalized_row[fields["transaction_time"]],
+            mapping,
+        ),
+    }
+    for canonical_field in ("account_id", "phone_number", "status"):
+        column = fields.get(canonical_field)
+        if column is not None:
+            mapped[canonical_field] = normalized_row[column]
+    return mapped
 
 
 class ObjectStorage:
@@ -57,7 +267,7 @@ class ObjectStorage:
             self.root = Path(os.getenv("PESAGUARD_IMPORT_OBJECT_STORAGE", "var/imports"))
             self._r2 = None
         elif backend == "r2":
-            from r2_storage import R2ObjectStore
+            from pesaguard_backend_pipeline.r2_storage import R2ObjectStore
 
             self.backend = "r2"
             self.root = None
@@ -234,17 +444,26 @@ def _persist_import_quality_findings(
         now = datetime.now(timezone.utc)
         previous_payload = dict(record.payload or {}) if record is not None else {}
         previous_samples = previous_payload.get("sample_record_numbers", [])
+        count_field = (
+            "affected_record_count"
+            if code in {"VALIDATION_RULE_REVIEW", "VALIDATION_RULE_WARNING"}
+            else "failed_record_count"
+        )
         payload = {
             "source": "batch_import",
             "finding_code": code,
             "import_id": job.id,
             "source_name": job.source,
-            "failed_record_count": max(int(previous_payload.get("failed_record_count", 0)), int(count)),
+            count_field: max(int(previous_payload.get(count_field, 0)), int(count)),
             "sample_record_numbers": sorted(set(
                 [int(value) for value in previous_samples if isinstance(value, int)]
                 + [int(value) for value in sample_records.get(code, []) if isinstance(value, int)]
             ))[:10],
-            "severity": "warning" if code != "IMPORT_FILE_PROCESSING_FAILED" else "high",
+            "severity": {
+                "VALIDATION_RULE_BLOCKED": "blocking",
+                "VALIDATION_RULE_REVIEW": "review",
+                "VALIDATION_RULE_WARNING": "warning",
+            }.get(code, "warning" if code != "IMPORT_FILE_PROCESSING_FAILED" else "high"),
         }
         is_new = record is None
         if is_new:
@@ -254,7 +473,7 @@ def _persist_import_quality_findings(
                 domain="data_quality_finding",
                 status="open",
                 title=("Import quality: " + code.replace("_", " ").lower())[:200],
-                description="Aggregated import validation finding. Inspect the import job's bounded error summary for operator context.",
+                description="Aggregated import validation finding with affected record ordinals only; source row values are not retained.",
                 payload=payload,
                 created_by="batch_import_worker",
                 updated_by="batch_import_worker",
@@ -281,7 +500,7 @@ def _persist_import_quality_findings(
                 "source": "batch_import",
                 "import_id": job.id,
                 "finding_code": code,
-                "failed_record_count": int(count),
+                "affected_record_count": int(count),
             },
         )
         persist_audit_event(session, audit, event_type="workflow.data_quality_finding")
@@ -302,10 +521,24 @@ class BatchImportService:
         source: str,
         filename: str,
         content: bytes | BinaryIO,
+        correlation_id: Optional[str] = None,
+        column_mapping_id: Optional[str] = None,
+        column_mapping_version: Optional[int] = None,
+        validation_rule_ids: Optional[list[str]] = None,
+        validation_rule_versions: Optional[list[int]] = None,
+        idempotency_key: Optional[str] = None,
     ) -> ImportJob:
         tenant = str(tenant_id or "").strip()
         if not tenant:
             raise BatchImportError("tenant context is required")
+        submission_correlation_id = None
+        if correlation_id is not None:
+            if (
+                not isinstance(correlation_id, str)
+                or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", correlation_id.strip())
+            ):
+                raise BatchImportError("submission correlation ID is invalid")
+            submission_correlation_id = correlation_id.strip()
         safe_name = _safe_filename(filename)
         v1_format = _format_for(safe_name)
         if v1_format not in V1_SUPPORTED_FORMATS:
@@ -314,8 +547,137 @@ class BatchImportService:
         provider = str(source or "").strip().lower()
         if provider not in self.ingestion_service.adapters:
             raise BatchImportError(f"unsupported import source: {source}")
+        mapping_id = str(column_mapping_id or "").strip()
+        if column_mapping_version is not None and not mapping_id:
+            raise BatchImportError("column mapping version requires a selected mapping draft")
+        mapping_record = None
+        mapping_snapshot = None
+        mapping_version = None
+        if mapping_id:
+            if len(mapping_id) > 200:
+                raise BatchImportError("column mapping draft was not found")
+            mapping_record = session.query(TenantWorkflowRecord).filter_by(
+                id=mapping_id,
+                tenant_id=tenant,
+                domain="column_mapping",
+                status="draft",
+            ).with_for_update().first()
+            if mapping_record is None:
+                raise BatchImportError("column mapping draft was not found")
+            if column_mapping_version is not None and (
+                not isinstance(column_mapping_version, int)
+                or isinstance(column_mapping_version, bool)
+                or column_mapping_version < 1
+                or mapping_record.version != column_mapping_version
+            ):
+                raise BatchImportDraftConflictError(
+                    "column mapping draft changed; refresh and select it again"
+                )
+            mapping_snapshot = _validated_column_mapping(mapping_record.payload)
+            mapping_version = mapping_record.version
+            if (
+                not isinstance(mapping_version, int)
+                or isinstance(mapping_version, bool)
+                or mapping_version < 1
+            ):
+                raise BatchImportError("column mapping draft version is invalid")
+        raw_rule_ids = validation_rule_ids or []
+        expected_rule_versions = validation_rule_versions
+        if (
+            not isinstance(raw_rule_ids, list)
+            or len(raw_rule_ids) > 10
+            or any(not isinstance(rule_id, str) or not rule_id.strip() or len(rule_id) > 200 for rule_id in raw_rule_ids)
+            or len({rule_id.strip() for rule_id in raw_rule_ids}) != len(raw_rule_ids)
+        ):
+            raise BatchImportError("select at most 10 distinct validation-rule drafts")
+        if expected_rule_versions is not None and (
+            not isinstance(expected_rule_versions, list)
+            or len(expected_rule_versions) != len(raw_rule_ids)
+            or any(
+                not isinstance(version, int)
+                or isinstance(version, bool)
+                or version < 1
+                for version in expected_rule_versions
+            )
+        ):
+            raise BatchImportError("validation-rule versions must match the selected drafts")
+        rule_snapshots = []
+        for index, rule_id in enumerate(raw_rule_ids):
+            rule_record = session.query(TenantWorkflowRecord).filter_by(
+                id=rule_id.strip(),
+                tenant_id=tenant,
+                domain="validation_rule",
+                status="draft",
+            ).with_for_update().first()
+            if rule_record is None:
+                raise BatchImportError("validation rule draft was not found")
+            try:
+                rule_payload = validate_validation_rule_payload(rule_record.payload)
+            except ValueError as exc:
+                raise BatchImportError("validation rule draft is invalid") from exc
+            if rule_payload["source"].casefold() != provider.casefold():
+                raise BatchImportError("validation rule source does not match the import source")
+            if (
+                not isinstance(rule_record.version, int)
+                or isinstance(rule_record.version, bool)
+                or rule_record.version < 1
+            ):
+                raise BatchImportError("validation rule draft version is invalid")
+            if (
+                expected_rule_versions is not None
+                and rule_record.version != expected_rule_versions[index]
+            ):
+                raise BatchImportDraftConflictError(
+                    "validation rule draft changed; refresh and select it again"
+                )
+            rule_snapshots.append({
+                "id": rule_record.id,
+                "version": rule_record.version,
+                "payload": rule_payload,
+            })
+        rule_snapshots.sort(key=lambda snapshot: snapshot["id"])
+        if (mapping_id or rule_snapshots) and idempotency_key is None:
+            raise BatchImportError("mapped or validation-rule imports require an Idempotency-Key header")
+        key_digest = None
+        if idempotency_key is not None:
+            key = str(idempotency_key).strip()
+            if (
+                not key
+                or len(key) > 255
+                or any(ord(char) < 32 or ord(char) == 127 for char in key)
+            ):
+                raise BatchImportError("a valid Idempotency-Key header is required")
+            key_digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
         job_id = f"imp_{uuid.uuid4().hex}"
         object_key = self.storage.put(tenant, job_id, safe_name, content, source=provider)
+        content_digest = None
+        if key_digest is not None:
+            digest = hashlib.sha256()
+            with self.storage.open(object_key) as stored_content:
+                while chunk := stored_content.read(64 * 1024):
+                    digest.update(chunk)
+            content_digest = digest.hexdigest()
+            existing = session.query(ImportJob).filter_by(
+                tenant_id=tenant,
+                source=provider,
+                idempotency_key=key_digest,
+            ).first()
+            if existing is not None:
+                self._delete_unclaimed_object(object_key)
+                if (
+                    existing.content_sha256 != content_digest
+                    or existing.column_mapping_id != (mapping_id or None)
+                    or existing.column_mapping_version != mapping_version
+                    or _validated_validation_rule_snapshots(
+                        existing.validation_rule_snapshots,
+                        provider,
+                    ) != rule_snapshots
+                ):
+                    raise BatchImportIdempotencyConflictError(
+                        "Idempotency-Key was already used for a different import request"
+                    )
+                existing.idempotent_replay = True
+                return existing
         job = ImportJob(
             id=job_id,
             tenant_id=tenant,
@@ -323,22 +685,59 @@ class BatchImportService:
             filename=safe_name,
             file_format=file_format,
             object_key=object_key,
+            idempotency_key=key_digest,
+            content_sha256=content_digest,
+            submission_correlation_id=submission_correlation_id,
+            column_mapping_id=mapping_id or None,
+            column_mapping_version=mapping_version,
+            column_mapping_snapshot=mapping_snapshot,
+            validation_rule_snapshots=rule_snapshots or None,
             status="queued",
         )
+        job.idempotent_replay = False
         session.add(job)
         try:
             session.commit()
+        except IntegrityError:
+            session.rollback()
+            self._delete_unclaimed_object(object_key)
+            if key_digest is None:
+                raise
+            existing = session.query(ImportJob).filter_by(
+                tenant_id=tenant,
+                source=provider,
+                idempotency_key=key_digest,
+            ).first()
+            if existing is None:
+                raise
+            if (
+                existing.content_sha256 != content_digest
+                or existing.column_mapping_id != (mapping_id or None)
+                or existing.column_mapping_version != mapping_version
+                or _validated_validation_rule_snapshots(
+                    existing.validation_rule_snapshots,
+                    provider,
+                ) != rule_snapshots
+            ):
+                raise BatchImportIdempotencyConflictError(
+                    "Idempotency-Key was already used for a different import request"
+                )
+            existing.idempotent_replay = True
+            return existing
         except SQLAlchemyError:
             session.rollback()
-            try:
-                self.storage.delete(object_key)
-            except Exception as cleanup_error:
-                logger.error(
-                    "Failed cleaning up unclaimed import object error_type=%s",
-                    type(cleanup_error).__name__,
-                )
+            self._delete_unclaimed_object(object_key)
             raise
         return job
+
+    def _delete_unclaimed_object(self, object_key: str) -> None:
+        try:
+            self.storage.delete(object_key)
+        except Exception as cleanup_error:
+            logger.error(
+                "Failed cleaning up unclaimed import object error_type=%s",
+                type(cleanup_error).__name__,
+            )
 
     def process(self, session: Any, import_id: str, *, tenant_id: Optional[str] = None) -> ImportJob:
         query = session.query(ImportJob).filter(ImportJob.id == import_id)
@@ -351,12 +750,57 @@ class BatchImportService:
             raise BatchImportError("expected-ledger imports require their dedicated processor")
         if job.status != "queued":
             return job
+
+        with correlation_context(job.submission_correlation_id):
+            return self._process_queued_job(session, job)
+
+    def _process_queued_job(self, session: Any, job: ImportJob) -> ImportJob:
+        stored_history = job.pipeline_stage_history
+        allowed_stages = {
+            "opening_file",
+            "processing_records",
+            "persisting_results",
+            "completed",
+            "failed",
+        }
+        if (
+            not isinstance(stored_history, list)
+            or len(stored_history) > 8
+            or any(
+                not isinstance(entry, dict)
+                or set(entry) != {"stage", "started_at", "completed_at"}
+                or not isinstance(entry.get("stage"), str)
+                or entry.get("stage") not in allowed_stages
+                for entry in stored_history
+            )
+        ):
+            raise BatchImportError("import pipeline stage history is invalid")
+        stage_history = list(stored_history)
+
+        def enter_stage(stage: str, *, terminal: bool = False) -> None:
+            now = datetime.now(timezone.utc)
+            if stage_history and stage_history[-1].get("completed_at") is None:
+                stage_history[-1] = {
+                    **stage_history[-1],
+                    "completed_at": now.isoformat(),
+                }
+            stage_history.append({
+                "stage": stage,
+                "started_at": now.isoformat(),
+                "completed_at": now.isoformat() if terminal else None,
+            })
+            job.current_stage = stage
+            job.pipeline_stage_history = stage_history[-8:]
+
         job.status = "running"
         job.started_at = datetime.now(timezone.utc)
+        enter_stage("opening_file")
         session.commit()
+        logger.info("Import worker started import_id=%s", job.id)
         errors = list(job.error_summary or [])
         failure_counts: Dict[str, int] = {}
         sample_records: Dict[str, list[int]] = {}
+        processing_failed = False
 
         def record_failure(code: str) -> None:
             failure_counts[code] = failure_counts.get(code, 0) + 1
@@ -366,13 +810,59 @@ class BatchImportService:
 
         try:
             with self.storage.open(job.object_key) as content:
+                enter_stage("processing_records")
+                session.commit()
                 records = _records_from_stream(job.filename, content)
+                mapping_snapshot = None
+                if job.column_mapping_id is not None:
+                    if (
+                        job.column_mapping_version is None
+                        or not isinstance(job.column_mapping_version, int)
+                        or isinstance(job.column_mapping_version, bool)
+                        or job.column_mapping_version < 1
+                    ):
+                        raise BatchImportError("import column mapping version is invalid")
+                    mapping_snapshot = _validated_column_mapping(job.column_mapping_snapshot)
+                rule_snapshots = _validated_validation_rule_snapshots(
+                    job.validation_rule_snapshots,
+                    job.source,
+                )
                 for record in records:
                     if job.records_received >= MAX_IMPORT_RECORDS:
                         raise BatchImportError("import exceeds the maximum record limit")
                     job.records_received += 1
                     try:
-                        result = self.ingestion_service.ingest(job.source, record, tenant_id=job.tenant_id)
+                        ingest_record = (
+                            _apply_column_mapping(record, mapping_snapshot)
+                            if mapping_snapshot is not None
+                            else record
+                        )
+                        rule_failure_codes = set()
+                        blocking_failure = False
+                        for snapshot in rule_snapshots:
+                            rule = snapshot["payload"]
+                            raw_value = ingest_record.get(rule["field"])
+                            value = "" if raw_value is None else str(raw_value)
+                            if validation_rule_matches(rule["condition"], value):
+                                continue
+                            severity_code = {
+                                "blocking": "VALIDATION_RULE_BLOCKED",
+                                "review": "VALIDATION_RULE_REVIEW",
+                                "warning": "VALIDATION_RULE_WARNING",
+                            }[rule["severity"]]
+                            rule_failure_codes.add(severity_code)
+                            blocking_failure = blocking_failure or rule["severity"] == "blocking"
+                        for code in sorted(rule_failure_codes):
+                            record_failure(code)
+                        if blocking_failure:
+                            job.records_failed += 1
+                            if len(errors) < 20:
+                                errors.append({
+                                    "record": job.records_received,
+                                    "code": "VALIDATION_RULE_BLOCKED",
+                                })
+                            continue
+                        result = self.ingestion_service.ingest(job.source, ingest_record, tenant_id=job.tenant_id)
                         if result.result.value in {"stored", "duplicate"}:
                             job.records_valid += 1
                         else:
@@ -384,25 +874,36 @@ class BatchImportService:
                         job.records_failed += 1
                         record_failure("IMPORT_RECORD_INVALID")
                         if len(errors) < 20:
-                            errors.append({"record": job.records_received, "error": str(exc)[:500]})
+                            error_code = exc.code if isinstance(exc, ColumnMappingRowError) else str(exc)[:500]
+                            errors.append({"record": job.records_received, "error": error_code})
                     if job.records_received % 100 == 0:
                         session.commit()
-            job.status = "completed" if job.records_failed == 0 else "failed"
         except Exception as exc:
-            job.status = "failed"
+            processing_failed = True
             record_failure("IMPORT_FILE_PROCESSING_FAILED")
             if len(errors) < 20:
                 errors.append({"record": job.records_received, "error": str(exc)[:500]})
         job.error_summary = errors
-        job.completed_at = datetime.now(timezone.utc)
-        _persist_import_quality_findings(session, job, failure_counts, sample_records)
+        enter_stage("persisting_results")
         session.commit()
+        _persist_import_quality_findings(session, job, failure_counts, sample_records)
+        job.status = "failed" if processing_failed or job.records_failed > 0 else "completed"
+        job.completed_at = datetime.now(timezone.utc)
+        enter_stage("failed" if job.status == "failed" else "completed", terminal=True)
+        session.commit()
+        logger.info(
+            "Import worker completed import_id=%s status=%s records_received=%d records_failed=%d",
+            job.id,
+            job.status,
+            job.records_received,
+            job.records_failed,
+        )
         return job
 
 
 def process_batch_import_job(import_id: str, database_url: Optional[str] = None) -> Dict[str, Any]:
     """Worker entry point for RQ/cron scheduled imports."""
-    from event_store import EventStore
+    from pesaguard_backend_pipeline.event_store import EventStore
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
 
@@ -425,7 +926,7 @@ def process_batch_import_job(import_id: str, database_url: Optional[str] = None)
 
 def process_queued_imports(database_url: Optional[str] = None, limit: int = 10) -> Dict[str, Any]:
     """Bounded scheduler entry point for daily and historical import runs."""
-    from event_store import EventStore
+    from pesaguard_backend_pipeline.event_store import EventStore
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
 

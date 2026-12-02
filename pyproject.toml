@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pesaguard"
+version = "1.0.0"
+description = "PesaGuard transaction reconciliation and financial control platform"
+requires-python = ">=3.12"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E9", "F821"]
+
+[tool.pytest.ini_options]
+addopts = "--import-mode=importlib"
+pythonpath = [".", "src", "pesaguard_backend_pipeline", "pesaguard_backend_pipeline/tests"]
+norecursedirs = ["pesaguard_backend_pipeline/operations", ".venv", ".venv312"]
+testpaths = ["tests", "pesaguard_backend_pipeline/tests"]
+python_files = ["test_*.py", "*_test.py"]
+markers = [
+  "integration: live or external dependency tests",
+  "slow: intentionally slow or resource-intensive tests",
+]

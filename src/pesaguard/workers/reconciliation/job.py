@@ -8,15 +8,8 @@ and audit entries in Postgres, and commits consumer offsets safely.
 
 from __future__ import annotations
 
-from environment import (
-    required_env,
-    runtime_environment,
-    validate_payload_encryption_environment,
-)
-
-import json
 import hashlib
-from decimal import Decimal, InvalidOperation
+import json
 import logging
 import os
 import signal
@@ -25,10 +18,14 @@ import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, Optional, Set
 
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
+from pesaguard_backend_pipeline.environment import (
+    required_env,
+    runtime_environment,
+    validate_payload_encryption_environment,
+)
 
 try:
     from kafka import KafkaConsumer, KafkaProducer
@@ -38,19 +35,22 @@ except ImportError:
     KafkaProducer = None  # type: ignore[assignment]
     HAS_KAFKA = False
 
-from pesaguard_backend_pipeline.action_audit import ActionAuditRecord, persist_audit_event
 from anomaly_rules import check_for_anomalies
+from background_tasks import enqueue_notification_event
 from base_connector import (
     ConnectorConfigurationError,
     ConnectorError,
     ConnectorRegistry,
     ConnectorResponseError,
 )
-from event_store import EventStore, ProcessResult, provider_account_id
+from communications.events import discrepancy_notification_event
+from pesaguard_backend_pipeline.event_store import EventStore, ProcessResult, provider_account_id
 from fraud_risk_engine import assess_transaction, persist_assessment
-from logging_utils import configure_logging
-from models import (
-    Base,
+from lifecycle import transition_reconciliation
+from pesaguard_backend_pipeline.logging_utils import configure_logging
+from metrics import instrument_engine_query_timing
+from pesaguard_backend_pipeline.models import (
+    Base,  # noqa: F401 - registers application metadata
     Discrepancy,
     DiscrepancyEvent,
     ProcessedTransaction,
@@ -58,20 +58,33 @@ from models import (
     ReconciliationOutbox,
     Transaction,
 )
-from workflow_models import TenantWorkflowRecord
 from reconciliation_engine import (
     ReconciliationEngine,
     _parse_event_time,
     evaluate_smart_reconciliation_shadow,
 )
 from tenant_settings import TenantSettingsStore
-from communications.events import discrepancy_notification_event
-from background_tasks import enqueue_notification_event
-from lifecycle import transition_reconciliation
+from pesaguard_backend_pipeline.workflow_models import TenantWorkflowRecord
+
+from pesaguard.infrastructure.database import (
+    create_database_engine,
+    create_session_factory,
+)
+from pesaguard_backend_pipeline.action_audit import (
+    ActionAuditRecord,
+    persist_audit_event,
+)
+
 try:
-    from .reversal_lifecycle_integration import assess_persisted_reversal, is_reversal_event
+    from .reversal_lifecycle_integration import (
+        assess_persisted_reversal,
+        is_reversal_event,
+    )
 except ImportError:  # pragma: no cover - top-level service execution
-    from reversal_lifecycle_integration import assess_persisted_reversal, is_reversal_event
+    from reversal_lifecycle_integration import (
+        assess_persisted_reversal,
+        is_reversal_event,
+    )
 
 configure_logging()
 logger = logging.getLogger("pesaguard.reconciliation")
@@ -92,14 +105,17 @@ MAX_TENANT_IN_FLIGHT = max(1, int(os.getenv("PESAGUARD_MAX_TENANT_IN_FLIGHT", "4
 DB_URL = required_env("DATABASE_URL")
 
 # Database Engine & Event Store Setup
-if DB_URL.startswith("sqlite"):
-    engine = create_engine(DB_URL, connect_args={"check_same_thread": False})
-else:
-    engine = create_engine(DB_URL, pool_pre_ping=True, pool_size=5, max_overflow=10)
-from metrics import instrument_engine_query_timing
+engine = create_database_engine(
+    DB_URL,
+    pool_size=5,
+    max_overflow=10,
+    connect_timeout=None,
+    sqlite_pool_mode="sqlalchemy_default",
+)
+
 instrument_engine_query_timing(engine)
 engine_for_audit = engine
-AuditSession = sessionmaker(bind=engine, expire_on_commit=False)
+AuditSession = create_session_factory(engine)
 event_store = EventStore(database_url=DB_URL)
 settings_store = TenantSettingsStore()
 reconciliation_engine = ReconciliationEngine(window_seconds=WINDOW_MINUTES * 60)
@@ -317,7 +333,7 @@ def _persist_atomically(event: Dict[str, Any], evaluation: Dict[str, Any], trans
         }
         trace_context = {}
         try:
-            from logging_utils import get_observability_context
+            from pesaguard_backend_pipeline.logging_utils import get_observability_context
             trace_context = get_observability_context()
         except Exception:
             logger.debug("Could not read trace identifiers for reconciliation audit", exc_info=True)
@@ -856,8 +872,8 @@ def process_polled_batch(message_batch: Dict[Any, Any], consumer: Any, producer:
             traceparent = _message_traceparent(message)
             if traceparent:
                 try:
-                    from logging_utils import bind_observability_context
-                    from observability import extract_trace_context
+                    from pesaguard_backend_pipeline.logging_utils import bind_observability_context
+                    from pesaguard_backend_pipeline.otel_tracing import extract_trace_context
                     parsed = extract_trace_context({"traceparent": traceparent})
                     if parsed:
                         bind_observability_context(trace_id=parsed["trace_id"], span_id=parsed["span_id"], traceparent=traceparent)

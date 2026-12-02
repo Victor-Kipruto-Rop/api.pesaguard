@@ -3,9 +3,11 @@
 **Updated:** 2026-11-24  
 **Scope:** Public Contact, Sales, and Support request tracking. Assisted onboarding remains on its existing separate workflow.
 
+**Current workspace status:** The embedded Next.js dashboard has been removed from the public website. The API request-tracking functionality remains, but there is no public-site Contact Inbox UI.
+
 ## Summary
 
-Implemented a secure request-tracking flow over the existing `PublicContactEnquiry` records. The public website uses email verification and a server-held tracking cookie; the API serves only data for the verified request; customer messages and lifecycle transitions are persisted and staff notifications use the existing communications outbox. The existing Contact Inbox is extended rather than replaced.
+Implemented a secure request-tracking flow over the existing `PublicContactEnquiry` records. The public website uses email verification and a server-held tracking cookie; the API serves only data for the verified request; customer messages and lifecycle transitions are persisted and staff notifications use the existing communications outbox. The implementation snapshot extended the then-existing Contact Inbox; that UI has since been removed from the public website.
 
 This is not a complete specialist service-management rollout. Request attachments are unavailable until private durable storage and malware scanning are implemented. Staff authorization remains platform-admin-only, and `operations.pesaguard` remains an orchestration repository rather than application source. No staging/production migration or deployment was performed.
 
@@ -40,9 +42,9 @@ The Next.js BFF provides corresponding routes under `/api/request-tracking`. It 
 
 - Added a central transition policy for Submitted, Received, Under Review, Assigned, In Progress, Awaiting Customer Response, Escalated, Resolved, Closed, Reopened, Rejected, and Cancelled. Existing internal names remain storage-compatible and map to customer-facing labels.
 - Initial statuses are recorded for new Contact, Sales, and Support submissions. Admin status changes, assignment, escalation, resolution, replies, inbound customer email replies, customer replies, and customer reopen use the lifecycle policy.
-- Status history is append-only at the database layer for SQLite and PostgreSQL. Customer responses omit internal notes and staff identifiers; staff responses receive history in the existing authenticated Contact Inbox.
+- Status history is append-only at the database layer for SQLite and PostgreSQL. Customer responses omit internal notes and staff identifiers; staff response history remains available through the API. The authenticated Contact Inbox UI has since been removed.
 - Staff authorization is still the existing `platform-admin` plus `manage:all_tenants` gate. This change does not claim specialist Support/Security/Fraud/Compliance roles or per-department permissions.
-- `operations.pesaguard` contains orchestration/deployment code, not the Contact Inbox application. The application integration is in `public.pesaguard/apps/dashboard`.
+- `operations.pesaguard` contains orchestration/deployment code, not a Contact Inbox application. There is currently no frontend Contact Inbox integration.
 
 ## Notifications and security controls
 
@@ -87,7 +89,7 @@ The full Alembic chain was upgraded on an isolated temporary SQLite database; th
 - `components/request-tracking/{RequestTrackingContext.tsx,RequestTrackingStart.tsx,RequestTrackingVerify.tsx,RequestTrackingDetails.tsx,RequestTrackingMessages.tsx,RequestTracking.module.css}`
 - `lib/request-tracking/server.ts`, `lib/formatters.ts`
 - `components/contact/ContactForm.tsx`, `components/contact/TypedEnquiryForm.tsx`
-- `apps/dashboard/components/contact/ContactInbox.tsx`
+- Former Contact Inbox UI (removed from the public website; no longer an active file)
 - `tests/routes.test.ts`
 
 ### Documentation
@@ -119,7 +121,7 @@ A bounded review of the request-tracking changes found no exploitable vulnerabil
 ## Outstanding defects and deployment requirements
 
 1. Implement safe private request attachments only after malware scanning/quarantine, durable shared storage, size/signature validation, download authorization, and retention are approved.
-2. Implement specialist staff roles and department routing if Support/Security/Fraud/Compliance must be isolated from the current platform-admin Contact Inbox.
+2. Implement specialist staff roles and department routing if Support/Security/Fraud/Compliance must be isolated from the current platform-admin API authorization.
 3. Decide and document retention/deletion policy; do not infer one from the current schema.
 4. Validate the PostgreSQL migration path and trigger/privilege behavior in isolated staging before release. The SQLite migration run is not PostgreSQL or production evidence.
 5. Configure `OTP_HMAC_SECRET` in each production environment (or a dedicated request-tracking session secret); validate Resend/outbox worker configuration and provider delivery there.

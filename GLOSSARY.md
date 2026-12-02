@@ -27,3 +27,24 @@ _Avoid_: Internal note.
 **Internal note**:
 A private operational record that must not be returned through customer-facing routes or communications.
 _Avoid_: Reply.
+
+## Reconciliation
+
+**Manual-match proposal**:
+A transaction and expected-ledger candidate pair submitted for independent review.
+_Avoid_: Match when the proposal is still pending.
+
+**Manual-match association**:
+A reviewer-approved relationship between one tenant transaction and one expected-ledger entry.
+It records that those records are related; by itself it does not represent a funds transfer or replace an automated reconciliation result.
+_Avoid_: Settlement or ledger posting.
+
+## Data Quality
+
+**Data-quality finding**:
+A recorded observation that identifies a data validation or integrity issue for review.
+_Avoid_: Quality score.
+
+**Data-quality trend**:
+An aggregate view of recorded data-quality findings over time; it does not by itself measure the completeness, validity, or freshness of all tenant data.
+_Avoid_: Data-quality rate.

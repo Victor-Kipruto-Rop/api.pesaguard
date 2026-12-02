@@ -3,12 +3,14 @@
 **Audit date:** 2026-11-24  
 **Scope:** local source, schemas, tests, and repository documentation. No staging or production service was changed or inspected with credentials.
 
+**Current workspace status:** The embedded Next.js dashboard has been removed from the public website. Public request tracking and contact APIs remain, but the public website no longer provides a Contact Inbox or assisted-onboarding operations UI.
+
 ## Repositories inspected
 
 | Repository | Existing architecture and relevance |
 |---|---|
 | `api.pesaguard` | Python 3.12 API. FastAPI hosts the API surface and mounts Flask blueprints in `pesaguard_backend_pipeline`. SQLAlchemy models and Alembic migrations use PostgreSQL; Redis backs fail-closed public rate limits; RQ workers and the transactional communications outbox deliver email. This is the owner of request persistence and lifecycle contracts. |
-| `public.pesaguard` | Next.js App Router marketing site. Existing `/contact`, `/contact/sales`, `/contact/support`, `/request-demo`, and assisted-onboarding pages submit to the API. An isolated Next.js dashboard app is embedded under `apps/dashboard` and has a platform-admin-only Contact Inbox and assisted-onboarding workspace. |
+| `public.pesaguard` | Next.js App Router marketing site. Existing `/contact`, `/contact/sales`, `/contact/support`, `/request-demo`, and assisted-onboarding pages submit to the API. The embedded operations dashboard has been removed; no public-site Contact Inbox or assisted-onboarding operations UI is available. |
 | `app.pesaguard` | React/Vite tenant dashboard. It authenticates and operates on tenant data; it is not the existing public-enquiry operations console. |
 | `operations.pesaguard` | Docker/Make orchestration, deployment contracts, monitoring, and recovery procedures. Its README explicitly excludes application source code. It should not become a second request application. |
 | `infra.pesaguard` | AWS/Terraform infrastructure and observability. Its architecture documents no application services deployed in ECS yet; request business logic and SQL migrations do not belong here. |
@@ -39,8 +41,8 @@
 ### Operations and communication
 
 - `/api/v1/admin/contact` exposes statistics, filtered/paginated lists, details, assignment, notes, replies, escalation, resolution, notification retry, and email-event visibility.
-- The dashboard Contact Inbox consumes those routes and supports filters, search, pagination, status updates, Sales workflows, Support escalation/resolution, replies, private notes, and delivery status.
-- Both the API and dashboard currently require a `platform-admin` role plus `manage:all_tenants` for the generic Contact Inbox. This is a safe but coarse restriction, not the specialist Support/Security/Compliance RBAC described in the target specification.
+- The former dashboard Contact Inbox consumed those routes and supported filters, search, pagination, status updates, Sales workflows, Support escalation/resolution, replies, private notes, and delivery status. Its UI has been removed; no public-site Contact Inbox is currently available.
+- The API continues to require a `platform-admin` role plus `manage:all_tenants` for generic Contact Inbox endpoints. This is a safe but coarse restriction, not the specialist Support/Security/Compliance RBAC described in the target specification.
 - Existing centralized email, transactional outbox, Resend-first delivery, SMTP fallback policy, retry handling, and delivery webhooks should be reused. Provider acceptance is not final delivery.
 - Existing Support SLA calculation uses configurable business hours and priority targets. Statistics are real database counts, but do not yet cover the target request analytics dimensions.
 
@@ -73,6 +75,6 @@ No staging integration, real email delivery, production migration, upload scanni
 
 ## Request-tracking implementation update (2026-11-24)
 
-The implementation adds OTP-based tracking for the existing Contact, Sales, and Support records, customer-visible conversation/status history, controlled lifecycle transitions, and a public BFF flow. It reuses the central OTP, mailer/outbox, and existing Contact Inbox rather than creating duplicate request/authentication/notification systems. The detailed implementation, modified files, migration, API paths, test evidence, security-review scope, and blockers are in [REQUEST_TRACKING_IMPLEMENTATION_REPORT.md](./REQUEST_TRACKING_IMPLEMENTATION_REPORT.md).
+The implementation adds OTP-based tracking for the existing Contact, Sales, and Support records, customer-visible conversation/status history, controlled lifecycle transitions, and a public BFF flow. It reuses the central OTP, mailer/outbox, and the then-existing Contact Inbox rather than creating duplicate request/authentication/notification systems. The Contact Inbox UI has since been removed. The detailed implementation, modified files, migration, API paths, test evidence, security-review scope, and blockers are in [REQUEST_TRACKING_IMPLEMENTATION_REPORT.md](./REQUEST_TRACKING_IMPLEMENTATION_REPORT.md).
 
 Still absent by design: request attachment upload/download until scanning and durable private storage are available; specialist departmental RBAC and routing; and generated historical status events for pre-migration requests. No staging/production checks or deployment were run.

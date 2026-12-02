@@ -15,11 +15,28 @@ def test_authoritative_openapi_contract_covers_required_domains():
         "/transactions",
         "/transactions/{transaction_id}",
         "/transactions/search",
+        "/analytics/data-quality-trends",
+        "/catalog/datasets",
+        "/catalog/datasets/{dataset_name}",
+        "/lineage/transactions/{transaction_id}",
+        "/operations/outbox",
+        "/imports/source-activity",
+        "/imports",
         "/reconciliation/requests",
         "/reconciliation/{transaction_id}",
+        "/manual-matching/candidates",
+        "/manual-match-proposals",
+        "/manual-match-proposals/{record_id}",
+        "/column-mappings",
+        "/column-mappings/{record_id}",
+        "/validation-rules",
+        "/validation-rules/{record_id}",
+        "/validation-rules/preview",
+        "/approvals",
         "/expected-ledger/preview",
         "/expected-ledger/imports",
         "/expected-ledger/imports/{import_id}",
+        "/imports/{import_id}",
         "/fraud/analyse",
         "/fraud/{transaction_id}",
         "/auth/login",
@@ -29,10 +46,57 @@ def test_authoritative_openapi_contract_covers_required_domains():
     assert "IdempotencyKey" in spec["components"]["parameters"]
     assert "Retry-After" in spec["components"]["responses"]["RateLimited"]["headers"]
     assert "Error" in spec["components"]["schemas"]
+    source_activity_get = spec["paths"]["/imports/source-activity"]["get"]
+    assert source_activity_get["x-required-permission"] == "read:transactions"
+    assert "does not evaluate source freshness" in source_activity_get["description"]
+    assert source_activity_get["responses"]["200"]["content"]["application/json"]["schema"]["$ref"] == "#/components/schemas/ImportSourceActivity"
+    manual_match_patch = spec["paths"]["/manual-match-proposals/{record_id}"]["patch"]
+    assert "one-to-one tenant association" in manual_match_patch["description"]
+    assert "rewrite the automated reconciliation outcome" in manual_match_patch["description"]
+    column_mapping_post = spec["paths"]["/column-mappings"]["post"]
+    assert column_mapping_post["x-required-permission"] == "write:settings"
+    assert column_mapping_post["x-idempotency-required"] is False
+    assert "does not activate the mapping" in column_mapping_post["description"]
+    assert "each job pins the submitted mapping version and snapshot" in spec["paths"]["/column-mappings/{record_id}"]["patch"]["description"]
+    mapping_preview = spec["paths"]["/column-mappings/preview"]["post"]
+    assert mapping_preview["x-required-permission"] == "read:settings"
+    assert mapping_preview["requestBody"]["content"]["application/json"]["schema"]["properties"]["rows"]["maxItems"] == 10
+    assert "not persisted" in mapping_preview["description"]
+    mapped_import_post = spec["paths"]["/imports"]["post"]
+    assert "pins immutable versioned snapshots" in mapped_import_post["description"]
+    assert mapped_import_post["requestBody"]["content"]["multipart/form-data"]["schema"]["properties"]["column_mapping_id"]["type"] == "string"
+    assert mapped_import_post["requestBody"]["content"]["multipart/form-data"]["schema"]["properties"]["validation_rule_ids"]["maxItems"] == 10
+    assert "column_mapping_version" in spec["paths"]["/imports/{import_id}"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["properties"]
+    assert "validation_rules" in spec["paths"]["/imports/{import_id}"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["properties"]
+    assert "submission_correlation_id" in spec["paths"]["/imports/{import_id}"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["properties"]
+    validation_rule_post = spec["paths"]["/validation-rules"]["post"]
+    assert validation_rule_post["x-required-permission"] == "write:settings"
+    assert validation_rule_post["x-idempotency-required"] is False
+    assert "does not activate the rule" in validation_rule_post["description"]
+    assert "not supported" in spec["paths"]["/validation-rules/{record_id}"]["patch"]["description"]
+    validation_rule_preview = spec["paths"]["/validation-rules/preview"]["post"]
+    assert validation_rule_preview["x-required-permission"] == "read:settings"
+    assert validation_rule_preview["requestBody"]["content"]["application/json"]["schema"]["properties"]["sample_values"]["maxItems"] == 10
+    assert "not persisted" in validation_rule_preview["description"]
+    source_health = spec["paths"]["/sources/health"]["get"]
+    assert source_health["x-required-permission"] == "read:providers"
+    source_health_item = source_health["responses"]["200"]["content"]["application/json"]["schema"]["properties"]["items"]["items"]
+    assert "health_details" not in source_health_item["properties"]
+    assert "do not establish freshness or an SLA" in source_health["description"]
+    outcome_item = spec["paths"]["/reconciliation/results"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"]
+    outcome_schema = spec["components"]["schemas"][outcome_item.rsplit("/", 1)[-1]]["properties"]["items"]["items"]["properties"]
+    assert outcome_schema["transaction_record_id"]["type"] == ["string", "null"]
     login_request = spec["components"]["schemas"]["LoginRequest"]
     assert login_request["required"] == ["email", "password"]
     assert login_request["properties"]["email"]["format"] == "email"
     assert "username" not in login_request["properties"]
+    import_details = spec["paths"]["/imports/{import_id}"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
+    assert "error_summary_count" in import_details["required"]
+    assert import_details["properties"]["errors"]["maxItems"] == 20
+    assert "error" not in import_details["properties"]["errors"]["items"]["properties"]
+    assert import_details["properties"]["pipeline_stages"]["maxItems"] == 8
+    assert {"current_stage", "pipeline_stages"} <= set(import_details["required"])
+    assert "coarse worker phases" in spec["paths"]["/imports/{import_id}"]["get"]["description"]
 
 
 def test_authoritative_contract_operations_match_registered_routes():
@@ -74,10 +138,15 @@ def test_authoritative_contract_operations_match_registered_routes():
                     {"bearerAuth": []},
                     {"apiKeyAuth": []},
                 ]
-                assert {
-                    parameter.get("$ref")
-                    for parameter in operation.get("parameters", [])
-                } >= {"#/components/parameters/TenantHeader"}
+                tenantless_shared_metadata_routes = {
+                    "/api/v1/catalog/datasets",
+                    "/api/v1/catalog/datasets/<dataset_name>",
+                }
+                if route_path not in tenantless_shared_metadata_routes:
+                    assert {
+                        parameter.get("$ref")
+                        for parameter in operation.get("parameters", [])
+                    } >= {"#/components/parameters/TenantHeader"}
                 if method == "post" and operation.get("x-idempotency-required", True):
                     assert "#/components/parameters/IdempotencyKey" in {
                         parameter.get("$ref")

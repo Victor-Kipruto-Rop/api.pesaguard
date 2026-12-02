@@ -14,8 +14,11 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 from typing import Any, Dict, List, Optional, Sequence, Set, Iterable
 
-from event_store import ProcessResult
-from normalization import NormalizationError, normalize_amount
+from pesaguard_backend_pipeline.event_store import ProcessResult
+from pesaguard_backend_pipeline.normalization import (
+    NormalizationError,
+    normalize_amount,
+)
 from pesaguard.modules.matching.scoring import score_match
 
 try:
@@ -416,7 +419,7 @@ def record_ground_truth(
     notes: Optional[str] = None,
 ) -> Any:
     """Create or validate one certification ground-truth case transactionally."""
-    from models import ReconciliationGroundTruth
+    from pesaguard_backend_pipeline.models import ReconciliationGroundTruth
 
     if not approved_by.strip() or not approval_reference.strip():
         raise ValueError("approved_by and approval_reference are required")

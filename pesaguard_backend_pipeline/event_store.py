@@ -6,31 +6,44 @@ Each webhook callback from Daraja is recorded exactly once via unique constraint
 
 from __future__ import annotations
 
-from environment import required_env
-
+import hashlib
+import json
 import logging
 import os
 import threading
 import uuid
-import hashlib
-import json
-from decimal import Decimal
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from enum import Enum
 from typing import Any, Dict, Optional
 
-from sqlalchemy import create_engine, or_
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
-from sqlalchemy.orm import Session, sessionmaker
-
-from lifecycle import transition_data_lifecycle, transition_transaction
+from data_protection import protect_payload, tokenize_identifier, unprotect_payload
+from environment import required_env
 from event_bus import build_event
 from idempotency import derive_idempotency_key
-from normalization import normalize_amount
-from models import AuditEvent, Base, IdempotencyRecord, ProcessedTransaction, ReconciliationOutbox, Transaction, TransactionEvent, TransactionOutbox
-from transformation_store import record_transformation_stage
+from lifecycle import transition_data_lifecycle, transition_transaction
 from lineage import record_lineage
-from data_protection import protect_payload, tokenize_identifier, unprotect_payload
+from models import (
+    AuditEvent,
+    Base,
+    IdempotencyRecord,
+    ProcessedTransaction,
+    ReconciliationOutbox,
+    Transaction,
+    TransactionEvent,
+    TransactionOutbox,
+)
+from normalization import normalize_amount
+from sqlalchemy import or_
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.orm import Session
+from transformation_store import record_transformation_stage
+
+from pesaguard.infrastructure.database import (
+    create_database_engine,
+    create_session_factory,
+)
+
 try:
     from .algorithmic_intelligence import transaction_payload_fingerprint
 except ImportError:  # pragma: no cover - top-level service execution
@@ -164,25 +177,12 @@ class EventStore:
             if self._initialized:
                 return
 
-            connect_args = {}
-            if "postgresql" in self.database_url:
-                connect_args["connect_timeout"] = int(os.getenv("DB_CONNECT_TIMEOUT", "5"))
-
-            if self.database_url.startswith("sqlite"):
-                self.engine = create_engine(
-                    self.database_url,
-                    connect_args={"check_same_thread": False},
-                    isolation_level=self.isolation_level if "postgresql" in self.database_url else None,
-                )
-            else:
-                self.engine = create_engine(
-                    self.database_url,
-                    pool_pre_ping=True,
-                    pool_size=int(os.getenv("DB_POOL_SIZE", "10")),
-                    max_overflow=int(os.getenv("DB_MAX_OVERFLOW", "20")),
-                    isolation_level=self.isolation_level if "postgresql" in self.database_url else None,
-                    connect_args=connect_args,
-                )
+            self.engine = create_database_engine(
+                self.database_url,
+                connect_timeout=int(os.getenv("DB_CONNECT_TIMEOUT", "5")),
+                isolation_level=self.isolation_level if "postgresql" in self.database_url else None,
+                sqlite_pool_mode="sqlalchemy_default",
+            )
             # Production PostgreSQL schemas are owned by Alembic. SQLite is
             # retained as an explicit test/development convenience only.
             from observability import instrument_sqlalchemy_engine
@@ -190,7 +190,7 @@ class EventStore:
 
             if self.database_url.startswith("sqlite"):
                 Base.metadata.create_all(self.engine)
-            self.Session = sessionmaker(bind=self.engine, expire_on_commit=False)
+            self.Session = create_session_factory(self.engine)
             self._initialized = True
 
     def already_processed(

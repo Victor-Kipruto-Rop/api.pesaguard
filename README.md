@@ -34,9 +34,16 @@ extracted; add only directories containing implemented, owned code. Keep
 cross-module calls behind small interfaces, reuse existing models and
 application logic, and retain old import paths as compatibility adapters while
 callers are migrated. Extracted modules currently include transaction-owned
-M-Pesa operation callback routes and platform-administration routes; legacy
-Flask registrations and admin imports remain available through compatibility
-imports.
+M-Pesa operation orchestration and callback routes plus platform-administration
+routes; legacy Flask registrations and module imports remain available through
+compatibility imports.
+
+Canonical migration namespaces now include `pesaguard.data_platform` for
+quality, lineage, provenance, transformation and storage compatibility
+surface, and `pesaguard.infrastructure.messaging` for event contracts and
+event persistence compatibility. These namespaces do not change database,
+migration or provider behavior. Legacy modules remain compatibility owners
+until every runtime, script and test caller is migrated.
 
 See [the API architecture audit](docs/architecture/API_ARCHITECTURE_AUDIT.md)
 for the current inventory, production-entrypoint evidence, restructuring map,

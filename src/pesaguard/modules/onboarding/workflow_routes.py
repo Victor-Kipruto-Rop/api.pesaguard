@@ -18,7 +18,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from auth_rbac import AuthenticationUnavailable, AuthRBAC, get_current_user, require_auth
 from pesaguard_backend_pipeline.data_protection import decrypt_value, encrypt_value
 from onboarding_roles import ASSISTED_ONBOARDING_REPRESENTATIVE_ROLES
-from models import (
+from pesaguard_backend_pipeline.models import (
     AuditEvent,
     AssistedOnboardingCase,
     AssistedOnboardingContactActivity,
@@ -106,7 +106,7 @@ ACTIVE_ASSISTED_SESSION_STATUSES = {"scheduled", "confirmed", "rescheduled"}
 
 
 def _session_factory():
-    from app_4_advanced_features import SessionLocal
+    from pesaguard_backend_pipeline.app_4_advanced_features import SessionLocal
 
     return SessionLocal
 

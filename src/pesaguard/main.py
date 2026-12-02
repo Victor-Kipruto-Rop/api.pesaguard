@@ -18,7 +18,7 @@ from pesaguard_backend_pipeline.health import (
 )
 
 try:
-    from observability import init_opentelemetry
+    from pesaguard_backend_pipeline.observability import init_opentelemetry
 except ImportError:  # pragma: no cover - package-only import environments
     from pesaguard_backend_pipeline.observability import init_opentelemetry
 

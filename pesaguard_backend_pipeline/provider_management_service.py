@@ -287,6 +287,64 @@ class ProviderManagementService:
         finally:
             session.close()
 
+    def list_health_summaries(
+        self,
+        tenant_id: str,
+        *,
+        organization_id: str | None = None,
+        page: int = 1,
+        per_page: int = 25,
+    ) -> Dict[str, Any]:
+        if not str(tenant_id or "").strip():
+            return {"items": [], "page": page, "per_page": per_page, "total": 0}
+        if page < 1 or not 1 <= per_page <= 100:
+            raise ValueError("provider health pagination is invalid")
+        session: Session = self.session_factory()
+        try:
+            query = self._scoped_provider_query(
+                session, tenant_id, organization_id
+            )
+            total = query.count()
+            providers = query.with_entities(
+                PaymentProvider.id,
+                PaymentProvider.name,
+                PaymentProvider.provider_type,
+                PaymentProvider.status,
+                PaymentProvider.connection_status,
+                PaymentProvider.connection_checked_at,
+                PaymentProvider.health_status,
+            ).order_by(
+                PaymentProvider.name,
+                PaymentProvider.id,
+            ).offset((page - 1) * per_page).limit(per_page).all()
+
+            def utc_timestamp(value: datetime | None) -> str | None:
+                if value is None:
+                    return None
+                if value.tzinfo is None:
+                    value = value.replace(tzinfo=timezone.utc)
+                return value.astimezone(timezone.utc).isoformat()
+
+            return {
+                "items": [
+                    {
+                        "id": provider.id,
+                        "name": provider.name,
+                        "provider_type": provider.provider_type,
+                        "status": provider.status,
+                        "connection_status": provider.connection_status,
+                        "status_recorded_at": utc_timestamp(provider.connection_checked_at),
+                        "health_status": provider.health_status,
+                    }
+                    for provider in providers
+                ],
+                "page": page,
+                "per_page": per_page,
+                "total": total,
+            }
+        finally:
+            session.close()
+
     def get(
         self,
         tenant_id: str,

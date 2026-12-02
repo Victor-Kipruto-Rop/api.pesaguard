@@ -18,9 +18,9 @@ from urllib.parse import urlsplit
 from urllib.request import Request
 from zoneinfo import ZoneInfo
 
-from event_store import ProcessResult
+from pesaguard_backend_pipeline.event_store import ProcessResult
 from ingestion import IngestionError, IngestionService
-from models import (
+from pesaguard_backend_pipeline.models import (
     MpesaCallbackEndpoint,
     MpesaIntegration,
     MpesaOperationCorrelation,

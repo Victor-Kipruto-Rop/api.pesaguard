@@ -582,6 +582,13 @@ def rate_limit(
     def decorator(func):
         @wraps(func)
         def decorated_function(*args, **kwargs):
+            try:
+                from auth_rbac import dev_auth_bypass_active_for_request
+            except ImportError:
+                from .auth_rbac import dev_auth_bypass_active_for_request
+            if dev_auth_bypass_active_for_request():
+                return func(*args, **kwargs)
+
             production = runtime_environment() == "production"
             require_distributed_limiter = production or fail_closed is True
             if production and not ENABLE_REDIS_RATE_LIMITING:

@@ -10,7 +10,7 @@ from pesaguard.modules.organizations.application.service import (
     OrganizationOwnerNotFound,
     TenantOrganizationService,
 )
-from models import (
+from pesaguard_backend_pipeline.models import (
     Department,
     Organization,
     OrganizationApproval,
@@ -27,7 +27,7 @@ service = None
 def _resolve_session_factory():
     """Resolve the active session factory lazily to avoid import-order and circular dependency issues."""
     try:
-        import app_2  # local import to avoid import cycles during app bootstrap
+        from pesaguard_backend_pipeline import app_2
         session_factory = getattr(app_2, "SessionLocal", None)
     except ImportError as exc:
         raise RuntimeError("The application session factory is unavailable") from exc

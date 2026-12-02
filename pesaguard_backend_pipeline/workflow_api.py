@@ -38,6 +38,11 @@ from models import (
     Transaction,
 )
 from deletion_workflow import DeletionWorkflow, DeletionWorkflowError
+from pesaguard.modules.transactions.application.validation_rules import (
+    VALIDATION_RULE_CONDITIONS,
+    VALIDATION_RULE_SEVERITIES,
+    validation_rule_matches,
+)
 from r2_storage import R2ConfigurationError, R2ObjectStore, R2StorageError
 from workflow_models import ManualMatchAssociation, TenantWorkflowRecord
 
@@ -110,15 +115,6 @@ SUPPORT_ATTACHMENT_TYPES = {
     "jpeg": ("image/jpeg", b"\xff\xd8\xff"),
     "png": ("image/png", b"\x89PNG\r\n\x1a\n"),
 }
-VALIDATION_RULE_CONDITIONS = {
-    "provider_transaction_id": {"required"},
-    "amount": {"required", "positive_decimal"},
-    "currency": {"required", "iso_currency_code"},
-    "transaction_time": {"required", "iso8601_timestamp"},
-}
-VALIDATION_RULE_SEVERITIES = {"blocking", "review", "warning"}
-
-
 def _normalize_utc(value: datetime) -> datetime:
     if value.tzinfo is None or value.utcoffset() is None:
         return value.replace(tzinfo=timezone.utc)
@@ -1204,6 +1200,218 @@ def create_workflow_blueprint(session_factory):
         bp.add_url_rule(f"/api/v1/{slug}/<record_id>", endpoint=f"get_{endpoint}", view_func=require_auth(read_permission)(_make_get(domain, _get_domain_record, _serialize)), methods=["GET"])
         if domain != "support_case":
             bp.add_url_rule(f"/api/v1/{slug}/<record_id>", endpoint=f"update_{endpoint}", view_func=require_auth(write_permission)(_make_update(domain, _update_domain)), methods=["PATCH"])
+
+    @bp.post("/api/v1/column-mappings/preview")
+    @require_auth("read:settings")
+    def preview_column_mapping():
+        tenant_id, _ = _tenant_user()
+        if not tenant_id:
+            return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+        if str(getattr(get_current_user(), "organization_id", "") or "").strip():
+            return jsonify({
+                "error": "organization_scope_unsupported",
+                "message": "Column mapping previews are tenant-scoped and cannot be safely narrowed to this organization.",
+            }), 409
+        max_preview_bytes = 20 * 1024
+        if request.content_length is not None and request.content_length > max_preview_bytes:
+            return jsonify({"error": "preview_too_large", "message": "Preview requests must be at most 20 KB."}), 413
+        raw_body = request.stream.read(max_preview_bytes + 1)
+        if len(raw_body) > max_preview_bytes:
+            return jsonify({"error": "preview_too_large", "message": "Preview requests must be at most 20 KB."}), 413
+        try:
+            body = json.loads(raw_body)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return jsonify({"error": "invalid_json", "message": "A valid JSON object is required."}), 400
+        if not isinstance(body, dict):
+            return jsonify({"error": "invalid_json", "message": "A JSON object is required."}), 400
+        if set(body) != {"mapping", "rows"}:
+            return jsonify({"error": "validation_error", "message": "mapping and rows are required."}), 400
+        valid_mapping, message = _validate(
+            "column_mapping",
+            {"title": "Preview", "payload": body.get("mapping")},
+            creating=True,
+        )
+        if message:
+            return jsonify({"error": "validation_error", "message": message}), 400
+        rows = body.get("rows")
+        if not isinstance(rows, list) or not 1 <= len(rows) <= 10:
+            return jsonify({"error": "validation_error", "message": "rows must contain between 1 and 10 sample objects."}), 400
+
+        mapping = valid_mapping["payload"]
+        fields = mapping["fields"]
+        preview = []
+        for index, row in enumerate(rows, start=1):
+            errors = []
+            canonical = {
+                "provider_transaction_id": None,
+                "amount": None,
+                "currency": None,
+                "transaction_time": None,
+            }
+            if not isinstance(row, dict) or len(row) > 50:
+                preview.append({
+                    "row_number": index,
+                    "valid": False,
+                    "canonical": canonical,
+                    "errors": ["row_must_be_object_with_at_most_50_columns"],
+                })
+                continue
+            if any(
+                not isinstance(key, str)
+                or not key.strip()
+                or len(key) > 128
+                or not isinstance(value, str)
+                or len(value) > 512
+                for key, value in row.items()
+            ):
+                preview.append({
+                    "row_number": index,
+                    "valid": False,
+                    "canonical": canonical,
+                    "errors": ["sample_columns_must_be_strings_of_at_most_512_characters"],
+                })
+                continue
+
+            reference = row.get(fields["provider_transaction_id"], "").strip()
+            if not reference or len(reference) > 200:
+                errors.append("invalid_provider_transaction_id")
+            else:
+                canonical["provider_transaction_id"] = reference
+
+            amount_text = row.get(fields["amount"], "").strip()
+            integer_text, separator, fraction_text = amount_text.partition(mapping["decimal_separator"])
+            thousands_separator = mapping["thousands_separator"]
+            if separator and mapping["decimal_separator"] in fraction_text:
+                errors.append("invalid_amount")
+            elif fraction_text and not fraction_text.isdigit():
+                errors.append("invalid_amount")
+            else:
+                sign = integer_text[:1] if integer_text.startswith(("+", "-")) else ""
+                unsigned_integer = integer_text[len(sign):]
+                if thousands_separator and thousands_separator in unsigned_integer:
+                    groups = unsigned_integer.split(thousands_separator)
+                    grouped_valid = (
+                        1 <= len(groups[0]) <= 3
+                        and groups[0].isdigit()
+                        and all(len(group) == 3 and group.isdigit() for group in groups[1:])
+                    )
+                    integer_valid = grouped_valid
+                    normalized_integer = "".join(groups)
+                else:
+                    integer_valid = bool(re.fullmatch(r"\d+", unsigned_integer))
+                    normalized_integer = unsigned_integer
+                if (
+                    not integer_valid
+                    or (separator and not fraction_text)
+                    or (not separator and mapping["decimal_separator"] in amount_text)
+                ):
+                    errors.append("invalid_amount")
+                else:
+                    normalized_amount = sign + normalized_integer
+                    if separator:
+                        normalized_amount += "." + fraction_text
+                    try:
+                        amount = Decimal(normalized_amount)
+                        if not amount.is_finite():
+                            raise InvalidOperation
+                        canonical["amount"] = format(amount, "f")
+                    except (InvalidOperation, ValueError):
+                        errors.append("invalid_amount")
+
+            currency = row.get(fields["currency"], "").strip()
+            if not re.fullmatch(r"[A-Z]{3}", currency):
+                errors.append("invalid_currency")
+            else:
+                canonical["currency"] = currency
+
+            timestamp_text = row.get(fields["transaction_time"], "").strip()
+            try:
+                if mapping["timestamp_format"] == "iso8601":
+                    parsed_timestamp = datetime.fromisoformat(timestamp_text.replace("Z", "+00:00"))
+                else:
+                    date_format = {
+                        "dd/MM/yyyy": "%d/%m/%Y",
+                        "MM/dd/yyyy": "%m/%d/%Y",
+                        "yyyy-MM-dd": "%Y-%m-%d",
+                    }[mapping["timestamp_format"]]
+                    parsed_timestamp = datetime.strptime(timestamp_text, date_format)
+                if parsed_timestamp.tzinfo is None:
+                    parsed_timestamp = parsed_timestamp.replace(tzinfo=timezone.utc)
+                canonical["transaction_time"] = parsed_timestamp.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+            except (ValueError, OverflowError):
+                errors.append("invalid_transaction_time")
+
+            preview.append({
+                "row_number": index,
+                "valid": not errors,
+                "canonical": canonical,
+                "errors": errors,
+            })
+        return jsonify({
+            "preview_only": True,
+            "rows": preview,
+            "valid_count": sum(1 for item in preview if item["valid"]),
+            "invalid_count": sum(1 for item in preview if not item["valid"]),
+        })
+
+    @bp.post("/api/v1/validation-rules/preview")
+    @require_auth("read:settings")
+    def preview_validation_rule():
+        tenant_id, _ = _tenant_user()
+        if not tenant_id:
+            return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+        if str(getattr(get_current_user(), "organization_id", "") or "").strip():
+            return jsonify({
+                "error": "organization_scope_unsupported",
+                "message": "Validation rule previews are tenant-scoped and cannot be safely narrowed to this organization.",
+            }), 409
+        max_preview_bytes = 20 * 1024
+        if request.content_length is not None and request.content_length > max_preview_bytes:
+            return jsonify({"error": "preview_too_large", "message": "Preview requests must be at most 20 KB."}), 413
+        raw_body = request.stream.read(max_preview_bytes + 1)
+        if len(raw_body) > max_preview_bytes:
+            return jsonify({"error": "preview_too_large", "message": "Preview requests must be at most 20 KB."}), 413
+        try:
+            body = json.loads(raw_body)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return jsonify({"error": "invalid_json", "message": "A valid JSON object is required."}), 400
+        if not isinstance(body, dict) or set(body) != {"rule", "sample_values"}:
+            return jsonify({"error": "validation_error", "message": "rule and sample_values are required."}), 400
+        valid_rule, message = _validate(
+            "validation_rule",
+            {"title": "Preview", "payload": body.get("rule")},
+            creating=True,
+        )
+        if message:
+            return jsonify({"error": "validation_error", "message": message}), 400
+        sample_values = body.get("sample_values")
+        if (
+            not isinstance(sample_values, list)
+            or not 1 <= len(sample_values) <= 10
+            or any(not isinstance(value, str) or len(value) > 512 for value in sample_values)
+        ):
+            return jsonify({
+                "error": "validation_error",
+                "message": "sample_values must contain between 1 and 10 strings of at most 512 characters.",
+            }), 400
+
+        rule = valid_rule["payload"]
+        rows = []
+        for index, value in enumerate(sample_values, start=1):
+            matches = validation_rule_matches(rule["condition"], value)
+            rows.append({
+                "row_number": index,
+                "valid": matches,
+                "severity": rule["severity"],
+                "issue_code": None if matches else "rule_condition_failed",
+            })
+        valid_count = sum(1 for row in rows if row["valid"])
+        return jsonify({
+            "preview_only": True,
+            "rows": rows,
+            "valid_count": valid_count,
+            "invalid_count": len(rows) - valid_count,
+        })
 
     @bp.post("/api/v1/privacy-requests/<record_id>/execute")
     @require_auth("write:settings")

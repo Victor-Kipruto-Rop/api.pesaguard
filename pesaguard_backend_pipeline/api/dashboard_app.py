@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 # Register durable workflow models on the shared SQLAlchemy metadata before migration/test setup.
-import workflow_models  # noqa: F401
+from pesaguard_backend_pipeline import workflow_models as _workflow_models  # noqa: F401
 from action_audit import ActionAuditRecord, AuditOutboxEntry, persist_audit_event
 from action_audit import Base as AuditBase
 from auth_rbac import (
@@ -34,11 +34,19 @@ from auth_rbac import (
     auth_required,
     configure_revocation_store,
     developer_scope_tenant_id,
+    dev_auth_bypass_active_for_request,
+    dev_auth_bypass_principal,
     get_current_user,
     parse_bearer_token,
     require_auth,
 )
-from batch_ingestion import MAX_IMPORT_BYTES, BatchImportError, BatchImportService
+from batch_ingestion import (
+    MAX_IMPORT_BYTES,
+    BatchImportDraftConflictError,
+    BatchImportError,
+    BatchImportIdempotencyConflictError,
+    BatchImportService,
+)
 from data_catalog import CatalogError, load_catalog
 from environment import required_env, runtime_environment
 from event_store import EventStore
@@ -110,7 +118,7 @@ from public_status_operations import create_public_status_operations_blueprint
 from rate_limiter import ENABLE_REDIS_RATE_LIMITING, RateLimiter
 from runtime_config import RuntimeConfig
 from security_helpers import get_client_ip, is_allowed_source, is_payload_within_limit
-from sqlalchemy import create_engine, func, text
+from sqlalchemy import case, func, text
 from sqlalchemy.exc import (
     DBAPIError,
     DisconnectionError,
@@ -121,7 +129,6 @@ from sqlalchemy.exc import (
     SQLAlchemyError,
 )
 from sqlalchemy.orm import Session, sessionmaker
-from sqlalchemy.pool import NullPool, StaticPool
 from sqlalchemy.sql.elements import TextClause
 from sqlalchemy.sql.selectable import SelectBase
 from tenant_org_routes import bp as tenant_org_bp
@@ -129,6 +136,7 @@ from tenant_settings import TenantSettingsStore
 from transaction_routes import create_transaction_blueprint
 from werkzeug.exceptions import BadRequest, HTTPException
 from workflow_api import create_workflow_blueprint
+from pesaguard.infrastructure.database import create_database_engine, create_session_factory
 
 configure_logging()
 logger = logging.getLogger("pesaguard.dashboard")
@@ -329,15 +337,14 @@ READ_REPLICA_DATABASE_URL = os.getenv("READ_REPLICA_DATABASE_URL")
 engine = None
 
 def _create_engine(database_url: str, **kwargs):
-    if database_url.startswith("sqlite"):
-        kwargs["connect_args"] = {"check_same_thread": False}
-        if database_url in {"sqlite://", "sqlite:///:memory:"}:
-            kwargs["poolclass"] = StaticPool
-        else:
-            kwargs.setdefault("poolclass", NullPool)
-        engine = create_engine(database_url, **kwargs)
-    else:
-        engine = create_engine(database_url, **kwargs)
+    connect_args = kwargs.get("connect_args", {})
+    engine = create_database_engine(
+        database_url,
+        pool_size=kwargs.get("pool_size"),
+        max_overflow=kwargs.get("max_overflow"),
+        connect_timeout=connect_args.get("connect_timeout"),
+        sqlite_pool_mode="isolated",
+    )
     try:
         from metrics import instrument_engine_query_timing
         instrument_engine_query_timing(engine)
@@ -359,7 +366,7 @@ else:
 engine = primary_engine
 
 # All workflow reads and writes use the primary database and authenticated tenant scope.
-workflow_session_factory = sessionmaker(bind=primary_engine, expire_on_commit=False)
+workflow_session_factory = create_session_factory(primary_engine)
 app.register_blueprint(create_workflow_blueprint(workflow_session_factory))
 
 # Read-only, tenant-scoped registry evidence lookup (server-to-server only).
@@ -612,7 +619,7 @@ class _SessionLocalCompat:
 
 
 SessionLocal = _SessionLocalCompat()
-configure_revocation_store(primary_engine, sessionmaker(bind=primary_engine, expire_on_commit=False))
+configure_revocation_store(primary_engine, create_session_factory(primary_engine))
 provider_management = ProviderManagementService(SessionLocal)
 mpesa_configuration = MpesaConfigurationService(SessionLocal)
 mpesa_integrations = MpesaIntegrationService(SessionLocal, mpesa_configuration)
@@ -1414,6 +1421,52 @@ def list_providers():
         "supported_sources": [dict(source) for source in _SUPPORTED_FINANCIAL_SOURCES],
         "services": [dict(service) for service in _SUPPORTED_FINANCIAL_SERVICES],
     }), 200
+
+
+@app.route("/api/v1/sources/health", methods=["GET"])
+@require_auth("read:providers")
+def list_source_health():
+    tenant_id = _current_tenant_id()
+    if not tenant_id:
+        return jsonify({
+            "error": "tenant_context_required",
+            "message": "Authenticated tenant context is required.",
+        }), 403
+    raw_page = request.args.get("page", "1")
+    raw_per_page = request.args.get("per_page", "25")
+    if (
+        len(raw_page) > 9
+        or not raw_page.isascii()
+        or not raw_page.isdecimal()
+        or len(raw_per_page) > 3
+        or not raw_per_page.isascii()
+        or not raw_per_page.isdecimal()
+    ):
+        return jsonify({
+            "error": "invalid_pagination",
+            "message": "Page must be positive and per_page must be between 1 and 100.",
+        }), 400
+    page = int(raw_page)
+    per_page = int(raw_per_page)
+    if page < 1 or page > 1_000_000 or not 1 <= per_page <= 100:
+        return jsonify({
+            "error": "invalid_pagination",
+            "message": "Page must be positive and per_page must be between 1 and 100.",
+        }), 400
+    try:
+        health = provider_management.list_health_summaries(
+            tenant_id,
+            organization_id=_current_organization_id(),
+            page=page,
+            per_page=per_page,
+        )
+    except SQLAlchemyError:
+        logger.exception("Tenant provider health summary query failed")
+        return jsonify({
+            "error": "source_health_unavailable",
+            "message": "Provider health is temporarily unavailable.",
+        }), 503
+    return jsonify(health), 200
 
 
 @app.route("/providers", methods=["POST"])
@@ -2904,6 +2957,10 @@ def enforce_api_security():
             return jsonify({"error": "cors_origin_denied", "message": "Origin is not allowed."}), 403
         return None
 
+    dev_auth_bypass = dev_auth_bypass_active_for_request()
+    if dev_auth_bypass:
+        g.user = dev_auth_bypass_principal()
+
     # Hosting probes can reach this legacy Flask mount instead of the FastAPI
     # control plane. Keep liveness/readiness probes independent of rate limiting;
     # readiness still reports dependency failures from the health checks.
@@ -3033,7 +3090,8 @@ def enforce_api_security():
         re.fullmatch(r"/internal/v1/keys/[^/]+/(?:revoke|suspend)", request.path)
     )
     if (
-        _api_auth_required()
+        not dev_auth_bypass
+        and _api_auth_required()
         and not (
             request.path.startswith("/public/status")
             or request.path in {
@@ -3061,6 +3119,9 @@ def enforce_api_security():
         g.user = user
     if user:
         client_identity = user.user_id
+
+    if dev_auth_bypass:
+        return None
 
     allowed, status = api_rate_limiter.is_allowed(client_identity, request.path)
     if status.get("unavailable"):
@@ -3935,6 +3996,12 @@ def list_imports():
                 "records_received": job.records_received,
                 "records_valid": job.records_valid,
                 "records_failed": job.records_failed,
+                "column_mapping_id": job.column_mapping_id,
+                "column_mapping_version": job.column_mapping_version,
+                "validation_rules": [
+                    {"id": snapshot["id"], "version": snapshot["version"]}
+                    for snapshot in (job.validation_rule_snapshots or [])
+                ],
                 "created_at": job.created_at.isoformat() if job.created_at else None,
                 "started_at": job.started_at.isoformat() if job.started_at else None,
                 "completed_at": job.completed_at.isoformat() if job.completed_at else None,
@@ -3950,6 +4017,81 @@ def list_imports():
         session.close()
 
 
+@app.route("/api/v1/imports/source-activity", methods=["GET"])
+@require_auth(required_permission="read:transactions")
+def import_source_activity():
+    """Return bounded tenant import activity without inferring source freshness."""
+    tenant_id = str(getattr(get_current_user(), "tenant_id", "") or "").strip()
+    if not tenant_id:
+        return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+
+    now = datetime.now(UTC)
+    window_days = 30
+    window_start = now - timedelta(days=window_days)
+    session = _open_session(read_only=True)
+    try:
+        rows = (
+            session.query(
+                ImportJob.source,
+                func.max(ImportJob.created_at).label("latest_import_at"),
+                func.max(
+                    case(
+                        (ImportJob.status == "completed", ImportJob.completed_at),
+                        else_=None,
+                    )
+                ).label("latest_successful_import_at"),
+                func.count(ImportJob.id).label("total_imports"),
+                func.sum(case((ImportJob.status == "completed", 1), else_=0)).label("completed_imports"),
+                func.sum(case((ImportJob.status == "failed", 1), else_=0)).label("failed_imports"),
+                func.sum(case((ImportJob.status.in_(("queued", "running")), 1), else_=0)).label("active_imports"),
+            )
+            .filter(
+                ImportJob.tenant_id == tenant_id,
+                ImportJob.created_at >= window_start,
+            )
+            .group_by(ImportJob.source)
+            .order_by(ImportJob.source.asc())
+            .limit(101)
+            .all()
+        )
+        truncated = len(rows) > 100
+        items = [{
+            "source": source,
+            "latest_import_at": _normalize_datetime(latest_import_at).isoformat() if latest_import_at else None,
+            "latest_successful_import_at": (
+                _normalize_datetime(latest_successful_import_at).isoformat()
+                if latest_successful_import_at
+                else None
+            ),
+            "total_imports": int(total_imports or 0),
+            "completed_imports": int(completed_imports or 0),
+            "failed_imports": int(failed_imports or 0),
+            "active_imports": int(active_imports or 0),
+        } for (
+            source,
+            latest_import_at,
+            latest_successful_import_at,
+            total_imports,
+            completed_imports,
+            failed_imports,
+            active_imports,
+        ) in rows[:100]]
+        return jsonify({
+            "tenant_id": tenant_id,
+            "window_days": window_days,
+            "generated_at": now.isoformat(),
+            "freshness_evaluated": False,
+            "freshness_note": "Import activity is not a source watermark; no freshness SLA is evaluated.",
+            "truncated": truncated,
+            "items": items,
+        }), 200
+    except SQLAlchemyError:
+        logger.exception("Tenant import source activity query failed")
+        return jsonify({"error": "import_activity_unavailable", "message": "Import activity is temporarily unavailable."}), 503
+    finally:
+        session.close()
+
+
 @app.route("/api/v1/imports", methods=["POST"])
 @require_auth(required_permission="write:transactions")
 def create_import():
@@ -3957,8 +4099,45 @@ def create_import():
     tenant_id = get_current_user().tenant_id
     uploaded = request.files.get("file")
     source = request.form.get("source", "bank").strip().lower()
+    column_mapping_id = request.form.get("column_mapping_id", "").strip()
+    raw_column_mapping_version = request.form.get("column_mapping_version", "").strip()
+    validation_rule_ids = request.form.getlist("validation_rule_ids")
+    raw_validation_rule_versions = request.form.getlist("validation_rule_versions")
+    idempotency_key = request.headers.get("Idempotency-Key", "").strip()
     if uploaded is None or not uploaded.filename:
         return jsonify({"error": "file_required", "message": "Multipart field 'file' is required."}), 400
+    if (column_mapping_id or validation_rule_ids) and not idempotency_key:
+        return jsonify({
+            "error": "idempotency_key_required",
+            "message": "Mapped or validation-rule imports require an Idempotency-Key header.",
+        }), 400
+    if raw_column_mapping_version and (
+        not column_mapping_id
+        or len(raw_column_mapping_version) > 9
+        or not raw_column_mapping_version.isascii()
+        or not raw_column_mapping_version.isdecimal()
+        or int(raw_column_mapping_version) < 1
+    ):
+        return jsonify({
+            "error": "invalid_mapping_version",
+            "message": "column_mapping_version must be a positive version for the selected mapping.",
+        }), 400
+    if raw_validation_rule_versions and len(raw_validation_rule_versions) != len(validation_rule_ids):
+        return jsonify({
+            "error": "invalid_validation_rule_versions",
+            "message": "Provide one validation_rule_versions value for each selected rule.",
+        }), 400
+    if any(
+        len(version) > 9
+        or not version.isascii()
+        or not version.isdecimal()
+        or int(version) < 1
+        for version in raw_validation_rule_versions
+    ):
+        return jsonify({
+            "error": "invalid_validation_rule_versions",
+            "message": "Validation-rule versions must be positive integers.",
+        }), 400
     session = _open_session()
     try:
         job = batch_import_service.submit(
@@ -3967,6 +4146,14 @@ def create_import():
             source=source,
             filename=uploaded.filename,
             content=uploaded.stream,
+            correlation_id=get_correlation_id(),
+            column_mapping_id=column_mapping_id or None,
+            column_mapping_version=(
+                int(raw_column_mapping_version) if raw_column_mapping_version else None
+            ),
+            validation_rule_ids=validation_rule_ids,
+            validation_rule_versions=[int(version) for version in raw_validation_rule_versions] or None,
+            idempotency_key=idempotency_key or None,
         )
         return jsonify({
             "import_id": job.id,
@@ -3977,7 +4164,21 @@ def create_import():
             "records_received": job.records_received,
             "records_valid": job.records_valid,
             "records_failed": job.records_failed,
-        }), 202
+            "submission_correlation_id": job.submission_correlation_id,
+            "column_mapping_id": job.column_mapping_id,
+            "column_mapping_version": job.column_mapping_version,
+            "validation_rules": [
+                {"id": snapshot["id"], "version": snapshot["version"]}
+                for snapshot in (job.validation_rule_snapshots or [])
+            ],
+            "idempotent_replay": bool(getattr(job, "idempotent_replay", False)),
+        }), 200 if getattr(job, "idempotent_replay", False) else 202
+    except BatchImportDraftConflictError as exc:
+        session.rollback()
+        return jsonify({"error": "draft_version_conflict", "message": str(exc)}), 409
+    except BatchImportIdempotencyConflictError as exc:
+        session.rollback()
+        return jsonify({"error": "idempotency_conflict", "message": str(exc)}), 409
     except BatchImportError as exc:
         session.rollback()
         return jsonify({"error": "invalid_import", "message": str(exc)}), 400
@@ -3988,7 +4189,7 @@ def create_import():
 @app.route("/api/v1/imports/<import_id>", methods=["GET"])
 @require_auth(required_permission="read:transactions")
 def get_import(import_id: str):
-    """Return tenant-scoped import progress and validation counters."""
+    """Return tenant-scoped import progress with bounded, sanitized failures."""
     tenant_id = get_current_user().tenant_id
     session = _open_session(read_only=True)
     try:
@@ -3998,6 +4199,37 @@ def get_import(import_id: str):
         ).first()
         if job is None:
             return jsonify({"error": "not_found", "message": "Import job not found."}), 404
+        try:
+            current_stage, pipeline_stages = _serialize_import_pipeline_stages(job)
+        except ValueError:
+            logger.error("Stored import pipeline stage metadata is invalid")
+            return jsonify({
+                "error": "import_stage_metadata_unavailable",
+                "message": "Import pipeline stage details are temporarily unavailable.",
+            }), 503
+        raw_errors = job.error_summary if isinstance(job.error_summary, list) else []
+        errors = []
+        for item in raw_errors[:20]:
+            record_number = None
+            code = None
+            if isinstance(item, dict):
+                record_value = item.get("record") if "record" in item else item.get("row")
+                if type(record_value) is int and 0 <= record_value <= 9_007_199_254_740_991:
+                    record_number = record_value
+                raw_code = item.get("code")
+                if (
+                    isinstance(raw_code, str)
+                    and 0 < len(raw_code) <= 64
+                    and raw_code.isascii()
+                    and all(character.isalnum() or character == "_" for character in raw_code)
+                ):
+                    code = raw_code.upper()
+            if code is None:
+                code = "IMPORT_RECORD_REJECTED" if record_number is not None else "IMPORT_FILE_PROCESSING_FAILED"
+            errors.append({
+                **({"record": record_number} if record_number is not None else {}),
+                "code": code,
+            })
         return jsonify({
             "import_id": job.id,
             "tenant_id": job.tenant_id,
@@ -4009,7 +4241,17 @@ def get_import(import_id: str):
             "started_at": job.started_at.isoformat() if job.started_at else None,
             "completed_at": job.completed_at.isoformat() if job.completed_at else None,
             "status": job.status,
-            "errors": job.error_summary or [],
+            "submission_correlation_id": job.submission_correlation_id,
+            "current_stage": current_stage,
+            "pipeline_stages": pipeline_stages,
+            "column_mapping_id": job.column_mapping_id,
+            "column_mapping_version": job.column_mapping_version,
+            "validation_rules": [
+                {"id": snapshot["id"], "version": snapshot["version"]}
+                for snapshot in (job.validation_rule_snapshots or [])
+            ],
+            "error_summary_count": len(raw_errors),
+            "errors": errors,
         }), 200
     finally:
         session.close()
@@ -4067,6 +4309,8 @@ def list_expected_ledger_imports():
                 "records_received": job.records_received,
                 "records_accepted": job.records_valid,
                 "records_rejected": job.records_failed,
+                "column_mapping_id": job.column_mapping_id,
+                "column_mapping_version": job.column_mapping_version,
                 "errors": job.error_summary or [],
                 "created_at": job.created_at.isoformat() if job.created_at else None,
                 "started_at": job.started_at.isoformat() if job.started_at else None,
@@ -4262,6 +4506,8 @@ def operations_outbox():
             )
             .scalar()
         )
+        if oldest_pending is not None and oldest_pending.tzinfo is None:
+            oldest_pending = oldest_pending.replace(tzinfo=UTC)
         lag_seconds = max(0, int((datetime.now(UTC) - oldest_pending).total_seconds())) if oldest_pending else 0
         return jsonify({
             "tenant_id": tenant_id,
@@ -4366,6 +4612,52 @@ def _normalize_datetime(value: Any) -> datetime | None:
     return None
 
 
+def _serialize_import_pipeline_stages(job: ImportJob) -> tuple[str | None, list[dict[str, str | None]]]:
+    allowed_stages = {
+        "opening_file",
+        "processing_records",
+        "persisting_results",
+        "completed",
+        "failed",
+    }
+    history = job.pipeline_stage_history
+    if not isinstance(history, list) or len(history) > 8:
+        raise ValueError("invalid import stage history")
+    stages: list[dict[str, str | None]] = []
+    for entry in history:
+        if (
+            not isinstance(entry, dict)
+            or set(entry) != {"stage", "started_at", "completed_at"}
+            or not isinstance(entry.get("stage"), str)
+            or entry.get("stage") not in allowed_stages
+        ):
+            raise ValueError("invalid import stage entry")
+        started_at = _normalize_datetime(entry.get("started_at"))
+        completed_at = _normalize_datetime(entry.get("completed_at"))
+        if started_at is None or (
+            entry.get("completed_at") is not None
+            and completed_at is None
+        ) or (completed_at is not None and completed_at < started_at):
+            raise ValueError("invalid import stage timestamp")
+        stages.append({
+            "stage": entry["stage"],
+            "started_at": started_at.isoformat(),
+            "completed_at": completed_at.isoformat() if completed_at else None,
+        })
+
+    current_stage = job.current_stage
+    if current_stage is not None and (
+        not isinstance(current_stage, str)
+        or current_stage not in allowed_stages
+        or not stages
+        or stages[-1]["stage"] != current_stage
+    ):
+        raise ValueError("invalid current import stage")
+    if current_stage is None and stages:
+        raise ValueError("current import stage is missing")
+    return current_stage, stages
+
+
 def _build_sla_context(item: Discrepancy) -> dict[str, Any]:
     detected_at = _normalize_datetime(item.detected_at)
     if not detected_at:
@@ -4460,6 +4752,36 @@ def discrepancies():
                 "detected_at": item.detected_at.isoformat() if item.detected_at else None,
                 **_build_sla_context(item),
             } for item in items],
+        }), 200
+    finally:
+        session.close()
+
+
+@app.route("/discrepancies/<discrepancy_id>", methods=["GET"])
+@require_auth("read:discrepancies")
+def get_discrepancy(discrepancy_id: str):
+    tenant_id = _current_tenant_id()
+    if not tenant_id:
+        return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+    session = _open_session()
+    try:
+        item = _tenant_scoped_get(session, Discrepancy, discrepancy_id, tenant_id)
+        if item is None:
+            return jsonify({"error": "not_found", "message": "Discrepancy record not found."}), 404
+        return jsonify({
+            "id": item.id,
+            "trans_id": item.trans_id,
+            "anomaly_type": item.anomaly_type,
+            "status": item.status,
+            "severity": item.severity,
+            "resolved": item.resolved,
+            "tenant_id": item.tenant_id,
+            "details": item.details,
+            "assignee": item.assignee,
+            "notes": item.notes,
+            "timeline": item.timeline or [],
+            "detected_at": item.detected_at.isoformat() if item.detected_at else None,
+            **_build_sla_context(item),
         }), 200
     finally:
         session.close()

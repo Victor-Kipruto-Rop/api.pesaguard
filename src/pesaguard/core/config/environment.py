@@ -12,9 +12,12 @@ from urllib.parse import SplitResult, urlsplit
 from dotenv import load_dotenv
 
 try:
-    from proxy_config import ProxyConfigurationError, load_trusted_proxy_config
-except ImportError:  # pragma: no cover - package-only import environments
     from .proxy_config import ProxyConfigurationError, load_trusted_proxy_config
+except ImportError:  # pragma: no cover - top-level script compatibility
+    from pesaguard.core.config.proxy_config import (
+        ProxyConfigurationError,
+        load_trusted_proxy_config,
+    )
 
 DEFAULT_ENV_FILE = Path(__file__).resolve().parents[4] / ".env"
 _ENVIRONMENT_VARIABLES = (

@@ -53,13 +53,11 @@ from webauthn.helpers.structs import (
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 from flask import Flask, Response, jsonify, redirect, request, g, send_file
-from sqlalchemy import create_engine, func, or_
+from sqlalchemy import func, or_
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import sessionmaker
 from sqlalchemy.orm.attributes import flag_modified
-from sqlalchemy.pool import StaticPool
 from werkzeug.utils import secure_filename
 from werkzeug.exceptions import HTTPException
 
@@ -72,6 +70,7 @@ from pesaguard_backend_pipeline.on_call_service import OnCallService
 from pesaguard_backend_pipeline.search_engine import AdvancedSearchEngine
 from pesaguard_backend_pipeline.action_audit import ActionAuditEntry
 from pesaguard_backend_pipeline.onboarding_roles import ASSISTED_ONBOARDING_REPRESENTATIVE_ROLES
+from pesaguard.infrastructure.database import create_database_engine, create_session_factory
 from pesaguard_backend_pipeline.models import (
     Base,
     Discrepancy,
@@ -226,20 +225,11 @@ DATABASE_URL = required_env("DATABASE_URL")
 
 def create_db_engine(url: str):
     """Create a robust database engine with appropriate pooling and timeout settings."""
-    if url.startswith("sqlite"):
-        engine = create_engine(
-            url,
-            connect_args={"check_same_thread": False},
-            poolclass=StaticPool,
-        )
-    else:
-        engine = create_engine(
-            url,
-            pool_pre_ping=True,
-            pool_size=int(os.getenv("DB_POOL_SIZE", "10")),
-            max_overflow=int(os.getenv("DB_MAX_OVERFLOW", "20")),
-            connect_args={"connect_timeout": 5} if "postgresql" in url else {},
-        )
+    engine = create_database_engine(
+        url,
+        connect_timeout=5,
+        sqlite_pool_mode="static",
+    )
     _instrument_engine_query_timing(engine)
     return engine
 
@@ -253,7 +243,7 @@ def _instrument_engine_query_timing(engine) -> None:
 
 
 engine = create_db_engine(DATABASE_URL)
-SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
+SessionLocal = create_session_factory(engine)
 configure_revocation_store(engine, SessionLocal)
 
 email_service = EmailService()

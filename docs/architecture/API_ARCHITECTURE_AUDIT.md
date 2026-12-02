@@ -2,7 +2,7 @@
 
 **Audit date:** 2026-12-01
 **Scope:** local `api.pesaguard` checkout and checked-in deployment/test configuration
-**Status:** initial runtime/topology audit completed; per-file inventory and broader domain extraction remain in progress
+**Status:** runtime/topology audit is partial; the per-file inventory and broader domain extraction remain in progress
 
 This report distinguishes source/configuration evidence from runtime claims. The
 production topology below is inferred from the checked-in Compose and systemd
@@ -127,14 +127,14 @@ SQLAlchemy queries: `event_store.py`, `discrepancy_dao.py`,
 candidate for domain-owned repositories only where a real second adapter or
 test seam justifies one; do not add pass-through repositories as scaffolding.
 
-A read-only AST scan of the earlier 569-file inventory found 1,287 static
+A read-only AST scan of an earlier 569-file snapshot found 1,287 static
 internal import edges and 383 production-path files with no detected internal
-importer. The current inventory is 574 Python files after the M-Pesa
-configuration extraction; all 572 parse without syntax/decode errors.
-Regenerate the import graph before using the previous edge/no-importer counts.
-In either scan, modules without static importers are only candidates because
-Compose/systemd commands, Alembic, dynamic imports, and external callers are
-not fully represented by Python imports.
+importer. A later 574-file snapshot was recorded after the M-Pesa configuration
+extraction; neither snapshot represents a completed or current file ledger.
+Regenerate the inventory, parse results, and import graph before using these
+counts. In either scan, modules without static importers are only candidates
+because Compose/systemd commands, Alembic, dynamic imports, and external
+callers are not fully represented by Python imports.
 
 ### Persistence, models, and migrations
 
@@ -169,9 +169,17 @@ not fully represented by Python imports.
 - A canonical database engine/session factory seam now exists at
   `src/pesaguard/infrastructure/database/engine.py` and `session.py`.
   It provides process-owned SQLite/PostgreSQL construction and default
-  `expire_on_commit=False` sessions. Existing API and worker processes retain
-  their established factories until read-replica and lifecycle behavior can be
-  migrated with explicit tests.
+  `expire_on_commit=False` sessions. `EventStore` now uses these constructors
+  while retaining its SQLite pool defaults and PostgreSQL isolation and timeout
+  behavior. `workflow_worker.py` also uses the shared constructors while
+  retaining its separately bounded pool settings and explicit disposal. The
+  dashboard primary/replica engines, workflow session factory, and revocation
+  session factory use the shared constructors; its custom read-only, fallback,
+  and dynamically selected request sessions remain specialized. The
+  identity/OAuth app engine and session factory also use the shared
+  constructors while retaining its static SQLite pool. Other workers and
+  process-owned factories remain until their lifecycle behavior can be migrated
+  with explicit tests.
 - The Alembic environment and revision files live under
   `pesaguard_backend_pipeline/alembic/`; the migration tree reported one head
   (`20261235_access_request_duplicate_review`) at audit time. That revision
@@ -224,7 +232,9 @@ consumer). They are not listed as services in the default Compose file.
 `reconciliation_job.py` and `realtime_worker.py` are distinct Kafka processing
 paths and must not be collapsed without comparing topics, groups, and
 acknowledgment behavior. Queue names and configured production commands remain
-unchanged by the ASGI extraction.
+unchanged by the ASGI extraction. The workflow worker now uses the shared
+database constructor and session factory under a worker-owned context manager;
+other worker resource lifecycles remain distributed.
 
 ### Shared infrastructure and configuration
 
@@ -335,30 +345,56 @@ Before implementation, `.venv/bin/pytest -q` completed with **1493 passed,
 3. `test_base_schema_migrations::test_provider_encryption_migration_preserves_mpesa_envelopes` — expected an `AES-256-GCM` algorithm label but received the existing `enc:v1:` envelope.
 4. `test_elt_transforms_loaded_raw_records_without_mutating_object` — the existing import parser rejects the test's `.json` input.
 
-These failures predate the ASGI composition change and remain outstanding; the
-post-refactor full-suite run produced the same four failures. A separate
-`tests`/`infra/tests` run had 44 passed and the same environment-template
-failure.
+These failures predate the ASGI composition change and appeared in the initial
+baseline. A separate `tests`/`infra/tests` run had 44 passed and the same
+environment-template failure. They are historical baseline evidence, not the
+latest test result: the most recent full run completed with **1532 passed,
+24 skipped, 2 warnings, and 2 subtests passed** before subsequent dashboard
+and identity/OAuth database changes. Because the checkout contains unrelated
+pre-existing user changes, full-suite results are recorded for the checkout as
+a whole and not attributed solely to the architecture work.
 
 ## Target ownership and remaining work
 
-The current extraction establishes the new composition seam; it is not the
-complete target modular monolith. Remaining high-value work, in dependency
-order:
+The extracted packages are a partial migration, not the complete target
+modular monolith. Remaining work includes:
 
-1. Introduce one database engine/session provider without changing transaction
-   boundaries, read-replica routing, or migration metadata.
-2. Extract identity/session/OIDC route and application behavior while retaining
-   existing `/auth`, `/api/auth`, and `/api/v1/auth` contracts.
-3. Move tenant, transaction, ingestion, reconciliation, and matching route
-   factories and business rules into domain-owned modules; use compatibility
-   imports during migration.
-4. Consolidate M-Pesa callback composition only after selecting whether the
-   standalone webhook process or the ASGI mount is authoritative in deployment.
-5. Centralize Redis and queue connection creation while keeping queue names,
-   job IDs, retry policy, and idempotency stable.
-6. Reconcile observability/configuration adapters and remove stale apps only
-   after deployment and external-caller evidence is available.
+1. Finish the file-by-file ownership/runtime ledger and refresh static import,
+   CLI, Compose/systemd, worker, migration, and dynamic-registration evidence.
+2. Adopt the shared database engine/session constructors across remaining
+   process-owned stores while preserving read-replica routing, pool sizing,
+   transaction boundaries, and migration metadata.
+3. Extract remaining identity/OIDC, onboarding, tenant, transaction, ingestion,
+   reconciliation, matching, audit, support, reporting, and communications
+   routes and application behavior without changing public contracts.
+4. Consolidate Redis, queue, event, and observability resource lifecycles while
+   preserving queue names, topics, job IDs, retry behavior, and idempotency.
+5. Keep the two Flask applications and their M-Pesa callbacks until deployment
+   evidence supports a topology change; compatibility imports alone do not
+   make the legacy route composition complete.
+6. Re-run the full security, API, worker, migration, container, and deployment
+   gates. Production/staging provider and host operations remain unverified.
+
+The full regression suite after EventStore and workflow-worker database
+lifecycle changes completed with **1532 passed, 24 skipped, 2 warnings, and
+2 subtests passed**. Subsequent dashboard and identity/OAuth database
+constructor changes passed focused selectors: **66 tests** for dashboard
+session-routing/database coverage and **69 tests** for identity/session/
+database coverage. Rerun the broad suite after these latest changes. These
+checks do not complete the architecture phases or establish deployment
+readiness.
+
+API and worker images built after EventStore and workflow-worker changes, with
+recursive SQLite exclusions in `.dockerignore`; both contexts were about
+1 MB, and container checks confirmed no `counter_*.db` files were included.
+The API container preserved canonical/legacy ASGI app identity, and the worker
+container imported the reconciliation, workflow, realtime-ingestion, and
+notification entrypoints. Dashboard and identity/OAuth database changes landed
+after those image builds; rebuild both images before using container
+validation as evidence for the latest source. Docker Compose config passed,
+and Alembic reported `20261243_import_submission_correlation` as its sole
+head. Temporary verification images were removed. These checks do not
+represent provider, staging, or production execution.
 
 ## Deployment and rollback
 

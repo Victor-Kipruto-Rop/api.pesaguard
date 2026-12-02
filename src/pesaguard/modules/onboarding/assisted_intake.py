@@ -19,7 +19,7 @@ from communications.core.enums import CommunicationChannel, CommunicationPriorit
 from communications.core.interfaces import CommunicationProvider, NotificationRequest
 from communications.providers.factory import build_default_provider_for_channel
 from flask import Blueprint, current_app, jsonify, request
-from models import (
+from pesaguard_backend_pipeline.models import (
     AssistedOnboardingCase,
     AssistedOnboardingRequest,
     AssistedOnboardingRequestEvent,

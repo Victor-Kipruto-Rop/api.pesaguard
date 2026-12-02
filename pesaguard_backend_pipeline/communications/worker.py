@@ -9,4 +9,7 @@ if str(_SRC_ROOT) not in sys.path:
 
 from pesaguard.workers.notifications import worker as _worker
 
+if __name__ == "__main__":
+    _worker.main()
+
 sys.modules[__name__] = _worker

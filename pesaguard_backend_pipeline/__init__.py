@@ -25,6 +25,7 @@ for module_name in [
     "health",
     "init_db",
     "logging_utils",
+    "normalization",
     "observability",
     "producer",
     "rate_limiter",
@@ -34,6 +35,7 @@ for module_name in [
     "tenant_org_routes",
     "tenant_settings",
     "validators",
+    "workflow_models",
 ]:
     try:
         module = importlib.import_module(f"pesaguard_backend_pipeline.{module_name}")

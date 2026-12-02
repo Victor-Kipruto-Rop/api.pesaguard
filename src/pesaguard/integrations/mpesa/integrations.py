@@ -7,8 +7,8 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from action_audit import ActionAuditRecord, persist_audit_event
-from models import (
+from pesaguard_backend_pipeline.action_audit import ActionAuditRecord, persist_audit_event
+from pesaguard_backend_pipeline.models import (
     MpesaCallbackEndpoint,
     MpesaIntegration,
     MpesaServiceConfiguration,

@@ -34,14 +34,12 @@ from sqlalchemy import (
     String,
     Text,
     and_,
-    create_engine,
     inspect,
     or_,
     text,
 )
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import declarative_base, sessionmaker
-from sqlalchemy.pool import StaticPool
+from sqlalchemy.orm import declarative_base
 
 from pesaguard.core.config.environment import (
     required_env,
@@ -56,6 +54,7 @@ from pesaguard.core.config.environment import (
     validate_provider_encryption_environment,
     validate_trusted_proxy_environment,
 )
+from pesaguard.infrastructure.database import create_database_engine, create_session_factory
 
 logger = logging.getLogger("pesaguard.auth_rbac")
 _DEV_AUTH_BYPASS_ENV_NAMES = (
@@ -407,7 +406,7 @@ def _account_authorization_context(
                 UserAccount,
             )
         except ImportError:
-            from models import Organization, OrganizationMembership, UserAccount
+            from pesaguard_backend_pipeline.models import Organization, OrganizationMembership, UserAccount
 
         account = session.query(
             UserAccount.status,
@@ -686,25 +685,20 @@ def _ensure_revocation_store_ready() -> None:
         try:
             if _RevocationSession is None:
                 database_url = required_env("DATABASE_URL")
-                if database_url.startswith("sqlite"):
-                    engine_kwargs = {"connect_args": {"check_same_thread": False}}
-                    if database_url in {"sqlite://", "sqlite:///:memory:"}:
-                        engine_kwargs["poolclass"] = StaticPool
-                    engine = create_engine(database_url, **engine_kwargs)
-                else:
-                    engine = create_engine(
-                        database_url,
-                        pool_pre_ping=True,
-                        pool_size=int(os.getenv("DB_POOL_SIZE", "5")),
-                        max_overflow=int(os.getenv("DB_MAX_OVERFLOW", "10")),
-                    )
+                engine = create_database_engine(
+                    database_url,
+                    pool_size=5,
+                    max_overflow=10,
+                    connect_timeout=None,
+                    sqlite_pool_mode="static_memory",
+                )
                 try:
                     from metrics import instrument_engine_query_timing
                     instrument_engine_query_timing(engine)
                 except Exception:
                     logger.debug("Revocation store engine query timing instrumentation skipped.", exc_info=True)
                 _revocation_engine = engine
-                _RevocationSession = sessionmaker(bind=engine, expire_on_commit=False)
+                _RevocationSession = create_session_factory(engine)
             engine = _revocation_engine
             required_tables = {"revoked_tokens", "refresh_token_records", "user_accounts"}
             missing_tables = {
@@ -1171,7 +1165,7 @@ class AuthRBAC:
                     ServiceIdentity,
                 )
             except ImportError:
-                from models import ApiClientIdentity, ServiceIdentity
+                from pesaguard_backend_pipeline.models import ApiClientIdentity, ServiceIdentity
 
             if principal_type == "service":
                 record = session.query(ServiceIdentity).filter_by(
@@ -1912,7 +1906,7 @@ class AuthRBAC:
     @classmethod
     def revoke_api_key(cls, key_id: str, tenant_id: str, reason: str = "api key revoked") -> None:
         """Mark a tenant API key as no longer trusted."""
-        from models import ApiKeyRecord
+        from pesaguard_backend_pipeline.models import ApiKeyRecord
 
         _ensure_revocation_store_ready()
         session = _RevocationSession()
@@ -1929,7 +1923,7 @@ class AuthRBAC:
     @classmethod
     def revoke_service_credential(cls, credential_id: str, tenant_id: str, reason: str = "service credential revoked") -> None:
         """Mark a workload/service credential as revoked."""
-        from models import ServiceCredentialRecord
+        from pesaguard_backend_pipeline.models import ServiceCredentialRecord
 
         _ensure_revocation_store_ready()
         session = _RevocationSession()
@@ -1947,7 +1941,7 @@ class AuthRBAC:
     @classmethod
     def revoke_user_access(cls, user_id: str, tenant_id: str, reason: str = "user revocation") -> None:
         """Terminate all sessions, refresh tokens, and per-user credentials for a user."""
-        from models import ApiKeyRecord, ServiceCredentialRecord, UserSession
+        from pesaguard_backend_pipeline.models import ApiKeyRecord, ServiceCredentialRecord, UserSession
 
         _ensure_revocation_store_ready()
         session = _RevocationSession()
@@ -1991,7 +1985,7 @@ class AuthRBAC:
     @classmethod
     def revoke_device_access(cls, device_id: str, tenant_id: str, reason: str = "device revocation") -> None:
         """End all sessions and refresh tokens associated with a specific device."""
-        from models import UserSession
+        from pesaguard_backend_pipeline.models import UserSession
 
         _ensure_revocation_store_ready()
         session = _RevocationSession()
@@ -2010,7 +2004,7 @@ class AuthRBAC:
     @classmethod
     def revoke_session_access(cls, session_id: str, tenant_id: str | None = None, reason: str = "session revocation") -> None:
         """Close one specific user session and its refresh family."""
-        from models import UserSession
+        from pesaguard_backend_pipeline.models import UserSession
 
         _ensure_revocation_store_ready()
         session = _RevocationSession()
@@ -2031,7 +2025,7 @@ class AuthRBAC:
     @classmethod
     def emergency_global_revocation(cls, reason: str = "emergency global revocation") -> None:
         """Immediately disable all active sessions, refresh tokens, and trusted API credentials."""
-        from models import ApiKeyRecord, ServiceCredentialRecord, UserSession
+        from pesaguard_backend_pipeline.models import ApiKeyRecord, ServiceCredentialRecord, UserSession
 
         _ensure_revocation_store_ready()
         session = _RevocationSession()
@@ -2086,7 +2080,7 @@ class AuthRBAC:
                     OrganizationMembership,
                 )
             except ImportError:
-                from models import (
+                from pesaguard_backend_pipeline.models import (
                     IAMPermission,
                     IAMRole,
                     IAMRoleBinding,
@@ -2179,7 +2173,7 @@ class AuthRBAC:
         try:
             from pesaguard_backend_pipeline.models import ApiKeyRecord
         except ImportError:
-            from models import ApiKeyRecord
+            from pesaguard_backend_pipeline.models import ApiKeyRecord
 
         key_hash = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
         session = _RevocationSession()
@@ -2238,7 +2232,7 @@ def _organization_verification_is_pending(user: User) -> bool:
     try:
         from pesaguard_backend_pipeline.models import Organization, UserAccount
     except ImportError:
-        from models import Organization, UserAccount
+        from pesaguard_backend_pipeline.models import Organization, UserAccount
 
     session = _RevocationSession()
     try:
@@ -2288,7 +2282,7 @@ def _organization_lifecycle_restricts_access(user: User) -> bool:
         try:
             from pesaguard_backend_pipeline.models import Organization, UserAccount
         except ImportError:
-            from models import Organization, UserAccount
+            from pesaguard_backend_pipeline.models import Organization, UserAccount
 
         _ensure_revocation_store_ready()
         session = _RevocationSession()
@@ -2575,7 +2569,7 @@ def require_auth(required_permission: str | None = None):
 
             g.user = user
             try:
-                from logging_utils import bind_observability_context
+                from pesaguard_backend_pipeline.logging_utils import bind_observability_context
                 bind_observability_context(tenant_id=user.tenant_id)
             except Exception:
                 logger.debug("Unable to bind authenticated observability context", exc_info=True)

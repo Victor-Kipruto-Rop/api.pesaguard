@@ -16,10 +16,10 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
-from action_audit import ActionAuditRecord, persist_audit_event
+from pesaguard_backend_pipeline.action_audit import ActionAuditRecord, persist_audit_event
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from models import PaymentProvider
+from pesaguard_backend_pipeline.models import PaymentProvider
 from sqlalchemy.orm import Session, sessionmaker
 
 _SECRET_FIELDS = (

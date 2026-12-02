@@ -13,10 +13,8 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
-
 from observability import capture_exception, init_sentry
+from pesaguard.infrastructure.database import create_database_engine, create_session_factory
 
 logger = logging.getLogger("pesaguard.background_tasks")
 
@@ -28,19 +26,14 @@ DATABASE_URL = required_env("DATABASE_URL")
 OUTBOX_MAX_ATTEMPTS = max(1, int(os.getenv("OUTBOX_MAX_ATTEMPTS", "5")))
 
 # Global thread-safe engine for task-level database persistence
-if DATABASE_URL.startswith("sqlite"):
-    _task_db_engine = create_engine(
-        DATABASE_URL,
-        connect_args={"check_same_thread": False},
-    )
-else:
-    _task_db_engine = create_engine(
-        DATABASE_URL,
-        pool_pre_ping=True,
-        pool_size=int(os.getenv("DB_POOL_SIZE", "5")),
-        max_overflow=int(os.getenv("DB_MAX_OVERFLOW", "10")),
-    )
-TaskSessionLocal = sessionmaker(bind=_task_db_engine, expire_on_commit=False)
+_task_db_engine = create_database_engine(
+    DATABASE_URL,
+    pool_size=int(os.getenv("DB_POOL_SIZE", "5")),
+    max_overflow=int(os.getenv("DB_MAX_OVERFLOW", "10")),
+    connect_timeout=None,
+    sqlite_pool_mode="sqlalchemy_default",
+)
+TaskSessionLocal = create_session_factory(_task_db_engine)
 
 try:
     from metrics import instrument_engine_query_timing
@@ -380,7 +373,7 @@ def replay_dead_letter_job(dead_letter_id: str, tenant_id: str) -> None:
     from models import DeadLetter
     from producer import publish_transaction_event
 
-    session_factory = sessionmaker(bind=_task_db_engine, expire_on_commit=False)
+    session_factory = create_session_factory(_task_db_engine)
     with session_factory() as session:
         entry = session.query(DeadLetter).filter(
             DeadLetter.id == dead_letter_id,

@@ -9,9 +9,9 @@ from datetime import datetime, timezone
 from decimal import InvalidOperation
 from typing import Any, Dict, Mapping, Optional
 
-from event_store import EventStore, ProcessResult, provider_account_id
+from pesaguard_backend_pipeline.event_store import EventStore, ProcessResult, provider_account_id
 from idempotency import derive_idempotency_key
-from normalization import (
+from pesaguard_backend_pipeline.normalization import (
     NormalizationError,
     normalize_amount,
     normalize_currency,

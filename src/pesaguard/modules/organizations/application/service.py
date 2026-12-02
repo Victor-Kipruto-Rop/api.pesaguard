@@ -7,7 +7,7 @@ from typing import Any, Dict, Optional
 
 from sqlalchemy.orm import Session, sessionmaker
 
-from models import (
+from pesaguard_backend_pipeline.models import (
     Department,
     Organization,
     OrganizationMembership,

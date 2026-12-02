@@ -14,8 +14,8 @@ from sqlalchemy.orm import Session
 
 from api_validation import ApiContractError, validate_transaction_create, validate_transaction_response
 from auth_rbac import TENANT_ID_PATTERN, get_current_user, require_auth
-from event_store import EventStore, ProcessResult
-from models import (
+from pesaguard_backend_pipeline.event_store import EventStore, ProcessResult
+from pesaguard_backend_pipeline.models import (
     Discrepancy,
     ExpectedLedgerEntry,
     FraudRiskAssessment,
@@ -28,7 +28,7 @@ from models import (
     Transaction,
     TransactionEvent,
 )
-from workflow_models import ManualMatchAssociation
+from pesaguard_backend_pipeline.workflow_models import ManualMatchAssociation
 
 
 def _tenant_context():
@@ -509,9 +509,28 @@ def create_transaction_blueprint(
                 .limit(per_page)
                 .all()
             )
+            transaction_ids = {item.transaction_id for item in rows}
+            transactions_query = session.query(Transaction).filter(
+                Transaction.tenant_id == tenant_id,
+                Transaction.trans_id.in_(transaction_ids),
+            )
+            if account_ids is not None:
+                transactions_query = transactions_query.filter(
+                    Transaction.provider_account_id.in_(sorted(account_ids))
+                    if account_ids
+                    else Transaction.id == "__no_organization_transactions__"
+                )
+            transaction_records: dict[str, list[str]] = {}
+            for transaction in transactions_query.all():
+                transaction_records.setdefault(transaction.trans_id, []).append(transaction.id)
             items = [{
                 "id": item.id,
                 "transaction_id": item.transaction_id,
+                "transaction_record_id": (
+                    transaction_records[item.transaction_id][0]
+                    if len(transaction_records.get(item.transaction_id, [])) == 1
+                    else None
+                ),
                 "status": item.status,
                 "match_score": float(item.match_score),
                 "has_matched_record": item.matched_record is not None,

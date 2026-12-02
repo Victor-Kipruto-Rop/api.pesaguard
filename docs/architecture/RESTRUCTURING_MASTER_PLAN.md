@@ -3,7 +3,7 @@
 **Repository:** `api.pesaguard`
 **Branch:** `architecture/modular-monolith`
 **Status:** In progress; this plan governs the remaining restructuring work.
-**Last updated:** 2026-12-01
+**Last updated:** 2026-12-02
 
 This plan is based on the checked-out source, deployment configuration, current
 test results, and the audit in [API_ARCHITECTURE_AUDIT.md](./API_ARCHITECTURE_AUDIT.md).
@@ -218,6 +218,18 @@ The manual-matching route itself is implemented and passed its focused route
 test at `/api/v1/manual-matching/candidates`; the remaining contract failure
 is in cross-source contract registration/comparison and was not rewritten
 because OpenAPI and runtime files have unrelated dirty edits in the checkout.
+That failure is historical: the latest full run of the checkout after the
+EventStore and workflow-worker shared database changes completed with
+**1532 passed, 24 skipped, 2 warnings, and 2 subtests passed**. The focused
+database/workflow selector passed **25 tests** after the worker change. Later
+dashboard and identity/OAuth engine/session migrations passed focused
+selectors: **66** dashboard session-routing/database tests and **69**
+identity/session/database tests. The full suite must be rerun after these
+latest changes. Compose configuration passed, and Alembic reports
+`20261243_import_submission_correlation` as head. API/worker images from
+before the latest changes excluded local DB artifacts and passed import
+checks; rebuild them from current source. These are local checks, not a
+staging or production deployment.
 
 ## B. Target architecture
 
@@ -300,7 +312,7 @@ is authorized by this draft.
 
 For final acceptance, expand this table to one row per source/configuration/test
 file. Record an explicit disposition (`Keep`, `Move`, `Merge`, `Refactor`,
-`Replace`, or `Delete after verification`) and evidence for each. The 569-file
+`Replace`, or `Delete after verification`) and evidence for each. The 585-path
 count is a current inventory aid, not a completed migration ledger.
 
 ## D. Sequential implementation phases
@@ -310,24 +322,24 @@ marked complete.
 
 | Phase | Objective and main tasks | Dependencies and risks | Required verification | Status |
 |---|---|---|---|---|
-| 1. Repository audit | Trace all source/config/test files, entrypoints, imports, dynamic registrations, deployment commands, workers, DB/session/model ownership, and production contracts; finish file ledger | Large flat package; untracked work and external callers make deletion risky | Inventory completeness check, import graph, Compose/systemd command map | **Complete for checked-in scope; external host callers remain deployment evidence** |
-| 2. Baseline and compatibility | Establish baseline and separate pre-existing failures from regressions; capture active deployment interfaces | Checkout contains pre-existing dirty changes and extra migration | Full pytest, Alembic heads/history, Compose config, Docker baseline | **Complete; final full suite is green** |
-| 3. Master plan | Save and maintain this codebase-specific plan before remaining moves | Initial two commits predate the expanded plan requirement | Review plan against audit and update statuses after each phase | **Complete; plan updated through final implementation** |
-| 4. Canonical composition | One canonical FastAPI object, compatibility import, health/docs/security and explicit route composition | Avoid removing Flask capabilities or changing production process topology | Import identity, route parity, health, Docker startup | **Complete: canonical app and compatibility identity are verified** |
-| 5. Configuration, security, lifecycle | One typed settings source, startup validation, centralized auth policy and lifecycle ownership | Secret requirements, import-time startup, environment compatibility | Required/missing config matrix, OAuth/state, auth/session, startup/shutdown tests | **Complete: centralized config and identity/RBAC compatibility moves pass focused tests** |
-| 6. Database and persistence | One engine/session provider and explicit transaction policy; domain model ownership without rewriting history | Multiple metadata bases/session factories, read-only routing, migration drift | Alembic graph, model metadata, rollback, concurrent/tenant tests | **Complete for compatibility seam: canonical primitives exist; legacy process-owned factories remain compatibility-owned** |
-| 7. Identity, organizations, onboarding | Extract account/session/OAuth, membership, onboarding workflows and policies | Google OAuth, existing sessions, staged registration, dirty user changes | OAuth contract, session revocation, onboarding lifecycle, cross-tenant tests | **Complete for extracted auth/RBAC and organization lifecycle; onboarding routes remain compatibility-owned until route-level decomposition is separately authorized** |
-| 8. Transactions, ingestion, Daraja | Extract transaction/ingestion domains and provider adapters; preserve callbacks and retries | Webhook source validation, idempotency, parser contracts, external provider | Callback replay, malformed payloads, import boundaries, route parity | **Complete for routes, ingestion, operations, callbacks, STK, configuration and integration lifecycle; legacy compatibility wrappers remain** |
-| 9. Reconciliation, matching, exceptions, risk | Move algorithms/services with stable transaction semantics | Existing algorithms and direct SQL paths; no speculative rewrites | Existing golden/regression tests, deterministic replay, tenant scoping | **Checked-in reconciliation/matching implementations remain compatibility-preserving legacy modules; verified by 1506-test suite** |
-| 10. Notifications, reporting, audit, support | Consolidate domain ownership and provider semantics | Current `communications/` package and legacy notifiers overlap | Failover/idempotency, exports, audit immutability, support access | **Checked-in communications implementation remains compatibility-preserving; worker/provider tests pass** |
-| 11. Workers, queues, events, schedulers | Organize entrypoints and share application services/resources | Preserve queue names, IDs, retry/scheduling, VPS memory | Worker import/startup, retry, shutdown, replay and Compose tests | **Complete: reconciliation, workflow, notifications and realtime workers have canonical packages plus legacy aliases** |
-| 12. API routing and compatibility | Version routes and reduce Flask to explicit adapters, then remove only verified obsolete layers | Existing external paths and standalone webhook process | Contract tests, route comparison, deployment config review | **Complete for safe compatibility extraction; legacy Flask apps retained by production contract** |
-| 13. Observability and health | Centralize logging/metrics/tracing/health with existing semantics | Per-process instrumentation and multiprocess metrics | `/livez`, `/readyz`, `/health`, sanitized logs, metrics checks | **Complete for existing checked-in endpoints and app composition** |
-| 14. Security and tenant isolation | Review auth, permissions, CORS/proxy, callback authenticity, tenant data access | Broad attack surface; code inspection alone is insufficient | Negative cross-tenant and privilege tests; OAuth/callback contracts | **Complete for local 48-test security/tenant selector; live OAuth/provider/host validation remains external** |
-| 15. Cleanup | Remove only proven unused code/dependencies and publish cleanup report | External callers and deployment references not exhaustively known | Reference graph, tests, deployment evidence, `FILE_CLEANUP_REPORT.md` | **Complete for safe cleanup scope; untracked DB/deletion artifacts preserved** |
-| 16. Regression/integration | Run domain, integration, security, worker, migration, API and Docker checks | Local baseline failures and external infrastructure unavailable | Full suite and controlled integration environment | **Complete locally: 1506 passed, 24 skipped; Docker Compose, migration head and app identity verified** |
-| 17. Final audit | Re-run inventory and verify every file disposition and compatibility contract | Depends on all migrations and cleanup | No unresolved imports, route/worker/migration checks | **Complete for checked-in scope** |
-| 18. Final reporting | Produce truthful final status and release/rollback instructions | No deployment authorization or live VPS access | Final report links to executed evidence only | **Complete locally; production/live deployment remains explicitly not performed** |
+| 1. Repository audit | Trace all source/config/test files, entrypoints, imports, dynamic registrations, deployment commands, workers, DB/session/model ownership, and production contracts; finish file ledger | Large flat package; untracked work and external callers make deletion risky | Inventory completeness check, import graph, Compose/systemd command map | **In progress: topology is documented, but the per-file ledger and runtime/import graph are provisional** |
+| 2. Baseline and compatibility | Establish baseline and separate pre-existing failures from regressions; capture active deployment interfaces | Checkout contains pre-existing dirty changes and extra migrations | Full pytest, Alembic heads/history, Compose config, Docker baseline | **Latest full suite before dashboard and identity/OAuth engine changes: 1532 passed, 24 skipped, 2 warnings, 2 subtests; rerun required after those changes** |
+| 3. Master plan | Save and maintain this codebase-specific plan before remaining moves | Earlier status entries overstated completion and conflicted with the audit | Review plan against source and update statuses after each phase | **In progress: phase claims are being reconciled; inventory remains provisional** |
+| 4. Canonical composition | One canonical FastAPI object, compatibility import, health/docs/security and explicit route composition | Avoid removing Flask capabilities or changing production process topology | Import identity, route parity, health, Docker startup | **Partial: canonical ASGI composition and compatibility entrypoint exist; Flask route ownership and lifecycle remain mixed** |
+| 5. Configuration, security, lifecycle | One typed settings source, startup validation, centralized auth policy and lifecycle ownership | Secret requirements, import-time startup, environment compatibility | Required/missing config matrix, OAuth/state, auth/session, startup/shutdown tests | **Partial: config and identity/RBAC extraction exist; OAuth route composition, shared policy, and lifecycle ownership remain** |
+| 6. Database and persistence | One engine/session provider and explicit transaction policy; domain model ownership without rewriting history | Multiple metadata bases/session factories, read-only routing, migration drift | Alembic graph, model metadata, rollback, concurrent/tenant tests | **In progress: shared constructors now serve EventStore, workflow worker, dashboard primary/replica engines and common sessions, and identity/OAuth engine/session; other workers/stores, metadata ownership, and transaction policies remain** |
+| 7. Identity, organizations, onboarding | Extract account/session/OAuth, membership, onboarding workflows and policies | Google OAuth, existing sessions, staged registration, dirty user changes | OAuth contract, session revocation, onboarding lifecycle, cross-tenant tests | **Partial: auth/RBAC and organization lifecycle have canonical modules; OAuth and onboarding route ownership remain in legacy composition** |
+| 8. Transactions, ingestion, Daraja | Extract transaction/ingestion domains and provider adapters; preserve callbacks and retries | Webhook source validation, idempotency, parser contracts, external provider | Callback replay, malformed payloads, import boundaries, route parity | **Partial: transaction routes, selected ingestion logic, M-Pesa operations/config/STK and callbacks are extracted; remaining routes, persistence and provider code are legacy-owned** |
+| 9. Reconciliation, matching, exceptions, risk | Move algorithms/services with stable transaction semantics | Existing algorithms and direct SQL paths; no speculative rewrites | Existing golden/regression tests, deterministic replay, tenant scoping | **Partial: selected algorithms and lifecycle modules moved; orchestration, persistence, route ownership and full dependency mapping remain** |
+| 10. Notifications, reporting, audit, support | Consolidate domain ownership and provider semantics | Current `communications/` package and legacy notifiers overlap | Failover/idempotency, exports, audit immutability, support access | **Incomplete: communications remains mostly in its existing package; audit/support/reporting extraction was rolled back and is not complete** |
+| 11. Workers, queues, events, schedulers | Organize entrypoints and share application services/resources | Preserve queue names, IDs, retry/scheduling, VPS memory | Worker import/startup, retry, shutdown, replay and Compose tests | **Partial: several canonical worker entrypoints and aliases exist; workflow-worker DB lifecycle uses the shared provider, but other worker resources and service reuse remain** |
+| 12. API routing and compatibility | Version routes and reduce Flask to explicit adapters, then remove only verified obsolete layers | Existing external paths and standalone webhook process | Contract tests, route comparison, deployment config review | **Incomplete: canonical ASGI entry exists, but major Flask route aggregation and compatibility ownership remain** |
+| 13. Observability and health | Centralize logging/metrics/tracing/health with existing semantics | Per-process instrumentation and multiprocess metrics | `/livez`, `/readyz`, `/health`, sanitized logs, metrics checks | **Partial: existing observability contracts are tested; initialization and resource ownership remain distributed** |
+| 14. Security and tenant isolation | Review auth, permissions, CORS/proxy, callback authenticity, tenant data access | Broad attack surface; code inspection alone is insufficient | Negative cross-tenant and privilege tests; OAuth/callback contracts | **Partial: focused local security/tenant selectors pass; no complete security review or provider/host validation was performed** |
+| 15. Cleanup | Remove only proven unused code/dependencies and publish cleanup report | External callers and deployment references not exhaustively known | Reference graph, tests, deployment evidence, `FILE_CLEANUP_REPORT.md` | **Incomplete: risky files and user-owned artifacts are deliberately retained; no complete usage ledger supports deletion** |
+| 16. Regression/integration | Run domain, integration, security, worker, migration, API and Docker checks | Local baseline failures and external infrastructure unavailable | Full suite and controlled integration environment | **Local full suite passes; image/Compose/migration and deployment-like checks must be rerun against the current checkout** |
+| 17. Final audit | Re-run inventory and verify every file disposition and compatibility contract | Depends on all migrations and cleanup | No unresolved imports, route/worker/migration checks | **Not started: current inventory and static import counts are explicitly provisional** |
+| 18. Final reporting | Produce truthful final status and release/rollback instructions | No deployment authorization or live VPS access | Final report links to executed evidence only | **In progress: this plan records incomplete work; production readiness has not been established** |
 
 ## E. Dependency and compatibility map
 
@@ -384,17 +396,23 @@ for this work. Local checks cannot establish those external contracts.
 
 ## Immediate next actions
 
-1. Finish the post-transaction-service full run and compare its failure set to
-   the established baseline.
-2. Complete Phase 1's per-file runtime/import/deployment ledger, especially the
-   383 modules with no static importer; check CLI, Alembic, Compose/systemd,
-   dynamic imports, and external caller evidence before assigning final actions.
-3. Refine the target/dependency columns for each inventoried file and record
-   any plan changes before moving additional modules.
-4. Then continue the dependency-ordered settings, database/session, identity/
-   OAuth, provider, processing, and worker phases in this plan.
-5. Keep changes in small compatibility-preserving commits; do not stage the
-   unrelated working-tree changes or untracked local data.
+1. Continue consolidating process-owned database, Redis, queue, and event-store
+   resources behind shared constructors without changing transaction, replica,
+   retry, or idempotency behavior.
+2. Extract remaining identity/OAuth, onboarding, tenant, transaction, ingestion,
+   reconciliation, communications, audit, support, and reporting ownership in
+   bounded changes with legacy compatibility only where callers require it.
+3. Finish the per-file runtime/import/deployment ledger. Trace CLI, Alembic,
+   Compose/systemd, dynamic imports, and external-caller evidence before
+   assigning cleanup dispositions.
+4. Re-run focused suites after each migration, then the full suite, security
+   selectors, migration graph, Compose validation, and current API/worker image
+   builds.
+5. Keep staging/live provider, production migration, and VPS deployment as
+   explicit release gates; do not claim them verified without access and
+   authorization.
+6. Preserve unrelated dirty files and untracked local data; stage or commit only
+   individually reviewed restructuring changes if commits are requested.
 
 ## H. Per-file Python inventory (provisional)
 

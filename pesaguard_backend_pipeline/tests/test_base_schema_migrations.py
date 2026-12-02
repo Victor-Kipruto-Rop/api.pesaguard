@@ -32,6 +32,254 @@ def load_migration(filename):
 
 
 class BaseSchemaMigrationTests(unittest.TestCase):
+    def test_column_mapping_draft_migration_round_trips_and_protects_rows(self):
+        migration = load_migration("20261238_column_mapping_drafts.py")
+        self.assertEqual(migration.down_revision, "20261237_manual_match_associations")
+
+        engine = sa.create_engine("sqlite://")
+        try:
+            with engine.begin() as connection:
+                connection.execute(sa.text(
+                    "CREATE TABLE tenant_workflow_records ("
+                    "id VARCHAR(64) PRIMARY KEY, "
+                    "domain VARCHAR(40) NOT NULL, "
+                    "CONSTRAINT ck_workflow_domain CHECK (domain IN ("
+                    "'reconciliation_run','matching_rule','data_quality_finding',"
+                    "'scheduled_reconciliation','settlement_review','refund_reversal_request',"
+                    "'report_definition','report_run','fraud_investigation','privacy_request',"
+                    "'support_case','manual_match_proposal')))"
+                ))
+                context = MigrationContext.configure(connection)
+                with Operations.context(context):
+                    migration.upgrade()
+
+                connection.execute(sa.text(
+                    "INSERT INTO tenant_workflow_records (id, domain) "
+                    "VALUES ('mapping-draft', 'column_mapping')"
+                ))
+                with Operations.context(context):
+                    with self.assertRaisesRegex(RuntimeError, "mapping drafts exist"):
+                        migration.downgrade()
+                connection.execute(sa.text(
+                    "DELETE FROM tenant_workflow_records WHERE id = 'mapping-draft'"
+                ))
+                with Operations.context(context):
+                    migration.downgrade()
+                with self.assertRaises(sa.exc.IntegrityError):
+                    connection.execute(sa.text(
+                        "INSERT INTO tenant_workflow_records (id, domain) "
+                        "VALUES ('mapping-draft', 'column_mapping')"
+                    ))
+        finally:
+            engine.dispose()
+
+    def test_validation_rule_draft_migration_round_trips_and_protects_rows(self):
+        migration = load_migration("20261239_validation_rule_drafts.py")
+        self.assertEqual(migration.down_revision, "20261238_column_mapping_drafts")
+
+        engine = sa.create_engine("sqlite://")
+        try:
+            with engine.begin() as connection:
+                connection.execute(sa.text(
+                    "CREATE TABLE tenant_workflow_records ("
+                    "id VARCHAR(64) PRIMARY KEY, "
+                    "domain VARCHAR(40) NOT NULL, "
+                    "CONSTRAINT ck_workflow_domain CHECK (domain IN ("
+                    "'reconciliation_run','matching_rule','data_quality_finding',"
+                    "'scheduled_reconciliation','settlement_review','refund_reversal_request',"
+                    "'report_definition','report_run','fraud_investigation','privacy_request',"
+                    "'support_case','manual_match_proposal','column_mapping')))"
+                ))
+                context = MigrationContext.configure(connection)
+                with Operations.context(context):
+                    migration.upgrade()
+
+                connection.execute(sa.text(
+                    "INSERT INTO tenant_workflow_records (id, domain) "
+                    "VALUES ('validation-draft', 'validation_rule')"
+                ))
+                with Operations.context(context):
+                    with self.assertRaisesRegex(RuntimeError, "rule drafts exist"):
+                        migration.downgrade()
+                connection.execute(sa.text(
+                    "DELETE FROM tenant_workflow_records WHERE id = 'validation-draft'"
+                ))
+                with Operations.context(context):
+                    migration.downgrade()
+                with self.assertRaises(sa.exc.IntegrityError):
+                    connection.execute(sa.text(
+                        "INSERT INTO tenant_workflow_records (id, domain) "
+                        "VALUES ('validation-draft', 'validation_rule')"
+                    ))
+        finally:
+            engine.dispose()
+
+    def test_import_pipeline_stage_migration_round_trips_and_protects_history(self):
+        migration = load_migration("20261240_import_pipeline_stages.py")
+        self.assertEqual(migration.down_revision, "20261239_validation_rule_drafts")
+
+        engine = sa.create_engine("sqlite://")
+        try:
+            with engine.begin() as connection:
+                connection.execute(sa.text(
+                    "CREATE TABLE import_jobs ("
+                    "id VARCHAR(64) PRIMARY KEY)"
+                ))
+                context = MigrationContext.configure(connection)
+                with Operations.context(context):
+                    migration.upgrade()
+
+                columns = {
+                    column["name"]
+                    for column in sa.inspect(connection).get_columns("import_jobs")
+                }
+                self.assertIn("current_stage", columns)
+                self.assertIn("pipeline_stage_history", columns)
+
+                connection.execute(sa.text(
+                    "INSERT INTO import_jobs (id, current_stage, pipeline_stage_history) "
+                    "VALUES ('import-with-stages', 'completed', '[]')"
+                ))
+                with Operations.context(context):
+                    with self.assertRaisesRegex(RuntimeError, "stage history exists"):
+                        migration.downgrade()
+                connection.execute(sa.text(
+                    "DELETE FROM import_jobs WHERE id = 'import-with-stages'"
+                ))
+                with Operations.context(context):
+                    migration.downgrade()
+                downgraded_columns = {
+                    column["name"]
+                    for column in sa.inspect(connection).get_columns("import_jobs")
+                }
+                self.assertNotIn("current_stage", downgraded_columns)
+                self.assertNotIn("pipeline_stage_history", downgraded_columns)
+        finally:
+            engine.dispose()
+
+    def test_import_column_mapping_migration_round_trips_and_protects_snapshots(self):
+        migration = load_migration("20261241_import_column_mapping_snapshot.py")
+        self.assertEqual(migration.down_revision, "20261240_import_pipeline_stages")
+
+        engine = sa.create_engine("sqlite://")
+        try:
+            with engine.begin() as connection:
+                connection.execute(sa.text(
+                    "CREATE TABLE import_jobs ("
+                    "id VARCHAR(64) PRIMARY KEY)"
+                ))
+                context = MigrationContext.configure(connection)
+                with Operations.context(context):
+                    migration.upgrade()
+
+                columns = {
+                    column["name"]
+                    for column in sa.inspect(connection).get_columns("import_jobs")
+                }
+                self.assertTrue({
+                    "column_mapping_id",
+                    "column_mapping_version",
+                    "column_mapping_snapshot",
+                }.issubset(columns))
+                connection.execute(sa.text(
+                    "INSERT INTO import_jobs "
+                    "(id, column_mapping_id, column_mapping_version, column_mapping_snapshot) "
+                    "VALUES ('mapped-import', 'mapping-1', 1, '{}')"
+                ))
+                with Operations.context(context):
+                    with self.assertRaisesRegex(RuntimeError, "mapped import jobs exist"):
+                        migration.downgrade()
+                connection.execute(sa.text("DELETE FROM import_jobs WHERE id = 'mapped-import'"))
+                with Operations.context(context):
+                    migration.downgrade()
+                downgraded = {
+                    column["name"]
+                    for column in sa.inspect(connection).get_columns("import_jobs")
+                }
+                self.assertTrue(columns.difference({
+                    "column_mapping_id",
+                    "column_mapping_version",
+                    "column_mapping_snapshot",
+                }).issubset(downgraded))
+        finally:
+            engine.dispose()
+
+    def test_import_validation_rule_migration_round_trips_and_protects_snapshots(self):
+        migration = load_migration("20261242_import_validation_rule_snapshots.py")
+        self.assertEqual(migration.down_revision, "20261241_import_column_mapping_snapshot")
+
+        engine = sa.create_engine("sqlite://")
+        try:
+            with engine.begin() as connection:
+                connection.execute(sa.text(
+                    "CREATE TABLE import_jobs (id VARCHAR(64) PRIMARY KEY)"
+                ))
+                context = MigrationContext.configure(connection)
+                with Operations.context(context):
+                    migration.upgrade()
+
+                columns = {
+                    column["name"]
+                    for column in sa.inspect(connection).get_columns("import_jobs")
+                }
+                self.assertIn("validation_rule_snapshots", columns)
+                connection.execute(sa.text(
+                    "INSERT INTO import_jobs (id, validation_rule_snapshots) "
+                    "VALUES ('rule-import', '[]')"
+                ))
+                with Operations.context(context):
+                    with self.assertRaisesRegex(RuntimeError, "selected-rule import jobs exist"):
+                        migration.downgrade()
+                connection.execute(sa.text("DELETE FROM import_jobs WHERE id = 'rule-import'"))
+                with Operations.context(context):
+                    migration.downgrade()
+                downgraded = {
+                    column["name"]
+                    for column in sa.inspect(connection).get_columns("import_jobs")
+                }
+                self.assertNotIn("validation_rule_snapshots", downgraded)
+        finally:
+            engine.dispose()
+
+    def test_import_submission_correlation_migration_preserves_stored_ids(self):
+        migration = load_migration("20261243_import_submission_correlation.py")
+        self.assertEqual(migration.down_revision, "20261242_import_validation_rule_snapshots")
+
+        engine = sa.create_engine("sqlite://")
+        try:
+            with engine.begin() as connection:
+                connection.execute(sa.text(
+                    "CREATE TABLE import_jobs (id VARCHAR(64) PRIMARY KEY)"
+                ))
+                context = MigrationContext.configure(connection)
+                with Operations.context(context):
+                    migration.upgrade()
+
+                columns = {
+                    column["name"]
+                    for column in sa.inspect(connection).get_columns("import_jobs")
+                }
+                self.assertIn("submission_correlation_id", columns)
+                connection.execute(sa.text(
+                    "INSERT INTO import_jobs (id, submission_correlation_id) "
+                    "VALUES ('correlated-import', 'request-correlation-1')"
+                ))
+                with Operations.context(context):
+                    with self.assertRaisesRegex(RuntimeError, "stored IDs exist"):
+                        migration.downgrade()
+                connection.execute(sa.text(
+                    "DELETE FROM import_jobs WHERE id = 'correlated-import'"
+                ))
+                with Operations.context(context):
+                    migration.downgrade()
+                downgraded = {
+                    column["name"]
+                    for column in sa.inspect(connection).get_columns("import_jobs")
+                }
+                self.assertNotIn("submission_correlation_id", downgraded)
+        finally:
+            engine.dispose()
+
     def test_provider_encryption_migration_preserves_mpesa_envelopes(self):
         migration = load_migration("20260908_encrypt_provider_configuration.py")
 
@@ -120,6 +368,93 @@ class BaseSchemaMigrationTests(unittest.TestCase):
                     for column in sa.inspect(connection).get_columns("email_notifications")
                 }
                 self.assertNotIn("provider_message_id", downgraded_columns)
+        finally:
+            engine.dispose()
+
+    def test_manual_match_association_migration_round_trips_and_protects_rows(self):
+        from datetime import datetime, timezone
+
+        migration = load_migration("20261237_manual_match_associations.py")
+        self.assertEqual(migration.down_revision, "20261236_manual_match_proposals")
+
+        metadata = sa.MetaData()
+        sa.Table(
+            "transactions",
+            metadata,
+            sa.Column("id", sa.String(64), primary_key=True),
+            sa.Column("tenant_id", sa.String(128), nullable=False),
+            sa.UniqueConstraint("tenant_id", "id"),
+        )
+        sa.Table(
+            "expected_ledger_entries",
+            metadata,
+            sa.Column("id", sa.String(64), primary_key=True),
+            sa.Column("tenant_id", sa.String(128), nullable=False),
+        )
+        sa.Table(
+            "tenant_workflow_records",
+            metadata,
+            sa.Column("id", sa.String(64), primary_key=True),
+            sa.Column("tenant_id", sa.String(128), nullable=False),
+        )
+
+        engine = sa.create_engine("sqlite://")
+        try:
+            with engine.begin() as connection:
+                metadata.create_all(connection)
+                context = MigrationContext.configure(connection)
+                with Operations.context(context):
+                    migration.upgrade()
+
+                association_constraints = {
+                    constraint["name"]
+                    for constraint in sa.inspect(connection).get_unique_constraints(
+                        "manual_match_associations"
+                    )
+                }
+                self.assertTrue({
+                    "uq_manual_match_association_tenant_transaction",
+                    "uq_manual_match_association_tenant_ledger",
+                    "uq_manual_match_association_tenant_proposal",
+                } <= association_constraints)
+                with Operations.context(context):
+                    migration.downgrade()
+                self.assertNotIn(
+                    "manual_match_associations",
+                    sa.inspect(connection).get_table_names(),
+                )
+
+                with Operations.context(context):
+                    migration.upgrade()
+                connection.execute(sa.text(
+                    "INSERT INTO transactions (id, tenant_id) VALUES "
+                    "('transaction-a', 'tenant-a')"
+                ))
+                connection.execute(sa.text(
+                    "INSERT INTO expected_ledger_entries (id, tenant_id) VALUES "
+                    "('ledger-a', 'tenant-a')"
+                ))
+                connection.execute(sa.text(
+                    "INSERT INTO tenant_workflow_records (id, tenant_id) VALUES "
+                    "('proposal-a', 'tenant-a')"
+                ))
+                connection.execute(
+                    sa.text(
+                        "INSERT INTO manual_match_associations "
+                        "(id, tenant_id, proposal_id, transaction_id, "
+                        "expected_ledger_entry_id, transaction_reference, "
+                        "expected_reference, amount, currency, created_by, "
+                        "reviewed_by, review_reason, created_at) VALUES "
+                        "('association-a', 'tenant-a', 'proposal-a', "
+                        "'transaction-a', 'ledger-a', 'tx-ref', 'ledger-ref', "
+                        "'10.00', 'KES', 'creator-a', 'reviewer-a', 'reviewed', "
+                        ":created_at)"
+                    ),
+                    {"created_at": datetime.now(timezone.utc)},
+                )
+                with self.assertRaisesRegex(RuntimeError, "associations exist"):
+                    with Operations.context(context):
+                        migration.downgrade()
         finally:
             engine.dispose()
 

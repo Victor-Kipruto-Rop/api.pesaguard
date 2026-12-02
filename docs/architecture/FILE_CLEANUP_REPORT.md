@@ -4,6 +4,12 @@
 
 - Added canonical compatibility wrappers instead of deleting active legacy entry points.
 - Preserved untracked `counter_*.db` files and unrelated dirty/untracked checkout data.
+- Added recursive SQLite ignore patterns after verifying nested local databases
+  were otherwise included in the worker image build context; rebuilt both images
+  and confirmed those files were excluded without deleting local data.
+- Added recursive SQLite ignore patterns after verifying nested local databases
+  were otherwise included in the worker image build context; rebuilt both images
+  and confirmed those files were excluded without deleting local data.
 - Did not remove legacy Flask applications with no checked-in external-use evidence.
 - Did not remove Docker, Compose, systemd, Nginx, Nginx, migrations, or deployment scripts.
 - Did not remove or rewrite migration history.

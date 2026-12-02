@@ -1976,6 +1976,8 @@ def test_access_application_requires_acknowledgements_and_persists_organization_
     assert accepted.status_code == 201
     with session_factory() as session:
         record = session.query(AssistedOnboardingRequest).one()
+        assert record.request_type == "access_application"
+        assert record.possible_duplicate is False
         details = json.loads(decrypt_value(record.encrypted_details))
         assert details["request_type"] == "access_application"
         assert details["department"] == "Finance operations"
@@ -1989,6 +1991,114 @@ def test_access_application_requires_acknowledgements_and_persists_organization_
         assert "Request type: Access application" in acknowledgement.message
         assert "Trading name: Example" in acknowledgement.message
         assert "Business operating address: 1 Finance Road, Nairobi" in acknowledgement.message
+
+
+def test_access_application_duplicate_is_flagged_for_operations_only(
+    public_contact_client,
+    monkeypatch,
+):
+    client, session_factory, _provider = public_contact_client
+    monkeypatch.delenv("ASSISTED_ONBOARDING_ADMIN_URL", raising=False)
+    first = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        json=valid_assisted_onboarding_payload(
+            request_type="access_application",
+            terms_acknowledgement=True,
+            authorized_submission=True,
+        ),
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert first.status_code == 201
+
+    second_key = str(uuid.uuid4())
+    second_payload = valid_assisted_onboarding_payload(
+        request_type="access_application",
+        work_email=" AMINA.WANJIKU@EXAMPLE.COM ",
+        organization_name=" example  sacco ",
+        registration_number="c12345",
+        terms_acknowledgement=True,
+        authorized_submission=True,
+    )
+    second = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        json=second_payload,
+        headers={"Idempotency-Key": second_key},
+    )
+    assert second.status_code == 201
+    second_result = second.get_json()
+    assert "possible_duplicate" not in second_result
+    assert "duplicate_reference" not in second_result
+
+    replay = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        json=second_payload,
+        headers={"Idempotency-Key": second_key},
+    )
+    assert replay.status_code == 201
+    assert replay.get_json()["reference"] == second_result["reference"]
+
+    principal = User(
+        "operations-admin",
+        "operations-admin",
+        "ops-tenant",
+        ["platform-admin"],
+        ["manage:all_tenants"],
+    )
+    monkeypatch.setattr(
+        AuthRBAC,
+        "verify_token",
+        classmethod(lambda _cls, _token: principal),
+    )
+    monkeypatch.setattr(
+        AuthRBAC,
+        "check_permission",
+        classmethod(lambda _cls, user, permission: permission in user.permissions),
+    )
+    headers = {"Authorization": "Bearer assisted-test-token"}
+
+    queue = client.get(
+        "/auth/onboarding/admin/assisted-requests"
+        "?request_type=access_application&possible_duplicate=true",
+        headers=headers,
+    )
+    assert queue.status_code == 200
+    assert queue.get_json()["total"] == 1
+    duplicate = queue.get_json()["items"][0]
+    assert duplicate["reference"] == second_result["reference"]
+    assert duplicate["request_type"] == "access_application"
+    assert duplicate["possible_duplicate"] is True
+    assert duplicate["duplicate_reference"] == first.get_json()["reference"]
+    assert duplicate["duplicate_match_reasons"] == [
+        "email",
+        "organization_name",
+        "registration_number",
+    ]
+
+    with session_factory() as session:
+        record = session.query(AssistedOnboardingRequest).filter_by(
+            reference_number=second_result["reference"],
+        ).one()
+        assert record.organization_name_fingerprint
+        assert record.registration_number_fingerprint
+        flagged_event = session.query(AssistedOnboardingRequestEvent).filter_by(
+            request_id=record.id,
+            event_type="possible_duplicate_flagged",
+        ).one()
+        assert flagged_event.details == {
+            "matched_reference": first.get_json()["reference"],
+            "match_reasons": ["email", "organization_name", "registration_number"],
+        }
+        assert "email" not in flagged_event.details
+        operations_email = session.query(CommunicationNotification).filter_by(
+            idempotency_key=f"assisted-request:{record.id}:operations",
+        ).one()
+        assert "Possible duplicate flagged for Operations review" in operations_email.message
+        assert first.get_json()["reference"] in operations_email.message
+        assert "https://app.pesaguard.co.ke/onboarding-admin" in operations_email.message
+        requester_email = session.query(CommunicationNotification).filter_by(
+            idempotency_key=f"assisted-request:{record.id}:requester",
+        ).one()
+        assert "Possible duplicate" not in requester_email.message
 
 
 def test_assisted_tracking_link_resend_does_not_disclose_request_existence(public_contact_client):
@@ -2292,6 +2402,15 @@ def test_assisted_case_conversion_is_authorized_idempotent_and_tenant_scoped(
     )
     assert reviewed.status_code == 200
     assert reviewed.get_json()["notification_queued"] is True
+    approved = client.patch(
+        f"/auth/onboarding/admin/assisted-requests/{request_id}",
+        json={
+            "status": "APPROVED",
+            "customer_visible_update": "Your request is approved.",
+        },
+        headers={**headers, "Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert approved.status_code == 200
     converted = client.post(
         f"/auth/onboarding/admin/assisted-requests/{request_id}/convert",
         json={},
@@ -2350,6 +2469,21 @@ def test_assisted_request_review_notifies_customer_idempotently_and_gates_conver
         request_id = session.query(AssistedOnboardingRequest).one().id
     headers = {"Authorization": "Bearer assisted-test-token"}
 
+    initial_detail = client.get(
+        f"/auth/onboarding/admin/assisted-requests/{request_id}",
+        headers=headers,
+    )
+    assert initial_detail.status_code == 200
+    assert set(initial_detail.get_json()["request"]["allowed_transitions"]) == {
+        "CONTACT_PENDING",
+        "CONTACTED",
+        "IN_PROGRESS",
+        "ON_HOLD",
+        "CLOSED",
+        "DUPLICATE",
+        "SPAM",
+    }
+
     premature_conversion = client.post(
         f"/auth/onboarding/admin/assisted-requests/{request_id}/convert",
         json={},
@@ -2368,6 +2502,18 @@ def test_assisted_request_review_notifies_customer_idempotently_and_gates_conver
     )
     assert review.status_code == 200
     assert review.get_json()["notification_queued"] is True
+    reviewing_detail = client.get(
+        f"/auth/onboarding/admin/assisted-requests/{request_id}",
+        headers=headers,
+    )
+    assert set(reviewing_detail.get_json()["request"]["allowed_transitions"]) == {
+        "CONTACT_PENDING",
+        "CONTACTED",
+        "ON_HOLD",
+        "APPROVED",
+        "REJECTED",
+        "CLOSED",
+    }
 
     replay = client.patch(
         f"/auth/onboarding/admin/assisted-requests/{request_id}",
@@ -2405,6 +2551,25 @@ def test_assisted_request_review_notifies_customer_idempotently_and_gates_conver
     assert tracked.status_code == 200
     assert tracked.get_json()["status"] == "IN_PROGRESS"
     assert tracked.get_json()["customer_visible_update"] == "We have started the assisted onboarding process."
+
+    review_in_progress = client.post(
+        f"/auth/onboarding/admin/assisted-requests/{request_id}/convert",
+        json={},
+        headers=headers,
+    )
+    assert review_in_progress.status_code == 409
+
+    approval_key = str(uuid.uuid4())
+    approved = client.patch(
+        f"/auth/onboarding/admin/assisted-requests/{request_id}",
+        json={
+            "status": "APPROVED",
+            "customer_visible_update": "Your access request is approved.",
+        },
+        headers={**headers, "Idempotency-Key": approval_key},
+    )
+    assert approved.status_code == 200
+    assert approved.get_json()["status"] == "APPROVED"
 
     converted = client.post(
         f"/auth/onboarding/admin/assisted-requests/{request_id}/convert",
@@ -2603,6 +2768,15 @@ def test_assisted_request_can_explicitly_link_only_a_matching_tenant_draft(
         headers={**headers, "Idempotency-Key": str(uuid.uuid4())},
     )
     assert reviewed.status_code == 200
+    approved = client.patch(
+        f"/auth/onboarding/admin/assisted-requests/{request_id}",
+        json={
+            "status": "APPROVED",
+            "customer_visible_update": "Your request is approved.",
+        },
+        headers={**headers, "Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert approved.status_code == 200
 
     rejected = client.post(
         f"/auth/onboarding/admin/assisted-requests/{request_id}/convert",

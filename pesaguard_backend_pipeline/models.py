@@ -439,6 +439,13 @@ class ImportJob(Base):
     records_failed = Column(Integer, nullable=False, default=0, server_default="0")
     started_at = Column(DateTime(timezone=True), nullable=True)
     completed_at = Column(DateTime(timezone=True), nullable=True)
+    current_stage = Column(String(32), nullable=True)
+    pipeline_stage_history = Column(JSON, nullable=False, default=list, server_default="[]")
+    submission_correlation_id = Column(String(128), nullable=True)
+    column_mapping_id = Column(String(200), nullable=True)
+    column_mapping_version = Column(Integer, nullable=True)
+    column_mapping_snapshot = Column(JSON, nullable=True)
+    validation_rule_snapshots = Column(JSON, nullable=True)
     status = Column(String(16), nullable=False, default="queued", server_default="queued")
     error_summary = Column(JSON, nullable=False, default=list, server_default="[]")
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
@@ -449,6 +456,11 @@ class ExpectedLedgerEntry(Base):
 
     __tablename__ = "expected_ledger_entries"
     __table_args__ = (
+        UniqueConstraint(
+            "tenant_id",
+            "id",
+            name="uq_expected_ledger_tenant_id",
+        ),
         ForeignKeyConstraint(
             ["import_id", "tenant_id"],
             ["import_jobs.id", "import_jobs.tenant_id"],
@@ -1809,6 +1821,11 @@ class AssistedOnboardingRequest(Base):
         UniqueConstraint("reference_number", name="uq_assisted_request_reference"),
         UniqueConstraint("idempotency_key", name="uq_assisted_request_idempotency"),
         Index("ix_assisted_request_status_created", "status", "created_at"),
+        Index("ix_assisted_request_type_created", "request_type", "created_at"),
+        Index("ix_assisted_request_duplicate_created", "possible_duplicate", "created_at"),
+        Index("ix_assisted_request_work_email", "work_email"),
+        Index("ix_assisted_request_organization_fingerprint", "organization_name_fingerprint"),
+        Index("ix_assisted_request_registration_fingerprint", "registration_number_fingerprint"),
         CheckConstraint(
             "status IN ('RECEIVED', 'CONTACT_PENDING', 'CONTACTED', 'IN_PROGRESS', "
             "'ON_HOLD', 'APPROVED', 'REJECTED', 'CONVERTED_TO_CASE', "
@@ -1828,6 +1845,12 @@ class AssistedOnboardingRequest(Base):
     full_name = Column(String(150), nullable=False)
     work_email = Column(String(254), nullable=False)
     organization_name = Column(String(200), nullable=False)
+    request_type = Column(String(32), nullable=True)
+    possible_duplicate = Column(Boolean, nullable=False, default=False, server_default=text("false"))
+    duplicate_reference = Column(String(40), nullable=True)
+    duplicate_match_reasons = Column(JSON, nullable=False, default=list, server_default="[]")
+    organization_name_fingerprint = Column(String(64), nullable=True)
+    registration_number_fingerprint = Column(String(64), nullable=True)
     status = Column(String(32), nullable=False, default="RECEIVED", server_default="RECEIVED")
     customer_visible_update = Column(String(1000), nullable=True)
     encrypted_details = Column(Text, nullable=False)
