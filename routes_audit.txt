@@ -38,6 +38,10 @@ GET /api/v1/lineage/transactions/<transaction_id> -> read:analytics
 GET /api/v1/metrics/merchants -> read:analytics
 GET /api/v1/operations/outbox -> read:analytics
 GET /api/v1/organizations -> read:settings
+GET /api/v1/transactions/<transaction_id> -> read:transactions
+GET /api/v1/transactions/<transaction_id>/status -> read:transactions
+GET /api/v1/transactions/export -> read:transactions
+GET /api/v1/transactions/search -> read:transactions
 GET /api/v1/organizations/<organization_id> -> read:settings
 GET /api/v1/organizations/<organization_id>/departments -> manage:departments
 GET /api/v1/organizations/<organization_id>/teams -> manage:teams
@@ -48,11 +52,6 @@ GET /auth/devices -> UNMAPPED
 GET /auth/mfa/factors -> UNMAPPED
 GET /auth/mfa/policy -> UNMAPPED
 GET /auth/sessions -> UNMAPPED
-GET /auth/sso/oidc/authorize -> manage:sso
-GET /auth/sso/oidc/callback -> UNMAPPED
-GET /auth/sso/oidc/config -> manage:sso
-GET /auth/sso/policy -> manage:sso
-GET /auth/sso/providers -> manage:sso
 GET /auth/users -> manage:users
 GET /auth/verify -> UNMAPPED
 GET /discrepancies -> read:discrepancies
@@ -121,6 +120,7 @@ POST /api/v1/iam/tenants -> manage:all_tenants
 POST /api/v1/imports -> write:transactions
 POST /api/v1/operations/dead-letters/<dead_letter_id>/replay -> resolve:discrepancies
 POST /api/v1/organizations -> manage:organizations
+POST /api/v1/transactions/<transaction_id>/review -> write:discrepancies
 POST /api/v1/organizations/<organization_id>/approvals -> manage:organizations
 POST /api/v1/organizations/<organization_id>/approvals/<approval_id>/review -> manage:organizations
 POST /api/v1/organizations/<organization_id>/departments -> manage:departments
@@ -172,17 +172,14 @@ POST /auth/security/global-revoke -> manage:settings
 POST /auth/service-credentials/<credential_id>/revoke -> manage:settings
 POST /auth/sessions/<session_id>/renew -> UNMAPPED
 POST /auth/sessions/<session_id>/revoke -> UNMAPPED
-POST /auth/sso/oidc/callback -> UNMAPPED
-POST /auth/sso/oidc/token -> UNMAPPED
-POST /auth/sso/oidc/validate -> manage:sso
-POST /auth/sso/policy -> manage:sso
-POST /auth/sso/policy/review -> manage:sso
-POST /auth/sso/providers -> manage:sso
 POST /auth/verify-email -> UNMAPPED
 POST /auth/verify-email/resend -> UNMAPPED
+POST /auth/login/email-otp/resend -> UNMAPPED
+POST /auth/login/email-otp/verify -> UNMAPPED
 POST /bulk/assign -> bulk:operations
 POST /bulk/escalate -> bulk:operations
 POST /discrepancies/<discrepancy_id>/assign -> write:discrepancies
+POST /discrepancies/<discrepancy_id>/escalate -> write:discrepancies
 POST /discrepancies/<discrepancy_id>/notes -> write:discrepancies
 POST /discrepancies/<discrepancy_id>/resolve -> write:discrepancies
 POST /discrepancies/<discrepancy_id>/review -> write:discrepancies
@@ -212,6 +209,7 @@ PUT /auth/mfa/policy -> manage:mfa
 PUT /escalation-rules/<rule_id> -> write:escalation_rules
 PUT /webhooks/<webhook_id> -> manage:webhooks
 GET /api/v1/reconciliation/results -> read:transactions
+GET /api/v1/reconciliation/sources -> read:transactions
 GET /api/v1/fraud/assessments -> read:transactions
 GET /api/v1/approvals -> read:discrepancies
 GET /api/v1/manual-matching/candidates -> read:transactions
@@ -219,3 +217,5 @@ GET /api/v1/manual-match-proposals -> read:discrepancies
 GET /api/v1/manual-match-proposals/<record_id> -> read:discrepancies
 PATCH /api/v1/manual-match-proposals/<record_id> -> write:discrepancies
 POST /api/v1/manual-match-proposals -> write:discrepancies
+POST /api/v1/expected-ledger/columns -> write:transactions
+POST /api/v1/reconciliation/validate -> write:discrepancies
