@@ -24,6 +24,7 @@ def seed_account(
     permissions: Optional[Iterable[str]] = None,
     status: str = "active",
     authorization_version: int = 1,
+    organization_id: str | None = None,
 ) -> None:
     """Insert (or update) the UserAccount row a token for this user/tenant needs.
 
@@ -31,10 +32,21 @@ def seed_account(
     ``user_id``/``tenant_id`` (e.g. a fixture seeds it and an individual test
     also wants to seed a second, related account).
     """
-    from models import UserAccount
+    from models import Organization, OrganizationMembership, UserAccount
 
     session = session_factory()
     try:
+        resolved_organization_id = organization_id or f"org-{tenant_id}"
+        session.merge(
+            Organization(
+                id=resolved_organization_id,
+                tenant_id=tenant_id,
+                name=f"Test organization {tenant_id}",
+                slug=f"test-{tenant_id}",
+                owner_user_id=user_id if "owner" in roles or "admin" in roles else None,
+                status="active",
+            )
+        )
         session.merge(
             UserAccount(
                 id=user_id,
@@ -44,6 +56,21 @@ def seed_account(
                 permissions=list(permissions or []),
                 status=status,
                 authorization_version=authorization_version,
+                attributes={
+                    "email_verified": True,
+                    "onboarding_completed": True,
+                    "organization_id": resolved_organization_id,
+                },
+            )
+        )
+        session.merge(
+            OrganizationMembership(
+                id=f"membership-{tenant_id}-{user_id}",
+                tenant_id=tenant_id,
+                organization_id=resolved_organization_id,
+                user_id=user_id,
+                role="owner" if "owner" in roles else "admin" if "admin" in roles else "member",
+                active=True,
             )
         )
         session.commit()

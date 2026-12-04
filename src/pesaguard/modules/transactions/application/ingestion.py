@@ -144,7 +144,11 @@ class MpesaAdapter(ProviderAdapter):
             transaction_type=normalize_transaction_type(canonical.get("TransactionType", "PAYMENT")),
             status=normalize_status("RECEIVED"),
             transaction_time=normalize_timestamp(canonical.get("TransTime", "")),
-            phone_number=normalize_phone(canonical.get("MSISDN", "")),
+            phone_number=(
+                str(canonical.get("MSISDN", "")).strip()
+                if "*" in str(canonical.get("MSISDN", ""))
+                else normalize_phone(canonical.get("MSISDN", ""))
+            ),
             source="mpesa",
             metadata={"location": normalize_location(source.get("location"))},
             created_at=lifecycle_time,

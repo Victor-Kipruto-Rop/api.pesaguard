@@ -15,6 +15,7 @@ def test_authoritative_openapi_contract_covers_required_domains():
         "/transactions",
         "/transactions/{transaction_id}",
         "/transactions/search",
+        "/transactions/export",
         "/analytics/data-quality-trends",
         "/catalog/datasets",
         "/catalog/datasets/{dataset_name}",
@@ -43,6 +44,9 @@ def test_authoritative_openapi_contract_covers_required_domains():
         "/auth/refresh",
     ):
         assert path in spec["paths"]
+    transaction_export = spec["paths"]["/transactions/export"]["get"]
+    assert transaction_export["x-required-permission"] == "read:transactions"
+    assert "text/csv" in transaction_export["responses"]["200"]["content"]
     assert "IdempotencyKey" in spec["components"]["parameters"]
     assert "Retry-After" in spec["components"]["responses"]["RateLimited"]["headers"]
     assert "Error" in spec["components"]["schemas"]
@@ -172,6 +176,9 @@ def test_runtime_contract_uses_root_server_for_legacy_dashboard_routes(monkeypat
     spec = response.get_json()
     assert spec["paths"]["/providers"]["servers"] == [{"url": "/"}]
     assert spec["servers"] == [{"url": "/api/v1"}]
+    export = spec["paths"]["/transactions/export"]["get"]
+    assert export["x-required-permission"] == "read:transactions"
+    assert "text/csv" in export["responses"]["200"]["content"]
 
 
 def test_root_server_contract_operations_match_registered_dashboard_routes(monkeypatch):

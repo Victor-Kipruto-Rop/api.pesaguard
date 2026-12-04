@@ -11,10 +11,11 @@ import os
 import socket
 import uuid
 import random
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from sqlalchemy.orm import Session
+from sqlalchemy import or_
 
 import time
 from pesaguard.infrastructure.database import create_database_engine, create_session_factory
@@ -25,7 +26,11 @@ from communications.core.state_machine import transition
 from communications.core.exceptions import CommunicationError, PermanentCommunicationError
 from communications.cost import build_cost
 from communications.incidents import report_incident, sla_breach
-from communications.models import CommunicationAttempt, CommunicationNotification
+from pesaguard.modules.notifications.models import (
+    CommunicationAttempt,
+    CommunicationEmailDeliveryCapability,
+    CommunicationNotification,
+)
 from communications.outbox import claim_entries, complete_entry, fail_entry
 from communications.providers.factory import build_default_provider_for_channel
 
@@ -93,6 +98,24 @@ def _enqueue_policy_email_event(session: Session, event: dict[str, Any]) -> bool
     tenant_id = str(event.get("tenant_id") or "").strip()
     event_name = str(event.get("event") or "").strip()
     context = event.get("context") if isinstance(event.get("context"), dict) else {}
+    if event_name == "email.catalog":
+        from pesaguard_backend_pipeline.communications.email_catalog import queue_catalog_email
+
+        action_url = context.get("action_url")
+        if action_url is not None and not isinstance(action_url, str):
+            raise ValueError("email.catalog action_url must be a string.")
+        notification = queue_catalog_email(
+            session,
+            key=str(context.get("template_key") or ""),
+            tenant_id=tenant_id,
+            recipient_user_id=str(event.get("recipient") or ""),
+            event_id=str(event.get("event_id") or event.get("id") or ""),
+            action_url=action_url,
+            details=context.get("event_details"),
+            template_variables=context.get("template_variables"),
+            event_timestamp=event.get("occurred_at"),
+        )
+        return notification is not None
     generic_recipient = str(event.get("recipient") or "").strip()
     recipient = str(event.get("recipient_email") or context.get("recipient_email") or (generic_recipient if "@" in generic_recipient else "")).strip().lower()
     if not tenant_id or not event_name or not recipient:
@@ -139,6 +162,76 @@ _PROVIDER_FAILURE_THRESHOLD = max(1, int(os.getenv("PESAGUARD_COMMUNICATION_PROV
 _MAX_ATTEMPTS_DEFAULT = 5
 
 
+def reconcile_provider_outcomes(
+    session: Session,
+    *,
+    limit: int = 50,
+) -> int:
+    """Reconcile unknown notifications by provider message ID using the official API."""
+    now = datetime.now(timezone.utc)
+    rows = session.query(CommunicationNotification).filter(
+        CommunicationNotification.provider == "resend",
+        CommunicationNotification.provider_outcome == "outcome_unknown",
+        CommunicationNotification.provider_message_id.is_not(None),
+        or_(
+            CommunicationNotification.provider_reconciliation_due_at.is_(None),
+            CommunicationNotification.provider_reconciliation_due_at <= now,
+        ),
+    ).order_by(CommunicationNotification.created_at.asc()).limit(limit).all()
+    reconciled = 0
+    for notification in rows:
+        try:
+            from pesaguard_backend_pipeline.communications.providers.resend import (
+                ResendEmailProvider,
+            )
+            provider = ResendEmailProvider()
+            result = provider.get_email(str(notification.provider_message_id))
+            reconciled += 1
+            notification.provider_reconciliation_due_at = now + timedelta(minutes=15)
+            notification.updated_at = now
+            if not result.get("found"):
+                notification.last_provider_error_code = "PROVIDER_MESSAGE_NOT_FOUND"
+                continue
+            last_event = str(result.get("last_event") or "").strip().lower()
+            if last_event == "delivered":
+                notification.provider_outcome = "delivered"
+                notification.status = "delivered"
+                notification.delivered_at = notification.delivered_at or now
+            elif last_event == "bounced":
+                notification.provider_outcome = "bounced"
+                notification.status = "bounced"
+            elif last_event == "complained":
+                notification.provider_outcome = "complained"
+                notification.status = "complained"
+            elif last_event == "failed":
+                notification.provider_outcome = "failed"
+                notification.status = "failed"
+            elif last_event in {"sent", "queued", "scheduled", "accepted"}:
+                notification.provider_outcome = "accepted"
+                notification.status = "accepted"
+            notification.provider_outcome_at = now
+            notification.provider_reconciliation_due_at = None
+            capability = session.query(CommunicationEmailDeliveryCapability).filter_by(
+                notification_id=notification.id,
+                tenant_id=notification.tenant_id,
+            ).one_or_none()
+            if capability is not None and last_event in {
+                "delivered",
+                "bounced",
+                "complained",
+                "failed",
+            }:
+                session.delete(capability)
+        except Exception as exc:
+            notification.last_provider_error_code = str(
+                getattr(exc, "code", "PROVIDER_RECONCILIATION_REQUEST_ERROR")
+            )[:64]
+            notification.provider_reconciliation_due_at = now + timedelta(minutes=15)
+            notification.updated_at = now
+    session.commit()
+    return reconciled
+
+
 def process_outbox_once(
     session: Session,
     *,
@@ -150,13 +243,31 @@ def process_outbox_once(
     use_configured_provider_factory = provider_factory is None
     provider_factory = provider_factory or build_sms_provider
     worker_id = worker_id or f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
+    reconcile_provider_outcomes(session, limit=25)
     entries = claim_entries(session, worker_id=worker_id, limit=limit)
+    if entries:
+        session.commit()
     provider_failures: dict[str, int] = {}
     for entry in entries:
         notification = session.query(CommunicationNotification).filter_by(id=entry.notification_id).one()
+        if notification.provider_outcome in {
+            "accepted",
+            "delivered",
+            "bounced",
+            "complained",
+            "failed",
+        }:
+            entry.status = "completed"
+            entry.completed_at = datetime.now(timezone.utc)
+            entry.leased_by = None
+            entry.lease_expires_at = None
+            session.commit()
+            continue
         notification.status = transition(notification.status, "processing")
         _report_sla_breach_if_needed(session, notification)
         started_at = datetime.now(timezone.utc)
+        if notification.first_provider_attempt_at is None:
+            notification.first_provider_attempt_at = started_at
         attempt = CommunicationAttempt(
             id=f"attempt_{uuid.uuid4().hex}",
             notification_id=notification.id,
@@ -167,6 +278,36 @@ def process_outbox_once(
             cost=build_cost(CommunicationChannel(notification.channel), notification.message),
         )
         session.add(attempt)
+        session.commit()
+        if (
+            notification.provider_outcome == "outcome_unknown"
+            and not _can_safely_replay_resend_request(notification)
+        ):
+            notification.status = transition(notification.status, "dead_letter")
+            notification.provider_reconciliation_due_at = None
+            entry.status = "dead_letter"
+            entry.last_error = (
+                "provider outcome remains unknown beyond the safe Resend idempotency window"
+            )
+            entry.leased_by = None
+            entry.lease_expires_at = None
+            attempt.status = "outcome_unknown"
+            attempt.error_code = notification.last_provider_error_code
+            attempt.error_detail = "provider outcome could not be established within the safe replay window"
+            attempt.completed_at = datetime.now(timezone.utc)
+            from pesaguard.workers.notifications.secure_reminders import (
+                is_secure_reminder,
+                record_secure_reminder_failure,
+            )
+            if is_secure_reminder(notification):
+                record_secure_reminder_failure(
+                    session,
+                    notification,
+                    error_code=notification.last_provider_error_code or "PROVIDER_OUTCOME_UNKNOWN",
+                    will_retry=False,
+                )
+            session.commit()
+            continue
         try:
             channel = CommunicationChannel(notification.channel)
             if channel is CommunicationChannel.SMS:
@@ -174,36 +315,70 @@ def process_outbox_once(
                     "SMS notifications are not supported",
                     code="SMS_NOT_SUPPORTED",
                 )
-            if channel is CommunicationChannel.PUSH:
-                from communications.providers.factory import build_default_provider_for_channel
-                provider = build_default_provider_for_channel(channel)
-            elif use_configured_provider_factory and channel is CommunicationChannel.EMAIL:
-                if notification.template_id == "onboarding.application_submission_confirmation":
-                    from communications.providers.email import CentralizedTransactionalEmailProvider
-                    provider = CentralizedTransactionalEmailProvider()
-                else:
+            from pesaguard.workers.notifications.secure_reminders import (
+                deliver_secure_reminder,
+                finalize_secure_reminder_acceptance,
+                is_secure_reminder,
+            )
+            secure_reminder = is_secure_reminder(notification)
+            if secure_reminder:
+                result = deliver_secure_reminder(session, notification)
+                if result is None:
+                    attempt.status = (
+                        "outcome_unknown"
+                        if notification.provider_outcome == "outcome_unknown"
+                        else notification.status
+                    )
+                    attempt.completed_at = datetime.now(timezone.utc)
+                    if notification.provider_outcome == "outcome_unknown":
+                        entry.status = "dead_letter"
+                        entry.last_error = (
+                            "secure credential became invalid while provider outcome remained unknown"
+                        )
+                        entry.leased_by = None
+                        entry.lease_expires_at = None
+                    else:
+                        complete_entry(session, entry, worker_id=worker_id)
+                    session.commit()
+                    continue
+            else:
+                if channel is CommunicationChannel.PUSH:
                     from communications.providers.factory import build_default_provider_for_channel
                     provider = build_default_provider_for_channel(channel)
-            else:
-                provider = provider_factory()
-            variables = dict(notification.metadata_json or {})
-            request = NotificationRequest(
-                tenant_id=notification.tenant_id,
-                recipient=notification.recipient,
-                message=notification.message,
-                channel=CommunicationChannel(notification.channel),
-                priority=CommunicationPriority(notification.priority),
-                idempotency_key=notification.idempotency_key,
-                notification_id=notification.id,
-                template_id=notification.template_id,
-                variables=variables,
-                correlation_id=notification.correlation_id,
-                trace_id=notification.trace_id,
-            )
-            result = provider.send(request)
+                elif use_configured_provider_factory and channel is CommunicationChannel.EMAIL:
+                    if notification.template_id in {
+                        "onboarding.application_submission_confirmation",
+                        "onboarding.workspace_activated",
+                    } or str(notification.template_id or "").startswith("email.catalog."):
+                        from communications.providers.email import CentralizedTransactionalEmailProvider
+                        provider = CentralizedTransactionalEmailProvider()
+                    else:
+                        from communications.providers.factory import build_default_provider_for_channel
+                        provider = build_default_provider_for_channel(channel)
+                else:
+                    provider = provider_factory()
+                variables = dict(notification.metadata_json or {})
+                request = NotificationRequest(
+                    tenant_id=notification.tenant_id,
+                    recipient=notification.recipient,
+                    message=notification.message,
+                    channel=CommunicationChannel(notification.channel),
+                    priority=CommunicationPriority(notification.priority),
+                    idempotency_key=notification.idempotency_key,
+                    notification_id=notification.id,
+                    template_id=notification.template_id,
+                    variables=variables,
+                    correlation_id=notification.correlation_id,
+                    trace_id=notification.trace_id,
+                )
+                result = provider.send(request)
             latency_ms = int((datetime.now(timezone.utc) - started_at).total_seconds() * 1000)
             notification.provider = result.provider
             notification.provider_message_id = result.provider_message_id
+            notification.provider_outcome = "accepted"
+            notification.provider_outcome_at = datetime.now(timezone.utc)
+            notification.provider_reconciliation_due_at = None
+            notification.last_provider_error_code = None
             notification.status = transition(notification.status, result.status)
             if notification.submitted_at is None and notification.status in {"accepted", "submitted", "sent"}:
                 notification.submitted_at = datetime.now(timezone.utc)
@@ -213,6 +388,20 @@ def process_outbox_once(
             attempt.latency_ms = latency_ms
             attempt.completed_at = datetime.now(timezone.utc)
             complete_entry(session, entry, worker_id=worker_id)
+            if secure_reminder:
+                finalize_secure_reminder_acceptance(session, notification)
+                try:
+                    from pesaguard.infrastructure.observability.metrics import (
+                        record_notification_reminder_metric,
+                    )
+                    reminder_type = (
+                        "verification"
+                        if notification.template_id == "email.secure.verification_reminder"
+                        else "invitation"
+                    )
+                    record_notification_reminder_metric(reminder_type, "submitted")
+                except Exception:
+                    pass
             _mark_public_contact_delivery(session, notification)
             if publish_events:
                 _publish_transition(notification, result.provider, result.provider_message_id)
@@ -301,15 +490,63 @@ def _handle_send_failure(
     provider_failures: dict[str, int],
 ) -> None:
     category = category_for_exception(exc)
-    latency_ms = int((datetime.now(timezone.utc) - started_at).total_seconds() * 1000)
+    now = datetime.now(timezone.utc)
+    latency_ms = int((now - started_at).total_seconds() * 1000)
     max_attempts = entry.max_attempts or _MAX_ATTEMPTS_DEFAULT
-    will_retry = bool(exc.retryable and is_retryable(category) and entry.attempt_count < max_attempts)
-    attempt.status = "retrying" if will_retry else "dead_letter"
+    uncertain_codes = {
+        "PROVIDER_TIMEOUT",
+        "PROVIDER_REQUEST_ERROR",
+        "PROVIDER_UNAVAILABLE",
+        "PROVIDER_RESPONSE_INVALID",
+    }
+    outcome_unknown = (
+        notification.channel == CommunicationChannel.EMAIL.value
+        and notification.template_id in {
+            "email.secure.verification_reminder",
+            "email.secure.invitation_expiring",
+        }
+        and exc.code in uncertain_codes
+    )
+    first_attempt = notification.first_provider_attempt_at
+    if first_attempt is not None and first_attempt.tzinfo is None:
+        first_attempt = first_attempt.replace(tzinfo=timezone.utc)
+    resend_retry_window_open = (
+        first_attempt is None or now < first_attempt + timedelta(hours=23)
+    )
+    retry_delay = _retry_delay(entry.attempt_count)
+    will_retry = bool(
+        exc.retryable
+        and is_retryable(category)
+        and entry.attempt_count < max_attempts
+        and (not outcome_unknown or resend_retry_window_open)
+    )
+    attempt.status = (
+        "outcome_unknown"
+        if outcome_unknown
+        else "retrying" if will_retry else "dead_letter"
+    )
     attempt.error_code = exc.code
     attempt.error_category = category.value
-    attempt.error_detail = str(exc)
+    safe_error = f"{category.value}:{exc.code}"[:160]
+    attempt.error_detail = safe_error
     attempt.latency_ms = latency_ms
-    attempt.completed_at = datetime.now(timezone.utc)
+    attempt.completed_at = now
+    notification.last_provider_error_code = exc.code
+    if outcome_unknown:
+        notification.provider_outcome = "outcome_unknown"
+        notification.provider_outcome_at = now
+        notification.provider_reconciliation_due_at = (
+            now + timedelta(seconds=retry_delay) if will_retry else None
+        )
+    elif exc.code in {
+        "PROVIDER_REJECTED",
+        "PROVIDER_NOT_CONFIGURED",
+        "PROVIDER_RATE_LIMITED",
+        "INVALID_RECIPIENT",
+        "VALIDATION_ERROR",
+    } and notification.provider_outcome != "outcome_unknown":
+        notification.provider_outcome = "submission_rejected"
+        notification.provider_outcome_at = now
     provider_name = attempt.provider or "unknown"
     provider_failures[provider_name] = provider_failures.get(provider_name, 0) + 1
     failure_count = provider_failures[provider_name]
@@ -317,10 +554,24 @@ def _handle_send_failure(
         session,
         entry,
         worker_id=worker_id,
-        error=f"[{category.value}] {exc}",
-        retry_delay_seconds=_retry_delay(entry.attempt_count),
+        error=safe_error,
+        retry_delay_seconds=retry_delay,
         retryable=will_retry,
     )
+    if notification.template_id in {
+        "email.secure.verification_reminder",
+        "email.secure.invitation_expiring",
+    }:
+        from pesaguard.workers.notifications.secure_reminders import (
+            record_secure_reminder_failure,
+        )
+
+        record_secure_reminder_failure(
+            session,
+            notification,
+            error_code=exc.code,
+            will_retry=will_retry,
+        )
     _mark_public_contact_delivery_failure(session, notification, will_retry=will_retry)
     if notification.failed_at is None and not will_retry:
         notification.failed_at = datetime.now(timezone.utc)
@@ -545,6 +796,26 @@ def _retry_delay(attempt: int) -> int:
     jitter_ratio = min(1.0, max(0.0, float(os.getenv("PESAGUARD_COMMUNICATION_RETRY_JITTER", "0.25"))))
     delay = min(maximum, base * (2 ** max(0, attempt - 1)))
     return max(1, int(delay + random.uniform(0, delay * jitter_ratio)))
+
+
+def _can_safely_replay_resend_request(notification: CommunicationNotification) -> bool:
+    metadata = notification.metadata_json if isinstance(notification.metadata_json, dict) else {}
+    if metadata.get("resend_idempotency_replay_safe") is not True:
+        return False
+    first_attempt = notification.first_provider_attempt_at
+    if first_attempt is None:
+        return False
+    if first_attempt.tzinfo is None:
+        first_attempt = first_attempt.replace(tzinfo=timezone.utc)
+    try:
+        configured_window = max(
+            60,
+            int(os.getenv("PESAGUARD_RESEND_IDEMPOTENCY_REPLAY_MAX_AGE_SECONDS", str(23 * 60 * 60))),
+        )
+    except ValueError:
+        configured_window = 23 * 60 * 60
+    safe_window = min(23 * 60 * 60, configured_window)
+    return datetime.now(timezone.utc) < first_attempt + timedelta(seconds=safe_window)
 
 
 if __name__ == "__main__":

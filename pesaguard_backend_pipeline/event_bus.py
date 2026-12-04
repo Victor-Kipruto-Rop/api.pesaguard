@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterable, Optional
 
 from contract_versioning import validate_contract_version
+from pesaguard.infrastructure.cache.redis import create_redis_client
 
 EVENT_TYPES = frozenset({
     "transaction.created",
@@ -485,7 +486,12 @@ class EventDeliveryController:
         if state_url:
             try:
                 import redis
-                self._state_client = redis.from_url(state_url, decode_responses=True, socket_connect_timeout=2, socket_timeout=2)
+                self._state_client = create_redis_client(
+                    state_url,
+                    decode_responses=True,
+                    socket_connect_timeout=2,
+                    socket_timeout=2,
+                )
                 self._state_client.ping()
                 self._load_durable_state()
             except Exception as exc:

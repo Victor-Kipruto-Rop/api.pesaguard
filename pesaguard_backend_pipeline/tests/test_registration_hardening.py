@@ -77,7 +77,7 @@ def _reset_registration_route_limiter():
             limiter.distinct_reservations.clear()
 
 
-def _clean(email: str, tenant_id: str = "registration-tenant"):
+def _clean(email: str, tenant_id: str = "default"):
     with SessionLocal() as session:
         accounts = session.query(UserAccount).filter_by(tenant_id=tenant_id).all()
         user_ids = [account.id for account in accounts if account.email == email]
@@ -107,12 +107,11 @@ def _expire_resend_cooldown(email: str, tenant_id: str):
 
 def test_registration_normalization_pending_resend_and_existing_account_conflict(client):
     email = "register@example.com"
-    tenant_id = "registration-tenant"
+    tenant_id = "default"
     _clean(email)
-
     first = client.post(
         "/auth/register",
-        json={"username": "register-user", "email": "  REGISTER@EXAMPLE.COM ", "password": TEST_PASSWORD, "tenant_id": tenant_id},
+        json={"username": "register-user", "email": "  REGISTER@EXAMPLE.COM ", "password": TEST_PASSWORD, "tenant_id": tenant_id, "terms_accepted": True},
     )
     assert first.status_code == 201, first.get_data(as_text=True)
     token = first.get_json()["verification_token"]
@@ -125,6 +124,7 @@ def test_registration_normalization_pending_resend_and_existing_account_conflict
             "email": email,
             "password": "UpdatedPass123!",
             "tenant_id": tenant_id,
+            "terms_accepted": True,
             "display_name": "Updated Name",
         },
     )
@@ -147,6 +147,7 @@ def test_registration_normalization_pending_resend_and_existing_account_conflict
             "email": email,
             "password": "UpdatedPass123!",
             "tenant_id": tenant_id,
+            "terms_accepted": True,
             "display_name": "Updated Name",
         },
     )
@@ -160,6 +161,7 @@ def test_registration_normalization_pending_resend_and_existing_account_conflict
             "email": email,
             "token": token,
             "tenant_id": tenant_id,
+            "terms_accepted": True,
             "verification_session_id": first_challenge_id,
         },
     ).status_code == 400
@@ -169,6 +171,7 @@ def test_registration_normalization_pending_resend_and_existing_account_conflict
             "email": email,
             "token": fresh_token,
             "tenant_id": tenant_id,
+            "terms_accepted": True,
             "verification_session_id": resumed.get_json()["verificationSessionId"],
         },
     ).status_code == 200
@@ -182,7 +185,7 @@ def test_registration_normalization_pending_resend_and_existing_account_conflict
 
     duplicate_active = client.post(
         "/auth/register",
-        json={"username": "another-name", "email": email, "password": TEST_PASSWORD, "tenant_id": tenant_id},
+        json={"username": "another-name", "email": email, "password": TEST_PASSWORD, "tenant_id": tenant_id, "terms_accepted": True},
     )
     assert duplicate_active.status_code == 409
     assert duplicate_active.get_json()["error"] == "EMAIL_ALREADY_VERIFIED"
@@ -195,6 +198,7 @@ def test_registration_normalization_pending_resend_and_existing_account_conflict
             "email": email,
             "password": "UpdatedPass123!",
             "tenant_id": tenant_id,
+            "terms_accepted": True,
         },
     )
     assert existing_login.status_code == 200
@@ -220,7 +224,7 @@ def test_registration_normalization_pending_resend_and_existing_account_conflict
 
     duplicate_locked = client.post(
         "/auth/register",
-        json={"username": "another-name", "email": email, "password": TEST_PASSWORD, "tenant_id": tenant_id},
+        json={"username": "another-name", "email": email, "password": TEST_PASSWORD, "tenant_id": tenant_id, "terms_accepted": True},
     )
     assert duplicate_locked.status_code == 409
     assert duplicate_locked.get_json()["error"] == "EMAIL_ALREADY_VERIFIED"
@@ -233,9 +237,45 @@ def test_registration_normalization_pending_resend_and_existing_account_conflict
     _clean(email)
 
 
+def test_registration_requires_and_records_terms_acceptance(client):
+    email = "terms-register@example.com"
+    _clean(email, "default")
+
+    missing_acceptance = client.post(
+        "/auth/register",
+        json={
+            "username": "terms-register",
+            "email": email,
+            "password": TEST_PASSWORD,
+            "tenant_id": "untrusted-tenant",
+        },
+    )
+
+    assert missing_acceptance.status_code == 400
+    assert missing_acceptance.get_json()["error"] == "terms_acceptance_required"
+
+    accepted = client.post(
+        "/auth/register",
+        json={
+            "username": "terms-register",
+            "email": email,
+            "password": TEST_PASSWORD,
+            "tenant_id": "untrusted-tenant",
+            "terms_accepted": True,
+        },
+    )
+
+    assert accepted.status_code == 201
+    assert accepted.get_json()["user"]["tenant_id"] == "untrusted-tenant"
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(email=email, tenant_id="untrusted-tenant").one()
+        assert account.attributes["registration_terms_accepted"] is True
+        assert account.attributes["registration_terms_accepted_at"]
+
+
 def test_active_unverified_account_can_resend_without_being_marked_verified(client):
     email = "active-unverified@example.com"
-    tenant_id = "registration-tenant"
+    tenant_id = "default"
     _clean(email)
     registered = client.post(
         "/auth/register",
@@ -244,6 +284,7 @@ def test_active_unverified_account_can_resend_without_being_marked_verified(clie
             "email": email,
             "password": TEST_PASSWORD,
             "tenant_id": tenant_id,
+            "terms_accepted": True,
         },
     )
     assert registered.status_code == 201
@@ -254,7 +295,7 @@ def test_active_unverified_account_can_resend_without_being_marked_verified(clie
         session.commit()
 
     _expire_resend_cooldown(email, tenant_id)
-    resend = client.post("/auth/verify-email/resend", json={"email": email, "tenant_id": tenant_id})
+    resend = client.post("/auth/verify-email/resend", json={"email": email, "tenant_id": tenant_id, "terms_accepted": True})
     assert resend.status_code == 202
     assert resend.get_json()["delivery_status"] == "SENT"
     verification_code = resend.get_json()["verification_token"]
@@ -262,7 +303,7 @@ def test_active_unverified_account_can_resend_without_being_marked_verified(clie
     invalid_code = "000000" if verification_code != "000000" else "000001"
     invalid = client.post(
         "/auth/verify-email",
-        json={"email": email, "token": invalid_code, "tenant_id": tenant_id},
+        json={"email": email, "token": invalid_code, "tenant_id": tenant_id, "terms_accepted": True},
     )
     assert invalid.status_code == 400
     with SessionLocal() as session:
@@ -271,7 +312,7 @@ def test_active_unverified_account_can_resend_without_being_marked_verified(clie
 
     verified = client.post(
         "/auth/verify-email",
-        json={"email": email, "token": verification_code, "tenant_id": tenant_id},
+        json={"email": email, "token": verification_code, "tenant_id": tenant_id, "terms_accepted": True},
     )
     assert verified.status_code == 200
     with SessionLocal() as session:
@@ -282,12 +323,13 @@ def test_active_unverified_account_can_resend_without_being_marked_verified(clie
 
 def test_honeypot_and_resend_single_use_attempt_limit(client, monkeypatch):
     email = "resend@example.com"
-    tenant_id = "registration-tenant"
+    tenant_id = "default"
     _clean(email)
 
     bot = client.post(
         "/auth/register",
-        json={"username": "bot", "email": email, "password": TEST_PASSWORD, "tenant_id": tenant_id, "website": "https://bot.invalid"},
+        json={"username": "bot", "email": email, "password": TEST_PASSWORD, "tenant_id": tenant_id,
+            "terms_accepted": True, "website": "https://bot.invalid"},
     )
     assert bot.status_code == 202
     with SessionLocal() as session:
@@ -295,36 +337,36 @@ def test_honeypot_and_resend_single_use_attempt_limit(client, monkeypatch):
 
     created = client.post(
         "/auth/register",
-        json={"username": "resend-user", "email": email, "password": TEST_PASSWORD, "tenant_id": tenant_id},
+        json={"username": "resend-user", "email": email, "password": TEST_PASSWORD, "tenant_id": tenant_id, "terms_accepted": True},
     )
     assert created.status_code == 201
     old_token = created.get_json()["verification_token"]
 
-    cooldown = client.post("/auth/verify-email/resend", json={"email": email, "tenant_id": tenant_id})
+    cooldown = client.post("/auth/verify-email/resend", json={"email": email, "tenant_id": tenant_id, "terms_accepted": True})
     assert cooldown.status_code == 429
     assert cooldown.get_json()["code"] == "COOLDOWN_ACTIVE"
 
     _expire_resend_cooldown(email, tenant_id)
     _reset_registration_route_limiter()
-    resent = client.post("/auth/verify-email/resend", json={"email": email, "tenant_id": tenant_id})
+    resent = client.post("/auth/verify-email/resend", json={"email": email, "tenant_id": tenant_id, "terms_accepted": True})
     assert resent.status_code == 202, resent.get_data(as_text=True)
     new_token = resent.get_json()["verification_token"]
     assert new_token != old_token
-    assert client.post("/auth/verify-email", json={"email": email, "token": old_token, "tenant_id": tenant_id}).status_code == 400
+    assert client.post("/auth/verify-email", json={"email": email, "token": old_token, "tenant_id": tenant_id, "terms_accepted": True}).status_code == 400
 
     failed_attempts = [
-        client.post("/auth/verify-email", json={"email": email, "token": "wrong-token", "tenant_id": tenant_id})
+        client.post("/auth/verify-email", json={"email": email, "token": "wrong-token", "tenant_id": tenant_id, "terms_accepted": True})
         for _ in range(4)
     ]
     assert [response.status_code for response in failed_attempts] == [400, 400, 400, 423]
-    assert client.post("/auth/verify-email", json={"email": email, "token": new_token, "tenant_id": tenant_id}).status_code == 423
+    assert client.post("/auth/verify-email", json={"email": email, "token": new_token, "tenant_id": tenant_id, "terms_accepted": True}).status_code == 423
 
     _clean(email)
 
 
 def test_verification_delivery_failure_is_persisted_and_allows_immediate_resend(client, monkeypatch):
     email = "delivery-failure@example.com"
-    tenant_id = "registration-tenant"
+    tenant_id = "default"
     _clean(email)
     monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "testing")
     monkeypatch.setenv("PESAGUARD_ENV", "testing")
@@ -342,14 +384,14 @@ def test_verification_delivery_failure_is_persisted_and_allows_immediate_resend(
 
     response = client.post(
         "/auth/register",
-        json={"username": "delivery-failure", "email": email, "password": TEST_PASSWORD, "tenant_id": tenant_id},
+        json={"username": "delivery-failure", "email": email, "password": TEST_PASSWORD, "tenant_id": tenant_id, "terms_accepted": True},
     )
     assert response.status_code == 201
     assert response.get_json()["delivery_status"] == "FAILED"
     assert response.get_json()["cooldown_seconds"] == 0
     assert "verification_token" not in response.get_json()
     _reset_registration_route_limiter()
-    resend = client.post("/auth/verify-email/resend", json={"email": email, "tenant_id": tenant_id})
+    resend = client.post("/auth/verify-email/resend", json={"email": email, "tenant_id": tenant_id, "terms_accepted": True})
     assert resend.status_code == 202, resend.get_data(as_text=True)
     assert resend.get_json()["deliveryStatus"] == "FAILED"
     assert resend.get_json()["cooldownSeconds"] == 0

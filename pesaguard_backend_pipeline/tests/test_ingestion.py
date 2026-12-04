@@ -72,6 +72,32 @@ def test_ingestion_service_uses_store_for_idempotency_without_direct_table_acces
     assert all(call[1] == "tenant-a" for call in store.calls)
 
 
+def test_mpesa_ingestion_preserves_optional_and_masked_c2b_customer_data():
+    missing_phone_payload = mpesa_payload("optional-customer")
+    missing_phone_payload.pop("MSISDN")
+    missing_phone_payload.pop("TransactionType")
+    missing_phone_payload["FirstName"] = "Ada"
+    missing_phone_payload["InvoiceNumber"] = "INV-17"
+
+    missing_phone = IngestionService(FakeEventStore()).ingest(
+        "mpesa",
+        missing_phone_payload,
+        tenant_id="tenant-a",
+    )
+    assert missing_phone.envelope.canonical.phone_number == "unknown"
+    assert missing_phone.envelope.raw_payload["FirstName"] == "Ada"
+    assert missing_phone.envelope.raw_payload["InvoiceNumber"] == "INV-17"
+
+    masked_payload = mpesa_payload("masked-customer")
+    masked_payload["MSISDN"] = "2547****0000"
+    masked = IngestionService(FakeEventStore()).ingest(
+        "mpesa",
+        masked_payload,
+        tenant_id="tenant-a",
+    )
+    assert masked.envelope.canonical.phone_number == "2547****0000"
+
+
 def test_unknown_provider_and_invalid_payload_are_rejected():
     service = IngestionService(FakeEventStore())
     try:

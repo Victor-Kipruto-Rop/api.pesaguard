@@ -11,20 +11,24 @@ import unicodedata
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 from auth_rbac import require_auth
 from communications.application.email_service import EmailService
 from communications.core.enums import CommunicationChannel, CommunicationPriority
 from communications.core.interfaces import CommunicationProvider, NotificationRequest
+from communications.models import CommunicationNotification, CommunicationOutboxEntry
+from communications.outbox import replay_dead_letter
 from communications.providers.factory import build_default_provider_for_channel
 from flask import Blueprint, current_app, jsonify, request
+from sqlalchemy import or_
 from pesaguard_backend_pipeline.models import (
     AssistedOnboardingCase,
     AssistedOnboardingRequest,
     AssistedOnboardingRequestEvent,
     OnboardingSubmission,
     Organization,
+    OrganizationInvitation,
 )
 from pesaguard.modules.onboarding.workflow_routes import (
     _email,
@@ -36,6 +40,7 @@ from pesaguard.modules.onboarding.workflow_routes import (
     _session_factory,
     _slug,
     _tenant_id,
+    _utc_isoformat,
     _user_id,
 )
 from public_contact import (
@@ -44,7 +49,7 @@ from public_contact import (
     configured_contact_recipient,
 )
 from rate_limiter import RateLimiter, rate_limit
-from security_helpers import get_client_ip
+from pesaguard.core.security.request_security import get_client_ip
 from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
@@ -376,6 +381,16 @@ def _record_request_event(
     ))
 
 
+def _encrypted_notification_retry_payload(messages: list[dict[str, Any]]) -> str:
+    return encrypt_value(json.dumps(messages, ensure_ascii=False))
+
+
+def _status_notification_fingerprint(status: str, customer_update: str | None) -> str:
+    return hashlib.sha256(
+        f"{status}\0{customer_update or ''}".encode("utf-8")
+    ).hexdigest()
+
+
 def _status_next_action(status: str) -> str:
     return {
         "RECEIVED": "PesaGuard Operations will review your request.",
@@ -497,6 +512,8 @@ def _queue_request_emails(
     record: AssistedOnboardingRequest,
     tracking_token: str,
     request_values: dict[str, Any],
+    *,
+    include_operations: bool = True,
 ) -> bool:
     base_url = (
         os.getenv("NEXT_PUBLIC_SITE_URL")
@@ -507,9 +524,19 @@ def _queue_request_emails(
         f"{base_url}/assisted-onboarding/track"
         f"?reference={quote(record.reference_number, safe='')}#token={quote(tracking_token, safe='')}"
     )
-    admin_url = os.getenv(
-        "ASSISTED_ONBOARDING_ADMIN_URL",
-        "https://app.pesaguard.co.ke/onboarding-admin",
+    admin_url = _operations_request_url(record.reference_number)
+    operations_action = (
+        f"Open the Operations workspace: {admin_url}"
+        if admin_url
+        else f"Open the Operations workspace and search for request {record.reference_number}."
+    )
+    operations_action_markup = (
+        f'<p><a href="{html.escape(admin_url, quote=True)}">Open the Operations workspace</a></p>'
+        if admin_url
+        else (
+            "<p>Open the Operations workspace and search for request "
+            f"<strong>{html.escape(record.reference_number)}</strong>.</p>"
+        )
     )
     recipient = (
         os.getenv("ASSISTED_ONBOARDING_NOTIFICATION_EMAIL", "").strip()
@@ -542,32 +569,34 @@ def _queue_request_emails(
         "and contact you using your preferred contact method."
     )
     messages = [
-        (
-            recipient,
-            f"New PesaGuard {request_label}: {record.reference_number}",
-            (
+        {
+            "recipient": recipient or None,
+            "recipient_source": "assisted_operations" if not recipient else None,
+            "subject": f"New PesaGuard {request_label}: {record.reference_number}",
+            "text": (
                 f"New PesaGuard {request_label}\n\nReference: {record.reference_number}\n"
                 f"Organization: {record.organization_name}\nContact: {record.full_name}\n"
                 f"Email: {record.work_email}{duplicate_notice_text}\n\n"
-                f"Open the Operations workspace: {admin_url}"
+                f"{operations_action}"
             ),
-            (
+            "markup": (
                 f"<h2>New PesaGuard {html.escape(request_label)}</h2>"
                 f"<p><strong>Reference:</strong> {html.escape(record.reference_number)}</p>"
                 f"<p><strong>Organization:</strong> {html.escape(record.organization_name)}</p>"
                 f"<p><strong>Contact:</strong> {html.escape(record.full_name)}</p>"
                 f"<p><strong>Email:</strong> {html.escape(record.work_email)}</p>"
                 f"{duplicate_notice_markup}"
-                f'<p><a href="{html.escape(admin_url, quote=True)}">Open the Operations workspace</a></p>'
+                f"{operations_action_markup}"
             ),
-            "assisted_onboarding_operations_request",
-            f"assisted-request:{record.id}:operations",
-            "support@pesaguard.co.ke",
-        ),
-        (
-            record.work_email,
-            f"We received your PesaGuard {'access application' if is_access_application else 'request'} {record.reference_number}",
-            (
+            "purpose": "assisted_onboarding_operations_request",
+            "idempotency_key": f"assisted-request:{record.id}:operations",
+            "reply_to": "support@pesaguard.co.ke",
+        },
+        {
+            "recipient": record.work_email,
+            "recipient_source": None,
+            "subject": f"We received your PesaGuard {'access application' if is_access_application else 'request'} {record.reference_number}",
+            "text": (
                 f"Hello {record.full_name},\n\n"
                 f"{confirmation_sentence}\n\n"
                 f"Reference: {record.reference_number}\n\n"
@@ -575,7 +604,7 @@ def _queue_request_emails(
                 f"Track My Request: {track_url}\n\n"
                 "Approval is required before tenant dashboard access is available.\n\nPesaGuard"
             ),
-            (
+            "markup": (
                 f"<p>Hello {html.escape(record.full_name)},</p>"
                 f"<p>{html.escape(confirmation_sentence)}</p>"
                 f"<p>Reference: <strong>{html.escape(record.reference_number)}</strong></p>"
@@ -583,50 +612,101 @@ def _queue_request_emails(
                 f'<p><a href="{html.escape(track_url, quote=True)}" style="display:inline-block;background:#2cb34a;color:#15392d;padding:12px 20px;border-radius:8px;font-weight:700;text-decoration:none;">Track My Request</a></p>'
                 "<p>Approval is required before tenant dashboard access is available.</p><p>PesaGuard</p>"
             ),
-            "assisted_onboarding_request_acknowledgement",
-            f"assisted-request:{record.id}:requester",
-            "support@pesaguard.co.ke",
-        ),
+            "purpose": "assisted_onboarding_request_acknowledgement",
+            "idempotency_key": f"assisted-request:{record.id}:requester",
+            "reply_to": "support@pesaguard.co.ke",
+        },
     ]
 
     queued = True
     with session_factory() as session:
         try:
-            for to, subject, text, markup, purpose, key, reply_to in messages:
-                if not to:
-                    queued = False
-                    logger.error(
-                        "Assisted onboarding notification recipient is not configured (request_id=%s purpose=%s).",
-                        record.id,
-                        purpose,
+            if not record.work_email.strip():
+                queued = False
+            else:
+                from communications.email_catalog import _queue_catalog_email
+
+                if is_access_application:
+                    key = "organization_application_submitted"
+                    details = {
+                        "organization_name": record.organization_name,
+                        "application_id": record.reference_number,
+                        "application_owner": record.full_name,
+                        "request_type": "Access application",
+                        **{
+                            field: value.strip()
+                            for field in ("trading_name", "department", "operating_address")
+                            if isinstance((value := request_values.get(field)), str) and value.strip()
+                        },
+                        "submission_timestamp": _utc_isoformat(record.created_at),
+                        "organization_profile_summary": (
+                            f"{request_values['organization_type']} in "
+                            f"{request_values['county']}, {request_values['country']}."
+                        ),
+                        "document_submission_status": "Not submitted at access-application intake.",
+                        "m_pesa_configuration_status": "Not configured; optional during onboarding.",
+                        "current_application_status": "Submitted",
+                        "next_steps": "An operations reviewer will assess the application.",
+                    }
+                    template_variables = {"organization_name": record.organization_name}
+                    recipient_digest = hashlib.sha256(
+                        record.work_email.strip().lower().encode("utf-8")
+                    ).hexdigest()[:32]
+                    idempotency_key = (
+                        f"email-catalog:organization-application-submitted:{record.id}:{recipient_digest}"
                     )
-                    _record_request_event(
-                        session,
-                        request_id=record.id,
-                        event_type="notification_enqueue_failed",
-                        idempotency_key=f"{key}:recipient-missing",
-                        details={"purpose": purpose, "reason": "recipient_not_configured"},
+                else:
+                    key = "assisted_onboarding_confirmation"
+                    details = {
+                        "requester_s_name": record.full_name,
+                        "organization_name": record.organization_name,
+                        "request_reference": record.reference_number,
+                        "submission_timestamp": _utc_isoformat(record.created_at),
+                        "summary_of_requested_assistance": (
+                            dict(_request_summary_fields(request_values)).get(
+                                "Assistance requested"
+                            )
+                            or "General onboarding guidance"
+                        ),
+                        "confirmation_that_the_request_was_received": (
+                            "Your request was received and recorded."
+                        ),
+                        "explanation_of_the_next_review_step": (
+                            "The PesaGuard team will review the request and contact you."
+                        ),
+                    }
+                    template_variables = {}
+                    recipient_digest = hashlib.sha256(
+                        record.work_email.strip().lower().encode("utf-8")
+                    ).hexdigest()[:32]
+                    idempotency_key = (
+                        f"email-catalog:assisted-confirmation:{record.id}:{recipient_digest}"
                     )
-                    continue
-                _enqueue_email(
+                notification = _queue_catalog_email(
                     session,
-                    provider,
-                    recipient=to,
-                    subject=subject,
-                    text=text,
-                    markup=markup,
-                    purpose=purpose,
-                    idempotency_key=key,
-                    reply_to=reply_to,
+                    key=key,
+                    tenant_id="public",
+                    event_id=record.id,
+                    recipient=record.work_email.strip().lower(),
+                    recipient_name=record.full_name,
+                    action_url=track_url,
+                    details=details,
+                    template_variables=template_variables,
+                    event_timestamp=_utc_isoformat(record.created_at),
+                    test_mode=False,
+                    idempotency_key=idempotency_key,
                 )
+                if notification is None:
+                    queued = False
             session.commit()
         except (SQLAlchemyError, ValueError) as error:
             queued = False
             session.rollback()
             logger.error(
-                "Assisted onboarding notification could not be queued (request_id=%s error_type=%s).",
+                "Assisted onboarding notification could not be queued (request_id=%s error_type=%s error=%s).",
                 record.id,
                 type(error).__name__,
+                str(error),
             )
             try:
                 with session_factory() as failure_session:
@@ -635,7 +715,10 @@ def _queue_request_emails(
                         request_id=record.id,
                         event_type="notification_enqueue_failed",
                         idempotency_key=f"assisted-request:{record.id}:notifications-failed",
-                        details={"reason": "outbox_unavailable"},
+                        details={
+                            "reason": "outbox_unavailable",
+                            "retry_payload_encrypted": _encrypted_notification_retry_payload(messages),
+                        },
                     )
                     failure_session.commit()
             except SQLAlchemyError as audit_error:
@@ -647,6 +730,115 @@ def _queue_request_emails(
     return queued
 
 
+def _queue_assisted_request_catalog_email(session, record, values: dict[str, Any]) -> int:
+    request_type = values.get("request_type")
+    if request_type == "access_application":
+        key = "new_organization_submission"
+        action_url = _catalog_admin_action_url(key, record.reference_number)
+        details = {
+            "application_id": record.reference_number,
+            "organization_name": record.organization_name,
+            "organization_type": values["organization_type"],
+            "owner_name": record.full_name,
+            "owner_email": record.work_email,
+            "contact_information": (
+                f"{values['phone']} via {values['preferred_contact_method']}; "
+                f"{values['county']}, {values['country']}"
+            ),
+            "submission_timestamp": _utc_isoformat(record.created_at),
+            "document_verification_status": "Not submitted at access-application intake.",
+            "m_pesa_configuration_status": "Not configured; optional during onboarding.",
+            "current_review_status": "Submitted; awaiting operations review.",
+        }
+        if record.possible_duplicate and record.duplicate_reference:
+            details.update({
+                "possible_duplicate_notice": "Possible duplicate flagged for Operations review.",
+                "matching_request_reference": record.duplicate_reference,
+                "duplicate_match_reasons": record.duplicate_match_reasons or [],
+            })
+        template_variables = {"organization_name": record.organization_name}
+    elif request_type == "assisted_onboarding":
+        key = "assisted_onboarding_request_received"
+        action_url = _catalog_admin_action_url(key, record.reference_number)
+        assistance_summary = dict(_request_summary_fields(values)).get(
+            "Assistance requested",
+        )
+        description = values["description"]
+        if len(description) > 2_000:
+            description = description[:1_997].rstrip() + "..."
+        details = {
+            "request_id": record.reference_number,
+            "organization_name": record.organization_name,
+            "contact_person_s_name": record.full_name,
+            "contact_email": record.work_email,
+            "organization_category": values["organization_type"],
+            "request_description": description,
+            "requested_assistance": assistance_summary or "General onboarding guidance",
+            "submission_timestamp": _utc_isoformat(record.created_at),
+            "current_request_status": record.status,
+            "contact_telephone_if_provided": values["phone"],
+        }
+        template_variables = {"organization_name": record.organization_name}
+    else:
+        return 0
+
+    from communications.email_catalog import queue_catalog_email_for_platform_admins
+
+    queued = queue_catalog_email_for_platform_admins(
+        session,
+        key=key,
+        event_id=record.id,
+        action_url=action_url,
+        details=details,
+        event_timestamp=_utc_isoformat(record.created_at),
+        idempotency_key_prefix=f"email-catalog:{key}:{record.id}",
+        template_variables=template_variables,
+    )
+    if queued == 0:
+        logger.warning(
+            "No verified platform administrator received onboarding catalog email "
+            "(request_id=%s template=%s).",
+            record.id,
+            key,
+        )
+    return queued
+
+
+def _catalog_admin_action_url(key: str, reference: str) -> str:
+    operations_url = _operations_request_url(reference)
+    if operations_url is not None:
+        return operations_url
+    from communications.email_catalog import catalog_admin_action_url
+
+    return catalog_admin_action_url(key, reference=reference)
+
+
+def _operations_request_url(reference: str) -> str | None:
+    admin_base_url = os.getenv("PESAGUARD_ADMIN_APP_URL", "").strip().rstrip("/")
+    if not admin_base_url:
+        return None
+    parsed = urlparse(admin_base_url)
+    environment = os.getenv("PESAGUARD_ENVIRONMENT", "production").strip().lower()
+    local_http_allowed = (
+        environment in {"development", "dev", "local", "test"}
+        and parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+    )
+    if (
+        (parsed.scheme != "https" and not (parsed.scheme == "http" and local_http_allowed))
+        or not parsed.netloc
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        logger.error("Operations app origin is invalid; request email will omit its link.")
+        return None
+    return (
+        f"{admin_base_url}/onboarding/access-requests"
+        f"?reference={quote(reference, safe='')}"
+    )
+
+
 def _queue_customer_update_email(
     session_factory: Callable[[], Any],
     provider: CommunicationProvider,
@@ -656,14 +848,42 @@ def _queue_customer_update_email(
     organization_name: str,
     update_id: str,
 ) -> bool:
-    admin_url = os.getenv(
-        "ASSISTED_ONBOARDING_ADMIN_URL",
-        "https://app.pesaguard.co.ke/onboarding-admin",
+    admin_url = _operations_request_url(reference)
+    operations_action = (
+        f"Open the Operations workspace: {admin_url}"
+        if admin_url
+        else f"Open the Operations workspace and search for request {reference}."
+    )
+    operations_action_markup = (
+        f'<p><a href="{html.escape(admin_url, quote=True)}">Open the Operations workspace</a></p>'
+        if admin_url
+        else (
+            "<p>Open the Operations workspace and search for request "
+            f"<strong>{html.escape(reference)}</strong>.</p>"
+        )
     )
     recipient = (
         os.getenv("ASSISTED_ONBOARDING_NOTIFICATION_EMAIL", "").strip()
         or configured_contact_recipient("sales")
     )
+    message = {
+        "recipient": recipient or None,
+        "recipient_source": "assisted_operations" if not recipient else None,
+        "subject": f"Customer added information: {reference}",
+        "text": (
+            f"New customer information was added to assisted onboarding request {reference} "
+            f"for {organization_name}.\n\n{operations_action}"
+        ),
+        "markup": (
+            "<h2>Customer added information</h2>"
+            f"<p>New information was added to request <strong>{html.escape(reference)}</strong> "
+            f"for {html.escape(organization_name)}.</p>"
+            f"{operations_action_markup}"
+        ),
+        "purpose": "assisted_onboarding_customer_update",
+        "idempotency_key": f"assisted-request:{request_id}:customer-update:{update_id}",
+        "reply_to": "support@pesaguard.co.ke",
+    }
     if not recipient:
         logger.error(
             "Assisted onboarding update recipient is not configured (request_id=%s).",
@@ -676,7 +896,11 @@ def _queue_customer_update_email(
                     request_id=request_id,
                     event_type="notification_enqueue_failed",
                     idempotency_key=f"assisted-request:{request_id}:customer-update:{update_id}:recipient-missing",
-                    details={"purpose": "assisted_onboarding_customer_update"},
+                    details={
+                        "purpose": "assisted_onboarding_customer_update",
+                        "reason": "recipient_not_configured",
+                        "retry_payload_encrypted": _encrypted_notification_retry_payload([message]),
+                    },
                 )
                 session.commit()
         except SQLAlchemyError as error:
@@ -691,21 +915,13 @@ def _queue_customer_update_email(
             _enqueue_email(
                 session,
                 provider,
-                recipient=recipient,
-                subject=f"Customer added information: {reference}",
-                text=(
-                    f"New customer information was added to assisted onboarding request {reference} "
-                    f"for {organization_name}.\n\nOpen the Operations workspace: {admin_url}"
-                ),
-                markup=(
-                    "<h2>Customer added information</h2>"
-                    f"<p>New information was added to request <strong>{html.escape(reference)}</strong> "
-                    f"for {html.escape(organization_name)}.</p>"
-                    f'<p><a href="{html.escape(admin_url, quote=True)}">Open the Operations workspace</a></p>'
-                ),
-                purpose="assisted_onboarding_customer_update",
-                idempotency_key=f"assisted-request:{request_id}:customer-update:{update_id}",
-                reply_to="support@pesaguard.co.ke",
+                recipient=message["recipient"],
+                subject=message["subject"],
+                text=message["text"],
+                markup=message["markup"],
+                purpose=message["purpose"],
+                idempotency_key=message["idempotency_key"],
+                reply_to=message["reply_to"],
             )
             session.commit()
         return True
@@ -722,7 +938,11 @@ def _queue_customer_update_email(
                     request_id=request_id,
                     event_type="notification_enqueue_failed",
                     idempotency_key=f"assisted-request:{request_id}:customer-update:{update_id}:failed",
-                    details={"purpose": "assisted_onboarding_customer_update"},
+                    details={
+                        "purpose": "assisted_onboarding_customer_update",
+                        "reason": "outbox_unavailable",
+                        "retry_payload_encrypted": _encrypted_notification_retry_payload([message]),
+                    },
                 )
                 session.commit()
         except SQLAlchemyError as audit_error:
@@ -734,15 +954,13 @@ def _queue_customer_update_email(
         return False
 
 
-def _enqueue_customer_status_email(
-    session,
-    provider: CommunicationProvider,
+def _customer_status_email_payload(
     item: AssistedOnboardingRequest,
     *,
     update_id: str,
-) -> bool:
+) -> dict[str, Any] | None:
     if item.status == "SPAM":
-        return False
+        return None
     try:
         token = _tracking_token(_tracking_secret(), item.id, item.idempotency_key)
     except ValueError as error:
@@ -751,7 +969,7 @@ def _enqueue_customer_status_email(
             item.id,
             type(error).__name__,
         )
-        return False
+        return None
     base_url = (
         os.getenv("NEXT_PUBLIC_SITE_URL")
         or os.getenv("PESAGUARD_PUBLIC_SITE_URL")
@@ -763,18 +981,17 @@ def _enqueue_customer_status_email(
     )
     update = item.customer_visible_update or _status_next_action(item.status)
     status_label = item.status.replace("_", " ")
-    _enqueue_email(
-        session,
-        provider,
-        recipient=item.work_email,
-        subject=f"Update on your PesaGuard request {item.reference_number}",
-        text=(
+    return {
+        "recipient": item.work_email,
+        "recipient_source": None,
+        "subject": f"Update on your PesaGuard request {item.reference_number}",
+        "text": (
             f"Hello {item.full_name},\n\n"
             "PesaGuard Operations updated your assisted onboarding request.\n"
             f"Status: {status_label}\n\n{update}\n\n"
             f"Track your request securely: {track_url}\n\nPesaGuard"
         ),
-        markup=(
+        "markup": (
             f"<p>Hello {html.escape(item.full_name)},</p>"
             "<p>PesaGuard Operations updated your assisted onboarding request.</p>"
             f"<p><strong>Status:</strong> {html.escape(status_label)}</p>"
@@ -782,9 +999,33 @@ def _enqueue_customer_status_email(
             f'<p><a href="{html.escape(track_url, quote=True)}">Track your request securely</a></p>'
             "<p>PesaGuard</p>"
         ),
-        purpose="assisted_onboarding_request_status_update",
-        idempotency_key=f"assisted-request:{item.id}:review:{update_id}",
-        reply_to="support@pesaguard.co.ke",
+        "purpose": "assisted_onboarding_request_status_update",
+        "idempotency_key": f"assisted-request:{item.id}:review:{update_id}",
+        "reply_to": "support@pesaguard.co.ke",
+    }
+
+
+def _enqueue_customer_status_email(
+    session,
+    provider: CommunicationProvider,
+    item: AssistedOnboardingRequest,
+    *,
+    update_id: str,
+    message: dict[str, Any] | None = None,
+) -> bool:
+    message = message or _customer_status_email_payload(item, update_id=update_id)
+    if message is None:
+        return False
+    _enqueue_email(
+        session,
+        provider,
+        recipient=message["recipient"],
+        subject=message["subject"],
+        text=message["text"],
+        markup=message["markup"],
+        purpose=message["purpose"],
+        idempotency_key=message["idempotency_key"],
+        reply_to=message["reply_to"],
     )
     return True
 
@@ -994,9 +1235,11 @@ def create_assisted_onboarding_blueprint(
                             "match_reasons": duplicate_match["reasons"],
                         },
                     )
-                session.commit()
             else:
                 token = _tracking_token(secret, record.id, idempotency_key)
+            if record is not None:
+                _queue_assisted_request_catalog_email(session, record, values)
+                session.commit()
         except IntegrityError:
             session.rollback()
             existing = session.query(AssistedOnboardingRequest).filter_by(
@@ -1029,12 +1272,25 @@ def create_assisted_onboarding_blueprint(
             session.close()
 
         if record is not None:
+            catalog_key = (
+                "new_organization_submission"
+                if record.request_type == "access_application"
+                else "new_assisted_onboarding_request"
+            )
+            with session_factory() as catalog_session:
+                catalog_operations_queued = catalog_session.query(
+                    CommunicationNotification.id,
+                ).filter_by(
+                    template_id=f"email.catalog.{catalog_key}",
+                    correlation_id=record.id,
+                ).first() is not None
             notifications_queued = _queue_request_emails(
                 session_factory,
                 provider,
                 record,
                 token,
                 values,
+                include_operations=not catalog_operations_queued,
             )
         return jsonify({
             "status": "received",
@@ -1168,6 +1424,10 @@ def create_assisted_onboarding_blueprint(
         reference = payload.get("reference")
         token = payload.get("tracking_token")
         message = _clean(payload.get("message"), limit=4000, required=True)
+        try:
+            update_id = uuid.UUID(request.headers.get("Idempotency-Key", "").strip()).hex
+        except (ValueError, AttributeError):
+            return _error("invalid_idempotency_key", "Refresh the page and try again.", 400)
         if (
             not isinstance(reference, str)
             or not re.fullmatch(r"PG-ASSIST-\d{4}-[A-F0-9]{10}", reference)
@@ -1176,6 +1436,9 @@ def create_assisted_onboarding_blueprint(
             or not message
         ):
             return _error("invalid_request", "Check the information and try again.", 400)
+        message_fingerprint = hashlib.sha256(message.encode("utf-8")).hexdigest()
+        event_key = f"customer-information:{update_id}"
+        idempotent_replay = False
         with session_factory() as session:
             record = session.query(AssistedOnboardingRequest).filter_by(
                 reference_number=reference,
@@ -1186,42 +1449,73 @@ def create_assisted_onboarding_blueprint(
                 token_hash,
             ):
                 return _error("request_unavailable", "This request could not be found.", 404)
-            if record.status in {"CLOSED", "DUPLICATE", "SPAM"}:
-                return _error("request_closed", "This request is closed. Contact PesaGuard support for help.", 409)
-            try:
-                details = json.loads(decrypt_value(record.encrypted_details))
-            except (ValueError, TypeError, json.JSONDecodeError):
-                logger.exception("Assisted request details could not be decrypted (request_id=%s).", record.id)
-                return _error("request_unavailable", "This request could not be updated.", 503)
-            additional = list(details.get("additional_information") or [])
-            submitted_at = _now()
-            update_id = uuid.uuid4().hex
-            additional.append({"message": message, "submitted_at": submitted_at.isoformat()})
-            details["additional_information"] = additional[-10:]
-            record.encrypted_details = encrypt_value(json.dumps(details, ensure_ascii=False))
-            record.updated_at = submitted_at
-            _record_request_event(
-                session,
-                request_id=record.id,
-                event_type="customer_information_added",
-                idempotency_key=f"customer-information:{update_id}",
-                details={"message_length": len(message)},
-            )
             request_id = record.id
             reference = record.reference_number
             organization_name = record.organization_name
-            try:
-                session.commit()
-            except SQLAlchemyError as error:
-                session.rollback()
-                logger.error(
-                    "Assisted request information could not be saved (request_id=%s error_type=%s).",
-                    record.id,
-                    type(error).__name__,
+            event = session.query(AssistedOnboardingRequestEvent).filter_by(
+                request_id=request_id,
+                idempotency_key=event_key,
+            ).one_or_none()
+            if event is not None:
+                if (
+                    event.event_type != "customer_information_added"
+                    or event.details.get("message_fingerprint") != message_fingerprint
+                ):
+                    return _error("idempotency_key_conflict", "Refresh the page and try again.", 409)
+                idempotent_replay = True
+                status = record.status
+                updated_at = event.created_at.isoformat()
+            else:
+                if record.status in {"CLOSED", "DUPLICATE", "SPAM"}:
+                    return _error("request_closed", "This request is closed. Contact PesaGuard support for help.", 409)
+                try:
+                    details = json.loads(decrypt_value(record.encrypted_details))
+                except (ValueError, TypeError, json.JSONDecodeError):
+                    logger.exception("Assisted request details could not be decrypted (request_id=%s).", record.id)
+                    return _error("request_unavailable", "This request could not be updated.", 503)
+                additional = list(details.get("additional_information") or [])
+                submitted_at = _now()
+                additional.append({"message": message, "submitted_at": submitted_at.isoformat()})
+                details["additional_information"] = additional[-10:]
+                record.encrypted_details = encrypt_value(json.dumps(details, ensure_ascii=False))
+                record.updated_at = submitted_at
+                _record_request_event(
+                    session,
+                    request_id=request_id,
+                    event_type="customer_information_added",
+                    idempotency_key=event_key,
+                    details={
+                        "message_length": len(message),
+                        "message_fingerprint": message_fingerprint,
+                    },
                 )
-                return _error("request_unavailable", "This request could not be updated.", 503)
-            status = record.status
-            updated_at = record.updated_at.isoformat()
+                try:
+                    session.commit()
+                except IntegrityError:
+                    session.rollback()
+                    event = session.query(AssistedOnboardingRequestEvent).filter_by(
+                        request_id=request_id,
+                        idempotency_key=event_key,
+                    ).one_or_none()
+                    if event is None:
+                        return _error("request_unavailable", "This request could not be updated.", 503)
+                    if (
+                        event.event_type != "customer_information_added"
+                        or event.details.get("message_fingerprint") != message_fingerprint
+                    ):
+                        return _error("idempotency_key_conflict", "Refresh the page and try again.", 409)
+                    record = session.query(AssistedOnboardingRequest).filter_by(id=request_id).one()
+                    idempotent_replay = True
+                except SQLAlchemyError as error:
+                    session.rollback()
+                    logger.error(
+                        "Assisted request information could not be saved (request_id=%s error_type=%s).",
+                        request_id,
+                        type(error).__name__,
+                    )
+                    return _error("request_unavailable", "This request could not be updated.", 503)
+                status = record.status
+                updated_at = record.updated_at.isoformat()
 
         notification_queued = _queue_customer_update_email(
             session_factory,
@@ -1235,6 +1529,7 @@ def create_assisted_onboarding_blueprint(
             "status": status,
             "updated_at": updated_at,
             "notification_queued": notification_queued,
+            "idempotent_replay": idempotent_replay,
         }), 200
 
     @blueprint.get("/admin/assisted-requests")
@@ -1245,18 +1540,24 @@ def create_assisted_onboarding_blueprint(
         if status and status not in REQUEST_STATUSES:
             return _error("invalid_status", "Choose a valid request status.", 400)
         request_type = str(request.args.get("request_type") or "").strip()
+        reference = str(request.args.get("reference") or "").strip().upper()
         if request_type and request_type not in {
             "access_application",
             "assisted_onboarding",
             "legacy",
         }:
             return _error("invalid_request_type", "Choose a valid request type.", 400)
+        if len(reference) > 64:
+            return _error("invalid_reference", "Enter a valid request reference.", 400)
         duplicate_filter = str(request.args.get("possible_duplicate") or "").strip().lower()
         if duplicate_filter and duplicate_filter not in {"true", "false"}:
             return _error("invalid_duplicate_filter", "Choose a valid duplicate filter.", 400)
         try:
             limit = min(100, max(1, int(request.args.get("limit", "50"))))
+            offset = max(0, int(request.args.get("offset", "0")))
         except ValueError:
+            return _error("invalid_pagination", "Check the request list filters.", 400)
+        if offset > 100_000:
             return _error("invalid_pagination", "Check the request list filters.", 400)
         with session_factory() as session:
             query = session.query(AssistedOnboardingRequest)
@@ -1266,10 +1567,12 @@ def create_assisted_onboarding_blueprint(
                 query = query.filter(AssistedOnboardingRequest.request_type.is_(None))
             elif request_type:
                 query = query.filter_by(request_type=request_type)
+            if reference:
+                query = query.filter_by(reference_number=reference)
             if duplicate_filter:
                 query = query.filter_by(possible_duplicate=duplicate_filter == "true")
             total = query.count()
-            rows = query.order_by(AssistedOnboardingRequest.created_at.desc()).limit(limit).all()
+            rows = query.order_by(AssistedOnboardingRequest.created_at.desc()).offset(offset).limit(limit).all()
             status_counts = {
                 row_status: count
                 for row_status, count in session.query(
@@ -1295,6 +1598,7 @@ def create_assisted_onboarding_blueprint(
                 } for item in rows],
                 "total": total,
                 "limit": limit,
+                "offset": offset,
                 "status_counts": status_counts,
             }), 200
 
@@ -1313,6 +1617,95 @@ def create_assisted_onboarding_blueprint(
             events = session.query(AssistedOnboardingRequestEvent).filter_by(
                 request_id=item.id,
             ).order_by(AssistedOnboardingRequestEvent.created_at.asc()).all()
+            notification_warnings = []
+            retried_warning_ids = {
+                event.details.get("warning_id")
+                for event in events
+                if event.event_type == "notification_retry_queued"
+                and isinstance(event.details, dict)
+                and isinstance(event.details.get("warning_id"), str)
+            }
+            for event in events:
+                if event.id in retried_warning_ids:
+                    continue
+                event_details = event.details if isinstance(event.details, dict) else {}
+                if event.event_type == "notification_enqueue_failed":
+                    purpose = event_details.get("purpose")
+                    reason = event_details.get("reason")
+                    notification_warnings.append({
+                        "id": event.id,
+                        "purpose": purpose if purpose in {
+                            "assisted_onboarding_operations_request",
+                            "assisted_onboarding_request_acknowledgement",
+                            "assisted_onboarding_customer_update",
+                        } else "unknown",
+                        "reason": reason if reason in {
+                            "recipient_not_configured",
+                            "outbox_unavailable",
+                        } else "queue_failed",
+                        "retryable": isinstance(
+                            event_details.get("retry_payload_encrypted"),
+                            str,
+                        ),
+                        "created_at": event.created_at.isoformat(),
+                    })
+                elif (
+                    event.event_type == "request_updated"
+                    and event_details.get("notification_queued") is False
+                    and (
+                        event.from_status != event.to_status
+                        or event_details.get("customer_update_changed") is True
+                    )
+                ):
+                    notification_warnings.append({
+                        "id": event.id,
+                        "purpose": "assisted_onboarding_customer_status_update",
+                        "reason": "queue_failed",
+                        "retryable": (
+                            isinstance(event_details.get("retry_payload_encrypted"), str)
+                            and event_details.get("status_notification_fingerprint")
+                            == _status_notification_fingerprint(
+                                item.status,
+                                item.customer_visible_update,
+                            )
+                        ),
+                        "created_at": event.created_at.isoformat(),
+                    })
+            case = session.query(AssistedOnboardingCase).filter_by(
+                source_request_id=item.id,
+            ).one_or_none()
+            invitation_status = None
+            if case is not None and case.invitation_id:
+                invitation = session.query(OrganizationInvitation).filter_by(
+                    id=case.invitation_id,
+                    tenant_id=case.tenant_id,
+                ).one_or_none()
+                invitation_status = invitation.status if invitation is not None else None
+            notifications = (
+                session.query(CommunicationNotification, CommunicationOutboxEntry)
+                .outerjoin(
+                    CommunicationOutboxEntry,
+                    CommunicationOutboxEntry.notification_id == CommunicationNotification.id,
+                )
+                .filter(or_(
+                    (
+                        (CommunicationNotification.tenant_id == "pesaguard-assisted-onboarding")
+                        & CommunicationNotification.idempotency_key.like(
+                            f"assisted-request:{item.id}:%"
+                        )
+                    ),
+                    (
+                        (CommunicationNotification.tenant_id == "public")
+                        & (CommunicationNotification.correlation_id == item.id)
+                        & CommunicationNotification.template_id.in_((
+                            "email.catalog.assisted_onboarding_confirmation",
+                            "email.catalog.organization_application_submitted",
+                        ))
+                    ),
+                ))
+                .order_by(CommunicationNotification.created_at.asc())
+                .all()
+            )
             return jsonify({
                 "request": {
                     "id": item.id,
@@ -1331,6 +1724,26 @@ def create_assisted_onboarding_blueprint(
                     "created_at": item.created_at.isoformat(),
                     "updated_at": item.updated_at.isoformat(),
                     "converted": bool(item.converted_at),
+                    "notification_warnings": notification_warnings,
+                    "case": None if case is None else {
+                        "id": case.id,
+                        "status": case.status,
+                        "invitation_status": invitation_status,
+                    },
+                    "notifications": [{
+                        "id": notification.id,
+                        "purpose": (
+                            (notification.metadata_json or {}).get("catalog_key")
+                            or (notification.metadata_json or {}).get("purpose")
+                            or "unknown"
+                        ),
+                        "status": notification.status,
+                        "outbox_status": outbox.status if outbox is not None else None,
+                        "attempt_count": outbox.attempt_count if outbox is not None else 0,
+                        "max_attempts": outbox.max_attempts if outbox is not None else 0,
+                        "failure_code": notification.failure_code,
+                        "retryable": outbox is not None and outbox.status == "dead_letter",
+                    } for notification, outbox in notifications],
                 },
                 "events": [{
                     "event_type": event.event_type,
@@ -1340,6 +1753,306 @@ def create_assisted_onboarding_blueprint(
                     "created_at": event.created_at.isoformat(),
                 } for event in events],
             }), 200
+
+    @blueprint.post("/admin/assisted-requests/<request_id>/notifications/<notification_id>/retry")
+    @require_auth("manage:all_tenants")
+    def retry_assisted_request_notification(request_id: str, notification_id: str):
+        actor = _principal()
+        with session_factory() as session:
+            item = session.query(AssistedOnboardingRequest).filter_by(
+                id=request_id,
+            ).with_for_update().one_or_none()
+            if item is None:
+                return _error("request_not_found", "This request could not be found.", 404)
+            notification = session.query(CommunicationNotification).filter(
+                CommunicationNotification.id == notification_id,
+                or_(
+                    (
+                        (CommunicationNotification.tenant_id == "pesaguard-assisted-onboarding")
+                        & CommunicationNotification.idempotency_key.startswith(
+                            f"assisted-request:{item.id}:"
+                        )
+                    ),
+                    (
+                        (CommunicationNotification.tenant_id == "public")
+                        & (CommunicationNotification.correlation_id == item.id)
+                        & CommunicationNotification.template_id.in_((
+                            "email.catalog.assisted_onboarding_confirmation",
+                            "email.catalog.organization_application_submitted",
+                        ))
+                    ),
+                ),
+            ).one_or_none()
+            if notification is None:
+                return _error("notification_not_found", "This notification could not be found.", 404)
+            outbox = session.query(CommunicationOutboxEntry).filter_by(
+                notification_id=notification.id,
+                tenant_id=notification.tenant_id,
+            ).with_for_update().one_or_none()
+            if outbox is None or outbox.status != "dead_letter":
+                return _error("notification_not_retryable", "This notification is not ready to retry.", 409)
+            try:
+                replay_dead_letter(session, outbox.id)
+                _record_request_event(
+                    session,
+                    request_id=item.id,
+                    event_type="notification_retry_queued",
+                    idempotency_key=f"notification-retry:{notification.id}:{uuid.uuid4()}",
+                    actor_user_id=_user_id(actor),
+                    details={"notification_id": notification.id},
+                )
+                session.commit()
+            except SQLAlchemyError as error:
+                session.rollback()
+                logger.error(
+                    "Assisted request notification retry failed (request_id=%s error_type=%s).",
+                    item.id,
+                    type(error).__name__,
+                )
+                return _error(
+                    "notification_retry_unavailable",
+                    "This notification could not be retried.",
+                    503,
+                )
+            return jsonify({"status": "queued"}), 202
+
+    @blueprint.post(
+        "/admin/assisted-requests/<request_id>/notification-warnings/<warning_id>/retry"
+    )
+    @require_auth("manage:all_tenants")
+    def retry_assisted_request_notification_warning(request_id: str, warning_id: str):
+        actor = _principal()
+        with session_factory() as session:
+            item = session.query(AssistedOnboardingRequest).filter_by(
+                id=request_id,
+            ).with_for_update().one_or_none()
+            if item is None:
+                return _error("request_not_found", "This request could not be found.", 404)
+            warning = session.query(AssistedOnboardingRequestEvent).filter_by(
+                id=warning_id,
+                request_id=item.id,
+            ).one_or_none()
+            if warning is None:
+                return _error("notification_warning_not_found", "This notification warning could not be found.", 404)
+            retry_event_key = f"notification-warning-retry:{warning.id}"
+            completed_retry = session.query(AssistedOnboardingRequestEvent).filter_by(
+                request_id=item.id,
+                idempotency_key=retry_event_key,
+            ).one_or_none()
+            if completed_retry is not None:
+                return jsonify({"status": "queued", "idempotent_replay": True}), 200
+
+            warning_details = warning.details if isinstance(warning.details, dict) else {}
+            if (
+                warning.event_type == "request_updated"
+                and warning_details.get("notification_queued") is False
+            ):
+                if warning_details.get("status_notification_fingerprint") != (
+                    _status_notification_fingerprint(
+                        item.status,
+                        item.customer_visible_update,
+                    )
+                ):
+                    return _error(
+                        "notification_warning_stale",
+                        "This failed notification no longer matches the current request update.",
+                        409,
+                    )
+            elif warning.event_type != "notification_enqueue_failed":
+                return _error(
+                    "notification_warning_not_retryable",
+                    "This notification warning cannot be retried.",
+                    409,
+                )
+
+            encrypted_payload = warning_details.get("retry_payload_encrypted")
+            if not isinstance(encrypted_payload, str):
+                return _error(
+                    "notification_warning_not_retryable",
+                    "This notification warning cannot be retried.",
+                    409,
+                )
+            purpose = warning_details.get("purpose")
+            if purpose not in {
+                None,
+                "assisted_onboarding_operations_request",
+                "assisted_onboarding_request_acknowledgement",
+                "assisted_onboarding_customer_update",
+            }:
+                return _error(
+                    "notification_warning_not_retryable",
+                    "This notification warning cannot be retried.",
+                    409,
+                )
+            try:
+                messages = json.loads(decrypt_value(encrypted_payload))
+            except (ValueError, TypeError, json.JSONDecodeError) as error:
+                logger.error(
+                    "Assisted notification retry payload unavailable (request_id=%s error_type=%s).",
+                    item.id,
+                    type(error).__name__,
+                )
+                return _error(
+                    "notification_retry_unavailable",
+                    "The notification could not be queued. Correct the issue and retry.",
+                    503,
+                )
+            expected_prefix = f"assisted-request:{item.id}:"
+            if not isinstance(messages, list) or not messages:
+                return _error(
+                    "notification_warning_not_retryable",
+                    "This notification warning cannot be retried.",
+                    409,
+                )
+            expected_keys: set[str]
+            if warning.event_type == "request_updated":
+                update_match = re.fullmatch(
+                    r"request-update:([0-9a-fA-F-]{36})",
+                    warning.idempotency_key,
+                )
+                if update_match is None:
+                    return _error(
+                        "notification_warning_not_retryable",
+                        "This notification warning cannot be retried.",
+                        409,
+                    )
+                expected_keys = {
+                    f"{expected_prefix}review:{uuid.UUID(update_match.group(1))}",
+                }
+            elif purpose == "assisted_onboarding_customer_update":
+                update_match = re.fullmatch(
+                    rf"{re.escape(expected_prefix)}customer-update:([0-9a-f]{{32}}):(recipient-missing|failed)",
+                    warning.idempotency_key,
+                )
+                if update_match is None:
+                    return _error(
+                        "notification_warning_not_retryable",
+                        "This notification warning cannot be retried.",
+                        409,
+                    )
+                expected_keys = {
+                    f"{expected_prefix}customer-update:{update_match.group(1)}",
+                }
+            elif warning.idempotency_key == f"{expected_prefix}notifications-failed":
+                expected_keys = {
+                    f"{expected_prefix}operations",
+                    f"{expected_prefix}requester",
+                }
+            elif warning.idempotency_key.endswith(":recipient-missing"):
+                expected_keys = {
+                    warning.idempotency_key.removesuffix(":recipient-missing"),
+                }
+            else:
+                return _error(
+                    "notification_warning_not_retryable",
+                    "This notification warning cannot be retried.",
+                    409,
+                )
+            for message in messages:
+                if (
+                    not isinstance(message, dict)
+                    or any(not isinstance(message.get(field), str) for field in (
+                        "subject",
+                        "text",
+                        "markup",
+                        "purpose",
+                        "idempotency_key",
+                        "reply_to",
+                    ))
+                    or not message["idempotency_key"].startswith(expected_prefix)
+                    or message["idempotency_key"] not in expected_keys
+                    or message["purpose"] not in {
+                        "assisted_onboarding_operations_request",
+                        "assisted_onboarding_request_acknowledgement",
+                        "assisted_onboarding_customer_update",
+                        "assisted_onboarding_request_status_update",
+                    }
+                    or (
+                        message.get("recipient") is not None
+                        and not isinstance(message.get("recipient"), str)
+                    )
+                    or message.get("recipient_source") not in {None, "assisted_operations"}
+                    or (
+                        not message.get("recipient")
+                        and message.get("recipient_source") != "assisted_operations"
+                    )
+                ):
+                    return _error(
+                        "notification_warning_not_retryable",
+                        "This notification warning cannot be retried.",
+                        409,
+                    )
+                if (
+                    warning.event_type == "request_updated"
+                    and message["purpose"] != "assisted_onboarding_request_status_update"
+                ):
+                    return _error(
+                        "notification_warning_not_retryable",
+                        "This notification warning cannot be retried.",
+                        409,
+                    )
+
+        try:
+            for message in messages:
+                recipient = message["recipient"]
+                if not recipient:
+                    recipient = (
+                        os.getenv("ASSISTED_ONBOARDING_NOTIFICATION_EMAIL", "").strip()
+                        or configured_contact_recipient("sales")
+                    )
+                if not recipient:
+                    return _error(
+                        "notification_retry_unavailable",
+                        "The notification recipient is not configured. Correct the issue and retry.",
+                        503,
+                    )
+                message["recipient"] = recipient
+            with session_factory() as session:
+                try:
+                    with session.begin():
+                        for message in messages:
+                            _enqueue_email(
+                                session,
+                                provider,
+                                recipient=message["recipient"],
+                                subject=message["subject"],
+                                text=message["text"],
+                                markup=message["markup"],
+                                purpose=message["purpose"],
+                                idempotency_key=message["idempotency_key"],
+                                reply_to=message["reply_to"],
+                            )
+                        _record_request_event(
+                            session,
+                            request_id=request_id,
+                            event_type="notification_retry_queued",
+                            idempotency_key=retry_event_key,
+                            actor_user_id=_user_id(actor),
+                            details={"warning_id": warning_id},
+                        )
+                except (SQLAlchemyError, ValueError) as error:
+                    logger.error(
+                        "Assisted request notification retry failed (request_id=%s error_type=%s).",
+                        request_id,
+                        type(error).__name__,
+                    )
+                    return _error(
+                        "notification_retry_unavailable",
+                        "The notification could not be queued. Correct the issue and retry.",
+                        503,
+                    )
+        except SQLAlchemyError as error:
+            logger.error(
+                "Assisted request notification retry failed (request_id=%s error_type=%s).",
+                request_id,
+                type(error).__name__,
+            )
+            return _error(
+                "notification_retry_unavailable",
+                "The notification could not be queued. Correct the issue and retry.",
+                503,
+            )
+        return jsonify({"status": "queued", "idempotent_replay": False}), 202
 
     @blueprint.patch("/admin/assisted-requests/<request_id>")
     @require_auth("manage:all_tenants")
@@ -1406,7 +2119,12 @@ def create_assisted_onboarding_blueprint(
             if changed:
                 item.updated_at = _now()
             notification_queued = False
+            status_email_payload = None
             if changed and item.status != "SPAM":
+                status_email_payload = _customer_status_email_payload(
+                    item,
+                    update_id=idempotency_key,
+                )
                 try:
                     with session.begin_nested():
                         notification_queued = _enqueue_customer_status_email(
@@ -1414,6 +2132,7 @@ def create_assisted_onboarding_blueprint(
                             provider,
                             item,
                             update_id=idempotency_key,
+                            message=status_email_payload,
                         )
                 except (SQLAlchemyError, ValueError) as error:
                     logger.error(
@@ -1433,6 +2152,15 @@ def create_assisted_onboarding_blueprint(
                 details={
                     "customer_update_changed": prior_update != item.customer_visible_update,
                     "notification_queued": notification_queued,
+                    **({
+                        "retry_payload_encrypted": _encrypted_notification_retry_payload([
+                            status_email_payload,
+                        ]),
+                        "status_notification_fingerprint": _status_notification_fingerprint(
+                            item.status,
+                            item.customer_visible_update,
+                        ),
+                    } if not notification_queued and status_email_payload else {}),
                     "decision_reason": (
                         item.customer_visible_update
                         if before != item.status and item.status in {"APPROVED", "REJECTED", "ON_HOLD"}
@@ -1501,7 +2229,10 @@ def create_assisted_onboarding_blueprint(
         payload = request.get_json(silent=True)
         if payload is None:
             payload = {}
-        if not isinstance(payload, dict) or set(payload) - {"existing_organization_id"}:
+        if not isinstance(payload, dict) or set(payload) - {
+            "existing_organization_id",
+            "duplicate_review_reason",
+        }:
             return _error("invalid_conversion", "Check the organization selection and try again.", 400)
         existing_organization_id = payload.get("existing_organization_id")
         if existing_organization_id is not None and (
@@ -1513,6 +2244,18 @@ def create_assisted_onboarding_blueprint(
         existing_organization_id = (
             existing_organization_id.strip()
             if isinstance(existing_organization_id, str)
+            else None
+        )
+        duplicate_review_reason = payload.get("duplicate_review_reason")
+        if duplicate_review_reason is not None and (
+            not isinstance(duplicate_review_reason, str)
+            or not duplicate_review_reason.strip()
+            or len(duplicate_review_reason.strip()) > 1000
+        ):
+            return _error("invalid_duplicate_review", "Add a concise duplicate-review rationale.", 400)
+        duplicate_review_reason = (
+            duplicate_review_reason.strip()
+            if isinstance(duplicate_review_reason, str)
             else None
         )
         actor = _principal()
@@ -1538,6 +2281,18 @@ def create_assisted_onboarding_blueprint(
                             "request_not_convertible",
                             "Only approved requests can be converted to a case.",
                             409,
+                        )
+                    if item.possible_duplicate and not duplicate_review_reason:
+                        return _error(
+                            "duplicate_review_required",
+                            "Record why it is safe to proceed despite the possible-duplicate warning.",
+                            409,
+                        )
+                    if not item.possible_duplicate and duplicate_review_reason:
+                        return _error(
+                            "invalid_duplicate_review",
+                            "A duplicate-review rationale is only accepted for flagged requests.",
+                            400,
                         )
                     details = json.loads(decrypt_value(item.encrypted_details))
                     registration_digest = _registration_digest(details.get("registration_number"))
@@ -1670,7 +2425,13 @@ def create_assisted_onboarding_blueprint(
                         actor_user_id=actor_id,
                         from_status=before,
                         to_status=item.status,
-                        details={"case_id": case.id, "organization_id": organization.id},
+                        details={
+                            "case_id": case.id,
+                            "organization_id": organization.id,
+                            **({
+                                "possible_duplicate_review_reason": duplicate_review_reason,
+                            } if duplicate_review_reason else {}),
+                        },
                     )
                     _event(
                         session,
@@ -1683,6 +2444,9 @@ def create_assisted_onboarding_blueprint(
                         details={
                             "request_reference": item.reference_number,
                             "existing_organization_linked": bool(existing_organization_id),
+                            **({
+                                "possible_duplicate_review_reason": duplicate_review_reason,
+                            } if duplicate_review_reason else {}),
                             **({
                                 "previous_onboarding_method": previous_method,
                             } if existing_organization_id else {}),

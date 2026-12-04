@@ -12,40 +12,47 @@ import hashlib
 import html
 import logging
 import os
+import secrets
 import time
 import requests
 from calendar import monthrange
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import quote
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import and_, create_engine, func
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy import and_, func, or_
 
 from pesaguard_backend_pipeline.environment import required_env
 from pesaguard_backend_pipeline.models import (
     Base,
     Discrepancy,
+    EmailNotification,
+    MpesaCallbackInboxEvent,
     Organization,
+    OrganizationInvitation,
     ProcessedTransaction,
     ReconciliationMatch,
     PublicContactEnquiry,
     Transaction,
+    TransactionOutbox,
     UserAccount,
 )
-from pesaguard_backend_pipeline.communications.mailer import (
-    ReconciliationDigestEmail,
-    dispatch_email_template,
+from pesaguard_backend_pipeline.communications.models import (
+    CommunicationEmailDeliveryCapability,
+    CommunicationOtpChallenge,
 )
+from pesaguard.modules.identity.otp import OtpRateLimited, issue_otp
 from public_contact import (
     CONTACT_ADMIN_URL,
     EMAIL_PATTERN,
     configured_contact_recipient,
 )
-from sqlalchemy import and_, create_engine, func
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import sessionmaker
 from pesaguard_backend_pipeline.workflow_models import TenantWorkflowRecord
+from pesaguard.infrastructure.database import create_database_engine, create_session_factory
+from pesaguard.workers.mpesa.callback_queue import enqueue_mpesa_callback_drain
+from pesaguard.workers.transactions.outbox_queue import enqueue_transaction_outbox_drain
 
 from pesaguard_backend_pipeline.action_audit import (
     ActionAuditRecord,
@@ -62,7 +69,7 @@ from pesaguard_backend_pipeline.communications.core.exceptions import Communicat
 from pesaguard_backend_pipeline.communications.core.interfaces import (
     NotificationRequest,
 )
-from pesaguard_backend_pipeline.communications.models import CommunicationNotification
+from pesaguard.modules.notifications.models import CommunicationNotification
 from pesaguard_backend_pipeline.communications.providers.factory import (
     build_default_provider_for_channel,
 )
@@ -70,6 +77,14 @@ from pesaguard_backend_pipeline.communications.providers.factory import (
 logger = logging.getLogger("pesaguard.workflow_scheduler")
 CADENCES = {"hourly", "daily", "weekly", "monthly"}
 MAX_BATCH = max(1, min(500, int(os.getenv("PESAGUARD_WORKFLOW_SCHEDULER_BATCH", "100"))))
+EMAIL_VERIFICATION_REMINDER_HOURS = max(
+    1,
+    min(720, int(os.getenv("PESAGUARD_EMAIL_VERIFICATION_REMINDER_HOURS", "24"))),
+)
+INVITATION_EXPIRING_REMINDER_DAYS = max(
+    1,
+    min(30, int(os.getenv("PESAGUARD_INVITATION_EXPIRING_REMINDER_DAYS", "3"))),
+)
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -170,6 +185,378 @@ def _report_summary(session, tenant_id: str, report_type: str) -> dict[str, Any]
     raise ValueError("Unsupported report type.")
 
 
+def _weekly_reconciliation_digest_details(
+    session,
+    tenant_id: str,
+    organization_name: str,
+    due_at: datetime,
+    timezone_name: str,
+) -> dict[str, Any]:
+    local_day = due_at.astimezone(ZoneInfo(timezone_name)).date()
+    period_end_day = local_day + timedelta(days=1)
+    period_start_day = period_end_day - timedelta(days=7)
+    previous_start_day = period_start_day - timedelta(days=7)
+    zone = ZoneInfo(timezone_name)
+
+    def day_start(day):
+        return datetime.combine(day, datetime.min.time(), tzinfo=zone).astimezone(timezone.utc)
+
+    current_start = day_start(period_start_day)
+    current_end = day_start(period_end_day)
+    previous_start = day_start(previous_start_day)
+
+    def match_counts(start, end):
+        rows = session.query(
+            ReconciliationMatch.status,
+            func.count(ReconciliationMatch.id),
+        ).filter(
+            ReconciliationMatch.tenant_id == tenant_id,
+            ReconciliationMatch.match_timestamp >= start,
+            ReconciliationMatch.match_timestamp < end,
+        ).group_by(ReconciliationMatch.status).all()
+        return {str(status): int(count) for status, count in rows}
+
+    current_counts = match_counts(current_start, current_end)
+    previous_counts = match_counts(previous_start, current_start)
+    exception_statuses = ("PARTIAL", "MISMATCH", "DUPLICATE", "EXCEPTION")
+    evaluated = sum(current_counts.values())
+    matched = current_counts.get("MATCHED", 0)
+    unmatched = current_counts.get("UNMATCHED", 0)
+    exceptions = sum(current_counts.get(status, 0) for status in exception_statuses)
+    previous_exceptions = sum(previous_counts.get(status, 0) for status in exception_statuses)
+    exception_change = exceptions - previous_exceptions
+    exception_trend = (
+        f"Up by {exception_change} from the previous week."
+        if exception_change > 0
+        else f"Down by {abs(exception_change)} from the previous week."
+        if exception_change < 0
+        else "No change from the previous week."
+    )
+
+    active_investigations = session.query(TenantWorkflowRecord.id).filter(
+        TenantWorkflowRecord.tenant_id == tenant_id,
+        TenantWorkflowRecord.domain == "fraud_investigation",
+        TenantWorkflowRecord.status.in_(
+            ("open", "triage", "in_progress", "pending_review", "requested", "needs_information")
+        ),
+    ).count()
+    failed_runs = session.query(TenantWorkflowRecord.id).filter(
+        TenantWorkflowRecord.tenant_id == tenant_id,
+        TenantWorkflowRecord.domain == "reconciliation_run",
+        TenantWorkflowRecord.status == "failed",
+        TenantWorkflowRecord.updated_at >= current_start,
+        TenantWorkflowRecord.updated_at < current_end,
+    ).count()
+    significant_data_quality_issues = session.query(TenantWorkflowRecord.id).filter(
+        TenantWorkflowRecord.tenant_id == tenant_id,
+        TenantWorkflowRecord.domain == "data_quality_finding",
+        TenantWorkflowRecord.created_at >= current_start,
+        TenantWorkflowRecord.created_at < current_end,
+        TenantWorkflowRecord.payload["severity"].as_string().in_(("high", "critical")),
+    ).count()
+
+    recommendations = []
+    if unmatched:
+        recommendations.append(f"Review {unmatched} unmatched records.")
+    if exceptions:
+        recommendations.append(f"Prioritize {exceptions} reconciliation exceptions.")
+    if failed_runs:
+        recommendations.append(f"Review {failed_runs} failed reconciliation runs.")
+    if significant_data_quality_issues:
+        recommendations.append(
+            f"Resolve {significant_data_quality_issues} high- or critical-severity data quality findings."
+        )
+    if not recommendations:
+        recommendations.append("No significant issues were recorded; continue monitoring.")
+
+    return {
+        "organization_name": organization_name,
+        "reporting_week": f"{period_start_day.isoformat()} to {local_day.isoformat()}",
+        "total_records_evaluated": evaluated,
+        "total_matched_records": matched,
+        "total_unmatched_records": unmatched,
+        "weekly_match_rate": f"{(matched / evaluated * 100):.1f}%" if evaluated else "0%",
+        "exception_trend": exception_trend,
+        "outstanding_investigations": active_investigations,
+        "failed_reconciliation_runs": failed_runs,
+        "significant_data_quality_issues": significant_data_quality_issues,
+        "recommendations_based_on_actual_system_results": " ".join(recommendations),
+        "week_over_week_comparison_if_available": (
+            f"Exceptions: {exceptions} this week vs {previous_exceptions} last week; "
+            f"matched records: {matched} this week vs {previous_counts.get('MATCHED', 0)} last week."
+        ),
+    }
+
+
+def _safe_reconciliation_failure_code(error: Exception) -> str:
+    allowed_codes = {
+        "ledger_connector_unavailable",
+        "max_transactions_reached",
+        "pending_transaction_payload_missing",
+    }
+    if isinstance(error, RuntimeError) and str(error) in allowed_codes:
+        return str(error)
+    return "processing_error"
+
+
+def _reconciliation_email_recipient(
+    session,
+    run: TenantWorkflowRecord,
+    payload: dict[str, Any],
+) -> tuple[UserAccount, Organization, TenantWorkflowRecord | None] | None:
+    schedule_id = payload.get("schedule_id")
+    schedule = None
+    if isinstance(schedule_id, str) and schedule_id:
+        schedule = session.query(TenantWorkflowRecord).filter_by(
+            id=schedule_id,
+            tenant_id=run.tenant_id,
+            domain="scheduled_reconciliation",
+        ).one_or_none()
+    recipient_id = (
+        schedule.created_by
+        if schedule is not None
+        else run.created_by if run.created_by != "workflow_scheduler" else None
+    )
+    if not recipient_id:
+        return None
+    account = session.query(UserAccount).filter_by(
+        id=recipient_id,
+        tenant_id=run.tenant_id,
+    ).first()
+    organization = session.query(Organization).filter_by(
+        tenant_id=run.tenant_id,
+    ).first()
+    if (
+        account is None
+        or organization is None
+        or not isinstance(account.attributes, dict)
+        or account.attributes.get("email_verified") is not True
+    ):
+        return None
+    return account, organization, schedule
+
+
+def _queue_reconciliation_started_email(
+    session,
+    run: TenantWorkflowRecord,
+    payload: dict[str, Any],
+) -> None:
+    recipient_context = _reconciliation_email_recipient(session, run, payload)
+    if recipient_context is None:
+        return
+    account, organization, schedule = recipient_context
+
+    start_timestamp = _parse_datetime(payload.get("started_at")) or _as_utc(run.created_at)
+    start_period = _parse_datetime(payload.get("start_at"))
+    end_period = _parse_datetime(payload.get("end_at"))
+    period = (
+        f"{start_period.isoformat()} to {end_period.isoformat()}"
+        if start_period and end_period
+        else start_period.isoformat()
+        if start_period
+        else end_period.isoformat()
+        if end_period
+        else "All pending transactions at run start"
+    )
+    dashboard_url = "https://app.pesaguard.co.ke/reconciliation"
+    from pesaguard_backend_pipeline.communications.email_catalog import (
+        queue_catalog_email_for_account,
+    )
+
+    queue_catalog_email_for_account(
+        session,
+        key="reconciliation_run_started",
+        tenant_id=run.tenant_id,
+        account=account,
+        event_id=run.id,
+        action_url=dashboard_url,
+        details={
+            "organization_name": organization.name,
+            "reconciliation_run_id": run.id,
+            "run_type": str((schedule.payload or {}).get("cadence") or "on-demand")
+            if schedule is not None
+            else "on-demand",
+            "source_references": "Scheduled reconciliation" if schedule is not None else "Pending transaction queue",
+            "reconciliation_period": period,
+            "start_timestamp": start_timestamp.isoformat(),
+            "initiating_user_or_scheduler": "PesaGuard scheduler" if schedule is not None else account.username,
+            "current_run_status": "running",
+            "dashboard_link": dashboard_url,
+        },
+        template_variables={"organization_name": organization.name},
+        event_timestamp=start_timestamp,
+        idempotency_key=f"email-catalog:reconciliation-run-started:{run.id}",
+    )
+
+
+def _queue_reconciliation_completed_email(
+    session,
+    run: TenantWorkflowRecord,
+    payload: dict[str, Any],
+    completion_timestamp: datetime,
+) -> None:
+    recipient_context = _reconciliation_email_recipient(session, run, payload)
+    if recipient_context is None:
+        return
+    account, organization, _schedule = recipient_context
+
+    progress = payload.get("progress")
+    progress = progress if isinstance(progress, dict) else {}
+    raw_counts = progress.get("match_status_counts")
+    raw_counts = raw_counts if isinstance(raw_counts, dict) else {}
+    statuses = ("MATCHED", "UNMATCHED", "PARTIAL", "MISMATCH", "DUPLICATE", "PENDING", "EXCEPTION")
+    status_counts = {
+        status: count
+        for status in statuses
+        if isinstance((count := raw_counts.get(status)), int) and not isinstance(count, bool) and count >= 0
+    }
+    evaluated = sum(status_counts.values())
+    attempted = progress.get("transactions_attempted", 0)
+    if not isinstance(attempted, int) or isinstance(attempted, bool) or attempted != evaluated:
+        return
+
+    start_timestamp = _parse_datetime(payload.get("started_at")) or _as_utc(run.created_at)
+    start_period = _parse_datetime(payload.get("start_at"))
+    end_period = _parse_datetime(payload.get("end_at"))
+    period = (
+        f"{start_period.isoformat()} to {end_period.isoformat()}"
+        if start_period and end_period
+        else start_period.isoformat()
+        if start_period
+        else end_period.isoformat()
+        if end_period
+        else "All pending transactions at run start"
+    )
+    matched = status_counts.get("MATCHED", 0)
+    unmatched = status_counts.get("UNMATCHED", 0)
+    exceptions = sum(status_counts.get(status, 0) for status in ("PARTIAL", "MISMATCH", "DUPLICATE", "EXCEPTION"))
+    duration = max(0, int((completion_timestamp - start_timestamp).total_seconds()))
+    dashboard_url = "https://app.pesaguard.co.ke/reconciliation"
+    from pesaguard_backend_pipeline.communications.email_catalog import (
+        queue_catalog_email_for_account,
+    )
+
+    queue_catalog_email_for_account(
+        session,
+        key="reconciliation_completed",
+        tenant_id=run.tenant_id,
+        account=account,
+        event_id=run.id,
+        action_url=dashboard_url,
+        details={
+            "organization_name": organization.name,
+            "run_id": run.id,
+            "reconciliation_period": period,
+            "start_timestamp": start_timestamp.isoformat(),
+            "completion_timestamp": completion_timestamp.isoformat(),
+            "total_records_evaluated": evaluated,
+            "matched_records": matched,
+            "unmatched_records": unmatched,
+            "exceptions_identified": exceptions,
+            "match_rate": f"{(matched / evaluated * 100):.1f}%" if evaluated else "0%",
+            "processing_duration": f"{duration} seconds",
+            "run_outcome": "Completed successfully",
+            "link_to_detailed_results": dashboard_url,
+        },
+        template_variables={"organization_name": organization.name},
+        event_timestamp=completion_timestamp,
+        idempotency_key=f"email-catalog:reconciliation-completed:{run.id}",
+    )
+
+
+def _queue_reconciliation_failure_email(
+    session,
+    run: TenantWorkflowRecord,
+    payload: dict[str, Any],
+    failure_timestamp: datetime,
+) -> None:
+    recipient_context = _reconciliation_email_recipient(session, run, payload)
+    if recipient_context is None:
+        return
+    account, organization, _schedule = recipient_context
+
+    start_timestamp = _parse_datetime(payload.get("started_at")) or _as_utc(run.created_at)
+    start_period = _parse_datetime(payload.get("start_at"))
+    end_period = _parse_datetime(payload.get("end_at"))
+    period = (
+        f"{start_period.isoformat()} to {end_period.isoformat()}"
+        if start_period and end_period
+        else start_period.isoformat()
+        if start_period
+        else end_period.isoformat()
+        if end_period
+        else "All pending transactions at run start"
+    )
+    reason = str(payload.get("failure_reason") or "processing_error")
+    failure_categories = {
+        "ledger_connector_unavailable": (
+            "Ledger connector unavailable",
+            "Verify the tenant's ledger connection before retrying.",
+            "Check the ledger connector and retry after it is available.",
+        ),
+        "max_transactions_reached": (
+            "Run transaction limit reached",
+            "The run stopped at its configured processing limit.",
+            "Review the run limit and pending transactions before starting another run.",
+        ),
+        "pending_transaction_payload_missing": (
+            "Pending transaction data unavailable",
+            "The worker could not safely locate all pending transaction records.",
+            "Review pending transaction records and retry only after the data is consistent.",
+        ),
+        "transaction_processing_failed": (
+            "Transaction processing failed",
+            "One or more transactions could not be processed by the reconciliation worker.",
+            "Review transaction statuses and integration health before retrying.",
+        ),
+        "processing_error": (
+            "Reconciliation processing error",
+            "The reconciliation run could not complete.",
+            "Review reconciliation and integration health before retrying.",
+        ),
+    }
+    category, explanation, next_step = failure_categories.get(
+        reason,
+        failure_categories["processing_error"],
+    )
+    attempted = int(dict(payload.get("progress") or {}).get("transactions_attempted", 0))
+    data_impact = (
+        f"{attempted} transaction(s) were processed before failure; review their current statuses."
+        if attempted
+        else "No transaction was reported as completed by this run before failure."
+    )
+    from pesaguard_backend_pipeline.communications.email_catalog import (
+        queue_catalog_email_for_account,
+    )
+
+    event_digest = hashlib.sha256(
+        f"{run.tenant_id}:{run.id}".encode("utf-8")
+    ).hexdigest()[:32]
+    queue_catalog_email_for_account(
+        session,
+        key="reconciliation_failed",
+        tenant_id=run.tenant_id,
+        account=account,
+        event_id=f"reconciliation_{event_digest}",
+        action_url="https://app.pesaguard.co.ke/reconciliation",
+        event_timestamp=failure_timestamp,
+        idempotency_key=f"email-catalog:reconciliation-failed:{event_digest}",
+        details={
+            "organization_name": organization.name,
+            "run_id": run.id,
+            "reconciliation_period": period,
+            "start_timestamp": start_timestamp,
+            "failure_timestamp": failure_timestamp,
+            "failed_processing_stage": "Reconciliation worker",
+            "safe_failure_category": category,
+            "retry_status": "The run stopped; review the dashboard before retrying.",
+            "data_impact": data_impact,
+            "recommended_next_step": next_step,
+            "support_reference": run.id,
+        },
+    )
+
+
 def _audit(session, *, record: TenantWorkflowRecord, action: str, scheduled_for: str, run_id: str) -> None:
     audit = ActionAuditRecord(
         tenant_id=record.tenant_id,
@@ -208,7 +595,6 @@ def run_due_workflows(session_factory, *, now: datetime | None = None, limit: in
         for schedule in candidates:
             if stats["dispatched"] >= max(1, min(500, int(limit))):
                 break
-            digest_email: ReconciliationDigestEmail | None = None
             try:
                 selected = _schedule_for(schedule)
                 if selected is None:
@@ -257,12 +643,21 @@ def run_due_workflows(session_factory, *, now: datetime | None = None, limit: in
                         "execution_mode": "scheduled_persisted_summary",
                     }
                     schedule_config = payload.get("schedule")
+                    digest_key = (
+                        "weekly_reconciliation_summary"
+                        if cadence == "weekly"
+                        else "daily_reconciliation_summary"
+                        if cadence == "daily"
+                        else None
+                    )
                     digest_opted_in = (
                         isinstance(schedule_config, dict)
                         and schedule_config.get("email_digest") is True
                         and report_type == "reconciliation_summary"
+                        and digest_key is not None
                     )
                     if digest_opted_in:
+                        assert digest_key is not None
                         recipient_account = session.query(UserAccount).filter_by(
                             id=schedule.created_by,
                             tenant_id=schedule.tenant_id,
@@ -273,29 +668,103 @@ def run_due_workflows(session_factory, *, now: datetime | None = None, limit: in
                         organization = session.query(Organization).filter_by(
                             tenant_id=schedule.tenant_id,
                         ).first()
-                        recipient = (
-                            str(recipient_account.email or "").strip().lower()
-                            if recipient_account else ""
-                        )
                         if (
-                            recipient
+                            recipient_account
+                            and recipient_account.email
                             and recipient_attributes.get("email_verified", False)
                             and organization is not None
                         ):
-                            local_period = due_at.astimezone(ZoneInfo("Africa/Nairobi")).date().isoformat()
-                            digest_email = {
-                                "template": "reconciliation_digest",
-                                "to": recipient,
-                                "tenant_id": schedule.tenant_id,
-                                "event_id": run_id,
-                                "workspace_name": organization.name,
-                                "period_label": local_period,
-                                "matched_count": result["matched_count"],
-                                "unmatched_count": result["unmatched_count"],
-                                "exception_count": result["exception_count"],
-                                "dashboard_url": "https://app.pesaguard.co.ke/workspace",
+                            from pesaguard_backend_pipeline.communications.email_catalog import (
+                                queue_catalog_email_for_account,
+                            )
+
+                            dashboard_url = "https://app.pesaguard.co.ke/reconciliation"
+                            if cadence == "weekly":
+                                digest_details = _weekly_reconciliation_digest_details(
+                                    session,
+                                    schedule.tenant_id,
+                                    organization.name,
+                                    due_at,
+                                    timezone_name,
+                                )
+                                template_variables = {
+                                    "week_range": digest_details["reporting_week"],
+                                }
+                            else:
+                                local_day = due_at.astimezone(ZoneInfo("Africa/Nairobi")).date()
+                                day_start = datetime.combine(
+                                    local_day,
+                                    datetime.min.time(),
+                                    tzinfo=ZoneInfo("Africa/Nairobi"),
+                                ).astimezone(timezone.utc)
+                                day_end = datetime.combine(
+                                    local_day + timedelta(days=1),
+                                    datetime.min.time(),
+                                    tzinfo=ZoneInfo("Africa/Nairobi"),
+                                ).astimezone(timezone.utc)
+                                daily_matches = session.query(
+                                    ReconciliationMatch.status,
+                                    func.count(ReconciliationMatch.id),
+                                ).filter(
+                                    ReconciliationMatch.tenant_id == schedule.tenant_id,
+                                    ReconciliationMatch.match_timestamp >= day_start,
+                                    ReconciliationMatch.match_timestamp < day_end,
+                                ).group_by(ReconciliationMatch.status).all()
+                                daily_status_counts = {
+                                    str(status): int(count) for status, count in daily_matches
+                                }
+                                daily_run_query = session.query(TenantWorkflowRecord.id).filter(
+                                    TenantWorkflowRecord.tenant_id == schedule.tenant_id,
+                                    TenantWorkflowRecord.domain == "reconciliation_run",
+                                    TenantWorkflowRecord.created_at >= day_start,
+                                    TenantWorkflowRecord.created_at < day_end,
+                                )
+                                total_runs = daily_run_query.count()
+                                failed_runs = daily_run_query.filter(
+                                    TenantWorkflowRecord.status == "failed"
+                                ).count()
+                                matched = daily_status_counts.get("MATCHED", 0)
+                                unmatched = daily_status_counts.get("UNMATCHED", 0)
+                                exceptions = sum(
+                                    daily_status_counts.get(status, 0)
+                                    for status in ("PARTIAL", "MISMATCH", "DUPLICATE", "EXCEPTION")
+                                )
+                                evaluated = sum(daily_status_counts.values())
+                                unresolved = session.query(Discrepancy.id).filter(
+                                    Discrepancy.tenant_id == schedule.tenant_id,
+                                    Discrepancy.resolved.is_(False),
+                                ).count()
+                                digest_details = {
+                                    "organization_name": organization.name,
+                                    "reporting_date": local_day.isoformat(),
+                                    "total_reconciliation_runs": total_runs,
+                                    "records_evaluated": evaluated,
+                                    "matched_records": matched,
+                                    "unmatched_records": unmatched,
+                                    "exceptions_identified": exceptions,
+                                    "current_unresolved_exceptions": unresolved,
+                                    "match_rate": f"{(matched / evaluated * 100):.1f}%" if evaluated else "0%",
+                                    "failed_runs": failed_runs,
+                                    "notable_changes": "See the detailed dashboard for reconciliation updates.",
+                                    "link_to_detailed_dashboard": dashboard_url,
+                                }
+                                template_variables = {"date": local_day.isoformat()}
+                            notification = queue_catalog_email_for_account(
+                                session,
+                                key=digest_key,
+                                tenant_id=schedule.tenant_id,
+                                account=recipient_account,
+                                event_id=run_id,
+                                action_url=dashboard_url,
+                                details=digest_details,
+                                template_variables=template_variables,
+                                event_timestamp=instant,
+                                idempotency_key=f"email-catalog:{digest_key}:{run_id}",
+                            )
+                            report_run_payload["email_digest"] = {
+                                "status": "queued" if notification is not None else "suppressed",
+                                "updated_at": instant.isoformat(),
                             }
-                            report_run_payload["email_digest"] = {"status": "pending"}
                         else:
                             report_run_payload["email_digest"] = {
                                 "status": "skipped",
@@ -326,32 +795,6 @@ def run_due_workflows(session_factory, *, now: datetime | None = None, limit: in
                 schedule.updated_by = "workflow_scheduler"
                 _audit(session, record=schedule, action="configuration.updated", scheduled_for=scheduled_for, run_id=run_id)
                 session.commit()
-                if digest_email is not None:
-                    email_result = dispatch_email_template(digest_email)
-                    report_run = session.query(TenantWorkflowRecord).filter_by(
-                        id=run_id,
-                        tenant_id=schedule.tenant_id,
-                        domain="report_run",
-                    ).with_for_update().first()
-                    if report_run is not None:
-                        report_payload = dict(report_run.payload or {})
-                        email_state = dict(report_payload.get("email_digest") or {})
-                        email_state.update({
-                            "status": "accepted" if email_result.ok else "failed",
-                            "updated_at": instant.isoformat(),
-                            "error_code": None if email_result.ok else (
-                                email_result.error_code or "EMAIL_DELIVERY_FAILED"
-                            ),
-                        })
-                        report_payload["email_digest"] = email_state
-                        report_run.payload = report_payload
-                        session.commit()
-                    if not email_result.ok:
-                        logger.warning(
-                            "Reconciliation digest email was not accepted (run_id=%s, error_code=%s).",
-                            run_id,
-                            email_result.error_code or "EMAIL_DELIVERY_FAILED",
-                        )
                 stats["dispatched"] += 1
             except Exception:
                 session.rollback()
@@ -360,6 +803,83 @@ def run_due_workflows(session_factory, *, now: datetime | None = None, limit: in
         return stats
     finally:
         session.close()
+
+
+def queue_pending_mpesa_callback_drain(
+        session_factory,
+        *,
+        now: datetime | None = None,
+        limit: int = MAX_BATCH,
+) -> dict[str, int | str]:
+        """Re-wake the RQ worker for due callbacks, including callbacks orphaned by a lost job."""
+        instant = _as_utc(now or datetime.now(timezone.utc))
+        session = session_factory()
+        try:
+            eligible = or_(
+                and_(
+                    MpesaCallbackInboxEvent.status.in_(("pending", "retrying")),
+                    MpesaCallbackInboxEvent.available_at <= instant,
+                ),
+                and_(
+                    MpesaCallbackInboxEvent.status == "processing",
+                    MpesaCallbackInboxEvent.lease_expires_at <= instant,
+                ),
+            )
+            count = (
+                session.query(MpesaCallbackInboxEvent.id)
+                .filter(eligible)
+                .limit(max(1, min(500, int(limit))))
+                .count()
+            )
+        finally:
+            session.close()
+
+        if count == 0:
+            return {"status": "idle", "eligible": 0}
+        scheduled = enqueue_mpesa_callback_drain(limit=min(100, max(1, int(limit))))
+        return {"status": str(scheduled.get("status", "deferred")), "eligible": int(count)}
+
+
+def queue_pending_transaction_outbox_drain(
+    session_factory,
+    *,
+    now: datetime | None = None,
+    limit: int = MAX_BATCH,
+) -> dict[str, int | str]:
+    """Re-wake transaction publication for pending rows and expired worker leases."""
+    instant = _as_utc(now or datetime.now(timezone.utc))
+    session = session_factory()
+    try:
+        eligible = or_(
+            and_(
+                TransactionOutbox.status.in_(("pending", "failed")),
+                TransactionOutbox.available_at <= instant,
+                or_(
+                    TransactionOutbox.locked_until.is_(None),
+                    TransactionOutbox.locked_until <= instant,
+                ),
+            ),
+            and_(
+                TransactionOutbox.status == "processing",
+                or_(
+                    TransactionOutbox.locked_until.is_(None),
+                    TransactionOutbox.locked_until <= instant,
+                ),
+            ),
+        )
+        count = (
+            session.query(TransactionOutbox.id)
+            .filter(eligible)
+            .limit(max(1, min(500, int(limit))))
+            .count()
+        )
+    finally:
+        session.close()
+
+    if count == 0:
+        return {"status": "idle", "eligible": 0}
+    scheduled = enqueue_transaction_outbox_drain()
+    return {"status": str(scheduled.get("status", "deferred")), "eligible": int(count)}
 
 
 def _audit_run_transition(session, run: TenantWorkflowRecord, action: str, now: datetime, progress: dict[str, Any]) -> None:
@@ -455,8 +975,12 @@ def process_queued_reconciliation_runs(
                 session.rollback()
                 continue
 
+            started_at = _parse_datetime(payload.get("started_at"))
+            first_start = started_at is None
+            if first_start:
+                payload.pop("progress", None)
             payload["execution_status"] = "running"
-            payload["started_at"] = payload.get("started_at") or instant.isoformat()
+            payload["started_at"] = (started_at or instant).isoformat()
             payload["lease_expires_at"] = (instant + timedelta(minutes=5)).isoformat()
             run.status = "running"
             run.payload = payload
@@ -464,6 +988,8 @@ def process_queued_reconciliation_runs(
             run.updated_by = "workflow_scheduler"
             run.version += 1
             _audit_run_transition(session, run, "reconciliation_run.started", instant, dict(payload.get("progress") or {}))
+            if first_start:
+                _queue_reconciliation_started_email(session, run, payload)
             session.commit()
             stats["claimed"] += 1
 
@@ -489,6 +1015,7 @@ def process_queued_reconciliation_runs(
                     run.updated_at = instant
                     run.updated_by = "workflow_scheduler"
                     run.version += 1
+                    _queue_reconciliation_completed_email(session, run, final_payload, instant)
                     _audit_run_transition(session, run, "reconciliation_run.completed", instant, final_payload["progress"])
                     session.commit()
                     stats["completed"] += 1
@@ -531,6 +1058,21 @@ def process_queued_reconciliation_runs(
 
                 previous_progress = dict(run_payload.get("progress") or {})
                 attempted_before = int(previous_progress.get("transactions_attempted", 0))
+                previous_status_counts = previous_progress.get("match_status_counts")
+                match_status_counts = {}
+                if isinstance(previous_status_counts, dict):
+                    for status in (
+                        "MATCHED",
+                        "UNMATCHED",
+                        "PARTIAL",
+                        "MISMATCH",
+                        "DUPLICATE",
+                        "PENDING",
+                        "EXCEPTION",
+                    ):
+                        count = previous_status_counts.get(status)
+                        if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+                            match_status_counts[status] = count
                 max_transactions = max(1, min(5000, int(run_payload.get("max_transactions", 5000))))
                 remaining_cap = max_transactions - attempted_before
                 if remaining_cap <= 0:
@@ -540,6 +1082,7 @@ def process_queued_reconciliation_runs(
                     ProcessedTransaction.id.asc(),
                 ).limit(min(batch_size, remaining_cap)).all()
                 attempted_this_batch = 0
+                processed_transaction_ids = []
                 transaction_failed = False
                 for processed_record, transaction in rows:
                     event = dict(transaction.raw_payload or {})
@@ -554,12 +1097,31 @@ def process_queued_reconciliation_runs(
                         producer=None,
                         connector_registry=registry,
                         reconciliation_run_id=run.id,
+                        reconciliation_run_options=(
+                            run_payload
+                            if run_payload.get("expected_ledger_import_id")
+                            else None
+                        ),
                     ):
                         transaction_failed = True
                         break
                     attempted_this_batch += 1
+                    processed_transaction_ids.append(processed_record.daraja_trans_id)
                     stats["transactions_attempted"] += 1
 
+                if processed_transaction_ids:
+                    match_status_rows = session.query(
+                        ReconciliationMatch.transaction_id,
+                        ReconciliationMatch.status,
+                    ).filter(
+                        ReconciliationMatch.tenant_id == tenant_id,
+                        ReconciliationMatch.transaction_id.in_(processed_transaction_ids),
+                    ).all()
+                    for _transaction_id, match_status in match_status_rows:
+                        if isinstance(match_status, str):
+                            match_status_counts[match_status] = int(
+                                match_status_counts.get(match_status, 0)
+                            ) + 1
                 session.expire_all()
                 run = session.get(TenantWorkflowRecord, run_id)
                 if run is None:
@@ -574,6 +1136,7 @@ def process_queued_reconciliation_runs(
                     "last_batch_attempted": attempted_this_batch,
                     "pending_remaining": pending_after,
                     "last_batch_at": instant.isoformat(),
+                    "match_status_counts": match_status_counts,
                 })
                 current_payload["progress"] = progress
                 current_payload["lease_expires_at"] = None
@@ -606,20 +1169,39 @@ def process_queued_reconciliation_runs(
                     stats["completed"] += 1
                     action = "reconciliation_run.completed"
                 run.payload = current_payload
+                if run.status == "failed":
+                    _queue_reconciliation_failure_email(
+                        session,
+                        run,
+                        current_payload,
+                        instant,
+                    )
+                elif run.status == "completed":
+                    _queue_reconciliation_completed_email(
+                        session,
+                        run,
+                        current_payload,
+                        instant,
+                    )
                 _audit_run_transition(session, run, action, instant, progress)
                 session.commit()
             except Exception as exc:
                 session.rollback()
                 stats["failed"] += 1
-                logger.exception("Scheduled reconciliation run failed run_id=%s error_type=%s", run_id, type(exc).__name__)
+                logger.error(
+                    "Scheduled reconciliation run failed (run_id=%s, error_type=%s).",
+                    run_id,
+                    type(exc).__name__,
+                )
                 failed_run = session.query(TenantWorkflowRecord).filter_by(
                     id=run_id, domain="reconciliation_run"
                 ).with_for_update(skip_locked=True).first()
                 if failed_run is not None:
                     failed_payload = dict(failed_run.payload or {})
+                    failure_code = _safe_reconciliation_failure_code(exc)
                     failed_payload.update({
                         "execution_status": "failed",
-                        "failure_reason": str(exc)[:100],
+                        "failure_reason": failure_code,
                         "completed_at": instant.isoformat(),
                         "lease_expires_at": None,
                     })
@@ -628,6 +1210,12 @@ def process_queued_reconciliation_runs(
                     failed_run.updated_at = instant
                     failed_run.updated_by = "workflow_scheduler"
                     failed_run.version += 1
+                    _queue_reconciliation_failure_email(
+                        session,
+                        failed_run,
+                        failed_payload,
+                        instant,
+                    )
                     _audit_run_transition(session, failed_run, "reconciliation_run.failed", instant, dict(failed_payload.get("progress") or {}))
                     session.commit()
         return stats
@@ -794,14 +1382,419 @@ def run_public_status_monitor() -> bool:
         return False
 
 
+def expire_pending_invitations(
+    session_factory,
+    *,
+    now: datetime | None = None,
+    limit: int = MAX_BATCH,
+) -> dict[str, int]:
+    """Atomically expire due invitations and queue one notice to each invitee."""
+    instant = _as_utc(now or datetime.now(timezone.utc))
+    stats = {"expired": 0, "emails_queued": 0, "failed": 0}
+    from pesaguard_backend_pipeline.communications.email_catalog import (
+        queue_invitation_expired_email,
+    )
+
+    with session_factory() as session:
+        invitations = (
+            session.query(OrganizationInvitation)
+            .filter(
+                OrganizationInvitation.status == "pending",
+                OrganizationInvitation.expires_at <= instant,
+            )
+            .order_by(OrganizationInvitation.expires_at.asc(), OrganizationInvitation.id.asc())
+            .limit(max(1, min(500, limit)))
+            .with_for_update(skip_locked=True)
+            .all()
+        )
+        for invitation in invitations:
+            expires_at = _as_utc(invitation.expires_at)
+            if invitation.status != "pending" or expires_at > instant:
+                continue
+            try:
+                organization = session.query(Organization).filter_by(
+                    id=invitation.organization_id,
+                    tenant_id=invitation.tenant_id,
+                ).one_or_none()
+                inviter = session.query(UserAccount).filter_by(
+                    id=invitation.invited_by_user_id,
+                    tenant_id=invitation.tenant_id,
+                ).one_or_none()
+                invitation.status = "expired"
+                if organization is not None:
+                    notification = queue_invitation_expired_email(
+                        session,
+                        tenant_id=invitation.tenant_id,
+                        recipient=invitation.email,
+                        recipient_name=invitation.intended_administrator_name or "Invited user",
+                        organization_id=invitation.organization_id,
+                        organization_name=organization.name,
+                        inviter_name=(
+                            inviter.username if inviter is not None else "Workspace administrator"
+                        ),
+                        invitation_id=invitation.id,
+                        expires_at=expires_at,
+                    )
+                    stats["emails_queued"] += int(notification is not None)
+                event_digest = hashlib.sha256(
+                    f"{invitation.tenant_id}:{invitation.id}:{expires_at.isoformat()}".encode("utf-8")
+                ).hexdigest()
+                audit = ActionAuditRecord(
+                    tenant_id=invitation.tenant_id,
+                    actor="workflow_scheduler",
+                    actor_id="workflow_scheduler",
+                    actor_type="system",
+                    action="organization.invitation_expired",
+                    category="authentication",
+                    outcome="success",
+                    resource_type="organization_invitation",
+                    resource_id=invitation.id,
+                    idempotency_key=f"invitation.expired:{event_digest}",
+                    details={
+                        "organization_id": invitation.organization_id,
+                        "expiration_timestamp": expires_at.isoformat(),
+                        "notification_id": (
+                            notification.id if organization is not None and notification is not None else None
+                        ),
+                    },
+                )
+                persist_audit_event(session, audit, event_type=audit.action)
+                session.commit()
+                stats["expired"] += 1
+            except (SQLAlchemyError, ValueError) as error:
+                session.rollback()
+                stats["failed"] += 1
+                logger.error(
+                    "Invitation expiry transition failed (invitation_id=%s, error_type=%s).",
+                    invitation.id,
+                    type(error).__name__,
+                )
+    return stats
+
+
+def queue_account_email_reminders(
+    session_factory,
+    *,
+    now: datetime | None = None,
+    limit: int = MAX_BATCH,
+) -> dict[str, int]:
+    """Atomically queue secure reminders and their encrypted delivery capabilities."""
+    instant = _as_utc(now or datetime.now(timezone.utc))
+    stats = {"verification_attempted": 0, "invitation_attempted": 0, "failed": 0}
+    from communications.application.notification_service import NotificationService
+    from communications.providers.email import CentralizedTransactionalEmailProvider
+    from pesaguard.workers.notifications.delivery_capabilities import (
+        create_delivery_capability,
+        invitation_expiring_event_id,
+    )
+    from pesaguard.workers.notifications.secure_reminders import (
+        cleanup_expired_delivery_capabilities,
+    )
+
+    def enqueue_reminder(
+        *,
+        tenant_id: str,
+        recipient: str,
+        template_id: str,
+        purpose: str,
+        subject: str,
+        message: str,
+        event_id: str,
+        idempotency_key: str,
+        metadata: dict[str, str],
+        expires_at: datetime,
+        related_token_id: str | None,
+        related_invitation_id: str | None,
+        secret_values: dict[str, str] | None,
+        email_notification_id: str,
+    ) -> CommunicationNotification:
+        existing = session.query(CommunicationNotification).filter_by(
+            tenant_id=tenant_id,
+            idempotency_key=idempotency_key,
+        ).one_or_none()
+        if existing is not None:
+            return existing
+        correlation_id = hashlib.sha256(event_id.encode("utf-8")).hexdigest()[:32]
+        request = NotificationRequest(
+            tenant_id=tenant_id,
+            recipient=recipient,
+            message=message,
+            channel=CommunicationChannel.EMAIL,
+            priority=CommunicationPriority.HIGH,
+            template_id=template_id,
+            idempotency_key=idempotency_key,
+            variables={
+                "purpose": "transactional",
+                "event_id": event_id,
+                "notification_type": purpose,
+                "email_notification_id": email_notification_id,
+                "resend_idempotency_replay_safe": (
+                    os.getenv("PESAGUARD_EMAIL_DIAGNOSTIC_PROVIDER", "").strip().lower()
+                    != "smtp"
+                ),
+                **metadata,
+            },
+            correlation_id=correlation_id,
+        )
+        notification = NotificationService(
+            session,
+            CentralizedTransactionalEmailProvider(),
+        ).enqueue(request)
+        try:
+            from pesaguard.infrastructure.observability.metrics import (
+                record_notification_reminder_metric,
+            )
+            record_notification_reminder_metric(
+                "verification" if purpose == "email_verification_reminder"
+                else "invitation",
+                "scheduled",
+            )
+        except Exception:
+            pass
+        if purpose == "invitation_expiring":
+            capability = session.query(CommunicationEmailDeliveryCapability).filter_by(
+                tenant_id=tenant_id,
+                related_invitation_id=related_invitation_id,
+                event_id=event_id,
+            ).with_for_update().one_or_none()
+            if capability is not None:
+                capability.notification_id = notification.id
+        elif secret_values is not None:
+            capability = create_delivery_capability(
+                capability_id=f"email_cap_{secrets.token_hex(16)}",
+                notification_id=notification.id,
+                event_id=event_id,
+                tenant_id=tenant_id,
+                recipient=recipient,
+                purpose=purpose,
+                related_token_id=related_token_id,
+                related_invitation_id=related_invitation_id,
+                expires_at=expires_at,
+                secret_values=secret_values,
+            )
+            session.add(capability)
+        session.flush()
+        return notification
+
+    with session_factory() as session:
+        if cleanup_expired_delivery_capabilities(session, now=instant):
+            session.commit()
+        accounts = (
+            session.query(UserAccount)
+            .filter(
+                UserAccount.status.in_(("pending_verification", "active")),
+                UserAccount.created_at <= instant - timedelta(hours=EMAIL_VERIFICATION_REMINDER_HOURS),
+            )
+            .order_by(UserAccount.created_at.asc(), UserAccount.id.asc())
+            .limit(max(1, min(500, limit)))
+            .with_for_update(skip_locked=True)
+            .all()
+        )
+        for account in accounts:
+            attributes = dict(account.attributes or {})
+            if (
+                attributes.get("email_verified") is True
+                or attributes.get("email_verification_reminder_attempted_at")
+                or not isinstance(account.email, str)
+                or not account.email.strip()
+            ):
+                continue
+            reminder_due = _as_utc(account.created_at) + timedelta(
+                hours=EMAIL_VERIFICATION_REMINDER_HOURS
+            )
+            latest = (
+                session.query(CommunicationOtpChallenge)
+                .filter_by(
+                    tenant_id=account.tenant_id,
+                    recipient=account.email.strip().lower(),
+                    purpose="email_verification",
+                )
+                .order_by(CommunicationOtpChallenge.created_at.desc())
+                .first()
+            )
+            if latest is not None and _as_utc(latest.created_at) >= reminder_due:
+                attributes["email_verification_reminder_attempted_at"] = instant.isoformat()
+                account.attributes = attributes
+                session.commit()
+                continue
+            try:
+                challenge, code = issue_otp(
+                    session,
+                    tenant_id=account.tenant_id,
+                    recipient=account.email.strip().lower(),
+                    purpose="email_verification",
+                    ttl_seconds=300,
+                    context={"user_id": account.id, "source": "scheduled_verification_reminder"},
+                    now=instant,
+                )
+            except OtpRateLimited:
+                session.rollback()
+                continue
+            event_id = (
+                f"user.email_verification_reminder:{account.tenant_id}:"
+                f"{account.id}:{challenge.id}"
+            )
+            event_digest = hashlib.sha256(event_id.encode("utf-8")).hexdigest()
+            idempotency_key = f"email-verification-reminder/{event_digest}"
+            existing = session.query(CommunicationNotification).filter_by(
+                tenant_id=account.tenant_id,
+                idempotency_key=idempotency_key,
+            ).one_or_none()
+            if existing is None:
+                audit_id = f"email_{secrets.token_hex(16)}"
+                session.add(EmailNotification(
+                    id=audit_id,
+                    tenant_id=account.tenant_id,
+                    recipient_email=account.email.strip().lower(),
+                    report_type="email_verification_reminder",
+                    subject="Complete your PesaGuard email verification",
+                    status="pending",
+                    content_hash=event_digest,
+                    delivery_status="pending",
+                    correlation_id=event_digest[:32],
+                    created_at=instant,
+                ))
+                enqueue_reminder(
+                    tenant_id=account.tenant_id,
+                    recipient=account.email.strip().lower(),
+                    template_id="email.secure.verification_reminder",
+                    purpose="email_verification_reminder",
+                    subject="Complete your PesaGuard email verification",
+                    message="Your PesaGuard account is still waiting for email verification.",
+                    event_id=event_id,
+                    idempotency_key=idempotency_key,
+                    metadata={"user_id": account.id, "challenge_id": challenge.id},
+                    expires_at=challenge.expires_at,
+                    related_token_id=challenge.id,
+                    related_invitation_id=None,
+                    secret_values={"code": code},
+                    email_notification_id=audit_id,
+                )
+            attributes["email_verification_reminder_attempted_at"] = instant.isoformat()
+            attributes["email_verification_reminder_event_id"] = event_id
+            account.attributes = attributes
+            session.commit()
+            stats["verification_attempted"] += int(existing is None)
+
+        expiring_invitations = (
+            session.query(OrganizationInvitation)
+            .filter(
+                OrganizationInvitation.status == "pending",
+                OrganizationInvitation.expires_at > instant,
+                OrganizationInvitation.expires_at
+                <= instant + timedelta(days=INVITATION_EXPIRING_REMINDER_DAYS),
+            )
+            .order_by(OrganizationInvitation.expires_at.asc(), OrganizationInvitation.id.asc())
+            .limit(max(1, min(500, limit)))
+            .with_for_update(skip_locked=True)
+            .all()
+        )
+        for invitation in expiring_invitations:
+            if invitation.expires_at is None or _as_utc(invitation.expires_at) <= instant:
+                continue
+            organization = session.query(Organization).filter_by(
+                id=invitation.organization_id,
+                tenant_id=invitation.tenant_id,
+            ).one_or_none()
+            if organization is None:
+                continue
+            inviter = session.query(UserAccount).filter_by(
+                id=invitation.invited_by_user_id,
+                tenant_id=invitation.tenant_id,
+                status="active",
+            ).one_or_none()
+            inviter_attributes = inviter.attributes if inviter and isinstance(inviter.attributes, dict) else {}
+            inviter_name = (
+                str(inviter_attributes.get("display_name") or "").strip()
+                or (inviter.username if inviter is not None else "Your workspace administrator")
+            )
+            invitee_email = str(invitation.email or "").strip().lower()
+            if not invitee_email:
+                continue
+
+            expiry = _as_utc(invitation.expires_at)
+            event_id = invitation_expiring_event_id(invitation)
+            event_digest = hashlib.sha256(event_id.encode("utf-8")).hexdigest()
+            legacy_event = hashlib.sha256(
+                f"invitation-expiring:{invitation.tenant_id}:"
+                f"{invitation.id}:{expiry.isoformat()}".encode("utf-8")
+            ).hexdigest()
+            legacy_content_hash = hashlib.sha256(
+                f"{legacy_event}:{invitee_email}".encode("utf-8")
+            ).hexdigest()
+            existing_marker = session.query(EmailNotification.id).filter(
+                EmailNotification.tenant_id == invitation.tenant_id,
+                EmailNotification.report_type == "invitation_expiring",
+                EmailNotification.content_hash.in_((event_digest, legacy_content_hash)),
+            ).first()
+            idempotency_key = f"invitation-expiring/{event_digest}"
+            existing_notification = session.query(CommunicationNotification).filter_by(
+                tenant_id=invitation.tenant_id,
+                idempotency_key=idempotency_key,
+            ).one_or_none()
+            if existing_marker is not None or existing_notification is not None:
+                session.rollback()
+                continue
+
+            invitation.last_sent_at = instant
+            audit_id = f"email_{secrets.token_hex(16)}"
+            session.add(EmailNotification(
+                id=audit_id,
+                tenant_id=invitation.tenant_id,
+                recipient_email=invitee_email,
+                report_type="invitation_expiring",
+                subject=f"Reminder: your invitation to {organization.name} is expiring",
+                status="pending",
+                content_hash=event_digest,
+                delivery_status="pending",
+                correlation_id=event_digest[:32],
+                created_at=instant,
+            ))
+            enqueue_reminder(
+                tenant_id=invitation.tenant_id,
+                recipient=invitee_email,
+                template_id="email.secure.invitation_expiring",
+                purpose="invitation_expiring",
+                subject=f"Reminder: your invitation to {organization.name} is expiring",
+                message=(
+                    f"Your invitation to {organization.name} is expiring at "
+                    f"{expiry.strftime('%Y-%m-%d %H:%M UTC')}."
+                ),
+                event_id=event_id,
+                idempotency_key=idempotency_key,
+                metadata={
+                    "invitation_id": invitation.id,
+                    "organization_id": invitation.organization_id,
+                    "expires_at": expiry.isoformat(),
+                    "organization_name": organization.name,
+                    "inviter_name": inviter_name,
+                    "role": invitation.role,
+                },
+                expires_at=expiry,
+                related_token_id=None,
+                related_invitation_id=invitation.id,
+                secret_values=None,
+                email_notification_id=audit_id,
+            )
+            session.commit()
+            stats["invitation_attempted"] += 1
+    return stats
+
+
 def main() -> None:
     import logging as _logging
 
     _logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper())
     database_url = required_env("DATABASE_URL")
-    engine = create_engine(database_url, pool_pre_ping=True, pool_size=3, max_overflow=3)
+    engine = create_database_engine(
+        database_url,
+        pool_size=3,
+        max_overflow=3,
+        connect_timeout=None,
+        sqlite_pool_mode="sqlalchemy_default",
+    )
     Base.metadata  # ensure model metadata is loaded before the worker starts
-    session_factory = sessionmaker(bind=engine, expire_on_commit=False)
+    session_factory = create_session_factory(engine)
     interval = max(5, int(os.getenv("PESAGUARD_WORKFLOW_SCHEDULER_INTERVAL_SECONDS", "30")))
     status_interval = max(30, int(os.getenv("PESAGUARD_STATUS_MONITOR_INTERVAL_SECONDS", "60")))
     last_status_check = 0.0
@@ -811,15 +1804,23 @@ def main() -> None:
             due_stats = run_due_workflows(session_factory)
             run_stats = process_queued_reconciliation_runs(session_factory)
             sla_stats = queue_contact_sla_breach_notifications(session_factory)
+            email_stats = queue_account_email_reminders(session_factory)
+            invitation_expiry_stats = expire_pending_invitations(session_factory)
+            mpesa_callback_stats = queue_pending_mpesa_callback_drain(session_factory)
+            transaction_outbox_stats = queue_pending_transaction_outbox_drain(session_factory)
             now = time.monotonic()
             if now - last_status_check >= status_interval:
                 run_public_status_monitor()
                 last_status_check = time.monotonic()
             logger.info(
-                "Workflow scheduler cycle: schedules=%s reconciliation_runs=%s contact_sla=%s",
+                "Workflow scheduler cycle: schedules=%s reconciliation_runs=%s contact_sla=%s account_emails=%s invitation_expiry=%s mpesa_callback_recovery=%s transaction_outbox_recovery=%s",
                 due_stats,
                 run_stats,
                 sla_stats,
+                email_stats,
+                invitation_expiry_stats,
+                mpesa_callback_stats,
+                transaction_outbox_stats,
             )
             time.sleep(interval)
     except KeyboardInterrupt:

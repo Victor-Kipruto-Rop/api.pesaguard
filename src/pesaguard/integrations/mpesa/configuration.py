@@ -5,21 +5,29 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import logging
 import os
 import re
+import secrets
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 from pesaguard_backend_pipeline.action_audit import ActionAuditRecord, persist_audit_event
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from pesaguard_backend_pipeline.models import PaymentProvider
+from pesaguard_backend_pipeline.models import (
+    MpesaIntegration,
+    Organization,
+    PaymentProvider,
+    UserAccount,
+)
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 _SECRET_FIELDS = (
@@ -29,6 +37,41 @@ _SECRET_FIELDS = (
     "callback_secret",
     "security_credential",
 )
+_VALIDATION_FAILURE_DETAILS = {
+    "invalid_environment": (
+        "Environment",
+        "Select Sandbox or Production and save the configuration.",
+    ),
+    "environment_mismatch": (
+        "Environment",
+        "Save the configuration for the environment you want to test.",
+    ),
+    "configuration_incomplete": (
+        "Required configuration fields",
+        "Complete the shortcode, business name, credentials, and callback settings.",
+    ),
+    "callback_url_not_configured": (
+        "Callback URL",
+        "Configure a public HTTPS callback URL and retry the connection test.",
+    ),
+    "daraja_credentials_rejected": (
+        "Daraja credentials",
+        "Check that the consumer key and secret match the selected environment.",
+    ),
+    "c2b_callback_registration_failed": (
+        "C2B callback registration",
+        "Check the public HTTPS callback URL and shortcode permissions, then retry.",
+    ),
+    "daraja_unavailable": (
+        "Daraja connection",
+        "Check the connection and configuration, then retry when Daraja is available.",
+    ),
+    "daraja_response_invalid": (
+        "Daraja response",
+        "Check the configuration and retry the connection test.",
+    ),
+}
+logger = logging.getLogger("pesaguard.mpesa_configuration")
 
 
 class MpesaConfigurationError(Exception):
@@ -38,6 +81,45 @@ class MpesaConfigurationError(Exception):
         super().__init__(message)
         self.code = code
         self.status_code = status_code
+
+
+def _queue_integration_catalog_email(
+    session: Session,
+    *,
+    tenant_id: str,
+    actor_id: str,
+    organization_name: str,
+    key: str,
+    event_id: str,
+    event_timestamp: datetime,
+    details: dict[str, object],
+) -> None:
+    account = session.query(UserAccount).filter_by(
+        id=actor_id,
+        tenant_id=tenant_id,
+    ).first()
+    attributes = account.attributes if account and isinstance(account.attributes, dict) else {}
+    if (
+        account is None
+        or attributes.get("email_verified") is not True
+        or not isinstance(account.email, str)
+        or account.status in {"suspended", "deactivated", "deleted"}
+    ):
+        return
+    from pesaguard_backend_pipeline.communications.email_catalog import (
+        queue_catalog_email_for_account,
+    )
+
+    queue_catalog_email_for_account(
+        session,
+        key=key,
+        tenant_id=tenant_id,
+        account=account,
+        event_id=event_id,
+        event_timestamp=event_timestamp,
+        details={"organization_name": organization_name, **details},
+        idempotency_key=f"email-catalog:{key}:{event_id}",
+    )
 
 
 class MpesaConfigurationService:
@@ -256,6 +338,7 @@ class MpesaConfigurationService:
         cls,
         environment: str | None = None,
         callback_base_url: str | None = None,
+        callback_token: str | None = None,
     ) -> dict[str, str]:
         configured_base = str(callback_base_url or "").strip()
         if environment == "sandbox" and cls._is_local_development() and not configured_base:
@@ -274,9 +357,10 @@ class MpesaConfigurationService:
         root = f"{base_url}/webhook/mpesa"
         if environment in {"sandbox", "production"}:
             root = f"{root}/{environment}"
+        token_query = f"?{urlencode({'token': callback_token})}" if callback_token else ""
         return {
-            "c2bConfirmation": f"{root}/confirmation",
-            "c2bValidation": f"{root}/validation",
+            "c2bConfirmation": f"{root}/confirmation{token_query}",
+            "c2bValidation": f"{root}/validation{token_query}",
         }
 
     @staticmethod
@@ -527,6 +611,36 @@ class MpesaConfigurationService:
                 provider,
                 request_id,
             )
+            organization = session.query(Organization).filter_by(
+                id=organization_id,
+                tenant_id=tenant_id,
+            ).one_or_none()
+            if not draft and organization is not None:
+                _queue_integration_catalog_email(
+                    session,
+                    tenant_id=tenant_id,
+                    actor_id=actor_id,
+                    organization_name=organization.name,
+                    key="mpesa_configuration_saved",
+                    event_id=(
+                        f"{provider.id}:configuration:"
+                        f"{provider.updated_at.strftime('%Y%m%dT%H%M%S%fZ')}"
+                    ),
+                    event_timestamp=provider.updated_at,
+                    details={
+                        "integration_reference": provider.id,
+                        "environment_sandbox_or_production": environment.capitalize(),
+                        "masked_shortcode_identifier": (
+                            f"****{str(account.get('shortcode') or '')[-2:]}"
+                            if account.get("shortcode")
+                            else "Not configured"
+                        ),
+                        "configuration_timestamp": provider.updated_at,
+                        "configuration_status": "Saved; inactive until connection validation succeeds.",
+                        "validation_status": "Not yet validated.",
+                        "next_step": "Test the connection to validate credentials and callback registration.",
+                    },
+                )
             session.commit()
             session.refresh(provider)
             return self._public(provider, tenant_id)
@@ -568,6 +682,111 @@ class MpesaConfigurationService:
         )
 
     def test_connection(
+        self,
+        tenant_id: str,
+        actor_id: str,
+        *,
+        request_id: str | None = None,
+        environment: str,
+        account_type: str | None = None,
+        organization_id: str | None = None,
+    ) -> dict[str, Any]:
+        try:
+            return self._test_connection_impl(
+                tenant_id,
+                actor_id,
+                request_id=request_id,
+                environment=environment,
+                account_type=account_type,
+                organization_id=organization_id,
+            )
+        except MpesaConfigurationError as error:
+            if error.code in _VALIDATION_FAILURE_DETAILS and organization_id:
+                try:
+                    self._queue_validation_failure_email(
+                        tenant_id=tenant_id,
+                        actor_id=actor_id,
+                        environment=environment,
+                        account_type=account_type,
+                        organization_id=organization_id,
+                        error_code=error.code,
+                    )
+                except (ValueError, SQLAlchemyError) as queue_error:
+                    logger.warning(
+                        "M-Pesa validation email could not be queued (tenant_id=%s, error_type=%s).",
+                        tenant_id,
+                        type(queue_error).__name__,
+                    )
+            raise
+
+    def _queue_validation_failure_email(
+        self,
+        *,
+        tenant_id: str,
+        actor_id: str,
+        environment: str,
+        account_type: str | None,
+        organization_id: str,
+        error_code: str,
+    ) -> None:
+        category, corrective_instructions = _VALIDATION_FAILURE_DETAILS[error_code]
+        session = self.session_factory()
+        try:
+            provider = self._find(
+                session,
+                tenant_id,
+                account_type,
+                environment,
+                organization_id,
+            ) or self._find(
+                session,
+                tenant_id,
+                account_type,
+                organization_id=organization_id,
+            )
+            organization = session.query(Organization).filter_by(
+                id=organization_id,
+                tenant_id=tenant_id,
+            ).one_or_none()
+            if provider is None or organization is None:
+                return
+            timestamp = datetime.now(UTC)
+            _queue_integration_catalog_email(
+                session,
+                tenant_id=tenant_id,
+                actor_id=actor_id,
+                organization_name=organization.name,
+                key="mpesa_configuration_validation_failed",
+                event_id=(
+                    f"{provider.id}:validation_failed:"
+                    f"{timestamp.strftime('%Y%m%dT%H%M%S%fZ')}"
+                ),
+                event_timestamp=timestamp,
+                details={
+                    "integration_reference": provider.id,
+                    "environment": (
+                        environment.capitalize()
+                        if environment in {"sandbox", "production"}
+                        else "Selected environment"
+                    ),
+                    "validation_timestamp": timestamp,
+                    "failed_validation_category": category,
+                    "safe_error_description": (
+                        f"The {category.lower()} check did not pass."
+                    ),
+                    "configuration_field_requiring_attention": category,
+                    "corrective_instructions": corrective_instructions,
+                    "retry_link": "https://app.pesaguard.co.ke/workspace",
+                },
+            )
+            session.commit()
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    def _test_connection_impl(
         self,
         tenant_id: str,
         actor_id: str,
@@ -632,6 +851,30 @@ class MpesaConfigurationService:
                     "callback_url_not_configured",
                     "Set the public HTTPS address of your local tunnel before testing C2B callbacks.",
                 )
+            callback_secret_record = snapshot.get("callback_secret")
+            if not isinstance(callback_secret_record, dict):
+                callback_secret = secrets.token_urlsafe(32)
+                callback_secret_record = self._encrypt(
+                    provider.id,
+                    "callback_secret",
+                    callback_secret,
+                )
+                credentials["callback_secret"] = callback_secret_record
+                provider.credentials = credentials
+                provider.updated_at = datetime.now(UTC)
+                session.commit()
+                snapshot["callback_secret"] = callback_secret_record
+            else:
+                callback_secret = self._decrypt(
+                    provider.id,
+                    "callback_secret",
+                    callback_secret_record,
+                )
+            callback_urls = self._callback_urls(
+                environment,
+                callback_base_url,
+                callback_secret,
+            )
             stored_credentials_available = all(
                 isinstance(snapshot[field], dict) for field in _SECRET_FIELDS[:2]
             )
@@ -758,6 +1001,7 @@ class MpesaConfigurationService:
                     "The M-Pesa settings changed during the connection test. Test the latest configuration again.",
                     409,
                 )
+            previously_connected = provider.connection_status == "connected"
             provider.status = "active"
             provider.connection_status = "connected"
             provider.connection_checked_at = datetime.now(UTC)
@@ -769,16 +1013,97 @@ class MpesaConfigurationService:
                 "check": "daraja_callback_registration",
                 "environment": environment,
                 "callback_status": "registered",
+                "callback_auth_mode": "token",
                 "checked_at": provider.connection_checked_at.isoformat(),
             }
             provider.updated_at = provider.connection_checked_at
             self._audit(session, tenant_id, actor_id, "configuration.updated", provider, request_id)
+            if not previously_connected:
+                organization = session.query(Organization).filter_by(
+                    id=organization_id,
+                    tenant_id=tenant_id,
+                ).one_or_none()
+                if organization is not None:
+                    _queue_integration_catalog_email(
+                        session,
+                        tenant_id=tenant_id,
+                        actor_id=actor_id,
+                        organization_name=organization.name,
+                        key="mpesa_connection_established",
+                        event_id=(
+                            f"{provider.id}:connected:"
+                            f"{provider.connection_checked_at.strftime('%Y%m%dT%H%M%S%fZ')}"
+                        ),
+                        event_timestamp=provider.connection_checked_at,
+                        details={
+                            "integration_reference": provider.id,
+                            "environment": environment.capitalize(),
+                            "connection_confirmation": "Daraja accepted the credentials and registered C2B callbacks.",
+                            "validation_timestamp": provider.connection_checked_at,
+                            "successfully_validated_capabilities": "C2B confirmation and validation callbacks.",
+                            "integration_status": "Connected.",
+                            "next_steps": "Monitor callback delivery and complete a test transaction.",
+                        },
+                    )
             session.commit()
             session.refresh(provider)
             return self._public(provider, tenant_id)
         except Exception:
             session.rollback()
             raise
+        finally:
+            session.close()
+
+    def verify_callback_token(
+        self,
+        tenant_id: str,
+        organization_id: str,
+        integration_id: str,
+        supplied_token: str | None,
+    ) -> bool | None:
+        if (
+            not tenant_id
+            or not organization_id
+            or not integration_id
+        ):
+            return False
+        session = self.session_factory()
+        try:
+            integration = session.query(MpesaIntegration).filter_by(
+                id=integration_id,
+                tenant_id=tenant_id,
+                organization_id=organization_id,
+            ).one_or_none()
+            if integration is None:
+                return False
+            provider = session.query(PaymentProvider).filter_by(
+                id=integration.provider_id,
+                tenant_id=tenant_id,
+                organization_id=organization_id,
+                provider_type="mpesa",
+            ).one_or_none()
+            health = provider.health_details if provider is not None else {}
+            if not isinstance(health, dict) or health.get("callback_auth_mode") != "token":
+                return None
+            if (
+                not isinstance(supplied_token, str)
+                or not supplied_token
+                or len(supplied_token) > 256
+            ):
+                return False
+            secret_record = (
+                (provider.credentials or {}).get("callback_secret")
+                if provider is not None
+                else None
+            )
+            if not isinstance(secret_record, dict):
+                return False
+            expected_token = self._decrypt(
+                provider.id,
+                "callback_secret",
+                secret_record,
+            )
+            return hmac.compare_digest(supplied_token, expected_token)
         finally:
             session.close()
 
@@ -824,7 +1149,71 @@ class MpesaConfigurationService:
                 health = dict(provider.health_details or {})
                 if health.get("callback_status") == "received":
                     continue
+                degraded_since = health.get("degraded_since")
+                if isinstance(degraded_since, str):
+                    try:
+                        degraded_at = datetime.fromisoformat(degraded_since.replace("Z", "+00:00"))
+                    except ValueError:
+                        degraded_at = None
+                    if degraded_at is not None:
+                        if degraded_at.tzinfo is None:
+                            degraded_at = degraded_at.replace(tzinfo=UTC)
+                        integration = (
+                            session.query(MpesaIntegration)
+                            .filter_by(
+                                tenant_id=tenant_id,
+                                organization_id=organization_id,
+                                provider_id=provider.id,
+                            )
+                            .one_or_none()
+                        )
+                        organization = (
+                            session.query(Organization)
+                            .filter_by(
+                                id=organization_id,
+                                tenant_id=tenant_id,
+                            )
+                            .one_or_none()
+                        )
+                        if integration is not None and integration.created_by and organization is not None:
+                            duration_seconds = max(0, int((now - degraded_at).total_seconds()))
+                            if duration_seconds < 60:
+                                duration = "under one minute"
+                            elif duration_seconds < 3600:
+                                duration = f"{duration_seconds // 60} minutes"
+                            else:
+                                hours, minutes = divmod(duration_seconds // 60, 60)
+                                hour_label = "hour" if hours == 1 else "hours"
+                                duration = (
+                                    f"{hours} {hour_label}"
+                                    if minutes == 0
+                                    else f"{hours} {hour_label} {minutes} minutes"
+                                )
+                            incident_reference = (
+                                f"{provider.id}:degraded:{degraded_at.astimezone(UTC).strftime('%Y%m%dT%H%M%SZ')}"
+                            )
+                            _queue_integration_catalog_email(
+                                session,
+                                tenant_id=tenant_id,
+                                actor_id=integration.created_by,
+                                organization_name=organization.name,
+                                key="mpesa_connection_recovered",
+                                event_id=incident_reference,
+                                event_timestamp=now,
+                                details={
+                                    "integration_reference": provider.id,
+                                    "incident_reference": incident_reference,
+                                    "recovery_timestamp": now,
+                                    "duration_of_incident": duration,
+                                    "recovered_components": ("Daraja C2B callback connectivity."),
+                                    "current_health_status": ("Healthy; an authenticated callback was received."),
+                                    "follow_up_guidance": (
+                                        "Continue monitoring callback delivery and run a test transaction."
+                                    ),
+                                },
+                            )
                 health.update({"callback_status": "received", "callback_received_at": now.isoformat()})
+                health.pop("degraded_since", None)
                 provider.health_details = health
                 provider.health_status = "healthy"
                 provider.updated_at = now
@@ -860,16 +1249,13 @@ class MpesaConfigurationService:
             if provider is None:
                 raise LookupError("M-Pesa configuration not found")
             credentials = dict(provider.credentials or {})
-            required_fields = _SECRET_FIELDS[:2]
-            if service_code in {None, "STK_PUSH"}:
-                required_fields += ("passkey",)
-            elif service_code in {"B2C", "B2B", "REVERSAL"}:
-                required_fields += ("security_credential",)
-            else:
+            if service_code not in {None, "C2B"}:
                 raise MpesaConfigurationError(
-                    "invalid_service",
-                    "The M-Pesa service is not supported.",
+                    "service_out_of_scope",
+                    "PesaGuard does not initiate or control Daraja payment operations.",
+                    409,
                 )
+            required_fields = _SECRET_FIELDS[:2]
             if not all(isinstance(credentials.get(field), dict) for field in required_fields):
                 raise LookupError("M-Pesa credentials are not configured")
             result = {
@@ -878,9 +1264,6 @@ class MpesaConfigurationService:
             }
             result["environment"] = str((provider.api_configuration or {}).get("environment") or "sandbox")
             result["shortcode"] = str((provider.account_configuration or {}).get("shortcode") or "")
-            result["initiator_name"] = str(
-                (provider.account_configuration or {}).get("initiator_name") or ""
-            )
         finally:
             session.close()
         try:

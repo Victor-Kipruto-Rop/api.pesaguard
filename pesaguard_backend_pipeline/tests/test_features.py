@@ -245,6 +245,45 @@ def test_bulk_assign(test_client):
         session.close()
 
 
+def test_bulk_assign_skips_other_tenants(test_client):
+    client, auth_headers = test_client
+    import app_2
+
+    session = app_2.SessionLocal()
+    try:
+        session.add(app_2.Discrepancy(
+            id="other-tenant-incident",
+            trans_id="txn-other",
+            tenant_id="tenant-other",
+            anomaly_type="duplicate",
+            severity="critical",
+            status="needs_review",
+            resolved=False,
+            detected_at=datetime.now(timezone.utc),
+        ))
+        session.commit()
+    finally:
+        session.close()
+
+    response = client.post(
+        "/incidents/bulk-assign",
+        json={
+            "ids": ["test-1", "other-tenant-incident"],
+            "assignee": "authorized-operator",
+        },
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()["updated"] == 1
+    assert response.get_json()["skipped_ids"] == ["other-tenant-incident"]
+    with app_2.SessionLocal() as session:
+        other_tenant_incident = session.query(app_2.Discrepancy).filter_by(
+            id="other-tenant-incident"
+        ).one()
+        assert other_tenant_incident.assignee is None
+
+
 def test_search_incidents(test_client):
     """Test full-text search."""
     client, auth_headers = test_client

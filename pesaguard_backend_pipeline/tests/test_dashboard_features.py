@@ -6,7 +6,7 @@ import app_2
 import auth_rbac
 from auth_rbac import AuthRBAC, _RevocationBase, configure_revocation_store
 from auth_seed import seed_account
-from models import Base, Discrepancy
+from models import Base, Discrepancy, Organization, OrganizationMembership
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -26,6 +26,13 @@ def client(monkeypatch):
     _RevocationBase.metadata.create_all(engine)
     configure_revocation_store(engine, SessionLocal)
     with SessionLocal() as session:
+        session.add(Organization(
+            id="org-tenant-a",
+            tenant_id="tenant-a",
+            name="Tenant A",
+            slug="tenant-a",
+            status="active",
+        ))
         session.add(UserAccount(
             id="dashboard-feature-user",
             tenant_id="tenant-a",
@@ -34,6 +41,19 @@ def client(monkeypatch):
             permissions=[],
             status="active",
             authorization_version=1,
+            attributes={
+                "email_verified": True,
+                "onboarding_completed": True,
+                "organization_id": "org-tenant-a",
+            },
+        ))
+        session.add(OrganizationMembership(
+            id="membership-dashboard-feature-user",
+            tenant_id="tenant-a",
+            organization_id="org-tenant-a",
+            user_id="dashboard-feature-user",
+            role="member",
+            active=True,
         ))
         session.commit()
     from auth_rbac import AuthRBAC
@@ -99,6 +119,21 @@ def test_discrepancies_include_sla_metadata(client):
     data = response.get_json()
     assert data["items"][0]["sla_status"] in {"breaching", "warning", "on_track"}
     assert "sla_remaining_minutes" in data["items"][0]
+
+
+def test_exceptions_routes_preserve_dashboard_endpoint_names():
+    expected_endpoints = {
+        "discrepancies",
+        "get_discrepancy",
+        "activity_feed",
+        "assignment_queue",
+        "discrepancy_event_history",
+        "bulk_assign_incidents",
+        "search_incidents",
+        "incident_filter_presets",
+    }
+
+    assert expected_endpoints <= app_2.app.view_functions.keys()
 
 
 def test_activity_feed_and_assignment_queue_are_available(client):

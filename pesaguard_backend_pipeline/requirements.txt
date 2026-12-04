@@ -44,6 +44,7 @@ argon2-cffi==23.1.0
 webauthn==2.7.0
 qrcode[pil]==8.2
 python-dateutil==2.9.0.post0
+openpyxl==3.1.5
 tzdata==2025.2
 boto3==1.42.26
 

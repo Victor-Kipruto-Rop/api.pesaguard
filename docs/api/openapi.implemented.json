@@ -326,6 +326,156 @@
     }
   },
   "paths": {
+    "/transactions/export": {
+      "get": {
+        "operationId": "transactions_export",
+        "tags": [
+          "Transactions"
+        ],
+        "summary": "Export all matching tenant-scoped transactions as CSV",
+        "description": "Returns all matching transaction records, not only the current table page. Customer phones are masked and raw callback payloads are never exported.",
+        "x-required-permission": "read:transactions",
+        "parameters": [
+          {
+            "name": "X-Tenant-ID",
+            "in": "header",
+            "required": false,
+            "description": "Optional when authenticated credentials already establish tenant context.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "filter",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 200
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 200
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "created_at:desc"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 64
+            }
+          },
+          {
+            "name": "transaction_type",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 64
+            }
+          },
+          {
+            "name": "reconciliation_status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "matched",
+                "partial",
+                "mismatch",
+                "unmatched",
+                "pending",
+                "processing",
+                "failed"
+              ]
+            }
+          },
+          {
+            "name": "start_at",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "end_at",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "min_amount",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "max_amount",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "CSV export of all matching transaction records",
+            "content": {
+              "text/csv": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "description": "Transaction export could not be completed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/activity-feed": {
       "get": {
         "operationId": "activity_feed",
@@ -4407,8 +4557,20 @@
             "name": "q",
             "in": "query",
             "required": false,
+            "description": "Case-insensitive search across discrepancy ID, transaction ID, and anomaly type.",
             "schema": {
-              "type": "string"
+              "type": "string",
+              "maxLength": 200
+            }
+          },
+          {
+            "name": "anomaly_type",
+            "in": "query",
+            "required": false,
+            "description": "Exact anomaly type filter.",
+            "schema": {
+              "type": "string",
+              "maxLength": 100
             }
           },
           {
@@ -4452,7 +4614,9 @@
                 "needs_review",
                 "open",
                 "pending",
-                "resolved"
+                "resolved",
+                "reviewed",
+                "escalated"
               ]
             }
           },
@@ -4582,6 +4746,64 @@
         }
       }
     },
+    "/discrepancies/{discrepancy_id}/escalate": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/DiscrepancyId"
+        }
+      ],
+      "post": {
+        "operationId": "escalate_discrepancy",
+        "tags": [
+          "Discrepancies"
+        ],
+        "summary": "Escalate a discrepancy for further review",
+        "x-required-permission": "write:discrepancies",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "reason"
+                ],
+                "properties": {
+                  "reason": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 1000
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Discrepancy escalated; a repeated escalation is returned as an idempotent replay."
+          },
+          "400": {
+            "description": "Invalid request"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Tenant context or permission is required"
+          },
+          "404": {
+            "description": "Discrepancy not found in the authenticated tenant"
+          },
+          "409": {
+            "description": "Discrepancy is not in an escalatable state"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          }
+        }
+      }
+    },
     "/discrepancies/bulk-resolve": {
       "post": {
         "summary": "Bulk resolve discrepancies",
@@ -4700,6 +4922,26 @@
             }
           },
           {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "description": "Case-insensitive search across discrepancy ID, transaction ID, and anomaly type.",
+            "schema": {
+              "type": "string",
+              "maxLength": 200
+            }
+          },
+          {
+            "name": "anomaly_type",
+            "in": "query",
+            "required": false,
+            "description": "Exact anomaly type filter.",
+            "schema": {
+              "type": "string",
+              "maxLength": 100
+            }
+          },
+          {
             "name": "severity",
             "in": "query",
             "required": false,
@@ -4728,7 +4970,9 @@
                 "needs_review",
                 "open",
                 "pending",
-                "resolved"
+                "resolved",
+                "reviewed",
+                "escalated"
               ]
             }
           }

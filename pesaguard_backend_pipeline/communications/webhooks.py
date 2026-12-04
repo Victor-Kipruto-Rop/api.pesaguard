@@ -356,7 +356,14 @@ def process_resend_delivery_event(
         provider="resend", provider_message_id=provider_message_id
     ).one_or_none()
     auth_email = None
-    if notification is None:
+    if notification is not None:
+        audit_id = str((notification.metadata_json or {}).get("email_notification_id") or "")
+        if audit_id:
+            auth_email = session.query(EmailNotification).filter_by(
+                id=audit_id,
+                tenant_id=notification.tenant_id,
+            ).one_or_none()
+    else:
         auth_email = session.query(EmailNotification).filter_by(
             provider="resend",
             provider_message_id=provider_message_id,
@@ -411,6 +418,11 @@ def process_resend_delivery_event(
         if current not in terminal:
             if status in terminal:
                 notification.status = status.value
+            elif (
+                current is NotificationStatus.DEAD_LETTER
+                and notification.provider_outcome == "outcome_unknown"
+            ):
+                notification.status = status.value
             else:
                 try:
                     notification.status = transition(current, status)
@@ -423,7 +435,37 @@ def process_resend_delivery_event(
         if status in {NotificationStatus.FAILED, NotificationStatus.BOUNCED, NotificationStatus.COMPLAINED,
                       NotificationStatus.REJECTED} and notification.failed_at is None:
             notification.failed_at = now
+        outcome_status = NotificationStatus(notification.status)
+        if outcome_status in {
+            NotificationStatus.ACCEPTED,
+            NotificationStatus.SUBMITTED,
+            NotificationStatus.SENT,
+            NotificationStatus.OPENED,
+            NotificationStatus.CLICKED,
+        }:
+            notification.provider_outcome = "accepted"
+        elif outcome_status is NotificationStatus.DELIVERED:
+            notification.provider_outcome = "delivered"
+        elif outcome_status is NotificationStatus.BOUNCED:
+            notification.provider_outcome = "bounced"
+        elif outcome_status is NotificationStatus.COMPLAINED:
+            notification.provider_outcome = "complained"
+        elif outcome_status in {
+            NotificationStatus.FAILED,
+            NotificationStatus.REJECTED,
+        }:
+            notification.provider_outcome = "failed"
+        notification.provider_outcome_at = now
+        notification.provider_reconciliation_due_at = None
         notification.updated_at = now
+        from .models import CommunicationEmailDeliveryCapability
+
+        capability = session.query(CommunicationEmailDeliveryCapability).filter_by(
+            notification_id=notification.id,
+            tenant_id=notification.tenant_id,
+        ).one_or_none()
+        if capability is not None:
+            session.delete(capability)
     if auth_email is not None:
         current_delivery_status = auth_email.delivery_status
         terminal_delivery_statuses = {
@@ -466,6 +508,28 @@ def process_resend_delivery_event(
     session.flush()
     if notification is not None:
         _publish_status_event(notification, "resend", provider_message_id)
+        try:
+            from pesaguard.infrastructure.observability.metrics import (
+                record_notification_reminder_metric,
+            )
+            if notification.template_id == "email.secure.verification_reminder":
+                reminder_type = "verification"
+            elif notification.template_id == "email.secure.invitation_expiring":
+                reminder_type = "invitation"
+            else:
+                reminder_type = None
+            if reminder_type is not None:
+                outcome = (
+                    "delivered" if status == NotificationStatus.DELIVERED
+                    else "failed" if status in terminal
+                    else "cancelled" if status == NotificationStatus.CANCELLED
+                    else "expired" if status == NotificationStatus.EXPIRED
+                    else None
+                )
+                if outcome:
+                    record_notification_reminder_metric(reminder_type, outcome)
+        except Exception:
+            pass
         tracked_id = notification.id
         delivery_status = notification.status
     else:

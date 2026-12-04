@@ -1,6 +1,76 @@
 groups:
   - name: pesaguard-data-pipeline
     rules:
+      - alert: PesaGuardNotificationOutboxBacklog
+        expr: pesaguard_notification_outbox_pending > 100
+        for: 15m
+        labels:
+          severity: warning
+          service: communications
+        annotations:
+          summary: Secure reminder notification backlog is elevated
+          description: More than 100 notification outbox records are pending or retrying; inspect workers and provider health.
+
+      - alert: PesaGuardNotificationOutboxOld
+        expr: pesaguard_notification_outbox_oldest_pending_age_seconds > 3600
+        for: 15m
+        labels:
+          severity: critical
+          service: communications
+        annotations:
+          summary: Notification outbox record is older than one hour
+          description: Inspect the communications worker, database leases, provider health, and secure reminder lifecycle.
+
+      - alert: PesaGuardNotificationStaleProcessing
+        expr: pesaguard_notification_outbox_stale_processing_total > 0
+        for: 10m
+        labels:
+          severity: critical
+          service: communications
+        annotations:
+          summary: Communications outbox worker lease expired
+          description: One or more records have expired leases; verify provider evidence before recovery.
+
+      - alert: PesaGuardUnknownProviderOutcomes
+        expr: pesaguard_notification_provider_unknown_outcomes > 0
+        for: 30m
+        labels:
+          severity: critical
+          service: communications
+        annotations:
+          summary: Email provider outcomes remain unknown
+          description: Investigate signed webhook evidence and provider logs; do not blindly replay unknown outcomes.
+
+      - alert: PesaGuardNotificationDeadLetters
+        expr: pesaguard_notification_outbox_dead_letter > 10
+        for: 15m
+        labels:
+          severity: warning
+          service: communications
+        annotations:
+          summary: Notification dead-letter queue is growing
+          description: Review bounded retry exhaustion, permanent failures, credential lifecycle, and provider evidence.
+
+      - alert: PesaGuardProviderReconciliationFailures
+        expr: pesaguard_notification_provider_reconciliation_failures_total > 0
+        for: 15m
+        labels:
+          severity: warning
+          service: communications
+        annotations:
+          summary: Resend reconciliation events need review
+          description: Verified provider events could not associate with a PesaGuard notification; inspect the webhook inbox.
+
+      - alert: PesaGuardWebhookVerificationFailures
+        expr: increase(pesaguard_business_security_events_total[15m]) > 10
+        for: 10m
+        labels:
+          severity: critical
+          service: security
+        annotations:
+          summary: Security events indicate possible webhook verification failures
+          description: Inspect invalid or missing webhook signatures and confirm the deployed Resend signing secret.
+
       - alert: PesaGuardTransactionOutboxBacklog
         expr: pesaguard_transaction_outbox_pending > 1000
         for: 10m

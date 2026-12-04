@@ -31,7 +31,15 @@ def test_export_routes_and_deadletters_and_transactions(tmp_path):
     # Import app after env is set
     from pesaguard_backend_pipeline import app_2
     app_2 = importlib.reload(app_2)
-    from pesaguard_backend_pipeline.models import DeadLetter, Discrepancy, Transaction, Report, UserAccount
+    from pesaguard_backend_pipeline.models import (
+        DeadLetter,
+        Discrepancy,
+        Organization,
+        OrganizationMembership,
+        Transaction,
+        Report,
+        UserAccount,
+    )
 
     # Ensure models are imported and tables exist in the test database
     import pesaguard_backend_pipeline.action_audit as _aa  # ensure audit model registered
@@ -59,6 +67,13 @@ def test_export_routes_and_deadletters_and_transactions(tmp_path):
             notes='=HYPERLINK("https://example.invalid")',
         )
         session.add(discrepancy)
+        session.add(Organization(
+            id="org-t1",
+            tenant_id="t1",
+            name="Tenant One",
+            slug="tenant-one",
+            status="active",
+        ))
         user = UserAccount(
             id="test-user",
             tenant_id="t1",
@@ -67,8 +82,21 @@ def test_export_routes_and_deadletters_and_transactions(tmp_path):
             permissions=[],
             status="active",
             authorization_version=1,
+            attributes={
+                "email_verified": True,
+                "onboarding_completed": True,
+                "organization_id": "org-t1",
+            },
         )
         session.add(user)
+        session.add(OrganizationMembership(
+            id="membership-t1-test-user",
+            tenant_id="t1",
+            organization_id="org-t1",
+            user_id="test-user",
+            role="member",
+            active=True,
+        ))
         session.commit()
     finally:
         session.close()

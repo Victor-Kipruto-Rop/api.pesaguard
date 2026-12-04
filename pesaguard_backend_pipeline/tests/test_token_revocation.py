@@ -35,12 +35,12 @@ def test_revocation_levels_and_emergency_global_revoke(client, monkeypatch):
     monkeypatch.setenv("PESAGUARD_AUTH_RISK_POLICY", '{"privileged_operation_requires_mfa": false}')
     registration = client.post(
         "/auth/register",
-        json={"username": "revoke-user", "email": email, "password": "StrongPass123!", "tenant_id": tenant_id},
+        json={"username": "revoke-user", "email": email, "password": "StrongPass123!", "tenant_id": tenant_id, "terms_accepted": True},
     )
     assert registration.status_code == 201
     admin_registration = client.post(
         "/auth/register",
-        json={"username": "revoke-admin", "email": admin_email, "password": "StrongPass123!", "tenant_id": tenant_id},
+        json={"username": "revoke-admin", "email": admin_email, "password": "StrongPass123!", "tenant_id": tenant_id, "terms_accepted": True},
     )
     assert admin_registration.status_code == 201
     admin_verification = client.post(
@@ -109,7 +109,7 @@ def test_revocation_levels_and_emergency_global_revoke(client, monkeypatch):
         json={"reason": "critical platform incident"},
         headers={"Authorization": f"Bearer {admin_token}"},
     )
-    assert emergency.status_code == 200
+    assert emergency.status_code == 200, emergency.get_json()
 
     _clean(email, tenant_id)
     _clean(admin_email, tenant_id)

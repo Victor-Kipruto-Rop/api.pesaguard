@@ -38,11 +38,15 @@ bare_package = sys.modules["communications"]
 qualified_package = sys.modules["pesaguard_backend_pipeline.communications"]
 bare_model = importlib.import_module("communications.models")
 qualified_model = importlib.import_module("pesaguard_backend_pipeline.communications.models")
+canonical_model = importlib.import_module("pesaguard.modules.notifications.models")
 assert bare_package is qualified_package
 assert os.path.realpath(bare_package.__file__) == os.path.realpath(
     os.path.join(os.environ["COMMUNICATIONS_BACKEND_ROOT"], "communications", "__init__.py")
 )
 assert bare_model is qualified_model
+assert bare_model.CommunicationNotification is canonical_model.CommunicationNotification
+assert bare_model.CommunicationOtpChallenge is canonical_model.CommunicationOtpChallenge
+assert bare_model.Base is canonical_model.Base
 assert os.path.realpath(bare_model.__file__) == os.path.realpath(
     os.path.join(os.environ["COMMUNICATIONS_BACKEND_ROOT"], "communications", "models.py")
 )

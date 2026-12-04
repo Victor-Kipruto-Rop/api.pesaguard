@@ -10,7 +10,7 @@ from test_config import configure_test_database
 configure_test_database()
 
 from app_4_advanced_features import app, SessionLocal
-from models import Base, Discrepancy, EscalationRule, OnCallRotation, WebhookConfig, UserAccount
+from models import ApiKeyRecord, Base, Discrepancy, EscalationRule, OnCallRotation, Organization, OrganizationMembership, WebhookConfig, UserAccount
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from auth_rbac import AuthRBAC
@@ -28,11 +28,33 @@ def client():
 def token_accounts():
     """Persist isolated principals required by the real account-state verifier."""
     accounts = [
-        UserAccount(id="user_admin", username="admin", tenant_id="test-tenant", roles=["admin"], status="active", authorization_version=1),
-        UserAccount(id="user_operator", username="operator1", tenant_id="test-tenant", roles=["operator"], status="active", authorization_version=1),
+        UserAccount(
+            id="user_admin", username="admin", tenant_id="test-tenant", roles=["admin"], status="active", authorization_version=1,
+            attributes={"email_verified": True, "onboarding_completed": True, "organization_id": "org-test-tenant"},
+        ),
+        UserAccount(
+            id="user_operator", username="operator1", tenant_id="test-tenant", roles=["operator"], status="active", authorization_version=1,
+            attributes={"email_verified": True, "onboarding_completed": True, "organization_id": "org-test-tenant"},
+        ),
     ]
     with SessionLocal() as session:
-        session.add_all(accounts)
+        session.merge(Organization(
+            id="org-test-tenant", tenant_id="test-tenant", name="Test Tenant", slug="test-tenant", status="active",
+        ))
+        for account in accounts:
+            session.merge(account)
+        session.merge(
+            OrganizationMembership(
+                id="membership-test-tenant-admin", tenant_id="test-tenant", organization_id="org-test-tenant",
+                user_id="user_admin", role="owner", active=True,
+            )
+        )
+        session.merge(
+            OrganizationMembership(
+                id="membership-test-tenant-operator", tenant_id="test-tenant", organization_id="org-test-tenant",
+                user_id="user_operator", role="member", active=True,
+            )
+        )
         session.commit()
     try:
         yield
@@ -125,6 +147,85 @@ class TestAuthentication:
         )
         # Operator doesn't have manage:webhooks permission
         assert response.status_code in [403, 404]
+
+
+def test_api_key_listing_returns_safe_metadata_for_current_tenant(client):
+    tenant_id = "api-key-listing-tenant"
+    user_id = "api-key-listing-owner"
+    organization_id = "api-key-listing-organization"
+    with SessionLocal() as session:
+        session.add_all([
+            Organization(
+                id=organization_id,
+                tenant_id=tenant_id,
+                name="API Key Listing Organization",
+                slug="api-key-listing-organization",
+                owner_user_id=user_id,
+                status="active",
+            ),
+            UserAccount(
+                id=user_id,
+                username=user_id,
+                tenant_id=tenant_id,
+                roles=["owner"],
+                permissions=[],
+                attributes={
+                    "email_verified": True,
+                    "onboarding_completed": True,
+                    "organization_id": organization_id,
+                },
+                status="active",
+                authorization_version=1,
+            ),
+            OrganizationMembership(
+                id="api-key-listing-membership",
+                tenant_id=tenant_id,
+                organization_id=organization_id,
+                user_id=user_id,
+                role="owner",
+                active=True,
+            ),
+            ApiKeyRecord(
+                id="api-key-listing-own",
+                tenant_id=tenant_id,
+                key_hash="a" * 64,
+                key_prefix="pgk_safe",
+                role="read-only",
+                scopes=["read:transactions"],
+                active=True,
+            ),
+            ApiKeyRecord(
+                id="api-key-listing-other",
+                tenant_id="other-tenant",
+                key_hash="b" * 64,
+                key_prefix="pgk_other",
+                role="read-only",
+                scopes=["read:transactions"],
+                active=True,
+            ),
+        ])
+        session.commit()
+
+    token = AuthRBAC.generate_token(
+        user_id=user_id,
+        username=user_id,
+        tenant_id=tenant_id,
+        roles=["owner"],
+        organization_id=organization_id,
+        email_verified=True,
+        onboarding_completed=True,
+    )
+    response = client.get(
+        "/auth/api-keys?page=1&per_page=10",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert response.status_code == 200
+    payload = response.get_json()
+    data = payload.get("data", payload)
+    assert data["total"] == 1
+    assert [item["id"] for item in data["items"]] == ["api-key-listing-own"]
+    assert "key_hash" not in data["items"][0]
+    assert "key" not in data["items"][0]
 
 
 class TestWebhooks:

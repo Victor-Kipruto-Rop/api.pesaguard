@@ -6,6 +6,18 @@ from sqlalchemy.orm import sessionmaker
 from models import Base, Report, Transaction
 
 
+def test_scheduled_report_imports_share_canonical_module():
+    import operations.scheduled_reports as operations_compatibility
+    import pesaguard.modules.reporting.scheduled_reports as canonical
+    import pesaguard_backend_pipeline.scheduled_reports as package_compatibility
+
+    assert operations_compatibility is canonical
+    assert (
+        package_compatibility.generate_report_for_tenant
+        is canonical.generate_report_for_tenant
+    )
+
+
 def _transaction(transaction_id, tenant_id):
     return Transaction(
         trans_id=transaction_id,

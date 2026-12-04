@@ -375,9 +375,14 @@ def _session_is_active(
         session.close()
 
 
-def _account_authorization_version(user_id: str, tenant_id: str) -> int:
+def _account_authorization_version(
+    user_id: str,
+    tenant_id: str,
+    database_session=None,
+) -> int:
     _ensure_revocation_store_ready()
-    session = _RevocationSession()
+    owns_session = database_session is None
+    session = database_session or _RevocationSession()
     try:
         row = session.execute(
             text("SELECT authorization_version FROM user_accounts WHERE id = :user_id AND tenant_id = :tenant_id"),
@@ -385,10 +390,12 @@ def _account_authorization_version(user_id: str, tenant_id: str) -> int:
         ).first()
         return int(row[0]) if row else 1
     except Exception as exc:
-        session.rollback()
+        if owns_session:
+            session.rollback()
         raise AuthenticationUnavailable("Account authorization state is unavailable") from exc
     finally:
-        session.close()
+        if owns_session:
+            session.close()
 
 
 def _account_authorization_context(
@@ -726,6 +733,7 @@ class User:
         roles: list[str],
         permissions: list[str],
         organization_id: str | None = None,
+        organization_id_explicit: bool = False,
         session_id: str | None = None,
         principal_type: str = "user",
         api_key_ip_allowlist: list[str] | None = None,
@@ -736,6 +744,7 @@ class User:
         self.username = username
         self.tenant_id = tenant_id
         self.organization_id = organization_id
+        self.organization_id_explicit = organization_id_explicit
         self.roles = roles
         self.permissions = permissions
         self.session_id = session_id
@@ -856,10 +865,10 @@ class AuthRBAC:
             "manage:mfa",
             "manage:tenant_isolation",
             "manage:security",
-            "manage:sso",
         ],
         "admin": [
             "read:discrepancies",
+            "read:transactions",
             "write:discrepancies",
             "resolve:discrepancies",
             "delete:discrepancies",
@@ -885,7 +894,6 @@ class AuthRBAC:
             "export:communications",
             "manage:api_keys",
             "manage:mfa",
-            "manage:sso",
         ],
         "finance": [
             "read:discrepancies",
@@ -967,7 +975,6 @@ class AuthRBAC:
             "manage:api_keys",
             "manage:mfa",
             "manage:all_tenants",
-            "manage:sso",
         ],
         "operator": [
             "read:discrepancies",
@@ -1230,6 +1237,7 @@ class AuthRBAC:
         organization_id: str | None = None,
         email_verified: bool | None = None,
         onboarding_completed: bool | None = None,
+        database_session=None,
     ) -> str:
         """Generate a short-lived access JWT with explicit security claims and minimal payload data."""
         if runtime_environment() in {"production", "staging"} and not (
@@ -1238,7 +1246,11 @@ class AuthRBAC:
             raise ValueError("session_id is required for user access tokens in staging and production.")
         if not _valid_tenant_id(tenant_id):
             raise ValueError("tenant_id must match the configured tenant ID format.")
-        authorization_version = _account_authorization_version(user_id, tenant_id)
+        authorization_version = _account_authorization_version(
+            user_id,
+            tenant_id,
+            database_session=database_session,
+        )
         normalized_roles = cls._normalize_roles_for_token(roles)
         permissions = cls._get_permissions_for_roles(normalized_roles)
         now = datetime.now(UTC)
@@ -1289,11 +1301,16 @@ class AuthRBAC:
         ip_address: str | None = None,
         email_verified: bool | None = None,
         onboarding_completed: bool | None = None,
+        database_session=None,
     ) -> str:
         """Generate and persist a refresh token in a revocable token family."""
         if not _valid_tenant_id(tenant_id):
             raise ValueError("tenant_id must match the configured tenant ID format.")
-        authorization_version = _account_authorization_version(user_id, tenant_id)
+        authorization_version = _account_authorization_version(
+            user_id,
+            tenant_id,
+            database_session=database_session,
+        )
         normalized_roles = cls._normalize_roles_for_token(roles)
         permissions = cls._get_permissions_for_roles(normalized_roles)
         now = datetime.now(UTC)
@@ -1303,9 +1320,10 @@ class AuthRBAC:
         absolute_session_expiry = None
         if device_id:
             _ensure_revocation_store_ready()
-            session = _RevocationSession()
+            owns_state_session = database_session is None
+            state_session = database_session or _RevocationSession()
             try:
-                device_row = session.execute(
+                device_row = state_session.execute(
                     text(
                         "SELECT trusted, trusted_expires_at, revoked_at FROM user_devices "
                         "WHERE tenant_id = :tenant_id AND user_id = :user_id AND device_id = :device_id"
@@ -1317,7 +1335,7 @@ class AuthRBAC:
                     trusted_expiry = trusted_expiry.replace(tzinfo=UTC) if trusted_expiry.tzinfo is None else trusted_expiry
                     device_is_trusted = trusted_expiry > now
                 if session_id:
-                    session_row = session.execute(
+                    session_row = state_session.execute(
                         text(
                             "SELECT absolute_expires_at, session_metadata FROM user_sessions "
                             "WHERE id = :session_id AND tenant_id = :tenant_id AND user_id = :user_id"
@@ -1327,7 +1345,8 @@ class AuthRBAC:
                     if session_row:
                         absolute_session_expiry = _as_utc_datetime(session_row[0])
             finally:
-                session.close()
+                if owns_state_session:
+                    state_session.close()
         policy = session_policy_for_roles(normalized_roles, trusted_device=device_is_trusted)
         expires_at = now + timedelta(seconds=policy["absolute_lifetime_seconds"])
         if absolute_session_expiry is not None:
@@ -1359,7 +1378,8 @@ class AuthRBAC:
             payload["device_id"] = str(device_id)
         token = jwt.encode(payload, _jwt_signing_key(), algorithm=ALGORITHM, headers={"kid": JWT_ACTIVE_KID})
         _ensure_revocation_store_ready()
-        session = _RevocationSession()
+        owns_database_session = database_session is None
+        session = database_session or _RevocationSession()
         try:
             session.add(RefreshTokenRecord(
                 jti=token_jti,
@@ -1375,13 +1395,16 @@ class AuthRBAC:
                 issued_at=now,
                 expires_at=expires_at,
             ))
-            session.commit()
+            if owns_database_session:
+                session.commit()
         except Exception:
-            session.rollback()
+            if owns_database_session:
+                session.rollback()
             logger.exception("Failed to persist refresh token state for JTI %s", token_jti)
             raise
         finally:
-            session.close()
+            if owns_database_session:
+                session.close()
         return token
 
     @staticmethod
@@ -1509,6 +1532,8 @@ class AuthRBAC:
             roles=normalized_roles,
             permissions=trusted_permissions,
             organization_id=current_organization_id,
+            organization_id_explicit=isinstance(payload.get("organization_id"), str)
+            and bool(payload.get("organization_id", "").strip()),
             session_id=payload.get("session_id"),
             email_verified=email_verified,
             onboarding_completed=onboarding_completed,
@@ -2326,50 +2351,244 @@ def _organization_lifecycle_restricts_access(user: User) -> bool:
         raise AuthenticationUnavailable("Organization lifecycle state is unavailable") from exc
 
 
-def require_auth(required_permission: str | None = None):
-    """Route decorator enforcing JWT bearer token authentication and permission checks."""
-    def is_allowed_before_onboarding(path: str) -> bool:
-        normalized_path = path.rstrip("/")
-        allowed_exact_paths = {
-            "/api/v1/integrations/mpesa/status",
-            "/api/v1/integrations/mpesa/validate",
-            "/api/v1/integrations/mpesa/connect",
-            "/api/v1/integrations/mpesa/detect",
-        }
-        allowed_prefixes = (
-            "/auth/onboarding",
-            "/api/v1/auth/onboarding",
-            "/auth/invitations",
-            "/api/v1/auth/invitations",
-            "/providers",
-            "/api/v1/mpesa",
-            "/mpesa",
-            "/auth/verify",
-            "/auth/sessions",
-            "/auth/revoke",
-            "/auth/logout",
-            "/auth/logout-all",
-            "/auth/password",
-            "/auth/password-reset",
-            "/auth/security",
-            "/auth/mfa",
-            "/api/v1/auth/mfa",
-            "/auth/webauthn",
-            "/api/v1/auth/webauthn",
+def _organization_workspace_access_allowed(user: User) -> bool:
+    """Require an active organization and completed provisioning for workspace APIs."""
+    _ensure_revocation_store_ready()
+    try:
+        from pesaguard_backend_pipeline.models import (
+            OnboardingSubmission,
+            Organization,
+            OrganizationMembership,
+            UserAccount,
         )
-        return normalized_path in allowed_exact_paths or any(
-            normalized_path == prefix or normalized_path.startswith(prefix + "/")
-            for prefix in allowed_prefixes
+    except ImportError:
+        from pesaguard_backend_pipeline.models import (
+            OnboardingSubmission,
+            Organization,
+            OrganizationMembership,
+            UserAccount,
         )
 
+    session = _RevocationSession()
+    try:
+        principal_type = getattr(user, "principal_type", "user")
+        if principal_type == "user":
+            account = session.query(UserAccount).filter_by(
+                id=user.user_id,
+                tenant_id=user.tenant_id,
+            ).first()
+            if account is None:
+                raise AuthenticationUnavailable("Account authorization state is unavailable")
+            attributes = account.attributes if isinstance(account.attributes, dict) else {}
+            if (
+                attributes.get("email_verified") is not True
+                or attributes.get("onboarding_completed") is not True
+            ):
+                return False
+            account_organization_id = attributes.get("organization_id")
+            token_organization_id = getattr(user, "organization_id", None)
+            if (
+                token_organization_id
+                and account_organization_id
+                and token_organization_id != account_organization_id
+            ):
+                return False
+            organization_id = token_organization_id or account_organization_id
+        elif principal_type in {"api_key", "developer_api_key", "service"}:
+            organization_id = getattr(user, "organization_id", None)
+            if principal_type in {"developer_api_key", "service"}:
+                if not isinstance(user.tenant_id, str) or not user.tenant_id.strip():
+                    return False
+                return True
+            if principal_type == "api_key" and (
+                not isinstance(organization_id, str) or not organization_id.strip()
+            ):
+                if not isinstance(user.tenant_id, str) or not user.tenant_id.strip():
+                    return False
+                return True
+            if not isinstance(organization_id, str) or not organization_id.strip():
+                return False
+        else:
+            return False
+        if not isinstance(organization_id, str) or not organization_id.strip():
+            return False
+        organization = session.query(Organization).filter_by(
+            id=organization_id,
+            tenant_id=user.tenant_id,
+            status="active",
+        ).first()
+        if organization is None:
+            return False
+        submission = session.query(OnboardingSubmission).filter_by(
+            tenant_id=user.tenant_id,
+            organization_id=organization_id,
+        ).order_by(OnboardingSubmission.created_at.desc()).first()
+        if submission is not None and (
+            submission.application_status != "ACTIVE"
+            or submission.provisioning_status != "ACTIVE"
+        ):
+            return False
+        if principal_type == "user":
+            membership = session.query(OrganizationMembership.id).filter_by(
+                tenant_id=user.tenant_id,
+                organization_id=organization_id,
+                user_id=user.user_id,
+                active=True,
+            ).first()
+            return membership is not None
+        return True
+    except AuthenticationUnavailable:
+        raise
+    except SQLAlchemyError as exc:
+        session.rollback()
+        raise AuthenticationUnavailable("Organization membership state is unavailable") from exc
+    finally:
+        session.close()
+
+
+def _application_portal_access_allowed(path: str, method: str = "GET", user: Any | None = None) -> bool:
+    """Allow only application, support, and personal-security APIs before activation."""
+    normalized_path = path.rstrip("/") or "/"
+    for prefix in ("/api/v1/auth", "/api/auth"):
+        if normalized_path == prefix or normalized_path.startswith(prefix + "/"):
+            normalized_path = "/auth" + normalized_path[len(prefix):]
+            break
+    method = method.upper()
+    if (
+        normalized_path == "/auth/security/global-revoke"
+        and method == "POST"
+        and user is not None
+        and AuthRBAC.check_permission(user, "manage:settings")
+    ):
+        return True
+
+    if normalized_path == "/api/v1/support-cases" or normalized_path.startswith("/api/v1/support-cases/"):
+        return True
+
+    exact_methods = {
+        "/auth/onboarding": {"GET"},
+        "/auth/onboarding/access-resolution": {"GET"},
+        "/auth/onboarding/mpesa-status": {"GET"},
+        # Keep the established correction and resubmission API available to
+        # applicants. The handlers still bind every operation to the
+        # authenticated account's organization and enforce valid state.
+        "/auth/onboarding/progress": {"POST"},
+        "/auth/onboarding/complete": {"POST"},
+        "/auth/onboarding/submissions": {"POST"},
+        "/auth/onboarding/memberships": {"GET"},
+        "/auth/onboarding/memberships/select": {"POST"},
+        "/auth/onboarding/verification-documents": {"GET", "POST"},
+        "/auth/onboarding/verification": {"GET"},
+        "/auth/onboarding/verification/submit": {"POST"},
+        "/auth/onboarding/notifications": {"GET"},
+        "/auth/onboarding/notifications/unread-count": {"GET"},
+        "/auth/onboarding/notifications/read-all": {"POST"},
+        "/auth/logout": {"POST"},
+        "/auth/logout-all": {"POST"},
+        "/auth/revoke/refresh": {"POST"},
+        "/auth/revoke/user": {"POST"},
+        "/auth/verify": {"GET"},
+        "/auth/revoke/device": {"POST"},
+        "/auth/password/change": {"POST"},
+        "/api/v1/mpesa/configuration": {"GET", "PUT"},
+        "/api/v1/integrations/mpesa/status": {"GET"},
+        "/auth/account/email/change/request": {"POST"},
+        "/auth/account/email/change/verify": {"POST"},
+        "/auth/google/link": {"POST"},
+        "/auth/sessions": {"GET"},
+        "/auth/revoke/device": {"POST"},
+        "/auth/devices": {"GET"},
+        "/auth/mfa/factors": {"GET"},
+        "/auth/mfa/enroll": {"POST"},
+        "/auth/mfa/enroll/verify": {"POST"},
+        "/auth/mfa/recovery-codes/regenerate": {"POST"},
+        "/auth/mfa/email/request": {"POST"},
+        "/auth/mfa/email/verify": {"POST"},
+        "/auth/mfa/challenge": {"POST"},
+        "/auth/mfa/verify": {"POST"},
+        "/auth/mfa/reset/request": {"POST"},
+        "/auth/mfa/reset/confirm": {"POST"},
+        "/auth/mfa/webauthn/enroll/options": {"POST"},
+        "/auth/mfa/webauthn/enroll/verify": {"POST"},
+        "/auth/mfa/webauthn/login/verify": {"POST"},
+        "/auth/mfa/webauthn/step-up/options": {"POST"},
+        "/auth/mfa/webauthn/step-up/verify": {"POST"},
+        "/api/v1/mpesa/configuration": {"GET", "PUT"},
+        "/api/v1/integrations/mpesa/status": {"GET"},
+    }
+    if method in exact_methods.get(normalized_path, set()):
+        return True
+
+    patterns = (
+        (r"/auth/onboarding/submission/[^/]+", {"GET"}),
+        (r"/auth/onboarding/review/[^/]+", {"GET"}),
+        (r"/auth/onboarding/information-requests/[^/]+/response", {"POST"}),
+        (r"/auth/onboarding/verification-documents/[^/]+", {"DELETE"}),
+        (r"/auth/onboarding/verification-documents/[^/]+/download", {"GET"}),
+        (r"/auth/onboarding/applications/[^/]+/verification", {"GET"}),
+        (r"/auth/onboarding/applications/[^/]+/verification/submit", {"POST"}),
+        (r"/auth/onboarding/applications/[^/]+/reapply", {"POST"}),
+        (r"/auth/onboarding/applications/[^/]+/appeal", {"GET", "POST"}),
+        (r"/auth/onboarding/applications/[^/]+/withdraw", {"POST"}),
+        (r"/auth/onboarding/notifications/[^/]+/read", {"POST"}),
+        (r"/auth/sessions/[^/]+/(?:revoke|renew)", {"POST"}),
+        (r"/auth/devices/[^/]+/push-token", {"POST", "DELETE"}),
+        (r"/auth/devices/[^/]+/(?:rename|revoke|trust|logout)", {"POST"}),
+        (r"/auth/mfa/factors/[^/]+/revoke", {"POST"}),
+    )
+    if any(method in methods and re.fullmatch(pattern, normalized_path) for pattern, methods in patterns):
+        return True
+
+    return False
+
+
+def _pre_onboarding_access_allowed(path: str, method: str = "GET") -> bool:
+    """Allow onboarding setup endpoints without opening unrelated /auth APIs."""
+    normalized_path = path.rstrip("/") or "/"
+    for prefix in ("/api/v1/auth", "/api/auth"):
+        if normalized_path == prefix or normalized_path.startswith(prefix + "/"):
+            normalized_path = "/auth" + normalized_path[len(prefix):]
+            break
+    method = method.upper()
+    exact_methods = {
+        "/auth/onboarding": {"GET"},
+        "/auth/onboarding/progress": {"POST"},
+        "/auth/onboarding/complete": {"POST"},
+        "/auth/onboarding/submissions": {"POST"},
+        "/auth/onboarding/kra-pin/verify": {"POST"},
+        "/auth/onboarding/review": {"GET"},
+        "/auth/onboarding/verification": {"GET", "POST"},
+        "/auth/onboarding/verification/submit": {"POST"},
+        "/auth/onboarding/verification-documents": {"GET", "POST"},
+        "/auth/onboarding/assisted-case": {"GET"},
+        "/auth/invitations/accept": {"POST"},
+        "/auth/onboarding/representative-document-assistance": {"POST"},
+        "/auth/logout": {"POST"},
+        "/auth/logout-all": {"POST"},
+        "/auth/revoke/refresh": {"POST"},
+        "/auth/revoke/user": {"POST"},
+        "/auth/verify": {"GET"},
+        "/auth/sessions": {"GET"},
+        "/auth/devices": {"GET"},
+        "/auth/password/change": {"POST"},
+    }
+    if method in exact_methods.get(normalized_path, set()):
+        return True
+    patterns = (
+        (r"/auth/onboarding/review/[^/]+", {"GET"}),
+        (r"/auth/onboarding/representative-draft/[^/]+", {"GET"}),
+        (r"/auth/onboarding/verification-documents/[^/]+/download", {"GET"}),
+        (r"/auth/sessions/[^/]+/(?:revoke|renew)", {"POST"}),
+        (r"/auth/devices/[^/]+/push-token", {"POST", "DELETE"}),
+        (r"/auth/devices/[^/]+/(?:rename|revoke|trust|logout)", {"POST"}),
+    )
+    return any(method in methods and re.fullmatch(pattern, normalized_path) for pattern, methods in patterns)
+
+
+def require_auth(required_permission: str | None = None):
+    """Route decorator enforcing JWT bearer token authentication and permission checks."""
     def is_allowed_during_pending_verification(path: str) -> bool:
-        normalized_path = path.rstrip("/")
-        return (
-            normalized_path == "/auth"
-            or normalized_path.startswith("/auth/")
-            or normalized_path == "/api/v1/auth"
-            or normalized_path.startswith("/api/v1/auth/")
-        )
+        return _application_portal_access_allowed(path, request.method)
 
     def decorator(f):
         @wraps(f)
@@ -2452,6 +2671,19 @@ def require_auth(required_permission: str | None = None):
                 _record_security_event()
                 return jsonify({"error": "SESSION_EXPIRED", "message": "Authentication is required again to continue."}), 401
 
+            requested_tenant = request.headers.get("X-Tenant-ID", "").strip()
+            principal_type_for_scope = getattr(user, "principal_type", "user")
+            if (
+                requested_tenant
+                and requested_tenant != user.tenant_id
+                and principal_type_for_scope in {"api_key", "developer_api_key", "service"}
+            ):
+                _record_security_event()
+                return jsonify({
+                    "error": "tenant_access_denied",
+                    "message": "Access to this tenant scope is forbidden.",
+                }), 403
+
             if (
                 getattr(user, "principal_type", "user") == "user"
                 and getattr(user, "email_verified", None) is False
@@ -2468,7 +2700,13 @@ def require_auth(required_permission: str | None = None):
             if (
                 getattr(user, "principal_type", "user") == "user"
                 and getattr(user, "onboarding_completed", None) is False
-                and not is_allowed_before_onboarding(request.path)
+                and not _pre_onboarding_access_allowed(request.path, request.method)
+                and not _application_portal_access_allowed(request.path, request.method, user)
+                and not (
+                    request.path.rstrip("/") == "/auth/security/global-revoke"
+                    and request.method == "POST"
+                    and AuthRBAC.check_permission(user, "manage:settings")
+                )
             ):
                 _record_security_event()
                 return jsonify({
@@ -2490,7 +2728,17 @@ def require_auth(required_permission: str | None = None):
                         "error": "authorization_unavailable",
                         "message": "Workspace access is temporarily unavailable.",
                     }), 503
-                if lifecycle_restricted:
+                if lifecycle_restricted and not (
+                    getattr(user, "principal_type", "user") == "user"
+                    and (
+                        _application_portal_access_allowed(request.path, request.method, user)
+                        or (
+                            request.path.rstrip("/") == "/auth/security/global-revoke"
+                            and request.method == "POST"
+                            and AuthRBAC.check_permission(user, "manage:settings")
+                        )
+                    )
+                ):
                     _record_security_event()
                     return jsonify({
                         "error": "organization_access_restricted",
@@ -2498,11 +2746,56 @@ def require_auth(required_permission: str | None = None):
                         "message": "Workspace access is unavailable. Contact PesaGuard support.",
                     }), 403
 
+            principal_type = getattr(user, "principal_type", "user")
+            # Suspended organizations still need the restricted application
+            # portal for status, support, and personal account security. Keep
+            # this exception limited to user sessions and the explicit route
+            # allowlist; API keys must never inherit applicant access.
+            application_portal_access = (
+                principal_type == "user"
+                and _application_portal_access_allowed(request.path, request.method, user)
+            )
+            invitation_acceptance_access = (
+                principal_type == "user"
+                and request.path.rstrip("/") == "/auth/invitations/accept"
+                and request.method == "POST"
+            )
+            pre_onboarding_access = (
+                principal_type == "user"
+                and getattr(user, "onboarding_completed", None) is False
+                and _pre_onboarding_access_allowed(request.path, request.method)
+            )
+            if (
+                principal_type in {"user", "api_key", "developer_api_key"}
+                and required_permission != "manage:all_tenants"
+                and not pre_onboarding_access
+                and not application_portal_access
+                and not invitation_acceptance_access
+            ):
+                try:
+                    workspace_access_allowed = _organization_workspace_access_allowed(user)
+                except AuthenticationUnavailable:
+                    _record_security_event()
+                    return jsonify({
+                        "error": "authorization_unavailable",
+                        "message": "Workspace access is temporarily unavailable.",
+                    }), 503
+                if not workspace_access_allowed:
+                    _record_security_event()
+                    return jsonify({
+                        "error": "ORGANIZATION_ACCESS_REQUIRED",
+                        "code": "ORGANIZATION_ACCESS_REQUIRED",
+                        "message": "An active organization membership is required to access this resource.",
+                        "next": "/onboarding/status",
+                    }), 403
+
             if (
                 getattr(user, "principal_type", "user") == "user"
                 and getattr(user, "onboarding_completed", None) is True
+                and required_permission != "manage:all_tenants"
                 and request.method not in {"GET", "HEAD", "OPTIONS"}
                 and not is_allowed_during_pending_verification(request.path)
+                and not application_portal_access
             ):
                 try:
                     verification_pending = _organization_verification_is_pending(user)
@@ -2522,7 +2815,7 @@ def require_auth(required_permission: str | None = None):
 
             if getattr(user, "principal_type", "") == "developer_api_key" and user.api_key_ip_allowlist:
                 try:
-                    from security_helpers import get_client_ip
+                    from pesaguard.core.security.request_security import get_client_ip
 
                     client_ip = ipaddress.ip_address(get_client_ip(request))
                     ip_permitted = any(

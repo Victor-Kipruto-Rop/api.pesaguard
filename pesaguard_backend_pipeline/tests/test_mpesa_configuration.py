@@ -1,5 +1,7 @@
 import importlib
 import json
+from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qs, urlsplit
 from urllib.error import HTTPError
 
 import pytest
@@ -10,9 +12,14 @@ from models import (
     MpesaServiceConfiguration,
     Organization,
     PaymentProvider,
+    UserAccount,
 )
 from mpesa_configuration import MpesaConfigurationError, MpesaConfigurationService
 from mpesa_integration_service import MpesaIntegrationService, detect_mpesa_services
+from pesaguard_backend_pipeline.communications.models import (
+    CommunicationNotification,
+    CommunicationOutboxEntry,
+)
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -116,7 +123,7 @@ def test_mpesa_secrets_are_encrypted_at_rest_and_round_trip(mpesa_service, monke
     with service.outbound_configuration("tenant-a", organization_id="org-a") as credentials:
         assert credentials["consumer_key"] == "consumer-key-secret"
         assert credentials["consumer_secret"] == "consumer-secret-secret"
-        assert credentials["passkey"] == "passkey-secret"
+        assert "passkey" not in credentials
 
 
 def test_local_sandbox_credentials_use_matching_environment_and_tunnel_callbacks(
@@ -172,11 +179,230 @@ def test_local_sandbox_credentials_use_matching_environment_and_tunnel_callbacks
     assert all("sandbox.safaricom.co.ke" in request.full_url for request in requests)
     registration = next(request for request in requests if "registerurl" in request.full_url)
     registration_payload = json.loads(registration.data)
-    assert registration_payload["ConfirmationURL"] == result["callbackUrls"]["c2bConfirmation"]
-    assert registration_payload["ValidationURL"] == result["callbackUrls"]["c2bValidation"]
+    assert registration_payload["ConfirmationURL"].split("?", 1)[0] == result["callbackUrls"]["c2bConfirmation"]
+    assert registration_payload["ValidationURL"].split("?", 1)[0] == result["callbackUrls"]["c2bValidation"]
+    callback_token = parse_qs(urlsplit(registration_payload["ConfirmationURL"]).query)["token"][0]
+    assert len(callback_token) >= 32
+    assert callback_token == parse_qs(urlsplit(registration_payload["ValidationURL"]).query)["token"][0]
+    assert callback_token not in str(result)
     assert "local-sandbox-key" not in str(result)
     assert "local-sandbox-secret" not in str(result)
     assert "sandbox-access-token" not in str(result)
+
+
+def test_mpesa_save_and_connection_queue_catalog_emails_for_verified_actor(mpesa_service):
+    service, factory = mpesa_service
+    with factory() as session:
+        session.add(
+            UserAccount(
+                id="test-admin",
+                tenant_id="tenant-a",
+                username="Integration admin",
+                email="ADMIN@EXAMPLE.COM",
+                attributes={"email_verified": True},
+            )
+        )
+        session.commit()
+
+    saved = _save(
+        service,
+        "tenant-a",
+        "test-admin",
+        {
+            "account_type": "PAYBILL",
+            "shortcode": "600001",
+            "business_identifier_name": "Sandbox Merchants",
+            "environment": "sandbox",
+            "consumer_key": "consumer-key-secret",
+            "consumer_secret": "consumer-secret-secret",
+            "callback_url": "https://local-test.ngrok-free.app",
+        },
+    )
+    with factory() as session:
+        saved_email = session.query(CommunicationNotification).one()
+        assert saved_email.template_id == "email.catalog.mpesa_configuration_saved"
+        assert saved_email.recipient == "admin@example.com"
+        assert "****01" in saved_email.metadata_json["text"]
+        assert "consumer-key-secret" not in saved_email.metadata_json["text"]
+        assert "consumer-secret-secret" not in saved_email.metadata_json["text"]
+
+    def fake_request(request, _timeout):
+        if "oauth/v1/generate" in request.full_url:
+            return b'{"access_token":"sandbox-access-token"}'
+        return b'{"ResponseCode":"0","ResponseDescription":"Success"}'
+
+    service.request_url = fake_request
+    service.test_connection(
+        "tenant-a",
+        "test-admin",
+        environment="sandbox",
+        account_type="PAYBILL",
+        organization_id="org-a",
+    )
+    service.test_connection(
+        "tenant-a",
+        "test-admin",
+        environment="sandbox",
+        account_type="PAYBILL",
+        organization_id="org-a",
+    )
+    with factory() as session:
+        notifications = session.query(CommunicationNotification).order_by(
+            CommunicationNotification.template_id,
+        ).all()
+        assert [item.template_id for item in notifications] == [
+            "email.catalog.mpesa_configuration_saved",
+            "email.catalog.mpesa_connection_established",
+        ]
+        assert all(item.status == "queued" for item in notifications)
+        assert session.query(CommunicationOutboxEntry).count() == 2
+    assert saved["isConfigured"] is True
+
+
+def test_mpesa_recovery_callback_queues_one_catalog_email_to_verified_integration_owner(
+    mpesa_service,
+):
+    service, factory = mpesa_service
+    with factory() as session:
+        session.add(UserAccount(
+            id="test-admin",
+            tenant_id="tenant-a",
+            username="Integration admin",
+            email="ADMIN@EXAMPLE.COM",
+            attributes={"email_verified": True},
+        ))
+        session.commit()
+
+    saved = _save(
+        service,
+        "tenant-a",
+        "test-admin",
+        {
+            "account_type": "PAYBILL",
+            "shortcode": "600001",
+            "business_identifier_name": "Sandbox Merchants",
+            "environment": "sandbox",
+            "consumer_key": "consumer-key-secret",
+            "consumer_secret": "consumer-secret-secret",
+            "callback_url": "https://local-test.ngrok-free.app",
+        },
+    )
+    MpesaIntegrationService(service.session_factory, service).sync_provider(
+        "tenant-a",
+        saved["id"],
+        actor_id="test-admin",
+        organization_id="org-a",
+        submitted_profile={"use_cases": ["receive_payments"]},
+    )
+
+    def fake_request(request, _timeout):
+        if "oauth/v1/generate" in request.full_url:
+            return b'{"access_token":"sandbox-access-token"}'
+        return b'{"ResponseCode":"0","ResponseDescription":"Success"}'
+
+    service.request_url = fake_request
+    service.test_connection(
+        "tenant-a",
+        "test-admin",
+        environment="sandbox",
+        account_type="PAYBILL",
+        organization_id="org-a",
+    )
+    assert service.mark_callback_received_for_tenant(
+        "tenant-a",
+        "600001",
+        "sandbox",
+        organization_id="org-a",
+    )
+    with factory() as session:
+        assert (
+            session.query(CommunicationNotification)
+            .filter_by(
+                template_id="email.catalog.mpesa_connection_recovered",
+            )
+            .count()
+            == 0
+        )
+
+    with factory() as session:
+        provider = session.query(PaymentProvider).filter_by(id=saved["id"]).one()
+        provider.health_details = {
+            "callback_status": "registered",
+            "connection_test_status": "failed",
+            "degraded_since": (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(),
+        }
+        session.commit()
+
+    assert service.mark_callback_received_for_tenant(
+        "tenant-a",
+        "600001",
+        "sandbox",
+        organization_id="org-a",
+    )
+    assert service.mark_callback_received_for_tenant(
+        "tenant-a",
+        "600001",
+        "sandbox",
+        organization_id="org-a",
+    )
+
+    with factory() as session:
+        recovery_emails = (
+            session.query(CommunicationNotification)
+            .filter_by(
+                template_id="email.catalog.mpesa_connection_recovered",
+            )
+            .all()
+        )
+        assert len(recovery_emails) == 1
+        assert recovery_emails[0].recipient == "admin@example.com"
+        assert "minutes" in recovery_emails[0].metadata_json["text"]
+        provider = session.query(PaymentProvider).filter_by(id=saved["id"]).one()
+        assert provider.health_details["callback_status"] == "received"
+        assert "degraded_since" not in provider.health_details
+        assert session.query(CommunicationOutboxEntry).count() == 3
+
+
+def test_mpesa_validation_failure_queues_safe_catalog_notice(mpesa_service):
+    service, factory = mpesa_service
+    with factory() as session:
+        session.add(UserAccount(
+            id="test-admin",
+            tenant_id="tenant-a",
+            username="Integration admin",
+            email="ADMIN@EXAMPLE.COM",
+            attributes={"email_verified": True},
+        ))
+        session.commit()
+
+    _save(
+        service,
+        "tenant-a",
+        "test-admin",
+        {
+            "account_type": "PAYBILL",
+            "shortcode": "600001",
+            "business_identifier_name": "Sandbox Merchants",
+            "environment": "sandbox",
+        },
+        draft=True,
+    )
+    with pytest.raises(MpesaConfigurationError, match="does not match"):
+        service.test_connection(
+            "tenant-a",
+            "test-admin",
+            environment="production",
+            account_type="PAYBILL",
+            organization_id="org-a",
+        )
+
+    with factory() as session:
+        notification = session.query(CommunicationNotification).one()
+        assert notification.template_id == "email.catalog.mpesa_configuration_validation_failed"
+        assert notification.recipient == "admin@example.com"
+        assert "Environment" in notification.metadata_json["text"]
+        assert "consumer-secret" not in notification.metadata_json["text"]
+        assert session.query(CommunicationOutboxEntry).count() == 1
 
 
 def test_local_sandbox_requires_a_tunnel_instead_of_using_production_callbacks(
@@ -367,7 +593,10 @@ def test_mpesa_configuration_is_organization_scoped_within_a_tenant(mpesa_servic
         pass
 
 
-def test_mpesa_service_detection_is_tenant_scoped_and_operation_callbacks_are_configured(mpesa_service):
+def test_mpesa_service_detection_is_tenant_scoped_and_operation_callbacks_are_configured(
+    mpesa_service,
+    monkeypatch,
+):
     configuration, factory = mpesa_service
     saved = _save(
         configuration,
@@ -404,22 +633,10 @@ def test_mpesa_service_detection_is_tenant_scoped_and_operation_callbacks_are_co
     assert integration is not None
     services = {service["code"]: service for service in integration["services"]}
     assert services["C2B"]["requirementStatus"] == "DETECTED"
-    assert services["STK_PUSH"]["requirementStatus"] == "DETECTED"
-    assert services["STK_PUSH"]["enabled"] is False
-    assert len(services["STK_PUSH"]["callbacks"]) == 1
-    for service_code in ("B2C", "B2B", "REVERSAL"):
-        assert services[service_code]["requirementStatus"] == "DETECTED"
+    for service_code in ("STK_PUSH", "B2C", "B2B", "REVERSAL"):
+        assert services[service_code]["requirementStatus"] == "NOT_DETECTED"
         assert services[service_code]["enabled"] is False
-        assert {callback["type"] for callback in services[service_code]["callbacks"]} == {
-            "result",
-            "timeout",
-        }
-        assert all(
-            callback["url"].startswith(
-                f"https://api.pesaguard.co.ke/webhook/mpesa/sandbox/{service_code.lower()}/"
-            )
-            for callback in services[service_code]["callbacks"]
-        )
+        assert services[service_code]["callbacks"] == []
     assert len(services["C2B"]["callbacks"]) == 2
     assert integrations.get("tenant-b", integration["id"], organization_id="org-b") is None
     with pytest.raises(MpesaConfigurationError) as verification_error:
@@ -430,7 +647,7 @@ def test_mpesa_service_detection_is_tenant_scoped_and_operation_callbacks_are_co
             service_code="STK_PUSH",
             organization_id="org-a",
         )
-    assert verification_error.value.code == "service_authorization_requires_review"
+    assert verification_error.value.code == "service_out_of_scope"
     with pytest.raises(MpesaConfigurationError) as enable_error:
         integrations.set_service_enabled(
             "tenant-a",
@@ -440,7 +657,7 @@ def test_mpesa_service_detection_is_tenant_scoped_and_operation_callbacks_are_co
             "test-admin",
             organization_id="org-a",
         )
-    assert enable_error.value.code == "service_not_verified"
+    assert enable_error.value.code == "service_out_of_scope"
     verification_id = integrations.start_verification(
         "tenant-a", integration["id"], "test-admin", organization_id="org-a"
     )
@@ -449,6 +666,26 @@ def test_mpesa_service_detection_is_tenant_scoped_and_operation_callbacks_are_co
     )
     assert history[0]["id"] == verification_id
     assert history[0]["status"] == "QUEUED"
+    with factory() as session:
+        session.add(UserAccount(
+            id="test-admin",
+            tenant_id="tenant-a",
+            username="Integration admin",
+            email="ADMIN@EXAMPLE.COM",
+            attributes={"email_verified": True},
+        ))
+        session.commit()
+    monkeypatch.setattr(configuration, "test_connection", lambda *_args, **_kwargs: {})
+    assert integrations.run_verification_job(
+        "tenant-a",
+        integration["id"],
+        verification_id,
+    ) == {"status": "verified"}
+    with factory() as session:
+        connection_email = session.query(CommunicationNotification).one()
+        assert connection_email.template_id == "email.catalog.mpesa_connection_established"
+        assert connection_email.recipient == "admin@example.com"
+        assert session.query(CommunicationOutboxEntry).count() == 1
 
     with factory() as session:
         session.query(MpesaServiceConfiguration).filter_by(
@@ -464,8 +701,8 @@ def test_mpesa_service_detection_is_tenant_scoped_and_operation_callbacks_are_co
     restored = integrations.get("tenant-a", integration["id"], organization_id="org-a")
     assert restored is not None
     restored_services = {service["code"]: service for service in restored["services"]}
-    assert restored_services["STK_PUSH"]["requirementStatus"] == "DETECTED"
-    assert len(restored_services["STK_PUSH"]["callbacks"]) == 1
+    assert restored_services["STK_PUSH"]["requirementStatus"] == "NOT_DETECTED"
+    assert restored_services["STK_PUSH"]["callbacks"] == []
 
 
 def test_failed_verification_is_persisted_for_configuration_status(mpesa_service):
@@ -516,25 +753,120 @@ def test_failed_verification_is_persisted_for_configuration_status(mpesa_service
     assert failed["status"] == "verification_failed"
     assert c2b["verificationStatus"] == "FAILED"
     assert c2b["enabled"] is False
+    with factory() as session:
+        provider = session.query(PaymentProvider).filter_by(
+            id=saved["id"],
+        ).one()
+        assert isinstance(provider.health_details["degraded_since"], str)
+
+
+def test_failed_reverification_of_connected_integration_queues_one_safe_degradation_notice(mpesa_service):
+    configuration, factory = mpesa_service
+    with factory() as session:
+        session.add(UserAccount(
+            id="test-admin",
+            tenant_id="tenant-a",
+            username="Integration admin",
+            email="ADMIN@EXAMPLE.COM",
+            attributes={"email_verified": True},
+        ))
+        session.commit()
+
+    saved = _save(
+        configuration,
+        "tenant-a",
+        "test-admin",
+        {
+            "account_type": "PAYBILL",
+            "shortcode": "600001",
+            "business_identifier_name": "Test Merchants",
+            "environment": "sandbox",
+            "consumer_key": "test-key",
+            "consumer_secret": "test-secret",
+        },
+        draft=True,
+    )
+    integrations = MpesaIntegrationService(factory, configuration)
+    integration = integrations.sync_provider(
+        "tenant-a",
+        saved["id"],
+        actor_id="test-admin",
+        organization_id="org-a",
+        submitted_profile={"use_cases": ["receive_payments"]},
+    )
+    with factory() as session:
+        provider = session.query(PaymentProvider).filter_by(id=saved["id"]).one()
+        provider.connection_status = "connected"
+        provider.health_status = "healthy"
+        session.commit()
+
+    verification_id = integrations.start_verification(
+        "tenant-a",
+        integration["id"],
+        "test-admin",
+        organization_id="org-a",
+    )
+    integrations.fail_queued_verification(
+        "tenant-a",
+        verification_id,
+        "daraja_credentials_rejected",
+        organization_id="org-a",
+    )
+    integrations.fail_queued_verification(
+        "tenant-a",
+        verification_id,
+        "daraja_credentials_rejected",
+        organization_id="org-a",
+    )
+
+    with factory() as session:
+        notifications = session.query(CommunicationNotification).filter_by(
+            template_id="email.catalog.mpesa_connection_degraded",
+        ).all()
+        assert len(notifications) == 1
+        notice = notifications[0]
+        assert notice.recipient == "admin@example.com"
+        assert "could be delayed" in notice.metadata_json["text"]
+        assert integration["id"] in notice.metadata_json["text"]
+        assert "daraja_credentials_rejected" not in notice.metadata_json["text"]
+        assert session.query(CommunicationOutboxEntry).filter_by(
+            notification_id=notice.id,
+        ).count() == 1
 
 
 @pytest.mark.parametrize(
-    ("use_case", "service_code"),
+    "use_case",
     [
-        ("receive_payments", "C2B"),
-        ("online_payments", "STK_PUSH"),
-        ("supplier_payouts", "B2C"),
-        ("business_transfers", "B2B"),
-        ("payment_reversals", "REVERSAL"),
+        "online_payments",
+        "supplier_payouts",
+        "business_transfers",
+        "payment_reversals",
     ],
 )
-def test_declared_business_use_cases_map_to_mapped_mpesa_services(use_case, service_code):
+def test_payment_execution_use_cases_are_not_detected(use_case):
     detected = detect_mpesa_services(
         industry="",
         organization_type="",
         use_cases=[use_case],
     )
-    assert detected[service_code]["detected"] is True
+    assert detected["C2B"]["detected"] is True
+    assert all(
+        not detected[service_code]["detected"]
+        for service_code in ("STK_PUSH", "B2C", "B2B", "REVERSAL")
+    )
+
+
+def test_declared_c2b_use_case_detects_inbound_collection_only():
+    detected = detect_mpesa_services(
+        industry="",
+        organization_type="",
+        use_cases=["receive_payments"],
+    )
+    assert detected["C2B"]["detected"] is True
+    assert all(
+        not detected[service_code]["detected"]
+        for service_code in ("STK_PUSH", "B2C", "B2B", "REVERSAL")
+    )
 
 
 def test_paybill_and_till_configurations_are_independent_within_a_tenant(mpesa_service):
@@ -645,10 +977,15 @@ def test_mpesa_connection_test_uses_saved_environment_and_registers_callbacks(
     assert any(expected_host in request.full_url for request in seen)
     assert any("/mpesa/c2b/v2/registerurl" in request.full_url for request in seen)
     registration_request = next(request for request in seen if "/mpesa/c2b/v2/registerurl" in request.full_url)
-    assert json.loads(registration_request.data)["ShortCode"] == shortcode
+    registration_payload = json.loads(registration_request.data)
+    assert registration_payload["ShortCode"] == shortcode
     assert result["callbackUrls"]["c2bConfirmation"] == (
         f"https://api.pesaguard.co.ke/webhook/mpesa/{environment}/confirmation"
     )
+    confirmation_url = urlsplit(registration_payload["ConfirmationURL"])
+    assert confirmation_url.path == urlsplit(result["callbackUrls"]["c2bConfirmation"]).path
+    assert len(parse_qs(confirmation_url.query)["token"][0]) >= 32
+    assert "token=" not in str(result)
     assert service.mark_callback_received_for_tenant(
         "tenant-a",
         shortcode,
@@ -656,6 +993,79 @@ def test_mpesa_connection_test_uses_saved_environment_and_registers_callbacks(
         organization_id="org-a",
     ) is True
     assert service.get("tenant-a", account_type, organization_id="org-a")["callbackStatus"] == "received"
+
+
+def test_mpesa_callback_token_is_integration_and_organization_scoped(mpesa_service):
+    service, _ = mpesa_service
+    saved = _save(
+        service,
+        "tenant-a",
+        "test-admin",
+        {
+            "account_type": "PAYBILL",
+            "shortcode": "600001",
+            "business_identifier_name": "Test Merchants",
+            "environment": "sandbox",
+            "consumer_key": "test-key",
+            "consumer_secret": "test-secret",
+        },
+        draft=True,
+    )
+
+    def fake_request(request, _timeout):
+        if "oauth/v1/generate" in request.full_url:
+            return b'{"access_token":"sandbox-access-token"}'
+        return b'{"ResponseCode":"0","ResponseDescription":"Success"}'
+
+    integrations = MpesaIntegrationService(service.session_factory, service)
+    integration = integrations.sync_provider(
+        "tenant-a",
+        saved["id"],
+        organization_id="org-a",
+    )
+    assert integration is not None
+    assert service.verify_callback_token(
+        "tenant-a",
+        "org-a",
+        integration["id"],
+        None,
+    ) is None
+
+    service.request_url = fake_request
+    service.test_connection(
+        "tenant-a",
+        "test-admin",
+        environment="sandbox",
+        account_type="PAYBILL",
+        organization_id="org-a",
+    )
+    with service.session_factory() as session:
+        provider = session.query(PaymentProvider).filter_by(id=saved["id"]).one()
+        token = service._decrypt(
+            provider.id,
+            "callback_secret",
+            provider.credentials["callback_secret"],
+        )
+        assert token not in str(provider.credentials)
+
+    assert service.verify_callback_token(
+        "tenant-a",
+        "org-a",
+        integration["id"],
+        token,
+    )
+    assert not service.verify_callback_token(
+        "tenant-a",
+        "org-a",
+        integration["id"],
+        f"{token}wrong",
+    )
+    assert not service.verify_callback_token(
+        "tenant-a",
+        "org-b",
+        integration["id"],
+        token,
+    )
 
 
 @pytest.mark.parametrize(

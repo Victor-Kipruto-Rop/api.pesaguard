@@ -1,0 +1,4675 @@
+{
+  "entrypoints": [
+    "pesaguard_backend_pipeline.fastapi_app:app",
+    "src/pesaguard.main:app",
+    "pesaguard_backend_pipeline.app:app",
+    "pesaguard_backend_pipeline.api.dashboard_app:create_app"
+  ],
+  "compose_files": [
+    "infra/docker/docker-compose.aws.yml",
+    "infra/docker/docker-compose.full.yml",
+    "infra/docker/docker-compose.production.yml",
+    "infra/docker/docker-compose.staging.yml",
+    "infra/docker/docker-compose.tunnel.yml",
+    "infra/docker/docker-compose.yml",
+    "pesaguard_backend_pipeline/infra/docker/docker-compose.aws.yml",
+    "pesaguard_backend_pipeline/infra/docker/docker-compose.full.yml",
+    "pesaguard_backend_pipeline/infra/docker/docker-compose.override.yml",
+    "pesaguard_backend_pipeline/infra/docker/docker-compose.staging.yml",
+    "pesaguard_backend_pipeline/infra/docker/docker-compose.tunnel.yml",
+    "pesaguard_backend_pipeline/infra/docker/docker-compose.yml"
+  ],
+  "compose_services": [
+    {
+      "compose_file": "infra/docker/docker-compose.aws.yml",
+      "service": "dashboard_api",
+      "image": null,
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [],
+      "environment_keys": [
+        "PESAGUARD_TRUSTED_FORWARDED_PROXY_CIDRS",
+        "PESAGUARD_TRUSTED_PROXY_CIDRS",
+        "PESAGUARD_TRUSTED_PROXY_COUNT"
+      ],
+      "volumes": [],
+      "ports": [],
+      "restart": null
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.aws.yml",
+      "service": "nginx",
+      "image": "nginx:1.27-alpine",
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [
+        "dashboard_api",
+        "webhook_receiver"
+      ],
+      "environment_keys": [
+        "API_SERVER_NAME",
+        "NGINX_ENVSUBST_FILTER",
+        "NGINX_REAL_IP_HEADER",
+        "NGINX_TRUSTED_UPSTREAM_IP"
+      ],
+      "volumes": [
+        "./nginx.conf:/etc/nginx/templates/default.conf.template:ro"
+      ],
+      "ports": [
+        "127.0.0.1:8080:8080"
+      ],
+      "restart": null
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.aws.yml",
+      "service": "webhook_receiver",
+      "image": null,
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [],
+      "environment_keys": [
+        "PESAGUARD_TRUSTED_FORWARDED_PROXY_CIDRS",
+        "PESAGUARD_TRUSTED_PROXY_CIDRS",
+        "PESAGUARD_TRUSTED_PROXY_COUNT"
+      ],
+      "volumes": [],
+      "ports": [],
+      "restart": null
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.full.yml",
+      "service": "backend",
+      "image": null,
+      "build": {
+        "context": "../..",
+        "dockerfile": "infra/docker/Dockerfile"
+      },
+      "entrypoint": [],
+      "command": [
+        "python pesaguard_backend_pipeline/app.py"
+      ],
+      "depends_on": [
+        "kafka",
+        "postgres",
+        "redis"
+      ],
+      "environment_keys": [
+        "DATABASE_URL",
+        "JWT_SECRET_KEY",
+        "KAFKA_BOOTSTRAP_SERVERS",
+        "PESAGUARD_API_URL",
+        "PORT",
+        "REDIS_URL"
+      ],
+      "volumes": [],
+      "ports": [
+        "127.0.0.1:5000:5000"
+      ],
+      "restart": null
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.full.yml",
+      "service": "dashboard",
+      "image": null,
+      "build": {
+        "context": "../..",
+        "dockerfile": "infra/docker/Dockerfile"
+      },
+      "entrypoint": [],
+      "command": [
+        "uvicorn pesaguard_backend_pipeline.fastapi_app:app --host 0.0.0.0 --port 5001 --no-proxy-headers"
+      ],
+      "depends_on": [
+        "kafka",
+        "postgres",
+        "redis"
+      ],
+      "environment_keys": [
+        "DATABASE_URL",
+        "JWT_SECRET_KEY",
+        "PESAGUARD_API_URL",
+        "REDIS_URL"
+      ],
+      "volumes": [],
+      "ports": [],
+      "restart": null
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.full.yml",
+      "service": "kafka",
+      "image": "confluentinc/cp-kafka:7.6.0",
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [
+        "zookeeper"
+      ],
+      "environment_keys": [
+        "KAFKA_ADVERTISED_LISTENERS",
+        "KAFKA_BROKER_ID",
+        "KAFKA_LISTENER_SECURITY_PROTOCOL_MAP",
+        "KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR",
+        "KAFKA_ZOOKEEPER_CONNECT"
+      ],
+      "volumes": [
+        "kafka_data:/var/lib/kafka/data"
+      ],
+      "ports": [],
+      "restart": null
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.full.yml",
+      "service": "postgres",
+      "image": "postgres:16",
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [],
+      "environment_keys": [
+        "POSTGRES_DB",
+        "POSTGRES_PASSWORD",
+        "POSTGRES_USER"
+      ],
+      "volumes": [
+        "pgdata:/var/lib/postgresql/data"
+      ],
+      "ports": [],
+      "restart": null
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.full.yml",
+      "service": "redis",
+      "image": "redis:7-alpine",
+      "build": null,
+      "entrypoint": [],
+      "command": [
+        "redis-server",
+        "--appendonly",
+        "yes"
+      ],
+      "depends_on": [],
+      "environment_keys": [],
+      "volumes": [
+        "redisdata:/data"
+      ],
+      "ports": [
+        "127.0.0.1:6379:6379"
+      ],
+      "restart": null
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.full.yml",
+      "service": "zookeeper",
+      "image": "confluentinc/cp-zookeeper:7.6.0",
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [],
+      "environment_keys": [
+        "ZOOKEEPER_CLIENT_PORT"
+      ],
+      "volumes": [
+        "zookeeper_data:/var/lib/zookeeper/data",
+        "zookeeper_log:/var/lib/zookeeper/log"
+      ],
+      "ports": [],
+      "restart": null
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.production.yml",
+      "service": "communications_worker",
+      "image": null,
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [],
+      "environment_keys": [
+        "PESAGUARD_EVENT_STATE_REDIS_URL"
+      ],
+      "volumes": [],
+      "ports": [],
+      "restart": null
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.production.yml",
+      "service": "dashboard_api",
+      "image": null,
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [],
+      "environment_keys": [
+        "PESAGUARD_EVENT_STATE_REDIS_URL",
+        "PESAGUARD_IMPORT_OBJECT_STORAGE"
+      ],
+      "volumes": [
+        "api_import_data:/var/lib/pesaguard/imports"
+      ],
+      "ports": [],
+      "restart": null
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.production.yml",
+      "service": "migrate",
+      "image": null,
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [
+        "postgres",
+        "provision_service_roles"
+      ],
+      "environment_keys": [
+        "DATABASE_URL",
+        "PYTHON_DOTENV_DISABLED"
+      ],
+      "volumes": [],
+      "ports": [],
+      "restart": null
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.production.yml",
+      "service": "postgres",
+      "image": null,
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [],
+      "environment_keys": [],
+      "volumes": [],
+      "ports": [],
+      "restart": null
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.production.yml",
+      "service": "postgres_exporter",
+      "image": null,
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [],
+      "environment_keys": [
+        "DATA_SOURCE_PASS",
+        "DATA_SOURCE_URI",
+        "DATA_SOURCE_USER"
+      ],
+      "volumes": [],
+      "ports": [],
+      "restart": null
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.production.yml",
+      "service": "provision_service_roles",
+      "image": "postgres:16",
+      "build": null,
+      "entrypoint": [],
+      "command": [
+        "psql",
+        "-v",
+        "ON_ERROR_STOP=1",
+        "-f",
+        "/provision_service_roles.sql"
+      ],
+      "depends_on": [
+        "postgres"
+      ],
+      "environment_keys": [
+        "PESAGUARD_API_DB",
+        "PESAGUARD_API_DB_PASSWORD",
+        "PESAGUARD_API_DB_USER",
+        "PESAGUARD_METRICS_DB_PASSWORD",
+        "PESAGUARD_METRICS_DB_USER",
+        "PESAGUARD_STATUS_DB",
+        "PESAGUARD_STATUS_DB_PASSWORD",
+        "PESAGUARD_STATUS_DB_USER",
+        "PGDATABASE",
+        "PGHOST",
+        "PGPASSWORD",
+        "PGPORT",
+        "PGUSER"
+      ],
+      "volumes": [
+        "./postgres/provision_service_roles.sql:/provision_service_roles.sql:ro"
+      ],
+      "ports": [],
+      "restart": "no"
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.production.yml",
+      "service": "reconciliation_job",
+      "image": null,
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [],
+      "environment_keys": [
+        "PESAGUARD_EVENT_STATE_REDIS_URL"
+      ],
+      "volumes": [],
+      "ports": [],
+      "restart": null
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.production.yml",
+      "service": "redis",
+      "image": null,
+      "build": null,
+      "entrypoint": [],
+      "command": [
+        "sh",
+        "-c",
+        "exec redis-server --appendonly yes --requirepass \"$${REDIS_PASSWORD}\""
+      ],
+      "depends_on": [],
+      "environment_keys": [
+        "REDIS_PASSWORD"
+      ],
+      "volumes": [],
+      "ports": [],
+      "restart": null
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.production.yml",
+      "service": "redis_exporter",
+      "image": null,
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [],
+      "environment_keys": [
+        "REDIS_PASSWORD"
+      ],
+      "volumes": [],
+      "ports": [],
+      "restart": null
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.production.yml",
+      "service": "rq_worker",
+      "image": null,
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [],
+      "environment_keys": [
+        "PESAGUARD_EVENT_STATE_REDIS_URL",
+        "PESAGUARD_IMPORT_OBJECT_STORAGE"
+      ],
+      "volumes": [
+        "api_import_data:/var/lib/pesaguard/imports"
+      ],
+      "ports": [],
+      "restart": null
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.production.yml",
+      "service": "webhook_receiver",
+      "image": null,
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [],
+      "environment_keys": [
+        "PESAGUARD_EVENT_STATE_REDIS_URL"
+      ],
+      "volumes": [],
+      "ports": [],
+      "restart": null
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.production.yml",
+      "service": "workflow_scheduler",
+      "image": null,
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [],
+      "environment_keys": [
+        "PESAGUARD_EVENT_STATE_REDIS_URL"
+      ],
+      "volumes": [],
+      "ports": [],
+      "restart": null
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.staging.yml",
+      "service": "kafka-staging",
+      "image": "bitnami/kafka:3.7",
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [],
+      "environment_keys": [
+        "ALLOW_PLAINTEXT_LISTENER",
+        "BACKUP_REGION",
+        "DEPLOYMENT_REGION",
+        "KAFKA_CFG_ADVERTISED_LISTENERS",
+        "KAFKA_CFG_CONTROLLER_LISTENER_NAMES",
+        "KAFKA_CFG_CONTROLLER_QUORUM_VOTERS",
+        "KAFKA_CFG_LISTENERS",
+        "KAFKA_CFG_NODE_ID",
+        "KAFKA_CFG_PROCESS_ROLES",
+        "LOG_REGION"
+      ],
+      "volumes": [
+        "staging_kafka_data:/bitnami/kafka"
+      ],
+      "ports": [
+        "127.0.0.1:9092:9092"
+      ],
+      "restart": null
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.staging.yml",
+      "service": "postgres-staging",
+      "image": "postgres:16",
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [],
+      "environment_keys": [
+        "BACKUP_REGION",
+        "DEPLOYMENT_REGION",
+        "LOG_REGION",
+        "POSTGRES_DB",
+        "POSTGRES_PASSWORD",
+        "POSTGRES_USER"
+      ],
+      "volumes": [
+        "staging_pgdata:/var/lib/postgresql/data"
+      ],
+      "ports": [
+        "127.0.0.1:5433:5432"
+      ],
+      "restart": null
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.staging.yml",
+      "service": "redis-staging",
+      "image": "redis:7",
+      "build": null,
+      "entrypoint": [],
+      "command": [
+        "redis-server",
+        "--appendonly",
+        "yes"
+      ],
+      "depends_on": [],
+      "environment_keys": [
+        "BACKUP_REGION",
+        "DEPLOYMENT_REGION",
+        "LOG_REGION"
+      ],
+      "volumes": [
+        "staging_redis_data:/data"
+      ],
+      "ports": [
+        "127.0.0.1:6380:6379"
+      ],
+      "restart": null
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.tunnel.yml",
+      "service": "cloudflared",
+      "image": "cloudflare/cloudflared:latest",
+      "build": null,
+      "entrypoint": [],
+      "command": [
+        "tunnel --no-autoupdate run"
+      ],
+      "depends_on": [
+        "nginx"
+      ],
+      "environment_keys": [
+        "TUNNEL_TOKEN"
+      ],
+      "volumes": [],
+      "ports": [],
+      "restart": null
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.tunnel.yml",
+      "service": "dashboard_api",
+      "image": null,
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [],
+      "environment_keys": [
+        "PESAGUARD_TRUSTED_FORWARDED_PROXY_CIDRS",
+        "PESAGUARD_TRUSTED_PROXY_CIDRS",
+        "PESAGUARD_TRUSTED_PROXY_COUNT"
+      ],
+      "volumes": [],
+      "ports": [],
+      "restart": null
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.tunnel.yml",
+      "service": "nginx",
+      "image": "nginx:1.27-alpine",
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [
+        "dashboard_api",
+        "webhook_receiver"
+      ],
+      "environment_keys": [
+        "API_SERVER_NAME",
+        "NGINX_ENVSUBST_FILTER",
+        "NGINX_REAL_IP_HEADER",
+        "NGINX_TRUSTED_UPSTREAM_IP"
+      ],
+      "volumes": [
+        "./nginx.conf:/etc/nginx/templates/default.conf.template:ro"
+      ],
+      "ports": [],
+      "restart": null
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.tunnel.yml",
+      "service": "webhook_receiver",
+      "image": null,
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [],
+      "environment_keys": [
+        "PESAGUARD_TRUSTED_FORWARDED_PROXY_CIDRS",
+        "PESAGUARD_TRUSTED_PROXY_CIDRS",
+        "PESAGUARD_TRUSTED_PROXY_COUNT"
+      ],
+      "volumes": [],
+      "ports": [],
+      "restart": null
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.yml",
+      "service": "alertmanager",
+      "image": "prom/alertmanager:latest",
+      "build": null,
+      "entrypoint": [],
+      "command": [
+        "--config.file=/etc/alertmanager/alertmanager.yml"
+      ],
+      "depends_on": [
+        "webhook_receiver"
+      ],
+      "environment_keys": [],
+      "volumes": [
+        "../../monitoring/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro"
+      ],
+      "ports": [
+        "127.0.0.1:9093:9093"
+      ],
+      "restart": null
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.yml",
+      "service": "communications_worker",
+      "image": null,
+      "build": {
+        "context": "../..",
+        "dockerfile": "infra/docker/Dockerfile.worker"
+      },
+      "entrypoint": [],
+      "command": [
+        "python",
+        "../scripts/run_status_monitored_worker.py",
+        "--service-id",
+        "notifications-email",
+        "--",
+        "python",
+        "-m",
+        "pesaguard_backend_pipeline.communications.worker"
+      ],
+      "depends_on": [
+        "migrate",
+        "postgres",
+        "redis",
+        "redpanda"
+      ],
+      "environment_keys": [
+        "BACKUP_REGION",
+        "DATABASE_URL",
+        "DEPLOYMENT_REGION",
+        "KAFKA_BOOTSTRAP_SERVERS",
+        "KAFKA_LAG_GROUPS",
+        "KAFKA_LAG_TOPICS",
+        "LOG_REGION",
+        "OTEL_DEPLOYMENT_ENVIRONMENT",
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_PROTOCOL",
+        "OTEL_EXPORTER_OTLP_TIMEOUT",
+        "OTEL_PYTHON_FASTAPI_EXCLUDED_URLS",
+        "OTEL_SERVICE_NAME",
+        "OTEL_SERVICE_VERSION",
+        "OTEL_TRACES_SAMPLER",
+        "OTEL_TRACES_SAMPLER_ARG",
+        "PESAGUARD_API_URL",
+        "PESAGUARD_EVENT_STATE_REDIS_URL",
+        "PESAGUARD_NOTIFICATION_TOPIC",
+        "PESAGUARD_SHARED_METRICS",
+        "PROMETHEUS_MULTIPROC_DIR",
+        "PYTHONPATH",
+        "REDIS_URL",
+        "SENTRY_DSN",
+        "SENTRY_ENVIRONMENT",
+        "SENTRY_PROFILES_SAMPLE_RATE",
+        "SENTRY_RELEASE",
+        "SENTRY_SEND_DEFAULT_PII",
+        "SENTRY_TRACES_SAMPLE_RATE"
+      ],
+      "volumes": [],
+      "ports": [],
+      "restart": null
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.yml",
+      "service": "dashboard_api",
+      "image": null,
+      "build": {
+        "context": "../..",
+        "dockerfile": "infra/docker/Dockerfile"
+      },
+      "entrypoint": [],
+      "command": [
+        "uvicorn",
+        "pesaguard_backend_pipeline.fastapi_app:app",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "5001",
+        "--workers",
+        "${WEB_CONCURRENCY:-2}",
+        "--no-proxy-headers"
+      ],
+      "depends_on": [
+        "migrate",
+        "postgres",
+        "redis",
+        "redpanda"
+      ],
+      "environment_keys": [
+        "BACKUP_REGION",
+        "DATABASE_URL",
+        "DEPLOYMENT_REGION",
+        "KAFKA_BOOTSTRAP_SERVERS",
+        "KAFKA_LAG_GROUPS",
+        "KAFKA_LAG_TOPICS",
+        "LOG_REGION",
+        "OTEL_DEPLOYMENT_ENVIRONMENT",
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_PROTOCOL",
+        "OTEL_EXPORTER_OTLP_TIMEOUT",
+        "OTEL_PYTHON_FASTAPI_EXCLUDED_URLS",
+        "OTEL_SERVICE_NAME",
+        "OTEL_SERVICE_VERSION",
+        "OTEL_TRACES_SAMPLER",
+        "OTEL_TRACES_SAMPLER_ARG",
+        "PESAGUARD_API_URL",
+        "PESAGUARD_EVENT_STATE_REDIS_URL",
+        "PESAGUARD_SHARED_METRICS",
+        "PROMETHEUS_MULTIPROC_DIR",
+        "PYTHONPATH",
+        "REDIS_URL",
+        "SENTRY_DSN",
+        "SENTRY_ENVIRONMENT",
+        "SENTRY_PROFILES_SAMPLE_RATE",
+        "SENTRY_RELEASE",
+        "SENTRY_SEND_DEFAULT_PII",
+        "SENTRY_TRACES_SAMPLE_RATE"
+      ],
+      "volumes": [],
+      "ports": [
+        "127.0.0.1:5001:5001"
+      ],
+      "restart": null
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.yml",
+      "service": "grafana",
+      "image": "grafana/grafana-oss:latest",
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [
+        "prometheus"
+      ],
+      "environment_keys": [],
+      "volumes": [
+        "../../monitoring/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro",
+        "../../monitoring/grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro",
+        "../../monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro"
+      ],
+      "ports": [
+        "127.0.0.1:3000:3000"
+      ],
+      "restart": null
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.yml",
+      "service": "jaeger",
+      "image": "jaegertracing/all-in-one:1.62.0",
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [],
+      "environment_keys": [
+        "COLLECTOR_OTLP_ENABLED"
+      ],
+      "volumes": [],
+      "ports": [
+        "127.0.0.1:16686:16686"
+      ],
+      "restart": "unless-stopped"
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.yml",
+      "service": "migrate",
+      "image": null,
+      "build": {
+        "context": "../..",
+        "dockerfile": "infra/docker/Dockerfile"
+      },
+      "entrypoint": [],
+      "command": [
+        "python",
+        "-m",
+        "alembic",
+        "upgrade",
+        "head"
+      ],
+      "depends_on": [
+        "postgres"
+      ],
+      "environment_keys": [
+        "BACKUP_REGION",
+        "DATABASE_URL",
+        "DEPLOYMENT_REGION",
+        "LOG_REGION",
+        "PYTHON_DOTENV_DISABLED"
+      ],
+      "volumes": [],
+      "ports": [],
+      "restart": "no"
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.yml",
+      "service": "otel_collector",
+      "image": "otel/opentelemetry-collector:0.120.0",
+      "build": null,
+      "entrypoint": [],
+      "command": [
+        "--config=/etc/otel-collector.yaml"
+      ],
+      "depends_on": [
+        "jaeger"
+      ],
+      "environment_keys": [],
+      "volumes": [
+        "../../monitoring/otel-collector.yaml:/etc/otel-collector.yaml:ro"
+      ],
+      "ports": [
+        "127.0.0.1:4317:4317",
+        "127.0.0.1:4318:4318",
+        "127.0.0.1:8888:8888",
+        "127.0.0.1:8889:8889"
+      ],
+      "restart": "unless-stopped"
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.yml",
+      "service": "postgres",
+      "image": "postgres:16",
+      "build": null,
+      "entrypoint": [],
+      "command": [
+        "postgres",
+        "-c",
+        "archive_mode=on",
+        "-c",
+        "archive_timeout=60s",
+        "-c",
+        "archive_command=${POSTGRES_ARCHIVE_COMMAND:-test ! -f /var/lib/postgresql/wal_archive/%f && cp %p /var/lib/postgresql/wal_archive/%f}"
+      ],
+      "depends_on": [],
+      "environment_keys": [
+        "BACKUP_REGION",
+        "DEPLOYMENT_REGION",
+        "LOG_REGION",
+        "POSTGRES_DB",
+        "POSTGRES_PASSWORD",
+        "POSTGRES_USER"
+      ],
+      "volumes": [
+        "pgdata:/var/lib/postgresql/data",
+        "wal_archive:/var/lib/postgresql/wal_archive"
+      ],
+      "ports": [
+        "127.0.0.1:5433:5432"
+      ],
+      "restart": null
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.yml",
+      "service": "postgres_exporter",
+      "image": "prometheuscommunity/postgres-exporter:v0.17.1",
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [
+        "postgres"
+      ],
+      "environment_keys": [
+        "DATA_SOURCE_PASS",
+        "DATA_SOURCE_URI",
+        "DATA_SOURCE_USER"
+      ],
+      "volumes": [],
+      "ports": [
+        "127.0.0.1:9187:9187"
+      ],
+      "restart": "unless-stopped"
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.yml",
+      "service": "prometheus",
+      "image": "prom/prometheus:latest",
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [
+        "alertmanager"
+      ],
+      "environment_keys": [],
+      "volumes": [
+        "../../monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro",
+        "../../monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro"
+      ],
+      "ports": [
+        "127.0.0.1:9090:9090"
+      ],
+      "restart": null
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.yml",
+      "service": "reconciliation_job",
+      "image": null,
+      "build": {
+        "context": "../..",
+        "dockerfile": "infra/docker/Dockerfile"
+      },
+      "entrypoint": [],
+      "command": [
+        "python",
+        "pesaguard_backend_pipeline/reconciliation_job.py"
+      ],
+      "depends_on": [
+        "migrate",
+        "postgres",
+        "redis",
+        "redpanda"
+      ],
+      "environment_keys": [
+        "BACKUP_REGION",
+        "DATABASE_URL",
+        "DEPLOYMENT_REGION",
+        "KAFKA_BOOTSTRAP_SERVERS",
+        "KAFKA_LAG_GROUPS",
+        "KAFKA_LAG_TOPICS",
+        "LOG_REGION",
+        "OTEL_DEPLOYMENT_ENVIRONMENT",
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_PROTOCOL",
+        "OTEL_EXPORTER_OTLP_TIMEOUT",
+        "OTEL_PYTHON_FASTAPI_EXCLUDED_URLS",
+        "OTEL_SERVICE_NAME",
+        "OTEL_SERVICE_VERSION",
+        "OTEL_TRACES_SAMPLER",
+        "OTEL_TRACES_SAMPLER_ARG",
+        "PESAGUARD_EVENT_STATE_REDIS_URL",
+        "PESAGUARD_SHARED_METRICS",
+        "PROMETHEUS_MULTIPROC_DIR",
+        "PYTHONPATH",
+        "REDIS_URL",
+        "SENTRY_DSN",
+        "SENTRY_ENVIRONMENT",
+        "SENTRY_PROFILES_SAMPLE_RATE",
+        "SENTRY_RELEASE",
+        "SENTRY_SEND_DEFAULT_PII",
+        "SENTRY_TRACES_SAMPLE_RATE"
+      ],
+      "volumes": [],
+      "ports": [],
+      "restart": null
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.yml",
+      "service": "redis",
+      "image": "redis:7",
+      "build": null,
+      "entrypoint": [],
+      "command": [
+        "redis-server",
+        "--appendonly",
+        "yes"
+      ],
+      "depends_on": [],
+      "environment_keys": [],
+      "volumes": [
+        "redisdata:/data"
+      ],
+      "ports": [
+        "127.0.0.1:6379:6379"
+      ],
+      "restart": null
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.yml",
+      "service": "redis_exporter",
+      "image": "oliver006/redis_exporter:v1.67.0",
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [
+        "redis"
+      ],
+      "environment_keys": [
+        "REDIS_ADDR"
+      ],
+      "volumes": [],
+      "ports": [
+        "127.0.0.1:9121:9121"
+      ],
+      "restart": "unless-stopped"
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.yml",
+      "service": "redpanda",
+      "image": "docker.redpanda.com/redpandadata/redpanda:v25.2.2",
+      "build": null,
+      "entrypoint": [],
+      "command": [
+        "redpanda",
+        "start",
+        "--overprovisioned",
+        "--smp=1",
+        "--memory=1G",
+        "--reserve-memory=0M",
+        "--node-id=0",
+        "--check=false",
+        "--kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092",
+        "--advertise-kafka-addr=internal://redpanda:9092,external://localhost:19092",
+        "--pandaproxy-addr=PLAINTEXT://0.0.0.0:8082",
+        "--advertise-pandaproxy-addr=PLAINTEXT://redpanda:8082"
+      ],
+      "depends_on": [],
+      "environment_keys": [
+        "BACKUP_REGION",
+        "DEPLOYMENT_REGION",
+        "LOG_REGION"
+      ],
+      "volumes": [
+        "redpanda_data:/var/lib/redpanda/data"
+      ],
+      "ports": [
+        "127.0.0.1:19092:19092",
+        "127.0.0.1:8082:8082",
+        "127.0.0.1:9644:9644"
+      ],
+      "restart": null
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.yml",
+      "service": "rq_worker",
+      "image": null,
+      "build": {
+        "context": "../..",
+        "dockerfile": "infra/docker/Dockerfile"
+      },
+      "entrypoint": [],
+      "command": [
+        "python",
+        "scripts/run_status_monitored_worker.py",
+        "--service-id",
+        "transaction-processing",
+        "--service-id",
+        "background-processing",
+        "--service-id",
+        "webhooks",
+        "--",
+        "/bin/sh",
+        "pesaguard_backend_pipeline/worker_entrypoint.sh"
+      ],
+      "depends_on": [
+        "migrate",
+        "postgres",
+        "redis",
+        "redpanda"
+      ],
+      "environment_keys": [
+        "BACKUP_REGION",
+        "DATABASE_URL",
+        "DEPLOYMENT_REGION",
+        "KAFKA_BOOTSTRAP_SERVERS",
+        "KAFKA_LAG_GROUPS",
+        "KAFKA_LAG_TOPICS",
+        "LOG_REGION",
+        "OTEL_DEPLOYMENT_ENVIRONMENT",
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_PROTOCOL",
+        "OTEL_EXPORTER_OTLP_TIMEOUT",
+        "OTEL_PYTHON_FASTAPI_EXCLUDED_URLS",
+        "OTEL_SERVICE_NAME",
+        "OTEL_SERVICE_VERSION",
+        "OTEL_TRACES_SAMPLER",
+        "OTEL_TRACES_SAMPLER_ARG",
+        "PESAGUARD_API_URL",
+        "PESAGUARD_EVENT_STATE_REDIS_URL",
+        "PESAGUARD_SHARED_METRICS",
+        "PROMETHEUS_MULTIPROC_DIR",
+        "PYTHONPATH",
+        "REDIS_URL",
+        "RQ_QUEUE_NAME",
+        "SENTRY_DSN",
+        "SENTRY_ENVIRONMENT",
+        "SENTRY_PROFILES_SAMPLE_RATE",
+        "SENTRY_RELEASE",
+        "SENTRY_SEND_DEFAULT_PII",
+        "SENTRY_TRACES_SAMPLE_RATE"
+      ],
+      "volumes": [],
+      "ports": [],
+      "restart": null
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.yml",
+      "service": "webhook_receiver",
+      "image": null,
+      "build": {
+        "context": "../..",
+        "dockerfile": "infra/docker/Dockerfile"
+      },
+      "entrypoint": [],
+      "command": [
+        "python",
+        "pesaguard_backend_pipeline/app.py"
+      ],
+      "depends_on": [
+        "migrate",
+        "postgres",
+        "redis",
+        "redpanda"
+      ],
+      "environment_keys": [
+        "BACKUP_REGION",
+        "DATABASE_URL",
+        "DEPLOYMENT_REGION",
+        "JWT_SECRET_KEY",
+        "KAFKA_BOOTSTRAP_SERVERS",
+        "KAFKA_LAG_GROUPS",
+        "KAFKA_LAG_TOPICS",
+        "LOG_REGION",
+        "OTEL_DEPLOYMENT_ENVIRONMENT",
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_PROTOCOL",
+        "OTEL_EXPORTER_OTLP_TIMEOUT",
+        "OTEL_PYTHON_FASTAPI_EXCLUDED_URLS",
+        "OTEL_SERVICE_NAME",
+        "OTEL_SERVICE_VERSION",
+        "OTEL_TRACES_SAMPLER",
+        "OTEL_TRACES_SAMPLER_ARG",
+        "PESAGUARD_ALERTMANAGER_WEBHOOK_SECRET",
+        "PESAGUARD_API_URL",
+        "PESAGUARD_BIND_HOST",
+        "PESAGUARD_EVENT_STATE_REDIS_URL",
+        "PESAGUARD_SHARED_METRICS",
+        "PORT",
+        "PROMETHEUS_MULTIPROC_DIR",
+        "PYTHONPATH",
+        "REDIS_URL",
+        "SENTRY_DSN",
+        "SENTRY_ENVIRONMENT",
+        "SENTRY_PROFILES_SAMPLE_RATE",
+        "SENTRY_RELEASE",
+        "SENTRY_SEND_DEFAULT_PII",
+        "SENTRY_TRACES_SAMPLE_RATE"
+      ],
+      "volumes": [],
+      "ports": [
+        "127.0.0.1:5000:5000"
+      ],
+      "restart": null
+    },
+    {
+      "compose_file": "infra/docker/docker-compose.yml",
+      "service": "workflow_scheduler",
+      "image": null,
+      "build": {
+        "context": "../..",
+        "dockerfile": "infra/docker/Dockerfile"
+      },
+      "entrypoint": [],
+      "command": [
+        "python",
+        "scripts/run_status_monitored_worker.py",
+        "--service-id",
+        "workflow-scheduler",
+        "--",
+        "python",
+        "pesaguard_backend_pipeline/workflow_scheduler.py"
+      ],
+      "depends_on": [
+        "migrate",
+        "postgres"
+      ],
+      "environment_keys": [
+        "BACKUP_REGION",
+        "DATABASE_URL",
+        "DEPLOYMENT_REGION",
+        "KAFKA_LAG_GROUPS",
+        "KAFKA_LAG_TOPICS",
+        "LOG_REGION",
+        "OTEL_DEPLOYMENT_ENVIRONMENT",
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_PROTOCOL",
+        "OTEL_EXPORTER_OTLP_TIMEOUT",
+        "OTEL_PYTHON_FASTAPI_EXCLUDED_URLS",
+        "OTEL_SERVICE_NAME",
+        "OTEL_SERVICE_VERSION",
+        "OTEL_TRACES_SAMPLER",
+        "OTEL_TRACES_SAMPLER_ARG",
+        "PESAGUARD_API_URL",
+        "PESAGUARD_EVENT_STATE_REDIS_URL",
+        "PESAGUARD_SHARED_METRICS",
+        "PESAGUARD_STATUS_MONITOR_INTERVAL_SECONDS",
+        "PESAGUARD_WORKFLOW_SCHEDULER_BATCH",
+        "PESAGUARD_WORKFLOW_SCHEDULER_INTERVAL_SECONDS",
+        "PROMETHEUS_MULTIPROC_DIR",
+        "PYTHONPATH",
+        "SENTRY_DSN",
+        "SENTRY_ENVIRONMENT",
+        "SENTRY_RELEASE"
+      ],
+      "volumes": [],
+      "ports": [],
+      "restart": "unless-stopped"
+    },
+    {
+      "compose_file": "pesaguard_backend_pipeline/infra/docker/docker-compose.aws.yml",
+      "service": "dashboard_api",
+      "image": null,
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [],
+      "environment_keys": [],
+      "volumes": [],
+      "ports": [],
+      "restart": null
+    },
+    {
+      "compose_file": "pesaguard_backend_pipeline/infra/docker/docker-compose.aws.yml",
+      "service": "nginx",
+      "image": "nginx:1.27-alpine",
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [
+        "dashboard_api",
+        "webhook_receiver"
+      ],
+      "environment_keys": [
+        "API_SERVER_NAME",
+        "NGINX_ENVSUBST_FILTER"
+      ],
+      "volumes": [
+        "./nginx.conf:/etc/nginx/templates/default.conf.template:ro"
+      ],
+      "ports": [
+        "127.0.0.1:8080:8080"
+      ],
+      "restart": null
+    },
+    {
+      "compose_file": "pesaguard_backend_pipeline/infra/docker/docker-compose.aws.yml",
+      "service": "webhook_receiver",
+      "image": null,
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [],
+      "environment_keys": [],
+      "volumes": [],
+      "ports": [],
+      "restart": null
+    },
+    {
+      "compose_file": "pesaguard_backend_pipeline/infra/docker/docker-compose.full.yml",
+      "service": "backend",
+      "image": null,
+      "build": {
+        "context": "../..",
+        "dockerfile": "infra/docker/Dockerfile"
+      },
+      "entrypoint": [],
+      "command": [
+        "python pesaguard_backend_pipeline/app.py"
+      ],
+      "depends_on": [
+        "kafka",
+        "postgres"
+      ],
+      "environment_keys": [
+        "DATABASE_URL",
+        "JWT_SECRET_KEY",
+        "KAFKA_BOOTSTRAP_SERVERS",
+        "PESAGUARD_API_URL"
+      ],
+      "volumes": [],
+      "ports": [
+        "5000:5000"
+      ],
+      "restart": null
+    },
+    {
+      "compose_file": "pesaguard_backend_pipeline/infra/docker/docker-compose.full.yml",
+      "service": "dashboard",
+      "image": null,
+      "build": {
+        "context": "../..",
+        "dockerfile": "infra/docker/Dockerfile"
+      },
+      "entrypoint": [],
+      "command": [
+        "uvicorn pesaguard_backend_pipeline.fastapi_app:app --host 0.0.0.0 --port 5001 --no-proxy-headers"
+      ],
+      "depends_on": [
+        "postgres"
+      ],
+      "environment_keys": [
+        "DATABASE_URL",
+        "JWT_SECRET_KEY",
+        "PESAGUARD_API_URL"
+      ],
+      "volumes": [],
+      "ports": [],
+      "restart": null
+    },
+    {
+      "compose_file": "pesaguard_backend_pipeline/infra/docker/docker-compose.full.yml",
+      "service": "kafka",
+      "image": "confluentinc/cp-kafka:7.6.0",
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [
+        "zookeeper"
+      ],
+      "environment_keys": [
+        "KAFKA_ADVERTISED_LISTENERS",
+        "KAFKA_BROKER_ID",
+        "KAFKA_LISTENER_SECURITY_PROTOCOL_MAP",
+        "KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR",
+        "KAFKA_ZOOKEEPER_CONNECT"
+      ],
+      "volumes": [],
+      "ports": [],
+      "restart": null
+    },
+    {
+      "compose_file": "pesaguard_backend_pipeline/infra/docker/docker-compose.full.yml",
+      "service": "postgres",
+      "image": "postgres:16",
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [],
+      "environment_keys": [
+        "POSTGRES_DB",
+        "POSTGRES_PASSWORD",
+        "POSTGRES_USER"
+      ],
+      "volumes": [
+        "pgdata:/var/lib/postgresql/data"
+      ],
+      "ports": [],
+      "restart": null
+    },
+    {
+      "compose_file": "pesaguard_backend_pipeline/infra/docker/docker-compose.full.yml",
+      "service": "zookeeper",
+      "image": "confluentinc/cp-zookeeper:7.6.0",
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [],
+      "environment_keys": [
+        "ZOOKEEPER_CLIENT_PORT"
+      ],
+      "volumes": [],
+      "ports": [],
+      "restart": null
+    },
+    {
+      "compose_file": "pesaguard_backend_pipeline/infra/docker/docker-compose.override.yml",
+      "service": "communications_worker",
+      "image": null,
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [],
+      "environment_keys": [
+        "PESAGUARD_DEV_AUTH_BYPASS"
+      ],
+      "volumes": [],
+      "ports": [],
+      "restart": null
+    },
+    {
+      "compose_file": "pesaguard_backend_pipeline/infra/docker/docker-compose.override.yml",
+      "service": "dashboard_api",
+      "image": null,
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [],
+      "environment_keys": [
+        "APP_ENV",
+        "PESAGUARD_ALLOWED_ORIGIN",
+        "PESAGUARD_API_AUTH_REQUIRED",
+        "PESAGUARD_API_URL",
+        "PESAGUARD_APP_URL",
+        "PESAGUARD_COOKIE_DOMAIN",
+        "PESAGUARD_DEV_AUTH_BYPASS",
+        "PESAGUARD_ENVIRONMENT",
+        "PESAGUARD_PUBLIC_API_BASE_URL",
+        "PESAGUARD_WEBAUTHN_ORIGIN",
+        "PESAGUARD_WEBAUTHN_RP_ID"
+      ],
+      "volumes": [],
+      "ports": [
+        "127.0.0.1:5001:5001"
+      ],
+      "restart": null
+    },
+    {
+      "compose_file": "pesaguard_backend_pipeline/infra/docker/docker-compose.override.yml",
+      "service": "reconciliation_job",
+      "image": null,
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [],
+      "environment_keys": [
+        "PESAGUARD_DEV_AUTH_BYPASS"
+      ],
+      "volumes": [],
+      "ports": [],
+      "restart": null
+    },
+    {
+      "compose_file": "pesaguard_backend_pipeline/infra/docker/docker-compose.override.yml",
+      "service": "rq_worker",
+      "image": null,
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [],
+      "environment_keys": [
+        "PESAGUARD_DEV_AUTH_BYPASS"
+      ],
+      "volumes": [],
+      "ports": [],
+      "restart": null
+    },
+    {
+      "compose_file": "pesaguard_backend_pipeline/infra/docker/docker-compose.override.yml",
+      "service": "webhook_receiver",
+      "image": null,
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [],
+      "environment_keys": [
+        "PESAGUARD_API_URL",
+        "PESAGUARD_DEV_AUTH_BYPASS"
+      ],
+      "volumes": [],
+      "ports": [],
+      "restart": null
+    },
+    {
+      "compose_file": "pesaguard_backend_pipeline/infra/docker/docker-compose.override.yml",
+      "service": "workflow_scheduler",
+      "image": null,
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [],
+      "environment_keys": [
+        "PESAGUARD_DEV_AUTH_BYPASS"
+      ],
+      "volumes": [],
+      "ports": [],
+      "restart": null
+    },
+    {
+      "compose_file": "pesaguard_backend_pipeline/infra/docker/docker-compose.staging.yml",
+      "service": "kafka-staging",
+      "image": "bitnami/kafka:3.7",
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [],
+      "environment_keys": [
+        "ALLOW_PLAINTEXT_LISTENER",
+        "BACKUP_REGION",
+        "DEPLOYMENT_REGION",
+        "KAFKA_CFG_ADVERTISED_LISTENERS",
+        "KAFKA_CFG_CONTROLLER_LISTENER_NAMES",
+        "KAFKA_CFG_CONTROLLER_QUORUM_VOTERS",
+        "KAFKA_CFG_LISTENERS",
+        "KAFKA_CFG_NODE_ID",
+        "KAFKA_CFG_PROCESS_ROLES",
+        "LOG_REGION"
+      ],
+      "volumes": [],
+      "ports": [
+        "9092:9092"
+      ],
+      "restart": null
+    },
+    {
+      "compose_file": "pesaguard_backend_pipeline/infra/docker/docker-compose.staging.yml",
+      "service": "postgres-staging",
+      "image": "postgres:16",
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [],
+      "environment_keys": [
+        "BACKUP_REGION",
+        "DEPLOYMENT_REGION",
+        "LOG_REGION",
+        "POSTGRES_DB",
+        "POSTGRES_PASSWORD",
+        "POSTGRES_USER"
+      ],
+      "volumes": [],
+      "ports": [
+        "5433:5432"
+      ],
+      "restart": null
+    },
+    {
+      "compose_file": "pesaguard_backend_pipeline/infra/docker/docker-compose.staging.yml",
+      "service": "redis-staging",
+      "image": "redis:7",
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [],
+      "environment_keys": [
+        "BACKUP_REGION",
+        "DEPLOYMENT_REGION",
+        "LOG_REGION"
+      ],
+      "volumes": [],
+      "ports": [
+        "6380:6379"
+      ],
+      "restart": null
+    },
+    {
+      "compose_file": "pesaguard_backend_pipeline/infra/docker/docker-compose.tunnel.yml",
+      "service": "cloudflared",
+      "image": "cloudflare/cloudflared:latest",
+      "build": null,
+      "entrypoint": [],
+      "command": [
+        "tunnel --no-autoupdate run"
+      ],
+      "depends_on": [
+        "nginx"
+      ],
+      "environment_keys": [
+        "TUNNEL_TOKEN"
+      ],
+      "volumes": [],
+      "ports": [],
+      "restart": null
+    },
+    {
+      "compose_file": "pesaguard_backend_pipeline/infra/docker/docker-compose.tunnel.yml",
+      "service": "nginx",
+      "image": "nginx:1.27-alpine",
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [
+        "dashboard_api",
+        "webhook_receiver"
+      ],
+      "environment_keys": [
+        "API_SERVER_NAME",
+        "NGINX_ENVSUBST_FILTER"
+      ],
+      "volumes": [
+        "./nginx.conf:/etc/nginx/templates/default.conf.template:ro"
+      ],
+      "ports": [],
+      "restart": null
+    },
+    {
+      "compose_file": "pesaguard_backend_pipeline/infra/docker/docker-compose.yml",
+      "service": "alertmanager",
+      "image": "prom/alertmanager:latest",
+      "build": null,
+      "entrypoint": [],
+      "command": [
+        "--config.file=/etc/alertmanager/alertmanager.yml"
+      ],
+      "depends_on": [
+        "webhook_receiver"
+      ],
+      "environment_keys": [],
+      "volumes": [
+        "../../monitoring/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro"
+      ],
+      "ports": [
+        "9093:9093"
+      ],
+      "restart": null
+    },
+    {
+      "compose_file": "pesaguard_backend_pipeline/infra/docker/docker-compose.yml",
+      "service": "communications_worker",
+      "image": null,
+      "build": {
+        "context": "../..",
+        "dockerfile": "infra/docker/Dockerfile.worker"
+      },
+      "entrypoint": [],
+      "command": [
+        "python",
+        "-m",
+        "pesaguard_backend_pipeline.communications.worker"
+      ],
+      "depends_on": [
+        "postgres",
+        "redpanda"
+      ],
+      "environment_keys": [
+        "BACKUP_REGION",
+        "DATABASE_URL",
+        "DEPLOYMENT_REGION",
+        "KAFKA_BOOTSTRAP_SERVERS",
+        "KAFKA_LAG_GROUPS",
+        "KAFKA_LAG_TOPICS",
+        "LOG_REGION",
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "OTEL_SERVICE_NAME",
+        "PESAGUARD_NOTIFICATION_TOPIC",
+        "PESAGUARD_SHARED_METRICS",
+        "PROMETHEUS_MULTIPROC_DIR",
+        "PYTHONPATH",
+        "SENTRY_DSN",
+        "SENTRY_ENVIRONMENT",
+        "SENTRY_PROFILES_SAMPLE_RATE",
+        "SENTRY_RELEASE",
+        "SENTRY_SEND_DEFAULT_PII",
+        "SENTRY_TRACES_SAMPLE_RATE"
+      ],
+      "volumes": [],
+      "ports": [],
+      "restart": null
+    },
+    {
+      "compose_file": "pesaguard_backend_pipeline/infra/docker/docker-compose.yml",
+      "service": "dashboard_api",
+      "image": null,
+      "build": {
+        "context": "../..",
+        "dockerfile": "infra/docker/Dockerfile"
+      },
+      "entrypoint": [],
+      "command": [
+        "uvicorn",
+        "pesaguard_backend_pipeline.fastapi_app:app",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "5001",
+        "--no-proxy-headers"
+      ],
+      "depends_on": [
+        "postgres"
+      ],
+      "environment_keys": [
+        "BACKUP_REGION",
+        "DATABASE_URL",
+        "DEPLOYMENT_REGION",
+        "KAFKA_LAG_GROUPS",
+        "KAFKA_LAG_TOPICS",
+        "LOG_REGION",
+        "MPESA_CREDENTIALS_ENCRYPTION_KEY",
+        "MPESA_CREDENTIALS_ENCRYPTION_KEY_VERSION",
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "OTEL_SERVICE_NAME",
+        "PESAGUARD_API_URL",
+        "PESAGUARD_PIPELINE_KEY_SYNC_SECRET",
+        "PESAGUARD_PROMETHEUS_TOKEN_FILE",
+        "PESAGUARD_SHARED_METRICS",
+        "PROMETHEUS_MULTIPROC_DIR",
+        "PYTHONPATH",
+        "SENTRY_DSN",
+        "SENTRY_ENVIRONMENT",
+        "SENTRY_PROFILES_SAMPLE_RATE",
+        "SENTRY_RELEASE",
+        "SENTRY_SEND_DEFAULT_PII",
+        "SENTRY_TRACES_SAMPLE_RATE"
+      ],
+      "volumes": [],
+      "ports": [
+        "5001:5001"
+      ],
+      "restart": null
+    },
+    {
+      "compose_file": "pesaguard_backend_pipeline/infra/docker/docker-compose.yml",
+      "service": "grafana",
+      "image": "grafana/grafana-oss:latest",
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [
+        "prometheus"
+      ],
+      "environment_keys": [],
+      "volumes": [],
+      "ports": [
+        "3000:3000"
+      ],
+      "restart": null
+    },
+    {
+      "compose_file": "pesaguard_backend_pipeline/infra/docker/docker-compose.yml",
+      "service": "otel_collector",
+      "image": "otel/opentelemetry-collector:latest",
+      "build": null,
+      "entrypoint": [],
+      "command": [
+        "--config=/etc/otel-collector.yaml"
+      ],
+      "depends_on": [],
+      "environment_keys": [],
+      "volumes": [
+        "../../monitoring/otel-collector.yaml:/etc/otel-collector.yaml:ro"
+      ],
+      "ports": [
+        "4317:4317",
+        "4318:4318",
+        "8888:8888",
+        "8889:8889"
+      ],
+      "restart": null
+    },
+    {
+      "compose_file": "pesaguard_backend_pipeline/infra/docker/docker-compose.yml",
+      "service": "postgres",
+      "image": "postgres:16",
+      "build": null,
+      "entrypoint": [],
+      "command": [
+        "postgres",
+        "-c",
+        "archive_mode=on",
+        "-c",
+        "archive_timeout=60s",
+        "-c",
+        "archive_command=${POSTGRES_ARCHIVE_COMMAND:-test ! -f /var/lib/postgresql/wal_archive/%f && cp %p /var/lib/postgresql/wal_archive/%f}"
+      ],
+      "depends_on": [],
+      "environment_keys": [
+        "BACKUP_REGION",
+        "DEPLOYMENT_REGION",
+        "LOG_REGION",
+        "POSTGRES_DB",
+        "POSTGRES_PASSWORD",
+        "POSTGRES_USER"
+      ],
+      "volumes": [
+        "pgdata:/var/lib/postgresql/data",
+        "wal_archive:/var/lib/postgresql/wal_archive"
+      ],
+      "ports": [
+        "5433:5432"
+      ],
+      "restart": null
+    },
+    {
+      "compose_file": "pesaguard_backend_pipeline/infra/docker/docker-compose.yml",
+      "service": "prometheus",
+      "image": "prom/prometheus:latest",
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [
+        "alertmanager"
+      ],
+      "environment_keys": [],
+      "volumes": [
+        "../../monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro",
+        "../../monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro"
+      ],
+      "ports": [
+        "9090:9090"
+      ],
+      "restart": null
+    },
+    {
+      "compose_file": "pesaguard_backend_pipeline/infra/docker/docker-compose.yml",
+      "service": "reconciliation_job",
+      "image": null,
+      "build": {
+        "context": "../..",
+        "dockerfile": "infra/docker/Dockerfile"
+      },
+      "entrypoint": [],
+      "command": [
+        "python",
+        "pesaguard_backend_pipeline/reconciliation_job.py"
+      ],
+      "depends_on": [
+        "postgres",
+        "redpanda"
+      ],
+      "environment_keys": [
+        "BACKUP_REGION",
+        "DATABASE_URL",
+        "DEPLOYMENT_REGION",
+        "KAFKA_BOOTSTRAP_SERVERS",
+        "KAFKA_LAG_GROUPS",
+        "KAFKA_LAG_TOPICS",
+        "LOG_REGION",
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "OTEL_SERVICE_NAME",
+        "PESAGUARD_SHARED_METRICS",
+        "PROMETHEUS_MULTIPROC_DIR",
+        "PYTHONPATH",
+        "SENTRY_DSN",
+        "SENTRY_ENVIRONMENT",
+        "SENTRY_PROFILES_SAMPLE_RATE",
+        "SENTRY_RELEASE",
+        "SENTRY_SEND_DEFAULT_PII",
+        "SENTRY_TRACES_SAMPLE_RATE"
+      ],
+      "volumes": [],
+      "ports": [],
+      "restart": null
+    },
+    {
+      "compose_file": "pesaguard_backend_pipeline/infra/docker/docker-compose.yml",
+      "service": "redis",
+      "image": "redis:7",
+      "build": null,
+      "entrypoint": [],
+      "command": [],
+      "depends_on": [],
+      "environment_keys": [],
+      "volumes": [],
+      "ports": [
+        "6379:6379"
+      ],
+      "restart": null
+    },
+    {
+      "compose_file": "pesaguard_backend_pipeline/infra/docker/docker-compose.yml",
+      "service": "redpanda",
+      "image": "docker.redpanda.com/redpandadata/redpanda:v25.2.2",
+      "build": null,
+      "entrypoint": [],
+      "command": [
+        "redpanda",
+        "start",
+        "--overprovisioned",
+        "--smp=1",
+        "--memory=1G",
+        "--reserve-memory=0M",
+        "--node-id=0",
+        "--check=false",
+        "--kafka-addr=PLAINTEXT://0.0.0.0:9092",
+        "--advertise-kafka-addr=PLAINTEXT://redpanda:9092,PLAINTEXT://localhost:19092",
+        "--pandaproxy-addr=PLAINTEXT://0.0.0.0:8082",
+        "--advertise-pandaproxy-addr=PLAINTEXT://redpanda:8082"
+      ],
+      "depends_on": [],
+      "environment_keys": [
+        "BACKUP_REGION",
+        "DEPLOYMENT_REGION",
+        "LOG_REGION"
+      ],
+      "volumes": [
+        "redpanda_data:/var/lib/redpanda/data"
+      ],
+      "ports": [
+        "19092:19092",
+        "8082:8082",
+        "9644:9644"
+      ],
+      "restart": null
+    },
+    {
+      "compose_file": "pesaguard_backend_pipeline/infra/docker/docker-compose.yml",
+      "service": "rq_worker",
+      "image": null,
+      "build": {
+        "context": "../..",
+        "dockerfile": "infra/docker/Dockerfile"
+      },
+      "entrypoint": [],
+      "command": [
+        "/bin/sh",
+        "pesaguard_backend_pipeline/worker_entrypoint.sh"
+      ],
+      "depends_on": [
+        "postgres",
+        "redis",
+        "redpanda"
+      ],
+      "environment_keys": [
+        "BACKUP_REGION",
+        "DATABASE_URL",
+        "DEPLOYMENT_REGION",
+        "KAFKA_BOOTSTRAP_SERVERS",
+        "KAFKA_LAG_GROUPS",
+        "KAFKA_LAG_TOPICS",
+        "LOG_REGION",
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "OTEL_SERVICE_NAME",
+        "PESAGUARD_SHARED_METRICS",
+        "PROMETHEUS_MULTIPROC_DIR",
+        "PYTHONPATH",
+        "REDIS_URL",
+        "RQ_QUEUE_NAME",
+        "SENTRY_DSN",
+        "SENTRY_ENVIRONMENT",
+        "SENTRY_PROFILES_SAMPLE_RATE",
+        "SENTRY_RELEASE",
+        "SENTRY_SEND_DEFAULT_PII",
+        "SENTRY_TRACES_SAMPLE_RATE"
+      ],
+      "volumes": [],
+      "ports": [],
+      "restart": null
+    },
+    {
+      "compose_file": "pesaguard_backend_pipeline/infra/docker/docker-compose.yml",
+      "service": "webhook_receiver",
+      "image": null,
+      "build": {
+        "context": "../..",
+        "dockerfile": "infra/docker/Dockerfile"
+      },
+      "entrypoint": [],
+      "command": [
+        "python",
+        "pesaguard_backend_pipeline/app.py"
+      ],
+      "depends_on": [
+        "redpanda"
+      ],
+      "environment_keys": [
+        "BACKUP_REGION",
+        "DATABASE_URL",
+        "DEPLOYMENT_REGION",
+        "JWT_SECRET_KEY",
+        "KAFKA_BOOTSTRAP_SERVERS",
+        "KAFKA_LAG_GROUPS",
+        "KAFKA_LAG_TOPICS",
+        "LOG_REGION",
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "OTEL_SERVICE_NAME",
+        "PESAGUARD_ALERTMANAGER_WEBHOOK_SECRET",
+        "PESAGUARD_API_URL",
+        "PESAGUARD_BIND_HOST",
+        "PESAGUARD_PROMETHEUS_TOKEN_FILE",
+        "PESAGUARD_SHARED_METRICS",
+        "PROMETHEUS_MULTIPROC_DIR",
+        "PYTHONPATH",
+        "SENTRY_DSN",
+        "SENTRY_ENVIRONMENT",
+        "SENTRY_PROFILES_SAMPLE_RATE",
+        "SENTRY_RELEASE",
+        "SENTRY_SEND_DEFAULT_PII",
+        "SENTRY_TRACES_SAMPLE_RATE"
+      ],
+      "volumes": [],
+      "ports": [
+        "5000:5000"
+      ],
+      "restart": null
+    },
+    {
+      "compose_file": "pesaguard_backend_pipeline/infra/docker/docker-compose.yml",
+      "service": "workflow_scheduler",
+      "image": null,
+      "build": {
+        "context": "../..",
+        "dockerfile": "infra/docker/Dockerfile"
+      },
+      "entrypoint": [],
+      "command": [
+        "python",
+        "pesaguard_backend_pipeline/workflow_scheduler.py"
+      ],
+      "depends_on": [
+        "postgres"
+      ],
+      "environment_keys": [
+        "BACKUP_REGION",
+        "DATABASE_URL",
+        "DEPLOYMENT_REGION",
+        "KAFKA_LAG_GROUPS",
+        "KAFKA_LAG_TOPICS",
+        "LOG_REGION",
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "OTEL_SERVICE_NAME",
+        "PESAGUARD_SHARED_METRICS",
+        "PESAGUARD_WORKFLOW_SCHEDULER_BATCH",
+        "PESAGUARD_WORKFLOW_SCHEDULER_INTERVAL_SECONDS",
+        "PROMETHEUS_MULTIPROC_DIR",
+        "PYTHONPATH",
+        "SENTRY_DSN",
+        "SENTRY_ENVIRONMENT",
+        "SENTRY_RELEASE"
+      ],
+      "volumes": [],
+      "ports": [],
+      "restart": "unless-stopped"
+    }
+  ],
+  "systemd_services": [
+    {
+      "file": "infra/pesaguard-backup.service",
+      "description": "PesaGuard PostgreSQL Daily Backup",
+      "unit_dependencies": {
+        "After": [
+          "network.target postgresql.service"
+        ],
+        "Wants": [
+          "pesaguard-backup.timer"
+        ]
+      },
+      "service": {
+        "Type": "oneshot",
+        "User": "postgres",
+        "Group": "postgres",
+        "EnvironmentFile": [
+          "/etc/pesaguard/.env",
+          "-/etc/pesaguard/backup.env"
+        ],
+        "StandardOutput": "journal",
+        "StandardError": "journal",
+        "SyslogIdentifier": "pesaguard-backup",
+        "OnFailure": "pesaguard-backup-failed.service"
+      },
+      "environment_files": [
+        "/etc/pesaguard/.env",
+        "-/etc/pesaguard/backup.env"
+      ],
+      "environment_keys": [],
+      "commands": {
+        "ExecStart": [
+          "/usr/bin/python3 /opt/pesaguard/pesaguard_backend_pipeline/backup_postgres.py --backup"
+        ]
+      },
+      "install": {
+        "WantedBy": [
+          "multi-user.target"
+        ]
+      }
+    },
+    {
+      "file": "infra/scheduled_reports.service",
+      "description": "PesaGuard Scheduled Reports Runner",
+      "unit_dependencies": {
+        "After": [
+          "network.target"
+        ]
+      },
+      "service": {
+        "Type": "oneshot",
+        "User": "pesaguard",
+        "Group": "pesaguard",
+        "WorkingDirectory": "/home/pesaguard/Desktop/pesaguard",
+        "EnvironmentFile": "/etc/pesaguard/.env"
+      },
+      "environment_files": [
+        "/etc/pesaguard/.env"
+      ],
+      "environment_keys": [],
+      "commands": {
+        "ExecStart": [
+          "/usr/bin/env python3 /home/pesaguard/Desktop/pesaguard/pesaguard_backend_pipeline/scheduled_reports.py --tenant all --days 1 --type daily"
+        ]
+      },
+      "install": {
+        "WantedBy": [
+          "multi-user.target"
+        ]
+      }
+    },
+    {
+      "file": "infra/systemd/pesaguard-api.service",
+      "description": "PesaGuard API Docker Compose stack",
+      "unit_dependencies": {
+        "Requires": [
+          "docker.service"
+        ],
+        "After": [
+          "docker.service network-online.target"
+        ],
+        "Wants": [
+          "network-online.target"
+        ]
+      },
+      "service": {
+        "Type": "oneshot",
+        "RemainAfterExit": "yes",
+        "WorkingDirectory": "/opt/pesaguard/api",
+        "TimeoutStartSec": "0"
+      },
+      "environment_files": [],
+      "environment_keys": [
+        "PESAGUARD_COMPOSE_ENV_FILE",
+        "PESAGUARD_RUNTIME_ENV_DIR"
+      ],
+      "commands": {
+        "ExecStartPre": [
+          "/opt/pesaguard/venv/bin/python /opt/pesaguard/api/infra/configure.py --env-file /opt/pesaguard/runtime/api.env prepare-runtime-env --output-directory /opt/pesaguard/runtime/service-env",
+          "/usr/bin/docker compose --env-file /opt/pesaguard/runtime/api.env -f infra/docker/docker-compose.yml -f infra/docker/docker-compose.production.yml config --quiet"
+        ],
+        "ExecStart": [
+          "/usr/bin/docker compose --env-file /opt/pesaguard/runtime/api.env -f infra/docker/docker-compose.yml -f infra/docker/docker-compose.production.yml up -d --remove-orphans"
+        ],
+        "ExecStop": [
+          "/usr/bin/docker compose --env-file /opt/pesaguard/runtime/api.env -f infra/docker/docker-compose.yml -f infra/docker/docker-compose.production.yml down"
+        ]
+      },
+      "install": {
+        "WantedBy": [
+          "multi-user.target"
+        ]
+      }
+    },
+    {
+      "file": "infra/systemd/pesaguard-backup.service",
+      "description": "PesaGuard encrypted PostgreSQL backup",
+      "unit_dependencies": {
+        "Requires": [
+          "docker.service pesaguard-api.service"
+        ],
+        "After": [
+          "docker.service pesaguard-api.service"
+        ]
+      },
+      "service": {
+        "Type": "oneshot",
+        "User": "root",
+        "Group": "root",
+        "WorkingDirectory": "/opt/pesaguard/api",
+        "EnvironmentFile": "/opt/pesaguard/runtime/backup.env",
+        "TimeoutStartSec": "0"
+      },
+      "environment_files": [
+        "/opt/pesaguard/runtime/backup.env"
+      ],
+      "environment_keys": [],
+      "commands": {
+        "ExecStart": [
+          "/usr/bin/bash /opt/pesaguard/api/scripts/backup_postgres_production.sh"
+        ]
+      },
+      "install": {}
+    },
+    {
+      "file": "pesaguard_backend_pipeline/infra/pesaguard-backup.service",
+      "description": "PesaGuard PostgreSQL Daily Backup",
+      "unit_dependencies": {
+        "After": [
+          "network.target postgresql.service"
+        ],
+        "Wants": [
+          "pesaguard-backup.timer"
+        ]
+      },
+      "service": {
+        "Type": "oneshot",
+        "User": "postgres",
+        "Group": "postgres",
+        "EnvironmentFile": [
+          "/etc/pesaguard/.env",
+          "-/etc/pesaguard/backup.env"
+        ],
+        "StandardOutput": "journal",
+        "StandardError": "journal",
+        "SyslogIdentifier": "pesaguard-backup",
+        "OnFailure": "pesaguard-backup-failed.service"
+      },
+      "environment_files": [
+        "/etc/pesaguard/.env",
+        "-/etc/pesaguard/backup.env"
+      ],
+      "environment_keys": [],
+      "commands": {
+        "ExecStart": [
+          "/usr/bin/python3 /opt/pesaguard/pesaguard_backend_pipeline/backup_postgres.py --backup"
+        ]
+      },
+      "install": {
+        "WantedBy": [
+          "multi-user.target"
+        ]
+      }
+    },
+    {
+      "file": "pesaguard_backend_pipeline/infra/scheduled_reports.service",
+      "description": "PesaGuard Scheduled Reports Runner",
+      "unit_dependencies": {
+        "After": [
+          "network.target"
+        ]
+      },
+      "service": {
+        "Type": "oneshot",
+        "User": "pesaguard",
+        "Group": "pesaguard",
+        "WorkingDirectory": "/home/pesaguard/Desktop/pesaguard",
+        "EnvironmentFile": "/etc/pesaguard/.env"
+      },
+      "environment_files": [
+        "/etc/pesaguard/.env"
+      ],
+      "environment_keys": [],
+      "commands": {
+        "ExecStart": [
+          "/usr/bin/env python3 /home/pesaguard/Desktop/pesaguard/pesaguard_backend_pipeline/scheduled_reports.py --tenant all --days 1 --type daily"
+        ]
+      },
+      "install": {
+        "WantedBy": [
+          "multi-user.target"
+        ]
+      }
+    }
+  ],
+  "duplicate_systemd_definitions": [
+    [
+      "infra/pesaguard-backup.service",
+      "pesaguard_backend_pipeline/infra/pesaguard-backup.service"
+    ],
+    [
+      "infra/scheduled_reports.service",
+      "pesaguard_backend_pipeline/infra/scheduled_reports.service"
+    ]
+  ],
+  "route_files": [
+    {
+      "path": "src/pesaguard/bootstrap.py",
+      "routes": [
+        {
+          "path": "/",
+          "method": "HEAD",
+          "function": "root_head",
+          "line": 106
+        },
+        {
+          "path": "/",
+          "method": "GET",
+          "function": "root",
+          "line": 116
+        },
+        {
+          "path": "/livez",
+          "method": "GET",
+          "function": "livez",
+          "line": 138
+        },
+        {
+          "path": "/readyz",
+          "method": "GET",
+          "function": "readyz",
+          "line": 148
+        },
+        {
+          "path": "/health",
+          "method": "GET",
+          "function": "health",
+          "line": 171
+        },
+        {
+          "path": "/health/mail-config",
+          "method": "GET",
+          "function": "mail_config_health",
+          "line": 188
+        }
+      ]
+    },
+    {
+      "path": "src/pesaguard/modules/exceptions/routes.py",
+      "routes": [
+        {
+          "path": "/discrepancies",
+          "method": "ALL",
+          "function": "discrepancies",
+          "line": 38
+        },
+        {
+          "path": "/discrepancies/<discrepancy_id>",
+          "method": "ALL",
+          "function": "get_discrepancy",
+          "line": 147
+        },
+        {
+          "path": "/activity-feed",
+          "method": "ALL",
+          "function": "activity_feed",
+          "line": 186
+        },
+        {
+          "path": "/assignment-queue",
+          "method": "ALL",
+          "function": "assignment_queue",
+          "line": 235
+        },
+        {
+          "path": "/discrepancies/<discrepancy_id>/events",
+          "method": "ALL",
+          "function": "discrepancy_event_history",
+          "line": 266
+        },
+        {
+          "path": "/incidents/bulk-assign",
+          "method": "ALL",
+          "function": "bulk_assign_incidents",
+          "line": 321
+        },
+        {
+          "path": "/incidents/search",
+          "method": "ALL",
+          "function": "search_incidents",
+          "line": 387
+        }
+      ]
+    },
+    {
+      "path": "src/pesaguard/modules/onboarding/assisted_intake.py",
+      "routes": [
+        {
+          "path": "/public/assisted-requests",
+          "method": "POST",
+          "function": "submit_assisted_request",
+          "line": 862
+        },
+        {
+          "path": "/public/assisted-requests/status",
+          "method": "POST",
+          "function": "track_assisted_request",
+          "line": 1053
+        },
+        {
+          "path": "/public/assisted-requests/tracking-link",
+          "method": "POST",
+          "function": "request_assisted_tracking_link",
+          "line": 1103
+        },
+        {
+          "path": "/public/assisted-requests/additional-information",
+          "method": "POST",
+          "function": "add_assisted_request_information",
+          "line": 1164
+        },
+        {
+          "path": "/admin/assisted-requests",
+          "method": "GET",
+          "function": "list_assisted_requests",
+          "line": 1243
+        },
+        {
+          "path": "/admin/assisted-requests/<request_id>",
+          "method": "GET",
+          "function": "get_assisted_request",
+          "line": 1303
+        },
+        {
+          "path": "/admin/assisted-requests/<request_id>",
+          "method": "PATCH",
+          "function": "update_assisted_request",
+          "line": 1346
+        },
+        {
+          "path": "/admin/organizations/matches",
+          "method": "GET",
+          "function": "search_assisted_organization_matches",
+          "line": 1462
+        },
+        {
+          "path": "/admin/assisted-requests/<request_id>/convert",
+          "method": "POST",
+          "function": "convert_assisted_request",
+          "line": 1500
+        }
+      ]
+    },
+    {
+      "path": "src/pesaguard/modules/onboarding/workflow_routes.py",
+      "routes": [
+        {
+          "path": "/invitations/validate/<token>",
+          "method": "GET",
+          "function": "validate_onboarding_invitation",
+          "line": 784
+        },
+        {
+          "path": "/admin/invitations",
+          "method": "POST",
+          "function": "create_onboarding_invitation",
+          "line": 812
+        },
+        {
+          "path": "/admin/invitations/summary",
+          "method": "GET",
+          "function": "onboarding_invitation_summary",
+          "line": 922
+        },
+        {
+          "path": "/admin/invitations",
+          "method": "GET",
+          "function": "list_onboarding_invitations",
+          "line": 955
+        },
+        {
+          "path": "/admin/invitations/<invitation_id>",
+          "method": "GET",
+          "function": "get_onboarding_invitation",
+          "line": 1015
+        },
+        {
+          "path": "/admin/invitations/<invitation_id>/revoke",
+          "method": "POST",
+          "function": "revoke_onboarding_invitation",
+          "line": 1043
+        },
+        {
+          "path": "/admin/invitations/<invitation_id>/resend",
+          "method": "POST",
+          "function": "resend_onboarding_invitation",
+          "line": 1086
+        },
+        {
+          "path": "/admin/invitations/<invitation_id>/extend",
+          "method": "POST",
+          "function": "extend_onboarding_invitation",
+          "line": 1187
+        },
+        {
+          "path": "/admin/summary",
+          "method": "GET",
+          "function": "onboarding_admin_summary",
+          "line": 1239
+        },
+        {
+          "path": "/admin/applications",
+          "method": "GET",
+          "function": "onboarding_admin_applications",
+          "line": 1282
+        },
+        {
+          "path": "/admin/applications/<application_reference>/review",
+          "method": "POST",
+          "function": "review_onboarding_application",
+          "line": 1342
+        },
+        {
+          "path": "/admin/information-requests/<request_id>/resolve",
+          "method": "POST",
+          "function": "resolve_onboarding_information_request",
+          "line": 1680
+        },
+        {
+          "path": "/assisted-case",
+          "method": "GET",
+          "function": "get_authenticated_assisted_case",
+          "line": 1738
+        },
+        {
+          "path": "/admin/assisted-cases",
+          "method": "GET",
+          "function": "list_assisted_onboarding_cases",
+          "line": 1907
+        },
+        {
+          "path": "/representative/assisted-cases",
+          "method": "GET",
+          "function": "list_assigned_assisted_onboarding_cases",
+          "line": 1948
+        },
+        {
+          "path": "/admin/assisted-representatives",
+          "method": "GET",
+          "function": "list_assisted_onboarding_representatives",
+          "line": 2002
+        },
+        {
+          "path": "/admin/assisted-cases/<case_id>/assignment-history",
+          "method": "GET",
+          "function": "get_assisted_onboarding_assignment_history",
+          "line": 2045
+        },
+        {
+          "path": "/admin/assisted-cases/<case_id>/activities",
+          "method": "GET",
+          "function": "list_assisted_case_activities",
+          "line": 2240
+        },
+        {
+          "path": "/admin/assisted-cases/<case_id>/activities",
+          "method": "POST",
+          "function": "create_assisted_case_activity",
+          "line": 2267
+        },
+        {
+          "path": "/admin/assisted-cases/<case_id>/follow-ups",
+          "method": "GET",
+          "function": "list_assisted_case_follow_ups",
+          "line": 2396
+        },
+        {
+          "path": "/admin/assisted-cases/<case_id>/follow-ups",
+          "method": "POST",
+          "function": "create_assisted_case_follow_up",
+          "line": 2429
+        },
+        {
+          "path": "/admin/assisted-cases/<case_id>/follow-ups/<task_id>",
+          "method": "PATCH",
+          "function": "update_assisted_case_follow_up",
+          "line": 2498
+        },
+        {
+          "path": "/admin/assisted-cases/<case_id>/sessions",
+          "method": "GET",
+          "function": "list_assisted_case_sessions",
+          "line": 2551
+        },
+        {
+          "path": "/admin/assisted-cases/<case_id>/sessions",
+          "method": "POST",
+          "function": "create_assisted_case_session",
+          "line": 2578
+        },
+        {
+          "path": "/admin/assisted-sessions/<session_id>",
+          "method": "PATCH",
+          "function": "update_assisted_onboarding_session",
+          "line": 2707
+        },
+        {
+          "path": "/admin/assisted-cases",
+          "method": "POST",
+          "function": "create_assisted_onboarding_case",
+          "line": 2859
+        },
+        {
+          "path": "/admin/assisted-cases/<case_id>",
+          "method": "PATCH",
+          "function": "update_assisted_onboarding_case",
+          "line": 2904
+        },
+        {
+          "path": "/admin/assisted-cases/<case_id>/cancel",
+          "method": "POST",
+          "function": "cancel_assisted_onboarding_case",
+          "line": 3093
+        },
+        {
+          "path": "/admin/assisted-cases/<case_id>/invite-administrator",
+          "method": "POST",
+          "function": "invite_assisted_onboarding_administrator",
+          "line": 3121
+        },
+        {
+          "path": "/admin/organizations/<organization_id>/provisioning",
+          "method": "GET",
+          "function": "onboarding_provisioning_status",
+          "line": 3214
+        },
+        {
+          "path": "/admin/organizations/<organization_id>/provisioning/retry",
+          "method": "POST",
+          "function": "retry_onboarding_provisioning",
+          "line": 3264
+        },
+        {
+          "path": "/admin/organizations/<organization_id>/lifecycle",
+          "method": "POST",
+          "function": "change_tenant_lifecycle",
+          "line": 3332
+        },
+        {
+          "path": "/admin/verification-requests",
+          "method": "GET",
+          "function": "list_verification_requests",
+          "line": 3451
+        },
+        {
+          "path": "/admin/verification-requests/<request_id>/review",
+          "method": "POST",
+          "function": "review_verification_request",
+          "line": 3488
+        },
+        {
+          "path": "/applications/<application_reference>/verification",
+          "method": "GET",
+          "function": "get_application_verification",
+          "line": 3567
+        },
+        {
+          "path": "/applications/<application_reference>/verification/submit",
+          "method": "POST",
+          "function": "submit_application_verification",
+          "line": 3611
+        },
+        {
+          "path": "/admin/appeals",
+          "method": "GET",
+          "function": "list_application_appeals",
+          "line": 3697
+        },
+        {
+          "path": "/admin/appeals/<appeal_id>/review",
+          "method": "POST",
+          "function": "review_application_appeal",
+          "line": 3726
+        },
+        {
+          "path": "/memberships",
+          "method": "GET",
+          "function": "list_active_onboarding_memberships",
+          "line": 3778
+        },
+        {
+          "path": "/memberships/select",
+          "method": "POST",
+          "function": "select_onboarding_membership",
+          "line": 3805
+        },
+        {
+          "path": "/access-resolution",
+          "method": "GET",
+          "function": "resolve_onboarding_access",
+          "line": 3844
+        },
+        {
+          "path": "/applications/<application_reference>/reapply",
+          "method": "POST",
+          "function": "reapply_for_onboarding",
+          "line": 3997
+        },
+        {
+          "path": "/applications/<application_reference>/appeal",
+          "method": "POST",
+          "function": "submit_application_appeal",
+          "line": 4123
+        },
+        {
+          "path": "/applications/<application_reference>/appeal",
+          "method": "GET",
+          "function": "get_application_appeal",
+          "line": 4195
+        },
+        {
+          "path": "/applications/<application_reference>/withdraw",
+          "method": "POST",
+          "function": "withdraw_self_service_application",
+          "line": 4225
+        },
+        {
+          "path": "/notifications",
+          "method": "GET",
+          "function": "list_onboarding_notifications",
+          "line": 4271
+        },
+        {
+          "path": "/notifications/unread-count",
+          "method": "GET",
+          "function": "unread_onboarding_notifications",
+          "line": 4297
+        },
+        {
+          "path": "/notifications/read-all",
+          "method": "POST",
+          "function": "read_all_onboarding_notifications",
+          "line": 4309
+        },
+        {
+          "path": "/notifications/<notification_id>/read",
+          "method": "POST",
+          "function": "mark_onboarding_notification_read",
+          "line": 4326
+        }
+      ]
+    },
+    {
+      "path": "src/pesaguard/modules/organizations/presentation/routes.py",
+      "routes": [
+        {
+          "path": "/organizations",
+          "method": "ALL",
+          "function": "list_organizations",
+          "line": 61
+        },
+        {
+          "path": "/organizations",
+          "method": "ALL",
+          "function": "create_organization",
+          "line": 89
+        },
+        {
+          "path": "/organizations/<organization_id>",
+          "method": "GET",
+          "function": "organization_detail",
+          "line": 111
+        },
+        {
+          "path": "/organizations/<organization_id>",
+          "method": "PATCH",
+          "function": "update_organization_detail",
+          "line": 135
+        },
+        {
+          "path": "/organizations/<organization_id>/teams",
+          "method": "ALL",
+          "function": "organization_teams",
+          "line": 232
+        },
+        {
+          "path": "/organizations/<organization_id>/departments",
+          "method": "ALL",
+          "function": "organization_departments",
+          "line": 254
+        },
+        {
+          "path": "/organizations/<organization_id>/members",
+          "method": "ALL",
+          "function": "add_member",
+          "line": 282
+        },
+        {
+          "path": "/organizations/<organization_id>/usage",
+          "method": "ALL",
+          "function": "usage_summary",
+          "line": 291
+        },
+        {
+          "path": "/organizations/<organization_id>/approvals",
+          "method": "ALL",
+          "function": "create_approval",
+          "line": 298
+        },
+        {
+          "path": "/organizations/<organization_id>/approvals/<approval_id>/review",
+          "method": "ALL",
+          "function": "review_approval",
+          "line": 335
+        }
+      ]
+    },
+    {
+      "path": "src/pesaguard/modules/platform_admin/api.py",
+      "routes": [
+        {
+          "path": "/session",
+          "method": "GET",
+          "function": "admin_session",
+          "line": 109
+        },
+        {
+          "path": "/overview",
+          "method": "GET",
+          "function": "admin_overview",
+          "line": 118
+        },
+        {
+          "path": "/organizations",
+          "method": "GET",
+          "function": "admin_organizations",
+          "line": 163
+        },
+        {
+          "path": "/organizations/{organization_id}",
+          "method": "GET",
+          "function": "admin_organization_detail",
+          "line": 215
+        },
+        {
+          "path": "/onboarding",
+          "method": "GET",
+          "function": "admin_onboarding",
+          "line": 260
+        },
+        {
+          "path": "/transactions",
+          "method": "GET",
+          "function": "admin_transactions",
+          "line": 329
+        },
+        {
+          "path": "/reconciliation",
+          "method": "GET",
+          "function": "admin_reconciliation",
+          "line": 387
+        },
+        {
+          "path": "/exceptions",
+          "method": "GET",
+          "function": "admin_exceptions",
+          "line": 433
+        },
+        {
+          "path": "/risk",
+          "method": "GET",
+          "function": "admin_risk",
+          "line": 492
+        },
+        {
+          "path": "/ingestion",
+          "method": "GET",
+          "function": "admin_ingestion",
+          "line": 541
+        },
+        {
+          "path": "/search",
+          "method": "GET",
+          "function": "admin_search",
+          "line": 585
+        },
+        {
+          "path": "/activity",
+          "method": "GET",
+          "function": "admin_activity",
+          "line": 670
+        },
+        {
+          "path": "/services",
+          "method": "GET",
+          "function": "admin_services",
+          "line": 705
+        }
+      ]
+    },
+    {
+      "path": "src/pesaguard/modules/reporting/routes.py",
+      "routes": [
+        {
+          "path": "/analytics/sla-metrics",
+          "method": "ALL",
+          "function": "analytics_sla_metrics",
+          "line": 37
+        },
+        {
+          "path": "/analytics/resolution-times",
+          "method": "ALL",
+          "function": "analytics_resolution_times",
+          "line": 69
+        },
+        {
+          "path": "/analytics/operator-stats",
+          "method": "ALL",
+          "function": "analytics_operator_stats",
+          "line": 121
+        },
+        {
+          "path": "/discrepancies/export/csv",
+          "method": "ALL",
+          "function": "export_discrepancies_csv",
+          "line": 173
+        },
+        {
+          "path": "/analytics/incident-trends",
+          "method": "ALL",
+          "function": "analytics_incident_trends",
+          "line": 264
+        },
+        {
+          "path": "/analytics/reconciliation-report",
+          "method": "ALL",
+          "function": "reconciliation_report",
+          "line": 325
+        }
+      ]
+    },
+    {
+      "path": "src/pesaguard/modules/support/public_contact.py",
+      "routes": [
+        {
+          "path": "/contact",
+          "method": "POST",
+          "function": "submit_contact",
+          "line": 354
+        },
+        {
+          "path": "/public/contact",
+          "method": "POST",
+          "function": "submit_contact",
+          "line": 354
+        }
+      ]
+    },
+    {
+      "path": "src/pesaguard/modules/support/public_contact_admin.py",
+      "routes": [
+        {
+          "path": "/administrators",
+          "method": "GET",
+          "function": "list_administrators",
+          "line": 256
+        },
+        {
+          "path": "/statistics",
+          "method": "GET",
+          "function": "statistics",
+          "line": 280
+        },
+        {
+          "path": "/enquiries",
+          "method": "GET",
+          "function": "list_enquiries",
+          "line": 340
+        },
+        {
+          "path": "/enquiries/<enquiry_id>",
+          "method": "GET",
+          "function": "get_enquiry",
+          "line": 470
+        },
+        {
+          "path": "/enquiries/<enquiry_id>/messages",
+          "method": "GET",
+          "function": "list_messages",
+          "line": 610
+        },
+        {
+          "path": "/enquiries/<enquiry_id>",
+          "method": "PATCH",
+          "function": "update_enquiry",
+          "line": 629
+        },
+        {
+          "path": "/enquiries/<enquiry_id>/schedule-demo",
+          "method": "POST",
+          "function": "schedule_demo",
+          "line": 793
+        },
+        {
+          "path": "/enquiries/<enquiry_id>/sales-activities",
+          "method": "POST",
+          "function": "record_sales_activity",
+          "line": 957
+        },
+        {
+          "path": "/enquiries/<enquiry_id>/escalate",
+          "method": "POST",
+          "function": "escalate_support_ticket",
+          "line": 1024
+        },
+        {
+          "path": "/enquiries/<enquiry_id>/resolve",
+          "method": "POST",
+          "function": "resolve_support_ticket",
+          "line": 1155
+        },
+        {
+          "path": "/enquiries/<enquiry_id>/assign",
+          "method": "POST",
+          "function": "assign_enquiry",
+          "line": 1220
+        },
+        {
+          "path": "/enquiries/<enquiry_id>/notes",
+          "method": "POST",
+          "function": "add_note",
+          "line": 1295
+        },
+        {
+          "path": "/enquiries/<enquiry_id>/reply",
+          "method": "POST",
+          "function": "reply_to_enquiry",
+          "line": 1337
+        },
+        {
+          "path": "/enquiries/<enquiry_id>/documents",
+          "method": "GET",
+          "function": "list_request_documents",
+          "line": 1454
+        },
+        {
+          "path": "/enquiries/<enquiry_id>/documents/<attachment_id>/download",
+          "method": "GET",
+          "function": "download_request_document",
+          "line": 1487
+        },
+        {
+          "path": "/enquiries/<enquiry_id>/document-requirements",
+          "method": "POST",
+          "function": "create_document_requirement",
+          "line": 1522
+        },
+        {
+          "path": "/enquiries/<enquiry_id>/documents/<attachment_id>/review",
+          "method": "POST",
+          "function": "review_request_document",
+          "line": 1653
+        },
+        {
+          "path": "/email-events",
+          "method": "GET",
+          "function": "list_email_events",
+          "line": 1793
+        },
+        {
+          "path": "/enquiries/<enquiry_id>/retry-notification",
+          "method": "POST",
+          "function": "retry_notification",
+          "line": 1831
+        }
+      ]
+    },
+    {
+      "path": "src/pesaguard/modules/support/public_contact_webhooks.py",
+      "routes": [
+        {
+          "path": "/api/v1/webhooks/resend",
+          "method": "POST",
+          "function": "resend_contact_delivery",
+          "line": 670
+        }
+      ]
+    },
+    {
+      "path": "src/pesaguard/modules/support/public_request_tracking.py",
+      "routes": [
+        {
+          "path": "/verification",
+          "method": "POST",
+          "function": "request_verification",
+          "line": 454
+        },
+        {
+          "path": "/confirmation",
+          "method": "POST",
+          "function": "confirm_verification",
+          "line": 531
+        },
+        {
+          "path": "/request",
+          "method": "GET",
+          "function": "get_request",
+          "line": 625
+        },
+        {
+          "path": "/notifications",
+          "method": "GET",
+          "function": "list_customer_notifications",
+          "line": 658
+        },
+        {
+          "path": "/notifications/read",
+          "method": "POST",
+          "function": "mark_customer_notifications_read",
+          "line": 717
+        },
+        {
+          "path": "/documents",
+          "method": "GET",
+          "function": "list_customer_documents",
+          "line": 826
+        },
+        {
+          "path": "/documents",
+          "method": "POST",
+          "function": "upload_customer_document",
+          "line": 884
+        },
+        {
+          "path": "/documents/<attachment_id>",
+          "method": "GET",
+          "function": "download_customer_document",
+          "line": 1275
+        },
+        {
+          "path": "/messages",
+          "method": "POST",
+          "function": "add_customer_message",
+          "line": 1341
+        },
+        {
+          "path": "/confirm-resolution",
+          "method": "POST",
+          "function": "confirm_resolution",
+          "line": 1474
+        },
+        {
+          "path": "/reopen",
+          "method": "POST",
+          "function": "reopen_request",
+          "line": 1552
+        },
+        {
+          "path": "/session",
+          "method": "DELETE",
+          "function": "revoke_tracking_session",
+          "line": 1645
+        }
+      ]
+    },
+    {
+      "path": "src/pesaguard/modules/support/public_sales_support.py",
+      "routes": [
+        {
+          "path": "/sales/enquiries",
+          "method": "POST",
+          "function": "submit_sales_enquiry",
+          "line": 469
+        },
+        {
+          "path": "/sales/demo-requests",
+          "method": "POST",
+          "function": "submit_demo_request",
+          "line": 474
+        },
+        {
+          "path": "/support/tickets",
+          "method": "POST",
+          "function": "submit_support_ticket",
+          "line": 479
+        }
+      ]
+    },
+    {
+      "path": "src/pesaguard/modules/support/request_management.py",
+      "routes": [
+        {
+          "path": "/categories",
+          "method": "GET",
+          "function": "list_categories",
+          "line": 58
+        },
+        {
+          "path": "/categories",
+          "method": "POST",
+          "function": "create_category",
+          "line": 79
+        },
+        {
+          "path": "/queue",
+          "method": "GET",
+          "function": "queue",
+          "line": 118
+        },
+        {
+          "path": "/<request_id>/accept",
+          "method": "POST",
+          "function": "accept_request",
+          "line": 150
+        },
+        {
+          "path": "/<request_id>/assign",
+          "method": "POST",
+          "function": "assign_request",
+          "line": 186
+        },
+        {
+          "path": "/<request_id>/resolve",
+          "method": "POST",
+          "function": "resolve_request",
+          "line": 233
+        },
+        {
+          "path": "/<request_id>/request-information",
+          "method": "POST",
+          "function": "request_information",
+          "line": 284
+        },
+        {
+          "path": "/<request_id>/hold",
+          "method": "POST",
+          "function": "hold_request",
+          "line": 325
+        },
+        {
+          "path": "/<request_id>/resume",
+          "method": "POST",
+          "function": "resume_request",
+          "line": 364
+        },
+        {
+          "path": "/<request_id>/approve",
+          "method": "POST",
+          "function": "approve_request",
+          "line": 399
+        },
+        {
+          "path": "/<request_id>/reject",
+          "method": "POST",
+          "function": "reject_request",
+          "line": 439
+        },
+        {
+          "path": "/<request_id>/escalate",
+          "method": "POST",
+          "function": "escalate_request",
+          "line": 481
+        },
+        {
+          "path": "/<request_id>/close",
+          "method": "POST",
+          "function": "close_request",
+          "line": 526
+        }
+      ]
+    },
+    {
+      "path": "src/pesaguard/modules/transactions/mpesa_webhooks.py",
+      "routes": [
+        {
+          "path": "/webhook/mpesa/<environment>/<service_code>/<callback_type>",
+          "method": "POST",
+          "function": "mpesa_operation_callback",
+          "line": 24
+        }
+      ]
+    },
+    {
+      "path": "src/pesaguard/modules/transactions/presentation/routes.py",
+      "routes": [
+        {
+          "path": "/transactions",
+          "method": "POST",
+          "function": "create_transaction",
+          "line": 194
+        },
+        {
+          "path": "/transactions/search",
+          "method": "GET",
+          "function": "search_transactions",
+          "line": 243
+        },
+        {
+          "path": "/transactions/<transaction_id>/status",
+          "method": "GET",
+          "function": "transaction_status",
+          "line": 316
+        },
+        {
+          "path": "/transactions/<transaction_id>",
+          "method": "GET",
+          "function": "get_transaction",
+          "line": 340
+        },
+        {
+          "path": "/reconciliation/requests",
+          "method": "POST",
+          "function": "request_reconciliation",
+          "line": 361
+        },
+        {
+          "path": "/reconciliation/results",
+          "method": "GET",
+          "function": "search_reconciliation_results",
+          "line": 460
+        },
+        {
+          "path": "/reconciliation/<transaction_id>",
+          "method": "GET",
+          "function": "get_reconciliation",
+          "line": 557
+        },
+        {
+          "path": "/fraud/analyse",
+          "method": "POST",
+          "function": "analyse_fraud",
+          "line": 576
+        },
+        {
+          "path": "/manual-matching/candidates",
+          "method": "GET",
+          "function": "search_manual_matching_candidates",
+          "line": 669
+        },
+        {
+          "path": "/fraud/assessments",
+          "method": "GET",
+          "function": "search_fraud_assessments",
+          "line": 779
+        },
+        {
+          "path": "/fraud/<transaction_id>",
+          "method": "GET",
+          "function": "get_fraud_assessment",
+          "line": 814
+        }
+      ]
+    },
+    {
+      "path": "pesaguard_backend_pipeline/api/dashboard_app.py",
+      "routes": [
+        {
+          "path": "/communications",
+          "method": "GET",
+          "function": "communications_console",
+          "line": 190
+        },
+        {
+          "path": "/communications/",
+          "method": "GET",
+          "function": "communications_console",
+          "line": 190
+        },
+        {
+          "path": "/communications/app.js",
+          "method": "GET",
+          "function": "communications_console_script",
+          "line": 198
+        },
+        {
+          "path": "/tenant/current",
+          "method": "ALL",
+          "function": "current_tenant_configuration",
+          "line": 1322
+        },
+        {
+          "path": "/tenant/current/locale",
+          "method": "ALL",
+          "function": "current_tenant_locale",
+          "line": 1336
+        },
+        {
+          "path": "/tenant/current/locale",
+          "method": "ALL",
+          "function": "update_current_tenant_locale",
+          "line": 1368
+        },
+        {
+          "path": "/tenant/current/user-locale",
+          "method": "ALL",
+          "function": "current_user_locale",
+          "line": 1387
+        },
+        {
+          "path": "/providers",
+          "method": "ALL",
+          "function": "list_providers",
+          "line": 1433
+        },
+        {
+          "path": "/api/v1/sources/health",
+          "method": "ALL",
+          "function": "list_source_health",
+          "line": 1451
+        },
+        {
+          "path": "/providers",
+          "method": "ALL",
+          "function": "providers",
+          "line": 1497
+        },
+        {
+          "path": "/providers/<provider_id>",
+          "method": "ALL",
+          "function": "get_provider",
+          "line": 1546
+        },
+        {
+          "path": "/api/v1/mpesa/configuration",
+          "method": "ALL",
+          "function": "get_mpesa_configuration",
+          "line": 1654
+        },
+        {
+          "path": "/mpesa/configuration",
+          "method": "ALL",
+          "function": "get_mpesa_configuration",
+          "line": 1654
+        },
+        {
+          "path": "/api/v1/mpesa/configuration",
+          "method": "ALL",
+          "function": "save_mpesa_configuration",
+          "line": 1673
+        },
+        {
+          "path": "/mpesa/configuration",
+          "method": "ALL",
+          "function": "save_mpesa_configuration",
+          "line": 1673
+        },
+        {
+          "path": "/api/v1/mpesa/configuration/test",
+          "method": "ALL",
+          "function": "test_mpesa_configuration",
+          "line": 1766
+        },
+        {
+          "path": "/mpesa/configuration/test",
+          "method": "ALL",
+          "function": "test_mpesa_configuration",
+          "line": 1766
+        },
+        {
+          "path": "/api/v1/integrations/mpesa/status",
+          "method": "ALL",
+          "function": "get_mpesa_integration_status",
+          "line": 1869
+        },
+        {
+          "path": "/api/v1/integrations/mpesa/services",
+          "method": "ALL",
+          "function": "list_mpesa_services",
+          "line": 1904
+        },
+        {
+          "path": "/api/v1/integrations/mpesa/services/<service_code>",
+          "method": "ALL",
+          "function": "get_mpesa_service",
+          "line": 1922
+        },
+        {
+          "path": "/api/v1/integrations/mpesa/callbacks",
+          "method": "ALL",
+          "function": "list_mpesa_callbacks",
+          "line": 1945
+        },
+        {
+          "path": "/api/v1/integrations/mpesa/verification-history",
+          "method": "ALL",
+          "function": "get_mpesa_verification_history",
+          "line": 1968
+        },
+        {
+          "path": "/api/v1/integrations/mpesa/validate",
+          "method": "ALL",
+          "function": "validate_mpesa_integration",
+          "line": 1996
+        },
+        {
+          "path": "/api/v1/integrations/mpesa/connect",
+          "method": "ALL",
+          "function": "connect_mpesa_integration",
+          "line": 2025
+        },
+        {
+          "path": "/api/v1/integrations/mpesa/detect",
+          "method": "ALL",
+          "function": "detect_mpesa_integration_services",
+          "line": 2148
+        },
+        {
+          "path": "/api/v1/integrations/mpesa/configure",
+          "method": "ALL",
+          "function": "configure_mpesa_service",
+          "line": 2182
+        },
+        {
+          "path": "/api/v1/integrations/mpesa/verify",
+          "method": "ALL",
+          "function": "verify_mpesa_integration",
+          "line": 2307
+        },
+        {
+          "path": "/api/v1/integrations/mpesa/stk-push",
+          "method": "ALL",
+          "function": "initiate_mpesa_stk_push",
+          "line": 2334
+        },
+        {
+          "path": "/api/v1/integrations/mpesa/stk-push/<request_id>",
+          "method": "ALL",
+          "function": "get_mpesa_stk_push_status",
+          "line": 2387
+        },
+        {
+          "path": "/api/v1/integrations/mpesa/operations/<service_code>",
+          "method": "ALL",
+          "function": "initiate_mpesa_operation",
+          "line": 2402
+        },
+        {
+          "path": "/api/v1/integrations/mpesa/operations/<service_code>/<request_id>",
+          "method": "ALL",
+          "function": "get_mpesa_operation_status",
+          "line": 2470
+        },
+        {
+          "path": "/api/v1/integrations/mpesa/credentials/rotate",
+          "method": "ALL",
+          "function": "rotate_mpesa_credentials",
+          "line": 2485
+        },
+        {
+          "path": "/api/v1/integrations/mpesa/services/<service_code>",
+          "method": "ALL",
+          "function": "update_mpesa_service_state",
+          "line": 2574
+        },
+        {
+          "path": "/api/v1/admin/integrations/mpesa",
+          "method": "ALL",
+          "function": "list_all_mpesa_integrations",
+          "line": 2615
+        },
+        {
+          "path": "/api/v1/admin/integrations/mpesa/<integration_id>/services/<service_code>",
+          "method": "ALL",
+          "function": "admin_update_mpesa_service_state",
+          "line": 2649
+        },
+        {
+          "path": "/providers/<provider_id>",
+          "method": "ALL",
+          "function": "provider_detail",
+          "line": 2687
+        },
+        {
+          "path": "/providers/<provider_id>/test-connection",
+          "method": "ALL",
+          "function": "provider_test_connection",
+          "line": 2726
+        },
+        {
+          "path": "/providers/<provider_id>/connection",
+          "method": "ALL",
+          "function": "provider_connection",
+          "line": 2805
+        },
+        {
+          "path": "/providers/<provider_id>/health",
+          "method": "ALL",
+          "function": "provider_health",
+          "line": 2851
+        },
+        {
+          "path": "/internal/v1/tenants/resolve",
+          "method": "GET",
+          "function": "resolve_developer_platform_tenant",
+          "line": 3182
+        },
+        {
+          "path": "/internal/v1/developer-api-keys/sync",
+          "method": "POST",
+          "function": "sync_developer_api_key",
+          "line": 3250
+        },
+        {
+          "path": "/internal/v1/keys/<key_id>/revoke",
+          "method": "POST",
+          "function": "revoke_developer_api_key",
+          "line": 3738
+        },
+        {
+          "path": "/internal/v1/keys/<key_id>/suspend",
+          "method": "POST",
+          "function": "suspend_developer_api_key",
+          "line": 3744
+        },
+        {
+          "path": "/livez",
+          "method": "ALL",
+          "function": "livez",
+          "line": 3821
+        },
+        {
+          "path": "/health",
+          "method": "ALL",
+          "function": "health",
+          "line": 3827
+        },
+        {
+          "path": "/readyz",
+          "method": "ALL",
+          "function": "health",
+          "line": 3827
+        },
+        {
+          "path": "/v1/settings",
+          "method": "ALL",
+          "function": "get_settings",
+          "line": 3836
+        },
+        {
+          "path": "/v1/settings",
+          "method": "ALL",
+          "function": "update_settings",
+          "line": 3845
+        },
+        {
+          "path": "/openapi.json",
+          "method": "ALL",
+          "function": "openapi_spec",
+          "line": 3884
+        },
+        {
+          "path": "/openapi.contract.json",
+          "method": "ALL",
+          "function": "openapi_contract",
+          "line": 3898
+        },
+        {
+          "path": "/docs",
+          "method": "ALL",
+          "function": "docs",
+          "line": 3904
+        },
+        {
+          "path": "/metrics",
+          "method": "ALL",
+          "function": "metrics",
+          "line": 3977
+        },
+        {
+          "path": "/api/v1/imports",
+          "method": "ALL",
+          "function": "list_imports",
+          "line": 3986
+        },
+        {
+          "path": "/api/v1/imports/source-activity",
+          "method": "ALL",
+          "function": "import_source_activity",
+          "line": 4048
+        },
+        {
+          "path": "/api/v1/imports",
+          "method": "ALL",
+          "function": "create_import",
+          "line": 4123
+        },
+        {
+          "path": "/api/v1/imports/<import_id>",
+          "method": "ALL",
+          "function": "get_import",
+          "line": 4217
+        },
+        {
+          "path": "/api/v1/expected-ledger/preview",
+          "method": "ALL",
+          "function": "preview_expected_ledger_import",
+          "line": 4288
+        },
+        {
+          "path": "/api/v1/expected-ledger/imports",
+          "method": "ALL",
+          "function": "list_expected_ledger_imports",
+          "line": 4305
+        },
+        {
+          "path": "/api/v1/expected-ledger/imports",
+          "method": "ALL",
+          "function": "create_expected_ledger_import",
+          "line": 4358
+        },
+        {
+          "path": "/api/v1/expected-ledger/imports/<import_id>",
+          "method": "ALL",
+          "function": "get_expected_ledger_import",
+          "line": 4407
+        },
+        {
+          "path": "/api/v1/metrics/merchants",
+          "method": "ALL",
+          "function": "merchant_metrics",
+          "line": 4437
+        },
+        {
+          "path": "/api/v1/lineage/transactions/<transaction_id>",
+          "method": "ALL",
+          "function": "transaction_lineage",
+          "line": 4472
+        },
+        {
+          "path": "/api/v1/catalog/datasets",
+          "method": "ALL",
+          "function": "catalog_datasets",
+          "line": 4499
+        },
+        {
+          "path": "/api/v1/catalog/datasets/<dataset_name>",
+          "method": "ALL",
+          "function": "catalog_dataset",
+          "line": 4506
+        },
+        {
+          "path": "/api/v1/operations/outbox",
+          "method": "ALL",
+          "function": "operations_outbox",
+          "line": 4515
+        },
+        {
+          "path": "/api/v1/operations/dead-letters/<dead_letter_id>/replay",
+          "method": "ALL",
+          "function": "replay_dead_letter",
+          "line": 4552
+        },
+        {
+          "path": "/tenants/<tenant_id>/settings",
+          "method": "ALL",
+          "function": "get_tenant_settings",
+          "line": 4727
+        },
+        {
+          "path": "/tenants/<tenant_id>/settings",
+          "method": "ALL",
+          "function": "update_tenant_settings",
+          "line": 4735
+        },
+        {
+          "path": "/discrepancies/<discrepancy_id>/resolve",
+          "method": "ALL",
+          "function": "resolve_discrepancy",
+          "line": 4762
+        },
+        {
+          "path": "/discrepancies/<discrepancy_id>/review",
+          "method": "ALL",
+          "function": "review_discrepancy",
+          "line": 4836
+        },
+        {
+          "path": "/discrepancies/bulk-resolve",
+          "method": "ALL",
+          "function": "bulk_resolve_discrepancies",
+          "line": 4895
+        },
+        {
+          "path": "/discrepancies/<discrepancy_id>/notes",
+          "method": "ALL",
+          "function": "save_notes",
+          "line": 4988
+        },
+        {
+          "path": "/discrepancies/<discrepancy_id>/assign",
+          "method": "ALL",
+          "function": "assign_discrepancy",
+          "line": 5066
+        },
+        {
+          "path": "/incidents/auto-escalate",
+          "method": "ALL",
+          "function": "auto_escalate_incidents",
+          "line": 5136
+        },
+        {
+          "path": "/incidents/filters/presets",
+          "method": "ALL",
+          "function": "incident_filter_presets",
+          "line": 5197
+        },
+        {
+          "path": "/api/v1/search/_definition",
+          "method": "ALL",
+          "function": "tenant_unified_search_definition",
+          "line": 5260
+        },
+        {
+          "path": "/api/v1/search",
+          "method": "ALL",
+          "function": "tenant_unified_search",
+          "line": 5445
+        },
+        {
+          "path": "/api/v1/dashboard/overview",
+          "method": "ALL",
+          "function": "tenant_dashboard_overview",
+          "line": 5670
+        },
+        {
+          "path": "/api/v1/dashboard/setup-status",
+          "method": "ALL",
+          "function": "tenant_dashboard_setup_status",
+          "line": 6139
+        },
+        {
+          "path": "/api/v1/reconciliation/certification",
+          "method": "ALL",
+          "function": "reconciliation_certification",
+          "line": 6247
+        }
+      ]
+    },
+    {
+      "path": "pesaguard_backend_pipeline/app.py",
+      "routes": [
+        {
+          "path": "/admin/tenant/<tenant_id>",
+          "method": "ALL",
+          "function": "admin_get_tenant",
+          "line": 164
+        },
+        {
+          "path": "/admin/tenant/<tenant_id>",
+          "method": "ALL",
+          "function": "admin_update_tenant",
+          "line": 170
+        },
+        {
+          "path": "/admin/tenant/<tenant_id>/residency",
+          "method": "ALL",
+          "function": "admin_get_residency",
+          "line": 178
+        },
+        {
+          "path": "/admin/tenant/<tenant_id>/locale",
+          "method": "ALL",
+          "function": "admin_set_locale",
+          "line": 184
+        },
+        {
+          "path": "/tenant/current",
+          "method": "ALL",
+          "function": "public_get_current_tenant",
+          "line": 196
+        },
+        {
+          "path": "/tenant/current/locale",
+          "method": "ALL",
+          "function": "public_get_current_locale",
+          "line": 210
+        },
+        {
+          "path": "/tenant/current/locale",
+          "method": "ALL",
+          "function": "public_set_current_tenant_locale",
+          "line": 232
+        },
+        {
+          "path": "/tenant/current/user-locale",
+          "method": "ALL",
+          "function": "public_set_user_locale",
+          "line": 246
+        },
+        {
+          "path": "/metrics",
+          "method": "ALL",
+          "function": "metrics",
+          "line": 458
+        },
+        {
+          "path": "/livez",
+          "method": "ALL",
+          "function": "livez",
+          "line": 474
+        },
+        {
+          "path": "/public/platform-config",
+          "method": "ALL",
+          "function": "public_platform_config",
+          "line": 480
+        },
+        {
+          "path": "/health",
+          "method": "ALL",
+          "function": "health",
+          "line": 496
+        },
+        {
+          "path": "/webhook/mpesa/confirmation",
+          "method": "ALL",
+          "function": "mpesa_confirmation",
+          "line": 504
+        },
+        {
+          "path": "/webhook/mpesa/<environment>/confirmation",
+          "method": "ALL",
+          "function": "mpesa_confirmation",
+          "line": 504
+        },
+        {
+          "path": "/api/v1/ingest/safaricom",
+          "method": "ALL",
+          "function": "ingest_safaricom_api_transaction",
+          "line": 642
+        },
+        {
+          "path": "/webhook/mpesa/<environment>/stk-push",
+          "method": "ALL",
+          "function": "mpesa_stk_push_callback",
+          "line": 671
+        },
+        {
+          "path": "/webhook/mpesa/validation",
+          "method": "ALL",
+          "function": "mpesa_validation",
+          "line": 703
+        },
+        {
+          "path": "/webhook/mpesa/<environment>/validation",
+          "method": "ALL",
+          "function": "mpesa_validation",
+          "line": 703
+        },
+        {
+          "path": "/ops/alerts",
+          "method": "ALL",
+          "function": "ops_alerts",
+          "line": 734
+        }
+      ]
+    },
+    {
+      "path": "pesaguard_backend_pipeline/app_1.py",
+      "routes": [
+        {
+          "path": "/health",
+          "method": "ALL",
+          "function": "health_check",
+          "line": 113
+        },
+        {
+          "path": "/api/discrepancies",
+          "method": "ALL",
+          "function": "list_discrepancies",
+          "line": 125
+        },
+        {
+          "path": "/api/stats/summary",
+          "method": "ALL",
+          "function": "summary",
+          "line": 199
+        }
+      ]
+    },
+    {
+      "path": "pesaguard_backend_pipeline/app_3_features.py",
+      "routes": [
+        {
+          "path": "/auth/verify",
+          "method": "ALL",
+          "function": "verify_token",
+          "line": 230
+        },
+        {
+          "path": "/auth/revoke",
+          "method": "ALL",
+          "function": "revoke_token",
+          "line": 247
+        },
+        {
+          "path": "/webhooks",
+          "method": "ALL",
+          "function": "create_webhook",
+          "line": 266
+        },
+        {
+          "path": "/webhooks",
+          "method": "ALL",
+          "function": "list_webhooks",
+          "line": 318
+        },
+        {
+          "path": "/webhooks/<webhook_id>",
+          "method": "ALL",
+          "function": "update_webhook",
+          "line": 345
+        },
+        {
+          "path": "/webhooks/<webhook_id>/deliveries",
+          "method": "ALL",
+          "function": "get_webhook_deliveries",
+          "line": 372
+        },
+        {
+          "path": "/escalation-rules",
+          "method": "ALL",
+          "function": "create_escalation_rule",
+          "line": 396
+        },
+        {
+          "path": "/escalation-rules",
+          "method": "ALL",
+          "function": "list_escalation_rules",
+          "line": 432
+        },
+        {
+          "path": "/escalation-rules/<rule_id>",
+          "method": "ALL",
+          "function": "update_escalation_rule",
+          "line": 450
+        },
+        {
+          "path": "/on-call/rotations",
+          "method": "ALL",
+          "function": "create_on_call_rotation",
+          "line": 470
+        },
+        {
+          "path": "/on-call/rotations/active",
+          "method": "ALL",
+          "function": "get_active_on_call",
+          "line": 507
+        },
+        {
+          "path": "/on-call/schedule/<operator_id>",
+          "method": "ALL",
+          "function": "get_operator_schedule",
+          "line": 528
+        },
+        {
+          "path": "/on-call/bulk",
+          "method": "ALL",
+          "function": "bulk_create_on_call",
+          "line": 550
+        },
+        {
+          "path": "/emails/reconciliation",
+          "method": "ALL",
+          "function": "send_reconciliation_email",
+          "line": 580
+        },
+        {
+          "path": "/emails/escalation",
+          "method": "ALL",
+          "function": "send_escalation_email",
+          "line": 612
+        },
+        {
+          "path": "/emails/history",
+          "method": "ALL",
+          "function": "get_email_history",
+          "line": 644
+        },
+        {
+          "path": "/search",
+          "method": "ALL",
+          "function": "advanced_search",
+          "line": 667
+        },
+        {
+          "path": "/search/filters",
+          "method": "ALL",
+          "function": "search_filters",
+          "line": 686
+        },
+        {
+          "path": "/search/structured",
+          "method": "ALL",
+          "function": "structured_search",
+          "line": 705
+        },
+        {
+          "path": "/public/customers/<tenant_id>/reconciliations",
+          "method": "ALL",
+          "function": "public_get_reconciliations",
+          "line": 737
+        },
+        {
+          "path": "/public/customers/<tenant_id>/reports",
+          "method": "ALL",
+          "function": "public_get_reports",
+          "line": 776
+        },
+        {
+          "path": "/bulk/assign",
+          "method": "ALL",
+          "function": "bulk_assign_incidents",
+          "line": 819
+        },
+        {
+          "path": "/bulk/escalate",
+          "method": "ALL",
+          "function": "bulk_escalate_incidents",
+          "line": 860
+        },
+        {
+          "path": "/auth/login",
+          "method": "ALL",
+          "function": "login",
+          "line": 195
+        }
+      ]
+    },
+    {
+      "path": "pesaguard_backend_pipeline/communications/operations_routes.py",
+      "routes": [
+        {
+          "path": "/messages",
+          "method": "GET",
+          "function": "messages_route",
+          "line": 47
+        },
+        {
+          "path": "/messages/<message_id>",
+          "method": "GET",
+          "function": "message_detail_route",
+          "line": 77
+        },
+        {
+          "path": "/saved-filters",
+          "method": "GET",
+          "function": "saved_filters_route",
+          "line": 102
+        },
+        {
+          "path": "/saved-filters",
+          "method": "POST",
+          "function": "create_saved_filter_route",
+          "line": 112
+        },
+        {
+          "path": "/saved-filters/<filter_id>",
+          "method": "DELETE",
+          "function": "delete_saved_filter_route",
+          "line": 134
+        },
+        {
+          "path": "/analytics/costs",
+          "method": "GET",
+          "function": "costs_route",
+          "line": 150
+        },
+        {
+          "path": "/providers/health",
+          "method": "GET",
+          "function": "provider_health_route",
+          "line": 165
+        },
+        {
+          "path": "/incidents",
+          "method": "GET",
+          "function": "incidents_route",
+          "line": 184
+        },
+        {
+          "path": "/incidents/<incident_id>/status",
+          "method": "POST",
+          "function": "incident_status_route",
+          "line": 200
+        },
+        {
+          "path": "/quotas",
+          "method": "GET",
+          "function": "quotas_route",
+          "line": 226
+        },
+        {
+          "path": "/quotas/<scope>",
+          "method": "PUT",
+          "function": "set_quota_route",
+          "line": 255
+        },
+        {
+          "path": "/webhook-events",
+          "method": "GET",
+          "function": "webhook_events_route",
+          "line": 280
+        },
+        {
+          "path": "/webhook-events/<event_id>/replay",
+          "method": "POST",
+          "function": "webhook_replay_route",
+          "line": 307
+        },
+        {
+          "path": "/webhook-events/<event_id>/ignore",
+          "method": "POST",
+          "function": "webhook_ignore_route",
+          "line": 326
+        },
+        {
+          "path": "/dead-letters",
+          "method": "GET",
+          "function": "dead_letters_route",
+          "line": 347
+        },
+        {
+          "path": "/dead-letters/<entry_id>/replay",
+          "method": "POST",
+          "function": "dead_letter_replay_route",
+          "line": 372
+        },
+        {
+          "path": "/campaigns/<campaign_id>/estimate",
+          "method": "POST",
+          "function": "campaign_estimate_route",
+          "line": 391
+        },
+        {
+          "path": "/campaigns/<campaign_id>/pause",
+          "method": "POST",
+          "function": "campaign_pause_route",
+          "line": 405
+        },
+        {
+          "path": "/campaigns/<campaign_id>/resume",
+          "method": "POST",
+          "function": "campaign_resume_route",
+          "line": 412
+        },
+        {
+          "path": "/campaigns/<campaign_id>/cancel",
+          "method": "POST",
+          "function": "campaign_cancel_route",
+          "line": 419
+        },
+        {
+          "path": "/flags",
+          "method": "GET",
+          "function": "flags_route",
+          "line": 428
+        },
+        {
+          "path": "/policy/preview",
+          "method": "POST",
+          "function": "policy_preview_route",
+          "line": 433
+        }
+      ]
+    },
+    {
+      "path": "pesaguard_backend_pipeline/communications/product_routes.py",
+      "routes": [
+        {
+          "path": "/templates",
+          "method": "GET",
+          "function": "templates",
+          "line": 34
+        },
+        {
+          "path": "/templates",
+          "method": "POST",
+          "function": "create_template_route",
+          "line": 44
+        },
+        {
+          "path": "/templates/<template_id>/approve",
+          "method": "POST",
+          "function": "approve_template_route",
+          "line": 60
+        },
+        {
+          "path": "/preferences/<path:recipient>",
+          "method": "PUT",
+          "function": "preference_route",
+          "line": 74
+        },
+        {
+          "path": "/consent/<path:recipient>",
+          "method": "PUT",
+          "function": "consent_route",
+          "line": 92
+        },
+        {
+          "path": "/otp",
+          "method": "POST",
+          "function": "issue_otp_route",
+          "line": 107
+        },
+        {
+          "path": "/otp/<challenge_id>/verify",
+          "method": "POST",
+          "function": "verify_otp_route",
+          "line": 121
+        },
+        {
+          "path": "/campaigns",
+          "method": "POST",
+          "function": "campaign_route",
+          "line": 135
+        },
+        {
+          "path": "/analytics",
+          "method": "GET",
+          "function": "analytics_route",
+          "line": 151
+        },
+        {
+          "path": "/search",
+          "method": "GET",
+          "function": "search_route",
+          "line": 165
+        },
+        {
+          "path": "/export",
+          "method": "GET",
+          "function": "export_route",
+          "line": 186
+        }
+      ]
+    },
+    {
+      "path": "pesaguard_backend_pipeline/communications/routes.py",
+      "routes": [
+        {
+          "path": "/api/v1/communications/sms",
+          "method": "POST",
+          "function": "send_sms",
+          "line": 27
+        },
+        {
+          "path": "/api/v1/communications/email",
+          "method": "POST",
+          "function": "send_email",
+          "line": 37
+        }
+      ]
+    },
+    {
+      "path": "pesaguard_backend_pipeline/dashboard/api/routes/export.py",
+      "routes": [
+        {
+          "path": "/export/csv",
+          "method": "ALL",
+          "function": "export_csv",
+          "line": 57
+        }
+      ]
+    },
+    {
+      "path": "pesaguard_backend_pipeline/export_routes.py",
+      "routes": [
+        {
+          "path": "/export/csv",
+          "method": "ALL",
+          "function": "export_csv",
+          "line": 52
+        },
+        {
+          "path": "/customers/<tenant_id>/deadletters",
+          "method": "ALL",
+          "function": "customer_deadletters",
+          "line": 115
+        },
+        {
+          "path": "/customers/<tenant_id>/reports",
+          "method": "ALL",
+          "function": "customer_reports",
+          "line": 147
+        },
+        {
+          "path": "/customers/<tenant_id>/audit",
+          "method": "ALL",
+          "function": "customer_audit",
+          "line": 177
+        },
+        {
+          "path": "/customers/<tenant_id>/transactions",
+          "method": "ALL",
+          "function": "customer_transactions",
+          "line": 206
+        },
+        {
+          "path": "/customers/<tenant_id>/transactions/<trans_id>",
+          "method": "ALL",
+          "function": "customer_transaction_detail",
+          "line": 244
+        }
+      ]
+    },
+    {
+      "path": "pesaguard_backend_pipeline/public_status.py",
+      "routes": [
+        {
+          "path": "/public/status",
+          "method": "GET",
+          "function": "public_status",
+          "line": 694
+        },
+        {
+          "path": "/public/status/history",
+          "method": "GET",
+          "function": "public_status_history",
+          "line": 704
+        },
+        {
+          "path": "/public/status/subscriptions",
+          "method": "POST",
+          "function": "subscribe",
+          "line": 708
+        },
+        {
+          "path": "/public/status/subscriptions/confirm",
+          "method": "POST",
+          "function": "confirm_subscription",
+          "line": 796
+        },
+        {
+          "path": "/public/status/subscriptions/preferences",
+          "method": "GET",
+          "function": "get_subscription_preferences",
+          "line": 825
+        },
+        {
+          "path": "/public/status/subscriptions/preferences",
+          "method": "POST",
+          "function": "update_subscription_preferences",
+          "line": 840
+        },
+        {
+          "path": "/public/status/subscriptions/unsubscribe",
+          "method": "POST",
+          "function": "unsubscribe",
+          "line": 894
+        },
+        {
+          "path": "/webhooks/resend",
+          "method": "POST",
+          "function": "resend_webhook",
+          "line": 919
+        },
+        {
+          "path": "/public/status/monitor",
+          "method": "POST",
+          "function": "monitor_status",
+          "line": 1026
+        }
+      ]
+    },
+    {
+      "path": "pesaguard_backend_pipeline/public_status_operations.py",
+      "routes": [
+        {
+          "path": "/public/status/incidents",
+          "method": "GET",
+          "function": "public_incidents",
+          "line": 554
+        },
+        {
+          "path": "/public/status/maintenance",
+          "method": "GET",
+          "function": "public_maintenance",
+          "line": 573
+        },
+        {
+          "path": "/internal/status/incidents",
+          "method": "GET",
+          "function": "internal_incidents",
+          "line": 622
+        },
+        {
+          "path": "/internal/status/maintenance",
+          "method": "GET",
+          "function": "internal_maintenance",
+          "line": 636
+        },
+        {
+          "path": "/internal/status/incidents",
+          "method": "POST",
+          "function": "create_incident",
+          "line": 650
+        },
+        {
+          "path": "/internal/status/incidents/<incident_id>",
+          "method": "PATCH",
+          "function": "patch_incident",
+          "line": 687
+        },
+        {
+          "path": "/internal/status/incidents/<incident_id>/updates",
+          "method": "POST",
+          "function": "update_incident",
+          "line": 739
+        },
+        {
+          "path": "/internal/status/maintenance",
+          "method": "POST",
+          "function": "create_maintenance",
+          "line": 775
+        },
+        {
+          "path": "/internal/status/maintenance/<maintenance_id>",
+          "method": "PATCH",
+          "function": "patch_maintenance",
+          "line": 815
+        },
+        {
+          "path": "/internal/status/maintenance/<maintenance_id>/updates",
+          "method": "POST",
+          "function": "update_maintenance",
+          "line": 879
+        },
+        {
+          "path": "/internal/status/heartbeat",
+          "method": "POST",
+          "function": "ingest_heartbeat",
+          "line": 910
+        }
+      ]
+    },
+    {
+      "path": "pesaguard_backend_pipeline/registry_datasource_routes.py",
+      "routes": [
+        {
+          "path": "/api/v1/organizations/<organization_id>/registry-lookup",
+          "method": "POST",
+          "function": "lookup_registry_evidence",
+          "line": 28
+        }
+      ]
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tenant_settings.py",
+      "routes": [
+        {
+          "path": "",
+          "method": "ALL",
+          "function": "get_tenant_settings",
+          "line": 35
+        },
+        {
+          "path": "",
+          "method": "ALL",
+          "function": "update_tenant_settings",
+          "line": 58
+        },
+        {
+          "path": "/test-alert",
+          "method": "ALL",
+          "function": "trigger_test_alert",
+          "line": 90
+        }
+      ]
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_audit_hardening.py",
+      "routes": [
+        {
+          "path": "/limited",
+          "method": "GET",
+          "function": "limited",
+          "line": 258
+        }
+      ]
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_auth_lifecycle.py",
+      "routes": [
+        {
+          "path": "/protected",
+          "method": "GET",
+          "function": "protected_workspace",
+          "line": 4581
+        }
+      ]
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_dev_auth_bypass.py",
+      "routes": [
+        {
+          "path": "/protected",
+          "method": "GET",
+          "function": "protected",
+          "line": 30
+        },
+        {
+          "path": "/protected",
+          "method": "GET",
+          "function": "protected",
+          "line": 57
+        },
+        {
+          "path": "/limited",
+          "method": "GET",
+          "function": "limited",
+          "line": 95
+        }
+      ]
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_fastapi_control_plane.py",
+      "routes": [
+        {
+          "path": "/discrepancies",
+          "method": "ALL",
+          "function": "discrepancies",
+          "line": 21
+        },
+        {
+          "path": "/auth/probe",
+          "method": "ALL",
+          "function": "authentication_probe",
+          "line": 25
+        },
+        {
+          "path": "/webhook/probe",
+          "method": "ALL",
+          "function": "webhook_probe",
+          "line": 29
+        }
+      ]
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_security_event_instrumentation.py",
+      "routes": [
+        {
+          "path": "/tenant/<tenant_id>",
+          "method": "ALL",
+          "function": "scoped_view",
+          "line": 158
+        },
+        {
+          "path": "/login",
+          "method": "ALL",
+          "function": "login",
+          "line": 295
+        },
+        {
+          "path": "/login",
+          "method": "ALL",
+          "function": "login",
+          "line": 321
+        }
+      ]
+    },
+    {
+      "path": "pesaguard_backend_pipeline/workflow_api.py",
+      "routes": [
+        {
+          "path": "/api/v1/approvals",
+          "method": "GET",
+          "function": "list_tenant_approval_reviews",
+          "line": 1041
+        },
+        {
+          "path": "/api/v1/analytics/data-quality-trends",
+          "method": "GET",
+          "function": "data_quality_trends",
+          "line": 1103
+        },
+        {
+          "path": "/api/v1/column-mappings/preview",
+          "method": "POST",
+          "function": "preview_column_mapping",
+          "line": 1206
+        },
+        {
+          "path": "/api/v1/validation-rules/preview",
+          "method": "POST",
+          "function": "preview_validation_rule",
+          "line": 1359
+        },
+        {
+          "path": "/api/v1/privacy-requests/<record_id>/execute",
+          "method": "POST",
+          "function": "execute_privacy_deletion",
+          "line": 1418
+        },
+        {
+          "path": "/api/v1/matching-rules/<record_id>",
+          "method": "DELETE",
+          "function": "disable_matching_rule",
+          "line": 1552
+        },
+        {
+          "path": "/api/v1/fraud-investigations/<record_id>/evidence",
+          "method": "POST",
+          "function": "append_investigation_evidence",
+          "line": 1583
+        },
+        {
+          "path": "/api/v1/support-cases/<record_id>",
+          "method": "PATCH",
+          "function": "update_support_case_draft",
+          "line": 1636
+        },
+        {
+          "path": "/api/v1/admin/support-cases/<record_id>/attachments/<attachment_id>",
+          "method": "GET",
+          "function": "download_admin_support_case_attachment",
+          "line": 1703
+        },
+        {
+          "path": "/api/v1/support-cases/<record_id>/attachments",
+          "method": "POST",
+          "function": "upload_support_case_attachment",
+          "line": 1742
+        },
+        {
+          "path": "/api/v1/support-cases/<record_id>/attachments/<attachment_id>",
+          "method": "GET",
+          "function": "download_support_case_attachment",
+          "line": 1869
+        },
+        {
+          "path": "/api/v1/support-cases/<record_id>/submit",
+          "method": "POST",
+          "function": "submit_support_case",
+          "line": 1909
+        },
+        {
+          "path": "/api/v1/admin/support-cases",
+          "method": "GET",
+          "function": "list_admin_support_cases",
+          "line": 1999
+        },
+        {
+          "path": "/api/v1/admin/support-cases/<record_id>",
+          "method": "PATCH",
+          "function": "update_admin_support_case",
+          "line": 2040
+        }
+      ]
+    }
+  ],
+  "limitations": [
+    "AST route discovery is incomplete for dynamically registered decorators.",
+    "Flask add_url_rule and runtime-generated registrations require caller tracing.",
+    "Compose and systemd files do not establish live deployment state.",
+    "Live external-caller evidence remains a deployment-only gate."
+  ]
+}

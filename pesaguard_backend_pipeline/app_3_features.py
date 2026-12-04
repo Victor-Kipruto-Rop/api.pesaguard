@@ -14,11 +14,9 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from flask import Flask, Response, jsonify, request, g
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
 from werkzeug.exceptions import HTTPException
 
+from pesaguard.infrastructure.database import create_database_engine, create_session_factory
 from action_audit import ActionAuditEntry
 from auth_rbac import AuthRBAC, get_current_user, require_auth, require_tenant_access
 from email_service import EmailService
@@ -43,20 +41,13 @@ DATABASE_URL = required_env("DATABASE_URL")
 
 def create_db_engine(url: str):
     """Create a robust database engine with appropriate pooling and timeout settings."""
-    if url.startswith("sqlite"):
-        engine = create_engine(
-            url,
-            connect_args={"check_same_thread": False},
-            poolclass=StaticPool,
-        )
-    else:
-        engine = create_engine(
-            url,
-            pool_pre_ping=True,
-            pool_size=int(os.getenv("DB_POOL_SIZE", "10")),
-            max_overflow=int(os.getenv("DB_MAX_OVERFLOW", "20")),
-            connect_args={"connect_timeout": 5} if "postgresql" in url else {},
-        )
+    engine = create_database_engine(
+        url,
+        pool_size=int(os.getenv("DB_POOL_SIZE", "10")),
+        max_overflow=int(os.getenv("DB_MAX_OVERFLOW", "20")),
+        connect_timeout=5,
+        sqlite_pool_mode="static",
+    )
     try:
         from metrics import instrument_engine_query_timing
         instrument_engine_query_timing(engine)
@@ -66,7 +57,7 @@ def create_db_engine(url: str):
 
 
 engine = create_db_engine(DATABASE_URL)
-SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
+SessionLocal = create_session_factory(engine)
 
 email_service = EmailService()
 settings_store = TenantSettingsStore()

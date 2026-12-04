@@ -13,9 +13,11 @@ from models import (
     PublicContactInternalNote,
     PublicContactMessage,
     PublicContactStatusHistory,
+    RequestAttachment,
     PublicRequestNotificationRead,
     PublicRequestTrackingSession,
 )
+from pesaguard.modules.support.attachment_scanning import AttachmentMalwareDetected
 from public_contact_lifecycle import record_initial_status, record_status_transition
 from public_request_tracking import (
     _session_token_hash,
@@ -27,8 +29,15 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 
+def test_legacy_request_tracking_import_is_canonical_module_alias():
+    import public_request_tracking as legacy
+    from pesaguard.modules.support import public_request_tracking as canonical
+
+    assert legacy is canonical
+
+
 @pytest.fixture()
-def request_tracking_client(monkeypatch):
+def request_tracking_client_factory(monkeypatch):
     monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "test")
     monkeypatch.setenv("OTP_HMAC_SECRET", "test-only-request-tracking-secret")
     monkeypatch.setenv("PESAGUARD_CONTACT_RECIPIENT", "team@example.com")
@@ -47,25 +56,42 @@ def request_tracking_client(monkeypatch):
             return True, {}
 
     monkeypatch.setattr(rate_limiter, "_redis_limiter", AllowedRedisLimiter())
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    Base.metadata.create_all(engine)
-    session_factory = sessionmaker(bind=engine, expire_on_commit=False)
+    engines = []
 
-    app = Flask(__name__)
-    app.config["TESTING"] = True
-    app.register_blueprint(
-        create_public_request_tracking_blueprint(
-            session_factory,
-            email_provider=ResendEmailProvider(),
+    def create_client(*, attachment_scanner=...):
+        engine = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
         )
-    )
-    with app.test_client() as client:
-        yield client, session_factory
-    engine.dispose()
+        engines.append(engine)
+        Base.metadata.create_all(engine)
+        session_factory = sessionmaker(bind=engine, expire_on_commit=False)
+        app = Flask(__name__)
+        app.config["TESTING"] = True
+        blueprint_options = {"email_provider": ResendEmailProvider()}
+        if attachment_scanner is not ...:
+            blueprint_options["attachment_scanner"] = attachment_scanner
+        app.register_blueprint(
+            create_public_request_tracking_blueprint(
+                session_factory,
+                **blueprint_options,
+            )
+        )
+        return app.test_client(), session_factory
+
+    yield create_client
+    for engine in engines:
+        engine.dispose()
+
+
+@pytest.fixture()
+def request_tracking_client(request_tracking_client_factory):
+    def clean_scan(stream):
+        stream.read()
+        stream.seek(0)
+
+    return request_tracking_client_factory(attachment_scanner=clean_scan)
 
 
 def _create_request(session_factory, *, email="customer@example.com"):
@@ -155,10 +181,19 @@ def test_guest_tracking_requires_email_otp_and_never_returns_internal_notes(
     assert invalid.status_code == valid.status_code == 202
     assert invalid.json == valid.json
     assert len(sent) == 1
+    cooldown_resend = client.post(
+        "/api/v1/public/requests/track/verification",
+        json={"reference": reference, "email": "customer@example.com"},
+    )
+    assert cooldown_resend.status_code == 202
+    assert cooldown_resend.json == valid.json
+    assert len(sent) == 1
     code = sent[0]["code"]
 
     session = session_factory()
-    challenge = session.query(CommunicationOtpChallenge).one()
+    challenges = session.query(CommunicationOtpChallenge).all()
+    assert len(challenges) == 1
+    challenge = challenges[0]
     assert challenge.code_hash != code
     assert code not in challenge.code_hash
     session.close()
@@ -488,3 +523,128 @@ def test_request_documents_are_streamed_private_and_request_scoped(
         ).count() == 1
         assert session.query(CommunicationOutboxEntry).count() == 1
     assert reference != other_reference
+
+
+def test_document_upload_fails_closed_when_malware_scanner_is_unavailable(
+    request_tracking_client_factory,
+    monkeypatch,
+):
+    client, session_factory = request_tracking_client_factory()
+    request_id, reference = _create_request(session_factory)
+    token = _create_tracking_token(session_factory, request_id)
+
+    class MemoryR2:
+        objects = {}
+
+        def put_stream(self, key, stream, _content_type):
+            self.objects[key] = stream.read()
+
+        def delete(self, key):
+            self.objects.pop(key, None)
+
+    monkeypatch.setattr("public_request_tracking.R2ObjectStore", MemoryR2)
+    response = client.post(
+        "/api/v1/public/requests/track/documents",
+        data={
+            "upload_id": str(uuid.uuid4()),
+            "file": (io.BytesIO(b"%PDF-1.7 safe sample"), "organization.pdf"),
+        },
+        headers={"Authorization": f"Bearer {token}"},
+        content_type="multipart/form-data",
+    )
+
+    assert response.status_code == 503
+    assert response.json["error"] == "attachment_scan_unavailable"
+    assert MemoryR2.objects == {}
+    with session_factory() as session:
+        assert session.query(RequestAttachment).filter_by(request_id=request_id).count() == 0
+
+
+def test_document_upload_rejects_malware_before_storage(
+    request_tracking_client_factory,
+    monkeypatch,
+):
+    def reject_scan(_stream):
+        raise AttachmentMalwareDetected("private scanner signature")
+
+    client, session_factory = request_tracking_client_factory(
+        attachment_scanner=reject_scan,
+    )
+    request_id, _ = _create_request(session_factory)
+    token = _create_tracking_token(session_factory, request_id)
+
+    class MemoryR2:
+        objects = {}
+
+        def put_stream(self, key, stream, _content_type):
+            self.objects[key] = stream.read()
+
+        def delete(self, key):
+            self.objects.pop(key, None)
+
+    monkeypatch.setattr("public_request_tracking.R2ObjectStore", MemoryR2)
+    response = client.post(
+        "/api/v1/public/requests/track/documents",
+        data={
+            "upload_id": str(uuid.uuid4()),
+            "file": (io.BytesIO(b"%PDF-1.7 infected sample"), "organization.pdf"),
+        },
+        headers={"Authorization": f"Bearer {token}"},
+        content_type="multipart/form-data",
+    )
+
+    assert response.status_code == 422
+    assert response.json["error"] == "attachment_rejected"
+    assert "private scanner signature" not in response.get_data(as_text=True)
+    assert MemoryR2.objects == {}
+    with session_factory() as session:
+        assert session.query(RequestAttachment).filter_by(request_id=request_id).count() == 0
+        assert session.query(PublicContactMessage).filter_by(
+            enquiry_id=request_id,
+            message_type="document_event",
+        ).count() == 0
+
+
+@pytest.mark.parametrize(
+    ("decision", "expected_status"),
+    [("confirmed", "closed"), ("requested_review", "reopened")],
+)
+def test_customer_resolution_decision_can_be_replayed(
+    request_tracking_client,
+    decision,
+    expected_status,
+):
+    client, session_factory = request_tracking_client
+    request_id, _ = _create_request(session_factory)
+    with session_factory() as session:
+        enquiry = session.query(PublicContactEnquiry).filter_by(id=request_id).one()
+        record_status_transition(session, enquiry, "resolved", actor_type="administrator")
+        session.commit()
+    token = _create_tracking_token(session_factory, request_id)
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+    }
+
+    first = client.post(
+        "/api/v1/public/requests/track/confirm-resolution",
+        json={"decision": decision},
+        headers=headers,
+    )
+    replay = client.post(
+        "/api/v1/public/requests/track/confirm-resolution",
+        json={"decision": decision},
+        headers=headers,
+    )
+
+    assert first.status_code == 200
+    assert replay.status_code == 200
+    assert replay.json == first.json
+    with session_factory() as session:
+        enquiry = session.query(PublicContactEnquiry).filter_by(id=request_id).one()
+        assert enquiry.status == expected_status
+        assert session.query(PublicContactStatusHistory).filter_by(
+            enquiry_id=request_id,
+            to_status=expected_status,
+        ).count() == 1
+        assert session.query(CommunicationOutboxEntry).count() == 1

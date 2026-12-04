@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import secrets
 import uuid
@@ -12,6 +13,7 @@ from action_audit import ActionAuditEntry
 from app_4_advanced_features import SessionLocal, _totp_code, app
 from auth_rbac import AuthRBAC, RefreshTokenRecord, RefreshTokenRotationInProgress, User, require_auth
 from communications.models import (
+    CommunicationEmailDeliveryCapability,
     CommunicationNotification,
     CommunicationOtpChallenge,
     CommunicationOutboxEntry,
@@ -32,6 +34,7 @@ from models import (
     OnboardingSubmission,
     OnboardingSubmissionRevision,
     OnboardingTimelineEvent,
+    OnboardingVerificationRequest,
     OnboardingProvisioningJob,
     OnboardingProvisioningStep,
     OnboardingReapplication,
@@ -75,11 +78,11 @@ def mock_transactional_email_delivery(monkeypatch):
         "send_login_security_otp_email",
         "send_welcome_onboarding_email",
         "send_new_login_detected_email",
-        "send_password_changed_email",
         "send_credentials_changed_email",
         "send_excess_otp_attempts_email",
     ):
         monkeypatch.setattr(advanced_features, mailer_name, accepted)
+    monkeypatch.setattr(advanced_features, "_send_password_changed_alert", lambda *_args: None)
 
 
 def _clean_user_email(email: str, tenant_id: str = "test-tenant"):
@@ -97,6 +100,143 @@ def test_onboarding_accepts_tax_identifier_as_unverified_text():
     assert advanced_features._validate_onboarding_data({
         "tax_identifier": "tax-reference / pending",
     }) is None
+
+
+def test_admin_application_detail_projects_encrypted_snapshot_without_provider_secrets():
+    import json
+
+    from pesaguard_backend_pipeline.data_protection import encrypt_value
+
+    tenant_id = f"application-detail-{uuid.uuid4().hex[:8]}"
+    organization_id = f"org-{uuid.uuid4().hex[:10]}"
+    submission_id = f"submission-{uuid.uuid4().hex[:10]}"
+    application_reference = f"PG-{uuid.uuid4().hex[:12].upper()}"
+    now = datetime.now(UTC)
+    with SessionLocal() as session:
+        session.add_all([
+            Organization(
+                id=organization_id,
+                tenant_id=tenant_id,
+                name="Application Detail Org",
+                slug=f"application-detail-{uuid.uuid4().hex[:8]}",
+                owner_user_id="application-detail-owner",
+                status="pending",
+            ),
+            OnboardingSubmission(
+                id=submission_id,
+                tenant_id=tenant_id,
+                organization_id=organization_id,
+                requested_by_user_id="application-detail-owner",
+                application_reference=application_reference,
+                onboarding_method="SELF_SERVICE",
+                application_status="SUBMITTED",
+                current_step="review",
+                organization_verification_status="SUBMITTED",
+                provisioning_status="NOT_STARTED",
+                integration_status="NOT_CONFIGURED",
+                review_status="submitted",
+                customer_status_explanation="Submitted for review.",
+                activation_workflow_id=f"approval-{uuid.uuid4().hex[:10]}",
+                idempotency_key=f"idempotency-{uuid.uuid4().hex}",
+                status="queued",
+                submitted_at=now,
+                created_at=now,
+                updated_at=now,
+            ),
+            OnboardingSubmissionRevision(
+                id=f"revision-{uuid.uuid4().hex[:10]}",
+                tenant_id=tenant_id,
+                organization_id=organization_id,
+                submission_id=submission_id,
+                revision_number=1,
+                submitted_by_user_id="application-detail-owner",
+                idempotency_key=f"revision-key-{uuid.uuid4().hex}",
+                status="SUBMITTED",
+                encrypted_snapshot=encrypt_value({
+                    "submitted_at": now.isoformat(),
+                    "agreements": {"terms": "v1"},
+                    "onboarding_data": {
+                        "organization_name": "Application Detail Org",
+                        "registration_number": "REG-123",
+                        "tax_identifier": "TAX-456",
+                        "organization_logo": "data:image/png;base64,private-image",
+                        "mpesa_configuration_draft": {"consumer_secret": "private-secret"},
+                        "financial_source_configurations": {"api_key": "private-key"},
+                        "verification_people": [{
+                            "name": "Director",
+                            "role": "director",
+                            "id_type": "national_id",
+                            "id_number": "12345678",
+                            "email": "director@example.com",
+                            "phone": "+254700000000",
+                            "api_key": "must-not-be-projected",
+                        }],
+                    },
+                    "documents": [{
+                        "id": "evidence-1",
+                        "document_type": "certificate_of_incorporation",
+                        "file_name": "certificate.pdf",
+                        "verification_status": "UPLOADED",
+                        "content_sha256": "private-hash",
+                    }],
+                }),
+                created_at=now,
+            ),
+        ])
+        session.commit()
+
+    reviewer = User(
+        user_id="reviewer",
+        username="reviewer",
+        tenant_id="default",
+        roles=["platform-admin"],
+        permissions=["manage:all_tenants"],
+    )
+    try:
+        with app.test_request_context(
+            f"/auth/onboarding/admin/applications/{application_reference}",
+            method="GET",
+        ):
+            g.user = reviewer
+            response, status = onboarding_workflow_routes.onboarding_admin_application_detail.__wrapped__(
+                application_reference,
+            )
+        assert status == 200
+        assert response.headers["Cache-Control"] == "private, no-store"
+        detail = response.get_json()["application"]["revision"]
+        profile = detail["profile"]
+        assert profile["registration_number"] == "REG-123"
+        assert profile["tax_identifier"] == "TAX-456"
+        assert profile["verification_people"] == [{
+            "name": "Director",
+            "role": "director",
+            "id_type": "national_id",
+            "id_number": "12345678",
+            "email": "director@example.com",
+            "phone": "+254700000000",
+        }]
+        assert "organization_logo" not in profile
+        assert "mpesa_configuration_draft" not in profile
+        assert "financial_source_configurations" not in profile
+        assert "api_key" not in json.dumps(profile)
+        assert detail["documents"] == [{
+            "id": "evidence-1",
+            "document_type": "certificate_of_incorporation",
+            "file_name": "certificate.pdf",
+            "verification_status": "UPLOADED",
+        }]
+        assert detail["agreement_versions"] == {"terms": "v1"}
+    finally:
+        with SessionLocal() as session:
+            session.query(OnboardingSubmission).filter_by(
+                tenant_id=tenant_id,
+                id=submission_id,
+            ).delete(synchronize_session=False)
+            session.query(Organization).filter_by(
+                tenant_id=tenant_id,
+                id=organization_id,
+            ).delete(synchronize_session=False)
+            session.commit()
 
 
 def test_onboarding_document_requirements_are_configurable_by_organization_type(monkeypatch):
@@ -225,8 +365,33 @@ def test_sign_in_options_supports_dashboard_get_contract(client):
 
     assert response.status_code == 200
     assert response.get_json()["password_enabled"] is True
-    assert response.get_json()["sso_providers"] == []
-    assert response.get_json()["sso_exchange_available"] is False
+    assert response.get_json()["social"] == ["google"]
+    assert "sso_providers" not in response.get_json()
+    assert "sso_exchange_available" not in response.get_json()
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("GET", "/auth/sso/oidc/authorize"),
+        ("GET", "/auth/sso/oidc/callback"),
+        ("GET", "/auth/sso/oidc/config"),
+        ("GET", "/auth/sso/policy"),
+        ("GET", "/auth/sso/providers"),
+        ("POST", "/auth/sso/oidc/token"),
+        ("POST", "/auth/sso/oidc/validate"),
+        ("POST", "/auth/sso/policy"),
+        ("POST", "/auth/sso/policy/review"),
+        ("POST", "/auth/sso/providers"),
+        ("GET", "/api/auth/sso/oidc/authorize"),
+        ("GET", "/api/v1/auth/sso/oidc/callback"),
+        ("POST", "/api/v1/auth/sso/oidc/token"),
+    ],
+)
+def test_enterprise_sso_endpoints_are_unavailable(client, method, path):
+    response = client.open(path, method=method, json={} if method == "POST" else None)
+
+    assert response.status_code == 404
 
 
 def test_refresh_cookie_is_http_only_secure_and_shared_by_production_subdomains(monkeypatch):
@@ -303,11 +468,17 @@ def test_refresh_without_a_token_is_classified_as_an_expired_session(client):
 
 def test_refresh_cookie_takes_precedence_over_a_stale_request_body_token(client):
     email = f"refresh-cookie-{uuid.uuid4().hex}@example.com"
-    tenant_id = f"refresh-cookie-{uuid.uuid4().hex[:8]}"
+    tenant_id = "default"
     device_id = f"refresh-device-{uuid.uuid4().hex[:8]}"
     registration = client.post(
         "/auth/register",
-        json={"username": "refresh-cookie", "email": email, "password": TEST_PASSWORD, "tenant_id": tenant_id},
+        json={
+            "username": "refresh-cookie",
+            "email": email,
+            "password": TEST_PASSWORD,
+            "tenant_id": tenant_id,
+            "terms_accepted": True,
+        },
     )
     assert registration.status_code == 201
     assert client.post(
@@ -410,6 +581,7 @@ def test_uncompleted_user_is_limited_to_onboarding_endpoints():
 
     with app.test_request_context(
         "/api/v1/auth/onboarding/progress",
+        method="POST",
         headers={"Authorization": "Bearer test"},
     ):
         g.user = principal
@@ -418,6 +590,7 @@ def test_uncompleted_user_is_limited_to_onboarding_endpoints():
     assert allowed_response == {"ok": True}
     with app.test_request_context(
         "/api/v1/auth/mfa/enroll",
+        method="POST",
         headers={"Authorization": "Bearer test"},
     ):
         g.user = principal
@@ -449,7 +622,7 @@ def test_unverified_user_is_limited_to_verification_endpoints():
 
 def test_onboarding_progress_validation_logs_only_safe_metadata(client, caplog):
     email = f"onboarding-validation-{uuid.uuid4().hex}@example.com"
-    tenant_id = f"onboarding-validation-{uuid.uuid4().hex[:8]}"
+    tenant_id = "default"
     username = f"onboarding-validation-{uuid.uuid4().hex[:12]}"
     registration = client.post(
         "/auth/register",
@@ -458,6 +631,7 @@ def test_onboarding_progress_validation_logs_only_safe_metadata(client, caplog):
             "email": email,
             "password": TEST_PASSWORD,
             "tenant_id": tenant_id,
+            "terms_accepted": True,
             "first_name": "Onboarding",
             "last_name": "Tester",
             "display_name": "Onboarding Tester",
@@ -784,7 +958,7 @@ def test_assigned_representative_can_prepare_safe_applicant_draft_with_attributi
 
 def test_fresh_onboarding_status_and_legacy_welcome_attention_are_normalized(client):
     email = f"onboarding-welcome-{uuid.uuid4().hex}@example.com"
-    tenant_id = f"onboarding-welcome-{uuid.uuid4().hex[:8]}"
+    tenant_id = "default"
     username = f"onboarding-welcome-{uuid.uuid4().hex[:12]}"
     registration = client.post(
         "/auth/register",
@@ -793,6 +967,7 @@ def test_fresh_onboarding_status_and_legacy_welcome_attention_are_normalized(cli
             "email": email,
             "password": TEST_PASSWORD,
             "tenant_id": tenant_id,
+            "terms_accepted": True,
             "first_name": "Welcome",
             "last_name": "Tester",
             "phone": "+254700000001",
@@ -1054,6 +1229,20 @@ def test_assisted_case_evidence_is_versioned_and_shared_with_its_administrator(c
             headers=evidence_headers,
         ).status_code == 409
 
+    with SessionLocal() as session:
+        uploaded_emails = session.query(CommunicationNotification).filter_by(
+            tenant_id=tenant_id,
+            template_id="email.catalog.document_uploaded_confirmation",
+        ).order_by(CommunicationNotification.created_at.asc()).all()
+        assert len(uploaded_emails) == 2
+        assert all(
+            notification.recipient == f"assisted-admin-{suffix}@example.com"
+            and notification.status == "queued"
+            and notification.metadata_json["catalog_key"] == "document_uploaded_confirmation"
+            and "encrypted-assisted-case" not in notification.message
+            for notification in uploaded_emails
+        )
+
     with monkeypatch.context() as foreign_operations_auth:
         foreign_operator = User(
             user_id=f"foreign-operations-{suffix}",
@@ -1102,6 +1291,12 @@ def test_assisted_case_evidence_is_versioned_and_shared_with_its_administrator(c
             session.query(OnboardingEvidenceDocument).filter(
                 OnboardingEvidenceDocument.id.in_(document_ids),
             ).delete(synchronize_session=False)
+        session.query(CommunicationOutboxEntry).filter_by(tenant_id=tenant_id).delete(
+            synchronize_session=False,
+        )
+        session.query(CommunicationNotification).filter_by(tenant_id=tenant_id).delete(
+            synchronize_session=False,
+        )
         session.query(AssistedOnboardingCase).filter_by(
             id=case_id,
             tenant_id=tenant_id,
@@ -1149,7 +1344,7 @@ def test_onboarding_progress_resumes_and_completion_is_idempotent(client, monkey
         or SimpleNamespace(ok=True, message_id="email-message", error_code=None),
     )
     email = f"onboarding-{uuid.uuid4().hex}@example.com"
-    tenant_id = f"onboarding-{uuid.uuid4().hex[:8]}"
+    tenant_id = "default"
     username = f"onboarding-{uuid.uuid4().hex[:12]}"
     registration = client.post(
         "/auth/register",
@@ -1158,6 +1353,7 @@ def test_onboarding_progress_resumes_and_completion_is_idempotent(client, monkey
             "email": email,
             "password": TEST_PASSWORD,
             "tenant_id": tenant_id,
+            "terms_accepted": True,
             "first_name": "Onboarding",
             "last_name": "Tester",
             "display_name": "Onboarding Tester",
@@ -1180,6 +1376,7 @@ def test_onboarding_progress_resumes_and_completion_is_idempotent(client, monkey
     )
     assert login.status_code == 200
     headers = {"Authorization": f"Bearer {login.get_json()['access_token']}"}
+    user_id = login.get_json()["user"]["id"]
 
     kra_verification = client.post(
         "/auth/onboarding/kra-pin/verify",
@@ -1208,7 +1405,7 @@ def test_onboarding_progress_resumes_and_completion_is_idempotent(client, monkey
     saved_data = {
         "organization_name": "Retained Name",
         "organization_type": "SACCO",
-        "registration_number": "BR-10422",
+        "registration_number": f"BR-{uuid.uuid4().hex[:8].upper()}",
         "tax_identifier": "A123456789B",
         "business_email": email,
         "contact_phone": "+254700000001",
@@ -1370,6 +1567,16 @@ def test_onboarding_progress_resumes_and_completion_is_idempotent(client, monkey
             headers={**operations_headers, "Idempotency-Key": reupload_key},
             json={"decision": "request_reupload", "reason": "Upload a current signed certificate."},
         ).status_code == 200
+        with SessionLocal() as session:
+            rejection_email = session.query(CommunicationNotification).filter_by(
+                tenant_id=tenant_id,
+                template_id="email.catalog.document_rejected",
+            ).one()
+            assert rejection_email.recipient == email.lower()
+            assert rejection_email.status == "queued"
+            assert "Upload a current signed certificate." in rejection_email.metadata_json["text"]
+            assert queued_document["file_name"] in rejection_email.metadata_json["text"]
+            assert "consumer_secret" not in rejection_email.metadata_json["html"]
 
     assert client.get("/auth/onboarding/admin/document-reviews").status_code in {401, 403}
     customer_evidence = client.get(
@@ -1391,6 +1598,53 @@ def test_onboarding_progress_resumes_and_completion_is_idempotent(client, monkey
     )
     assert third_upload.status_code == 201
     assert third_upload.get_json()["document"]["version"] == 3
+    with SessionLocal() as session:
+        uploaded_emails = session.query(CommunicationNotification).filter_by(
+            tenant_id=tenant_id,
+            recipient=email.lower(),
+            template_id="email.catalog.document_uploaded_confirmation",
+        ).all()
+        assert len(uploaded_emails) == 3
+        assert all(notification.recipient == email.lower() for notification in uploaded_emails)
+        assert {
+            notification.metadata_json["event_reference"] for notification in uploaded_emails
+        } == {
+            item["id"]
+            for item in (
+                uploaded_document.get_json()["document"],
+                replacement.get_json()["document"],
+                third_upload.get_json()["document"],
+            )
+        }
+    def reject_upload_notification(*_args, **_kwargs):
+        raise advanced_features._OnboardingEvidenceEmailQueueError("queue unavailable")
+
+    with monkeypatch.context() as queue_failure:
+        queue_failure.setattr(
+            advanced_features,
+            "_queue_onboarding_document_uploaded_email",
+            reject_upload_notification,
+        )
+        failed_upload = client.post(
+            "/auth/onboarding/verification-documents",
+            headers=headers,
+            data={
+                "document_type": "authorized_signatory_id",
+                "file": (
+                    BytesIO(replacement_content),
+                    "queue-failure.pdf",
+                    "application/pdf",
+                ),
+            },
+        )
+    assert failed_upload.status_code == 503
+    assert failed_upload.get_json()["error"]["code"] == "document_notification_failed"
+    assert len(r2_store.objects) == 3
+    with SessionLocal() as session:
+        assert session.query(OnboardingEvidenceDocument).filter_by(
+            tenant_id=tenant_id,
+            user_id=user_id,
+        ).count() == 3
     with monkeypatch.context() as operations_auth:
         operations_auth.setattr(
             AuthRBAC,
@@ -1475,9 +1729,8 @@ def test_onboarding_progress_resumes_and_completion_is_idempotent(client, monkey
     assert resumed["data"]["workspace_slug"] == saved_data["workspace_slug"]
     assert resumed["organization_id"] == organization_id
     assert resumed["step_statuses"]["organization"] == "COMPLETED"
-    assert resumed["data"]["registration_number"] == "BR-10422"
+    assert resumed["data"]["registration_number"] == saved_data["registration_number"]
 
-    user_id = login.get_json()["user"]["id"]
     with SessionLocal() as session:
         account = session.query(UserAccount).filter_by(id=user_id, tenant_id=tenant_id).one()
         attributes = dict(account.attributes or {})
@@ -1571,8 +1824,8 @@ def test_onboarding_progress_resumes_and_completion_is_idempotent(client, monkey
     ):
         g.user = refreshed_principal
         read_response, read_status = protected_dashboard_action()
-    assert read_status == 200
-    assert read_response == {"ok": True}
+    assert read_status == 403
+    assert read_response.get_json()["code"] == "ORGANIZATION_ACCESS_REQUIRED"
 
     with app.test_request_context(
         "/api/v1/integrations/mpesa/connect",
@@ -1582,7 +1835,7 @@ def test_onboarding_progress_resumes_and_completion_is_idempotent(client, monkey
         g.user = refreshed_principal
         blocked_financial_write, blocked_status = protected_dashboard_action()
     assert blocked_status == 403
-    assert blocked_financial_write.get_json()["code"] == "ORGANIZATION_VERIFICATION_REQUIRED"
+    assert blocked_financial_write.get_json()["code"] == "ORGANIZATION_ACCESS_REQUIRED"
 
     foreign_email = f"foreign-{uuid.uuid4().hex}@example.com"
     foreign_tenant = f"foreign-{uuid.uuid4().hex[:8]}"
@@ -1594,6 +1847,7 @@ def test_onboarding_progress_resumes_and_completion_is_idempotent(client, monkey
             "email": foreign_email,
             "password": TEST_PASSWORD,
             "tenant_id": foreign_tenant,
+            "terms_accepted": True,
             "first_name": "Foreign",
             "last_name": "Owner",
             "display_name": "Foreign Owner",
@@ -1615,6 +1869,7 @@ def test_onboarding_progress_resumes_and_completion_is_idempotent(client, monkey
         json={"username": foreign_email, "password": TEST_PASSWORD, "tenant_id": foreign_tenant},
     )
     assert foreign_login.status_code == 200
+    assert foreign_login.get_json()["user"]["tenant_id"] == foreign_tenant
     foreign_user_id = foreign_login.get_json()["user"]["id"]
     with SessionLocal() as session:
         foreign_account = session.query(UserAccount).filter_by(
@@ -1668,24 +1923,23 @@ def test_onboarding_progress_resumes_and_completion_is_idempotent(client, monkey
         headers=headers,
         json={"role": "read-only"},
     )
-    assert role_change.status_code == 200
-    assert email_payloads[-1]["template"] == "access_updated"
-    assert email_payloads[-1]["change"] == "role_changed"
-    assert email_payloads[-1]["to"] == target_email
+    assert role_change.status_code == 403
+    assert role_change.get_json()["code"] == "ORGANIZATION_ACCESS_REQUIRED"
     access_revoked = client.delete(
         f"/auth/onboarding/team/members/{member_id}",
         headers=headers,
     )
-    assert access_revoked.status_code == 200
-    assert email_payloads[-1]["template"] == "access_updated"
-    assert email_payloads[-1]["change"] == "access_revoked"
+    assert access_revoked.status_code == 403
+    assert access_revoked.get_json()["code"] == "ORGANIZATION_ACCESS_REQUIRED"
     with SessionLocal() as session:
         membership = session.query(OrganizationMembership).filter_by(
             id=member_id,
             tenant_id=tenant_id,
         ).one()
-        assert membership.active is False
+        assert membership.active is True
     with SessionLocal() as session:
+        session.query(CommunicationOutboxEntry).filter_by(tenant_id=tenant_id).delete()
+        session.query(CommunicationNotification).filter_by(tenant_id=tenant_id).delete()
         session.query(OnboardingEvidenceDocument).filter_by(user_id=user_id, tenant_id=tenant_id).delete()
         session.query(OrganizationMembership).filter_by(user_id=target_user_id, tenant_id=tenant_id).delete()
         session.query(UserAccount).filter_by(id=target_user_id, tenant_id=tenant_id).delete()
@@ -1709,7 +1963,7 @@ def test_verification_review_submission_and_decision_are_idempotent(client, monk
         or SimpleNamespace(ok=True, message_id="verification-update", error_code=None),
     )
     email = f"verification-review-{uuid.uuid4().hex}@example.com"
-    tenant_id = f"review-{uuid.uuid4().hex[:8]}"
+    tenant_id = "default"
     username = f"review-{uuid.uuid4().hex[:12]}"
     registration = client.post(
         "/auth/register",
@@ -1718,6 +1972,7 @@ def test_verification_review_submission_and_decision_are_idempotent(client, monk
             "email": email,
             "password": TEST_PASSWORD,
             "tenant_id": tenant_id,
+            "terms_accepted": True,
             "first_name": "Review",
             "last_name": "Tester",
             "display_name": "Review Tester",
@@ -1828,6 +2083,36 @@ def test_verification_review_submission_and_decision_are_idempotent(client, monk
     )
     assert authorization_upload.status_code == 201, authorization_upload.get_data(as_text=True)
 
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(id=user_id, tenant_id=tenant_id).one()
+        organization_id = (account.attributes or {}).get("organization_id")
+        assert organization_id
+        foreign_organization_evidence = session.query(OnboardingEvidenceDocument).filter_by(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            document_type="certificate_of_incorporation",
+            is_current=True,
+        ).one()
+        foreign_organization_evidence.organization_id = f"other-{uuid.uuid4().hex}"
+        session.commit()
+    cross_organization_submission = client.post(
+        "/auth/onboarding/verification/submit",
+        headers=auth_headers,
+    )
+    assert cross_organization_submission.status_code == 400
+    assert cross_organization_submission.get_json()["error"]["details"]["missing_document_types"] == [
+        "certificate_of_incorporation",
+    ]
+    with SessionLocal() as session:
+        foreign_organization_evidence = session.query(OnboardingEvidenceDocument).filter_by(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            document_type="certificate_of_incorporation",
+            is_current=True,
+        ).one()
+        foreign_organization_evidence.organization_id = organization_id
+        session.commit()
+
     first_submission = client.post("/auth/onboarding/verification/submit", headers=auth_headers)
     assert first_submission.status_code == 200
     for document_type in ("mpesa_account_proof", "bank_settlement_proof"):
@@ -1910,6 +2195,18 @@ def test_verification_review_submission_and_decision_are_idempotent(client, monk
         assert account.attributes["organization_verification"]["review_decision"]["idempotency_key"] == "review-decision-1"
         assert organization.status == "active"
         assert account.attributes["onboarding_activation"]["status"] == "ACTIVE"
+        activation_emails = session.query(CommunicationNotification).filter_by(
+            tenant_id=tenant_id,
+            template_id="email.catalog.organization_provisioned_successfully",
+        ).all()
+        assert len(activation_emails) == 1
+        activation_email = activation_emails[0]
+        assert activation_email.idempotency_key == f"workspace-activated/{user_id}/{organization.id}"
+        assert 'data-pesaguard-email-design="PG-E26"' in activation_email.metadata_json["html"]
+        activation_outbox = session.query(CommunicationOutboxEntry).filter_by(
+            notification_id=activation_email.id,
+        ).one()
+        assert activation_outbox.status == "pending"
     retry = client.post(
         f"/auth/review/onboarding-verification/{job_id}",
         headers=decision_headers,
@@ -1930,6 +2227,8 @@ def test_verification_review_submission_and_decision_are_idempotent(client, monk
         session.query(OnboardingEvidenceDocument).filter_by(
             user_id=user_id, tenant_id=tenant_id,
         ).delete()
+        session.query(CommunicationOutboxEntry).filter_by(tenant_id=tenant_id).delete()
+        session.query(CommunicationNotification).filter_by(tenant_id=tenant_id).delete()
         session.query(UserSession).filter_by(user_id=user_id, tenant_id=tenant_id).delete()
         session.query(UserIdentity).filter_by(email=email, tenant_id=tenant_id).delete()
         session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).delete()
@@ -1949,6 +2248,7 @@ def test_staging_registration_never_exposes_verification_token(client, monkeypat
             "email": email,
             "password": TEST_PASSWORD,
             "tenant_id": tenant_id,
+            "terms_accepted": True,
             "first_name": "Staging",
             "last_name": "User",
             "display_name": "Staging User",
@@ -2073,7 +2373,7 @@ def _retired_partner_management_test_is_cross_tenant_scoped_and_requires_ready_a
     assert missing_status == 404
 
     unready_email = f"unready-partner-{uuid.uuid4().hex}@example.com"
-    unready_tenant = f"unready-tenant-{uuid.uuid4().hex[:12]}"
+    unready_tenant = "default"
     with SessionLocal() as session:
         session.add(UserAccount(
             id=f"unready-user-{uuid.uuid4().hex[:12]}",
@@ -2121,11 +2421,14 @@ def _retired_partner_management_test_is_cross_tenant_scoped_and_requires_ready_a
 
 
 def test_onboarding_application_submission_is_persisted_and_tenant_isolated(client, monkeypatch):
-    import background_tasks
+    import importlib
     import json
     import r2_storage
 
     from pesaguard_backend_pipeline.data_protection import decrypt_value, encrypt_value
+    onboarding_queue = importlib.import_module(
+        "pesaguard.workers.onboarding.queue"
+    )
 
     class FakeOnboardingR2Store:
         def __init__(self):
@@ -2148,7 +2451,7 @@ def test_onboarding_application_submission_is_persisted_and_tenant_isolated(clie
     monkeypatch.setattr(r2_storage, "R2ObjectStore", FakeOnboardingR2Store)
     queue_result = {"status": "queued", "job_id": "job-onboarding-test"}
     monkeypatch.setattr(
-        background_tasks,
+        onboarding_queue,
         "enqueue_onboarding_submission",
         lambda *_args: dict(queue_result),
     )
@@ -2162,7 +2465,7 @@ def test_onboarding_application_submission_is_persisted_and_tenant_isolated(clie
         monkeypatch.delenv(f"{prefix}_URL", raising=False)
 
     email = f"application-{uuid.uuid4().hex}@example.com"
-    tenant_id = f"application-{uuid.uuid4().hex[:8]}"
+    tenant_id = "default"
     username = f"application-{uuid.uuid4().hex[:12]}"
     registration = client.post(
         "/auth/register",
@@ -2171,6 +2474,7 @@ def test_onboarding_application_submission_is_persisted_and_tenant_isolated(clie
             "email": email,
             "password": TEST_PASSWORD,
             "tenant_id": tenant_id,
+            "terms_accepted": True,
             "first_name": "Application",
             "last_name": "Owner",
             "display_name": "Application Owner",
@@ -2262,6 +2566,15 @@ def test_onboarding_application_submission_is_persisted_and_tenant_isolated(clie
             },
         )
         assert uploaded.status_code == 201, uploaded.get_data(as_text=True)
+
+    with SessionLocal() as session:
+        uploaded_emails = session.query(CommunicationNotification).filter_by(
+            tenant_id=tenant_id,
+            recipient=email.lower(),
+            template_id="email.catalog.document_uploaded_confirmation",
+        ).all()
+        assert len(uploaded_emails) == 4
+        assert all(notification.recipient == email.lower() for notification in uploaded_emails)
 
     assisted_case_id = f"assist-application-{uuid.uuid4().hex[:12]}"
     user_id = login.get_json()["user"]["id"]
@@ -2585,18 +2898,37 @@ def test_onboarding_application_submission_is_persisted_and_tenant_isolated(clie
     assert "Do not expose internal review notes." not in application_detail.get_data(as_text=True)
 
     with SessionLocal() as session:
+        upload_notifications = session.query(CommunicationNotification).filter_by(
+            tenant_id=tenant_id,
+            recipient=email.lower(),
+            template_id="email.catalog.document_uploaded_confirmation",
+        ).all()
+        assert len(upload_notifications) == 5
+        assert all(notification.status == "queued" for notification in upload_notifications)
         notification = session.query(CommunicationNotification).filter_by(
             tenant_id=tenant_id,
-            correlation_id=submission_id,
-            template_id="onboarding.application_submission_confirmation",
+            correlation_id=reference,
+            template_id="email.catalog.organization_application_submitted",
         ).one()
         assert notification.status == "queued"
         assert "Application Organization" in notification.metadata_json["html"]
         assert reference in notification.metadata_json["html"]
-        assert "Track Application Progress" in notification.metadata_json["html"]
-        assert "https://app.pesaguard.co.ke/onboarding/status" in notification.metadata_json["html"]
+        assert "View application" in notification.metadata_json["html"]
+        assert "https://app.pesaguard.co.ke/onboarding" in notification.metadata_json["html"]
         assert "consumer_secret" not in notification.metadata_json["html"]
         email_notification_id = notification.id
+
+    replay_result = api_core_jobs.process_onboarding_submission(
+        tenant_id,
+        organization_id,
+        submission_id,
+    )
+    assert replay_result["status"] == "submitted"
+    with SessionLocal() as session:
+        assert session.query(CommunicationNotification).filter_by(
+            tenant_id=tenant_id,
+            template_id="email.catalog.organization_application_submitted",
+        ).count() == 1
 
     from communications.core.exceptions import TransientCommunicationError
     from communications.core.interfaces import ProviderMessage
@@ -2611,11 +2943,12 @@ def test_onboarding_application_submission_is_persisted_and_tenant_isolated(clie
             )
 
     with SessionLocal() as session:
-        assert process_outbox_once(
+        processed = process_outbox_once(
             session,
             provider_factory=FailingEmailProvider,
             publish_events=False,
-        ) == 1
+        )
+        assert processed >= 1
         notification = session.query(CommunicationNotification).filter_by(
             id=email_notification_id,
         ).one()
@@ -2809,11 +3142,15 @@ def test_onboarding_application_submission_is_persisted_and_tenant_isolated(clie
     with SessionLocal() as session:
         notifications = session.query(CommunicationNotification).filter_by(
             tenant_id=tenant_id,
-            correlation_id=submission_id,
-            template_id="onboarding.application_submission_confirmation",
+            correlation_id=reference,
+            template_id="email.catalog.organization_application_submitted",
         ).order_by(CommunicationNotification.created_at.asc()).all()
         assert len(notifications) == 2
-        assert "updated organization application" in notifications[-1].metadata_json["subject"].lower()
+        assert notifications[0].idempotency_key != notifications[1].idempotency_key
+        assert all(
+            notification.metadata_json["catalog_key"] == "organization_application_submitted"
+            for notification in notifications
+        )
 
     platform_admin = User(
         user_id=f"onboarding-platform-admin-{uuid.uuid4().hex[:8]}",
@@ -2822,6 +3159,21 @@ def test_onboarding_application_submission_is_persisted_and_tenant_isolated(clie
         roles=["platform-admin"],
         permissions=["manage:all_tenants"],
     )
+    provisioning_admin_email = (
+        f"provisioning-admin-{uuid.uuid4().hex[:8]}@example.com"
+    )
+    with SessionLocal() as session:
+        session.add(UserAccount(
+            id=platform_admin.user_id,
+            tenant_id="platform-system",
+            username="Onboarding Operations Admin",
+            email=provisioning_admin_email,
+            roles=["platform-admin"],
+            permissions=["manage:all_tenants"],
+            attributes={"email_verified": True},
+            status="active",
+        ))
+        session.commit()
     with app.test_request_context(
         f"/auth/onboarding/admin/organizations/{organization_id}/provisioning",
         method="GET",
@@ -2846,8 +3198,47 @@ def test_onboarding_application_submission_is_persisted_and_tenant_isolated(clie
     ):
         g.user = platform_admin
         failed_retry, status_code = onboarding_workflow_routes.retry_onboarding_provisioning(organization_id)
-    assert status_code == 409
-    assert failed_retry.get_json()["application_status"] == "PROVISIONING_FAILED"
+    assert status_code == 202
+    assert failed_retry.get_json()["status"] == "queued"
+    assert onboarding_workflow_routes.process_queued_onboarding_provisioning(
+        SessionLocal,
+        now=datetime.now(UTC),
+    ) == {"claimed": 1, "completed": 0, "failed": 1}
+    with SessionLocal() as session:
+        failed_retry_submission = session.query(OnboardingSubmission).filter_by(
+            id=submission_id,
+        ).one()
+        assert failed_retry_submission.provisioning_status == "PROVISIONING_FAILED"
+    with SessionLocal() as session:
+        failed_job = session.query(OnboardingProvisioningJob).filter_by(
+            tenant_id=tenant_id,
+            organization_id=organization_id,
+        ).one()
+        failure_notice = session.query(CommunicationNotification).filter_by(
+            template_id="email.catalog.organization_provisioning_failed",
+            recipient=provisioning_admin_email,
+            correlation_id=(
+                f"{failed_job.id}-cycle-{failed_job.cycle_number}-failed"
+            ),
+        ).one()
+        failed_organization = session.query(Organization).filter_by(
+            id=organization_id,
+            tenant_id=tenant_id,
+        ).one()
+        assert failure_notice.tenant_id == "platform-system"
+        assert failed_organization.name in failure_notice.message
+        assert organization_id in failure_notice.message
+        assert reference in failure_notice.message
+        assert "workspace_activation_preconditions" in failure_notice.message
+        assert "Workspace activation requirements are unmet." in failure_notice.message
+        assert "activation_requirements_pending" not in failure_notice.message
+        assert (
+            f"https://admin.pesaguard.co.ke/onboarding?reference={reference}"
+            in failure_notice.message
+        )
+        assert session.query(CommunicationOutboxEntry).filter_by(
+            notification_id=failure_notice.id,
+        ).count() == 1
 
     with SessionLocal() as session:
         persisted = session.query(OnboardingSubmission).filter_by(id=submission_id).one()
@@ -2855,12 +3246,81 @@ def test_onboarding_application_submission_is_persisted_and_tenant_isolated(clie
         owner = session.query(UserAccount).filter_by(id=user_id, tenant_id=tenant_id).one()
         attributes = dict(owner.attributes or {})
         attributes["organization_verification"] = {"status": "verified"}
+        attributes["email_verified"] = True
+        owner.email = ""
         owner.attributes = attributes
         organization = session.query(Organization).filter_by(
             id=organization_id,
             tenant_id=tenant_id,
         ).one()
         organization.owner_user_id = owner.id
+        session.commit()
+    with app.test_request_context(
+        f"/auth/onboarding/admin/organizations/{organization_id}/provisioning/retry",
+        method="POST",
+        headers={"Authorization": "Bearer test"},
+    ):
+        g.user = platform_admin
+        missing_email_retry, status_code = onboarding_workflow_routes.retry_onboarding_provisioning(organization_id)
+    assert status_code == 202
+    assert missing_email_retry.get_json()["status"] == "queued"
+    assert onboarding_workflow_routes.process_queued_onboarding_provisioning(
+        SessionLocal,
+        now=datetime.now(UTC),
+    ) == {"claimed": 1, "completed": 0, "failed": 1}
+    with app.test_request_context(
+        f"/auth/onboarding/admin/organizations/{organization_id}/provisioning",
+        method="GET",
+        headers={"Authorization": "Bearer test"},
+    ):
+        g.user = platform_admin
+        missing_email_status, status_code = onboarding_workflow_routes.onboarding_provisioning_status(organization_id)
+    assert status_code == 200
+    assert missing_email_status.get_json()["activation_email"]["reason"] == "owner_email_missing"
+    with SessionLocal() as session:
+        owner = session.query(UserAccount).filter_by(id=user_id, tenant_id=tenant_id).one()
+        owner.email = email
+        owner.attributes = {**(owner.attributes or {}), "email_verified": False}
+        session.commit()
+    with app.test_request_context(
+        f"/auth/onboarding/admin/organizations/{organization_id}/provisioning/retry",
+        method="POST",
+        headers={"Authorization": "Bearer test"},
+    ):
+        g.user = platform_admin
+        unverified_retry, status_code = onboarding_workflow_routes.retry_onboarding_provisioning(organization_id)
+    assert status_code == 202
+    assert unverified_retry.get_json()["status"] == "queued"
+    assert onboarding_workflow_routes.process_queued_onboarding_provisioning(
+        SessionLocal,
+        now=datetime.now(UTC),
+    ) == {"claimed": 1, "completed": 0, "failed": 1}
+    with app.test_request_context(
+        f"/auth/onboarding/admin/organizations/{organization_id}/provisioning",
+        method="GET",
+        headers={"Authorization": "Bearer test"},
+    ):
+        g.user = platform_admin
+        email_block_status, status_code = onboarding_workflow_routes.onboarding_provisioning_status(organization_id)
+    assert status_code == 200
+    assert email_block_status.get_json()["activation_email"]["reason"] == "owner_email_not_verified"
+    with SessionLocal() as session:
+        organization = session.query(Organization).filter_by(
+            id=organization_id,
+            tenant_id=tenant_id,
+        ).one()
+        assert organization.status == "pending_verification"
+        assert (
+            session.query(CommunicationNotification)
+            .filter_by(
+                tenant_id=tenant_id,
+                template_id="email.catalog.organization_provisioned_successfully",
+            )
+            .one_or_none()
+            is None
+        )
+        owner = session.query(UserAccount).filter_by(id=user_id, tenant_id=tenant_id).one()
+        owner.attributes = {**(owner.attributes or {}), "email_verified": True}
         session.commit()
     monkeypatch.setattr(onboarding_workflow_routes, "_activate_workspace", activate_workspace)
     with app.test_request_context(
@@ -2870,21 +3330,30 @@ def test_onboarding_application_submission_is_persisted_and_tenant_isolated(clie
     ):
         g.user = platform_admin
         provisioning_retry, status_code = onboarding_workflow_routes.retry_onboarding_provisioning(organization_id)
-    assert status_code == 200
-    assert provisioning_retry.get_json()["application_status"] == "ACTIVE"
-    assert provisioning_retry.get_json()["provisioning_status"] == "ACTIVE"
+    assert status_code == 202
+    assert provisioning_retry.get_json()["status"] == "queued"
+    assert onboarding_workflow_routes.process_queued_onboarding_provisioning(
+        SessionLocal,
+        now=datetime.now(UTC),
+    ) == {"claimed": 1, "completed": 1, "failed": 0}
+    with SessionLocal() as session:
+        activated_retry_submission = session.query(OnboardingSubmission).filter_by(
+            id=submission_id,
+        ).one()
+        assert activated_retry_submission.application_status == "ACTIVE"
+        assert activated_retry_submission.provisioning_status == "ACTIVE"
     with SessionLocal() as session:
         job = session.query(OnboardingProvisioningJob).filter_by(
             tenant_id=tenant_id,
             organization_id=organization_id,
         ).one()
-        assert job.attempt_count == 2
+        assert job.attempt_count == 4
         assert job.status == "completed"
         steps = session.query(OnboardingProvisioningStep).filter_by(
             tenant_id=tenant_id,
             organization_id=organization_id,
             job_id=job.id,
-            attempt_number=2,
+            attempt_number=4,
         ).order_by(OnboardingProvisioningStep.step_order.asc()).all()
         assert [step.step_key for step in steps] == [
             "organization_validation",
@@ -2896,6 +3365,132 @@ def test_onboarding_application_submission_is_persisted_and_tenant_isolated(clie
         ]
         assert all(step.status == "completed" for step in steps)
         assert all(step.step_order > 0 for step in steps)
+        activation_email = (
+            session.query(CommunicationNotification)
+            .filter_by(
+                tenant_id=tenant_id,
+                template_id="email.catalog.organization_provisioned_successfully",
+            )
+            .one()
+        )
+        assert activation_email.channel == "email"
+        assert activation_email.recipient == email.lower()
+        assert activation_email.idempotency_key == f"workspace-activated/{user_id}/{organization_id}"
+        assert activation_email.metadata_json["catalog_key"] == "organization_provisioned_successfully"
+        assert activation_email.metadata_json["event_reference"] == organization_id
+        assert 'data-pesaguard-email-design="PG-E26"' in activation_email.metadata_json["html"]
+        assert "Review integration settings" in activation_email.metadata_json["text"]
+        assert activation_email.status == "queued"
+        outbox_entry = (
+            session.query(CommunicationOutboxEntry)
+            .filter_by(
+                notification_id=activation_email.id,
+            )
+            .one()
+        )
+        assert outbox_entry.status == "pending"
+        outbox_entry.status = "dead_letter"
+        activation_email.status = "dead_letter"
+        activation_email.failure_code = "PROVIDER_UNAVAILABLE"
+        activation_email.failure_reason = "Do not expose provider details."
+        session.commit()
+
+    with app.test_request_context(
+        f"/auth/onboarding/admin/organizations/{organization_id}/provisioning",
+        method="GET",
+        headers={"Authorization": "Bearer test"},
+    ):
+        g.user = platform_admin
+        provisioning_status, status_code = onboarding_workflow_routes.onboarding_provisioning_status(organization_id)
+    assert status_code == 200
+    email_status = provisioning_status.get_json()["activation_email"]
+    assert email_status == {
+        "status": "dead_letter",
+        "outbox_status": "dead_letter",
+        "attempt_count": 0,
+        "max_attempts": 5,
+        "failure_code": "PROVIDER_UNAVAILABLE",
+        "reason": None,
+        "retryable": True,
+    }
+    assert "owner@example.com" not in provisioning_status.get_data(as_text=True)
+    assert "Do not expose provider details." not in provisioning_status.get_data(as_text=True)
+
+    with SessionLocal() as session:
+        organization = session.query(Organization).filter_by(
+            id=organization_id,
+            tenant_id=tenant_id,
+        ).one()
+        organization.status = "pending_verification"
+        session.commit()
+    with app.test_request_context(
+        f"/auth/onboarding/admin/organizations/{organization_id}/provisioning",
+        method="GET",
+        headers={"Authorization": "Bearer test"},
+    ):
+        g.user = platform_admin
+        inactive_provisioning_status, status_code = onboarding_workflow_routes.onboarding_provisioning_status(organization_id)
+    assert status_code == 200
+    assert inactive_provisioning_status.get_json()["activation_email"]["retryable"] is False
+    with SessionLocal() as session:
+        organization = session.query(Organization).filter_by(
+            id=organization_id,
+            tenant_id=tenant_id,
+        ).one()
+        organization.status = "active"
+        session.commit()
+
+    with app.test_request_context(
+        f"/auth/onboarding/admin/organizations/{organization_id}/activation-email/retry",
+        method="POST",
+        headers={"Authorization": "Bearer test"},
+    ):
+        g.user = User("tenant-user", "tenant-user", tenant_id, ["owner"], ["read:communications"])
+        denied_retry, status_code = onboarding_workflow_routes.retry_workspace_activation_email(organization_id)
+    assert status_code == 403
+    assert denied_retry.get_json()["error"] == "insufficient_scope"
+
+    with app.test_request_context(
+        f"/auth/onboarding/admin/organizations/{organization_id}/activation-email/retry",
+        method="POST",
+        headers={"Authorization": "Bearer test"},
+    ):
+        g.user = platform_admin
+        email_retry, status_code = onboarding_workflow_routes.retry_workspace_activation_email(organization_id)
+    assert status_code == 202
+    assert email_retry.get_json()["status"] == "queued"
+    with app.test_request_context(
+        f"/auth/onboarding/admin/organizations/{organization_id}/activation-email/retry",
+        method="POST",
+        headers={"Authorization": "Bearer test"},
+    ):
+        g.user = platform_admin
+        idempotent_email_retry, status_code = onboarding_workflow_routes.retry_workspace_activation_email(organization_id)
+    assert status_code == 200
+    assert idempotent_email_retry.get_json()["status"] == "queued"
+    with SessionLocal() as session:
+        activation_email = (
+            session.query(CommunicationNotification)
+            .filter_by(
+                tenant_id=tenant_id,
+                template_id="email.catalog.organization_provisioned_successfully",
+            )
+            .one()
+        )
+        outbox_entry = (
+            session.query(CommunicationOutboxEntry)
+            .filter_by(
+                notification_id=activation_email.id,
+            )
+            .one()
+        )
+        assert activation_email.status == "queued"
+        assert outbox_entry.status == "pending"
+        retry_audit = session.query(ActionAuditEntry).filter_by(
+            tenant_id=tenant_id,
+            action="onboarding.activation_email_retry_queued",
+        ).one()
+        assert retry_audit.resource_id == organization_id
 
     foreign_email = f"foreign-application-{uuid.uuid4().hex}@example.com"
     foreign_tenant = f"foreign-app-{uuid.uuid4().hex[:8]}"
@@ -2907,6 +3502,7 @@ def test_onboarding_application_submission_is_persisted_and_tenant_isolated(clie
             "email": foreign_email,
             "password": TEST_PASSWORD,
             "tenant_id": foreign_tenant,
+            "terms_accepted": True,
             "first_name": "Foreign",
             "last_name": "Owner",
             "display_name": "Foreign Owner",
@@ -2928,6 +3524,7 @@ def test_onboarding_application_submission_is_persisted_and_tenant_isolated(clie
         json={"username": foreign_email, "password": TEST_PASSWORD, "tenant_id": foreign_tenant},
     )
     assert foreign_login.status_code == 200
+    assert foreign_login.get_json()["user"]["tenant_id"] == foreign_tenant
     foreign_headers = {"Authorization": f"Bearer {foreign_login.get_json()['access_token']}"}
 
     foreign_review = client.get(
@@ -2946,11 +3543,19 @@ def test_onboarding_application_submission_is_persisted_and_tenant_isolated(clie
         json={"organization_id": organization_id, "agreements": agreements},
     )
     assert foreign_submit.status_code == 404
+    with SessionLocal() as session:
+        session.query(CommunicationOutboxEntry).filter_by(tenant_id=tenant_id).delete(
+            synchronize_session=False,
+        )
+        session.query(CommunicationNotification).filter_by(tenant_id=tenant_id).delete(
+            synchronize_session=False,
+        )
+        session.commit()
 
 
 def test_register_verify_and_login(client):
     email = "newuser@example.com"
-    tenant_id = "test-tenant"
+    tenant_id = "default"
     _clean_user_email(email, tenant_id)
     response = client.post(
         "/auth/register",
@@ -2958,7 +3563,8 @@ def test_register_verify_and_login(client):
             "username": "newuser",
             "email": email,
             "password": TEST_PASSWORD,
-            "tenant_id": tenant_id,
+            "tenant_id": "default",
+            "terms_accepted": True,
             "first_name": "New",
             "last_name": "User",
             "display_name": "New User",
@@ -2991,7 +3597,12 @@ def test_register_verify_and_login(client):
 
     verify_response = client.post(
         "/auth/verify-email",
-        json={"email": email, "token": payload["verification_token"], "tenant_id": tenant_id},
+        json={
+            "email": email,
+            "token": payload["verification_token"],
+            "tenant_id": "untrusted-verification-tenant",
+            "verification_session_id": payload["verificationSessionId"],
+        },
     )
     assert verify_response.status_code == 200, verify_response.get_data(as_text=True)
     with SessionLocal() as session:
@@ -3006,9 +3617,54 @@ def test_register_verify_and_login(client):
         assert identity.status == "ACTIVE"
 
 
+def test_email_verification_rolls_back_identity_and_refresh_state_if_session_creation_fails(
+    client, monkeypatch
+):
+    email = "atomic-registration@example.com"
+    tenant_id = "default"
+    _clean_user_email(email, tenant_id)
+    registration = client.post(
+        "/auth/register",
+        json={
+            "username": email,
+            "email": email,
+            "password": TEST_PASSWORD,
+            "terms_accepted": True,
+        },
+    )
+    assert registration.status_code == 201
+    verification_code = registration.get_json()["verification_token"]
+    user_id = registration.get_json()["user"]["id"]
+
+    def fail_session_creation(*_args, **_kwargs):
+        raise RuntimeError("synthetic session persistence failure")
+
+    monkeypatch.setattr(advanced_features, "_create_session_record", fail_session_creation)
+    verified = client.post(
+        "/auth/verify-email",
+        json={"email": email, "token": verification_code, "tenant_id": tenant_id},
+    )
+
+    assert verified.status_code == 500
+    assert verified.get_json()["error"]["code"] == "session_creation_failed"
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(id=user_id, tenant_id=tenant_id).one()
+        challenge = session.query(CommunicationOtpChallenge).filter_by(
+            tenant_id=tenant_id,
+            recipient=email,
+            purpose="email_verification",
+        ).one()
+        assert account.attributes["email_verified"] is False
+        assert challenge.consumed_at is None
+        assert session.query(RefreshTokenRecord).filter_by(
+            user_id=user_id,
+            tenant_id=tenant_id,
+        ).count() == 0
+
+
 def test_unverified_login_requires_step_up_and_valid_email_code(client):
     email = f"unverified-login-{uuid.uuid4().hex}@example.com"
-    tenant_id = f"unverified-login-{uuid.uuid4().hex[:8]}"
+    tenant_id = "default"
     _clean_user_email(email, tenant_id)
     registration = client.post(
         "/auth/register",
@@ -3017,6 +3673,7 @@ def test_unverified_login_requires_step_up_and_valid_email_code(client):
             "email": email,
             "password": TEST_PASSWORD,
             "tenant_id": tenant_id,
+            "terms_accepted": True,
         },
     )
     assert registration.status_code == 201
@@ -3070,7 +3727,7 @@ def test_unverified_login_requires_step_up_and_valid_email_code(client):
 
 def test_registration_delivery_failure_is_reported_and_can_be_retried_immediately(client, monkeypatch):
     email = f"resend-retry-{uuid.uuid4().hex}@example.com"
-    tenant_id = f"resend-tenant-{uuid.uuid4().hex[:8]}"
+    tenant_id = "default"
     _clean_user_email(email, tenant_id)
     monkeypatch.setattr(
         advanced_features,
@@ -3100,6 +3757,7 @@ def test_registration_delivery_failure_is_reported_and_can_be_retried_immediatel
             "email": email,
             "password": TEST_PASSWORD,
             "tenant_id": tenant_id,
+            "terms_accepted": True,
         },
     )
     assert registration.status_code == 201
@@ -3112,7 +3770,7 @@ def test_registration_delivery_failure_is_reported_and_can_be_retried_immediatel
 
     resent = client.post(
         "/auth/verify-email/resend",
-        json={"email": email, "tenant_id": tenant_id},
+        json={"email": email, "tenant_id": "untrusted-resend-tenant"},
     )
     assert resent.status_code == 202
     assert resent.get_json()["delivery_status"] == "SENT"
@@ -3121,10 +3779,10 @@ def test_registration_delivery_failure_is_reported_and_can_be_retried_immediatel
     _clean_user_email(email, tenant_id)
 
 
-def test_verification_sends_welcome_once_and_login_alert_failure_does_not_block(client, monkeypatch):
+def test_verification_sends_welcome_once_and_new_device_alert_queues_without_blocking_login(client, monkeypatch):
     email = f"login-alert-{uuid.uuid4().hex}@example.com"
     username = f"login-alert-{uuid.uuid4().hex[:10]}"
-    tenant_id = f"login-alert-tenant-{uuid.uuid4().hex[:8]}"
+    tenant_id = "default"
     _clean_user_email(email, tenant_id)
     welcome_calls = []
     login_alert_calls = []
@@ -3158,6 +3816,7 @@ def test_verification_sends_welcome_once_and_login_alert_failure_does_not_block(
             "email": email,
             "password": TEST_PASSWORD,
             "tenant_id": tenant_id,
+            "terms_accepted": True,
             "first_name": "Alex",
             "last_name": "Example",
             "display_name": "Alex Example",
@@ -3188,18 +3847,26 @@ def test_verification_sends_welcome_once_and_login_alert_failure_does_not_block(
         json={"email": email, "password": TEST_PASSWORD, "tenant_id": tenant_id},
     )
     assert login.status_code == 200
-    assert len(login_alert_calls) == 1
-    assert login_alert_calls[0]["ip_address"] == "203.0.113.17"
-    assert login_alert_calls[0]["country"] == "KE"
-    assert login_alert_calls[0]["device"] == "Chrome on Windows"
-    assert login_alert_calls[0]["login_event_id"] == login.get_json()["session_id"]
+    assert login_alert_calls == []
+    with SessionLocal() as session:
+        notification = session.query(CommunicationNotification).filter_by(
+            tenant_id=tenant_id,
+            recipient=email,
+            template_id="email.catalog.new_device_sign_in",
+        ).one()
+        assert notification.status == "queued"
+        assert notification.metadata_json["event_reference"] == login.get_json()["session_id"]
+        outbox = session.query(CommunicationOutboxEntry).filter_by(
+            notification_id=notification.id,
+        ).one()
+        assert outbox.status == "pending"
     _clean_user_email(email, tenant_id)
 
 
 def test_email_verification_lockout_sends_one_security_alert(client, monkeypatch):
     email = f"otp-lockout-{uuid.uuid4().hex}@example.com"
     username = f"otp-lockout-{uuid.uuid4().hex[:10]}"
-    tenant_id = f"otp-lockout-tenant-{uuid.uuid4().hex[:8]}"
+    tenant_id = "default"
     _clean_user_email(email, tenant_id)
     alerts = []
     monkeypatch.setattr(
@@ -3224,6 +3891,7 @@ def test_email_verification_lockout_sends_one_security_alert(client, monkeypatch
             "email": email,
             "password": TEST_PASSWORD,
             "tenant_id": tenant_id,
+            "terms_accepted": True,
         },
     )
     assert registration.status_code == 201
@@ -3258,7 +3926,7 @@ def test_login_alert_device_names_cover_mobile_and_linux_user_agents():
 def test_session_expiry_step_up_issues_and_verifies_a_fresh_otp(client, monkeypatch):
     email = "stepup-user@example.com"
     username = "stepup-user"
-    tenant_id = "test-tenant"
+    tenant_id = "default"
     _clean_user_email(email, tenant_id)
 
     registration = client.post(
@@ -3268,6 +3936,7 @@ def test_session_expiry_step_up_issues_and_verifies_a_fresh_otp(client, monkeypa
             "email": email,
             "password": TEST_PASSWORD,
             "tenant_id": tenant_id,
+            "terms_accepted": True,
             "first_name": "Stepup",
             "last_name": "User",
             "display_name": "Stepup User",
@@ -3359,7 +4028,7 @@ def test_session_expiry_step_up_issues_and_verifies_a_fresh_otp(client, monkeypa
 def test_session_step_up_attempt_limit_sends_security_alert(client, monkeypatch):
     email = f"stepup-lockout-{uuid.uuid4().hex}@example.com"
     username = f"stepup-lockout-{uuid.uuid4().hex[:12]}"
-    tenant_id = "stepup-lockout-tenant"
+    tenant_id = "default"
     registration = client.post(
         "/auth/register",
         json={
@@ -3367,6 +4036,7 @@ def test_session_step_up_attempt_limit_sends_security_alert(client, monkeypatch)
             "email": email,
             "password": TEST_PASSWORD,
             "tenant_id": tenant_id,
+            "terms_accepted": True,
         },
     )
     assert registration.status_code == 201
@@ -3445,10 +4115,16 @@ def test_authenticated_api_routes_require_verified_email(client, monkeypatch):
 
 def test_refresh_rotation_and_reuse_revoke_the_entire_family(client):
     email = f"refresh-user-{uuid.uuid4().hex}@example.com"
-    tenant_id = "refresh-tenant"
+    tenant_id = "default"
     registration = client.post(
         "/auth/register",
-        json={"username": "refresh-user", "email": email, "password": TEST_PASSWORD, "tenant_id": tenant_id},
+        json={
+            "username": "refresh-user",
+            "email": email,
+            "password": TEST_PASSWORD,
+            "tenant_id": tenant_id,
+            "terms_accepted": True,
+        },
     )
     assert registration.status_code == 201
     assert client.post(
@@ -3518,11 +4194,17 @@ def test_refresh_rotation_and_reuse_revoke_the_entire_family(client):
 
 def test_password_reset_and_lockout(client, monkeypatch):
     email = "resetuser@example.com"
-    tenant_id = "test-tenant"
+    tenant_id = "default"
     _clean_user_email(email, tenant_id)
     registration = client.post(
         "/auth/register",
-        json={"username": "resetuser", "email": email, "password": "OriginalPass123!", "tenant_id": tenant_id},
+        json={
+            "username": "resetuser",
+            "email": email,
+            "password": "OriginalPass123!",
+            "tenant_id": tenant_id,
+            "terms_accepted": True,
+        },
     ).get_json()
     assert client.post(
         "/auth/verify-email",
@@ -3571,11 +4253,17 @@ def test_password_reset_and_lockout(client, monkeypatch):
 
 def test_expired_password_and_reset_revoke_existing_session(client):
     email = "expireduser@example.com"
-    tenant_id = "test-tenant"
+    tenant_id = "default"
     _clean_user_email(email, tenant_id)
     registration = client.post(
         "/auth/register",
-        json={"username": "expireduser", "email": email, "password": "OriginalPass123!", "tenant_id": tenant_id},
+        json={
+            "username": "expireduser",
+            "email": email,
+            "password": "OriginalPass123!",
+            "tenant_id": tenant_id,
+            "terms_accepted": True,
+        },
     ).get_json()
     assert client.post(
         "/auth/verify-email",
@@ -3609,12 +4297,18 @@ def test_totp_recovery_email_and_reset_workflow(client, monkeypatch):
     monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "development")
     monkeypatch.setenv("PESAGUARD_ENV", "development")
     email = f"mfauser-{uuid.uuid4().hex}@example.com"
-    tenant_id = "test-tenant"
+    tenant_id = "default"
     _clean_user_email(email, tenant_id)
 
     registration_response = client.post(
         "/auth/register",
-        json={"username": "mfauser", "email": email, "password": "OriginalPass123!", "tenant_id": tenant_id},
+        json={
+            "username": "mfauser",
+            "email": email,
+            "password": "OriginalPass123!",
+            "tenant_id": tenant_id,
+            "terms_accepted": True,
+        },
     )
     registration = registration_response.get_json()
     if "verification_token" not in registration:
@@ -3688,6 +4382,22 @@ def test_totp_recovery_email_and_reset_workflow(client, monkeypatch):
         json={"challenge_id": reset_body["challenge_id"], "code": reset_body["verification_code"]},
     )
     assert reset_confirm.status_code == 200, reset_confirm.get_data(as_text=True)
+    with SessionLocal() as session:
+        disabled_email = session.query(CommunicationNotification).filter_by(
+            tenant_id=tenant_id,
+            recipient=email,
+            template_id="email.catalog.mfa_disabled",
+        ).one()
+        assert disabled_email.status == "queued"
+        assert disabled_email.metadata_json["catalog_key"] == "mfa_disabled"
+        session.query(CommunicationOutboxEntry).filter_by(
+            tenant_id=tenant_id,
+            notification_id=disabled_email.id,
+        ).delete(synchronize_session=False)
+        session.query(CommunicationNotification).filter_by(id=disabled_email.id).delete(
+            synchronize_session=False,
+        )
+        session.commit()
 
     after_reset = client.post(
         "/auth/login",
@@ -3704,7 +4414,7 @@ def test_onboarding_invitation_acceptance_attaches_the_owner_and_stays_tenant_sc
     from pesaguard_backend_pipeline.data_protection import encrypt_value
 
     email = f"onboarding-invite-{uuid.uuid4().hex}@example.com"
-    tenant_id = f"onboarding-invite-{uuid.uuid4().hex[:8]}"
+    tenant_id = "default"
     username = f"onboarding-invite-{uuid.uuid4().hex[:12]}"
     registration = client.post(
         "/auth/register",
@@ -3713,6 +4423,7 @@ def test_onboarding_invitation_acceptance_attaches_the_owner_and_stays_tenant_sc
             "email": email,
             "password": TEST_PASSWORD,
             "tenant_id": tenant_id,
+            "terms_accepted": True,
             "first_name": "Invited",
             "last_name": "Administrator",
             "display_name": "Invited Administrator",
@@ -3964,6 +4675,149 @@ def test_onboarding_invitation_acceptance_attaches_the_owner_and_stays_tenant_sc
     assert cross_tenant_acceptance.status_code == 404
 
 
+def test_team_invitation_acceptance_queues_catalog_email_for_verified_inviter(client, monkeypatch):
+    monkeypatch.setenv(
+        "PESAGUARD_EMAIL_DELIVERY_ENCRYPTION_KEY",
+        base64.b64encode(b"t" * 32).decode(),
+    )
+    monkeypatch.setenv("PESAGUARD_EMAIL_DELIVERY_KEY_VERSION", "1")
+    from pesaguard.workers.notifications.delivery_capabilities import (
+        create_invitation_issuance_capability,
+    )
+
+    suffix = uuid.uuid4().hex[:10]
+    tenant_id = f"team-invite-{suffix}"
+    inviter_id = f"inviter-{suffix}"
+    invitee_id = f"invitee-{suffix}"
+    organization_id = f"org-team-invite-{suffix}"
+    invitation_id = f"invite-team-{suffix}"
+    token = secrets.token_urlsafe(32)
+    now = datetime.now(UTC)
+    with SessionLocal() as session:
+        session.add_all([
+            UserAccount(
+                id=inviter_id,
+                tenant_id=tenant_id,
+                username="Verified Workspace Owner",
+                email=f"inviter-{suffix}@example.com",
+                attributes={"email_verified": True, "display_name": "Workspace Owner"},
+                status="active",
+            ),
+            UserAccount(
+                id=invitee_id,
+                tenant_id=tenant_id,
+                username="Invited Finance Member",
+                email=f"invitee-{suffix}@example.com",
+                attributes={"email_verified": True, "display_name": "Finance Member"},
+                status="active",
+            ),
+            Organization(
+                id=organization_id,
+                tenant_id=tenant_id,
+                name="Team Invitation Organization",
+                slug=f"team-invite-{suffix}",
+                owner_user_id=inviter_id,
+                status="active",
+                settings={},
+            ),
+            OrganizationMembership(
+                id=f"membership-owner-{suffix}",
+                tenant_id=tenant_id,
+                user_id=inviter_id,
+                organization_id=organization_id,
+                role="owner",
+                active=True,
+            ),
+            OrganizationInvitation(
+                id=invitation_id,
+                tenant_id=tenant_id,
+                organization_id=organization_id,
+                email=f"invitee-{suffix}@example.com",
+                role="finance",
+                invitation_type="team",
+                purpose="TEAM_MEMBER",
+                token_digest=hashlib.sha256(token.encode("utf-8")).hexdigest(),
+                status="pending",
+                provider_status="accepted",
+                invited_by_user_id=inviter_id,
+                created_at=now,
+                expires_at=now + timedelta(days=1),
+            ),
+        ])
+        invitation = session.get(OrganizationInvitation, invitation_id)
+        create_invitation_issuance_capability(session, invitation, token)
+        session.commit()
+
+    invitee = User(
+        user_id=invitee_id,
+        username="Invited Finance Member",
+        tenant_id=tenant_id,
+        roles=[],
+        permissions=[],
+    )
+    headers = {"Authorization": "Bearer team-invitation-acceptance"}
+    with monkeypatch.context() as auth:
+        auth.setattr(
+            AuthRBAC,
+            "verify_token",
+            classmethod(lambda _cls, _token: invitee),
+        )
+        accepted = client.post(
+            "/auth/invitations/accept",
+            headers=headers,
+            json={"token": token},
+        )
+    assert accepted.status_code == 200, accepted.get_data(as_text=True)
+    with SessionLocal() as session:
+        notification = session.query(CommunicationNotification).filter_by(
+            tenant_id=tenant_id,
+            template_id="email.catalog.invitation_accepted",
+        ).one()
+        outbox = session.query(CommunicationOutboxEntry).filter_by(
+            tenant_id=tenant_id,
+            notification_id=notification.id,
+        ).one()
+        membership = session.query(OrganizationMembership).filter_by(
+            tenant_id=tenant_id,
+            organization_id=organization_id,
+            user_id=invitee_id,
+        ).one()
+        assert membership.role == "finance"
+        assert membership.active is True
+        assert session.query(CommunicationEmailDeliveryCapability).filter_by(
+            related_invitation_id=invitation_id,
+        ).count() == 0
+        assert notification.recipient == f"inviter-{suffix}@example.com"
+        assert notification.status == "queued"
+        assert notification.metadata_json["catalog_key"] == "invitation_accepted"
+        assert notification.metadata_json["event_reference"] == invitation_id
+        assert "Finance Member" in notification.metadata_json["text"]
+        assert outbox.status == "pending"
+        session.query(CommunicationOutboxEntry).filter_by(tenant_id=tenant_id).delete(
+            synchronize_session=False,
+        )
+        session.query(CommunicationNotification).filter_by(tenant_id=tenant_id).delete(
+            synchronize_session=False,
+        )
+        session.query(OrganizationInvitation).filter_by(
+            id=invitation_id,
+            tenant_id=tenant_id,
+        ).delete(synchronize_session=False)
+        session.query(OrganizationMembership).filter_by(
+            tenant_id=tenant_id,
+            organization_id=organization_id,
+        ).delete(synchronize_session=False)
+        session.query(Organization).filter_by(
+            id=organization_id,
+            tenant_id=tenant_id,
+        ).delete(synchronize_session=False)
+        session.query(UserAccount).filter(
+            UserAccount.tenant_id == tenant_id,
+            UserAccount.id.in_([inviter_id, invitee_id]),
+        ).delete(synchronize_session=False)
+        session.commit()
+
+
 def test_assisted_case_profile_edits_validate_sync_draft_org_and_audit_changes():
     import json
 
@@ -4134,7 +4988,118 @@ def test_assisted_case_profile_edits_validate_sync_draft_org_and_audit_changes()
     assert response.get_json()["error"] == "invalid_case_status"
 
 
+def test_expired_team_invitation_queues_catalog_email_for_invited_recipient(client, monkeypatch):
+    suffix = uuid.uuid4().hex[:10]
+    tenant_id = f"expired-team-invite-{suffix}"
+    inviter_id = f"inviter-{suffix}"
+    invitee_id = f"invitee-{suffix}"
+    organization_id = f"org-expired-team-invite-{suffix}"
+    invitation_id = f"invite-expired-{suffix}"
+    token = f"expired-team-invitation-{uuid.uuid4().hex}"
+    now = datetime.now(UTC)
+    with SessionLocal() as session:
+        session.add_all([
+            UserAccount(
+                id=inviter_id,
+                tenant_id=tenant_id,
+                username="Verified Workspace Owner",
+                email=f"inviter-{suffix}@example.com",
+                attributes={"email_verified": True},
+                status="active",
+            ),
+            UserAccount(
+                id=invitee_id,
+                tenant_id=tenant_id,
+                username="Invited Finance Member",
+                email=f"invitee-{suffix}@example.com",
+                attributes={"email_verified": True},
+                status="active",
+            ),
+            Organization(
+                id=organization_id,
+                tenant_id=tenant_id,
+                name="Expired Invitation Organization",
+                slug=f"expired-team-invite-{suffix}",
+                owner_user_id=inviter_id,
+                status="active",
+                settings={},
+            ),
+            OrganizationInvitation(
+                id=invitation_id,
+                tenant_id=tenant_id,
+                organization_id=organization_id,
+                email=f"invitee-{suffix}@example.com",
+                role="finance",
+                invitation_type="team",
+                purpose="TEAM_MEMBER",
+                token_digest=hashlib.sha256(token.encode("utf-8")).hexdigest(),
+                status="pending",
+                provider_status="accepted",
+                invited_by_user_id=inviter_id,
+                created_at=now - timedelta(days=8),
+                expires_at=now - timedelta(minutes=1),
+            ),
+        ])
+        session.commit()
+
+    invitee = User(
+        user_id=invitee_id,
+        username="Invited Finance Member",
+        tenant_id=tenant_id,
+        roles=[],
+        permissions=[],
+    )
+    with monkeypatch.context() as auth:
+        auth.setattr(
+            AuthRBAC,
+            "verify_token",
+            classmethod(lambda _cls, _token: invitee),
+        )
+        response = client.post(
+            "/auth/invitations/accept",
+            headers={"Authorization": "Bearer expired-invitation"},
+            json={"token": token},
+        )
+    assert response.status_code == 410
+    with SessionLocal() as session:
+        invitation = session.query(OrganizationInvitation).filter_by(
+            id=invitation_id,
+            tenant_id=tenant_id,
+        ).one()
+        notification = session.query(CommunicationNotification).filter_by(
+            tenant_id=tenant_id,
+            template_id="email.catalog.invitation_expired",
+        ).one()
+        outbox = session.query(CommunicationOutboxEntry).filter_by(
+            notification_id=notification.id,
+        ).one()
+        in_app_notice = session.query(OnboardingInAppNotification).filter_by(
+            tenant_id=tenant_id,
+            user_id=invitee_id,
+            notification_type="account_security",
+            title="Organization invitation expired",
+        ).one()
+        assert invitation.status == "expired"
+        assert notification.recipient == f"invitee-{suffix}@example.com"
+        assert notification.status == "queued"
+        assert token not in notification.metadata_json["text"]
+        assert outbox.status == "pending"
+        assert in_app_notice.organization_id == organization_id
+        session.delete(invitation)
+        session.query(Organization).filter_by(
+            id=organization_id,
+            tenant_id=tenant_id,
+        ).delete(synchronize_session=False)
+        session.query(UserAccount).filter_by(tenant_id=tenant_id).delete(synchronize_session=False)
+        session.commit()
+
+
 def test_operations_can_list_resend_and_revoke_onboarding_invitations(monkeypatch):
+    monkeypatch.setenv(
+        "PESAGUARD_EMAIL_DELIVERY_ENCRYPTION_KEY",
+        base64.b64encode(b"i" * 32).decode(),
+    )
+    monkeypatch.setenv("PESAGUARD_EMAIL_DELIVERY_KEY_VERSION", "1")
     tenant_id = f"invitation-management-{uuid.uuid4().hex[:8]}"
     organization_id = f"org-{uuid.uuid4().hex[:12]}"
     invitation_id = f"invite-{uuid.uuid4().hex[:12]}"
@@ -4237,6 +5202,9 @@ def test_operations_can_list_resend_and_revoke_onboarding_invitations(monkeypatc
         rotated_digest = invitation.token_digest
         assert rotated_digest != original_digest
         assert rotated_digest == hashlib.sha256(sent_tokens[0].encode("utf-8")).hexdigest()
+        assert session.query(CommunicationEmailDeliveryCapability).filter_by(
+            related_invitation_id=invitation_id,
+        ).count() == 0
         assert invitation.status == "pending"
         assert invitation.provider_status == "accepted"
         expires_at = invitation.expires_at
@@ -4356,6 +5324,22 @@ def test_rejected_application_reapplication_appeal_and_tenant_lifecycle():
         roles=["owner"],
         permissions=[],
     )
+    with app.test_request_context(
+        f"/auth/onboarding/submission/{application_reference}",
+        method="GET",
+    ):
+        g.user = applicant
+        applicant_status, applicant_status_code = (
+            advanced_features.get_onboarding_submission.__wrapped__(application_reference)
+        )
+    assert applicant_status_code == 200
+    status_body = applicant_status.get_json()
+    assert status_body["customer_reason"] == "Please replace the missing verification documents."
+    assert status_body["reapplication_allowed"] is True
+    assert status_body["appeal_allowed"] is True
+    assert status_body["appeal_deadline"] == decision.appeal_deadline.isoformat()
+    assert "Evidence package incomplete." not in applicant_status.get_data(as_text=True)
+
     with app.test_request_context(
         "/auth/onboarding/access-resolution",
         method="GET",
@@ -4560,9 +5544,22 @@ def test_tenant_lifecycle_preserves_membership_state_and_blocks_suspended_access
     )
     assert suspended.status_code == 200
     assert suspended.get_json()["status"] == "suspended"
+    assert suspended.get_json()["email_notification_status"] == "queued"
     assert revoked_users == [(owner_id, "tenant suspend")]
 
     with SessionLocal() as session:
+        status_email = session.query(CommunicationNotification).filter_by(
+            tenant_id=tenant_id,
+            template_id="email.catalog.organization_status_changed",
+        ).one()
+        status_outbox = session.query(CommunicationOutboxEntry).filter_by(
+            tenant_id=tenant_id,
+            notification_id=status_email.id,
+        ).one()
+        assert status_email.recipient == "owner@example.com"
+        assert status_email.status == "queued"
+        assert "Customer requested a temporary pause." in status_email.metadata_json["text"]
+        assert status_outbox.status == "pending"
         memberships = session.query(OrganizationMembership).filter_by(
             tenant_id=tenant_id,
             organization_id=organization_id,
@@ -4619,6 +5616,7 @@ def test_tenant_lifecycle_preserves_membership_state_and_blocks_suspended_access
     )
     assert reactivated.status_code == 200
     assert reactivated.get_json()["status"] == "active"
+    assert reactivated.get_json()["email_notification_status"] == "queued"
 
     with SessionLocal() as session:
         memberships = session.query(OrganizationMembership).filter_by(
@@ -4651,6 +5649,18 @@ def test_tenant_lifecycle_preserves_membership_state_and_blocks_suspended_access
     )
     assert suspended_again.status_code == 200
     with SessionLocal() as session:
+        assert session.query(CommunicationNotification).filter_by(
+            tenant_id=tenant_id,
+            template_id="email.catalog.organization_status_changed",
+        ).count() == 3
+        session.query(CommunicationOutboxEntry).filter_by(tenant_id=tenant_id).delete(
+            synchronize_session=False,
+        )
+        session.query(CommunicationNotification).filter_by(tenant_id=tenant_id).delete(
+            synchronize_session=False,
+        )
+        session.commit()
+    with SessionLocal() as session:
         submission = session.query(OnboardingSubmission).filter_by(
             tenant_id=tenant_id,
             organization_id=organization_id,
@@ -4664,6 +5674,350 @@ def test_tenant_lifecycle_preserves_membership_state_and_blocks_suspended_access
     )
     assert reactivation_without_submission.status_code == 409
     assert reactivation_without_submission.get_json()["error"] == "reactivation_approval_not_ready"
+
+
+def test_account_email_change_notifies_both_addresses_after_verification(client, monkeypatch):
+    tenant_id = f"email-change-{uuid.uuid4().hex[:8]}"
+    user_id = f"email-change-user-{uuid.uuid4().hex[:8]}"
+    session_id = f"email-change-session-{uuid.uuid4().hex[:8]}"
+    organization_id = f"email-change-org-{uuid.uuid4().hex[:8]}"
+    old_email = f"old-{uuid.uuid4().hex[:8]}@example.test"
+    new_email = f"new-{uuid.uuid4().hex[:8]}@example.test"
+    with SessionLocal() as session:
+        account = UserAccount(
+            id=user_id,
+            tenant_id=tenant_id,
+            username="Email change user",
+            email=old_email,
+            roles=["operator"],
+            permissions=[],
+            attributes={
+                "email_verified": True,
+                "onboarding_completed": True,
+                "organization_id": organization_id,
+            },
+            mfa_enabled=True,
+            status="active",
+        )
+        organization = Organization(
+            id=organization_id,
+            tenant_id=tenant_id,
+            name="Email Change Organization",
+            slug=organization_id,
+            owner_user_id=user_id,
+            status="active",
+        )
+        membership = OrganizationMembership(
+            id=f"membership-{organization_id}",
+            tenant_id=tenant_id,
+            user_id=user_id,
+            organization_id=organization_id,
+            role="owner",
+            active=True,
+        )
+        session.add_all([account, organization, membership])
+        _upsert = advanced_features._upsert_user_identity(session, account, email_verified=True)
+        session.add(UserSession(
+            id=session_id,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            active=True,
+            state="ACTIVE",
+            issued_at=datetime.now(UTC),
+            last_activity_at=datetime.now(UTC),
+            session_metadata={},
+        ))
+        session.commit()
+
+    principal = User(
+        user_id=user_id,
+        username="Email change user",
+        tenant_id=tenant_id,
+        roles=["operator"],
+        permissions=[],
+        session_id=session_id,
+    )
+    monkeypatch.setattr(AuthRBAC, "verify_token", classmethod(lambda _cls, _token: principal))
+    monkeypatch.setattr(advanced_features, "_verify_mfa_code", lambda *_args: True)
+    monkeypatch.setattr(
+        advanced_features,
+        "_evaluate_session_risk",
+        lambda **_kwargs: {"action": "allow", "signals": {}},
+    )
+    monkeypatch.setattr(advanced_features, "_allow_test_verification_tokens", lambda: True)
+    sent = []
+
+    def accepted_email(**kwargs):
+        sent.append(kwargs)
+        return SimpleNamespace(ok=True, message_id="email-change-otp", error_code=None, error_reason=None)
+
+    monkeypatch.setattr(advanced_features, "send_email_change_verification_email", accepted_email)
+
+    requested = client.post(
+        "/auth/account/email/change/request",
+        headers={"Authorization": "Bearer email-change-session"},
+        json={"email": f"  {new_email.upper()}  ", "mfa_code": "123456"},
+    )
+    assert requested.status_code == 202, requested.get_data(as_text=True)
+    body = requested.get_json()
+    assert body["status"] == "verification_required"
+    assert body["masked_email"]
+    assert sent[0]["to"] == new_email
+    assert len(sent[0]["code"]) == 6
+
+    changed = client.post(
+        "/auth/account/email/change/verify",
+        headers={"Authorization": "Bearer email-change-session"},
+        json={
+            "verification_session_id": body["verification_session_id"],
+            "code": sent[0]["code"],
+            "mfa_code": "123456",
+        },
+    )
+    assert changed.status_code == 200, changed.get_data(as_text=True)
+    assert changed.get_json()["email"] == new_email
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(id=user_id, tenant_id=tenant_id).one()
+        identity = session.query(UserIdentity).filter_by(user_id=user_id, tenant_id=tenant_id).one()
+        notifications = session.query(CommunicationNotification).filter_by(
+            tenant_id=tenant_id,
+            template_id="email.catalog.account_email_changed",
+        ).all()
+        by_recipient = {notification.recipient: notification for notification in notifications}
+        outboxes = session.query(CommunicationOutboxEntry).filter_by(
+            tenant_id=tenant_id,
+        ).all()
+        assert account.email == identity.email == new_email
+        assert identity.email_verified is True
+        assert set(by_recipient) == {old_email, new_email}
+        assert new_email in by_recipient[new_email].message
+        assert old_email not in by_recipient[new_email].message
+        assert new_email not in by_recipient[old_email].message
+        assert by_recipient[new_email].idempotency_key == (
+            f"account-email-changed/{user_id}/{body['verification_session_id']}"
+        )
+        assert by_recipient[old_email].idempotency_key == (
+            f"account-email-changed/{user_id}/{body['verification_session_id']}/previous"
+        )
+        assert len(outboxes) == 2
+        assert all(outbox.status == "pending" for outbox in outboxes)
+        in_app_notices = session.query(OnboardingInAppNotification).filter_by(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            notification_type="account_security",
+        ).all()
+        assert len(in_app_notices) == 1
+        assert in_app_notices[0].title == "Account email changed"
+        assert in_app_notices[0].href == "https://app.pesaguard.co.ke/dashboard"
+
+    duplicate = client.post(
+        "/auth/account/email/change/verify",
+        headers={"Authorization": "Bearer email-change-session"},
+        json={
+            "verification_session_id": body["verification_session_id"],
+            "code": sent[0]["code"],
+            "mfa_code": "123456",
+        },
+    )
+    assert duplicate.status_code == 400
+    with SessionLocal() as session:
+        conflicting_account = UserAccount(
+            id=f"existing-email-{uuid.uuid4().hex[:8]}",
+            tenant_id=tenant_id,
+            username="Existing account",
+            email=f"existing-{uuid.uuid4().hex[:8]}@example.test",
+            roles=["operator"],
+            permissions=[],
+            attributes={"email_verified": True},
+            status="active",
+        )
+        session.add(conflicting_account)
+        advanced_features._upsert_user_identity(session, conflicting_account, email_verified=True)
+        conflicting_email = conflicting_account.email
+        session.commit()
+        assert session.query(CommunicationNotification).filter_by(
+            tenant_id=tenant_id,
+            template_id="email.catalog.account_email_changed",
+        ).count() == 2
+    conflict = client.post(
+        "/auth/account/email/change/request",
+        headers={"Authorization": "Bearer email-change-session"},
+        json={"email": conflicting_email, "mfa_code": "123456"},
+    )
+    assert conflict.status_code == 409
+    assert len(sent) == 1
+    with SessionLocal() as session:
+        session.query(CommunicationOutboxEntry).filter_by(tenant_id=tenant_id).delete(
+            synchronize_session=False,
+        )
+        session.query(CommunicationNotification).filter_by(tenant_id=tenant_id).delete(
+            synchronize_session=False,
+        )
+        session.query(CommunicationOtpChallenge).filter_by(tenant_id=tenant_id).delete(
+            synchronize_session=False,
+        )
+        session.query(UserSession).filter_by(tenant_id=tenant_id).delete(synchronize_session=False)
+        session.query(OrganizationMembership).filter_by(tenant_id=tenant_id).delete(synchronize_session=False)
+        session.query(Organization).filter_by(tenant_id=tenant_id).delete(synchronize_session=False)
+        session.query(UserIdentity).filter_by(tenant_id=tenant_id).delete(synchronize_session=False)
+        session.query(UserAccount).filter_by(tenant_id=tenant_id).delete(synchronize_session=False)
+        session.commit()
+
+
+def test_admin_account_suspension_and_restoration_queue_once_and_revoke_sessions(client, monkeypatch):
+    tenant_id = f"account-status-{uuid.uuid4().hex[:8]}"
+    admin_id = f"account-status-admin-{uuid.uuid4().hex[:8]}"
+    admin_session_id = f"account-status-admin-session-{uuid.uuid4().hex[:8]}"
+    target_id = f"account-status-target-{uuid.uuid4().hex[:8]}"
+    target_session_id = f"account-status-target-session-{uuid.uuid4().hex[:8]}"
+    with SessionLocal() as session:
+        admin = UserAccount(
+            id=admin_id,
+            tenant_id=tenant_id,
+            username="Platform administrator",
+            email=f"admin-{uuid.uuid4().hex[:8]}@example.test",
+            roles=["platform-admin"],
+            permissions=["manage:all_tenants"],
+            attributes={"email_verified": True},
+            mfa_enabled=True,
+            status="active",
+        )
+        target = UserAccount(
+            id=target_id,
+            tenant_id=tenant_id,
+            username="Account owner",
+            email=f"target-{uuid.uuid4().hex[:8]}@example.test",
+            roles=["operator"],
+            permissions=[],
+            attributes={"email_verified": True},
+            status="active",
+        )
+        session.add_all([admin, target])
+        advanced_features._upsert_user_identity(session, admin, email_verified=True)
+        advanced_features._upsert_user_identity(session, target, email_verified=True)
+        session.add_all([
+            UserSession(
+                id=admin_session_id,
+                tenant_id=tenant_id,
+                user_id=admin_id,
+                active=True,
+                state="ACTIVE",
+                issued_at=datetime.now(UTC),
+                last_activity_at=datetime.now(UTC),
+                session_metadata={},
+            ),
+            UserSession(
+                id=target_session_id,
+                tenant_id=tenant_id,
+                user_id=target_id,
+                active=True,
+                state="ACTIVE",
+                issued_at=datetime.now(UTC),
+                last_activity_at=datetime.now(UTC),
+                session_metadata={},
+            ),
+        ])
+        session.commit()
+
+    administrator = User(
+        user_id=admin_id,
+        username="Platform administrator",
+        tenant_id=tenant_id,
+        roles=["platform-admin"],
+        permissions=["manage:all_tenants"],
+        session_id=admin_session_id,
+    )
+    monkeypatch.setattr(AuthRBAC, "verify_token", classmethod(lambda _cls, _token: administrator))
+    monkeypatch.setattr(advanced_features, "_verify_mfa_code", lambda *_args: True)
+    monkeypatch.setattr(
+        advanced_features,
+        "_evaluate_session_risk",
+        lambda **_kwargs: {"action": "allow", "signals": {}},
+    )
+    revoked_sessions = []
+    monkeypatch.setattr(
+        AuthRBAC,
+        "revoke_session_tokens",
+        classmethod(lambda _cls, session_id, reason: revoked_sessions.append((session_id, reason))),
+    )
+
+    unauthorized_admin = User(
+        user_id=admin_id,
+        username="Platform administrator",
+        tenant_id=tenant_id,
+        roles=["operator"],
+        permissions=[],
+        session_id=admin_session_id,
+    )
+    monkeypatch.setattr(
+        AuthRBAC,
+        "verify_token",
+        classmethod(lambda _cls, _token: unauthorized_admin),
+    )
+    permission_denied = client.post(
+        f"/auth/admin/accounts/{tenant_id}/{target_id}/suspend",
+        headers={"Authorization": "Bearer platform-admin-session"},
+        json={"reason_category": "security_review", "mfa_code": "123456"},
+    )
+    assert permission_denied.status_code == 403
+    monkeypatch.setattr(AuthRBAC, "verify_token", classmethod(lambda _cls, _token: administrator))
+
+    monkeypatch.setattr(advanced_features, "_verify_mfa_code", lambda *_args: False)
+    mfa_denied = client.post(
+        f"/auth/admin/accounts/{tenant_id}/{target_id}/suspend",
+        headers={"Authorization": "Bearer platform-admin-session"},
+        json={"reason_category": "security_review", "mfa_code": "000000"},
+    )
+    assert mfa_denied.status_code == 401
+    monkeypatch.setattr(advanced_features, "_verify_mfa_code", lambda *_args: True)
+
+    suspended = client.post(
+        f"/auth/admin/accounts/{tenant_id}/{target_id}/suspend",
+        headers={"Authorization": "Bearer platform-admin-session"},
+        json={"reason_category": "security_review", "mfa_code": "123456"},
+    )
+    assert suspended.status_code == 200, suspended.get_data(as_text=True)
+    assert suspended.get_json()["data"]["status"] == "suspended"
+    duplicate_suspend = client.post(
+        f"/auth/admin/accounts/{tenant_id}/{target_id}/suspend",
+        headers={"Authorization": "Bearer platform-admin-session"},
+        json={"reason_category": "security_review", "mfa_code": "123456"},
+    )
+    assert duplicate_suspend.status_code == 200
+    restored = client.post(
+        f"/auth/admin/accounts/{tenant_id}/{target_id}/restore",
+        headers={"Authorization": "Bearer platform-admin-session"},
+        json={"reason_category": "administrative_review", "mfa_code": "123456"},
+    )
+    assert restored.status_code == 200, restored.get_data(as_text=True)
+    assert restored.get_json()["data"]["status"] == "active"
+
+    with SessionLocal() as session:
+        target = session.query(UserAccount).filter_by(id=target_id, tenant_id=tenant_id).one()
+        identity = session.query(UserIdentity).filter_by(user_id=target_id, tenant_id=tenant_id).one()
+        target_session = session.query(UserSession).filter_by(id=target_session_id).one()
+        assert target.status == "active"
+        assert identity.status == "ACTIVE"
+        assert target_session.active is False
+        assert session.query(CommunicationNotification).filter_by(
+            tenant_id=tenant_id,
+            template_id="email.catalog.account_suspended",
+        ).count() == 1
+        assert session.query(CommunicationNotification).filter_by(
+            tenant_id=tenant_id,
+            template_id="email.catalog.account_restored",
+        ).count() == 1
+        assert revoked_sessions == [(target_session_id, "account suspended")]
+        session.query(CommunicationOutboxEntry).filter_by(tenant_id=tenant_id).delete(
+            synchronize_session=False,
+        )
+        session.query(CommunicationNotification).filter_by(tenant_id=tenant_id).delete(
+            synchronize_session=False,
+        )
+        session.query(UserSession).filter_by(tenant_id=tenant_id).delete(synchronize_session=False)
+        session.query(UserIdentity).filter_by(tenant_id=tenant_id).delete(synchronize_session=False)
+        session.query(UserAccount).filter_by(tenant_id=tenant_id).delete(synchronize_session=False)
+        session.commit()
 
 
 def test_assisted_case_assignment_requires_active_staff_and_records_audit_and_notification():
@@ -5109,7 +6463,7 @@ def test_assisted_review_separation_and_information_requests():
             tenant_id=tenant_id,
             username=applicant_id,
             email=f"{applicant_id}@example.com",
-            attributes={"organization_id": organization_id},
+            attributes={"organization_id": organization_id, "email_verified": True},
         ))
         session.add(UserAccount(
             id=foreign_user_id,
@@ -5203,6 +6557,27 @@ def test_assisted_review_separation_and_information_requests():
             "due_at": (now + timedelta(days=2)).isoformat(),
         }],
     }
+    for evidence_required, expected_error in (
+        ([], "verification_evidence_required"),
+        (["unsupported_document"], "invalid_review"),
+    ):
+        with app.test_request_context(
+            f"/auth/onboarding/admin/applications/{application_reference}/review",
+            method="POST",
+            json={
+                "decision": "request_verification",
+                "reason": "Please provide the requested evidence.",
+                "evidence_required": evidence_required,
+            },
+        ):
+            g.user = reviewer
+            invalid_verification, invalid_verification_status = (
+                onboarding_workflow_routes.review_onboarding_application.__wrapped__(
+                    application_reference,
+                )
+            )
+        assert invalid_verification_status == 400
+        assert invalid_verification.get_json()["error"] == expected_error
     with app.test_request_context(
         f"/auth/onboarding/admin/applications/{application_reference}/review",
         method="POST",
@@ -5258,6 +6633,19 @@ def test_assisted_review_separation_and_information_requests():
         assert applicant_request.status == "open"
         assert applicant_request.section == "ownership_contacts"
         assert "Confirm the authorized signatory." not in applicant_request.encrypted_request
+        review_email = session.query(CommunicationNotification).filter_by(
+            tenant_id=tenant_id,
+            template_id="email.catalog.additional_information_required",
+        ).one()
+        assert review_email.recipient == f"{applicant_id}@example.com"
+        assert review_email.metadata_json["event_reference"].startswith("onboard_decision_")
+        assert "2 item(s) require attention" in review_email.metadata_json["text"]
+        assert "ownership_contacts, security_access" in review_email.metadata_json["text"]
+        review_outbox = session.query(CommunicationOutboxEntry).filter_by(
+            tenant_id=tenant_id,
+            notification_id=review_email.id,
+        ).one()
+        assert review_outbox.status == "pending"
 
     foreign = User(
         user_id=foreign_user_id,
@@ -5425,6 +6813,12 @@ def test_assisted_review_separation_and_information_requests():
             tenant_id=tenant_id,
             organization_id=organization_id,
         ).delete(synchronize_session=False)
+        session.query(CommunicationOutboxEntry).filter_by(
+            tenant_id=tenant_id,
+        ).delete(synchronize_session=False)
+        session.query(CommunicationNotification).filter_by(
+            tenant_id=tenant_id,
+        ).delete(synchronize_session=False)
         session.query(OnboardingSubmission).filter_by(
             tenant_id=tenant_id,
             id=submission_id,
@@ -5529,6 +6923,131 @@ def test_assisted_review_separation_and_information_requests():
             synchronize_session=False,
         )
         session.commit()
+
+
+def test_application_review_decisions_queue_catalog_emails_transactionally():
+    reviewer = User(
+        user_id="reviewer-catalog",
+        username="reviewer-catalog",
+        tenant_id="platform-system",
+        roles=["platform-admin"],
+        permissions=["manage:all_tenants"],
+    )
+    decisions = (
+        ("start_review", "organization_application_under_review", {}),
+        ("approve", "organization_application_approved", {}),
+        (
+            "reject",
+            "organization_application_rejected",
+            {
+                "reapplication_allowed": True,
+                "appeal_allowed": True,
+                "appeal_deadline": (datetime.now(UTC) + timedelta(days=7)).isoformat(),
+            },
+        ),
+    )
+    for decision, template_key, extra_payload in decisions:
+        tenant_id = f"review-email-{uuid.uuid4().hex[:8]}"
+        organization_id = f"org-{uuid.uuid4().hex[:12]}"
+        owner_id = f"owner-{uuid.uuid4().hex[:12]}"
+        submission_id = f"submission-{uuid.uuid4().hex[:12]}"
+        application_reference = f"PG-{uuid.uuid4().hex[:12].upper()}"
+        workflow_id = f"approval-{uuid.uuid4().hex[:12]}"
+        now = datetime.now(UTC)
+        with SessionLocal() as session:
+            session.add_all([
+                Organization(
+                    id=organization_id,
+                    tenant_id=tenant_id,
+                    name="Review Email Organization",
+                    slug=f"review-email-{uuid.uuid4().hex[:8]}",
+                    owner_user_id=owner_id,
+                    status="draft",
+                    settings={},
+                ),
+                UserAccount(
+                    id=owner_id,
+                    tenant_id=tenant_id,
+                    username="Verified Owner",
+                    email=f"{owner_id}@example.com",
+                    attributes={"email_verified": True},
+                ),
+                OrganizationApproval(
+                    id=workflow_id,
+                    tenant_id=tenant_id,
+                    organization_id=organization_id,
+                    request_type="onboarding_submission",
+                    requested_by=owner_id,
+                    status="pending",
+                    reason="Awaiting application review.",
+                    approval_metadata={},
+                    created_at=now,
+                ),
+                OnboardingSubmission(
+                    id=submission_id,
+                    tenant_id=tenant_id,
+                    organization_id=organization_id,
+                    requested_by_user_id=owner_id,
+                    application_reference=application_reference,
+                    onboarding_method="SELF_SERVICE",
+                    application_status="SUBMITTED",
+                    current_step="review",
+                    organization_verification_status="SUBMITTED",
+                    provisioning_status="NOT_STARTED",
+                    integration_status="NOT_CONFIGURED",
+                    review_status="submitted",
+                    activation_workflow_id=workflow_id,
+                    idempotency_key=f"submission-{uuid.uuid4().hex}",
+                    status="submitted",
+                    submitted_at=now,
+                    created_at=now,
+                    updated_at=now,
+                ),
+            ])
+            session.commit()
+
+        payload = {
+            "decision": decision,
+            "reason": "Please review the organization application.",
+            **extra_payload,
+        }
+        with app.test_request_context(
+            f"/auth/onboarding/admin/applications/{application_reference}/review",
+            method="POST",
+            json=payload,
+        ):
+            g.user = reviewer
+            response, status = onboarding_workflow_routes.review_onboarding_application.__wrapped__(
+                application_reference,
+            )
+        assert status == 200, response.get_data(as_text=True)
+        with SessionLocal() as session:
+            notification = session.query(CommunicationNotification).filter_by(
+                tenant_id=tenant_id,
+                template_id=f"email.catalog.{template_key}",
+            ).one()
+            assert notification.recipient == f"{owner_id}@example.com"
+            assert notification.status == "queued"
+            assert notification.metadata_json["catalog_key"] == template_key
+            outbox_entry = session.query(CommunicationOutboxEntry).filter_by(
+                tenant_id=tenant_id,
+                notification_id=notification.id,
+            ).one()
+            assert outbox_entry.status == "pending"
+            if decision == "approve":
+                assert "workspace provisioning status: not_started" in notification.metadata_json["text"].lower()
+                assert "does not confirm that m-pesa is connected or provisioning is complete" in (
+                    notification.metadata_json["text"].lower()
+                )
+            if decision == "reject":
+                assert "Appeal deadline" in notification.metadata_json["text"]
+            session.query(CommunicationOutboxEntry).filter_by(
+                tenant_id=tenant_id,
+            ).delete(synchronize_session=False)
+            session.query(CommunicationNotification).filter_by(
+                tenant_id=tenant_id,
+            ).delete(synchronize_session=False)
+            session.commit()
 
 
 def test_assisted_contact_activity_and_follow_up_are_encrypted_and_auditable():
@@ -5875,3 +7394,581 @@ def test_legacy_auth_import_uses_identity_module():
     canonical = importlib.import_module("pesaguard.modules.identity.auth_rbac")
     assert legacy.AuthRBAC is canonical.AuthRBAC
     assert legacy._jwt_signing_key is canonical._jwt_signing_key
+
+
+def test_admin_verification_queue_context_and_satisfaction_require_verified_evidence(client, monkeypatch):
+    tenant_id = f"verification-queue-{uuid.uuid4().hex[:8]}"
+    organization_id = f"org-{uuid.uuid4().hex[:12]}"
+    submission_id = f"submission-{uuid.uuid4().hex[:12]}"
+    verification_id = f"verification-{uuid.uuid4().hex[:12]}"
+    evidence_id = f"evidence-{uuid.uuid4().hex[:12]}"
+    application_reference = f"PG-{uuid.uuid4().hex[:12].upper()}"
+    now = datetime.now(UTC)
+    with SessionLocal() as session:
+        session.add(Organization(
+            id=organization_id,
+            tenant_id=tenant_id,
+            name="Verification Queue Cooperative",
+            slug=f"verification-{uuid.uuid4().hex[:8]}",
+            owner_user_id="verification-applicant",
+            onboarding_method="SELF_SERVICE",
+            status="draft",
+            settings={},
+        ))
+        session.add(UserAccount(
+            id="verification-applicant",
+            tenant_id=tenant_id,
+            username="Verification applicant",
+            email="applicant@example.com",
+            roles=["owner"],
+            permissions=[],
+            attributes={"email_verified": True},
+            status="active",
+        ))
+        session.add(OnboardingSubmission(
+            id=submission_id,
+            tenant_id=tenant_id,
+            organization_id=organization_id,
+            requested_by_user_id="verification-applicant",
+            application_reference=application_reference,
+            onboarding_method="SELF_SERVICE",
+            application_status="ACTION_REQUIRED",
+            organization_verification_status="ACTION_REQUIRED",
+            activation_workflow_id=f"workflow-{uuid.uuid4().hex[:12]}",
+            idempotency_key=f"verification-key-{uuid.uuid4().hex[:12]}",
+            status="submitted",
+            submitted_at=now,
+            created_at=now,
+            updated_at=now,
+        ))
+        session.add(OnboardingVerificationRequest(
+            id=verification_id,
+            tenant_id=tenant_id,
+            organization_id=organization_id,
+            submission_id=submission_id,
+            decision_id=f"decision-{uuid.uuid4().hex[:12]}",
+            requester_user_id="verification-applicant",
+            status="SUBMITTED",
+            requirements=["kra_pin_certificate"],
+            customer_message="Please provide a current KRA PIN certificate.",
+            requested_at=now,
+            submitted_at=now,
+        ))
+        session.add(OnboardingEvidenceDocument(
+            id=evidence_id,
+            tenant_id=tenant_id,
+            organization_id=organization_id,
+            user_id="verification-applicant",
+            document_type="kra_pin_certificate",
+            version=1,
+            is_current=True,
+            verification_status="UPLOADED",
+            file_name="kra-pin.pdf",
+            content_type="application/pdf",
+            size_bytes=32,
+            content_sha256="a" * 64,
+            encrypted_content="encrypted-test-content",
+            storage_status="stored",
+            uploaded_at=now,
+        ))
+        session.commit()
+
+    operations_email = f"verification-admin-{uuid.uuid4().hex[:12]}@example.com"
+    operations_user = User(
+        user_id=f"verification-admin-{uuid.uuid4().hex[:8]}",
+        username="verification-admin",
+        tenant_id="platform-system",
+        roles=["platform-admin"],
+        permissions=["manage:all_tenants"],
+    )
+    with SessionLocal() as session:
+        session.add(UserAccount(
+            id=operations_user.user_id,
+            tenant_id="platform-system",
+            username="Verification Operations Admin",
+            email=operations_email,
+            roles=["platform-admin"],
+            permissions=["manage:all_tenants"],
+            attributes={"email_verified": True},
+            status="active",
+        ))
+        session.commit()
+    headers = {"Authorization": "Bearer verification-review-token"}
+    with monkeypatch.context() as operations_auth:
+        operations_auth.setattr(
+            AuthRBAC,
+            "verify_token",
+            classmethod(lambda _cls, _token: operations_user),
+        )
+        operations_auth.setattr(
+            AuthRBAC,
+            "check_permission",
+            classmethod(lambda _cls, principal, permission: permission in principal.permissions),
+        )
+        queue = client.get(
+            "/auth/onboarding/admin/verification-requests?status=SUBMITTED",
+            headers=headers,
+        )
+        assert queue.status_code == 200
+        item = next(
+            entry for entry in queue.get_json()["items"]
+            if entry["id"] == verification_id
+        )
+        assert item["application_reference"] == application_reference
+        assert item["organization_name"] == "Verification Queue Cooperative"
+        queued_evidence = item["documents"][0]
+        assert {
+            key: queued_evidence[key]
+            for key in ("id", "document_type", "file_name", "version", "verification_status")
+        } == {
+            "id": evidence_id,
+            "document_type": "kra_pin_certificate",
+            "file_name": "kra-pin.pdf",
+            "version": 1,
+            "verification_status": "UPLOADED",
+        }
+        assert queued_evidence["uploaded_at"].startswith(now.strftime("%Y-%m-%dT%H:%M:%S"))
+        assert client.get(
+            "/auth/onboarding/admin/verification-requests?limit=invalid",
+            headers=headers,
+        ).status_code == 400
+        not_verified = client.post(
+            f"/auth/onboarding/admin/verification-requests/{verification_id}/review",
+            headers=headers,
+            json={"decision": "satisfied", "reason": "Evidence still requires review."},
+        )
+        assert not_verified.status_code == 409
+        assert not_verified.get_json()["error"] == "verification_evidence_not_verified"
+        reupload = client.post(
+            f"/auth/onboarding/admin/documents/{evidence_id}/review",
+            headers={**headers, "Idempotency-Key": "verification-reupload-1"},
+            json={"decision": "request_reupload", "reason": "Upload a current KRA PIN certificate."},
+        )
+        assert reupload.status_code == 200
+        assert reupload.get_json()["status"] == "REUPLOAD_REQUIRED"
+        with SessionLocal() as session:
+            request_record = session.query(OnboardingVerificationRequest).filter_by(
+                id=verification_id,
+            ).one()
+            assert request_record.status == "REJECTED"
+            assert request_record.customer_message == "Upload a current KRA PIN certificate."
+            applicant = User(
+                user_id="verification-applicant",
+                username="verification-applicant",
+                tenant_id=tenant_id,
+                roles=["owner"],
+                permissions=[],
+            )
+        submit_verification = onboarding_workflow_routes.submit_application_verification.__wrapped__
+        with app.test_request_context(
+            f"/auth/onboarding/applications/{application_reference}/verification/submit",
+            method="POST",
+        ):
+            g.user = applicant
+            missing_replacement, missing_replacement_status = submit_verification(application_reference)
+        assert missing_replacement_status == 400
+        assert missing_replacement.get_json()["error"] == "verification_evidence_required"
+        replacement_id = f"evidence-{uuid.uuid4().hex[:12]}"
+        with SessionLocal() as session:
+            rejected_evidence = session.query(OnboardingEvidenceDocument).filter_by(
+                id=evidence_id,
+            ).one()
+            rejected_evidence.is_current = False
+            session.add(OnboardingEvidenceDocument(
+                id=replacement_id,
+                tenant_id=tenant_id,
+                organization_id=organization_id,
+                user_id="verification-applicant",
+                document_type="kra_pin_certificate",
+                version=2,
+                is_current=True,
+                verification_status="UPLOADED",
+                file_name="kra-pin-replacement.pdf",
+                content_type="application/pdf",
+                size_bytes=40,
+                content_sha256="b" * 64,
+                encrypted_content="encrypted-replacement-content",
+                storage_status="stored",
+                uploaded_at=datetime.now(UTC),
+            ))
+            session.commit()
+        with app.test_request_context(
+            f"/auth/onboarding/applications/{application_reference}/verification/submit",
+            method="POST",
+        ):
+            g.user = applicant
+            submitted, submitted_status = submit_verification(application_reference)
+        assert submitted_status == 202
+        assert submitted.get_json()["status"] == "SUBMITTED"
+        with SessionLocal() as session:
+            documents_notice = session.query(CommunicationNotification).filter_by(
+                template_id="email.catalog.documents_awaiting_review",
+                recipient=operations_email,
+            ).one()
+            assert documents_notice.tenant_id == "platform-system"
+            assert documents_notice.recipient == operations_email
+            assert application_reference in documents_notice.message
+            assert "kra_pin_certificate" in documents_notice.message
+            assert "1" in documents_notice.message
+            assert "Unassigned; queued for authorized review." in documents_notice.message
+            assert (
+                "https://admin.pesaguard.co.ke/onboarding/evidence?review=verification"
+                in documents_notice.message
+            )
+            assert session.query(CommunicationOutboxEntry).filter_by(
+                notification_id=documents_notice.id,
+            ).count() == 1
+        with SessionLocal() as session:
+            replacement = session.query(OnboardingEvidenceDocument).filter_by(
+                id=replacement_id,
+            ).one()
+            replacement.verification_status = "VERIFIED"
+            session.commit()
+        satisfied = client.post(
+            f"/auth/onboarding/admin/verification-requests/{verification_id}/review",
+            headers=headers,
+            json={"decision": "satisfied", "reason": "The requested evidence was verified."},
+        )
+        assert satisfied.status_code == 200
+        assert satisfied.get_json()["status"] == "SATISFIED"
+        with SessionLocal() as session:
+            approval_notice = session.query(CommunicationNotification).filter_by(
+                template_id="email.catalog.organization_awaiting_approval",
+                recipient=operations_email,
+            ).one()
+            assert approval_notice.recipient == operations_email
+            assert "Verification Queue Cooperative" in approval_notice.message
+            assert "Verification applicant (applicant@example.com)" in approval_notice.message
+            assert "All required verification checks are satisfied." in approval_notice.message
+            assert (
+                f"https://admin.pesaguard.co.ke/onboarding?reference={application_reference}"
+                in approval_notice.message
+            )
+            assert session.query(CommunicationOutboxEntry).filter_by(
+                notification_id=approval_notice.id,
+            ).count() == 1
+
+
+def test_dashboard_access_requires_active_application_organization_and_membership(client):
+    tenant_id = f"dashboard-gate-{uuid.uuid4().hex[:10]}"
+    user_id = f"dashboard-user-{uuid.uuid4().hex[:10]}"
+    organization_id = f"dashboard-org-{uuid.uuid4().hex[:10]}"
+    submission_id = f"dashboard-submission-{uuid.uuid4().hex[:10]}"
+    now = datetime.now(UTC)
+    with SessionLocal() as session:
+        account = UserAccount(
+            id=user_id,
+            tenant_id=tenant_id,
+            username="dashboard-gate-user",
+            email="dashboard-gate@example.com",
+            attributes={
+                "email_verified": True,
+                "onboarding_completed": True,
+                "organization_id": organization_id,
+            },
+            roles=["owner"],
+            permissions=["read:transactions"],
+            status="active",
+        )
+        organization = Organization(
+            id=organization_id,
+            tenant_id=tenant_id,
+            name="Dashboard Gate Organization",
+            slug=f"dashboard-gate-{uuid.uuid4().hex[:8]}",
+            owner_user_id=user_id,
+            status="pending_verification",
+        )
+        submission = OnboardingSubmission(
+            id=submission_id,
+            tenant_id=tenant_id,
+            organization_id=organization_id,
+            requested_by_user_id=user_id,
+            application_reference=f"PG-{uuid.uuid4().hex[:12].upper()}",
+            onboarding_method="SELF_SERVICE",
+            application_status="APPROVED",
+            current_step="review",
+            organization_verification_status="VERIFIED",
+            provisioning_status="NOT_STARTED",
+            integration_status="NOT_CONFIGURED",
+            review_status="approved",
+            activation_workflow_id=f"approval-{uuid.uuid4().hex[:10]}",
+            idempotency_key=f"idempotency-{uuid.uuid4().hex}",
+            status="approved",
+            submitted_at=now,
+            created_at=now,
+            updated_at=now,
+        )
+        session.add_all([account, organization, submission])
+        session.commit()
+
+    principal = User(
+        user_id=user_id,
+        username="dashboard-gate-user",
+        tenant_id=tenant_id,
+        roles=["owner"],
+        permissions=["read:transactions"],
+        organization_id=organization_id,
+        email_verified=True,
+        onboarding_completed=True,
+    )
+
+    def resolve_access():
+        with app.test_request_context("/auth/onboarding/access-resolution", method="GET"):
+            g.user = principal
+            response = onboarding_workflow_routes.resolve_onboarding_access()
+            return response[0].get_json() if isinstance(response, tuple) else response.get_json()
+
+    def access_dashboard():
+        protected = require_auth("read:transactions")(lambda: ("dashboard data", 200))
+        with app.test_request_context("/transactions", method="GET"):
+            g.user = principal
+            response = protected()
+            return response[1] if isinstance(response, tuple) else response.status_code
+
+    def access_pending_portal(path):
+        protected = require_auth()(lambda: ("portal data", 200))
+        with app.test_request_context(path, method="GET"):
+            g.user = principal
+            response = protected()
+            return response[1] if isinstance(response, tuple) else response.status_code
+
+    def access_mpesa_operation():
+        protected = require_auth()(lambda: ("payment operation", 200))
+        with app.test_request_context("/api/v1/mpesa/payments", method="POST"):
+            g.user = principal
+            response = protected()
+            return response[1] if isinstance(response, tuple) else response.status_code
+
+    api_key_principal = User(
+        user_id="dashboard-test-api-key",
+        username="dashboard-test-api-key",
+        tenant_id=tenant_id,
+        roles=[],
+        permissions=[],
+        organization_id=organization_id,
+        principal_type="api_key",
+    )
+
+    def access_api_key(path="/transactions"):
+        protected = require_auth()(lambda: ("api data", 200))
+        with app.test_request_context(path, method="GET"):
+            g.user = api_key_principal
+            response = protected()
+            return response[1] if isinstance(response, tuple) else response.status_code
+
+    assert resolve_access()["destination"] == "activation_status"
+    assert access_dashboard() == 403
+    assert access_api_key() == 403
+    assert access_pending_portal("/auth/onboarding/mpesa-status") == 200
+    assert access_pending_portal("/api/v1/support-cases") == 200
+    assert access_mpesa_operation() == 403
+    assert access_api_key("/auth/onboarding") == 403
+
+    with SessionLocal() as session:
+        organization = session.query(Organization).filter_by(
+            id=organization_id,
+            tenant_id=tenant_id,
+        ).one()
+        organization.status = "suspended"
+        session.commit()
+
+    assert access_pending_portal("/auth/onboarding") == 200
+    assert access_pending_portal("/api/v1/support-cases") == 200
+    assert access_dashboard() == 403
+
+    with SessionLocal() as session:
+        organization = session.query(Organization).filter_by(
+            id=organization_id,
+            tenant_id=tenant_id,
+        ).one()
+        organization.status = "pending_verification"
+        session.commit()
+
+    with SessionLocal() as session:
+        organization = session.query(Organization).filter_by(id=organization_id, tenant_id=tenant_id).one()
+        organization.status = "active"
+        session.commit()
+
+    assert resolve_access()["destination"] == "activation_status"
+    assert access_dashboard() == 403
+    assert access_api_key() == 403
+
+    with SessionLocal() as session:
+        submission = session.query(OnboardingSubmission).filter_by(id=submission_id, tenant_id=tenant_id).one()
+        submission.application_status = "ACTIVE"
+        session.commit()
+
+    assert resolve_access()["destination"] == "membership_revoked"
+    assert access_dashboard() == 403
+
+    with SessionLocal() as session:
+        session.add(OrganizationMembership(
+            id=f"dashboard-member-{uuid.uuid4().hex[:10]}",
+            tenant_id=tenant_id,
+            organization_id=organization_id,
+            user_id=user_id,
+            role="owner",
+            active=True,
+        ))
+        session.commit()
+
+    assert resolve_access()["destination"] == "activation_status"
+    assert access_dashboard() == 403
+
+    with SessionLocal() as session:
+        submission = session.query(OnboardingSubmission).filter_by(
+            id=submission_id,
+            tenant_id=tenant_id,
+        ).one()
+        submission.provisioning_status = "ACTIVE"
+        session.commit()
+
+    assert resolve_access()["destination"] == "dashboard"
+    assert access_dashboard() == 200
+    assert access_api_key() == 200
+
+    with SessionLocal() as session:
+        membership = session.query(OrganizationMembership).filter_by(
+            tenant_id=tenant_id,
+            organization_id=organization_id,
+            user_id=user_id,
+        ).one()
+        membership.active = False
+        session.commit()
+
+    assert resolve_access()["destination"] == "membership_revoked"
+    assert access_dashboard() == 403
+
+
+def test_queued_provisioning_worker_claims_once_and_preserves_optional_mpesa(monkeypatch):
+    tenant_id = f"provision-worker-{uuid.uuid4().hex[:8]}"
+    organization_id = f"org-{uuid.uuid4().hex[:12]}"
+    submission_id = f"submission-{uuid.uuid4().hex[:12]}"
+    user_id = f"owner-{uuid.uuid4().hex[:12]}"
+    now = datetime.now(UTC)
+    with SessionLocal() as session:
+        session.add_all([
+            Organization(
+                id=organization_id, tenant_id=tenant_id, name="Worker Test Organization",
+                slug=f"worker-test-{uuid.uuid4().hex[:8]}", owner_user_id=user_id,
+                status="pending_verification", settings={},
+            ),
+            UserAccount(
+                id=user_id, tenant_id=tenant_id, username="worker-owner",
+                email=f"worker-{uuid.uuid4().hex[:8]}@example.com", roles=[], permissions=[],
+                attributes={"email_verified": True}, status="active",
+            ),
+            OnboardingSubmission(
+                id=submission_id, tenant_id=tenant_id, organization_id=organization_id,
+                requested_by_user_id=user_id, application_reference=f"PG-{uuid.uuid4().hex[:12]}",
+                application_status="APPROVED", organization_verification_status="VERIFIED",
+                provisioning_status="PROVISIONING", integration_status="NOT_CONFIGURED",
+                activation_workflow_id=f"activation-{submission_id}",
+                idempotency_key=f"submit-{submission_id}", status="approved",
+                created_at=now, updated_at=now,
+            ),
+            OnboardingProvisioningJob(
+                id=f"provision-{uuid.uuid4().hex[:12]}", tenant_id=tenant_id,
+                organization_id=organization_id, submission_id=submission_id,
+                status="queued", attempt_count=0, cycle_number=1,
+                idempotency_key=f"onboarding-provision:{submission_id}",
+                created_at=now, updated_at=now,
+            ),
+        ])
+        session.commit()
+
+    started_events = []
+    import communications.email_catalog as email_catalog
+    monkeypatch.setattr(
+        email_catalog, "queue_catalog_email_for_account",
+        lambda _session, **kwargs: started_events.append(kwargs) or object(),
+    )
+
+    def activate(session, submission, _actor_id):
+        job = session.query(OnboardingProvisioningJob).filter_by(
+            tenant_id=tenant_id, organization_id=organization_id,
+        ).one()
+        job.status = "completed"
+        job.completed_at = now
+        submission.application_status = "ACTIVE"
+        submission.provisioning_status = "ACTIVE"
+        submission.integration_status = "NOT_CONFIGURED"
+        return True
+
+    monkeypatch.setattr(onboarding_workflow_routes, "_activate_workspace", activate)
+    result = onboarding_workflow_routes.process_queued_onboarding_provisioning(SessionLocal, now=now)
+    assert result == {"claimed": 1, "completed": 1, "failed": 0}
+    assert len(started_events) == 1
+    assert started_events[0]["key"] == "organization_provisioning_started"
+    with SessionLocal() as session:
+        job = session.query(OnboardingProvisioningJob).filter_by(
+            tenant_id=tenant_id, organization_id=organization_id,
+        ).one()
+        submission = session.query(OnboardingSubmission).filter_by(id=submission_id).one()
+        assert job.attempt_count == 1
+        assert job.status == "completed"
+        assert submission.integration_status == "NOT_CONFIGURED"
+        provisioning_notice_count = session.query(OnboardingInAppNotification).filter_by(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            idempotency_key=f"provisioning-start:{job.id}:cycle:1",
+        ).count()
+        assert provisioning_notice_count == 1
+    assert onboarding_workflow_routes.process_queued_onboarding_provisioning(
+        SessionLocal, now=now,
+    ) == {"claimed": 0, "completed": 0, "failed": 0}
+    assert len(started_events) == 1
+
+
+def test_provisioning_retry_does_not_downgrade_an_already_active_workspace():
+    tenant_id = f"provision-active-{uuid.uuid4().hex[:8]}"
+    organization_id = f"org-{uuid.uuid4().hex[:12]}"
+    submission_id = f"submission-{uuid.uuid4().hex[:12]}"
+    now = datetime.now(UTC)
+    with SessionLocal() as session:
+        session.add_all([
+            Organization(
+                id=organization_id,
+                tenant_id=tenant_id,
+                name="Already Active Organization",
+                slug=f"active-{uuid.uuid4().hex[:8]}",
+                status="active",
+                settings={"activation": {"status": "ACTIVE"}},
+            ),
+            OnboardingSubmission(
+                id=submission_id,
+                tenant_id=tenant_id,
+                organization_id=organization_id,
+                requested_by_user_id=f"owner-{uuid.uuid4().hex[:8]}",
+                application_reference=f"PG-{uuid.uuid4().hex[:12]}",
+                application_status="ACTIVE",
+                provisioning_status="ACTIVE",
+                activation_workflow_id=f"activation-{uuid.uuid4().hex[:8]}",
+                idempotency_key=f"active-submit-{uuid.uuid4().hex}",
+                status="approved",
+                created_at=now,
+                updated_at=now,
+            ),
+            OnboardingProvisioningJob(
+                id=f"provision-{uuid.uuid4().hex[:12]}",
+                tenant_id=tenant_id,
+                organization_id=organization_id,
+                submission_id=submission_id,
+                status="queued",
+                attempt_count=1,
+                cycle_number=1,
+                idempotency_key=f"active-provision-{submission_id}",
+                created_at=now,
+                updated_at=now,
+            ),
+        ])
+        session.commit()
+
+    result = onboarding_workflow_routes.process_queued_onboarding_provisioning(SessionLocal, now=now)
+    assert result == {"claimed": 0, "completed": 1, "failed": 0}
+    with SessionLocal() as session:
+        submission = session.query(OnboardingSubmission).filter_by(id=submission_id).one()
+        job = session.query(OnboardingProvisioningJob).filter_by(submission_id=submission_id).one()
+        assert submission.application_status == "ACTIVE"
+        assert submission.provisioning_status == "ACTIVE"
+        assert job.status == "completed"

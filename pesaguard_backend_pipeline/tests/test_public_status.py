@@ -18,7 +18,10 @@ from sqlalchemy.pool import StaticPool
 
 from pesaguard_backend_pipeline.communications.models import (
     CommunicationDeliveryReport,
+    CommunicationEmailDeliveryCapability,
     CommunicationNotification,
+    CommunicationOutboxEntry,
+    CommunicationPreference,
     CommunicationWebhookEvent,
 )
 from models import (
@@ -57,6 +60,9 @@ def public_status_client(monkeypatch):
         connection.execute(CreateTable(CommunicationWebhookEvent.__table__))
         connection.execute(CreateTable(CommunicationDeliveryReport.__table__))
         connection.execute(CreateTable(CommunicationNotification.__table__))
+        connection.execute(CreateTable(CommunicationOutboxEntry.__table__))
+        connection.execute(CreateTable(CommunicationPreference.__table__))
+        connection.execute(CreateTable(CommunicationEmailDeliveryCapability.__table__))
     session_factory = sessionmaker(bind=engine, expire_on_commit=False)
     health = {
         "status": "ok",
@@ -93,6 +99,24 @@ def public_status_client(monkeypatch):
     with app.test_client() as client:
         yield client, health, deliveries, session_factory
     engine.dispose()
+
+
+def _confirmed_status_subscriber(session_factory, *, preferences=None):
+    with session_factory() as session:
+        subscriber = PublicStatusSubscription(
+            id="a" * 32,
+            email="status@example.com",
+            email_hash=public_status._digest("status@example.com"),
+            confirmed=True,
+            notification_preferences=preferences or {
+                "service_status": True,
+                "incidents": True,
+                "maintenance": True,
+            },
+            confirmed_at=datetime.now(timezone.utc),
+        )
+        session.add(subscriber)
+        session.commit()
 
 
 def test_public_status_lists_each_backend_check_and_deployed_site(public_status_client):
@@ -195,6 +219,211 @@ def test_email_subscribe_confirm_monitor_change_and_unsubscribe(public_status_cl
     assert removed.status_code == 200
     with session_factory() as session:
         assert session.query(PublicStatusSubscription).count() == 0
+
+
+def test_incident_catalog_events_queue_once_with_management_and_unsubscribe_links(public_status_client):
+    client, _, _, session_factory = public_status_client
+    _confirmed_status_subscriber(session_factory)
+    headers = {"Authorization": "Bearer monitor-token-that-is-long-enough"}
+
+    baseline = client.post("/public/status/monitor", headers=headers)
+    assert baseline.status_code == 200
+    assert baseline.get_json()["emails_queued"] == 0
+
+    now = datetime.now(timezone.utc)
+    with session_factory() as session:
+        session.add(PublicStatusIncident(
+            id="incident-a",
+            title="Payment processing disruption",
+            description="Some payment confirmations are delayed.",
+            severity="major",
+            status="investigating",
+            services=["core-api"],
+            timeline=[{
+                "status": "investigating",
+                "description": "The team is investigating delayed confirmations.",
+                "timestamp": now.isoformat(),
+            }],
+            source="operator",
+            is_public=True,
+            created_at=now,
+            updated_at=now,
+        ))
+        session.commit()
+
+    opened = client.post("/public/status/monitor", headers=headers)
+    assert opened.status_code == 200
+    assert opened.get_json()["emails_sent"] == 0
+    assert opened.get_json()["emails_queued"] == 1
+
+    with session_factory() as session:
+        incident = session.query(PublicStatusIncident).one()
+        incident.status = "identified"
+        incident.severity = "critical"
+        incident.description = "Payment confirmations are delayed for some users."
+        incident.updated_at = now + timedelta(minutes=5)
+        incident.timeline = list(incident.timeline) + [{
+            "status": "identified",
+            "description": "A mitigation is being deployed.",
+            "timestamp": incident.updated_at.isoformat(),
+        }]
+        session.commit()
+
+    updated = client.post("/public/status/monitor", headers=headers)
+    assert updated.status_code == 200
+    assert updated.get_json()["emails_queued"] == 1
+
+    with session_factory() as session:
+        incident = session.query(PublicStatusIncident).one()
+        incident.status = "resolved"
+        incident.resolved_at = now + timedelta(minutes=20)
+        incident.updated_at = incident.resolved_at
+        incident.timeline = list(incident.timeline) + [{
+            "status": "resolved",
+            "description": "Payment confirmations have recovered.",
+            "timestamp": incident.resolved_at.isoformat(),
+        }]
+        session.commit()
+
+    resolved = client.post("/public/status/monitor", headers=headers)
+    assert resolved.status_code == 200
+    assert resolved.get_json()["emails_queued"] == 1
+    repeated = client.post("/public/status/monitor", headers=headers)
+    assert repeated.status_code == 200
+    assert repeated.get_json()["emails_queued"] == 0
+
+    with session_factory() as session:
+        notifications = session.query(CommunicationNotification).order_by(
+            CommunicationNotification.created_at
+        ).all()
+        assert [notification.template_id for notification in notifications] == [
+            "email.catalog.service_incident_opened",
+            "email.catalog.service_incident_update",
+            "email.catalog.service_incident_resolved",
+        ]
+        assert session.query(CommunicationOutboxEntry).count() == 3
+        for notification in notifications:
+            metadata = notification.metadata_json
+            assert metadata["headers"]["List-Unsubscribe-Post"] == "List-Unsubscribe=One-Click"
+            assert "api.pesaguard.co.ke/public/status/subscriptions/unsubscribe?token=" in metadata["headers"]["List-Unsubscribe"]
+            assert "Manage notification preferences" in metadata["text"]
+            assert "Unsubscribe:" in metadata["text"]
+            assert "href=\"https://status.pesaguard.co.ke/#manage=" in metadata["html"]
+            assert "href=\"https://status.pesaguard.co.ke/#unsubscribe=" in metadata["html"]
+            assert "https://status.pesaguard.co.ke/incidents.html" in metadata["html"]
+
+
+def test_scheduled_maintenance_catalog_email_respects_subscription_opt_in(public_status_client):
+    client, _, _, session_factory = public_status_client
+    _confirmed_status_subscriber(
+        session_factory,
+        preferences={"service_status": True, "incidents": True, "maintenance": True},
+    )
+    headers = {"Authorization": "Bearer monitor-token-that-is-long-enough"}
+    assert client.post("/public/status/monitor", headers=headers).status_code == 200
+
+    start = datetime.now(timezone.utc) + timedelta(days=2)
+    with session_factory() as session:
+        session.add(PublicStatusMaintenance(
+            id="maintenance-a",
+            title="Database maintenance",
+            description="Database services may be briefly unavailable.",
+            status="scheduled",
+            services=["database"],
+            timeline=[{
+                "status": "scheduled",
+                "description": "Maintenance window announced.",
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }],
+            scheduled_start=start,
+            scheduled_end=start + timedelta(hours=1),
+            expected_duration="1 hour",
+            is_public=True,
+            created_at=datetime.now(timezone.utc),
+            updated_at=datetime.now(timezone.utc),
+        ))
+        session.commit()
+
+    response = client.post("/public/status/monitor", headers=headers)
+    assert response.status_code == 200
+    assert response.get_json()["emails_queued"] == 1
+    with session_factory() as session:
+        notification = session.query(CommunicationNotification).one()
+        assert notification.template_id == "email.catalog.scheduled_maintenance_announcement"
+        assert "Database maintenance" in notification.metadata_json["text"]
+        assert "https://status.pesaguard.co.ke/maintenance.html" in notification.metadata_json["html"]
+        assert session.query(CommunicationOutboxEntry).count() == 1
+
+
+def test_incident_catalog_notification_is_suppressed_when_category_is_opted_out(public_status_client):
+    client, _, _, session_factory = public_status_client
+    _confirmed_status_subscriber(
+        session_factory,
+        preferences={"service_status": True, "incidents": False, "maintenance": True},
+    )
+    headers = {"Authorization": "Bearer monitor-token-that-is-long-enough"}
+    assert client.post("/public/status/monitor", headers=headers).status_code == 200
+
+    now = datetime.now(timezone.utc)
+    with session_factory() as session:
+        session.add(PublicStatusIncident(
+            id="incident-opted-out",
+            title="Incident",
+            description="Impact details.",
+            severity="minor",
+            status="investigating",
+            services=["core-api"],
+            timeline=[],
+            source="operator",
+            is_public=True,
+            created_at=now,
+            updated_at=now,
+        ))
+        session.commit()
+
+    response = client.post("/public/status/monitor", headers=headers)
+    assert response.status_code == 200
+    assert response.get_json()["emails_queued"] == 0
+    with session_factory() as session:
+        assert session.query(CommunicationNotification).count() == 0
+
+
+def test_status_catalog_notification_respects_global_email_channel_opt_out(public_status_client):
+    client, _, _, session_factory = public_status_client
+    _confirmed_status_subscriber(session_factory)
+    with session_factory() as session:
+        session.add(CommunicationPreference(
+            id="status-email-opt-out",
+            tenant_id="public-status",
+            recipient="status@example.com",
+            channels=[],
+        ))
+        session.commit()
+    headers = {"Authorization": "Bearer monitor-token-that-is-long-enough"}
+    assert client.post("/public/status/monitor", headers=headers).status_code == 200
+
+    now = datetime.now(timezone.utc)
+    with session_factory() as session:
+        session.add(PublicStatusIncident(
+            id="incident-global-opt-out",
+            title="Incident",
+            description="Impact details.",
+            severity="minor",
+            status="investigating",
+            services=["core-api"],
+            timeline=[],
+            source="operator",
+            is_public=True,
+            created_at=now,
+            updated_at=now,
+        ))
+        session.commit()
+
+    response = client.post("/public/status/monitor", headers=headers)
+    assert response.status_code == 200
+    assert response.get_json()["emails_queued"] == 0
+    with session_factory() as session:
+        assert session.query(CommunicationNotification).count() == 0
 
 
 def test_subscription_rejects_invalid_addresses_and_monitor_requires_secret(public_status_client):
@@ -429,7 +658,7 @@ def test_authenticated_worker_heartbeat_is_published_and_expires(public_status_c
 
 
 def test_incident_and_maintenance_changes_notify_confirmed_status_subscribers(public_status_client, monkeypatch):
-    client, _, deliveries, _ = public_status_client
+    client, _, deliveries, session_factory = public_status_client
     monkeypatch.setenv("PESAGUARD_STATUS_OPERATIONS_TOKEN", "status-operations-secret-that-is-long-enough")
     headers = {
         "Authorization": "Bearer status-operations-secret-that-is-long-enough",
@@ -454,37 +683,59 @@ def test_incident_and_maintenance_changes_notify_confirmed_status_subscribers(pu
     })
     assert incident.status_code == 201
     incident_id = incident.get_json()["incident"]["id"]
-    assert client.post("/public/status/monitor", headers=monitor_headers).status_code == 200
-    assert len(deliveries) == baseline_email_count + 1
-    assert "Developer portal incident" in deliveries[-1]["text"]
+    opened = client.post("/public/status/monitor", headers=monitor_headers)
+    assert opened.status_code == 200
+    assert opened.get_json()["emails_queued"] == 1
+    assert len(deliveries) == baseline_email_count
+    with session_factory() as session:
+        notification = session.query(CommunicationNotification).one()
+        assert notification.template_id == "email.catalog.service_incident_opened"
+        assert "Developer portal incident" in notification.metadata_json["text"]
 
     resolved = client.patch(f"/internal/status/incidents/{incident_id}", headers=headers, json={
         "status": "resolved",
         "message": "The developer portal has recovered.",
     })
     assert resolved.status_code == 200
-    assert client.post("/public/status/monitor", headers=monitor_headers).status_code == 200
-    assert "resolved" in deliveries[-1]["text"]
-    assert "Developer portal incident" in deliveries[-1]["text"]
+    resolved = client.post("/public/status/monitor", headers=monitor_headers)
+    assert resolved.status_code == 200
+    assert resolved.get_json()["emails_queued"] == 1
+    with session_factory() as session:
+        notifications = session.query(CommunicationNotification).order_by(
+            CommunicationNotification.created_at
+        ).all()
+        assert notifications[-1].template_id == "email.catalog.service_incident_resolved"
+        assert "resolved" in notifications[-1].metadata_json["text"].lower()
+        assert "Developer portal incident" in notifications[-1].metadata_json["text"]
 
+    maintenance_start = datetime.now(timezone.utc) + timedelta(days=2)
     maintenance = client.post("/internal/status/maintenance", headers=headers, json={
         "title": "API database maintenance",
         "description": "Planned database upgrade.",
         "services": ["database", "core-api"],
-        "scheduledStart": "2026-11-08T01:00:00Z",
-        "scheduledEnd": "2026-11-08T02:00:00Z",
+        "scheduledStart": maintenance_start.isoformat(),
+        "scheduledEnd": (maintenance_start + timedelta(hours=1)).isoformat(),
     })
     assert maintenance.status_code == 201
     maintenance_id = maintenance.get_json()["maintenance"]["id"]
-    assert client.post("/public/status/monitor", headers=monitor_headers).status_code == 200
-    assert "API database maintenance" in deliveries[-1]["text"]
+    scheduled = client.post("/public/status/monitor", headers=monitor_headers)
+    assert scheduled.status_code == 200
+    assert scheduled.get_json()["emails_queued"] == 1
+    with session_factory() as session:
+        notifications = session.query(CommunicationNotification).order_by(
+            CommunicationNotification.created_at
+        ).all()
+        assert notifications[-1].template_id == "email.catalog.scheduled_maintenance_announcement"
+        assert "API database maintenance" in notifications[-1].metadata_json["text"]
 
     cancelled = client.patch(f"/internal/status/maintenance/{maintenance_id}", headers=headers, json={
         "status": "cancelled",
         "message": "The window has been postponed.",
     })
     assert cancelled.status_code == 200
-    assert client.post("/public/status/monitor", headers=monitor_headers).status_code == 200
+    cancelled_response = client.post("/public/status/monitor", headers=monitor_headers)
+    assert cancelled_response.status_code == 200
+    assert cancelled_response.get_json()["emails_sent"] == 1
     assert "cancelled" in deliveries[-1]["text"]
 
 
@@ -702,6 +953,82 @@ def test_resend_webhook_updates_auth_email_delivery_with_verified_full_payload(p
         assert webhook_event.payload == payload
         assert webhook_event.payload_hash == hashlib.sha256(body).hexdigest()
         assert session.query(CommunicationDeliveryReport).count() == 1
+
+
+def test_canonical_resend_webhook_updates_assisted_onboarding_notification(
+    public_status_client,
+    monkeypatch,
+):
+    client, _, _, session_factory = public_status_client
+    signing_key = b"assisted-delivery-webhook-test-secret"
+    monkeypatch.setenv(
+        "RESEND_WEBHOOK_SECRET",
+        "whsec_" + base64.b64encode(signing_key).decode("ascii"),
+    )
+    provider_message_id = "re_assisted_request_ack_1"
+    with session_factory() as session:
+        notification = CommunicationNotification(
+            id="assisted-notification-1",
+            tenant_id="pesaguard-assisted-onboarding",
+            channel="email",
+            recipient="applicant@example.com",
+            message="Assisted request acknowledgement",
+            priority="normal",
+            status="accepted",
+            idempotency_key="assisted-request:request-1:requester",
+            provider="resend",
+            provider_message_id=provider_message_id,
+            metadata_json={"purpose": "assisted_onboarding_request_acknowledgement"},
+        )
+        session.add(notification)
+        session.commit()
+
+    payload = {
+        "type": "email.delivered",
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "data": {"email_id": provider_message_id, "to": ["applicant@example.com"]},
+    }
+    body = json.dumps(payload, separators=(",", ":")).encode()
+    event_id = "msg_assisted_request_delivered_1"
+    timestamp = str(int(time.time()))
+    signed = event_id.encode() + b"." + timestamp.encode() + b"." + body
+    signature = base64.b64encode(
+        hmac.new(signing_key, signed, hashlib.sha256).digest(),
+    ).decode()
+    headers = {
+        "svix-id": event_id,
+        "svix-timestamp": timestamp,
+        "svix-signature": f"v1,{signature}",
+        "Content-Type": "application/json",
+    }
+
+    response = client.post("/webhooks/resend", data=body, headers=headers)
+    assert response.status_code == 200
+    assert response.get_json()["communications"] == "processed"
+    duplicate = client.post("/webhooks/resend", data=body, headers=headers)
+    assert duplicate.status_code == 200
+    assert duplicate.get_json()["status"] == "duplicate"
+    assert duplicate.get_json()["communications"] == "duplicate"
+
+    with session_factory() as session:
+        notification = session.get(CommunicationNotification, "assisted-notification-1")
+        assert notification.status == "delivered"
+        assert notification.delivered_at is not None
+        event = session.query(CommunicationWebhookEvent).filter_by(
+            provider="resend",
+            provider_event_id=event_id,
+            event_type="email.delivered",
+        ).one()
+        assert event.tenant_id == "pesaguard-assisted-onboarding"
+        assert event.processing_status == "processed"
+        assert event.payload_hash == hashlib.sha256(body).hexdigest()
+        report = session.query(CommunicationDeliveryReport).filter_by(
+            provider="resend",
+            provider_event_id=event_id,
+        ).one()
+        assert report.notification_id == notification.id
+        assert report.tenant_id == "pesaguard-assisted-onboarding"
+        assert report.status == "delivered"
 
 
 def test_resend_webhook_rejects_invalid_and_stale_signatures(public_status_client, monkeypatch):

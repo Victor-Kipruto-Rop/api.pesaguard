@@ -19,12 +19,13 @@ from typing import Any, BinaryIO, Dict, Iterator, Mapping, Optional
 
 from pesaguard_backend_pipeline.action_audit import ActionAuditRecord, persist_audit_event
 from pesaguard_backend_pipeline.logging_utils import correlation_context
-from pesaguard_backend_pipeline.models import ImportJob
+from pesaguard_backend_pipeline.models import ImportJob, Organization, UserAccount
 from pesaguard_backend_pipeline.partitioning import raw_object_partition
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from pesaguard_backend_pipeline.workflow_models import TenantWorkflowRecord
 
 from pesaguard.core.config.environment import runtime_environment
+from pesaguard.infrastructure.database import create_database_engine, create_session_factory
 from pesaguard.modules.transactions.application.ingestion import (
     IngestionError,
     IngestionService,
@@ -43,6 +44,14 @@ logger = logging.getLogger("pesaguard.batch_import")
 
 class BatchImportError(ValueError):
     """Raised when an import cannot be safely submitted or parsed."""
+
+
+class UnsupportedImportFormatError(BatchImportError):
+    """Raised when an upload format is not accepted for new imports."""
+
+    def __init__(self, file_format: str):
+        super().__init__(f"unsupported import format: {file_format}")
+        self.file_format = file_format
 
 
 class BatchImportIdempotencyConflictError(BatchImportError):
@@ -267,7 +276,7 @@ class ObjectStorage:
             self.root = Path(os.getenv("PESAGUARD_IMPORT_OBJECT_STORAGE", "var/imports"))
             self._r2 = None
         elif backend == "r2":
-            from pesaguard_backend_pipeline.r2_storage import R2ObjectStore
+            from pesaguard.infrastructure.storage.r2 import R2ObjectStore
 
             self.backend = "r2"
             self.root = None
@@ -365,7 +374,7 @@ class ObjectStorage:
 def _format_for(filename: str) -> str:
     suffix = Path(filename).suffix.lower().lstrip(".")
     if suffix not in SUPPORTED_FORMATS:
-        raise BatchImportError(f"unsupported import format: {suffix or 'unknown'}")
+        raise UnsupportedImportFormatError(suffix or "unknown")
     return suffix
 
 
@@ -506,6 +515,241 @@ def _persist_import_quality_findings(
         persist_audit_event(session, audit, event_type="workflow.data_quality_finding")
 
 
+def _queue_import_validation_email(
+    session: Any,
+    job: ImportJob,
+    failure_counts: Mapping[str, int],
+    organization: Organization,
+) -> None:
+    if not job.uploader_user_id or job.completed_at is None:
+        return
+    account = session.query(UserAccount).filter_by(
+        id=job.uploader_user_id,
+        tenant_id=job.tenant_id,
+    ).first()
+    attributes = account.attributes if account and isinstance(account.attributes, dict) else {}
+    if (
+        account is None
+        or attributes.get("email_verified") is not True
+        or not isinstance(account.email, str)
+        or account.status in {"suspended", "deactivated", "deleted"}
+    ):
+        return
+
+    safe_categories = {
+        "IMPORT_FILE_PROCESSING_FAILED": "File processing failed",
+        "IMPORT_PERSISTENCE_FAILED": "Some records could not be saved",
+        "IMPORT_RECORD_INVALID": "Some records were invalid",
+        "VALIDATION_RULE_BLOCKED": "Some records did not pass validation",
+        "VALIDATION_RULE_REVIEW": "Some records need review",
+        "VALIDATION_RULE_WARNING": "Some records have warnings",
+    }
+    categories = [
+        f"{safe_categories[code]} ({count})"
+        for code, count in sorted(failure_counts.items())
+        if code in safe_categories and count > 0
+    ]
+    warning_count = sum(
+        failure_counts.get(code, 0)
+        for code in ("VALIDATION_RULE_REVIEW", "VALIDATION_RULE_WARNING")
+    )
+    from pesaguard_backend_pipeline.communications.email_catalog import (
+        queue_catalog_email_for_account,
+    )
+
+    try:
+        with session.begin_nested():
+            queue_catalog_email_for_account(
+                session,
+                key="data_validation_completed",
+                tenant_id=job.tenant_id,
+                account=account,
+                event_id=job.id,
+                event_timestamp=job.completed_at,
+                idempotency_key=f"email-catalog:data-validation-completed:{job.id}",
+                template_variables={"filename": job.filename},
+                details={
+                    "organization_name": organization.name,
+                    "upload_reference": job.id,
+                    "filename": job.filename,
+                    "validation_timestamp": job.completed_at,
+                    "total_records_examined": job.records_received,
+                    "accepted_records": job.records_valid,
+                    "rejected_records": job.records_failed,
+                    "warning_count": warning_count,
+                    "validation_categories": (
+                        ", ".join(categories) if categories
+                        else "No validation issues were found."
+                    ),
+                    "overall_validation_result": (
+                        "Review required" if job.records_failed else "Passed"
+                    ),
+                    "secure_detailed_validation_link": (
+                        "https://app.pesaguard.co.ke/workspace"
+                    ),
+                },
+            )
+    except (ValueError, SQLAlchemyError) as exc:
+        logger.error(
+            "Import validation email could not be queued (import_id=%s, error_type=%s).",
+            job.id,
+            type(exc).__name__,
+        )
+
+
+def _queue_import_outcome_email(
+    session: Any,
+    job: ImportJob,
+    failure_counts: Mapping[str, int],
+) -> None:
+    organization = session.query(Organization).filter_by(tenant_id=job.tenant_id).first()
+    if organization is None:
+        return
+    _queue_import_validation_email(session, job, failure_counts, organization)
+    if not organization.owner_user_id:
+        return
+    account = session.query(UserAccount).filter_by(
+        id=organization.owner_user_id,
+        tenant_id=job.tenant_id,
+    ).first()
+    attributes = account.attributes if account and isinstance(account.attributes, dict) else {}
+    if (
+        account is None
+        or attributes.get("email_verified") is not True
+        or not isinstance(account.email, str)
+        or account.status in {"suspended", "deactivated", "deleted"}
+    ):
+        return
+
+    from pesaguard_backend_pipeline.communications.email_catalog import (
+        queue_catalog_email_for_account,
+    )
+
+    started_at = job.started_at.isoformat() if job.started_at else "Unavailable"
+    completed_at = job.completed_at.isoformat() if job.completed_at else "Unavailable"
+    common_details = {
+        "organization_name": organization.name,
+        "batch_id": job.id,
+        "upload_reference": job.id,
+    }
+    if job.status == "completed":
+        warning_count = sum(
+            failure_counts.get(code, 0)
+            for code in ("VALIDATION_RULE_REVIEW", "VALIDATION_RULE_WARNING")
+        )
+        key = "data_import_completed"
+        details = {
+            **common_details,
+            "filename": job.filename,
+            "import_start_and_completion_timestamps": f"Started {started_at}; completed {completed_at}.",
+            "records_processed": job.records_received,
+            "records_successfully_imported": job.records_valid,
+            "records_skipped_or_rejected": job.records_failed,
+            "warning_count": warning_count,
+            "import_status": job.status,
+            "next_processing_stage": "Reconciliation is a separate step and has not been run by this import.",
+        }
+    elif job.status == "failed":
+        safe_codes = {
+            "IMPORT_FILE_PROCESSING_FAILED",
+            "IMPORT_PERSISTENCE_FAILED",
+            "IMPORT_RECORD_INVALID",
+            "VALIDATION_RULE_BLOCKED",
+            "VALIDATION_RULE_REVIEW",
+            "VALIDATION_RULE_WARNING",
+        }
+        failure_category = ", ".join(sorted(failure_counts.keys() & safe_codes)) or "IMPORT_FAILED"
+        key = "data_import_failed"
+        details = {
+            **common_details,
+            "failure_timestamp": job.completed_at,
+            "processing_stage": "File processing" if "IMPORT_FILE_PROCESSING_FAILED" in failure_counts else "Record validation and processing",
+            "safe_failure_category": failure_category,
+            "retry_status": "No automatic retry was scheduled.",
+            "whether_records_were_committed": (
+                "Some records may already have been committed."
+                if job.records_valid
+                else "No valid records were committed."
+            ),
+            "recommended_corrective_action": "Review the import details in the dashboard and contact support if you need help.",
+            "support_reference": job.id,
+        }
+    else:
+        return
+
+    try:
+        with session.begin_nested():
+            queue_catalog_email_for_account(
+                session,
+                key=key,
+                tenant_id=job.tenant_id,
+                account=account,
+                event_id=job.id,
+                details=details,
+                event_timestamp=job.completed_at,
+                idempotency_key=f"email-catalog:{key}:{job.id}",
+            )
+    except (ValueError, SQLAlchemyError) as exc:
+        logger.error(
+            "Import outcome email could not be queued (import_id=%s, error_type=%s).",
+            job.id,
+            type(exc).__name__,
+        )
+
+
+def _queue_import_received_email(
+    session: Any,
+    job: ImportJob,
+    *,
+    uploader_user_id: str,
+    file_size: int,
+) -> None:
+    organization = session.query(Organization).filter_by(
+        tenant_id=job.tenant_id,
+    ).first()
+    account = session.query(UserAccount).filter_by(
+        id=uploader_user_id,
+        tenant_id=job.tenant_id,
+    ).first()
+    attributes = account.attributes if account and isinstance(account.attributes, dict) else {}
+    if (
+        organization is None
+        or account is None
+        or attributes.get("email_verified") is not True
+        or not isinstance(account.email, str)
+        or account.status in {"suspended", "deactivated", "deleted"}
+    ):
+        return
+
+    from pesaguard_backend_pipeline.communications.email_catalog import (
+        queue_catalog_email_for_account,
+    )
+
+    queue_catalog_email_for_account(
+        session,
+        key="data_upload_received",
+        tenant_id=job.tenant_id,
+        account=account,
+        event_id=job.id,
+        event_timestamp=job.created_at,
+        idempotency_key=f"email-catalog:data-upload-received:{job.id}",
+        details={
+            "organization_name": organization.name,
+            "uploader_name": account.username,
+            "upload_reference": job.id,
+            "filename": job.filename,
+            "file_format": job.file_format.upper(),
+            "file_size": f"{file_size} bytes",
+            "upload_timestamp": job.created_at,
+            "initial_upload_status": "Queued for validation.",
+            "validation_status_pending": "Pending.",
+            "expected_next_processing_stage": (
+                "File validation followed by transaction processing."
+            ),
+        },
+    )
+
+
 class BatchImportService:
     """Submit and process bounded files through the shared ingestion service."""
 
@@ -527,10 +771,27 @@ class BatchImportService:
         validation_rule_ids: Optional[list[str]] = None,
         validation_rule_versions: Optional[list[int]] = None,
         idempotency_key: Optional[str] = None,
+        uploader_user_id: Optional[str] = None,
+        file_size: Optional[int] = None,
     ) -> ImportJob:
         tenant = str(tenant_id or "").strip()
         if not tenant:
             raise BatchImportError("tenant context is required")
+        if uploader_user_id is None:
+            if file_size is not None:
+                raise BatchImportError("file size requires an authenticated uploader")
+            normalized_uploader_id = None
+        else:
+            if (
+                not isinstance(uploader_user_id, str)
+                or not uploader_user_id.strip()
+                or len(uploader_user_id.strip()) > 255
+                or not isinstance(file_size, int)
+                or isinstance(file_size, bool)
+                or file_size < 0
+            ):
+                raise BatchImportError("authenticated uploader and file size are invalid")
+            normalized_uploader_id = uploader_user_id.strip()
         submission_correlation_id = None
         if correlation_id is not None:
             if (
@@ -542,7 +803,7 @@ class BatchImportService:
         safe_name = _safe_filename(filename)
         v1_format = _format_for(safe_name)
         if v1_format not in V1_SUPPORTED_FORMATS:
-            raise BatchImportError(f"unsupported import format: {v1_format}")
+            raise UnsupportedImportFormatError(v1_format)
         file_format = _format_for(safe_name)
         provider = str(source or "").strip().lower()
         if provider not in self.ingestion_service.adapters:
@@ -692,11 +953,30 @@ class BatchImportService:
             column_mapping_version=mapping_version,
             column_mapping_snapshot=mapping_snapshot,
             validation_rule_snapshots=rule_snapshots or None,
+            uploader_user_id=normalized_uploader_id,
             status="queued",
         )
         job.idempotent_replay = False
         session.add(job)
         try:
+            session.flush()
+            if normalized_uploader_id is not None and file_size is not None:
+                try:
+                    _queue_import_received_email(
+                        session,
+                        job,
+                        uploader_user_id=normalized_uploader_id,
+                        file_size=file_size,
+                    )
+                except (ValueError, SQLAlchemyError) as exc:
+                    session.rollback()
+                    self._delete_unclaimed_object(object_key)
+                    logger.error(
+                        "Import receipt email could not be queued (import_id=%s, error_type=%s).",
+                        job.id,
+                        type(exc).__name__,
+                    )
+                    raise
             session.commit()
         except IntegrityError:
             session.rollback()
@@ -890,6 +1170,7 @@ class BatchImportService:
         job.status = "failed" if processing_failed or job.records_failed > 0 else "completed"
         job.completed_at = datetime.now(timezone.utc)
         enter_stage("failed" if job.status == "failed" else "completed", terminal=True)
+        _queue_import_outcome_email(session, job, failure_counts)
         session.commit()
         logger.info(
             "Import worker completed import_id=%s status=%s records_received=%d records_failed=%d",
@@ -904,47 +1185,80 @@ class BatchImportService:
 def process_batch_import_job(import_id: str, database_url: Optional[str] = None) -> Dict[str, Any]:
     """Worker entry point for RQ/cron scheduled imports."""
     from pesaguard_backend_pipeline.event_store import EventStore
-    from sqlalchemy import create_engine
-    from sqlalchemy.orm import sessionmaker
 
     url = database_url or os.getenv("DATABASE_URL")
     if not url:
         raise BatchImportError("DATABASE_URL is required for batch processing")
-    engine = create_engine(url, connect_args={"check_same_thread": False} if url.startswith("sqlite") else {})
-    session_factory = sessionmaker(bind=engine, expire_on_commit=False)
-    with session_factory() as session:
-        queued = session.query(ImportJob).filter(ImportJob.id == import_id).first()
-        if queued is not None and queued.source == "expected_ledger":
-            from expected_ledger import ExpectedLedgerImportService
+    engine = create_database_engine(
+        url,
+        pool_size=5,
+        max_overflow=10,
+        pool_pre_ping=False,
+        connect_timeout=None,
+        sqlite_pool_mode="sqlalchemy_default",
+    )
+    session_factory = create_session_factory(engine)
+    event_store = None
+    try:
+        with session_factory() as session:
+            queued = session.query(ImportJob).filter(ImportJob.id == import_id).first()
+            if queued is not None and queued.source == "expected_ledger":
+                from expected_ledger import ExpectedLedgerImportService
 
-            job = ExpectedLedgerImportService().process(session, import_id)
-        else:
-            service = BatchImportService(IngestionService(EventStore(database_url=url)))
-            job = service.process(session, import_id)
-        return {"import_id": job.id, "status": job.status, "records_received": job.records_received}
+                job = ExpectedLedgerImportService().process(session, import_id)
+            else:
+                event_store = EventStore(database_url=url)
+                service = BatchImportService(IngestionService(event_store))
+                job = service.process(session, import_id)
+            return {
+                "import_id": job.id,
+                "status": job.status,
+                "records_received": job.records_received,
+            }
+    finally:
+        if event_store is not None and event_store.engine is not None:
+            event_store.engine.dispose()
+        engine.dispose()
 
 
 def process_queued_imports(database_url: Optional[str] = None, limit: int = 10) -> Dict[str, Any]:
     """Bounded scheduler entry point for daily and historical import runs."""
     from pesaguard_backend_pipeline.event_store import EventStore
-    from sqlalchemy import create_engine
-    from sqlalchemy.orm import sessionmaker
 
     url = database_url or os.getenv("DATABASE_URL")
     if not url:
         raise BatchImportError("DATABASE_URL is required for scheduled imports")
-    engine = create_engine(url, connect_args={"check_same_thread": False} if url.startswith("sqlite") else {})
-    session_factory = sessionmaker(bind=engine, expire_on_commit=False)
+    engine = create_database_engine(
+        url,
+        pool_size=5,
+        max_overflow=10,
+        pool_pre_ping=False,
+        connect_timeout=None,
+        sqlite_pool_mode="sqlalchemy_default",
+    )
+    session_factory = create_session_factory(engine)
+    event_store = EventStore(database_url=url)
     processed = []
-    with session_factory() as session:
-        service = BatchImportService(IngestionService(EventStore(database_url=url)))
-        jobs = session.query(ImportJob).filter(ImportJob.status == "queued").order_by(ImportJob.created_at).limit(max(1, min(int(limit), 100))).all()
-        for queued in jobs:
-            if queued.source == "expected_ledger":
-                from expected_ledger import ExpectedLedgerImportService
+    try:
+        with session_factory() as session:
+            service = BatchImportService(IngestionService(event_store))
+            jobs = (
+                session.query(ImportJob)
+                .filter(ImportJob.status == "queued")
+                .order_by(ImportJob.created_at)
+                .limit(max(1, min(int(limit), 100)))
+                .all()
+            )
+            for queued in jobs:
+                if queued.source == "expected_ledger":
+                    from expected_ledger import ExpectedLedgerImportService
 
-                job = ExpectedLedgerImportService().process(session, queued.id)
-            else:
-                job = service.process(session, queued.id)
-            processed.append({"import_id": job.id, "status": job.status})
-    return {"processed": processed, "count": len(processed)}
+                    job = ExpectedLedgerImportService().process(session, queued.id)
+                else:
+                    job = service.process(session, queued.id)
+                processed.append({"import_id": job.id, "status": job.status})
+        return {"processed": processed, "count": len(processed)}
+    finally:
+        if event_store.engine is not None:
+            event_store.engine.dispose()
+        engine.dispose()

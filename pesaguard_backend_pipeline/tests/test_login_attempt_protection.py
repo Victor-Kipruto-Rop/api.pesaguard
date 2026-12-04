@@ -11,7 +11,7 @@ import rate_limiter as rate_limiter_module
 from action_audit import ActionAuditEntry
 from app_4_advanced_features import SessionLocal, app
 from auth_rbac import AuthRBAC
-from models import UserAccount, UserIdentity, UserSession
+from models import Organization, OrganizationMembership, UserAccount, UserIdentity, UserSession
 from rate_limiter import RateLimiter
 
 
@@ -41,12 +41,12 @@ def test_per_account_lockout_and_admin_unlock(client, monkeypatch):
     _clean(admin_email, tenant_id)
     registration = client.post(
         "/auth/register",
-        json={"username": "login-protect-user", "email": email, "password": "StrongPass123!", "tenant_id": tenant_id},
+        json={"username": "login-protect-user", "email": email, "password": "StrongPass123!", "tenant_id": tenant_id, "terms_accepted": True},
     )
     assert registration.status_code == 201
     admin_registration = client.post(
         "/auth/register",
-        json={"username": "login-protect-admin", "email": admin_email, "password": "StrongPass123!", "tenant_id": tenant_id, "roles": ["admin"]},
+        json={"username": "login-protect-admin", "email": admin_email, "password": "StrongPass123!", "tenant_id": tenant_id, "roles": ["admin"], "terms_accepted": True},
     )
     assert admin_registration.status_code == 201
     verify = client.post(
@@ -62,8 +62,33 @@ def test_per_account_lockout_and_admin_unlock(client, monkeypatch):
     with SessionLocal() as session:
         user = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
         admin_user = session.query(UserAccount).filter_by(email=admin_email, tenant_id=tenant_id).one()
-        user.attributes = {**(user.attributes or {}), "onboarding_completed": True}
-        admin_user.attributes = {**(admin_user.attributes or {}), "onboarding_completed": True}
+        session.merge(Organization(
+            id=f"org-{tenant_id}",
+            tenant_id=tenant_id,
+            name="Login Protection Tenant",
+            slug="login-protection",
+            status="active",
+        ))
+        user.attributes = {
+            **(user.attributes or {}),
+            "email_verified": True,
+            "onboarding_completed": True,
+            "organization_id": f"org-{tenant_id}",
+        }
+        admin_user.attributes = {
+            **(admin_user.attributes or {}),
+            "email_verified": True,
+            "onboarding_completed": True,
+            "organization_id": f"org-{tenant_id}",
+        }
+        session.merge(OrganizationMembership(
+            id=f"membership-{tenant_id}-{admin_user.id}",
+            tenant_id=tenant_id,
+            organization_id=f"org-{tenant_id}",
+            user_id=admin_user.id,
+            role="owner",
+            active=True,
+        ))
         session.commit()
         admin_token = AuthRBAC.generate_token(
             admin_user.id,
@@ -156,7 +181,7 @@ def test_account_lockout_progresses_and_automatically_unlocks(client, monkeypatc
     _clean(email, tenant_id)
     registration = client.post(
         "/auth/register",
-        json={"username": "progressive-lockout", "email": email, "password": "StrongPass123!", "tenant_id": tenant_id},
+        json={"username": "progressive-lockout", "email": email, "password": "StrongPass123!", "tenant_id": tenant_id, "terms_accepted": True},
     )
     assert registration.status_code == 201
     assert client.post(
@@ -219,7 +244,7 @@ def test_per_ip_and_device_throttling(client, monkeypatch):
     for email in (email_a, email_b):
         registration = client.post(
             "/auth/register",
-            json={"username": email.split("@")[0], "email": email, "password": "StrongPass123!", "tenant_id": tenant_id},
+            json={"username": email.split("@")[0], "email": email, "password": "StrongPass123!", "tenant_id": tenant_id, "terms_accepted": True},
         )
         assert registration.status_code == 201
         verify = client.post(

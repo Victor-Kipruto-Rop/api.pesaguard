@@ -10,6 +10,13 @@ from public_contact_lifecycle import (
 )
 
 
+def test_legacy_lifecycle_import_is_canonical_module_alias():
+    import public_contact_lifecycle as legacy
+    from pesaguard.modules.support import lifecycle as canonical
+
+    assert legacy is canonical
+
+
 class SessionCapture:
     def __init__(self):
         self.added = []

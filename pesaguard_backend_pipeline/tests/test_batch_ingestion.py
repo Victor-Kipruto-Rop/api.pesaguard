@@ -14,7 +14,11 @@ from batch_ingestion import (
 )
 from event_store import ProcessResult
 from logging_utils import get_correlation_id
-from models import Base
+from models import Base, Organization, UserAccount
+from pesaguard_backend_pipeline.communications.models import (
+    CommunicationNotification,
+    CommunicationOutboxEntry,
+)
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from workflow_models import TenantWorkflowRecord
@@ -99,6 +103,147 @@ def test_submit_and_process_tracks_batch_counters(tmp_path, monkeypatch):
         assert findings[0].payload["finding_code"] == "IMPORT_RECORD_INVALID"
         assert findings[0].payload["failed_record_count"] == 1
         assert "record" not in findings[0].payload
+
+
+def test_import_submission_queues_received_email_to_verified_uploader(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'import-received-email.db'}")
+    Base.metadata.create_all(engine)
+    AuditBase.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine, expire_on_commit=False)
+    service = BatchImportService(FakeIngestionService(), ObjectStorage(str(tmp_path / "objects")))
+
+    with Session() as session:
+        session.add_all([
+            UserAccount(
+                id="import-owner",
+                tenant_id="tenant-a",
+                username="Import owner",
+                email="owner@example.com",
+                attributes={"email_verified": True},
+            ),
+            UserAccount(
+                id="import-uploader",
+                tenant_id="tenant-a",
+                username="Verified uploader",
+                email="UPLOADER@EXAMPLE.COM",
+                attributes={"email_verified": True},
+            ),
+            Organization(
+                id="import-organization",
+                tenant_id="tenant-a",
+                name="Import tenant",
+                slug="import-tenant",
+                owner_user_id="import-owner",
+                status="active",
+                settings={},
+            ),
+        ])
+        session.commit()
+        job = service.submit(
+            session,
+            tenant_id="tenant-a",
+            source="bank",
+            filename="statement.csv",
+            content=_csv_content(),
+            uploader_user_id="import-uploader",
+            file_size=len(_csv_content()),
+        )
+        processed = service.process(session, job.id, tenant_id="tenant-a")
+
+        notification = session.query(CommunicationNotification).filter_by(
+            template_id="email.catalog.data_upload_received",
+        ).one()
+        validation_notification = session.query(CommunicationNotification).filter_by(
+            template_id="email.catalog.data_validation_completed",
+        ).one()
+        outbox = session.query(CommunicationOutboxEntry).filter_by(
+            notification_id=notification.id,
+        ).one()
+        validation_outbox = session.query(CommunicationOutboxEntry).filter_by(
+            notification_id=validation_notification.id,
+        ).one()
+        assert notification.tenant_id == "tenant-a"
+        assert notification.recipient == "uploader@example.com"
+        assert notification.status == "queued"
+        assert job.id in notification.metadata_json["text"]
+        assert "statement.csv" in notification.metadata_json["text"]
+        assert f"{len(_csv_content())} bytes" in notification.metadata_json["text"]
+        assert outbox.status == "pending"
+        assert processed.uploader_user_id == "import-uploader"
+        assert validation_notification.recipient == "uploader@example.com"
+        assert validation_notification.status == "queued"
+        assert "Total records examined.: 2" in validation_notification.metadata_json["text"]
+        assert "Some records were invalid (1)" in validation_notification.metadata_json["text"]
+        assert validation_outbox.status == "pending"
+        assert session.query(CommunicationOutboxEntry).count() == 3
+    engine.dispose()
+
+
+def test_terminal_import_outcomes_queue_catalog_emails_for_verified_owner(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'import-email-outcomes.db'}")
+    Base.metadata.create_all(engine)
+    AuditBase.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine, expire_on_commit=False)
+    service = BatchImportService(FakeIngestionService(), ObjectStorage(str(tmp_path / "objects")))
+    successful_csv = (
+        b"transaction_id,amount,account_id\n"
+        b"bank-2,10.00,acct-1\n"
+    )
+
+    with Session() as session:
+        session.add_all([
+            UserAccount(
+                id="import-owner",
+                tenant_id="tenant-a",
+                username="Import owner",
+                email="OWNER@EXAMPLE.COM",
+                attributes={"email_verified": True},
+            ),
+            Organization(
+                id="import-organization",
+                tenant_id="tenant-a",
+                name="Import tenant",
+                slug="import-tenant",
+                owner_user_id="import-owner",
+                status="active",
+                settings={},
+            ),
+        ])
+        session.commit()
+        completed = service.submit(
+            session,
+            tenant_id="tenant-a",
+            source="bank",
+            filename="complete.csv",
+            content=successful_csv,
+        )
+        service.process(session, completed.id, tenant_id="tenant-a")
+        failed = service.submit(
+            session,
+            tenant_id="tenant-a",
+            source="bank",
+            filename="failed.csv",
+            content=_csv_content(),
+        )
+        service.process(session, failed.id, tenant_id="tenant-a")
+
+        notifications = session.query(CommunicationNotification).order_by(
+            CommunicationNotification.template_id,
+        ).all()
+        assert [item.template_id for item in notifications] == [
+            "email.catalog.data_import_completed",
+            "email.catalog.data_import_failed",
+        ]
+        assert all(item.recipient == "owner@example.com" for item in notifications)
+        assert all(item.status == "queued" for item in notifications)
+        assert session.query(CommunicationOutboxEntry).count() == 2
+        failure_email = next(
+            item for item in notifications
+            if item.template_id == "email.catalog.data_import_failed"
+        )
+        assert "IMPORT_RECORD_INVALID" in failure_email.metadata_json["text"]
+        assert "invalid transaction" not in failure_email.metadata_json["text"]
+    engine.dispose()
 
 
 def test_column_mapping_is_tenant_validated_and_pinned_to_import_job(tmp_path):

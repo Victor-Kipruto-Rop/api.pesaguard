@@ -37,13 +37,24 @@ PesaGuard currently runs a Flask and SQLAlchemy backend with PostgreSQL as the p
 
 ## Reference workflow
 
-1. Authenticate the caller or verify the provider signature.
+1. Authenticate environment-specific C2B callbacks with the high-entropy integration token registered in the callback URL; do not assume Daraja supplies a cryptographic signature unless Safaricom documents one.
 2. Resolve tenant and provider-account identity from trusted context.
 3. Validate and normalize the request or event.
 4. Enforce idempotency before performing a side effect.
 5. Persist the durable record and audit event in a transaction.
 6. Publish or enqueue work through the outbox or worker boundary.
 7. Reconcile, notify, measure, and expose a traceable result.
+
+## C2B callback authentication
+
+- Configuration creates a 256-bit random callback token and stores it only as an AES-256-GCM encrypted credential. The token is included in the environment-specific Confirmation and Validation URLs sent to Daraja.
+- Confirmation and Validation requests must use the exact tenant, organization, integration, and environment mapping plus the callback token. Missing, invalid, oversized, and cross-integration tokens are rejected before transaction ingestion or callback-status updates.
+- The dashboard/API does not return the callback token. Callback URL values displayed in status responses omit the query token. Never copy a token into support tickets, logs, analytics, or screenshots.
+- `DARAJA_ALLOWED_IPS` must be configured and enforced at the webhook boundary. The URL token supplements source-IP controls; it is not evidence that Safaricom authenticates callback origin.
+- Integrations created before this callback-token rollout remain in the legacy IP-allowlist mode until a successful connection check registers their tokenized URLs. Re-test each existing integration before treating token authentication as active.
+- Legacy unversioned `/webhook/mpesa/confirmation` and `/validation` aliases require `DARAJA_SHARED_SECRET` in `X-Daraja-Shared-Secret` and are for controlled internal compatibility only. They are not native Daraja callback URLs.
+- Reverse-proxy/access logs must redact query strings for the environment-specific callback paths. Verify Daraja's current callback authentication and retry contract with Safaricom before production enablement.
+- A registered callback is not a received callback, a settled payment, or proof of final provider delivery.
 
 ## Interfaces and invariants
 

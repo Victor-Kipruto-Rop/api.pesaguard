@@ -75,6 +75,20 @@ Onboarding review and submission are scoped to the authenticated owner, tenant, 
 
 After the submission worker persists the application as `submitted`, it queues an idempotent application-confirmation email in the communications outbox. Provider delivery happens asynchronously; provider failure retries do not roll back the submitted application. The authenticated `/onboarding/status` page is the tracking destination and contains no bearer token in its URL. When signed out, users must sign in before viewing status. `needs_information` includes a bounded `review_message`; the owner may update the saved application and evidence, then submit it again. A repeated request while that resubmission is already queued does not create another submission email. Submission and onboarding completion are distinct from administrator approval: completed applicants may open the dashboard with pending-review limitations, and approval does not occur merely because the owner verified their email.
 
+### Platform Operations onboarding review
+
+The following cross-tenant routes require the authenticated `platform-admin` role and `manage:all_tenants` permission. They are used by the separate `admin.pesaguard` application; do not expose them in tenant navigation.
+
+| Method | Route |
+|---|---|
+| GET | `/auth/onboarding/admin/document-reviews` |
+| GET | `/auth/onboarding/admin/organizations/{organization_id}/documents/{document_id}/download` |
+| POST | `/auth/onboarding/admin/documents/{document_id}/review` |
+| GET | `/auth/onboarding/admin/verification-requests` |
+| POST | `/auth/onboarding/admin/verification-requests/{request_id}/review` |
+
+Evidence queues are paginated. The document download response is `private, no-store`, verifies the stored content hash, and is available only through the authenticated Operations route. Document review accepts `verify` or `request_reupload`, requires a reason, and requires an `Idempotency-Key`. Application review can request further evidence by sending one or more `evidence_required` document types. A further-verification request can be marked `SATISFIED` only when every required type has a current, securely stored document with status `VERIFIED`; otherwise the API returns `409 verification_evidence_not_verified` and the missing types. Marking a request satisfied returns the application to `UNDER_REVIEW`; it does not approve or activate the organization.
+
 The application review is intentionally blocked until authoritative, versioned legal documents are published and configured. Set the following backend environment variables from the approved legal publication and secret/configuration workflow:
 
 - `PESAGUARD_ONBOARDING_TERMS_VERSION` and `PESAGUARD_ONBOARDING_TERMS_URL`
@@ -125,22 +139,19 @@ Each URL must use HTTPS on `pesaguard.co.ke` or `www.pesaguard.co.ke`; the backe
 | POST | `/auth/mfa/webauthn/step-up/options` |
 | POST | `/auth/mfa/webauthn/step-up/verify` |
 
-### Single sign-on and OIDC
+### Google sign-in and login email OTP
 
 | Method | Route |
 |---|---|
 | GET | `/auth/google` |
 | GET | `/auth/google/callback` |
-| GET | `/auth/sso/oidc/authorize` |
-| GET, POST | `/auth/sso/oidc/callback` |
-| GET | `/auth/sso/oidc/config` |
-| POST | `/auth/sso/oidc/token` |
-| POST | `/auth/sso/oidc/validate` |
-| GET, POST | `/auth/sso/policy` |
-| POST | `/auth/sso/policy/review` |
-| GET, POST | `/auth/sso/providers` |
+| POST | `/auth/google/link` |
+| POST | `/auth/login/email-otp/resend` |
+| POST | `/auth/login/email-otp/verify` |
 
-Google sign-in uses a ten-minute signed, HttpOnly OAuth cookie plus a server-side one-use state record. The callback validates Google RS256 ID tokens against the Google JWKS, normalizes and links verified email identities, and creates a PesaGuard session. Configure `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `GOOGLE_REDIRECT_URI` in the backend secret store; production and staging startup fail when these values are missing or the callback URI is not HTTPS. The dashboard starts the flow at `/api/v1/auth/google`. Successful sign-in redirects incomplete accounts to `/onboarding`, otherwise to a validated internal `next` path or `/dashboard`. OAuth and session responses are marked `Cache-Control: no-store`; session cookies are HttpOnly, SameSite=Lax, and shared across `.pesaguard.co.ke` in production.
+Google login and registration share one Authorization Code + PKCE flow. A signed HttpOnly cookie is paired with a one-use server state record holding the encrypted verifier, nonce, intent, and validated internal `next`. The callback validates Google RS256 ID tokens against Google JWKS, including issuer, audience, expiry, nonce, and verified email, then resolves accounts by Google issuer and subject. Login does not create accounts; registration refuses an existing canonical email rather than silently linking it. A signed-in user can link a Google identity with `POST /auth/google/link`; matching email alone never links an account. Account and Google identity changes are committed transactionally, and database uniqueness constraints protect canonical emails and provider identities. Accounts requiring PesaGuard MFA use the existing email OTP step-up before session issuance. Configure `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and the exact `GOOGLE_REDIRECT_URI` in the backend secret store; production and staging startup fail when required settings are missing or the callback URI is not HTTPS. The dashboard starts login at `/api/v1/auth/google?intent=login` and registration at `/api/v1/auth/google?intent=register`. Successful sign-in redirects incomplete accounts to `/onboarding`, otherwise to a validated internal `next` path or `/dashboard`. OAuth and session responses are `Cache-Control: no-store`; production session cookies are HttpOnly, SameSite=Lax, Secure, and shared across `.pesaguard.co.ke`.
+
+Enterprise SSO and tenant-managed OIDC provider configuration are disabled. The API does not expose provider registration, trust-policy, authorization, callback, or token routes. Google sign-in remains a separate supported flow. Local Google OAuth tests use controlled provider responses; live provider callbacks, OTP delivery, and mailbox receipt require authorized staging credentials.
 
 ## Do not infer request or response schemas
 

@@ -46,11 +46,17 @@ from batch_ingestion import (
     BatchImportError,
     BatchImportIdempotencyConflictError,
     BatchImportService,
+    UnsupportedImportFormatError,
 )
 from data_catalog import CatalogError, load_catalog
 from environment import required_env, runtime_environment
 from event_store import EventStore
 from expected_ledger import ExpectedLedgerImportService, IdempotencyConflictError
+from reconciliation_sources import (
+    list_reconciliation_sources,
+    parse_reconciliation_period,
+    validate_reconciliation_selection,
+)
 from export_routes import bp as export_bp
 from export_routes import sanitize_csv_cell
 from flask import Flask, Response, g, has_request_context, jsonify, request, send_file
@@ -67,6 +73,7 @@ from logging_utils import (
 from lifecycle import InvalidLifecycleTransition, transition_discrepancy
 from metrics import build_metrics_payload, record_security_event
 from models import (
+    AuditEvent,
     Base,
     DeadLetter,
     Discrepancy,
@@ -97,6 +104,14 @@ from models import (
 )
 from pesaguard_backend_pipeline.communications.mailer import send_mpesa_source_alert_email
 from observability import build_traceparent, new_span_id, new_trace_id
+from pesaguard.modules.reporting.routes import (
+    ReportingRouteDependencies,
+    register_reporting_routes,
+)
+from pesaguard.modules.exceptions.routes import (
+    DiscrepancyRouteDependencies,
+    register_discrepancy_query_routes,
+)
 from r2_storage import R2StorageError
 from otel_tracing import extract_trace_context
 from prometheus_auth import prometheus_token_matches
@@ -107,12 +122,22 @@ from mpesa_operation_service import MpesaOperationService
 from mpesa_operation_webhooks import create_mpesa_operation_webhook_blueprint
 from mpesa_stk_service import MpesaStkService
 from shared.daraja.auth_client import DarajaAuthClient
-from public_contact import create_public_contact_blueprint
-from public_contact_admin import create_public_contact_admin_blueprint
-from public_contact_webhooks import create_public_contact_webhook_blueprint
-from public_sales_support import create_public_sales_support_blueprint
-from public_request_tracking import create_public_request_tracking_blueprint
-from request_management import create_request_management_blueprint
+from pesaguard.modules.support.public_contact import create_public_contact_blueprint
+from pesaguard.modules.support.public_contact_admin import (
+    create_public_contact_admin_blueprint,
+)
+from pesaguard.modules.support.public_contact_webhooks import (
+    create_public_contact_webhook_blueprint,
+)
+from pesaguard.modules.support.public_sales_support import (
+    create_public_sales_support_blueprint,
+)
+from pesaguard.modules.support.public_request_tracking import (
+    create_public_request_tracking_blueprint,
+)
+from pesaguard.modules.support.request_management import (
+    create_request_management_blueprint,
+)
 from public_status import create_public_status_blueprint
 from public_status_operations import create_public_status_operations_blueprint
 from rate_limiter import ENABLE_REDIS_RATE_LIMITING, RateLimiter
@@ -131,11 +156,16 @@ from sqlalchemy.exc import (
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.sql.elements import TextClause
 from sqlalchemy.sql.selectable import SelectBase
-from tenant_org_routes import bp as tenant_org_bp
+from tenant_org_routes import (
+    bp as tenant_org_bp,
+    configure_organization_session_factory,
+)
 from tenant_settings import TenantSettingsStore
 from transaction_routes import create_transaction_blueprint
 from werkzeug.exceptions import BadRequest, HTTPException
+from werkzeug.utils import secure_filename
 from workflow_api import create_workflow_blueprint
+from pesaguard.infrastructure.cache.redis import create_redis_client
 from pesaguard.infrastructure.database import create_database_engine, create_session_factory
 
 configure_logging()
@@ -185,6 +215,7 @@ DEFAULT_CORS_ALLOWED_ORIGINS = ",".join((
     PUBLIC_API_URL,
     "https://www.pesaguard.co.ke",
     "https://app.pesaguard.co.ke",
+    "https://admin.pesaguard.co.ke",
     "https://docs.pesaguard.co.ke",
     "https://status.pesaguard.co.ke",
 ))
@@ -619,6 +650,7 @@ class _SessionLocalCompat:
 
 
 SessionLocal = _SessionLocalCompat()
+configure_organization_session_factory(app, SessionLocal)
 configure_revocation_store(primary_engine, create_session_factory(primary_engine))
 provider_management = ProviderManagementService(SessionLocal)
 mpesa_configuration = MpesaConfigurationService(SessionLocal)
@@ -629,12 +661,10 @@ expected_ledger_import_service = ExpectedLedgerImportService(batch_import_servic
 mpesa_stk_service = MpesaStkService(
     SessionLocal,
     mpesa_configuration,
-    mpesa_integrations,
     IngestionService(transaction_event_store),
 )
 mpesa_operation_service = MpesaOperationService(
     SessionLocal,
-    mpesa_configuration,
     IngestionService(transaction_event_store),
 )
 
@@ -1078,7 +1108,7 @@ _ALLOWED_PROVIDER_CONFIG_KEYS = {
     "credentials": {
         "api_key", "access_token", "account_id", "client_id", "client_key",
         "client_secret", "consumer_key", "consumer_secret", "password",
-        "private_key", "secret", "token", "username", "passkey",
+        "private_key", "secret", "token", "username",
         "callback_secret", "callback_signing_secret",
     },
     "api_configuration": {
@@ -1203,17 +1233,15 @@ def _validate_provider_payload(payload: dict[str, Any], partial: bool = False):
         if not partial:
             consumer_key = str(credentials.get("consumer_key") or os.getenv("DARAJA_CONSUMER_KEY", "")).strip()
             consumer_secret = str(credentials.get("consumer_secret") or os.getenv("DARAJA_CONSUMER_SECRET", "")).strip()
-            passkey = str(credentials.get("passkey") or "").strip()
-            if not consumer_key or not consumer_secret or not passkey:
+            if not consumer_key or not consumer_secret:
                 return (jsonify({
                     "error": "invalid_mpesa_credentials",
-                    "message": "Consumer key, consumer secret, and passkey are required.",
+                    "message": "Consumer key and consumer secret are required.",
                 }), 400), None
             normalized_payload["credentials"] = {
                 **credentials,
                 "consumer_key": consumer_key,
                 "consumer_secret": consumer_secret,
-                "passkey": passkey,
             }
     return None, normalized_payload
 
@@ -1538,8 +1566,8 @@ def get_provider(provider_id: str):
 def _validate_mpesa_configuration_payload(payload: dict[str, Any], *, partial: bool):
     allowed = {
         "accountType", "shortcode", "tillNumber", "businessName", "environment",
-        "consumerKey", "consumerSecret", "passkey", "callbackSecret", "securityCredential",
-        "initiatorName", "callbackUrl", "autoReconciliation", "registerCallbacks", "draft",
+        "consumerKey", "consumerSecret", "callbackSecret", "callbackUrl",
+        "autoReconciliation", "registerCallbacks", "draft",
     }
     unknown = set(payload) - allowed
     if unknown:
@@ -1577,15 +1605,19 @@ def _validate_mpesa_configuration_payload(payload: dict[str, Any], *, partial: b
         if not complete_identifier and not draft_identifier:
             return None, (jsonify({"error": "invalid_request", "message": "The account identifier must contain 5 to 7 digits."}), 400)
         payload[shortcode_field] = normalized
-    for field in ("consumerKey", "consumerSecret", "passkey", "callbackSecret", "securityCredential"):
+    for field in ("consumerKey", "consumerSecret", "callbackSecret"):
         if field in payload:
             if not isinstance(payload[field], str) or len(payload[field]) > 4096:
                 return None, (jsonify({"error": "invalid_request", "message": f"{field} is invalid."}), 400)
             payload[field] = payload[field].strip()
-    if "initiatorName" in payload:
-        if not isinstance(payload["initiatorName"], str) or len(payload["initiatorName"]) > 128:
-            return None, (jsonify({"error": "invalid_request", "message": "initiatorName is invalid."}), 400)
-        payload["initiatorName"] = payload["initiatorName"].strip()
+            if field == "callbackSecret" and payload[field] and len(payload[field]) < 32:
+                return None, (
+                    jsonify({
+                        "error": "invalid_request",
+                        "message": "callbackSecret must contain at least 32 characters.",
+                    }),
+                    400,
+                )
     if "businessName" in payload:
         if not isinstance(payload["businessName"], str) or len(payload["businessName"].strip()) > 128:
             return None, (jsonify({"error": "invalid_request", "message": "businessName is invalid."}), 400)
@@ -1603,11 +1635,8 @@ def _validate_mpesa_configuration_payload(payload: dict[str, Any], *, partial: b
         "environment": payload.get("environment"),
         "consumer_key": payload.get("consumerKey"),
         "consumer_secret": payload.get("consumerSecret"),
-        "passkey": payload.get("passkey"),
         "callback_secret": payload.get("callbackSecret"),
-        "security_credential": payload.get("securityCredential"),
         "callback_url": payload.get("callbackUrl"),
-        "initiator_name": payload.get("initiatorName"),
         "business_identifier_name": payload.get("businessName"),
         "auto_reconciliation": payload.get("autoReconciliation"),
         "register_callbacks": payload.get("registerCallbacks", True),
@@ -1784,11 +1813,7 @@ def _mpesa_integration_id(payload: dict[str, Any]) -> str | None:
 def _mpesa_use_cases(payload: dict[str, Any]):
     value = payload.get("useCases", [])
     allowed = {
-        "online_payments", "checkout", "customer_payments",
         "receive_payments", "collect_payments", "customer_collections",
-        "supplier_payouts", "customer_disbursements", "payroll", "bulk_payouts",
-        "business_payments", "supplier_settlements", "business_transfers",
-        "payment_reversals",
     }
     if (
         not isinstance(value, list)
@@ -1817,7 +1842,7 @@ def _queue_mpesa_verification(
         service_code=service_code,
         organization_id=organization_id,
     )
-    from background_tasks import enqueue_mpesa_verification
+    from pesaguard.workers.mpesa.queue import enqueue_mpesa_verification
 
     queued = enqueue_mpesa_verification(
         tenant_id,
@@ -1983,18 +2008,7 @@ def validate_mpesa_integration():
     use_cases = _mpesa_use_cases(payload)
     if use_cases is None:
         return jsonify({"error": "invalid_request", "message": "Choose valid business use cases."}), 400
-    missing: list[str] = []
-    if use_cases and "online_payments" in use_cases and not normalized["passkey"]:
-        missing.append("passkey")
-    if any(case in use_cases for case in {
-        "supplier_payouts", "customer_disbursements", "payroll", "bulk_payouts",
-        "business_payments", "supplier_settlements", "business_transfers",
-    }):
-        if not normalized["initiator_name"]:
-            missing.append("initiatorName")
-        if not normalized["security_credential"]:
-            missing.append("securityCredential")
-    return jsonify({"valid": not missing, "missingFields": sorted(set(missing))}), 200
+    return jsonify({"valid": True, "missingFields": []}), 200
 
 
 @app.route("/api/v1/integrations/mpesa/connect", methods=["POST"])
@@ -2054,30 +2068,6 @@ def connect_mpesa_integration():
         ):
             if not normalized[field] and not existing.get("credentialsConfigured", {}).get(public_field):
                 return jsonify({"error": "configuration_incomplete", "message": "Enter the Daraja Consumer Key and Consumer Secret, or configure Sandbox credentials in the local API environment."}), 400
-        if "online_payments" in use_cases and not (
-            normalized["passkey"]
-            or existing.get("credentialsConfigured", {}).get("passkey")
-        ):
-            return jsonify({"error": "configuration_incomplete", "message": "Enter a Daraja Passkey to set up STK Push."}), 400
-        needs_disbursement_credentials = any(use_case in use_cases for use_case in {
-            "supplier_payouts",
-            "customer_disbursements",
-            "payroll",
-            "bulk_payouts",
-            "business_payments",
-            "supplier_settlements",
-            "business_transfers",
-            "payment_reversals",
-        })
-        if needs_disbursement_credentials and not (
-            normalized["initiator_name"] or existing.get("initiatorName")
-        ):
-            return jsonify({"error": "configuration_incomplete", "message": "Enter the Daraja initiator name to configure disbursements and reversals."}), 400
-        if needs_disbursement_credentials and not (
-            normalized["security_credential"]
-            or existing.get("credentialsConfigured", {}).get("securityCredential")
-        ):
-            return jsonify({"error": "configuration_incomplete", "message": "Enter the Safaricom-encrypted security credential to configure disbursements and reversals."}), 400
         saved = mpesa_configuration.save(
             tenant_id,
             actor_id,
@@ -2160,6 +2150,8 @@ def configure_mpesa_service():
     payload, error = _json_object()
     if error:
         return error
+    if set(payload) - {"integrationId", "serviceCode", "configuration"}:
+        return jsonify({"error": "invalid_request", "message": "Unsupported service configuration field."}), 400
     scope = _current_mpesa_scope()
     tenant_id = scope[0] if scope else None
     organization_id = scope[1] if scope else None
@@ -2168,21 +2160,11 @@ def configure_mpesa_service():
     configuration = payload.get("configuration", {})
     if not scope:
         return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
-    if not integration_id or service_code not in SERVICE_CODES:
+    if not integration_id or service_code != "C2B":
         return jsonify({"error": "invalid_request", "message": "Choose a valid integration and service."}), 400
     if not isinstance(configuration, dict) or len(configuration) > 12:
         return jsonify({"error": "invalid_request", "message": "Service configuration is invalid."}), 400
-    allowed_configuration = {
-        "STK_PUSH": {"transactionType", "accountReference"},
-        "B2C": {"commandId"},
-        "B2B": {"commandId", "accountReference"},
-        "REVERSAL": {"commandId"},
-        "C2B": set(),
-    }[service_code]
-    if set(configuration) - allowed_configuration or any(
-        not isinstance(value, str) or len(value) > 128
-        for value in configuration.values()
-    ):
+    if configuration:
         return jsonify({"error": "invalid_request", "message": "Service configuration contains unsupported values."}), 400
     integration = mpesa_integrations.get(
         tenant_id, integration_id, organization_id=organization_id
@@ -2195,15 +2177,6 @@ def configure_mpesa_service():
     )
     if service_record is None or service_record["requirementStatus"] != "DETECTED":
         return jsonify({"error": "service_not_detected", "message": "This service was not detected for the saved business profile."}), 409
-    passkey = payload.get("passkey")
-    security_credential = payload.get("securityCredential")
-    initiator_name = payload.get("initiatorName")
-    required_secret = service_code == "STK_PUSH" and not isinstance(passkey, str)
-    required_initiator = service_code in {"B2C", "B2B", "REVERSAL"} and (
-        not isinstance(security_credential, str) or not isinstance(initiator_name, str)
-    )
-    if required_secret or required_initiator:
-        return jsonify({"error": "invalid_request", "message": "Complete the service-specific credentials before saving."}), 400
     session = SessionLocal()
     try:
         integration_row = session.query(MpesaIntegration).filter_by(
@@ -2217,29 +2190,13 @@ def configure_mpesa_service():
         ).one_or_none() if integration_row else None
         if integration_row is None or provider is None:
             return jsonify({"error": "not_found", "message": "M-Pesa integration not found."}), 404
-        account = dict(provider.account_configuration or {})
-        current_api = dict(provider.api_configuration or {})
-        current_credentials = dict(provider.credentials or {})
         field_payload = {
             "account_type": integration_row.account_type,
             "shortcode": integration_row.shortcode,
             "environment": integration_row.environment,
             "business_identifier_name": integration_row.business_name,
             "register_callbacks": True,
-            "initiator_name": (
-                initiator_name.strip()
-                if isinstance(initiator_name, str)
-                else account.get("initiator_name")
-            ),
         }
-        if isinstance(passkey, str) and passkey:
-            field_payload["passkey"] = passkey.strip()
-        if isinstance(security_credential, str) and security_credential:
-            field_payload["security_credential"] = security_credential.strip()
-        if not field_payload.get("passkey") and isinstance(current_credentials.get("passkey"), dict):
-            field_payload.pop("passkey", None)
-        if not field_payload.get("security_credential") and isinstance(current_credentials.get("security_credential"), dict):
-            field_payload.pop("security_credential", None)
     finally:
         session.close()
     current_user = get_current_user()
@@ -2291,7 +2248,7 @@ def verify_mpesa_integration():
     if not scope:
         return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
     tenant_id, organization_id = scope
-    if not integration_id or service_code not in SERVICE_CODES:
+    if not integration_id or service_code != "C2B":
         return jsonify({"error": "invalid_request", "message": "Choose a valid integration and service."}), 400
     actor = get_current_user()
     actor_id = str(getattr(actor, "user_id", "") or "system")
@@ -2306,59 +2263,6 @@ def verify_mpesa_integration():
     return jsonify({"verificationId": verification_id, "status": "QUEUED"}), 202
 
 
-@app.route("/api/v1/integrations/mpesa/stk-push", methods=["POST"])
-@require_auth("manage:providers")
-def initiate_mpesa_stk_push():
-    scope = _current_mpesa_scope()
-    if not scope:
-        return jsonify({
-            "error": "organization_context_required",
-            "message": "Authenticated organization context is required.",
-        }), 403
-    tenant_id, organization_id = scope
-    payload, error = _json_object()
-    if error:
-        return error
-    allowed_fields = {
-        "integrationId", "phoneNumber", "amount", "accountReference",
-        "transactionDescription",
-    }
-    if set(payload) - allowed_fields or not {
-        "integrationId", "phoneNumber", "amount",
-    }.issubset(payload):
-        return jsonify({
-            "error": "invalid_request",
-            "message": "Provide the integration, phone number, and payment amount.",
-        }), 400
-    integration_id = _mpesa_integration_id(payload)
-    if not integration_id:
-        return jsonify({"error": "invalid_request", "message": "Choose a valid M-Pesa integration."}), 400
-    idempotency_key = request.headers.get("Idempotency-Key", "")
-    try:
-        result = mpesa_stk_service.initiate(
-            tenant_id,
-            organization_id,
-            integration_id,
-            phone_number=payload["phoneNumber"],
-            amount=payload["amount"],
-            idempotency_key=idempotency_key,
-            account_reference=payload.get("accountReference", "PESAGUARD"),
-            transaction_description=payload.get("transactionDescription", "Payment"),
-        )
-    except MpesaConfigurationError as error:
-        return jsonify({"error": error.code, "message": str(error)}), error.status_code
-    except SQLAlchemyError as error:
-        logger.error(
-            "STK Push request could not be persisted (error_type=%s).",
-            type(error).__name__,
-        )
-        return jsonify({
-            "error": "request_persistence_failed",
-            "message": "The payment request could not be saved.",
-        }), 503
-    return jsonify(result), 202
-
-
 @app.route("/api/v1/integrations/mpesa/stk-push/<request_id>", methods=["GET"])
 @require_auth("read:providers")
 def get_mpesa_stk_push_status(request_id: str):
@@ -2369,74 +2273,6 @@ def get_mpesa_stk_push_status(request_id: str):
     if result is None:
         return jsonify({"error": "not_found", "message": "M-Pesa request not found."}), 404
     return jsonify(result), 200
-
-
-@app.route(
-    "/api/v1/integrations/mpesa/operations/<service_code>",
-    methods=["POST"],
-)
-@require_auth("manage:providers")
-def initiate_mpesa_operation(service_code: str):
-    scope = _current_mpesa_scope()
-    if not scope:
-        return jsonify({
-            "error": "organization_context_required",
-            "message": "Authenticated organization context is required.",
-        }), 403
-    tenant_id, organization_id = scope
-    payload, error = _json_object()
-    if error:
-        return error
-    service_code = service_code.upper()
-    if service_code not in {"B2C", "B2B", "REVERSAL"}:
-        return jsonify({"error": "invalid_request", "message": "Choose a supported M-Pesa service."}), 400
-    allowed_fields = {
-        "integrationId",
-        "amount",
-        "partyB",
-        "originalTransactionId",
-        "accountReference",
-        "remarks",
-        "occasion",
-        "confirmed",
-    }
-    if set(payload) - allowed_fields or not {
-        "integrationId", "amount", "confirmed",
-    }.issubset(payload):
-        return jsonify({
-            "error": "invalid_request",
-            "message": "Provide the integration, amount, and confirmation.",
-        }), 400
-    integration_id = _mpesa_integration_id(payload)
-    if not integration_id:
-        return jsonify({"error": "invalid_request", "message": "Choose a valid M-Pesa integration."}), 400
-    try:
-        result = mpesa_operation_service.initiate(
-            tenant_id,
-            organization_id,
-            integration_id,
-            service_code,
-            amount=payload["amount"],
-            idempotency_key=request.headers.get("Idempotency-Key", ""),
-            confirmed=payload["confirmed"],
-            party_b=payload.get("partyB"),
-            original_transaction_id=payload.get("originalTransactionId"),
-            account_reference=payload.get("accountReference", ""),
-            remarks=payload.get("remarks", "PesaGuard transaction"),
-            occasion=payload.get("occasion", ""),
-        )
-    except MpesaConfigurationError as error:
-        return jsonify({"error": error.code, "message": str(error)}), error.status_code
-    except SQLAlchemyError as error:
-        logger.error(
-            "M-Pesa operation could not be persisted (error_type=%s).",
-            type(error).__name__,
-        )
-        return jsonify({
-            "error": "request_persistence_failed",
-            "message": "The M-Pesa request could not be saved.",
-        }), 503
-    return jsonify(result), 202
 
 
 @app.route(
@@ -2467,7 +2303,7 @@ def rotate_mpesa_credentials():
     scope = _current_mpesa_scope()
     tenant_id = scope[0] if scope else None
     organization_id = scope[1] if scope else None
-    allowed = {"integrationId", "consumerKey", "consumerSecret", "passkey", "securityCredential"}
+    allowed = {"integrationId", "consumerKey", "consumerSecret"}
     if not tenant_id or not organization_id:
         return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
     if not integration_id or set(payload) - allowed:
@@ -2505,8 +2341,6 @@ def rotate_mpesa_credentials():
             **{
                 "consumer_key": replacements.get("consumerKey"),
                 "consumer_secret": replacements.get("consumerSecret"),
-                "passkey": replacements.get("passkey"),
-                "security_credential": replacements.get("securityCredential"),
             },
         }
         field_payload = {key: value for key, value in field_payload.items() if value is not None}
@@ -3162,7 +2996,10 @@ def resolve_developer_platform_tenant():
     signed_target = request.path.encode("ascii")
     if request.query_string:
         signed_target += b"?" + request.query_string
-    from internal_service_auth import ServiceAuthError, authenticate_internal_request
+    from pesaguard.modules.identity.service_auth import (
+        ServiceAuthError,
+        authenticate_internal_request,
+    )
 
     try:
         service_jwt_claims = authenticate_internal_request(
@@ -3224,7 +3061,7 @@ def _validated_internal_idempotency_key() -> str | None:
 def sync_developer_api_key():
     """Synchronize a Developer Platform key using the mutually configured HMAC secret."""
     raw_body = request.get_data(cache=True)
-    from internal_service_auth import (
+    from pesaguard.modules.identity.service_auth import (
         ServiceAuthError,
         authenticate_internal_request,
         consume_service_jwt_replay,
@@ -3471,7 +3308,7 @@ def _apply_developer_api_key_lifecycle(key_id: str, operation: str):
     if request.query_string:
         raw_target += b"?" + request.query_string
 
-    from internal_service_auth import (
+    from pesaguard.modules.identity.service_auth import (
         SERVICE_JWT_SUBJECT,
         ServiceAuthError,
         authenticate_internal_request,
@@ -4138,6 +3975,9 @@ def create_import():
             "error": "invalid_validation_rule_versions",
             "message": "Validation-rule versions must be positive integers.",
         }), 400
+    uploaded.stream.seek(0, os.SEEK_END)
+    file_size = uploaded.stream.tell()
+    uploaded.stream.seek(0)
     session = _open_session()
     try:
         job = batch_import_service.submit(
@@ -4154,6 +3994,8 @@ def create_import():
             validation_rule_ids=validation_rule_ids,
             validation_rule_versions=[int(version) for version in raw_validation_rule_versions] or None,
             idempotency_key=idempotency_key or None,
+            uploader_user_id=get_current_user().user_id,
+            file_size=file_size,
         )
         return jsonify({
             "import_id": job.id,
@@ -4179,6 +4021,90 @@ def create_import():
     except BatchImportIdempotencyConflictError as exc:
         session.rollback()
         return jsonify({"error": "idempotency_conflict", "message": str(exc)}), 409
+    except UnsupportedImportFormatError as exc:
+        session.rollback()
+        try:
+            uploader_id = str(get_current_user().user_id)
+            uploader = session.query(UserAccount).filter_by(
+                id=uploader_id,
+                tenant_id=tenant_id,
+            ).one_or_none()
+            attributes = (
+                uploader.attributes
+                if uploader is not None and isinstance(uploader.attributes, dict)
+                else {}
+            )
+            organization = session.query(Organization).filter_by(
+                tenant_id=tenant_id,
+            ).first()
+            if (
+                uploader is not None
+                and attributes.get("email_verified") is True
+                and isinstance(uploader.email, str)
+                and uploader.status not in {"suspended", "deactivated", "deleted"}
+                and organization is not None
+            ):
+                from communications.email_catalog import (
+                    queue_catalog_email_for_account,
+                )
+
+                rejection_id = hashlib.sha256(
+                    f"{tenant_id}:{uploader_id}:{get_correlation_id()}".encode("utf-8")
+                ).hexdigest()[:32]
+                rejection_timestamp = datetime.now(UTC)
+                file_format = (
+                    exc.file_format
+                    if re.fullmatch(r"[a-z0-9]{1,10}", exc.file_format)
+                    else "unknown"
+                )
+                queue_catalog_email_for_account(
+                    session,
+                    key="data_upload_rejected",
+                    tenant_id=tenant_id,
+                    account=uploader,
+                    event_id=f"rejected_{rejection_id}",
+                    event_timestamp=rejection_timestamp,
+                    idempotency_key=(
+                        f"email-catalog:data-upload-rejected:{rejection_id}"
+                    ),
+                    details={
+                        "organization_name": organization.name,
+                        "upload_reference": f"rejected_{rejection_id}",
+                        "filename": (
+                            secure_filename(uploaded.filename or "")[:180]
+                            or "uploaded file"
+                        ),
+                        "rejection_timestamp": rejection_timestamp,
+                        "rejection_reason": (
+                            "This file format is not supported for data imports."
+                        ),
+                        "unsupported_format_or_validation_category": (
+                            f"Unsupported file format ({file_format.upper()})."
+                        ),
+                        "corrective_instructions": (
+                            "Export the data as a CSV file and upload it again."
+                        ),
+                        "accepted_format_requirements": (
+                            "CSV (.csv) is currently supported."
+                        ),
+                        "resubmission_instructions": (
+                            "Sign in to the workspace and submit the corrected CSV file."
+                        ),
+                    },
+                )
+            session.commit()
+        except (ValueError, SQLAlchemyError) as queue_error:
+            session.rollback()
+            logger.error(
+                "Unsupported import notice could not be queued (tenant_id=%s, error_type=%s).",
+                tenant_id,
+                type(queue_error).__name__,
+            )
+            return jsonify({
+                "error": "import_rejection_notice_unavailable",
+                "message": "The upload format is unsupported and its notification could not be queued.",
+            }), 503
+        return jsonify({"error": "invalid_import", "message": str(exc)}), 400
     except BatchImportError as exc:
         session.rollback()
         return jsonify({"error": "invalid_import", "message": str(exc)}), 400
@@ -4260,12 +4186,36 @@ def get_import(import_id: str):
 @app.route("/api/v1/expected-ledger/preview", methods=["POST"])
 @require_auth(required_permission="write:transactions")
 def preview_expected_ledger_import():
-    """Validate a bounded expected-ledger CSV without persisting it."""
+    """Validate a bounded expected-ledger CSV or XLSX without persisting it."""
+    uploaded = request.files.get("file")
+    if uploaded is None or not uploaded.filename:
+        return jsonify({"error": "file_required", "message": "Multipart field 'file' is required."}), 400
+    raw_mapping = request.form.get("column_mapping")
+    try:
+        column_mapping = json.loads(raw_mapping) if raw_mapping else None
+    except json.JSONDecodeError:
+        return jsonify({"error": "invalid_column_mapping", "message": "column_mapping must be valid JSON."}), 400
+    if column_mapping is not None and not isinstance(column_mapping, dict):
+        return jsonify({"error": "invalid_column_mapping", "message": "column_mapping must be an object."}), 400
+    try:
+        result = expected_ledger_import_service.preview(
+            filename=uploaded.filename,
+            content=uploaded.stream,
+            column_mapping=column_mapping,
+        )
+        return jsonify(result), 200
+    except BatchImportError as exc:
+        return jsonify({"error": "invalid_expected_ledger", "message": str(exc)}), 400
+
+
+@app.route("/api/v1/expected-ledger/columns", methods=["POST"])
+@require_auth(required_permission="write:transactions")
+def detect_expected_ledger_columns():
     uploaded = request.files.get("file")
     if uploaded is None or not uploaded.filename:
         return jsonify({"error": "file_required", "message": "Multipart field 'file' is required."}), 400
     try:
-        result = expected_ledger_import_service.preview(
+        result = expected_ledger_import_service.detect_columns(
             filename=uploaded.filename,
             content=uploaded.stream,
         )
@@ -4327,10 +4277,81 @@ def list_expected_ledger_imports():
         session.close()
 
 
+@app.route("/api/v1/reconciliation/sources", methods=["GET"])
+@require_auth(required_permission="read:transactions")
+def reconciliation_sources():
+    user = get_current_user()
+    tenant_id = str(getattr(user, "tenant_id", "") or "").strip()
+    if not tenant_id:
+        return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+    if getattr(user, "organization_id_explicit", False):
+        return jsonify({
+            "error": "organization_scope_unsupported",
+            "message": "Reconciliation sources are tenant-scoped and cannot be narrowed to this organization.",
+        }), 409
+    try:
+        start_at, end_at = parse_reconciliation_period(
+            request.args.get("start_at"),
+            request.args.get("end_at"),
+        )
+    except ValueError as exc:
+        return jsonify({"error": "invalid_period", "message": str(exc)}), 400
+
+    session = _open_session(read_only=True)
+    try:
+        return jsonify(list_reconciliation_sources(
+            session,
+            tenant_id,
+            start_at=start_at,
+            end_at=end_at,
+        )), 200
+    except SQLAlchemyError:
+        logger.exception("Tenant reconciliation source listing failed")
+        return jsonify({
+            "error": "reconciliation_sources_unavailable",
+            "message": "Reconciliation sources are temporarily unavailable.",
+        }), 503
+    finally:
+        session.close()
+
+
+@app.route("/api/v1/reconciliation/validate", methods=["POST"])
+@require_auth(required_permission="write:discrepancies")
+def validate_reconciliation_sources():
+    user = get_current_user()
+    tenant_id = str(getattr(user, "tenant_id", "") or "").strip()
+    if not tenant_id:
+        return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+    if getattr(user, "organization_id_explicit", False):
+        return jsonify({
+            "error": "organization_scope_unsupported",
+            "message": "Reconciliation sources are tenant-scoped and cannot be narrowed to this organization.",
+        }), 409
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"error": "invalid_json", "message": "A JSON object is required."}), 400
+
+    session = _open_session(read_only=True)
+    try:
+        return jsonify(validate_reconciliation_selection(
+            session,
+            tenant_id,
+            payload,
+        )), 200
+    except SQLAlchemyError:
+        logger.exception("Tenant reconciliation preflight validation failed")
+        return jsonify({
+            "error": "reconciliation_validation_unavailable",
+            "message": "Reconciliation validation is temporarily unavailable.",
+        }), 503
+    finally:
+        session.close()
+
+
 @app.route("/api/v1/expected-ledger/imports", methods=["POST"])
 @require_auth(required_permission="write:transactions")
 def create_expected_ledger_import():
-    """Queue an idempotent tenant-scoped expected-ledger CSV import."""
+    """Queue an idempotent tenant-scoped expected-ledger file import."""
     tenant_id = str(get_current_user().tenant_id or "").strip()
     if not tenant_id:
         return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
@@ -4340,6 +4361,13 @@ def create_expected_ledger_import():
     actor_id = str(getattr(get_current_user(), "user_id", "") or "")
     if not actor_id:
         return jsonify({"error": "user_identity_required", "message": "Authenticated user identity is required."}), 403
+    raw_mapping = request.form.get("column_mapping")
+    try:
+        column_mapping = json.loads(raw_mapping) if raw_mapping else None
+    except json.JSONDecodeError:
+        return jsonify({"error": "invalid_column_mapping", "message": "column_mapping must be valid JSON."}), 400
+    if column_mapping is not None and not isinstance(column_mapping, dict):
+        return jsonify({"error": "invalid_column_mapping", "message": "column_mapping must be an object."}), 400
     session = _open_session()
     try:
         job, replayed = expected_ledger_import_service.submit(
@@ -4348,6 +4376,7 @@ def create_expected_ledger_import():
             filename=uploaded.filename,
             content=uploaded.stream,
             idempotency_key=request.headers.get("Idempotency-Key", ""),
+            column_mapping=column_mapping,
             actor_id=actor_id,
         )
         return jsonify({
@@ -4559,16 +4588,11 @@ def replay_dead_letter(dead_letter_id: str):
         ))
         session.commit()
         try:
-            import redis
-            import rq
-            from background_tasks import (
-                REDIS_URL,
-                RQ_QUEUE_NAME,
-                replay_dead_letter_job,
+            from pesaguard.workers.transactions.dead_letter import (
+                enqueue_dead_letter_replay,
             )
-            queue = rq.Queue(name=RQ_QUEUE_NAME, connection=redis.from_url(REDIS_URL, socket_connect_timeout=5, socket_timeout=5))
-            job = queue.enqueue(replay_dead_letter_job, entry.id, tenant_id, job_timeout=60)
-            enqueue_result = {"status": "queued", "job_id": job.id}
+
+            enqueue_result = enqueue_dead_letter_replay(entry.id, tenant_id)
             if enqueue_result.get("status") == "failed":
                 return jsonify({"id": entry.id, "status": entry.replay_status, "attempts": entry.attempts, "queue": enqueue_result}), 503
         except Exception:
@@ -4675,116 +4699,21 @@ def _build_sla_context(item: Discrepancy) -> dict[str, Any]:
     return {"sla_status": "on_track", "sla_remaining_minutes": remaining}
 
 
-@app.route("/discrepancies", methods=["GET"])
-@require_auth("read:discrepancies")
-def discrepancies():
-    status = request.args.get("status", "").strip()
-    requested_tenant = request.args.get("tenant", "").strip()
-    severity = request.args.get("severity", "").strip()
-    resolved = request.args.get("resolved", "").strip()
-    query_text = request.args.get("q", "").strip()
-    page, error = _query_int("page", 1, 1, 1000000)
-    if error:
-        return error
-    per_page, error = _query_int("per_page", 10, 1, 100)
-    if error:
-        return error
-
-    tenant = _current_tenant_id()
-    if not tenant:
-        return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
-    if requested_tenant and requested_tenant != tenant:
-        return jsonify({"error": "tenant_access_denied", "message": "Forbidden tenant scope."}), 403
-    error = _validate_filter("status", status, {"needs_review", "assigned", "resolved", "open", "closed", "pending", "missing_payment", "missing_transaction", "amount_mismatch", "duplicate"})
-    if error:
-        return error
-    error = _validate_filter("severity", severity, {"critical", "warning", "info"})
-    if error:
-        return error
-    error = _validate_filter("resolved", resolved, {"open", "resolved"})
-    if error:
-        return error
-    if len(query_text) > 200:
-        return jsonify({"error": "invalid_parameter", "message": "q must be 200 characters or fewer."}), 400
-
-    session = _open_session()
-    try:
-        rows = session.query(Discrepancy)
-        if status == "assigned":
-            # Assignment is represented by the assignee column, not by the
-            # persisted discrepancy status value.
-            rows = rows.filter(Discrepancy.assignee.isnot(None), Discrepancy.assignee != "")
-        elif status:
-            rows = rows.filter((Discrepancy.anomaly_type == status) | (Discrepancy.status == status))
-        if severity:
-            rows = rows.filter(Discrepancy.severity == severity)
-        if tenant:
-            rows = rows.filter(Discrepancy.tenant_id == tenant)
-        if resolved == "open":
-            rows = rows.filter(Discrepancy.resolved.is_(False))
-        elif resolved == "resolved":
-            rows = rows.filter(Discrepancy.resolved.is_(True))
-        if query_text:
-            like_term = f"%{query_text}%"
-            rows = rows.filter(
-                (Discrepancy.trans_id.like(like_term)) | (Discrepancy.anomaly_type.like(like_term))
-            )
-
-        total = rows.count()
-        items = rows.order_by(Discrepancy.detected_at.desc()).offset((page - 1) * per_page).limit(per_page).all()
-
-        return jsonify({
-            "page": page,
-            "per_page": per_page,
-            "total": total,
-            "items": [{
-                "id": item.id,
-                "trans_id": item.trans_id,
-                "anomaly_type": item.anomaly_type,
-                "status": item.status,
-                "severity": item.severity,
-                "resolved": item.resolved,
-                "tenant_id": item.tenant_id,
-                "details": item.details,
-                "assignee": item.assignee,
-                "notes": item.notes,
-                "timeline": item.timeline or [],
-                "detected_at": item.detected_at.isoformat() if item.detected_at else None,
-                **_build_sla_context(item),
-            } for item in items],
-        }), 200
-    finally:
-        session.close()
-
-
-@app.route("/discrepancies/<discrepancy_id>", methods=["GET"])
-@require_auth("read:discrepancies")
-def get_discrepancy(discrepancy_id: str):
-    tenant_id = _current_tenant_id()
-    if not tenant_id:
-        return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
-    session = _open_session()
-    try:
-        item = _tenant_scoped_get(session, Discrepancy, discrepancy_id, tenant_id)
-        if item is None:
-            return jsonify({"error": "not_found", "message": "Discrepancy record not found."}), 404
-        return jsonify({
-            "id": item.id,
-            "trans_id": item.trans_id,
-            "anomaly_type": item.anomaly_type,
-            "status": item.status,
-            "severity": item.severity,
-            "resolved": item.resolved,
-            "tenant_id": item.tenant_id,
-            "details": item.details,
-            "assignee": item.assignee,
-            "notes": item.notes,
-            "timeline": item.timeline or [],
-            "detected_at": item.detected_at.isoformat() if item.detected_at else None,
-            **_build_sla_context(item),
-        }), 200
-    finally:
-        session.close()
+register_discrepancy_query_routes(
+    app,
+    DiscrepancyRouteDependencies(
+        session_factory=lambda: _open_session(),
+        current_tenant_id=_current_tenant_id,
+        query_int=_query_int,
+        validate_filter=_validate_filter,
+        tenant_scoped_get=_tenant_scoped_get,
+        build_sla_context=_build_sla_context,
+        json_object=_json_object,
+        validate_fields=_validate_fields,
+        current_user=get_current_user,
+        api_auth_required=_api_auth_required,
+    ),
+)
 
 
 def _tenant_route_allowed(tenant_id: str) -> bool:
@@ -4830,75 +4759,6 @@ def update_tenant_settings(tenant_id: str):
     updated = settings_store.update(tenant_id, payload)
     logger.info("Settings modified for tenant_id=%s", tenant_id)
     return jsonify(updated), 200
-
-
-@app.route("/activity-feed", methods=["GET"])
-@require_auth("read:discrepancies")
-def activity_feed():
-    limit, error = _query_int("limit", 5, 1, 100)
-    if error:
-        return error
-    tenant_id = _current_tenant_id()
-    session = _open_session()
-    try:
-        query = session.query(Discrepancy)
-        if tenant_id is not None:
-            query = query.filter(Discrepancy.tenant_id == tenant_id)
-        discrepancies = query.order_by(Discrepancy.detected_at.desc()).limit(limit).all()
-        
-        items = []
-        for item in discrepancies:
-            timeline = item.timeline or []
-            if timeline:
-                latest = timeline[-1]
-                items.append({
-                    "id": item.id,
-                    "event": latest.get("event", "activity"),
-                    "message": latest.get("message", str(item.details or "No details")),
-                    "severity": item.severity,
-                    "timestamp": latest.get("ts", item.detected_at.isoformat() if item.detected_at else None),
-                    "trans_id": item.trans_id,
-                })
-            else:
-                items.append({
-                    "id": item.id,
-                    "event": "created",
-                    "message": str(item.details or "Incident created"),
-                    "severity": item.severity,
-                    "timestamp": item.detected_at.isoformat() if item.detected_at else None,
-                    "trans_id": item.trans_id,
-                })
-        return jsonify({"items": items}), 200
-    finally:
-        session.close()
-
-
-@app.route("/assignment-queue", methods=["GET"])
-@require_auth("read:discrepancies")
-def assignment_queue():
-    tenant_id = _current_tenant_id()
-    session = _open_session()
-    try:
-        query = session.query(Discrepancy).filter(Discrepancy.resolved.is_(False))
-        if tenant_id is not None:
-            query = query.filter(Discrepancy.tenant_id == tenant_id)
-        discrepancies = query.order_by(Discrepancy.detected_at.desc()).all()
-
-        items = []
-        for item in discrepancies:
-            queue_status = "assigned" if item.assignee else "needs_assignment"
-            items.append({
-                "id": item.id,
-                "trans_id": item.trans_id,
-                "severity": item.severity,
-                "assignee": item.assignee or "Unassigned",
-                "queue_status": queue_status,
-                "anomaly_type": item.anomaly_type,
-                "detected_at": item.detected_at.isoformat() if item.detected_at else None,
-            })
-        return jsonify({"items": items}), 200
-    finally:
-        session.close()
 
 
 @app.route("/discrepancies/<discrepancy_id>/resolve", methods=["POST"])
@@ -5034,48 +4894,66 @@ def review_discrepancy(discrepancy_id: str):
         session.close()
 
 
-@app.route("/discrepancies/<discrepancy_id>/events", methods=["GET"])
-@require_auth("read:discrepancies")
-def discrepancy_event_history(discrepancy_id: str):
+@app.route("/discrepancies/<discrepancy_id>/escalate", methods=["POST"])
+@require_auth("write:discrepancies")
+def escalate_discrepancy(discrepancy_id: str):
     tenant_id = _current_tenant_id()
     if not tenant_id:
         return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
-    page, error = _query_int("page", 1, 1, 1000000)
-    if error:
-        return error
-    per_page, error = _query_int("per_page", 50, 1, 100)
-    if error:
-        return error
-
-    session = _open_session()
+    session = SessionLocal()
     try:
-        discrepancy = _tenant_scoped_get(session, Discrepancy, discrepancy_id, tenant_id)
+        discrepancy = session.query(Discrepancy).filter(
+            Discrepancy.id == discrepancy_id,
+            Discrepancy.tenant_id == tenant_id,
+        ).with_for_update().one_or_none()
         if discrepancy is None:
             return jsonify({"error": "not_found", "message": "Discrepancy record not found."}), 404
-        events = session.query(DiscrepancyEvent).filter(
-            DiscrepancyEvent.tenant_id == tenant_id,
-            DiscrepancyEvent.discrepancy_id == discrepancy.id,
+
+        payload, error = _json_object()
+        if error:
+            return error
+        error = _validate_fields(payload, {"reason": (str, True)})
+        if error:
+            return error
+        reason = payload["reason"].strip()
+        if not reason or len(reason) > 1000:
+            return jsonify({"error": "invalid_request", "message": "reason must be between 1 and 1000 characters."}), 400
+        if discrepancy.resolved:
+            return jsonify({"error": "invalid_state_transition", "message": "A resolved discrepancy cannot be escalated."}), 409
+        if discrepancy.status == "escalated":
+            return jsonify({"status": "escalated", "id": discrepancy.id, "idempotent_replay": True}), 200
+
+        current_user = get_current_user()
+        actor = str(getattr(current_user, "user_id", None) or getattr(current_user, "username", None) or "system")
+        previous_status = discrepancy.status
+        try:
+            discrepancy.status = transition_discrepancy(discrepancy.status, "escalated")
+        except InvalidLifecycleTransition:
+            session.rollback()
+            return jsonify({"error": "invalid_state_transition", "message": "Discrepancy cannot be escalated from its current state."}), 409
+
+        discrepancy.timeline = (discrepancy.timeline or []) + [{
+            "status": "escalated",
+            "timestamp": datetime.now(UTC).isoformat(),
+            "message": "Exception escalated for further review.",
+        }]
+        _append_discrepancy_event(
+            session,
+            discrepancy,
+            actor=actor,
+            from_state=previous_status,
+            to_state="escalated",
+            reason=reason,
+            details={"action": "escalate"},
         )
-        total = events.count()
-        items = events.order_by(
-            DiscrepancyEvent.created_at.desc(),
-            DiscrepancyEvent.id.desc(),
-        ).offset((page - 1) * per_page).limit(per_page).all()
-        return jsonify({
-            "page": page,
-            "per_page": per_page,
-            "total": total,
-            "items": [{
-                "id": event.id,
-                "from_state": event.from_state,
-                "to_state": event.to_state,
-                "actor": event.actor,
-                "reason": event.reason,
-                "correlation_id": event.correlation_id,
-                "details": event.details or {},
-                "created_at": event.created_at.isoformat() if event.created_at else None,
-            } for event in items],
-        }), 200
+        persist_audit_event(session, ActionAuditRecord(
+            tenant_id=tenant_id,
+            actor=actor,
+            action="escalate_discrepancy",
+            details={"discrepancy_id": discrepancy.id, "from_state": previous_status, "to_state": "escalated"},
+        ))
+        session.commit()
+        return jsonify({"status": "escalated", "id": discrepancy.id}), 200
     finally:
         session.close()
 
@@ -5307,236 +5185,18 @@ def assign_discrepancy(discrepancy_id: str):
         session.close()
 
 
-@app.route("/analytics/sla-metrics", methods=["GET"])
-@require_auth("read:discrepancies")
-def analytics_sla_metrics():
-    tenant_id = _current_tenant_id()
-    session = _open_session()
-    try:
-        query = session.query(Discrepancy).filter(Discrepancy.severity == "critical")
-        if tenant_id is not None:
-            query = query.filter(Discrepancy.tenant_id == tenant_id)
-        discrepancies = query.all()
-
-        on_track = warning = breaching = 0
-        for item in discrepancies:
-            sla_status = _build_sla_context(item).get("sla_status", "on_track")
-            if sla_status == "on_track":
-                on_track += 1
-            elif sla_status == "warning":
-                warning += 1
-            elif sla_status == "breaching":
-                breaching += 1
-
-        return jsonify({
-            "on_track": on_track,
-            "warning": warning,
-            "breaching": breaching,
-            "total": len(discrepancies),
-        }), 200
-    finally:
-        session.close()
-
-
-@app.route("/analytics/resolution-times", methods=["GET"])
-@require_auth("read:discrepancies")
-def analytics_resolution_times():
-    tenant_id = _current_tenant_id()
-    session = _open_session()
-    try:
-        query = session.query(Discrepancy).filter(
-            Discrepancy.resolved.is_(True),
-            Discrepancy.resolved_at.isnot(None),
-            Discrepancy.detected_at.isnot(None),
-        )
-        if tenant_id is not None:
-            query = query.filter(Discrepancy.tenant_id == tenant_id)
-        resolved_items = query.all()
-
-        if not resolved_items:
-            return jsonify({"average_resolution_time": 0, "median_resolution_time": 0, "p95_resolution_time": 0}), 200
-
-        resolution_times = []
-        for item in resolved_items:
-            detected = _normalize_datetime(item.detected_at)
-            resolved = _normalize_datetime(item.resolved_at)
-            if detected and resolved:
-                resolution_times.append(max(0, int((resolved - detected).total_seconds() // 60)))
-
-        if not resolution_times:
-            return jsonify({"average_resolution_time": 0, "median_resolution_time": 0, "p95_resolution_time": 0}), 200
-
-        resolution_times.sort()
-        average = sum(resolution_times) // len(resolution_times)
-        median = resolution_times[len(resolution_times) // 2]
-        p95_index = max(0, int(len(resolution_times) * 0.95) - 1)
-        p95 = resolution_times[p95_index]
-
-        return jsonify({
-            "average_resolution_time": average,
-            "median_resolution_time": median,
-            "p95_resolution_time": p95,
-        }), 200
-    finally:
-        session.close()
-
-
-@app.route("/analytics/operator-stats", methods=["GET"])
-@require_auth("read:discrepancies")
-def analytics_operator_stats():
-    tenant_id = _current_tenant_id()
-    session = _open_session()
-    try:
-        query = session.query(Discrepancy)
-        if tenant_id is not None:
-            query = query.filter(Discrepancy.tenant_id == tenant_id)
-        discrepancies = query.all()
-
-        operator_data: dict[str, dict[str, Any]] = {}
-        for item in discrepancies:
-            assignee = item.assignee or "Unassigned"
-            data = operator_data.setdefault(assignee, {
-                "assigned_count": 0, "resolved_count": 0,
-                "total_resolution_time": 0, "resolution_samples": 0,
-            })
-            data["assigned_count"] += 1
-            if item.resolved:
-                data["resolved_count"] += 1
-                detected = _normalize_datetime(item.detected_at)
-                resolved = _normalize_datetime(item.resolved_at)
-                if detected and resolved:
-                    minutes = max(0, int((resolved - detected).total_seconds() // 60))
-                    data["total_resolution_time"] += minutes
-                    data["resolution_samples"] += 1
-
-        stats = []
-        for operator, data in operator_data.items():
-            avg_time = data["total_resolution_time"] // data["resolution_samples"] if data["resolution_samples"] else 0
-            stats.append({
-                "operator": operator,
-                "assigned_count": data["assigned_count"],
-                "resolved_count": data["resolved_count"],
-                "average_resolution_time": avg_time,
-            })
-
-        stats.sort(key=lambda x: x["resolved_count"], reverse=True)
-        return jsonify(stats), 200
-    finally:
-        session.close()
-
-
-@app.route("/discrepancies/export/csv", methods=["GET"])
-@require_auth("read:discrepancies")
-def export_discrepancies_csv():
-    status = request.args.get("status", "").strip()
-    severity = request.args.get("severity", "").strip()
-    resolved = request.args.get("resolved", "").strip()
-    tenant_id = _current_tenant_id()
-    if not tenant_id:
-        return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
-    error = _validate_filter("status", status, {"needs_review", "assigned", "resolved", "open", "closed", "pending", "missing_payment", "missing_transaction", "amount_mismatch", "duplicate"})
-    if error:
-        return error
-    error = _validate_filter("severity", severity, {"critical", "warning", "info"})
-    if error:
-        return error
-    error = _validate_filter("resolved", resolved, {"open", "resolved"})
-    if error:
-        return error
-
-    session = _open_session()
-    try:
-        rows = session.query(Discrepancy)
-        if tenant_id is not None:
-            rows = rows.filter(Discrepancy.tenant_id == tenant_id)
-        if status:
-            rows = rows.filter((Discrepancy.anomaly_type == status) | (Discrepancy.status == status))
-        if severity:
-            rows = rows.filter(Discrepancy.severity == severity)
-        if resolved == "open":
-            rows = rows.filter(Discrepancy.resolved.is_(False))
-        elif resolved == "resolved":
-            rows = rows.filter(Discrepancy.resolved.is_(True))
-
-        items = rows.order_by(Discrepancy.detected_at.desc()).all()
-
-        text_buf = io.StringIO()
-        writer = csv.DictWriter(text_buf, fieldnames=[
-            "id", "trans_id", "anomaly_type", "severity", "status", "resolved",
-            "tenant_id", "assignee", "detected_at", "resolved_at", "notes"
-        ])
-        writer.writeheader()
-        for item in items:
-            writer.writerow({
-                "id": sanitize_csv_cell(item.id),
-                "trans_id": sanitize_csv_cell(item.trans_id),
-                "anomaly_type": sanitize_csv_cell(item.anomaly_type),
-                "severity": sanitize_csv_cell(item.severity),
-                "status": sanitize_csv_cell(item.status),
-                "resolved": "Yes" if item.resolved else "No",
-                "tenant_id": sanitize_csv_cell(item.tenant_id or "N/A"),
-                "assignee": sanitize_csv_cell(item.assignee or "Unassigned"),
-                "detected_at": sanitize_csv_cell(item.detected_at.isoformat() if item.detected_at else ""),
-                "resolved_at": sanitize_csv_cell(item.resolved_at.isoformat() if item.resolved_at else ""),
-                "notes": sanitize_csv_cell(item.notes or ""),
-            })
-
-        buffer = io.BytesIO(text_buf.getvalue().encode("utf-8"))
-        buffer.seek(0)
-        return send_file(
-            buffer,
-            mimetype="text/csv",
-            as_attachment=True,
-            download_name=f"pesaguard_incidents_{datetime.now(UTC).strftime('%Y%m%d_%H%M%S')}.csv",
-        )
-    finally:
-        session.close()
-
-
-@app.route("/analytics/incident-trends", methods=["GET"])
-@require_auth("read:discrepancies")
-def analytics_incident_trends():
-    tenant_id = _current_tenant_id()
-    session = _open_session()
-    try:
-        now = datetime.now(UTC)
-
-        def _scoped(q):
-            return q.filter(Discrepancy.tenant_id == tenant_id) if tenant_id is not None else q
-
-        weekly_data = []
-        for week_offset in range(3, -1, -1):
-            week_start = now - timedelta(days=7 * (week_offset + 1))
-            week_end = now - timedelta(days=7 * week_offset)
-            count = _scoped(session.query(Discrepancy).filter(
-                Discrepancy.detected_at >= week_start,
-                Discrepancy.detected_at < week_end,
-            )).count()
-            resolved = _scoped(session.query(Discrepancy).filter(
-                Discrepancy.detected_at >= week_start,
-                Discrepancy.detected_at < week_end,
-                Discrepancy.resolved.is_(True),
-            )).count()
-            weekly_data.append({"week": f"W{4-week_offset}", "incidents": count, "resolved": resolved, "open": count - resolved})
-
-        monthly_data = []
-        for month_offset in range(11, -1, -1):
-            month_start = (now.replace(day=1) - timedelta(days=month_offset * 30)).replace(day=1)
-            month_end = (month_start + timedelta(days=32)).replace(day=1)
-            count = _scoped(session.query(Discrepancy).filter(
-                Discrepancy.detected_at >= month_start,
-                Discrepancy.detected_at < month_end,
-            )).count()
-            resolved = _scoped(session.query(Discrepancy).filter(
-                Discrepancy.detected_at >= month_start,
-                Discrepancy.detected_at < month_end,
-                Discrepancy.resolved.is_(True),
-            )).count()
-            monthly_data.append({"month": month_start.strftime("%b"), "incidents": count, "resolved": resolved, "open": count - resolved})
-
-        return jsonify({"weekly": weekly_data, "monthly": monthly_data}), 200
-    finally:
-        session.close()
+register_reporting_routes(
+    app,
+    ReportingRouteDependencies(
+        session_factory=lambda: _open_session(),
+        current_tenant_id=_current_tenant_id,
+        build_sla_context=_build_sla_context,
+        normalize_datetime=_normalize_datetime,
+        query_int=_query_int,
+        validate_filter=_validate_filter,
+        sanitize_csv_cell=sanitize_csv_cell,
+    ),
+)
 
 
 @app.route("/incidents/auto-escalate", methods=["POST"])
@@ -5596,69 +5256,6 @@ def auto_escalate_incidents():
 
         session.commit()
         return jsonify({"status": "escalated", "count": escalated, "threshold_minutes": escalation_minutes}), 200
-    finally:
-        session.close()
-
-
-@app.route("/incidents/filters/presets", methods=["GET", "POST"])
-@require_auth("read:discrepancies")
-def incident_filter_presets():
-    """Return the tenant's discrepancy/incident search filter presets.
-
-    Three presets (critical_open, needs_review, all) always exist. POST adds
-    or replaces one more, scoped to the caller's tenant, persisted in
-    discrepancy_filter_presets -- it used to return 201 without saving
-    anything at all.
-    """
-    default_presets = {
-        "critical_open": {"severity": "critical", "resolved": "open"},
-        "needs_review": {"status": "needs_review"},
-        "all": {},
-    }
-    tenant_id = _current_tenant_id() or "default"
-    session = _open_session()
-    try:
-        if request.method == "POST":
-            current_user = get_current_user()
-            if _api_auth_required() and (current_user is None or not AuthRBAC.check_permission(current_user, "write:discrepancies")):
-                return jsonify({"error": "insufficient_permissions", "message": "Write permission required."}), 403
-            payload, error = _json_object()
-            if error:
-                return error
-            error = _validate_fields(payload, {"name": (str, False), "filters": (dict, False)})
-            if error:
-                return error
-            name = str(payload.get("name") or "custom_preset").strip()
-            if not name:
-                return jsonify({"error": "missing_name", "message": "Preset name is required."}), 400
-            filters = payload.get("filters") or {}
-            actor = getattr(current_user, "user_id", None) or getattr(current_user, "username", None)
-            existing = (
-                session.query(DiscrepancyFilterPreset)
-                .filter(DiscrepancyFilterPreset.tenant_id == tenant_id, DiscrepancyFilterPreset.name == name)
-                .one_or_none()
-            )
-            if existing:
-                existing.filters = filters
-                existing.owner_user_id = actor
-            else:
-                session.add(DiscrepancyFilterPreset(
-                    id=str(uuid.uuid4()),
-                    tenant_id=tenant_id,
-                    owner_user_id=actor,
-                    name=name,
-                    filters=filters,
-                ))
-            session.commit()
-            saved = dict(default_presets)
-            for preset in session.query(DiscrepancyFilterPreset).filter(DiscrepancyFilterPreset.tenant_id == tenant_id):
-                saved[preset.name] = preset.filters
-            return jsonify({"status": "saved", "presets": saved}), 201
-
-        presets = dict(default_presets)
-        for preset in session.query(DiscrepancyFilterPreset).filter(DiscrepancyFilterPreset.tenant_id == tenant_id):
-            presets[preset.name] = preset.filters
-        return jsonify({"presets": presets}), 200
     finally:
         session.close()
 
@@ -6031,6 +5628,31 @@ def tenant_unified_search():
         session.close()
 
 
+def _dashboard_payment_method(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    normalized = re.sub(r"[^a-z0-9]+", "", value.strip().lower())
+    if "stkpush" in normalized or "customerpaybillonline" in normalized:
+        return "STK Push"
+    if "buygoods" in normalized:
+        return "C2B Buy Goods"
+    if "paybill" in normalized or normalized == "c2b":
+        return "C2B Paybill"
+    if normalized in {"b2b", "business2business"}:
+        return "B2B Transfer"
+    return None
+
+
+def _dashboard_transaction_payment_method(payload: Any) -> str | None:
+    if not isinstance(payload, dict):
+        return None
+    return _dashboard_payment_method(
+        payload.get("TransactionType")
+        or payload.get("transaction_type")
+        or payload.get("payment_method")
+    )
+
+
 def _parse_overview_period() -> tuple[datetime, datetime, str, str] | tuple[None, None, str, str]:
     now = datetime.now(UTC)
     time_zone = str(request.args.get("timezone") or "Africa/Nairobi").strip()
@@ -6159,6 +5781,20 @@ def tenant_dashboard_overview():
             func.count(Transaction.id),
         ).group_by(Transaction.status).all()
         period_status = {str(status): count for status, count in period_status_rows}
+        transaction_type = func.coalesce(
+            Transaction.raw_payload["TransactionType"].as_string(),
+            Transaction.raw_payload["transaction_type"].as_string(),
+            Transaction.raw_payload["payment_method"].as_string(),
+        )
+        payment_method_rows = period_transactions.with_entities(
+            transaction_type,
+            func.count(Transaction.id),
+        ).group_by(transaction_type).all()
+        payment_methods = Counter()
+        for raw_method, count in payment_method_rows:
+            method = _dashboard_payment_method(raw_method)
+            if method:
+                payment_methods[method] += count
 
         transaction_trend_rows = period_transactions.with_entities(
             Transaction.created_at,
@@ -6210,6 +5846,10 @@ def tenant_dashboard_overview():
         resolved_discrepancies = discrepancy_scope.filter(Discrepancy.resolved.is_(True)).count()
         severity_rows = period_discrepancies.with_entities(Discrepancy.severity, func.count(Discrepancy.id)).group_by(Discrepancy.severity).all()
         status_rows = period_discrepancies.with_entities(Discrepancy.status, func.count(Discrepancy.id)).group_by(Discrepancy.status).all()
+        anomaly_type_rows = period_discrepancies.with_entities(
+            Discrepancy.anomaly_type,
+            func.count(Discrepancy.id),
+        ).group_by(Discrepancy.anomaly_type).all()
         discrepancy_trend_rows = period_discrepancies.with_entities(Discrepancy.detected_at, Discrepancy.resolved).all()
 
         discrepancy_trend: dict[str, dict[str, int | str]] = {}
@@ -6461,6 +6101,7 @@ def tenant_dashboard_overview():
                 "period_count": period_count,
                 "period_amount": period_amount,
                 "period_status": period_status,
+                "payment_methods": dict(payment_methods),
                 "trend": transaction_trend,
                 "recent": [
                     {
@@ -6469,6 +6110,7 @@ def tenant_dashboard_overview():
                         "provider_transaction_id": item.provider_transaction_id,
                         "currency": item.currency,
                         "trans_amount": str(item.trans_amount),
+                        "method": _dashboard_transaction_payment_method(item.raw_payload),
                         "status": item.status,
                         "created_at": item.created_at.isoformat(),
                     } for item in recent_transaction_items
@@ -6483,6 +6125,7 @@ def tenant_dashboard_overview():
                 "comparison_count": comparison_discrepancies.count(),
                 "by_severity": {str(severity): count for severity, count in severity_rows},
                 "by_status": {str(status): count for status, count in status_rows},
+                "by_anomaly_type": {str(anomaly_type or "unknown"): count for anomaly_type, count in anomaly_type_rows},
                 "trend": list(discrepancy_trend.values()),
                 "recent": [
                     {
@@ -6621,19 +6264,33 @@ def tenant_dashboard_setup_status():
 
         imports = session.query(ImportJob.status).filter(
             ImportJob.tenant_id == tenant_id,
-        ).all()
-        import_states = {str(row.status or "").strip().lower() for row in imports}
-        import_status = (
-            "complete" if "completed" in import_states
-            else "needs_attention" if "failed" in import_states
-            else "in_progress" if import_states & {"queued", "running"}
-            else "not_started"
+        ).order_by(ImportJob.created_at.desc(), ImportJob.id.desc()).all()
+        latest_import_status = (
+            str(imports[0].status or "").strip().lower() if imports else ""
+        )
+        import_status = {
+            "completed": "complete",
+            "failed": "needs_attention",
+            "queued": "in_progress",
+            "running": "in_progress",
+        }.get(latest_import_status, "not_started")
+        latest_reconciliation = session.query(ReconciliationMatch.status).filter(
+            ReconciliationMatch.tenant_id == tenant_id,
+        ).order_by(
+            ReconciliationMatch.match_timestamp.desc(),
+            ReconciliationMatch.id.desc(),
+        ).first()
+        reconciliation_result_status = (
+            str(latest_reconciliation.status or "").strip().upper()
+            if latest_reconciliation else ""
         )
         reconciliation_status = (
-            "complete"
-            if session.query(ReconciliationMatch.id).filter(
-                ReconciliationMatch.tenant_id == tenant_id,
-            ).first() is not None
+            "in_progress" if reconciliation_result_status == "PENDING"
+            else "complete" if reconciliation_result_status in {
+                "MATCHED", "UNMATCHED", "PARTIAL_MATCH", "DUPLICATE",
+                "AUTO_MATCH", "AUTO_MATCHED", "MANUAL_MATCHED",
+            }
+            else "needs_attention" if reconciliation_result_status
             else "not_started"
         )
         return jsonify({
@@ -6650,52 +6307,48 @@ def tenant_dashboard_setup_status():
         session.close()
 
 
-@app.route("/analytics/reconciliation-report", methods=["GET"])
-@require_auth("read:discrepancies")
-def reconciliation_report():
-    days, error = _query_int("days", 7, 1, 3650)
+@app.route("/api/v1/audit-events", methods=["GET"])
+@require_auth("read:settings")
+def tenant_audit_events():
+    """Return paginated tenant audit metadata without event details or secrets."""
+    tenant_id = _current_tenant_id()
+    if not tenant_id:
+        return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+    page, error = _query_int("page", 1, 1, 1000000)
     if error:
         return error
-    tenant_id = _current_tenant_id()
-    session = _open_session()
+    per_page, error = _query_int("per_page", 25, 1, 100)
+    if error:
+        return error
+    event_type = request.args.get("event_type", "").strip()
+    if len(event_type) > 128:
+        return jsonify({"error": "invalid_event_type", "message": "event_type is too long."}), 400
+
+    session = _open_session(read_only=True)
     try:
-        cutoff = datetime.now(UTC) - timedelta(days=days)
-        query = session.query(Discrepancy).filter(Discrepancy.detected_at >= cutoff)
-        if tenant_id is not None:
-            query = query.filter(Discrepancy.tenant_id == tenant_id)
-        all_items = query.all()
-
-        total = len(all_items)
-        resolved = sum(1 for item in all_items if item.resolved)
-        open_count = total - resolved
-
-        by_severity: dict[str, int] = {}
-        by_status: dict[str, int] = {}
-        for item in all_items:
-            by_severity[item.severity or "unknown"] = by_severity.get(item.severity or "unknown", 0) + 1
-            by_status[item.status or "unknown"] = by_status.get(item.status or "unknown", 0) + 1
-
-        resolution_times = [
-            int((item.resolved_at - item.detected_at).total_seconds() // 60)
-            for item in all_items if item.resolved and item.detected_at and item.resolved_at
-        ]
-        avg_resolution_time = sum(resolution_times) // len(resolution_times) if resolution_times else 0
-
+        query = session.query(AuditEvent).filter(AuditEvent.tenant_id == tenant_id)
+        if event_type:
+            query = query.filter(AuditEvent.event_type == event_type)
+        total = query.count()
+        rows = query.order_by(AuditEvent.created_at.desc(), AuditEvent.id.desc()).offset(
+            (page - 1) * per_page
+        ).limit(per_page).all()
         return jsonify({
-            "report_period_days": days,
-            "generated_at": datetime.now(UTC).isoformat(),
-            "summary": {
-                "total_incidents": total,
-                "resolved": resolved,
-                "open": open_count,
-                "resolution_rate": round(resolved / max(total, 1), 3),
-                "average_resolution_minutes": avg_resolution_time,
-            },
-            "by_severity": by_severity,
-            "by_status": by_status,
-            "critical_count": by_severity.get("critical", 0),
-            "sla_compliant_percentage": round((resolved / max(total, 1)) * 100, 1),
+            "items": [{
+                "id": row.id,
+                "event_type": row.event_type,
+                "aggregate_type": row.aggregate_type,
+                "aggregate_id": row.aggregate_id,
+                "actor": row.actor,
+                "created_at": row.created_at.isoformat() if row.created_at else None,
+            } for row in rows],
+            "page": page,
+            "per_page": per_page,
+            "total": total,
         }), 200
+    except SQLAlchemyError:
+        logger.exception("Tenant audit event listing failed")
+        return jsonify({"error": "audit_events_unavailable", "message": "Audit events are temporarily unavailable."}), 503
     finally:
         session.close()
 
@@ -6797,117 +6450,6 @@ def reconciliation_certification():
             "error": "reconciliation_certification_unavailable",
             "message": "Reconciliation certification is temporarily unavailable.",
         }), 503
-    finally:
-        session.close()
-
-
-@app.route("/incidents/bulk-assign", methods=["POST"])
-@require_auth("bulk:operations")
-def bulk_assign_incidents():
-    tenant_id = _current_tenant_id()
-    session = _open_session()
-    try:
-        payload, error = _json_object()
-        if error:
-            return error
-        error = _validate_fields(payload, {"ids": (list, True), "assignee": (str, True), "note": (str, False)})
-        if error:
-            return error
-        ids = payload.get("ids", [])
-        assignee = payload.get("assignee", "").strip()
-        note = payload.get("note", "Bulk assigned")
-        current_user = get_current_user()
-        actor = getattr(current_user, "user_id", None) or getattr(current_user, "username", None) or "system"
-
-        updated = 0
-        skipped_ids = []
-        assigned_ids = []
-        for incident_id in ids:
-            incident = _tenant_scoped_get(session, Discrepancy, incident_id, tenant_id)
-            if not incident:
-                skipped_ids.append(incident_id)
-                continue
-            incident.assignee = assignee
-            incident.timeline = incident.timeline or []
-            incident.timeline.append({
-                "ts": datetime.now(UTC).isoformat(),
-                "event": "bulk_assigned",
-                "message": f"Bulk assigned to {assignee}: {note}",
-            })
-            updated += 1
-            assigned_ids.append(incident.id)
-
-        if assigned_ids:
-            # One audit record for the whole batch, same convention as
-            # bulk_resolve_discrepancies: a bulk action is one operator
-            # decision, so it reads back as one event listing every id it touched.
-            persist_audit_event(session, ActionAuditRecord(
-                tenant_id=tenant_id or "default",
-                actor=actor,
-                action="bulk_assign_incidents",
-                details={"discrepancy_ids": assigned_ids, "assignee": assignee, "note": note, "skipped_ids": skipped_ids},
-            ))
-        session.commit()
-        return jsonify({"status": "assigned", "updated": updated, "skipped_ids": skipped_ids}), 200
-    finally:
-        session.close()
-
-
-@app.route("/incidents/search", methods=["GET"])
-@require_auth("read:discrepancies")
-def search_incidents():
-    query_text = request.args.get("q", "").strip()
-    severity = request.args.get("severity", "").strip()
-    assignee = request.args.get("assignee", "").strip()
-    page, error = _query_int("page", 1, 1, 1000000)
-    if error:
-        return error
-    per_page, error = _query_int("per_page", 20, 1, 100)
-    if error:
-        return error
-    tenant_id = _current_tenant_id()
-    if not tenant_id:
-        return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
-    error = _validate_filter("severity", severity, {"critical", "warning", "info"})
-    if error:
-        return error
-    if len(query_text) > 200 or len(assignee) > 200:
-        return jsonify({"error": "invalid_parameter", "message": "Search filters must be 200 characters or fewer."}), 400
-
-    session = _open_session()
-    try:
-        rows = session.query(Discrepancy)
-        if tenant_id is not None:
-            rows = rows.filter(Discrepancy.tenant_id == tenant_id)
-        if query_text:
-            like_term = f"%{query_text}%"
-            rows = rows.filter(
-                (Discrepancy.trans_id.like(like_term)) |
-                (Discrepancy.anomaly_type.like(like_term)) |
-                (Discrepancy.notes.like(like_term))
-            )
-        if severity:
-            rows = rows.filter(Discrepancy.severity == severity)
-        if assignee:
-            rows = rows.filter(Discrepancy.assignee == assignee)
-
-        total = rows.count()
-        items = rows.order_by(Discrepancy.detected_at.desc()).offset((page - 1) * per_page).limit(per_page).all()
-
-        return jsonify({
-            "query": query_text,
-            "page": page,
-            "per_page": per_page,
-            "total": total,
-            "items": [{
-                "id": item.id,
-                "trans_id": item.trans_id,
-                "anomaly_type": item.anomaly_type,
-                "severity": item.severity,
-                "assignee": item.assignee,
-                "detected_at": item.detected_at.isoformat() if item.detected_at else None,
-            } for item in items],
-        }), 200
     finally:
         session.close()
 

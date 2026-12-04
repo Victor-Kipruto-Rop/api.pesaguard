@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import html
+import hashlib
 import logging
 import os
 import re
@@ -723,11 +724,22 @@ def _safe_one_time_url(value: str, *, path: str) -> str | None:
 
 
 def _with_standard_email_footer(text: str) -> str:
+    current_year = datetime.now(UTC).year
+    if (
+        "This is an automated notification from PesaGuard." in text
+        and f"© {current_year} PesaGuard. All rights reserved." in text
+    ):
+        return text
     additions = (
         "Questions? Contact support@pesaguard.co.ke.",
         "PesaGuard will never ask you to share your password or verification code by email. "
         "Ignore messages you did not request.",
-        "© PesaGuard. All rights reserved.",
+        "This is an automated notification from PesaGuard.",
+        "PesaGuard",
+        "M-Pesa Reconciliation and Data Intelligence Infrastructure",
+        "Support: https://www.pesaguard.co.ke/support",
+        "Website: https://www.pesaguard.co.ke",
+        f"© {current_year} PesaGuard. All rights reserved.",
     )
     footer = [line for line in additions if line not in text]
     return text if not footer else f"{text.rstrip()}\n\n" + "\n".join(footer)
@@ -872,9 +884,29 @@ def _send(
                     correlation_id or "unavailable",
                 )
                 return MailResult(True, message_id=message_id, provider="resend")
-        except Exception as exc:  # noqa: BLE001 - any Resend exception must trigger logged SMTP failover
+        except Exception as exc:  # noqa: BLE001 - provider errors need sanitized classification
             resend_error = exc
             _log_delivery_failure(purpose_name, "resend_primary", "resend", to, exc)
+
+    uncertain_resend_codes = {
+        "PROVIDER_TIMEOUT",
+        "PROVIDER_REQUEST_ERROR",
+        "PROVIDER_UNAVAILABLE",
+        "PROVIDER_RESPONSE_INVALID",
+    }
+    resend_error_code = getattr(resend_error, "code", None)
+    if resend_error_code in uncertain_resend_codes:
+        return MailResult(
+            False,
+            error_code=resend_error_code,
+            retryable=True,
+            error_reason=(
+                "Resend acceptance is unconfirmed; retry with the same idempotency key "
+                "instead of sending through a second provider."
+            ),
+            provider="resend",
+            fallback_used=False,
+        )
 
     if diagnostic_provider == "resend":
         failure = resend_error or CommunicationError(
@@ -1130,6 +1162,66 @@ def send_resend_otp_email(
     return _send(
         to=to, subject=subject, text=text, markup=markup, purpose=EmailEvent.RESEND_OTP,
         idempotency_key=f"otp-email-verify-{user_id}-{otp_window_id}",
+    )
+
+
+def send_verification_reminder_email(
+    *, to: str, code: str, user_id: str, challenge_id: str,
+    idempotency_key: str | None = None,
+) -> MailResult:
+    if not re.fullmatch(r"[0-9]{6}", code):
+        raise ValueError("Verification reminder codes must contain six digits.")
+    subject = "Complete your PesaGuard email verification"
+    text = (
+        f"Your PesaGuard account is still waiting for email verification. Use this code "
+        f"within five minutes: {code}\n\n"
+        "If you did not create this account, you can safely ignore this email."
+    )
+    markup = _layout(
+        "Complete email verification",
+        '<p>Your PesaGuard account is still waiting for email verification.</p>'
+        f'<p style="font-size:32px;font-weight:700;letter-spacing:8px">{html.escape(code)}</p>'
+        '<p>This code expires in five minutes. If you did not create this account, '
+        "you can safely ignore this email.</p>",
+        preheader="Your PesaGuard email is still unverified.",
+        eyebrow="Email Verification Reminder",
+    )
+    return _send(
+        to=to,
+        subject=subject,
+        text=text,
+        markup=markup,
+        purpose=EmailEvent.EMAIL_VERIFY,
+        idempotency_key=idempotency_key or f"verification-reminder/{user_id}/{challenge_id}",
+    )
+
+
+def send_email_change_verification_email(
+    *, to: str, code: str, user_id: str, challenge_id: str,
+) -> MailResult:
+    if not re.fullmatch(r"[0-9]{6}", code):
+        raise ValueError("Email change codes must contain six digits.")
+    subject = "Confirm your new PesaGuard email address"
+    text = (
+        f"Use this code within five minutes to confirm your new PesaGuard email address: {code}\n\n"
+        "If you did not request this change, do not share the code and contact PesaGuard support."
+    )
+    markup = _layout(
+        "Confirm your new email address",
+        '<p>Use this code to confirm your new PesaGuard email address:</p>'
+        f'<p style="font-size:32px;font-weight:700;letter-spacing:8px">{html.escape(code)}</p>'
+        '<p>This code expires in five minutes and can only be used once. '
+        "If you did not request this change, do not share the code and contact support.</p>",
+        preheader="Confirm the email address for your PesaGuard account.",
+        eyebrow="Account Security",
+    )
+    return _send(
+        to=to,
+        subject=subject,
+        text=text,
+        markup=markup,
+        purpose=EmailEvent.CREDENTIALS_CHANGED,
+        idempotency_key=f"email-change-verification/{user_id}/{challenge_id}",
     )
 
 
@@ -1458,6 +1550,104 @@ def send_password_changed_email(*, to: str, user_id: str, event_id: str) -> Mail
     )
 
 
+def queue_account_email_changed_email(
+    session,
+    *,
+    tenant_id: str,
+    user_id: str,
+    organization_id: str | None = None,
+    recipient: str,
+    recipient_name: str,
+    event_id: str,
+    changed_at: datetime,
+    recipient_role: Literal["new", "previous"] = "new",
+) -> object:
+    """Queue the post-verification confirmation or prior-address security notice."""
+    normalized_recipient = str(recipient or "").strip().lower()
+    if not normalized_recipient or not user_id or not event_id or recipient_role not in {"new", "previous"}:
+        raise ValueError("A verified recipient and stable email-change event are required.")
+    name = _plain_label(recipient_name) or "PesaGuard account holder"
+    changed_at_text = changed_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
+    if recipient_role == "previous":
+        subject = "Your PesaGuard account email was changed"
+        text = (
+            f"Hello {name},\n\nThe verified sign-in email for your PesaGuard account was changed "
+            f"at {changed_at_text}. This address is no longer the account's sign-in email.\n\n"
+            "If you did not make this change, reset your password and contact "
+            "support@pesaguard.co.ke immediately."
+        )
+        heading = "Account email changed"
+        body = (
+            f"<p>Hello {html.escape(name)},</p>"
+            f"<p>The verified sign-in email for your PesaGuard account was changed at "
+            f"<strong>{html.escape(changed_at_text)}</strong>. This address is no longer the "
+            "account's sign-in email.</p>"
+        )
+        idempotency_key = f"account-email-changed/{user_id}/{event_id}/previous"
+    else:
+        subject = "Your PesaGuard account email has changed"
+        text = (
+            f"Hello {name},\n\nYour PesaGuard account email was changed to {normalized_recipient} "
+            f"and verified at {changed_at_text}.\n\n"
+            "If you did not make this change, reset your password and contact "
+            "support@pesaguard.co.ke immediately."
+        )
+        heading = "Account email changed"
+        body = (
+            f"<p>Hello {html.escape(name)},</p>"
+            f"<p>Your PesaGuard account email was changed to "
+            f"<strong>{html.escape(normalized_recipient)}</strong> and verified at "
+            f"<strong>{html.escape(changed_at_text)}</strong>.</p>"
+        )
+        idempotency_key = f"account-email-changed/{user_id}/{event_id}"
+    markup = _layout(
+        heading,
+        body
+        + '<p>If you did not make this change, <a href="https://app.pesaguard.co.ke/forgot-password">'
+        "reset your password</a> and contact "
+        '<a href="mailto:support@pesaguard.co.ke">PesaGuard support</a> immediately.</p>',
+        preheader="Your PesaGuard account email was changed.",
+        eyebrow="Account Security",
+    )
+    from .application.notification_service import NotificationService
+    from .core.enums import CommunicationPriority
+    from .providers.email import CentralizedTransactionalEmailProvider
+
+    notification = NotificationService(
+        session,
+        CentralizedTransactionalEmailProvider(),
+    ).enqueue(NotificationRequest(
+        tenant_id=tenant_id,
+        recipient=normalized_recipient,
+        message=text,
+        channel=CommunicationChannel.EMAIL,
+        priority=CommunicationPriority.HIGH,
+        template_id="email.catalog.account_email_changed",
+        idempotency_key=idempotency_key,
+        variables={
+            "purpose": EmailEvent.CREDENTIALS_CHANGED.value,
+            "subject": subject,
+            "text": text,
+            "html": markup,
+            "catalog_key": "account_email_changed",
+            "event_reference": event_id,
+            "notification_recipient_role": recipient_role,
+        },
+        correlation_id=event_id[:128],
+    ))
+    from .email_catalog import queue_security_in_app_notification
+
+    queue_security_in_app_notification(
+        session,
+        key="account_email_changed",
+        tenant_id=tenant_id,
+        user_id=user_id,
+        organization_id=organization_id,
+        event_id=event_id,
+    )
+    return notification
+
+
 def send_credentials_changed_email(
     *, to: str, user_id: str, event_id: str, credential_label: str,
 ) -> MailResult:
@@ -1620,6 +1810,58 @@ def send_team_invite_email(
     )
 
 
+def send_team_invitation_expiring_email(
+    *,
+    to: str,
+    invitation_id: str,
+    organization_id: str,
+    workspace_name: str,
+    inviter_name: str,
+    role: str,
+    invite_url: str,
+    expires_at: datetime,
+    idempotency_key: str | None = None,
+) -> MailResult:
+    safe_invite_url = _safe_one_time_url(invite_url, path="/accept-invite")
+    if safe_invite_url is None:
+        raise ValueError("Invitation URL must be a one-time PesaGuard app link.")
+    workspace_name = _plain_label(workspace_name)
+    inviter_name = _plain_label(inviter_name)
+    role = _plain_label(role, limit=60)
+    expiry = expires_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
+    safe_workspace = html.escape(workspace_name, quote=True)
+    safe_inviter = html.escape(inviter_name, quote=True)
+    safe_role = html.escape(role, quote=True)
+    safe_url = html.escape(safe_invite_url, quote=True)
+    safe_expiry = html.escape(expiry)
+    subject = f"Reminder: your invitation to {workspace_name} is expiring"
+    text = (
+        f"{inviter_name} invited you to join {workspace_name} on PesaGuard as {role}. "
+        f"Accept before {expiry}: {safe_invite_url}"
+    )
+    markup = _layout(
+        "Your organization invitation is expiring",
+        f"<p>{safe_inviter} invited you to join <strong>{safe_workspace}</strong> "
+        f"on PesaGuard as <strong>{safe_role}</strong>.</p>"
+        f"<p>This invitation expires at {safe_expiry}.</p>"
+        '<p><a href="' + safe_url + '" style="color:#145c3d;font-weight:700;">Accept invitation</a></p>',
+        preheader=f"Your invitation to {workspace_name} is expiring soon.",
+        eyebrow="Team Invitation",
+    )
+    recipient_digest = hashlib.sha256(to.strip().lower().encode("utf-8")).hexdigest()[:16]
+    return send_event_email(
+        event=EmailEvent.TEAM_INVITE_SENT,
+        to=to,
+        subject=subject,
+        text=text,
+        markup=markup,
+        idempotency_key=idempotency_key or (
+            f"team-invite-expiring/{organization_id}/{invitation_id}/"
+            f"{expires_at.astimezone(UTC).strftime('%Y%m%dT%H%M%SZ')}/{recipient_digest}"
+        ),
+    )
+
+
 def send_security_alert_email(
     *, to: str, user_id: str, event_id: str, alert_type: str,
 ) -> MailResult:
@@ -1704,18 +1946,24 @@ def send_workspace_activated_email(
     subject = "Your PesaGuard workspace is active"
     text = (
         f"{workspace_name} is active and ready for M-Pesa reconciliation in KES, with payment times "
-        f"shown in Africa/Nairobi. Open your workspace: {workspace_url}"
+        "shown in Africa/Nairobi.\n\n"
+        "Use the dashboard's Get set up checklist to track organization profile, preferences, team "
+        "access, integration, imports, and first reconciliation. These setup steps do not block "
+        f"workspace access.\n\nOpen your workspace: {workspace_url}"
     )
     markup = _layout(
         "Your workspace is active",
         f'<p><strong>{safe_name}</strong> is ready for M-Pesa reconciliation in KES, with payment '
         "times shown in Africa/Nairobi.</p>"
+        "<p>The dashboard's <strong>Get set up</strong> checklist tracks your organization profile, "
+        "preferences, team access, integration, imports, and first reconciliation. These setup "
+        "steps do not block workspace access.</p>"
         '<table role="presentation" cellspacing="0" cellpadding="0" border="0" '
         'style="border-collapse:collapse;"><tr><td align="center" bgcolor="#145c3d" '
         'style="background-color:#145c3d;border-radius:7px;">'
         f'<a href="{safe_url}" style="display:inline-block;padding:13px 20px;color:#ffffff;'
         'font-family:Arial,Helvetica,sans-serif;font-size:14px;font-weight:700;'
-        'text-decoration:none;">Open your workspace</a></td></tr></table>',
+        'text-decoration:none;">Open your workspace progress</a></td></tr></table>',
         preheader="Your workspace is active and ready for M-Pesa reconciliation.",
         eyebrow="Workspace Activated",
     )

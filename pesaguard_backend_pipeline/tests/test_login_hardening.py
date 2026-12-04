@@ -34,7 +34,7 @@ def test_login_requires_an_email_address_and_normalizes_it(client):
     _clean(email, tenant_id)
     registration = client.post(
         "/auth/register",
-        json={"username": "email-only-user", "email": email, "password": "StrongPass123!", "tenant_id": tenant_id},
+        json={"username": "email-only-user", "email": email, "password": "StrongPass123!", "tenant_id": tenant_id, "terms_accepted": True},
     )
     assert registration.status_code == 201
     assert client.post(
@@ -43,6 +43,7 @@ def test_login_requires_an_email_address_and_normalizes_it(client):
             "email": email,
             "token": registration.get_json()["verification_token"],
             "tenant_id": tenant_id,
+            "terms_accepted": True,
         },
     ).status_code == 200
 
@@ -72,6 +73,7 @@ def test_login_requires_tenant_when_email_matches_multiple_accounts(client):
                 "email": email,
                 "password": "StrongPass123!",
                 "tenant_id": tenant_id,
+                "terms_accepted": True,
             },
         )
         assert registration.status_code == 201
@@ -106,7 +108,7 @@ def test_login_uses_generic_failure_and_audits_authentication_events(client, mon
     _clean(email, tenant_id)
     registration = client.post(
         "/auth/register",
-        json={"username": "login-user", "email": email, "password": "StrongPass123!", "tenant_id": tenant_id},
+        json={"username": "login-user", "email": email, "password": "StrongPass123!", "tenant_id": tenant_id, "terms_accepted": True},
     ).get_json()
     assert client.post(
         "/auth/verify-email",

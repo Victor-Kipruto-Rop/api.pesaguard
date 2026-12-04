@@ -15,8 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
+from pesaguard.infrastructure.database import create_database_engine, create_session_factory
 
 try:
     from pesaguard_backend_pipeline.models import Base, ReconciliationGroundTruth, ReconciliationMatch
@@ -122,29 +121,32 @@ def main() -> int:
     parser.add_argument("--validated-by")
     args = parser.parse_args()
 
-    engine = create_engine(args.database_url, pool_pre_ping=True)
-    Session = sessionmaker(bind=engine, expire_on_commit=False)
-    with Session() as session:
-        if args.command == "register":
-            if not args.approved_by or not args.approval_reference:
-                parser.error("register requires --approved-by and --approval-reference")
-            result = {
-                "registered_cases": register_cases(
-                    session,
-                    load_cases(args.fixture),
-                    args.tenant_id,
-                    args.approved_by,
-                    args.approval_reference,
-                ),
-                "tenant_id": args.tenant_id,
-                "approval_reference": args.approval_reference,
-            }
-        else:
-            if not args.validated_by:
-                parser.error("validate requires --validated-by")
-            result = validate_cases(session, args.tenant_id, args.validated_by)
-    print(json.dumps(result, indent=2, sort_keys=True))
-    return 0 if result.get("certified", True) else 2
+    engine = create_database_engine(args.database_url, pool_pre_ping=True)
+    Session = create_session_factory(engine, expire_on_commit=False)
+    try:
+        with Session() as session:
+            if args.command == "register":
+                if not args.approved_by or not args.approval_reference:
+                    parser.error("register requires --approved-by and --approval-reference")
+                result = {
+                    "registered_cases": register_cases(
+                        session,
+                        load_cases(args.fixture),
+                        args.tenant_id,
+                        args.approved_by,
+                        args.approval_reference,
+                    ),
+                    "tenant_id": args.tenant_id,
+                    "approval_reference": args.approval_reference,
+                }
+            else:
+                if not args.validated_by:
+                    parser.error("validate requires --validated-by")
+                result = validate_cases(session, args.tenant_id, args.validated_by)
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0 if result.get("certified", True) else 2
+    finally:
+        engine.dispose()
 
 
 if __name__ == "__main__":

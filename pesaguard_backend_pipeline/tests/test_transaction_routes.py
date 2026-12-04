@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import csv
 import importlib
 import io
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
 import pytest
 
@@ -108,6 +110,180 @@ def test_dashboard_transaction_routes_are_tenant_scoped_and_idempotent(dashboard
     assert results.json["items"][0]["tenant_id"] == "tenant-a"
 
 
+def test_transaction_search_and_detail_return_safe_c2b_projection(dashboard_api):
+    client = dashboard_api.app.test_client()
+    transaction_id = "daraja-detail-001"
+    callback_payload = {
+        "TransID": transaction_id,
+        "TransTime": "20260913120000",
+        "TransAmount": "25.00",
+        "TransactionType": "Pay Bill",
+        "BusinessShortCode": "600000",
+        "BillRefNumber": "ACCOUNT-42",
+        "InvoiceNumber": "INV-42",
+        "ThirdPartyTransID": "EXT-42",
+        "MSISDN": "254712345678",
+        "FirstName": "Ada",
+        "MiddleName": "M.",
+        "LastName": "Lovelace",
+        "OrgAccountBalance": "500.25",
+    }
+    response = client.post(
+        "/api/v1/transactions",
+        headers={"Idempotency-Key": "c2b-detail-001", "X-Tenant-ID": "tenant-c2b"},
+        json={
+            **_transaction_payload(transaction_id),
+            **callback_payload,
+        },
+    )
+    assert response.status_code == 200
+
+    from data_protection import encrypt_value
+    from pesaguard_backend_pipeline.models import MpesaCallbackInboxEvent
+
+    with dashboard_api.transaction_event_store.Session() as session:
+        transaction = session.query(dashboard_api.Transaction).filter_by(
+            tenant_id="tenant-c2b",
+            trans_id=transaction_id,
+        ).one()
+        transaction_row_id = transaction.id
+        session.add(MpesaCallbackInboxEvent(
+            id="callback-detail-001",
+            tenant_id="tenant-c2b",
+            organization_id=None,
+            integration_id=None,
+            environment="legacy",
+            provider_account_scope="legacy:600000",
+            provider_transaction_id=transaction_id,
+            payload_hash="a" * 64,
+            payload_ciphertext=encrypt_value(callback_payload),
+            status="processed",
+            attempt_count=1,
+            max_attempts=5,
+            received_at=datetime(2026, 9, 13, 9, 1, tzinfo=UTC),
+            processed_at=datetime(2026, 9, 13, 9, 2, tzinfo=UTC),
+        ))
+        session.commit()
+
+    detail = client.get(
+        f"/api/v1/transactions/{transaction_row_id}",
+        headers={"X-Tenant-ID": "tenant-c2b"},
+    )
+    search = client.get(
+        "/api/v1/transactions/search",
+        headers={"X-Tenant-ID": "tenant-c2b"},
+    )
+
+    assert detail.status_code == search.status_code == 200
+    c2b = detail.json["c2b_details"]
+    assert c2b["transaction_type"] == "Pay Bill"
+    assert c2b["transaction_time"] == "20260913120000"
+    assert c2b["transaction_time_iso"] == "2026-09-13T09:00:00+00:00"
+    assert c2b["account_reference"] == "ACCOUNT-42"
+    assert c2b["invoice_number"] == "INV-42"
+    assert c2b["third_party_reference"] == "EXT-42"
+    assert c2b["amount_as_received"] == "25.00"
+    assert c2b["reported_org_account_balance"] == "500.25"
+    assert c2b["customer_name"] == "Ada M. Lovelace"
+    assert c2b["customer_phone_masked"] == "2547****5678"
+    assert c2b["daraja"]["callback_received_at"] == "2026-09-13T09:01:00+00:00"
+    assert c2b["daraja"]["callback_processed_at"] == "2026-09-13T09:02:00+00:00"
+    assert c2b["daraja"]["payload_hash"] == "a" * 64
+    assert c2b["daraja"]["raw_payload_reference"] == "callback-detail-001"
+    assert "254712345678" not in detail.get_data(as_text=True)
+    assert "raw_payload" not in detail.json
+    assert search.json["synced_at"].endswith("+00:00")
+    assert search.json["items"][0]["c2b_details"]["customer_phone_masked"] == "2547****5678"
+
+
+def test_transaction_export_returns_filtered_tenant_scoped_safe_csv(dashboard_api):
+    client = dashboard_api.app.test_client()
+    payload = {
+        **_transaction_payload("csv-receipt-a"),
+        "TransactionType": "PayBill",
+        "BillRefNumber": "=SUM(1,1)",
+        "FirstName": "Ada",
+        "MSISDN": "254712345678",
+    }
+    created = client.post(
+        "/api/v1/transactions",
+        headers={
+            "Idempotency-Key": "csv-export-a",
+            "X-Tenant-ID": "tenant-export",
+        },
+        json=payload,
+    )
+    assert created.status_code == 200
+    assert _create(
+        client,
+        "tenant-export",
+        "csv-receipt-a2",
+        "csv-export-a2",
+    ).status_code == 200
+    assert _create(client, "tenant-other", "csv-receipt-b", "csv-export-b").status_code == 200
+
+    response = client.get(
+        "/api/v1/transactions/export?filter=csv-receipt-a&per_page=1&sort=created_at:desc",
+        headers={"X-Tenant-ID": "tenant-export"},
+    )
+
+    assert response.status_code == 200
+    assert response.mimetype == "text/csv"
+    assert "attachment; filename=pesaguard-transactions-" in response.headers["Content-Disposition"]
+    assert "no-store" in response.headers["Cache-Control"]
+    csv_rows = list(csv.reader(io.StringIO(response.get_data(as_text=True))))
+    assert len(csv_rows) == 3
+    headers = csv_rows[0]
+    exported_rows = [dict(zip(headers, values, strict=True)) for values in csv_rows[1:]]
+    assert {row["Transaction ID"] for row in exported_rows} == {
+        "csv-receipt-a",
+        "csv-receipt-a2",
+    }
+    exported = next(row for row in exported_rows if row["Transaction ID"] == "csv-receipt-a")
+    assert exported["Transaction ID"] == "csv-receipt-a"
+    assert exported["Transaction Type"] == "PayBill"
+    assert exported["Account Reference"] == "'=SUM(1,1)"
+    assert exported["Customer Phone (masked)"] == "2547****5678"
+    assert "254712345678" not in response.get_data(as_text=True)
+    assert "csv-receipt-b" not in response.get_data(as_text=True)
+
+
+def test_transaction_export_uses_keyset_batches_beyond_the_table_page_size(dashboard_api):
+    with dashboard_api.transaction_event_store.Session() as session:
+        session.add_all([
+            dashboard_api.Transaction(
+                id=f"boundary-tx-{index:03d}",
+                trans_id=f"boundary-receipt-{index:03d}",
+                tenant_id="tenant-export-boundary",
+                provider_account_id="600000",
+                provider="mpesa",
+                idempotency_key=f"boundary-key-{index:03d}",
+                provider_transaction_id=f"boundary-receipt-{index:03d}",
+                trans_amount=Decimal("1.00"),
+                currency="KES",
+                msisdn="254700000000",
+                business_short_code="600000",
+                trans_time="20261201000000",
+                raw_payload={},
+                created_at=datetime(2026, 12, 1, tzinfo=UTC),
+            )
+            for index in range(251)
+        ])
+        session.commit()
+
+    response = dashboard_api.app.test_client().get(
+        "/api/v1/transactions/export?filter=boundary-receipt-&per_page=1&sort=created_at:desc",
+        headers={"X-Tenant-ID": "tenant-export-boundary"},
+    )
+
+    assert response.status_code == 200
+    rows = list(csv.DictReader(io.StringIO(response.get_data(as_text=True))))
+    assert len(rows) == 251
+    assert [row["Internal PesaGuard Transaction ID"] for row in rows] == [
+        f"boundary-tx-{index:03d}" for index in range(251)
+    ]
+
+
 @pytest.mark.parametrize(
     ("query", "error"),
     [
@@ -115,9 +291,366 @@ def test_dashboard_transaction_routes_are_tenant_scoped_and_idempotent(dashboard
         ("?per_page=101", "invalid_pagination"),
         ("?sort=tenant_id:asc", "invalid_sort"),
         ("?status=SETTLED", "invalid_status_filter"),
+        ("?reconciliation_status=settled", "invalid_reconciliation_status_filter"),
     ],
 )
 def test_transaction_search_rejects_invalid_query_parameters(dashboard_api, query, error):
+    response = dashboard_api.app.test_client().get(
+        f"/api/v1/transactions/search{query}",
+        headers={"X-Tenant-ID": "tenant-a"},
+    )
+
+    assert response.status_code == 400
+    assert response.json["error"] == error
+
+
+def test_transaction_search_filters_and_sorts_persisted_records_within_tenant(dashboard_api):
+    client = dashboard_api.app.test_client()
+    assert _create(client, "tenant-filter", "filter-tx-15", "filter-key-15").status_code == 200
+    assert _create(client, "tenant-filter", "filter-tx-20", "filter-key-20").status_code == 200
+    assert _create(client, "tenant-filter", "filter-tx-30", "filter-key-30").status_code == 200
+    assert _create(client, "tenant-other", "filter-tx-other", "filter-key-other").status_code == 200
+
+    with dashboard_api.transaction_event_store.Session() as session:
+        session.query(dashboard_api.Transaction).filter_by(
+            tenant_id="tenant-filter", trans_id="filter-tx-15"
+        ).update({
+            "trans_amount": "15.00",
+            "created_at": datetime(2026, 10, 18, 10, tzinfo=UTC),
+        })
+        session.query(dashboard_api.Transaction).filter_by(
+            tenant_id="tenant-filter", trans_id="filter-tx-20"
+        ).update({
+            "trans_amount": "20.00",
+            "created_at": datetime(2026, 10, 18, 11, tzinfo=UTC),
+            "provider": "safaricom",
+        })
+        session.query(dashboard_api.Transaction).filter_by(
+            tenant_id="tenant-filter", trans_id="filter-tx-30"
+        ).update({
+            "trans_amount": "30.00",
+            "created_at": datetime(2026, 10, 19, 0, tzinfo=UTC),
+        })
+        session.commit()
+
+    response = client.get(
+        "/api/v1/transactions/search",
+        query_string={
+            "start_at": "2026-10-18T00:00:00Z",
+            "end_at": "2026-10-19T00:00:00Z",
+            "min_amount": "10.00",
+            "max_amount": "20.00",
+            "sort": "trans_amount:desc",
+        },
+        headers={"X-Tenant-ID": "tenant-filter"},
+    )
+
+    assert response.status_code == 200
+    payload = response.get_json()
+    assert payload["total"] == 2
+    assert [item["trans_id"] for item in payload["items"]] == [
+        "filter-tx-20",
+        "filter-tx-15",
+    ]
+    assert payload["items"][0]["provider"] == "safaricom"
+    assert payload["items"][0]["trans_amount"] == "20.00"
+    assert all("msisdn" not in item and "raw_payload" not in item for item in payload["items"])
+
+    provider_response = client.get(
+        "/api/v1/transactions/search",
+        query_string={"provider": "safaricom"},
+        headers={"X-Tenant-ID": "tenant-filter"},
+    )
+    assert provider_response.status_code == 200
+    assert provider_response.get_json()["total"] == 1
+    assert provider_response.get_json()["items"][0]["trans_id"] == "filter-tx-20"
+
+
+def test_transaction_search_filters_by_daraja_type_and_reconciliation_status(dashboard_api):
+    client = dashboard_api.app.test_client()
+    transaction_id = "type-filter-match"
+    payload = {
+        **_transaction_payload(transaction_id),
+        "TransID": transaction_id,
+        "TransactionType": "Buy Goods",
+    }
+    created = client.post(
+        "/api/v1/transactions",
+        headers={"Idempotency-Key": "type-filter-key", "X-Tenant-ID": "tenant-type-filter"},
+        json=payload,
+    )
+    assert created.status_code == 200
+
+    from pesaguard_backend_pipeline.models import ReconciliationMatch
+
+    with dashboard_api.transaction_event_store.Session() as session:
+        transaction = session.query(dashboard_api.Transaction).filter_by(
+            tenant_id="tenant-type-filter",
+            trans_id=transaction_id,
+        ).one()
+        session.add(ReconciliationMatch(
+            id="type-filter-match-result",
+            tenant_id="tenant-type-filter",
+            transaction_id=transaction.trans_id,
+            matched_record={"id": "ledger-entry-42"},
+            matching_rules=["receipt_number"],
+            match_score=1,
+            match_timestamp=datetime(2026, 9, 13, 9, tzinfo=UTC),
+            engine_version="test",
+            status="MATCHED",
+            processing_latency_ms=1,
+        ))
+        session.commit()
+
+    type_results = client.get(
+        "/api/v1/transactions/search?transaction_type=Buy%20Goods",
+        headers={"X-Tenant-ID": "tenant-type-filter"},
+    )
+    reconciliation_results = client.get(
+        "/api/v1/transactions/search?reconciliation_status=matched",
+        headers={"X-Tenant-ID": "tenant-type-filter"},
+    )
+
+    assert type_results.status_code == reconciliation_results.status_code == 200
+    assert type_results.json["total"] == 1
+    assert type_results.json["items"][0]["c2b_details"]["transaction_type"] == "Buy Goods"
+    assert reconciliation_results.json["total"] == 1
+    assert reconciliation_results.json["items"][0]["c2b_details"]["processing"]["reconciliation_status"] == "matched"
+
+
+def test_transaction_review_actions_are_idempotent_audited_and_separate_from_lifecycle(
+    dashboard_api,
+    monkeypatch,
+):
+    client = dashboard_api.app.test_client()
+    assert _create(client, "tenant-review", "review-tx-1", "review-create-key").status_code == 200
+    with dashboard_api.transaction_event_store.Session() as session:
+        transaction = session.query(dashboard_api.Transaction).filter_by(
+            tenant_id="tenant-review",
+            trans_id="review-tx-1",
+        ).one()
+        transaction_id = transaction.id
+        original_status = transaction.status
+
+    from auth_rbac import AuthRBAC
+    from auth_seed import seed_account
+    from models import TransactionEvent, TransactionReviewState
+
+    review_roles = ["admin", "analyst"]
+    seed_account(dashboard_api.SessionLocal, user_id="review-admin", tenant_id="tenant-review", roles=review_roles)
+    session = dashboard_api.SessionLocal()
+    try:
+        organization = session.query(dashboard_api.Organization).filter_by(tenant_id="tenant-review").one()
+        organization.settings = {"activation": {"status": "ACTIVE"}}
+        session.add(dashboard_api.MpesaIntegration(
+            id="review-integration",
+            tenant_id="tenant-review",
+            organization_id=organization.id,
+            provider_id="review-provider",
+            account_type="PAYBILL",
+            environment="sandbox",
+            shortcode="600000",
+        ))
+        session.commit()
+    finally:
+        session.close()
+    token = AuthRBAC.generate_token(
+        user_id="review-admin",
+        username="review-admin",
+        tenant_id="tenant-review",
+        roles=review_roles,
+    )
+    monkeypatch.setenv("PESAGUARD_API_AUTH_REQUIRED", "1")
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "X-Tenant-ID": "tenant-review",
+        "Idempotency-Key": "review-action-1",
+    }
+
+    first = client.post(
+        f"/api/v1/transactions/{transaction_id}/review",
+        headers=headers,
+        json={"action": "mark_reviewed"},
+    )
+    replay = client.post(
+        f"/api/v1/transactions/{transaction_id}/review",
+        headers=headers,
+        json={"action": "mark_reviewed"},
+    )
+    changed = client.post(
+        f"/api/v1/transactions/{transaction_id}/review",
+        headers={**headers, "Idempotency-Key": "review-action-2"},
+        json={"action": "flag_disputed"},
+    )
+    conflict = client.post(
+        f"/api/v1/transactions/{transaction_id}/review",
+        headers={**headers, "Idempotency-Key": "review-action-2"},
+        json={"action": "mark_matched"},
+    )
+
+    assert first.status_code == replay.status_code == changed.status_code == 200, (
+        first.get_json(),
+        replay.get_json(),
+        changed.get_json(),
+    )
+    assert conflict.status_code == 409
+    assert conflict.json["error"] == "idempotency_conflict"
+    assert first.json["review_state"] == "reviewed"
+    assert first.json["duplicate"] is False
+    assert first.json["reviewed_at"].endswith("+00:00")
+    assert replay.json["duplicate"] is True
+    assert changed.json["review_state"] == "disputed"
+    assert changed.json["duplicate"] is False
+
+    with dashboard_api.transaction_event_store.Session() as session:
+        transaction = session.query(dashboard_api.Transaction).filter_by(id=transaction_id).one()
+        review = session.query(TransactionReviewState).filter_by(
+            tenant_id="tenant-review",
+            transaction_id=transaction_id,
+        ).one()
+        events = session.query(TransactionEvent).filter_by(
+            tenant_id="tenant-review",
+            transaction_id=transaction_id,
+            event_type="TRANSACTION_REVIEW_UPDATED",
+        ).all()
+    assert transaction.status == original_status
+    assert review.review_state == "disputed"
+    assert review.reviewed_by_user_id == "review-admin"
+    assert len(events) == 2
+
+    listing = client.get(
+        "/api/v1/transactions/search",
+        headers={"Authorization": f"Bearer {token}", "X-Tenant-ID": "tenant-review"},
+    )
+    assert listing.status_code == 200
+    assert listing.json["items"][0]["review_state"] == "disputed"
+    assert listing.json["items"][0]["reviewed"] is True
+    assert listing.json["items"][0]["reviewed_at"].endswith("+00:00")
+
+    detail = client.get(
+        f"/api/v1/transactions/{transaction_id}",
+        headers={"Authorization": f"Bearer {token}", "X-Tenant-ID": "tenant-review"},
+    )
+    assert detail.status_code == 200
+    assert detail.json["review_state"] == "disputed"
+    assert detail.json["review_updated_at"].endswith("+00:00")
+
+
+def test_transaction_review_requires_permission_and_hides_other_tenants(
+    dashboard_api,
+    monkeypatch,
+):
+    client = dashboard_api.app.test_client()
+    assert _create(client, "tenant-review-a", "review-scope-a", "review-scope-key-a").status_code == 200
+    assert _create(client, "tenant-review-b", "review-scope-b", "review-scope-key-b").status_code == 200
+    with dashboard_api.transaction_event_store.Session() as session:
+        transaction = session.query(dashboard_api.Transaction).filter_by(
+            tenant_id="tenant-review-a",
+            trans_id="review-scope-a",
+        ).one()
+        transaction_id = transaction.id
+
+    from auth_rbac import AuthRBAC
+    from auth_seed import seed_account
+
+    seed_account(dashboard_api.SessionLocal, user_id="review-reader", tenant_id="tenant-review-a", roles=["finance"])
+    seed_account(dashboard_api.SessionLocal, user_id="review-other-tenant", tenant_id="tenant-review-b", roles=["admin"])
+    session = dashboard_api.SessionLocal()
+    try:
+        for tenant_id in ("tenant-review-a", "tenant-review-b"):
+            organization = session.query(dashboard_api.Organization).filter_by(tenant_id=tenant_id).one()
+            organization.settings = {"activation": {"status": "ACTIVE"}}
+            session.add(dashboard_api.MpesaIntegration(
+                id=f"review-integration-{tenant_id}",
+                tenant_id=tenant_id,
+                organization_id=organization.id,
+                provider_id=f"review-provider-{tenant_id}",
+                account_type="PAYBILL",
+                environment="sandbox",
+                shortcode="600000",
+            ))
+        session.commit()
+    finally:
+        session.close()
+    reader_token = AuthRBAC.generate_token(
+        user_id="review-reader",
+        username="review-reader",
+        tenant_id="tenant-review-a",
+        roles=["finance"],
+    )
+    other_token = AuthRBAC.generate_token(
+        user_id="review-other-tenant",
+        username="review-other-tenant",
+        tenant_id="tenant-review-b",
+        roles=["admin"],
+    )
+    monkeypatch.setenv("PESAGUARD_API_AUTH_REQUIRED", "1")
+
+    denied = client.post(
+        f"/api/v1/transactions/{transaction_id}/review",
+        headers={
+            "Authorization": f"Bearer {reader_token}",
+            "X-Tenant-ID": "tenant-review-a",
+            "Idempotency-Key": "review-denied",
+        },
+        json={"action": "mark_reviewed"},
+    )
+    hidden = client.post(
+        f"/api/v1/transactions/{transaction_id}/review",
+        headers={
+            "Authorization": f"Bearer {other_token}",
+            "X-Tenant-ID": "tenant-review-b",
+            "Idempotency-Key": "review-cross-tenant",
+        },
+        json={"action": "mark_reviewed"},
+    )
+
+    assert denied.status_code == 403
+    assert hidden.status_code == 404
+
+
+@pytest.mark.parametrize(
+    ("body", "headers", "error"),
+    [
+        ({"action": "settle"}, {"Idempotency-Key": "review-invalid-action"}, "invalid_review_action"),
+        ({"action": "mark_reviewed", "reason": "extra"}, {"Idempotency-Key": "review-extra-field"}, "invalid_request"),
+        ({"action": "mark_reviewed"}, {}, "invalid_idempotency_key"),
+    ],
+)
+def test_transaction_review_rejects_invalid_actions_and_missing_idempotency(
+    dashboard_api,
+    body,
+    headers,
+    error,
+):
+    client = dashboard_api.app.test_client()
+    assert _create(client, "tenant-review-invalid", "review-invalid-tx", "review-invalid-create").status_code == 200
+    with dashboard_api.transaction_event_store.Session() as session:
+        transaction = session.query(dashboard_api.Transaction).filter_by(
+            tenant_id="tenant-review-invalid",
+            trans_id="review-invalid-tx",
+        ).one()
+        transaction_id = transaction.id
+    response = client.post(
+        f"/api/v1/transactions/{transaction_id}/review",
+        headers={"X-Tenant-ID": "tenant-review-invalid", **headers},
+        json=body,
+    )
+    assert response.status_code == 400
+    assert response.json["error"] == error
+
+
+@pytest.mark.parametrize(
+    ("query", "error"),
+    [
+        ("?start_at=2026-10-18T00:00:00", "invalid_date_filter"),
+        ("?start_at=2026-10-19T00:00:00Z&end_at=2026-10-18T00:00:00Z", "invalid_date_filter"),
+        ("?min_amount=-1", "invalid_amount_filter"),
+        ("?max_amount=1.001", "invalid_amount_filter"),
+        ("?min_amount=20&max_amount=10", "invalid_amount_filter"),
+    ],
+)
+def test_transaction_search_rejects_invalid_date_and_amount_filters(dashboard_api, query, error):
     response = dashboard_api.app.test_client().get(
         f"/api/v1/transactions/search{query}",
         headers={"X-Tenant-ID": "tenant-a"},
@@ -276,7 +809,14 @@ def test_reconciliation_request_is_idempotent_and_tenant_scoped(dashboard_api, m
         enqueued.append((tenant_id, transaction_id, idempotency_key))
         return {"status": "queued", "job_id": "reconciliation-test-job", "queue": "test"}
 
-    monkeypatch.setattr(background_tasks, "enqueue_reconciliation_request", enqueue)
+    reconciliation_queue = importlib.import_module(
+        "pesaguard.workers.reconciliation.queue"
+    )
+    monkeypatch.setattr(
+        reconciliation_queue,
+        "enqueue_reconciliation_request",
+        enqueue,
+    )
     client = dashboard_api.app.test_client()
     created = _create(client, "tenant-a", "recon-request-tx", "create-recon-tx")
     second_created = _create(client, "tenant-a", "recon-request-tx-2", "create-recon-tx-2")
@@ -396,6 +936,16 @@ def test_dashboard_overview_returns_persisted_metrics_for_current_tenant_only(da
     assert _create(client, "tenant-b", "overview-tx-b", "overview-key-b").status_code == 200
 
     with dashboard.transaction_event_store.Session() as session:
+        transaction_a = session.query(dashboard.Transaction).filter_by(
+            tenant_id="tenant-a",
+            trans_id="overview-tx-a",
+        ).one()
+        transaction_a.raw_payload = {**transaction_a.raw_payload, "TransactionType": "STK_PUSH"}
+        transaction_b = session.query(dashboard.Transaction).filter_by(
+            tenant_id="tenant-b",
+            trans_id="overview-tx-b",
+        ).one()
+        transaction_b.raw_payload = {**transaction_b.raw_payload, "TransactionType": "Pay Bill"}
         session.add(dashboard.Discrepancy(
             id="overview-discrepancy-a",
             tenant_id="tenant-a",
@@ -425,9 +975,24 @@ def test_dashboard_overview_returns_persisted_metrics_for_current_tenant_only(da
     assert payload["data_source"] == "persisted_tenant_records"
     assert payload["transactions"]["total"] == 1
     assert payload["transactions"]["amount_by_currency"] == {"KES": "25.00"}
+    assert payload["transactions"]["payment_methods"] == {"STK Push": 1}
+    assert payload["transactions"]["recent"][0]["method"] == "STK Push"
     assert payload["discrepancies"]["total"] == 1
     assert payload["discrepancies"]["open"] == 1
     assert payload["discrepancies"]["by_severity"] == {"warning": 1}
+    assert "raw_payload" not in repr(payload)
+    assert "254700000000" not in repr(payload)
+
+
+def test_dashboard_payment_method_categories_use_known_provider_types(dashboard_api):
+    dashboard = dashboard_api
+
+    assert dashboard._dashboard_payment_method("CustomerPayBillOnline") == "STK Push"
+    assert dashboard._dashboard_payment_method("STK_PUSH") == "STK Push"
+    assert dashboard._dashboard_payment_method("Pay Bill") == "C2B Paybill"
+    assert dashboard._dashboard_payment_method("CustomerBuyGoodsOnline") == "C2B Buy Goods"
+    assert dashboard._dashboard_payment_method("B2B") == "B2B Transfer"
+    assert dashboard._dashboard_payment_method("unrecognized-provider-value") is None
 
 
 def test_dashboard_overview_validates_period_and_returns_period_sections(dashboard_api, monkeypatch):
@@ -1038,6 +1603,8 @@ def test_batch_import_route_forwards_column_mapping_id(dashboard_api, monkeypatc
     )
     assert response.status_code == 202
     assert captured["tenant_id"] == "tenant-upload"
+    assert captured["uploader_user_id"] == "user-upload"
+    assert captured["file_size"] == len(b"Reference,Amount\nTX-1,12.00\n")
     assert captured["correlation_id"] == "request-correlation-test"
     assert captured["column_mapping_id"] == "mapping-4"
     assert captured["column_mapping_version"] == 4
@@ -1071,13 +1638,74 @@ def test_batch_import_route_forwards_column_mapping_id(dashboard_api, monkeypatc
     assert stale_response.json["error"] == "draft_version_conflict"
 
 
+def test_unsupported_import_format_queues_rejection_notice_to_verified_uploader(
+    dashboard_api,
+    monkeypatch,
+):
+    from types import SimpleNamespace
+
+    from communications.models import CommunicationNotification, CommunicationOutboxEntry
+
+    dashboard = dashboard_api
+    with dashboard._open_session() as session:
+        session.add(dashboard.UserAccount(
+            id="unsupported-format-uploader",
+            tenant_id="tenant-upload",
+            username="Upload owner",
+            email="UPLOAD@EXAMPLE.COM",
+            attributes={"email_verified": True},
+            status="active",
+        ))
+        session.add(dashboard.Organization(
+            id="unsupported-format-organization",
+            tenant_id="tenant-upload",
+            name="Upload Organization",
+            slug="upload-organization",
+            owner_user_id="unsupported-format-uploader",
+            status="active",
+            settings={},
+        ))
+        session.commit()
+    monkeypatch.setattr(
+        dashboard,
+        "get_current_user",
+        lambda: SimpleNamespace(
+            tenant_id="tenant-upload",
+            user_id="unsupported-format-uploader",
+        ),
+    )
+
+    response = dashboard.app.test_client().post(
+        "/api/v1/imports",
+        data={"file": (io.BytesIO(b'{"records":[]}'), "statement.json")},
+        content_type="multipart/form-data",
+    )
+
+    assert response.status_code == 400
+    assert response.json["error"] == "invalid_import"
+    with dashboard._open_session() as session:
+        notification = session.query(CommunicationNotification).filter_by(
+            tenant_id="tenant-upload",
+            template_id="email.catalog.data_upload_rejected",
+        ).one()
+        outbox = session.query(CommunicationOutboxEntry).filter_by(
+            notification_id=notification.id,
+        ).one()
+        assert notification.recipient == "upload@example.com"
+        assert notification.status == "queued"
+        assert "statement.json" in notification.metadata_json["text"]
+        assert "Unsupported file format (JSON)." in notification.metadata_json["text"]
+        assert "CSV (.csv) is currently supported." in notification.metadata_json["text"]
+        assert outbox.status == "pending"
+
+
 def test_reconciliation_results_collection_is_paginated_filtered_and_tenant_scoped(
     dashboard_api,
     monkeypatch,
 ):
     from datetime import datetime
 
-    from models import ReconciliationMatch
+    from models import Organization, ReconciliationMatch
 
     client = dashboard_api.app.test_client()
     assert _create(client, "tenant-a", "txn-a", "reconciliation-link-a").status_code == 200
@@ -1160,6 +1788,14 @@ def test_reconciliation_results_collection_is_paginated_filtered_and_tenant_scop
 
     seed_account(dashboard_api.SessionLocal, user_id="outcome-reader-a", tenant_id="tenant-a", roles=["analyst"])
     seed_account(dashboard_api.SessionLocal, user_id="outcome-reader-b", tenant_id="tenant-b", roles=["analyst"])
+    session = dashboard_api.SessionLocal()
+    try:
+        for tenant_id in ("tenant-a", "tenant-b"):
+            organization = session.query(Organization).filter_by(tenant_id=tenant_id).one()
+            organization.settings = {"activation": {"status": "ACTIVE"}}
+        session.commit()
+    finally:
+        session.close()
     token_a = AuthRBAC.generate_token(
         user_id="outcome-reader-a",
         username="outcome-reader-a",
@@ -1215,6 +1851,66 @@ def test_reconciliation_results_collection_is_paginated_filtered_and_tenant_scop
     invalid = client.get("/api/v1/reconciliation/results?status=SETTLED", headers=headers_a)
     assert invalid.status_code == 400
     assert invalid.get_json()["error"] == "invalid_status_filter"
+
+
+def test_reconciliation_summary_is_tenant_scoped_and_uses_persisted_outcomes(dashboard_api):
+    from models import ReconciliationMatch
+
+    client = dashboard_api.app.test_client()
+    now = datetime.now(UTC)
+    with dashboard_api.transaction_event_store.Session() as session:
+        session.add_all([
+            ReconciliationMatch(
+                id="summary-match-a", tenant_id="tenant-summary-a",
+                transaction_id="summary-tx-a", matched_record=None,
+                matching_rules=["amount_exact"], match_score=1,
+                match_timestamp=now, engine_version="test",
+                status="MATCHED", processing_latency_ms=12.5, created_at=now,
+            ),
+            ReconciliationMatch(
+                id="summary-partial-a", tenant_id="tenant-summary-a",
+                transaction_id="summary-tx-partial-a", matched_record=None,
+                matching_rules=[], match_score=0.5,
+                match_timestamp=now, engine_version="test",
+                status="PARTIAL", processing_latency_ms=18,
+                created_at=now,
+            ),
+            ReconciliationMatch(
+                id="summary-match-b", tenant_id="tenant-summary-b",
+                transaction_id="summary-tx-b", matched_record=None,
+                matching_rules=[], match_score=1,
+                match_timestamp=now, engine_version="test",
+                status="MATCHED", processing_latency_ms=1, created_at=now,
+            ),
+        ])
+        session.commit()
+
+    response = client.get(
+        "/api/v1/reconciliation/summary?days=7",
+        headers={"X-Tenant-ID": "tenant-summary-a"},
+    )
+    assert response.status_code == 200
+    payload = response.get_json()
+    assert payload["total"] == 2
+    assert payload["status_counts"]["MATCHED"] == 1
+    assert payload["status_counts"]["PARTIAL"] == 1
+    assert payload["match_rate"] == 50.0
+    assert len(payload["series"]) == 7
+    assert sum(day["total"] for day in payload["series"]) == 2
+
+    other_tenant = client.get(
+        "/api/v1/reconciliation/summary?days=7",
+        headers={"X-Tenant-ID": "tenant-summary-b"},
+    )
+    assert other_tenant.status_code == 200
+    assert other_tenant.get_json()["total"] == 1
+
+    invalid_window = client.get(
+        "/api/v1/reconciliation/summary?days=8",
+        headers={"X-Tenant-ID": "tenant-summary-a"},
+    )
+    assert invalid_window.status_code == 400
+    assert invalid_window.get_json()["error"] == "invalid_window"
 
 
 def test_manual_matching_candidates_are_bounded_tenant_scoped_and_redacted(dashboard_api):
@@ -1336,6 +2032,8 @@ def test_import_route_accepts_a_streamed_upload_over_api_default_limit(dashboard
         validation_rule_ids=None,
         validation_rule_versions=None,
         idempotency_key=None,
+        uploader_user_id=None,
+        file_size=None,
     ):
         captured.update(
             tenant_id=tenant_id,
@@ -1348,6 +2046,8 @@ def test_import_route_accepts_a_streamed_upload_over_api_default_limit(dashboard
             validation_rule_ids=validation_rule_ids,
             validation_rule_versions=validation_rule_versions,
             idempotency_key=idempotency_key,
+            uploader_user_id=uploader_user_id,
+            file_size=file_size,
         )
         return SimpleNamespace(
             id="import-streamed",
@@ -1364,8 +2064,15 @@ def test_import_route_accepts_a_streamed_upload_over_api_default_limit(dashboard
             validation_rule_snapshots=None,
         )
 
-    monkeypatch.setattr(dashboard, "get_current_user", lambda: SimpleNamespace(tenant_id="tenant-upload"))
-    monkeypatch.setattr("auth_rbac.get_current_user", lambda: SimpleNamespace(tenant_id="tenant-upload"))
+    monkeypatch.setattr(
+        dashboard,
+        "get_current_user",
+        lambda: SimpleNamespace(tenant_id="tenant-upload", user_id="user-upload"),
+    )
+    monkeypatch.setattr(
+        "auth_rbac.get_current_user",
+        lambda: SimpleNamespace(tenant_id="tenant-upload", user_id="user-upload"),
+    )
     monkeypatch.setattr(dashboard.batch_import_service, "submit", submit)
     upload = b"x" * (1024 * 1024 + 1)
 
@@ -1377,5 +2084,7 @@ def test_import_route_accepts_a_streamed_upload_over_api_default_limit(dashboard
 
     assert response.status_code == 202
     assert captured["tenant_id"] == "tenant-upload"
+    assert captured["uploader_user_id"] == "user-upload"
+    assert captured["file_size"] == len(upload)
     assert response.json["submission_correlation_id"] == captured["correlation_id"]
     assert captured["content"] == upload

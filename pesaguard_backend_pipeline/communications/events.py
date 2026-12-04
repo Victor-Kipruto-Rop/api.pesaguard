@@ -29,6 +29,7 @@ SUPPORTED_NOTIFICATION_EVENTS = frozenset({
     "security.mfa_required",
     "provider.degraded",
     "provider.failed",
+    "email.catalog",
 })
 
 
@@ -41,6 +42,7 @@ def build_notification_event(
     correlation_id: str | None = None,
     trace_id: str | None = None,
     event_id: str | None = None,
+    delivery_channel: str = "push",
 ) -> dict[str, Any]:
     if event not in SUPPORTED_NOTIFICATION_EVENTS:
         raise ValueError(f"unsupported notification event: {event}")
@@ -49,6 +51,10 @@ def build_notification_event(
     normalized_event_id = str(event_id).strip() if event_id is not None else f"evt_{uuid.uuid4().hex}"
     if not normalized_event_id or len(normalized_event_id) > 128:
         raise ValueError("event_id must contain 1 to 128 characters")
+    if delivery_channel not in {"push", "email", "multi"}:
+        raise ValueError("delivery_channel must be push, email, or multi")
+    if event == "email.catalog" and delivery_channel not in {"email", "multi"}:
+        raise ValueError("email.catalog events require email delivery.")
     payload = {
         "event": event,
         "event_id": normalized_event_id,
@@ -57,6 +63,7 @@ def build_notification_event(
         "context": dict(context or {}),
         "correlation_id": correlation_id,
         "trace_id": trace_id,
+        "delivery_channel": delivery_channel,
         "occurred_at": datetime.now(timezone.utc).isoformat(),
         "schema_version": 1,
     }
@@ -103,9 +110,17 @@ def publish_notification_event(payload: Mapping[str, Any], topic: str = NOTIFICA
     tenant_id = str(payload.get("tenant_id") or "").strip()
     recipient = str(payload.get("recipient") or "").strip()
     event_id = str(payload.get("event_id") or "").strip()
-    if not tenant_id or not recipient or not event_id:
+    event_name = str(payload.get("event") or "").strip()
+    delivery_channel = str(payload.get("delivery_channel") or "push")
+    if (
+        not tenant_id
+        or not recipient
+        or not event_id
+        or delivery_channel not in {"push", "email", "multi"}
+        or (event_name == "email.catalog" and delivery_channel not in {"email", "multi"})
+    ):
         logging.getLogger("pesaguard.communications").warning(
-            "recipient-addressed notification event rejected: tenant, recipient and event_id are required"
+            "recipient-addressed notification event rejected by required tenant, recipient, id or channel checks"
         )
         return False
     try:
@@ -115,7 +130,7 @@ def publish_notification_event(payload: Mapping[str, Any], topic: str = NOTIFICA
         producer.send(
             topic,
             key=event_id.encode("utf-8"),
-            value={**dict(payload), "delivery_channel": "push"},
+            value={**dict(payload), "delivery_channel": delivery_channel},
             headers=[("tenant_id", tenant_id.encode("utf-8"))],
         )
         return True

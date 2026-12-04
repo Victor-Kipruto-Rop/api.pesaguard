@@ -28,6 +28,16 @@ _Avoid_: Internal note.
 A private operational record that must not be returned through customer-facing routes or communications.
 _Avoid_: Reply.
 
+## Identity and tenancy
+
+**Tenant scope**:
+The security and data-isolation boundary under which accounts and related records are scoped. Its identifier (`tenant_id`) is distinct from an organization's identifier.
+_Avoid_: Organization ID.
+
+**Organization**:
+A customer business or workspace with its own organization identifier and membership, scoped within a tenant.
+_Avoid_: Tenant ID.
+
 ## Reconciliation
 
 **Manual-match proposal**:

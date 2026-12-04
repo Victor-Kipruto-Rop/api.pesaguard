@@ -10,6 +10,7 @@ from typing import Any
 try:
     from a2wsgi import WSGIMiddleware
     from fastapi import APIRouter, FastAPI, Header, HTTPException
+    from fastapi.middleware.cors import CORSMiddleware
     from fastapi.responses import JSONResponse, Response
 except ImportError as exc:  # pragma: no cover - exercised in dependency installation
     raise RuntimeError(
@@ -28,6 +29,7 @@ class ApplicationDependencies:
     build_mail_config_diagnostics: Callable[..., dict[str, Any]]
     runtime_environment: Callable[[], str]
     init_opentelemetry: Callable[..., Any]
+    cors_allowed_origins: tuple[str, ...] = ()
 
 
 class _RestoreMountPrefix:
@@ -83,6 +85,22 @@ def create_app(dependencies: ApplicationDependencies) -> FastAPI:
     app.state.build_mail_config_diagnostics = dependencies.build_mail_config_diagnostics
     app.state.runtime_environment = dependencies.runtime_environment
     dependencies.init_opentelemetry(app=app)
+
+    if dependencies.cors_allowed_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=list(dependencies.cors_allowed_origins),
+            allow_credentials=True,
+            allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+            allow_headers=[
+                "Authorization",
+                "Content-Type",
+                "Idempotency-Key",
+                "traceparent",
+                "X-Correlation-ID",
+                "X-Request-ID",
+            ],
+        )
 
     @app.middleware("http")
     async def add_security_headers(request, call_next):

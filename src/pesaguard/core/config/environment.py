@@ -235,6 +235,41 @@ def validate_payload_encryption_environment(*, required: bool = False) -> None:
             )
 
 
+def validate_email_delivery_encryption_environment(*, required: bool = False) -> None:
+    """Validate the dedicated key ring for short-lived secure email capabilities."""
+    current = os.getenv("PESAGUARD_EMAIL_DELIVERY_ENCRYPTION_KEY", "").strip()
+    current_version = os.getenv("PESAGUARD_EMAIL_DELIVERY_KEY_VERSION", "1").strip()
+    if not current:
+        if required:
+            raise RuntimeError(
+                "PESAGUARD_EMAIL_DELIVERY_ENCRYPTION_KEY must be configured"
+            )
+        return
+    _decode_mpesa_key(current, "PESAGUARD_EMAIL_DELIVERY_ENCRYPTION_KEY")
+    if not current_version.isdigit() or int(current_version) < 1:
+        raise RuntimeError("PESAGUARD_EMAIL_DELIVERY_KEY_VERSION must be positive")
+
+    previous = os.getenv(
+        "PESAGUARD_EMAIL_DELIVERY_ENCRYPTION_KEY_PREVIOUS", ""
+    ).strip()
+    previous_version = os.getenv(
+        "PESAGUARD_EMAIL_DELIVERY_KEY_PREVIOUS_VERSION", ""
+    ).strip()
+    if bool(previous) != bool(previous_version):
+        raise RuntimeError(
+            "Previous email delivery key and version must be configured together"
+        )
+    if previous:
+        _decode_mpesa_key(previous, "PESAGUARD_EMAIL_DELIVERY_ENCRYPTION_KEY_PREVIOUS")
+        if (
+            previous == current
+            or not previous_version.isdigit()
+            or int(previous_version) < 1
+            or int(previous_version) == int(current_version)
+        ):
+            raise RuntimeError("Previous email delivery key and version are invalid")
+
+
 def validate_ip_network_environment(
     name: str,
     *,
@@ -394,6 +429,7 @@ def validate_production_url_environment() -> None:
     required_env("KAFKA_BOOTSTRAP_SERVERS")
     if len(required_env("OTP_HMAC_SECRET").encode("utf-8")) < 32:
         raise RuntimeError("OTP_HMAC_SECRET must contain at least 32 bytes")
+    validate_email_delivery_encryption_environment(required=True)
 
     daraja_base_url = required_env("DARAJA_BASE_URL").strip().rstrip("/")
     daraja = _parse_environment_url("DARAJA_BASE_URL", daraja_base_url)

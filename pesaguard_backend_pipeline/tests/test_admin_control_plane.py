@@ -32,6 +32,7 @@ def control_plane(monkeypatch):
     stub_flask = Flask("stub-dashboard")
     stub = types.ModuleType(DASHBOARD)
     stub.create_app = lambda: stub_flask
+    stub._cors_allowed_origins = lambda: {"http://testserver"}
     monkeypatch.setitem(sys.modules, DASHBOARD, stub)
     monkeypatch.delitem(sys.modules, MODULE, raising=False)
 
@@ -140,6 +141,110 @@ def test_admin_session_requires_global_platform_permission(control_plane, monkey
     )
     assert health.status_code == 200
     assert health.json()["checks"]["database"] == {"status": "ok"}
+
+
+def test_email_studio_preview_is_limited_to_platform_admins(control_plane, monkeypatch):
+    client = TestClient(control_plane.app)
+    assert client.post(
+        "/api/v1/admin/email-studio/preview",
+        json={"key": "report_generation_completed"},
+    ).status_code == 401
+
+    tenant_principal = _principal(["admin"], ["manage:all_tenants"])
+    _authorize_as(monkeypatch, control_plane, tenant_principal)
+    denied = client.post(
+        "/api/v1/admin/email-studio/preview",
+        headers={"Authorization": "Bearer valid"},
+        json={"key": "report_generation_completed"},
+    )
+    assert denied.status_code == 403
+
+    platform_principal = _principal(["platform-admin"], ["manage:all_tenants"])
+    _authorize_as(monkeypatch, control_plane, platform_principal)
+    preview = client.post(
+        "/api/v1/admin/email-studio/preview",
+        headers={"Authorization": "Bearer valid"},
+        json={"key": "report_generation_completed"},
+    )
+    assert preview.status_code == 200
+    assert "no-store" in preview.headers["cache-control"]
+    assert "<!doctype html>" in preview.json()["html"]
+
+    secure = client.post(
+        "/api/v1/admin/email-studio/preview",
+        headers={"Authorization": "Bearer valid"},
+        json={"key": "password_reset"},
+    )
+    assert secure.status_code == 400
+
+
+def test_email_template_preview_routes_are_admin_only_safe_and_read_only(
+    control_plane,
+    monkeypatch,
+):
+    client = TestClient(control_plane.app)
+    catalog_path = "/api/v1/admin/email-templates/catalog"
+    assert client.get(catalog_path).status_code == 401
+
+    _authorize_as(
+        monkeypatch,
+        control_plane,
+        _principal(["admin"], ["manage:all_tenants"]),
+    )
+    denied = client.get(
+        catalog_path,
+        headers={"Authorization": "Bearer valid"},
+    )
+    assert denied.status_code == 403
+
+    _authorize_as(
+        monkeypatch,
+        control_plane,
+        _principal(["platform-admin"], ["manage:all_tenants"]),
+    )
+    email_catalog = importlib.import_module("communications.email_catalog")
+    mailer = importlib.import_module("communications.mailer")
+
+    def reject_delivery(*_args, **_kwargs):
+        raise AssertionError("Preview requests must never queue or send email.")
+
+    for module in (email_catalog, mailer):
+        for name in dir(module):
+            if name.startswith(("queue_", "send_", "dispatch_")) and callable(getattr(module, name)):
+                monkeypatch.setattr(module, name, reject_delivery)
+
+    headers = {"Authorization": "Bearer valid"}
+    catalog_response = client.get(catalog_path, headers=headers)
+    assert catalog_response.status_code == 200
+    assert "no-store" in catalog_response.headers["cache-control"]
+    catalog = catalog_response.json()
+    from communications.email_catalog import EMAIL_CATALOG
+
+    assert catalog["total_registered"] == len(EMAIL_CATALOG)
+    assert catalog["total_successfully_rendered"] == len(EMAIL_CATALOG)
+    assert catalog["total_rendering_errors"] == 0
+    assert all(
+        template["preview_url"].startswith("/communications/email-templates/preview/")
+        for template in catalog["templates"]
+    )
+
+    secure_preview_response = client.get(
+        "/api/v1/admin/email-templates/password_reset/preview",
+        headers=headers,
+    )
+    assert secure_preview_response.status_code == 200
+    assert "no-store" in secure_preview_response.headers["cache-control"]
+    secure_preview = secure_preview_response.json()
+    assert secure_preview["validation"]["passed"] is True
+    assert secure_preview["sample_values"]["recipient_email"] == "victor@example.test"
+    assert secure_preview["sample_values"]["action_url"].startswith("https://example.invalid/")
+    assert all(link["safe"] for link in secure_preview["links"])
+
+    missing = client.get(
+        "/api/v1/admin/email-templates/not-a-template/preview",
+        headers=headers,
+    )
+    assert missing.status_code == 404
 
 
 def test_admin_registers_are_paginated_and_do_not_return_payment_personal_data(

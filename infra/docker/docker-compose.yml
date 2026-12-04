@@ -118,11 +118,13 @@ services:
     command:
       - postgres
       - -c
-      - archive_mode=on
+      - archive_mode=off
       - -c
-      - archive_timeout=60s
+      - max_wal_size=2GB
       - -c
-      - archive_command=${POSTGRES_ARCHIVE_COMMAND:-test ! -f /var/lib/postgresql/wal_archive/%f && cp %p /var/lib/postgresql/wal_archive/%f}
+      - wal_keep_size=512MB
+      - -c
+      - max_slot_wal_keep_size=2GB
     environment:
       <<: *residency-env
       POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER must be set}

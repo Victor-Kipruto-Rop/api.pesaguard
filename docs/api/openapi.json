@@ -234,6 +234,84 @@
               "maxLength": 200,
               "example": "FAILED,REJECTED"
             }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "description": "Optional exact transaction provider filter.",
+            "schema": {
+              "type": "string",
+              "maxLength": 64
+            }
+          },
+          {
+            "name": "transaction_type",
+            "in": "query",
+            "required": false,
+            "description": "Optional Daraja transaction type filter.",
+            "schema": {
+              "type": "string",
+              "maxLength": 64
+            }
+          },
+          {
+            "name": "reconciliation_status",
+            "in": "query",
+            "required": false,
+            "description": "Optional reconciliation outcome filter.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "matched",
+                "partial",
+                "mismatch",
+                "unmatched",
+                "pending",
+                "processing",
+                "failed"
+              ]
+            }
+          },
+          {
+            "name": "start_at",
+            "in": "query",
+            "required": false,
+            "description": "Inclusive timezone-aware ISO 8601 lower bound for created_at.",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "end_at",
+            "in": "query",
+            "required": false,
+            "description": "Exclusive timezone-aware ISO 8601 upper bound for created_at.",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "min_amount",
+            "in": "query",
+            "required": false,
+            "description": "Inclusive lower amount bound with at most two fractional digits.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9]{1,16}(?:\\.[0-9]{1,2})?$"
+            }
+          },
+          {
+            "name": "max_amount",
+            "in": "query",
+            "required": false,
+            "description": "Inclusive upper amount bound with at most two fractional digits.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9]{1,16}(?:\\.[0-9]{1,2})?$"
+            }
           }
         ],
         "responses": {
@@ -248,6 +326,219 @@
             }
           },
           "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/transactions/export": {
+      "get": {
+        "tags": [
+          "Transactions"
+        ],
+        "summary": "Export all matching tenant-scoped transactions as CSV",
+        "description": "Applies the same tenant, organization, status, date, amount, provider, transaction type, reconciliation, and search filters as transaction search. The export contains masked customer phones and safe Daraja/PesaGuard projections, never the raw callback payload.",
+        "x-required-permission": "read:transactions",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "apiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantHeader"
+          },
+          {
+            "$ref": "#/components/parameters/Sort"
+          },
+          {
+            "$ref": "#/components/parameters/Filter"
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "description": "Optional comma-separated processing lifecycle states.",
+            "schema": {
+              "type": "string",
+              "maxLength": 200
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 64
+            }
+          },
+          {
+            "name": "transaction_type",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 64
+            }
+          },
+          {
+            "name": "reconciliation_status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "matched",
+                "partial",
+                "mismatch",
+                "unmatched",
+                "pending",
+                "processing",
+                "failed"
+              ]
+            }
+          },
+          {
+            "name": "start_at",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "end_at",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "min_amount",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9]{1,16}(?:\\.[0-9]{1,2})?$"
+            }
+          },
+          {
+            "name": "max_amount",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9]{1,16}(?:\\.[0-9]{1,2})?$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "CSV export of all matching transaction records",
+            "content": {
+              "text/csv": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            },
+            "headers": {
+              "Content-Disposition": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/transactions/{transaction_id}/review": {
+      "post": {
+        "tags": [
+          "Transactions"
+        ],
+        "summary": "Update tenant-scoped transaction review state",
+        "description": "Records a review action without changing the provider transaction lifecycle status. Repeated requests with the same idempotency key and body return the original result; reusing the key with a different body returns 409.",
+        "x-required-permission": "write:discrepancies",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "apiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TransactionId"
+          },
+          {
+            "$ref": "#/components/parameters/TenantHeader"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TransactionReviewRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Review state updated or idempotent replay returned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TransactionReviewResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
             "$ref": "#/components/responses/Problem"
           }
         }
@@ -3402,6 +3693,7 @@
           "status",
           "trans_amount",
           "currency",
+          "provider",
           "created_at"
         ],
         "properties": {
@@ -3432,9 +3724,87 @@
           "currency": {
             "type": "string"
           },
+          "provider": {
+            "type": "string",
+            "maxLength": 64,
+            "description": "Payment provider identifier; account credentials and customer data are not included."
+          },
           "created_at": {
             "type": "string",
             "format": "date-time"
+          },
+          "review_state": {
+            "$ref": "#/components/schemas/TransactionReviewState"
+          },
+          "reviewed": {
+            "type": "boolean"
+          },
+          "reviewed_at": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "review_updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          }
+        }
+      },
+      "TransactionReviewState": {
+        "type": "string",
+        "enum": [
+          "open",
+          "reviewed",
+          "disputed",
+          "matched",
+          "unmatched"
+        ]
+      },
+      "TransactionReviewRequest": {
+        "type": "object",
+        "required": [
+          "action"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "mark_reviewed",
+              "flag_disputed",
+              "mark_matched",
+              "mark_unmatched"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "TransactionReviewResponse": {
+        "type": "object",
+        "required": [
+          "transaction_id",
+          "review_state",
+          "reviewed",
+          "reviewed_at",
+          "duplicate"
+        ],
+        "properties": {
+          "transaction_id": {
+            "type": "string"
+          },
+          "review_state": {
+            "$ref": "#/components/schemas/TransactionReviewState"
+          },
+          "reviewed": {
+            "type": "boolean"
+          },
+          "reviewed_at": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "duplicate": {
+            "type": "boolean"
           }
         }
       },

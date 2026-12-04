@@ -6,10 +6,15 @@ operations (replay, incident transitions, quota changes) require the
 """
 from __future__ import annotations
 
+import hashlib
+import json
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 
 from flask import Blueprint, jsonify, request
+from sqlalchemy import func, or_
+from sqlalchemy.exc import IntegrityError
 
 from .cost import cost_by_channel, cost_summary, wallet_health
 from .core.state_machine import InvalidNotificationTransition
@@ -20,17 +25,58 @@ from .models import (
     CommunicationCampaign,
     CommunicationDeliveryReport,
     CommunicationIncident,
+    CommunicationManualResolution,
     CommunicationNotification,
     CommunicationOutboxEntry,
     CommunicationSavedFilter,
     CommunicationTenantQuota,
     CommunicationWebhookEvent,
+    CommunicationEmailDeliveryCapability,
 )
 from .outbox import replay_dead_letter
 from .policy import NotificationPolicyEngine
 from .providers.email import EmailProviderAnalytics
 from .providers.health import all_provider_health
 from .webhooks import ignore_webhook_event, replay_webhook_event
+
+_RESOLUTION_ACTIONS = {
+    "confirm_accepted",
+    "confirm_delivered",
+    "confirm_failed",
+    "confirm_rejected",
+    "confirm_no_submission",
+    "schedule_retry",
+    "keep_unresolved",
+    "close_investigation",
+}
+_SAFE_EVIDENCE_REFERENCE = re.compile(r"^[A-Za-z0-9._:/#-]{3,512}$")
+_SENSITIVE_REASON_VALUE = re.compile(
+    r"(?i)\b(password|passcode|otp|token|secret|authorization|bearer)\b"
+    r"(\s*[:=]\s*|\s+)[^\s,;]+"
+)
+
+
+def _mask_recipient(value: str) -> str:
+    local, separator, domain = value.partition("@")
+    if not separator or not local or not domain:
+        return "redacted"
+    return f"{local[:1]}***@{domain}"
+
+
+def _safe_reason(value: str) -> str:
+    return _SENSITIVE_REASON_VALUE.sub(r"\1\2[redacted]", value.strip())[:512]
+
+
+def _operator_is_platform_admin(user) -> bool:
+    roles = getattr(user, "roles", []) or []
+    return any(str(role).strip().lower() == "platform-admin" for role in roles)
+
+
+def _provider_message_id_from_event(event: CommunicationWebhookEvent) -> str | None:
+    payload = event.payload if isinstance(event.payload, dict) else {}
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    value = data.get("email_id") or data.get("id")
+    return value.strip() if isinstance(value, str) and value.strip() else None
 
 
 def create_operations_blueprint(session_factory, require_auth_fn, current_user_fn, provider_router=None):
@@ -192,6 +238,21 @@ def create_operations_blueprint(session_factory, require_auth_fn, current_user_f
                 query = query.filter(CommunicationIncident.status == status)
             rows = query.order_by(CommunicationIncident.last_seen_at.desc()).limit(200).all()
             return jsonify([incident_payload(row) for row in rows])
+        finally:
+            session.close()
+
+    @blueprint.get("/incidents/<incident_id>")
+    @require_auth_fn("read:communications")
+    def incident_detail_route(incident_id: str):
+        session = session_factory()
+        try:
+            incident = session.query(CommunicationIncident).filter_by(id=incident_id).filter(
+                (CommunicationIncident.tenant_id == tenant_id())
+                | (CommunicationIncident.tenant_id.is_(None))
+            ).one_or_none()
+            if incident is None:
+                return _error("incident not found", 404, "NOT_FOUND")
+            return jsonify(incident_payload(incident))
         finally:
             session.close()
 
@@ -362,6 +423,8 @@ def create_operations_blueprint(session_factory, require_auth_fn, current_user_f
                 "max_attempts": entry.max_attempts,
                 "last_error": entry.last_error,
                 "failure_code": notification.failure_code,
+                "provider_outcome": notification.provider_outcome,
+                "provider_message_id": notification.provider_message_id,
                 "created_at": entry.created_at.isoformat() if entry.created_at else None,
             } for entry, notification in rows])
         finally:
@@ -372,15 +435,344 @@ def create_operations_blueprint(session_factory, require_auth_fn, current_user_f
     def dead_letter_replay_route(entry_id: str):
         session = session_factory()
         try:
-            entry = session.query(CommunicationOutboxEntry).filter_by(id=entry_id, tenant_id=tenant_id(), status="dead_letter").one_or_none()
-            if entry is None:
+            row = session.query(CommunicationOutboxEntry, CommunicationNotification).join(
+                CommunicationNotification,
+                CommunicationNotification.id == CommunicationOutboxEntry.notification_id,
+            ).filter(
+                CommunicationOutboxEntry.id == entry_id,
+                CommunicationOutboxEntry.tenant_id == tenant_id(),
+                CommunicationOutboxEntry.status == "dead_letter",
+            ).one_or_none()
+            if row is None:
                 return _error("dead letter entry not found", 404, "NOT_FOUND")
+            entry, notification = row
+            if notification.provider_outcome == "outcome_unknown":
+                return _error(
+                    "provider outcome is unknown; reconcile provider evidence before replay",
+                    409,
+                    "OUTCOME_UNKNOWN",
+                )
             replay_dead_letter(session, entry_id)
             session.commit()
             return jsonify({"status": "requeued", "entry_id": entry_id})
         except (ValueError, InvalidNotificationTransition) as exc:
             session.rollback()
             return _error(str(exc))
+        finally:
+            session.close()
+
+    @blueprint.get("/provider-outcomes/unresolved")
+    @require_auth_fn("read:communications")
+    def unresolved_provider_outcomes_route():
+        user = current_user_fn()
+        platform_admin = _operator_is_platform_admin(user)
+        tenant_filter = request.args.get("tenant_id", "").strip()
+        if tenant_filter and not platform_admin:
+            return _error("tenant filtering requires platform administrator authorization", 403, "FORBIDDEN")
+        session = session_factory()
+        try:
+            query = session.query(CommunicationNotification).filter(
+                or_(
+                    CommunicationNotification.provider_outcome == "outcome_unknown",
+                    CommunicationNotification.status == "dead_letter",
+                )
+            )
+            if platform_admin:
+                if tenant_filter:
+                    query = query.filter(CommunicationNotification.tenant_id == tenant_filter)
+            else:
+                query = query.filter(CommunicationNotification.tenant_id == tenant_id())
+            notification_type = request.args.get("notification_type", "").strip()
+            if notification_type:
+                query = query.filter(CommunicationNotification.template_id == notification_type)
+            provider_message_id = request.args.get("provider_message_id", "").strip()
+            if provider_message_id:
+                query = query.filter(
+                    CommunicationNotification.provider_message_id == provider_message_id
+                )
+            notification_id = request.args.get("notification_id", "").strip()
+            if notification_id:
+                query = query.filter(CommunicationNotification.id == notification_id)
+            age_minutes = request.args.get("age_minutes")
+            if age_minutes:
+                try:
+                    age = max(1, int(age_minutes))
+                except ValueError:
+                    return _error("age_minutes must be an integer")
+                query = query.filter(
+                    CommunicationNotification.created_at
+                    <= datetime.now(timezone.utc) - timedelta(minutes=age)
+                )
+            rows = query.order_by(CommunicationNotification.created_at.asc()).limit(500).all()
+            result = []
+            for notification in rows:
+                entry = session.query(CommunicationOutboxEntry).filter_by(
+                    notification_id=notification.id,
+                    tenant_id=notification.tenant_id,
+                ).one_or_none()
+                created_at = notification.created_at
+                if created_at.tzinfo is None:
+                    created_at = created_at.replace(tzinfo=timezone.utc)
+                else:
+                    created_at = created_at.astimezone(timezone.utc)
+                result.append({
+                    "notification_id": notification.id,
+                    "notification_type": notification.template_id,
+                    "recipient": _mask_recipient(notification.recipient),
+                    "tenant_id": notification.tenant_id,
+                    "created_at": notification.created_at.isoformat(),
+                    "last_attempt_at": (
+                        entry.available_at.isoformat() if entry and entry.available_at else None
+                    ),
+                    "attempt_count": entry.attempt_count if entry else 0,
+                    "provider_outcome": notification.provider_outcome,
+                    "provider_status": notification.status,
+                    "provider_message_id": notification.provider_message_id,
+                    "reconciliation_status": (
+                        "unresolved"
+                        if notification.provider_outcome == "outcome_unknown"
+                        else "evidence_available"
+                    ),
+                    "age_seconds": max(
+                        0,
+                        int((datetime.now(timezone.utc) - created_at).total_seconds()),
+                    ),
+                })
+            return jsonify({"items": result, "count": len(result)})
+        finally:
+            session.close()
+
+    @blueprint.post("/provider-outcomes/<notification_id>/resolve")
+    @require_auth_fn("manage:communications")
+    def resolve_provider_outcome_route(notification_id: str):
+        user = current_user_fn()
+        if not _operator_is_platform_admin(user):
+            return _error(
+                "only platform administrators may resolve provider outcomes",
+                403,
+                "FORBIDDEN",
+            )
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return _error("resolution payload is required")
+        action = str(payload.get("action") or "").strip()
+        reason = _safe_reason(str(payload.get("reason") or "").strip())
+        evidence_reference = str(payload.get("evidence_reference") or "").strip()
+        idempotency_key = str(payload.get("idempotency_key") or "").strip()
+        provider_message_id = str(payload.get("provider_message_id") or "").strip() or None
+        confirm = payload.get("confirm") is True
+        if action not in _RESOLUTION_ACTIONS:
+            return _error("unsupported resolution action")
+        if len(reason) < 10:
+            return _error("reason must contain at least 10 characters")
+        if not _SAFE_EVIDENCE_REFERENCE.fullmatch(evidence_reference):
+            return _error(
+                "evidence_reference is required and must contain only safe identifiers",
+            )
+        if not re.fullmatch(r"[A-Za-z0-9._:-]{8,128}", idempotency_key):
+            return _error("idempotency_key must contain 8 to 128 safe characters")
+        if action in {"confirm_delivered", "confirm_failed", "confirm_rejected"} and not confirm:
+            return _error("explicit confirmation is required for terminal resolutions")
+        if action == "confirm_delivered" and not provider_message_id:
+            return _error("provider_message_id is required for delivery confirmation")
+
+        request_hash = hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        session = session_factory()
+        try:
+            notification = session.query(CommunicationNotification).filter_by(
+                id=notification_id
+            ).with_for_update().one_or_none()
+            if notification is None:
+                return _error("notification not found", 404, "NOT_FOUND")
+            existing = session.query(CommunicationManualResolution).filter_by(
+                notification_id=notification.id,
+                idempotency_key=idempotency_key,
+            ).one_or_none()
+            if existing is not None:
+                return jsonify({
+                    "status": "already_resolved",
+                    "resolution_id": existing.id,
+                    "notification_id": notification.id,
+                    "new_provider_outcome": existing.new_provider_outcome,
+                })
+            previous_status = notification.status
+            previous_outcome = notification.provider_outcome
+            subsequent_action = "none"
+
+            if action == "confirm_delivered":
+                new_status, new_outcome = "delivered", "delivered"
+                if provider_message_id:
+                    notification.provider_message_id = provider_message_id
+                notification.delivered_at = notification.delivered_at or datetime.now(timezone.utc)
+            elif action == "confirm_failed":
+                new_status, new_outcome = "failed", "failed"
+            elif action == "confirm_rejected":
+                new_status, new_outcome = "rejected", "submission_rejected"
+            elif action == "confirm_accepted":
+                new_status, new_outcome = "accepted", "accepted"
+            elif action == "confirm_no_submission":
+                new_status, new_outcome = "cancelled", "submission_rejected"
+            elif action == "schedule_retry":
+                if notification.provider_outcome == "outcome_unknown":
+                    return _error(
+                        "controlled retry requires evidence that no provider submission exists",
+                        409,
+                        "OUTCOME_UNKNOWN",
+                    )
+                entry = session.query(CommunicationOutboxEntry).filter_by(
+                    notification_id=notification.id,
+                    tenant_id=notification.tenant_id,
+                ).with_for_update().one_or_none()
+                if entry is None:
+                    return _error("outbox entry not found", 404, "NOT_FOUND")
+                entry.status = "pending"
+                entry.available_at = datetime.now(timezone.utc)
+                entry.attempt_count = 0
+                entry.last_error = None
+                entry.lease_expires_at = None
+                entry.leased_by = None
+                notification.status = "queued"
+                new_status, new_outcome = "queued", "not_submitted"
+                subsequent_action = "retry"
+            elif action == "keep_unresolved":
+                new_status, new_outcome = previous_status, "outcome_unknown"
+                subsequent_action = "keep_unresolved"
+            else:
+                new_status, new_outcome = previous_status, previous_outcome
+                subsequent_action = "closed"
+
+            notification.status = new_status
+            notification.provider_outcome = new_outcome
+            notification.provider_outcome_at = datetime.now(timezone.utc)
+            notification.updated_at = datetime.now(timezone.utc)
+            notification.provider_reconciliation_due_at = None
+            resolution = CommunicationManualResolution(
+                id=f"comm_resolution_{uuid.uuid4().hex}",
+                notification_id=notification.id,
+                tenant_id=notification.tenant_id,
+                notification_type=notification.template_id,
+                recipient_hash=hashlib.sha256(
+                    notification.recipient.strip().lower().encode("utf-8")
+                ).hexdigest(),
+                previous_notification_status=previous_status,
+                new_notification_status=new_status,
+                previous_provider_outcome=previous_outcome,
+                new_provider_outcome=new_outcome,
+                action=action,
+                operator_id=str(getattr(user, "user_id", "") or "unknown"),
+                reason=reason,
+                evidence_reference=evidence_reference,
+                provider_message_id=provider_message_id,
+                subsequent_action=subsequent_action,
+                idempotency_key=idempotency_key,
+                request_hash=request_hash,
+            )
+            session.add(resolution)
+            session.commit()
+            return jsonify({
+                "status": "resolved",
+                "resolution_id": resolution.id,
+                "notification_id": notification.id,
+                "new_notification_status": new_status,
+                "new_provider_outcome": new_outcome,
+                "subsequent_action": subsequent_action,
+            })
+        except IntegrityError:
+            session.rollback()
+            return _error("resolution was already submitted", 409, "DUPLICATE_RESOLUTION")
+        finally:
+            session.close()
+
+    @blueprint.get("/provider-outcomes/<notification_id>/history")
+    @require_auth_fn("read:communications")
+    def provider_resolution_history_route(notification_id: str):
+        user = current_user_fn()
+        session = session_factory()
+        try:
+            notification = session.query(CommunicationNotification).filter_by(
+                id=notification_id
+            ).one_or_none()
+            if notification is None:
+                return _error("notification not found", 404, "NOT_FOUND")
+            if (
+                not _operator_is_platform_admin(user)
+                and notification.tenant_id != tenant_id()
+            ):
+                return _error("tenant access denied", 403, "FORBIDDEN")
+            rows = session.query(CommunicationManualResolution).filter_by(
+                notification_id=notification_id
+            ).order_by(CommunicationManualResolution.created_at.desc()).all()
+            return jsonify({
+                "items": [{
+                    "resolution_id": row.id,
+                    "action": row.action,
+                    "operator_id": row.operator_id,
+                    "reason": row.reason,
+                    "evidence_reference": row.evidence_reference,
+                    "provider_message_id": row.provider_message_id,
+                    "previous_status": row.previous_notification_status,
+                    "new_status": row.new_notification_status,
+                    "previous_provider_outcome": row.previous_provider_outcome,
+                    "new_provider_outcome": row.new_provider_outcome,
+                    "subsequent_action": row.subsequent_action,
+                    "created_at": row.created_at.isoformat(),
+                } for row in rows]
+            })
+        finally:
+            session.close()
+
+    @blueprint.get("/legacy-invitations")
+    @require_auth_fn("manage:all_tenants")
+    def legacy_invitation_report_route():
+        from models import OrganizationInvitation
+        session = session_factory()
+        try:
+            rows = session.query(OrganizationInvitation).filter(
+                OrganizationInvitation.status.in_(("pending", "accepted", "revoked", "expired"))
+            ).all()
+            now = datetime.now(timezone.utc)
+            result = []
+            counts = {
+                "eligible": 0,
+                "expired": 0,
+                "revoked": 0,
+                "accepted": 0,
+                "awaiting_explicit_resend": 0,
+            }
+            for invitation in rows:
+                capability = session.query(CommunicationEmailDeliveryCapability).filter_by(
+                    related_invitation_id=invitation.id,
+                    tenant_id=invitation.tenant_id,
+                ).one_or_none()
+                expires_at = invitation.expires_at
+                if expires_at is not None and expires_at.tzinfo is None:
+                    expires_at = expires_at.replace(tzinfo=timezone.utc)
+                category = "other"
+                if invitation.status == "accepted":
+                    category, counts["accepted"] = "accepted", counts["accepted"] + 1
+                elif invitation.status == "revoked":
+                    category, counts["revoked"] = "revoked", counts["revoked"] + 1
+                elif expires_at is not None and expires_at <= now:
+                    category, counts["expired"] = "expired", counts["expired"] + 1
+                elif invitation.status == "pending" and capability is None:
+                    category = "eligible"
+                    counts["eligible"] += 1
+                    counts["awaiting_explicit_resend"] += 1
+                if category != "other":
+                    result.append({
+                        "invitation_id": invitation.id,
+                        "tenant_id": invitation.tenant_id,
+                        "organization_id": invitation.organization_id,
+                        "recipient": _mask_recipient(invitation.email),
+                        "status": invitation.status,
+                        "category": category,
+                        "expires_at": expires_at.isoformat() if expires_at else None,
+                        "has_delivery_capability": capability is not None,
+                        "resend_count": invitation.resend_count,
+                    })
+            return jsonify({"items": result, "counts": counts})
         finally:
             session.close()
 

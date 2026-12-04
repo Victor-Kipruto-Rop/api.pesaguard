@@ -16,9 +16,9 @@ import sys
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
-from sqlalchemy import and_, create_engine, delete, func, or_, select
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy import and_, delete, func, or_, select
 
+from pesaguard.infrastructure.database import create_database_engine, create_session_factory
 # Resilient import handling across package layouts
 try:
     from models import Base, DeadLetter, Discrepancy, ProcessedTransaction, ReconciliationOutbox, Transaction, TransactionOutbox
@@ -59,10 +59,12 @@ BATCH_SIZE = int(os.getenv("PESAGUARD_RETENTION_BATCH_SIZE", "1000"))
 
 def get_engine():
     """Construct database engine instance with connection pooling."""
-    engine = create_engine(
+    engine = create_database_engine(
         get_database_url(),
-        pool_pre_ping=True,
-        connect_args={"connect_timeout": 10} if get_database_url().startswith("postgresql") else {},
+        pool_size=5,
+        max_overflow=10,
+        connect_timeout=10,
+        sqlite_pool_mode="sqlalchemy_default",
     )
     try:
         from metrics import instrument_engine_query_timing
@@ -74,7 +76,7 @@ def get_engine():
 
 def get_session_factory():
     """Return ORM session factory."""
-    return sessionmaker(bind=get_engine(), expire_on_commit=False)
+    return create_session_factory(get_engine())
 
 
 def _hold_exclusion(model, now: datetime):
@@ -174,7 +176,7 @@ def cleanup_retention(tenant_id: Optional[str] = None, dry_run: bool = False) ->
     )
 
     cleanup_engine = get_engine()
-    SessionLocal = sessionmaker(bind=cleanup_engine, expire_on_commit=False)
+    SessionLocal = create_session_factory(cleanup_engine)
     session = SessionLocal()
 
     try:
@@ -261,7 +263,6 @@ if __name__ == "__main__":
     parser.add_argument("--tenant-id", type=str, help="Scope deletion to a specific tenant ID")
     args = parser.parse_args()
 
-    engine = get_engine()
     result_summary = cleanup_retention(tenant_id=args.tenant_id, dry_run=args.dry_run)
     print("Retention Cleanup Summary:")
     for key, val in result_summary.items():

@@ -1,15 +1,25 @@
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
+from pesaguard_backend_pipeline.communications.product_routes import create_product_blueprint
+from pesaguard_backend_pipeline.communications.operations_routes import create_operations_blueprint
 from pesaguard_backend_pipeline.communications.core.enums import CommunicationChannel
 from pesaguard_backend_pipeline.communications.domain import approve_template, create_template, is_allowed_now, issue_otp, render_template, set_consent, verify_otp
-from pesaguard_backend_pipeline.communications.models import CommunicationPreference
+from pesaguard_backend_pipeline.communications.models import (
+    CommunicationIncident,
+    CommunicationNotification,
+    CommunicationOutboxEntry,
+    CommunicationPreference,
+)
 from pesaguard_backend_pipeline.communications.providers.router import ProviderRouter
 from pesaguard_backend_pipeline.models import Base
 from pesaguard_backend_pipeline.communications.core.exceptions import TransientCommunicationError
 from pesaguard_backend_pipeline.communications.core.interfaces import ProviderMessage
+from pesaguard_backend_pipeline.models import UserIdentity
+from pesaguard_backend_pipeline.communications import product_routes
 
 
 class Provider:
@@ -64,3 +74,374 @@ def test_provider_router_fails_over_after_transient_error():
     request = NotificationRequest(tenant_id="tenant-a", recipient="+254700000001", message="hello", idempotency_key="k")
     result = router.send(request)
     assert result.provider == "backup"
+
+
+def test_email_preference_route_normalizes_email_and_rejects_unsupported_channels():
+    from flask import Flask
+
+    engine = create_engine("sqlite://")
+    import pesaguard_backend_pipeline.communications.models  # noqa: F401
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine)
+
+    def require_auth(_permission):
+        return lambda handler: handler
+
+    app = Flask(__name__)
+    app.register_blueprint(create_product_blueprint(
+        factory,
+        require_auth,
+        lambda: SimpleNamespace(tenant_id="tenant-email"),
+    ))
+    client = app.test_client()
+
+    response = client.put(
+        "/api/v1/communications/preferences/Owner%40Example.com",
+        json={"channels": ["email"]},
+    )
+    assert response.status_code == 200
+    assert response.get_json()["recipient"] == "owner@example.com"
+    assert response.get_json()["channels"] == ["email"]
+
+    invalid = client.put(
+        "/api/v1/communications/preferences/owner%40example.com",
+        json={"channels": ["sms"]},
+    )
+    assert invalid.status_code == 400
+    assert invalid.get_json()["error"] == "channels must contain only email or push"
+
+
+def test_email_studio_catalog_and_preview_use_the_shared_safe_renderer():
+    from flask import Flask
+
+    engine = create_engine("sqlite://")
+    import pesaguard_backend_pipeline.communications.models  # noqa: F401
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine)
+    user = SimpleNamespace(
+        user_id="studio-user",
+        username="studio@example.test",
+        tenant_id="tenant-studio",
+        principal_type="user",
+    )
+
+    def require_auth(_permission):
+        return lambda handler: handler
+
+    app = Flask(__name__)
+    app.register_blueprint(create_product_blueprint(factory, require_auth, lambda: user))
+    client = app.test_client()
+
+    catalog = client.get("/api/v1/communications/email-studio/catalog")
+    assert catalog.status_code == 200
+    assert catalog.headers["Cache-Control"] == "no-store"
+    assert len(catalog.get_json()["templates"]) == 92
+    assert catalog.get_json()["recipient_verified"] is False
+
+    preview = client.post(
+        "/api/v1/communications/email-studio/preview",
+        json={"key": "report_generation_completed"},
+    )
+    assert preview.status_code == 200
+    assert "<!doctype html>" in preview.get_json()["html"]
+    assert preview.get_json()["sender_event"] == "SYSTEM_ALERT"
+
+    secure_preview = client.post(
+        "/api/v1/communications/email-studio/preview",
+        json={"key": "password_reset"},
+    )
+    assert secure_preview.status_code == 400
+    assert secure_preview.get_json()["error"] == "email_preview_unavailable"
+
+    invalid_preview = client.post(
+        "/api/v1/communications/email-studio/preview",
+        json={"key": "report_generation_completed", "recipient_email": "attacker@example.test"},
+    )
+    assert invalid_preview.status_code == 400
+
+
+def test_email_studio_test_sends_only_to_verified_identity_and_are_idempotent(monkeypatch):
+    from flask import Flask
+
+    engine = create_engine("sqlite://")
+    import pesaguard_backend_pipeline.communications.models  # noqa: F401
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine)
+    db = factory()
+    identity = UserIdentity(
+        user_id="studio-user",
+        tenant_id="tenant-studio",
+        external_id="studio-user",
+        email="owner@example.test",
+        email_verified=False,
+        status="ACTIVE",
+        display_name="Studio Owner",
+    )
+    db.add(identity)
+    db.commit()
+    db.close()
+    user = SimpleNamespace(
+        user_id="studio-user",
+        username="studio@example.test",
+        tenant_id="tenant-studio",
+        principal_type="user",
+    )
+    queued_calls = []
+
+    def queue(_session, **kwargs):
+        queued_calls.append(kwargs)
+        return SimpleNamespace(id="queued-notification")
+
+    monkeypatch.setattr(product_routes, "queue_catalog_email", queue)
+
+    def require_auth(_permission):
+        return lambda handler: handler
+
+    app = Flask(__name__)
+    app.register_blueprint(create_product_blueprint(factory, require_auth, lambda: user))
+    client = app.test_client()
+
+    headers = {"Idempotency-Key": "email-studio-test-1234"}
+    denied = client.post(
+        "/api/v1/communications/email-studio/test-send",
+        json={"key": "password_changed"},
+        headers=headers,
+    )
+    assert denied.status_code == 403
+    assert denied.get_json()["error"] == "verified_account_email_required"
+    assert not queued_calls
+
+    db = factory()
+    identity = db.query(UserIdentity).filter_by(user_id="studio-user").one()
+    identity.email_verified = True
+    db.commit()
+    db.close()
+
+    invalid = client.post(
+        "/api/v1/communications/email-studio/test-send",
+        json={"key": "password_changed", "recipient": "other@example.test"},
+        headers=headers,
+    )
+    assert invalid.status_code == 400
+    assert not queued_calls
+
+    for _ in range(2):
+        response = client.post(
+            "/api/v1/communications/email-studio/test-send",
+            json={"key": "password_changed"},
+            headers=headers,
+        )
+        assert response.status_code == 202
+        assert response.get_json()["status"] == "queued"
+    assert len(queued_calls) == 2
+    assert queued_calls[0]["recipient_user_id"] == "studio-user"
+    assert queued_calls[0]["tenant_id"] == "tenant-studio"
+    assert queued_calls[0]["event_id"] == queued_calls[1]["event_id"]
+    assert queued_calls[0]["test_mode"] is True
+
+    for key in ("password_reset", "invoice_issued"):
+        blocked = client.post(
+            "/api/v1/communications/email-studio/test-send",
+            json={"key": key},
+            headers=headers,
+        )
+        assert blocked.status_code == 409
+    assert len(queued_calls) == 2
+
+
+def test_communication_incident_details_are_tenant_scoped():
+    from flask import Flask
+
+    engine = create_engine("sqlite://")
+    import pesaguard_backend_pipeline.communications.models  # noqa: F401
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine)
+    now = datetime.now(timezone.utc)
+    db = factory()
+    db.add_all([
+        CommunicationIncident(
+            id="incident-own",
+            reference="INC-OWN",
+            tenant_id="tenant-a",
+            title="Tenant A provider issue",
+            category="provider",
+            fingerprint="fingerprint-own",
+            summary="Provider latency increased",
+            opened_at=now,
+            last_seen_at=now,
+        ),
+        CommunicationIncident(
+            id="incident-other",
+            reference="INC-OTHER",
+            tenant_id="tenant-b",
+            title="Tenant B provider issue",
+            category="provider",
+            fingerprint="fingerprint-other",
+            opened_at=now,
+            last_seen_at=now,
+        ),
+    ])
+    db.commit()
+    db.close()
+
+    def require_auth(_permission):
+        return lambda handler: handler
+
+    user = SimpleNamespace(tenant_id="tenant-a", user_id="user-a")
+    app = Flask(__name__)
+    app.register_blueprint(create_operations_blueprint(factory, require_auth, lambda: user))
+    client = app.test_client()
+
+    own = client.get("/api/v1/communications/incidents/incident-own")
+    assert own.status_code == 200
+    assert own.get_json()["id"] == "incident-own"
+    assert own.get_json()["summary"] == "Provider latency increased"
+
+    cross_tenant = client.get("/api/v1/communications/incidents/incident-other")
+    assert cross_tenant.status_code == 404
+
+
+def test_unknown_provider_outcome_is_visible_but_cannot_be_blindly_replayed():
+    from flask import Flask
+
+    engine = create_engine("sqlite://")
+    import pesaguard_backend_pipeline.communications.models  # noqa: F401
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine)
+    with factory() as db:
+        notification = CommunicationNotification(
+            id="unknown-reminder",
+            tenant_id="tenant-a",
+            channel="email",
+            recipient="person@example.com",
+            message="Reminder email",
+            template_id="email.secure.verification_reminder",
+            priority="high",
+            status="dead_letter",
+            idempotency_key="reminder-key",
+            provider="resend",
+            provider_outcome="outcome_unknown",
+        )
+        db.add(notification)
+        db.flush()
+        db.add(CommunicationOutboxEntry(
+            id="unknown-reminder-outbox",
+            notification_id=notification.id,
+            tenant_id="tenant-a",
+            status="dead_letter",
+            attempt_count=1,
+            max_attempts=5,
+            available_at=datetime.now(timezone.utc),
+        ))
+        db.commit()
+
+    def require_auth(_permission):
+        return lambda handler: handler
+
+    app = Flask(__name__)
+    app.register_blueprint(create_operations_blueprint(
+        factory,
+        require_auth,
+        lambda: SimpleNamespace(tenant_id="tenant-a", user_id="admin-a"),
+    ))
+    client = app.test_client()
+
+    listing = client.get("/api/v1/communications/dead-letters")
+    assert listing.status_code == 200
+    item = listing.get_json()[0]
+    assert item["provider_outcome"] == "outcome_unknown"
+    assert item["notification_id"] == "unknown-reminder"
+
+    replay = client.post(
+        "/api/v1/communications/dead-letters/unknown-reminder-outbox/replay"
+    )
+    assert replay.status_code == 409
+    assert replay.get_json()["error"]["code"] == "OUTCOME_UNKNOWN"
+
+
+def test_manual_provider_resolution_requires_evidence_and_is_idempotent():
+    from flask import Flask
+
+    engine = create_engine("sqlite://")
+    import pesaguard_backend_pipeline.communications.models  # noqa: F401
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine)
+    with factory() as db:
+        notification = CommunicationNotification(
+            id="resolution-reminder",
+            tenant_id="tenant-platform",
+            channel="email",
+            recipient="masked-owner@example.com",
+            message="Reminder",
+            template_id="email.secure.invitation_expiring",
+            priority="high",
+            status="dead_letter",
+            idempotency_key="resolution-reminder-key",
+            provider="resend",
+            provider_message_id="resend-resolution-message",
+            provider_outcome="outcome_unknown",
+        )
+        db.add(notification)
+        db.commit()
+
+    def require_auth(_permission):
+        return lambda handler: handler
+
+    operator = SimpleNamespace(
+        tenant_id="platform-system",
+        user_id="founder-operator",
+        roles=["platform-admin"],
+    )
+    app = Flask(__name__)
+    app.register_blueprint(create_operations_blueprint(
+        factory,
+        require_auth,
+        lambda: operator,
+    ))
+    client = app.test_client()
+
+    unresolved = client.get("/api/v1/communications/provider-outcomes/unresolved")
+    assert unresolved.status_code == 200
+    item = unresolved.get_json()["items"][0]
+    assert "masked-owner" not in item["recipient"]
+    assert item["provider_message_id"] == "resend-resolution-message"
+
+    missing_evidence = client.post(
+        "/api/v1/communications/provider-outcomes/resolution-reminder/resolve",
+        json={
+            "action": "confirm_delivered",
+            "reason": "Verified Resend delivery event.",
+            "idempotency_key": "resolution-1",
+            "provider_message_id": "resend-resolution-message",
+            "confirm": True,
+        },
+    )
+    assert missing_evidence.status_code == 400
+
+    payload = {
+        "action": "confirm_delivered",
+        "reason": "Verified signed delivery webhook.",
+        "evidence_reference": "svix:evt_resolution_123",
+        "idempotency_key": "resolution-1",
+        "provider_message_id": "resend-resolution-message",
+        "confirm": True,
+    }
+    resolved = client.post(
+        "/api/v1/communications/provider-outcomes/resolution-reminder/resolve",
+        json=payload,
+    )
+    assert resolved.status_code == 200
+    assert resolved.get_json()["new_provider_outcome"] == "delivered"
+
+    duplicate = client.post(
+        "/api/v1/communications/provider-outcomes/resolution-reminder/resolve",
+        json=payload,
+    )
+    assert duplicate.status_code == 200
+    assert duplicate.get_json()["status"] == "already_resolved"
+
+    history = client.get(
+        "/api/v1/communications/provider-outcomes/resolution-reminder/history"
+    )
+    assert history.status_code == 200
+    assert history.get_json()["items"][0]["evidence_reference"].startswith("svix:")

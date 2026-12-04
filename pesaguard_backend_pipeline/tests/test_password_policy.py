@@ -5,7 +5,7 @@ configure_test_database()
 
 from app_4_advanced_features import SessionLocal, app
 from auth_rbac import AuthRBAC
-from models import PasswordCredential, UserAccount, UserIdentity, UserSession
+from models import Organization, OrganizationMembership, PasswordCredential, UserAccount, UserIdentity, UserSession
 
 
 @pytest.fixture
@@ -33,7 +33,7 @@ def test_passphrase_policy_change_and_admin_reset(client, monkeypatch):
     _clean(email, tenant_id)
     registration = client.post(
         "/auth/register",
-        json={"username": "policy-user", "email": email, "password": "Correct horse battery staple", "tenant_id": tenant_id},
+        json={"username": "policy-user", "email": email, "password": "Correct horse battery staple", "tenant_id": tenant_id, "terms_accepted": True},
     )
     assert registration.status_code == 201, registration.get_data(as_text=True)
     verification = client.post(
@@ -43,7 +43,28 @@ def test_passphrase_policy_change_and_admin_reset(client, monkeypatch):
     assert verification.status_code == 200
     with SessionLocal() as session:
         account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
-        account.attributes = {**(account.attributes or {}), "onboarding_completed": True}
+        organization_id = f"org-{tenant_id}"
+        session.merge(Organization(
+            id=organization_id,
+            tenant_id=tenant_id,
+            name="Password Policy Tenant",
+            slug="password-policy",
+            status="active",
+        ))
+        account.attributes = {
+            **(account.attributes or {}),
+            "email_verified": True,
+            "onboarding_completed": True,
+            "organization_id": organization_id,
+        }
+        session.merge(OrganizationMembership(
+            id=f"membership-{tenant_id}-{account.id}",
+            tenant_id=tenant_id,
+            organization_id=organization_id,
+            user_id=account.id,
+            role="owner",
+            active=True,
+        ))
         session.commit()
         access_token = AuthRBAC.generate_token(
             account.id,
@@ -116,14 +137,14 @@ def test_common_maximum_and_breached_passwords_are_rejected(client, monkeypatch)
 
     common = client.post(
         "/auth/register",
-        json={"username": "common", "email": email, "password": "password123", "tenant_id": tenant_id},
+        json={"username": "common", "email": email, "password": "password123", "tenant_id": tenant_id, "terms_accepted": True},
     )
     assert common.status_code == 400
     assert common.get_json()["error"] == "weak_password"
 
     too_long = client.post(
         "/auth/register",
-        json={"username": "long", "email": email, "password": "x" * 129, "tenant_id": tenant_id},
+        json={"username": "long", "email": email, "password": "x" * 129, "tenant_id": tenant_id, "terms_accepted": True},
     )
     assert too_long.status_code == 400
 
@@ -139,7 +160,7 @@ def test_common_maximum_and_breached_passwords_are_rejected(client, monkeypatch)
     BreachResponse.text = f"{digest[5:]}:42\n"
     breached = client.post(
         "/auth/register",
-        json={"username": "breached", "email": email, "password": breached_password, "tenant_id": tenant_id},
+        json={"username": "breached", "email": email, "password": breached_password, "tenant_id": tenant_id, "terms_accepted": True},
     )
     assert breached.status_code == 400
     assert breached.get_json()["error"] == "weak_password"

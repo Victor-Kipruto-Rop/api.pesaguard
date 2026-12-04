@@ -1,8 +1,8 @@
 import importlib
-import json
+import hashlib
 from datetime import datetime
+from decimal import Decimal
 from types import SimpleNamespace
-from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -15,7 +15,7 @@ from models import (
     Organization,
     PaymentProvider,
 )
-from mpesa_configuration import MpesaConfigurationError, MpesaConfigurationService
+from mpesa_configuration import MpesaConfigurationService
 from mpesa_integration_service import MpesaIntegrationService
 from mpesa_stk_service import MpesaStkService
 from sqlalchemy import create_engine
@@ -57,7 +57,6 @@ def stk_context(monkeypatch):
             "environment": "sandbox",
             "consumer_key": "test-consumer-key",
             "consumer_secret": "test-consumer-secret",
-            "passkey": "test-passkey",
         },
         organization_id="org-a",
     )
@@ -67,7 +66,7 @@ def stk_context(monkeypatch):
         saved["id"],
         actor_id="admin-a",
         organization_id="org-a",
-        submitted_profile={"use_cases": ["online_payments"]},
+        submitted_profile={"use_cases": ["receive_payments"]},
     )
     assert integration is not None
     with factory() as session:
@@ -80,29 +79,12 @@ def stk_context(monkeypatch):
         saved["id"],
         actor_id="admin-a",
         organization_id="org-a",
-        submitted_profile={"use_cases": ["online_payments"]},
+        submitted_profile={"use_cases": ["receive_payments"]},
     )
     assert integration is not None
-    captured = {}
+    callback_token = "legacy-stk-callback-token-123456789012345"
+    captured = {"callback_token": callback_token}
     ingestion_calls = []
-
-    def fake_request(request, timeout):
-        if "oauth/v1/generate" in request.full_url:
-            return b'{"access_token":"mock-access-token"}'
-        body = json.loads(request.data)
-        callback_url = urlsplit(body["CallBackURL"])
-        captured["callback_token"] = parse_qs(callback_url.query)["token"][0]
-        with factory() as session:
-            correlation = session.query(MpesaStkCorrelation).one()
-            captured["pre_dispatch_state"] = correlation.state
-            captured["pre_dispatch_ids"] = (
-                correlation.merchant_request_id,
-                correlation.checkout_request_id,
-            )
-        return (
-            b'{"ResponseCode":"0","MerchantRequestID":"merchant-001",'
-            b'"CheckoutRequestID":"checkout-001"}'
-        )
 
     class FakeIngestion:
         def ingest(self, provider, payload, *, tenant_id):
@@ -112,12 +94,29 @@ def stk_context(monkeypatch):
                 envelope=SimpleNamespace(idempotency_key="stk-receipt-RCPT123"),
             )
 
+    with factory() as session:
+        session.add(MpesaStkCorrelation(
+            id="legacy-stk-001",
+            tenant_id="tenant-a",
+            organization_id="org-a",
+            integration_id=integration["id"],
+            environment="sandbox",
+            idempotency_key="legacy-stk-request-001",
+            merchant_request_id="merchant-001",
+            checkout_request_id="checkout-001",
+            callback_token_digest=hashlib.sha256(callback_token.encode("ascii")).hexdigest(),
+            amount=Decimal("150.00"),
+            phone_digest=configuration.fingerprint(
+                "254712345678", purpose="stk-phone"
+            ),
+            state="PENDING",
+        ))
+        session.commit()
+
     stk = MpesaStkService(
         factory,
         configuration,
-        integrations,
         FakeIngestion(),
-        request_url=fake_request,
     )
     yield factory, integrations, stk, captured, ingestion_calls, integration["id"]
     engine.dispose()
@@ -145,20 +144,16 @@ def _successful_callback():
     }
 
 
-def test_stk_request_is_correlated_before_dispatch_and_scoped(stk_context):
+def test_stk_service_is_read_only_and_status_is_organization_scoped(stk_context):
     factory, _, stk, captured, _, integration_id = stk_context
-    result = stk.initiate(
-        "tenant-a",
-        "org-a",
-        integration_id,
-        phone_number="+254712345678",
-        amount="150",
-        idempotency_key="request-001",
-    )
-
-    assert captured["pre_dispatch_state"] == "DISPATCHING"
-    assert captured["pre_dispatch_ids"] == (None, None)
-    assert result["status"] == "pending"
+    assert not hasattr(stk, "initiate")
+    assert stk.get_status("tenant-a", "org-a", "legacy-stk-001") == {
+        "requestId": "legacy-stk-001",
+        "merchantRequestId": "merchant-001",
+        "checkoutRequestId": "checkout-001",
+        "status": "pending",
+    }
+    assert stk.get_status("tenant-b", "org-a", "legacy-stk-001") is None
     with factory() as session:
         correlation = session.query(MpesaStkCorrelation).one()
         assert correlation.organization_id == "org-a"
@@ -166,28 +161,10 @@ def test_stk_request_is_correlated_before_dispatch_and_scoped(stk_context):
         assert correlation.merchant_request_id == "merchant-001"
         assert correlation.checkout_request_id == "checkout-001"
         assert correlation.phone_digest != "254712345678"
-    with pytest.raises(MpesaConfigurationError) as error:
-        stk.initiate(
-            "tenant-a",
-            "org-b",
-            integration_id,
-            phone_number="+254712345678",
-            amount="150",
-            idempotency_key="request-002",
-        )
-    assert error.value.status_code == 404
 
 
 def test_stk_callback_rejects_spoof_replay_and_promotes_only_after_ingestion(stk_context):
     factory, _, stk, captured, ingestion_calls, integration_id = stk_context
-    stk.initiate(
-        "tenant-a",
-        "org-a",
-        integration_id,
-        phone_number="+254712345678",
-        amount=150,
-        idempotency_key="request-001",
-    )
     payload = _successful_callback()
 
     invalid_token, invalid_status = stk.ingest_callback(
@@ -236,21 +213,13 @@ def test_stk_callback_rejects_spoof_replay_and_promotes_only_after_ingestion(stk
             service_code="STK_PUSH",
         ).one()
         assert correlation.state == "SUCCEEDED"
-        assert service.enabled is True
-        assert service.operational_status == "ENABLED"
-        assert service.verification_status == "VERIFIED"
+        assert service.enabled is False
+        assert service.operational_status == "NOT_DETECTED"
+        assert service.verification_status == "NOT_DETECTED"
 
 
 def test_stk_callback_amount_mismatch_does_not_ingest_or_complete(stk_context):
     factory, _, stk, captured, ingestion_calls, integration_id = stk_context
-    stk.initiate(
-        "tenant-a",
-        "org-a",
-        integration_id,
-        phone_number="+254712345678",
-        amount=150,
-        idempotency_key="request-001",
-    )
     payload = _successful_callback()
     payload["Body"]["stkCallback"]["CallbackMetadata"]["Item"][0]["Value"] = 151
 

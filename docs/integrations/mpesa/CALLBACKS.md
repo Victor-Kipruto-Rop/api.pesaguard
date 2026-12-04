@@ -8,7 +8,7 @@ This document defines the role of **Callbacks** within PesaGuard. It provides a 
 
 ## Current position
 
-PesaGuard currently runs a Flask and SQLAlchemy backend with PostgreSQL as the production store, Redis and RQ for asynchronous work, Kafka for event transport, and Alembic for schema migration. M-Pesa/Daraja is the active payment scope. Capabilities described here must be marked as implemented, in progress, or planned rather than implied.
+The supported callback flow is C2B Confirmation and Validation. Environment-specific endpoints are authenticated with a tenant/organization-bound callback token; they fail closed if token authentication is absent or invalid. New setup registers HTTPS environment-specific URLs. The no-environment compatibility path uses `DARAJA_SHARED_SECRET`. Confirmation callbacks are durably encrypted before acknowledgement and processed asynchronously; see [IMPLEMENTATION_STATUS.md](./IMPLEMENTATION_STATUS.md) for the observed flow and limitations.
 
 ## Design principles
 
@@ -37,12 +37,12 @@ PesaGuard currently runs a Flask and SQLAlchemy backend with PostgreSQL as the p
 
 ## Reference workflow
 
-1. Authenticate the caller or verify the provider signature.
-2. Resolve tenant and provider-account identity from trusted context.
-3. Validate and normalize the request or event.
-4. Enforce idempotency before performing a side effect.
-5. Persist the durable record and audit event in a transaction.
-6. Publish or enqueue work through the outbox or worker boundary.
+1. Authenticate the provider callback and resolve tenant, organization, environment, and provider-account identity from stored configuration.
+2. Validate the callback envelope and encrypt the raw confirmation payload into the durable callback inbox. Acknowledge only after this transaction commits.
+3. Enqueue a payload-free inbox-drain job. The periodic scheduler re-wakes pending or retryable callbacks and callbacks with expired processing leases if the initial queue operation is unavailable or lost.
+4. The worker applies the account identity from the resolved route context, validates and normalizes provider data, and enforces transaction idempotency.
+5. Commit accepted transactions and transaction-outbox records atomically. Quarantine malformed or conflicting events; retry transient failures with bounded backoff and dead-letter exhausted work.
+6. Publish downstream events through the transaction outbox. Reclaim expired processing leases and let the scheduler re-wake due outbox work.
 7. Reconcile, notify, measure, and expose a traceable result.
 
 ## Interfaces and invariants

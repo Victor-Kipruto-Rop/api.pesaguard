@@ -38,10 +38,25 @@ for module_name in [
     "validators",
     "workflow_models",
 ]:
-    try:
-        module = importlib.import_module(f"pesaguard_backend_pipeline.{module_name}")
-    except ImportError:
-        continue
+    legacy_module = sys.modules.get(module_name)
+    expected_module_path = os.path.join(PACKAGE_ROOT, f"{module_name}.py")
+    if (
+        legacy_module is not None
+        and os.path.realpath(getattr(legacy_module, "__file__", ""))
+        == os.path.realpath(expected_module_path)
+    ):
+        module = legacy_module
+        sys.modules.setdefault(
+            f"pesaguard_backend_pipeline.{module_name}",
+            legacy_module,
+        )
+    else:
+        try:
+            module = importlib.import_module(
+                f"pesaguard_backend_pipeline.{module_name}"
+            )
+        except ImportError:
+            continue
     sys.modules.setdefault(module_name, module)
 
 try:

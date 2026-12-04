@@ -32,6 +32,10 @@ Production requires the shared private R2 bucket configuration on every API inst
 
 Fraud investigation evidence is append-only through `POST /api/v1/fraud-investigations/<record_id>/evidence` with `{ "evidence": { "type": "...", ... } }`. Evidence entries are tenant-scoped, stamped with actor/time, capped at 100 per case, and reject raw payment payloads and credential/phone fields.
 
+Investigator assignment uses `POST /api/v1/fraud-investigations/<record_id>/assignment` with `{ "investigator_user_id": "...", "version": 1 }`. The target must be an active, verified investigator authorized by a risk-investigator/compliance/security role or investigation permission in the same tenant; cross-tenant and unverified targets are indistinguishable from missing users. The server owns assignment metadata in the case payload, and generic payload updates cannot set or overwrite it. Assignment and reassignment audit records and catalog-email outbox entries commit with the case mutation. Repeating assignment to the current investigator is idempotent. Reassignment notifies the new and previous investigator only if each remains active, verified, and authorized.
+
+Investigation-created notices go only to verified, authorized tenant risk recipients. Status transitions emit a generic update notice, and moving a case to `resolved` emits the resolution notice. Free-text-only edits and case evidence additions do not email; case titles, descriptions, and evidence are not included in these notices. These responses confirm durable queueing only, not provider delivery.
+
 ## Common record shape
 
 ```json

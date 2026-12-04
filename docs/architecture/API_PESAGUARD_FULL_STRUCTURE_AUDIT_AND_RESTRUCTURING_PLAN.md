@@ -37,7 +37,7 @@ The repository is **functional but structurally transitional**. It should be sco
 
 The strongest qualities are:
 
-- 1,532 tests pass locally, with 24 skipped.
+- 1,540 tests pass locally, with 24 skipped.
 - A canonical FastAPI composition root exists at `src/pesaguard/main.py`.
 - There is a modern modular package under `src/pesaguard` for domains such as transactions, reconciliation, risk and organizations.
 - A 132-revision Alembic migration history exists and resolves to a single current head.
@@ -382,7 +382,7 @@ OIDC/provider code exists. Configuration and secrets remain import/environment c
 | Catalog | `data_catalog.py`, JSON catalog | Useful source but no universal refresh mechanism |
 | Lineage/provenance | `data_lineage.py`, `lineage.py`, provenance | Multiple representations require consolidation |
 | Replay/backfill | operations script, event controller | Bounded foundations; durable resume manifest incomplete |
-| R2 | `r2_storage.py`, storage models | Adapter exists; live proof incomplete |
+| R2 | `src/pesaguard/infrastructure/storage/r2.py` with legacy `r2_storage` adapter | Canonical adapter and focused fake-provider tests exist; durable shared-volume, live IAM/bucket, and cross-worker evidence remain unverified |
 | ETL/ELT | `etl_pipeline.py` | Raw transform classes exist but Bronze/Silver/Gold publication is incomplete |
 | Analytics | aggregation/service/report modules | Operational summaries exist, governed analytical warehouse is not verified |
 
@@ -392,7 +392,7 @@ No Spark or Flink should be introduced as part of restructuring. The VPS and exi
 
 The complete suite was executed successfully:
 
-- **1,532 passed**
+- **1,540 passed**
 - **24 skipped**
 - **2 subtests passed**
 - **2 warnings**
@@ -520,7 +520,7 @@ No secret value is included in this audit.
 
 #### Testing organization and coverage evidence: 8/10
 
-- Strength: 1,532 passing tests and broad domain coverage.
+- Strength: 1,540 passing tests and broad domain coverage.
 - Weakness: split ownership and 24 skipped/live tests.
 - 10/10 requires: purpose-oriented test directories and no fragile global setup.
 
@@ -1117,7 +1117,7 @@ PYTHONPYCACHEPREFIX=/tmp/pesaguard-pycache /tmp/pesaguard-docs-venv312/bin/pytho
 - **Audited commit SHA:** `914fdd4a9aa8b3200dfab4dd42938614ce32cf2d`
 - **Files inspected:** 1,084 tracked files, plus a full directory and implementation/module inventory
 - **Directories inspected:** root, source, pipeline, migrations, tests, docs, infrastructure, workflows, monitoring and performance
-- **Test result:** 1,532 passed, 24 skipped, 2 subtests passed
+- **Test result:** 1,540 passed, 24 skipped, 2 subtests passed
 - **Ruff result:** fatal lint/undefined-name checks passed
 - **Compilation result:** passed with a temporary bytecode cache prefix
 - **Migration result:** single Alembic head `20261243_import_submission_correlation`

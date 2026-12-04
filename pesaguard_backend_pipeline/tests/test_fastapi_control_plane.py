@@ -40,6 +40,7 @@ def control_plane():
             build_mail_config_diagnostics=lambda **_kwargs: {},
             runtime_environment=lambda: "development",
             init_opentelemetry=lambda **_kwargs: None,
+            cors_allowed_origins=("https://admin.pesaguard.co.ke",),
         )
     )
     return app
@@ -93,6 +94,22 @@ def test_openapi_documentation_routes_are_enabled(control_plane):
     assert "/health" in document["paths"]
     assert "/health/mail-config" in document["paths"]
     assert "/" in document["paths"]
+
+
+def test_admin_origin_credentialed_cors_preflight_is_supported(control_plane):
+    response = TestClient(control_plane).options(
+        "/health",
+        headers={
+            "Origin": "https://admin.pesaguard.co.ke",
+            "Access-Control-Request-Method": "GET",
+            "Access-Control-Request-Headers": "authorization,content-type",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.headers["Access-Control-Allow-Origin"] == "https://admin.pesaguard.co.ke"
+    assert response.headers["Access-Control-Allow-Credentials"] == "true"
+    assert "authorization" in response.headers["Access-Control-Allow-Headers"].lower()
 
 
 def test_health_openapi_documents_readiness_responses(control_plane):

@@ -36,7 +36,7 @@ except ImportError:
     HAS_KAFKA = False
 
 from anomaly_rules import check_for_anomalies
-from background_tasks import enqueue_notification_event
+from pesaguard.workers.notifications.event_queue import enqueue_notification_event
 from base_connector import (
     ConnectorConfigurationError,
     ConnectorError,
@@ -563,7 +563,14 @@ def _process_message(event: Dict[str, Any], consumer: Any, producer: Any, connec
         return _process_message_unbounded(event, consumer, producer, connector_registry)
 
 
-def _process_message_unbounded(event: Dict[str, Any], consumer: Any, producer: Any, connector_registry: Any, reconciliation_run_id: Optional[str] = None) -> bool:
+def _process_message_unbounded(
+    event: Dict[str, Any],
+    consumer: Any,
+    producer: Any,
+    connector_registry: Any,
+    reconciliation_run_id: Optional[str] = None,
+    reconciliation_run_options: Optional[Dict[str, Any]] = None,
+) -> bool:
     """Process a single reconciliation event for a transaction payload."""
     trans_id = str(event.get("TransID") or event.get("trans_id") or "unknown").strip()
     tenant_id = str(event.get("tenant_id") or event.get("TenantID") or DEFAULT_TENANT_ID)
@@ -573,8 +580,36 @@ def _process_message_unbounded(event: Dict[str, Any], consumer: Any, producer: A
         tenant_settings = settings_store.get(tenant_id)
         anomalies = check_for_anomalies(event, seen_trans_ids, tenant_settings)
 
-        matching_policy = _load_active_matching_policy(tenant_id, event)
-        connector = connector_registry.get_connector(tenant_id)
+        run_matching = (
+            reconciliation_run_options.get("matching_configuration")
+            if isinstance(reconciliation_run_options, dict)
+            else None
+        )
+        if isinstance(reconciliation_run_options, dict):
+            import_id = reconciliation_run_options.get("expected_ledger_import_id")
+            tolerance_days = run_matching.get("date_tolerance_days") if isinstance(run_matching, dict) else None
+            if (
+                not isinstance(import_id, str)
+                or not import_id.strip()
+                or not isinstance(tolerance_days, int)
+                or isinstance(tolerance_days, bool)
+                or tolerance_days not in {0, 1, 2, 3}
+            ):
+                raise ValueError("Reconciliation run source configuration is invalid")
+            from expected_ledger import ExpectedLedgerConnector
+
+            connector = ExpectedLedgerConnector(
+                tenant_id,
+                AuditSession,
+                import_id=import_id,
+                date_tolerance_days=tolerance_days,
+            )
+            matching_policy = None
+            run_window_minutes = (tolerance_days + 1) * 24 * 60
+        else:
+            connector = connector_registry.get_connector(tenant_id)
+            matching_policy = _load_active_matching_policy(tenant_id, event)
+            run_window_minutes = WINDOW_MINUTES
         if matching_policy and matching_policy.get("error"):
             internal_records = []
             phase3_result = {
@@ -592,11 +627,13 @@ def _process_message_unbounded(event: Dict[str, Any], consumer: Any, producer: A
         else:
             tolerance_percent = (
                 matching_policy["amount_tolerance_percent"]
-                if matching_policy else Decimal("0.5")
+                if matching_policy else Decimal("0")
+                if isinstance(reconciliation_run_options, dict)
+                else Decimal("0.5")
             )
             window_minutes = (
                 matching_policy["time_window_minutes"]
-                if matching_policy else WINDOW_MINUTES
+                if matching_policy else run_window_minutes
             )
             try:
                 if connector is None:
@@ -683,6 +720,16 @@ def _process_message_unbounded(event: Dict[str, Any], consumer: Any, producer: A
                 "time_window_minutes": matching_policy["time_window_minutes"],
                 "currency": matching_policy["currency"],
                 "provider_account_id": matching_policy["provider_account_id"],
+            }
+        elif isinstance(reconciliation_run_options, dict):
+            phase3_evidence["matching_rule_snapshot"] = {
+                "mode": "reconciliation_run",
+                "date_tolerance_days": run_matching["date_tolerance_days"],
+                "amount_tolerance": "exact",
+                "reference_normalization": "trim_case_insensitive",
+                "duplicate_handling": "flag",
+                "partial_matching": "preserve_unresolved",
+                "expected_ledger_import_id": reconciliation_run_options["expected_ledger_import_id"],
             }
         elif matching_policy is None:
             phase3_evidence["matching_rule_snapshot"] = {

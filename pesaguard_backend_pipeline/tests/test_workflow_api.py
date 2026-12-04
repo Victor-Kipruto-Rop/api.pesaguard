@@ -3,6 +3,8 @@ import io
 import os
 import tempfile
 import uuid
+from datetime import UTC, datetime
+from decimal import Decimal
 
 import pytest
 from auth_rbac import AuthRBAC
@@ -39,6 +41,7 @@ def workflow_client(monkeypatch):
             ))
             session.commit()
         seed_account(app_2.SessionLocal, user_id="workflow-admin", tenant_id="tenant-a", roles=["admin"])
+        seed_account(app_2.SessionLocal, user_id="workflow-admin-b", tenant_id="tenant-b", roles=["admin"])
         token = AuthRBAC.generate_token(
             user_id="workflow-admin", username="workflow-admin", tenant_id="tenant-a", roles=["admin"]
         )
@@ -95,6 +98,198 @@ def test_workflow_records_are_persisted_and_tenant_scoped(workflow_client):
     assert listed.get_json()["total"] == 1
     assert all(row["tenant_id"] == "tenant-a" for row in listed.get_json()["items"])
     assert client.get("/api/v1/data-quality-findings/wf-tenant-b", headers=headers).status_code == 404
+
+
+def test_fraud_investigation_creation_notifies_only_verified_authorized_tenant_users(workflow_client):
+    client, app_module, headers = workflow_client
+    with app_module.SessionLocal() as session:
+        session.add_all([
+            app_module.UserAccount(
+                id="risk-investigator-a",
+                tenant_id="tenant-a",
+                username="Risk investigator",
+                email="risk@example.com",
+                roles=["risk-investigator"],
+                permissions=[],
+                attributes={"email_verified": True},
+                status="active",
+            ),
+            app_module.UserAccount(
+                id="risk-investigator-a2",
+                tenant_id="tenant-a",
+                username="Second risk investigator",
+                email="risk-two@example.com",
+                roles=["risk_investigator"],
+                permissions=[],
+                attributes={"email_verified": True},
+                status="active",
+            ),
+            app_module.UserAccount(
+                id="unverified-investigator-a",
+                tenant_id="tenant-a",
+                username="Unverified investigator",
+                email="unverified@example.com",
+                roles=["risk-investigator"],
+                permissions=[],
+                attributes={"email_verified": False},
+                status="active",
+            ),
+            app_module.UserAccount(
+                id="ordinary-user-a",
+                tenant_id="tenant-a",
+                username="Ordinary user",
+                email="ordinary@example.com",
+                roles=["viewer"],
+                permissions=[],
+                attributes={"email_verified": True},
+                status="active",
+            ),
+            app_module.UserAccount(
+                id="risk-investigator-other-tenant",
+                tenant_id="tenant-b",
+                username="Other tenant investigator",
+                email="other@example.com",
+                roles=["risk-investigator"],
+                permissions=[],
+                attributes={"email_verified": True},
+                status="active",
+            ),
+        ])
+        session.commit()
+
+    created = client.post(
+        "/api/v1/fraud-investigations",
+        headers=headers,
+        json={
+            "title": "Potential account takeover",
+            "description": "Privileged investigation notes stay out of email.",
+            "payload": {"evidence": []},
+        },
+    )
+    assert created.status_code == 201
+    case = created.get_json()["item"]
+
+    triaged = client.patch(
+        f"/api/v1/fraud-investigations/{case['id']}",
+        headers=headers,
+        json={"status": "triage", "version": case["version"]},
+    )
+    assert triaged.status_code == 200
+    content_update = client.patch(
+        f"/api/v1/fraud-investigations/{case['id']}",
+        headers=headers,
+        json={
+            "description": "A later note remains in the authenticated case record.",
+            "version": triaged.get_json()["item"]["version"],
+        },
+    )
+    assert content_update.status_code == 200
+    cross_tenant_assignment = client.post(
+        f"/api/v1/fraud-investigations/{case['id']}/assignment",
+        headers=headers,
+        json={
+            "investigator_user_id": "risk-investigator-other-tenant",
+            "version": content_update.get_json()["item"]["version"],
+        },
+    )
+    assert cross_tenant_assignment.status_code == 404
+    unverified_assignment = client.post(
+        f"/api/v1/fraud-investigations/{case['id']}/assignment",
+        headers=headers,
+        json={
+            "investigator_user_id": "unverified-investigator-a",
+            "version": content_update.get_json()["item"]["version"],
+        },
+    )
+    assert unverified_assignment.status_code == 404
+    assigned = client.post(
+        f"/api/v1/fraud-investigations/{case['id']}/assignment",
+        headers=headers,
+        json={
+            "investigator_user_id": "risk-investigator-a",
+            "version": content_update.get_json()["item"]["version"],
+        },
+    )
+    assert assigned.status_code == 200
+    assignment_payload_edit = client.patch(
+        f"/api/v1/fraud-investigations/{case['id']}",
+        headers=headers,
+        json={
+            "payload": {
+                "evidence": [],
+                "assigned_investigator_user_id": "ordinary-user-a",
+            },
+            "version": assigned.get_json()["item"]["version"],
+        },
+    )
+    assert assignment_payload_edit.status_code == 400
+    replay_assignment = client.post(
+        f"/api/v1/fraud-investigations/{case['id']}/assignment",
+        headers=headers,
+        json={
+            "investigator_user_id": "risk-investigator-a",
+            "version": assigned.get_json()["item"]["version"],
+        },
+    )
+    assert replay_assignment.status_code == 200
+    assert replay_assignment.get_json()["already_assigned"] is True
+    reassigned = client.post(
+        f"/api/v1/fraud-investigations/{case['id']}/assignment",
+        headers=headers,
+        json={
+            "investigator_user_id": "risk-investigator-a2",
+            "version": assigned.get_json()["item"]["version"],
+        },
+    )
+    assert reassigned.status_code == 200
+    resolved = client.patch(
+        f"/api/v1/fraud-investigations/{case['id']}",
+        headers=headers,
+        json={"status": "resolved", "version": reassigned.get_json()["item"]["version"]},
+    )
+    assert resolved.status_code == 200
+
+    from communications.models import CommunicationNotification, CommunicationOutboxEntry
+
+    with app_module.SessionLocal() as session:
+        notifications = session.query(CommunicationNotification).filter_by(
+            tenant_id="tenant-a",
+        ).all()
+        catalog_notifications = [
+            notification for notification in notifications
+            if notification.template_id in {
+                "email.catalog.investigation_case_created",
+                "email.catalog.investigation_case_assigned",
+                "email.catalog.investigation_case_reassigned",
+                "email.catalog.investigation_case_updated",
+                "email.catalog.investigation_case_resolved",
+            }
+        ]
+        assert {notification.template_id for notification in catalog_notifications} == {
+            "email.catalog.investigation_case_created",
+            "email.catalog.investigation_case_assigned",
+            "email.catalog.investigation_case_reassigned",
+            "email.catalog.investigation_case_updated",
+            "email.catalog.investigation_case_resolved",
+        }
+        assert len(catalog_notifications) == 9
+        assert {
+            notification.recipient
+            for notification in catalog_notifications
+        } == {"risk@example.com", "risk-two@example.com"}
+        assigned_notifications = [
+            notification for notification in catalog_notifications
+            if notification.template_id == "email.catalog.investigation_case_assigned"
+        ]
+        assert [notification.recipient for notification in assigned_notifications] == ["risk@example.com"]
+        for notification in catalog_notifications:
+            assert case["id"] in notification.idempotency_key
+            assert "Privileged investigation notes" not in notification.metadata_json["text"]
+            assert "Potential account takeover" not in notification.metadata_json["text"]
+            outbox = session.query(CommunicationOutboxEntry).filter_by(
+                notification_id=notification.id,
+            ).one()
+            assert outbox.status == "pending"
 
 
 def test_column_mapping_drafts_are_validated_audited_and_tenant_scoped(workflow_client):
@@ -578,22 +773,154 @@ def test_data_quality_trends_are_windowed_and_tenant_scoped(workflow_client):
 
 def test_reconciliation_run_pages_are_tenant_scoped_and_versioned(workflow_client):
     client, app_module, headers = workflow_client
+    from models import ExpectedLedgerEntry
+    with app_module.SessionLocal() as session:
+        for tenant_id, user_id in (
+            ("tenant-a", "workflow-admin"),
+            ("tenant-b", "workflow-admin-b"),
+        ):
+            organization_id = f"{tenant_id}-organization"
+            account = session.query(app_module.UserAccount).filter_by(
+                id=user_id,
+                tenant_id=tenant_id,
+            ).one()
+            account.attributes = {
+                "email_verified": True,
+                "onboarding_completed": True,
+                "organization_id": organization_id,
+            }
+            session.add(app_module.Organization(
+                id=organization_id,
+                tenant_id=tenant_id,
+                name=f"{tenant_id} Organization",
+                slug=f"{tenant_id}-organization",
+                owner_user_id=user_id,
+                status="active",
+                settings={"activation": {"status": "ACTIVE"}},
+            ))
+            session.add(app_module.OrganizationMembership(
+                id=f"{organization_id}-{user_id}-membership",
+                tenant_id=tenant_id,
+                organization_id=organization_id,
+                user_id=user_id,
+                role="owner",
+                active=True,
+            ))
+        reconciliation_period = datetime(2026, 10, 18, 0, 3, tzinfo=UTC)
+        session.add_all([
+            app_module.ImportJob(
+                id="ledger-import-a",
+                tenant_id="tenant-a",
+                source="expected_ledger",
+                filename="tenant-a-ledger.csv",
+                file_format="csv",
+                object_key="tenant-a/imports/tenant-a-ledger.csv",
+                status="completed",
+                records_received=1,
+                records_valid=1,
+                records_failed=0,
+            ),
+            ExpectedLedgerEntry(
+                id="ledger-entry-a",
+                tenant_id="tenant-a",
+                import_id="ledger-import-a",
+                row_number=1,
+                expected_reference="LEDGER-A",
+                expected_amount=Decimal("125.00"),
+                currency="KES",
+                payer_phone="254700000001",
+                expected_at=reconciliation_period,
+            ),
+            app_module.Transaction(
+                id="reconciliation-txn-a",
+                trans_id="MPESA-RUN-A",
+                tenant_id="tenant-a",
+                provider_account_id="600001",
+                provider="mpesa",
+                trans_amount=Decimal("125.00"),
+                currency="KES",
+                msisdn="254700000001",
+                business_short_code="600001",
+                trans_time="20261018003000",
+                raw_payload={"TransID": "MPESA-RUN-A"},
+                status="RECEIVED",
+                lifecycle_stage="STORED",
+                created_at=reconciliation_period,
+            ),
+            app_module.ProcessedTransaction(
+                id="reconciliation-processed-a",
+                daraja_trans_id="MPESA-RUN-A",
+                tenant_id="tenant-a",
+                provider_account_id="600001",
+                status="received",
+                reconciliation_status="pending",
+                received_at=reconciliation_period,
+            ),
+        ])
+        session.commit()
+
     created = client.post(
         "/api/v1/reconciliation-runs",
-        headers=headers,
+        headers={**headers, "Idempotency-Key": "reconciliation-run-test-1"},
         json={
             "title": "Nightly tenant reconciliation",
             "payload": {
+                "start_at": "2026-10-18T00:00:00+00:00",
+                "end_at": "2026-10-18T00:05:00+00:00",
                 "provider_account_id": "600001",
+                "expected_ledger_import_id": "ledger-import-a",
                 "max_transactions": 25,
                 "execution_status": "completed",
+                "progress": {"transactions_attempted": 25, "match_status_counts": {"MATCHED": 25}},
+                "started_at": "2026-10-18T00:00:00+00:00",
+                "completed_at": "2026-10-18T00:01:00+00:00",
+                "lease_expires_at": "2026-10-18T00:05:00+00:00",
+                "failure_reason": "spoofed",
             },
         },
     )
-    assert created.status_code == 201
+    assert created.status_code == 201, created.get_json()
     item = created.get_json()["item"]
     assert item["status"] == "requested"
     assert item["payload"]["execution_status"] == "queued_for_reconciliation_worker"
+    assert not {
+        "progress",
+        "started_at",
+        "completed_at",
+        "lease_expires_at",
+        "failure_reason",
+    }.intersection(item["payload"])
+    replay = client.post(
+        "/api/v1/reconciliation-runs",
+        headers={**headers, "Idempotency-Key": "reconciliation-run-test-1"},
+        json={
+            "title": "Nightly tenant reconciliation",
+            "payload": {
+                "start_at": "2026-10-18T00:00:00+00:00",
+                "end_at": "2026-10-18T00:05:00+00:00",
+                "provider_account_id": "600001",
+                "expected_ledger_import_id": "ledger-import-a",
+                "max_transactions": 25,
+                "execution_status": "completed",
+                "progress": {"transactions_attempted": 25, "match_status_counts": {"MATCHED": 25}},
+                "started_at": "2026-10-18T00:00:00+00:00",
+                "completed_at": "2026-10-18T00:01:00+00:00",
+                "lease_expires_at": "2026-10-18T00:05:00+00:00",
+                "failure_reason": "spoofed",
+            },
+        },
+    )
+    assert replay.status_code == 200
+    assert replay.get_json()["idempotent_replay"] is True
+    assert replay.get_json()["item"]["id"] == item["id"]
+
+    conflict = client.post(
+        "/api/v1/reconciliation-runs",
+        headers={**headers, "Idempotency-Key": "reconciliation-run-test-1"},
+        json={"title": "Different reconciliation", "payload": {"max_transactions": 25}},
+    )
+    assert conflict.status_code == 409
+    assert conflict.get_json()["error"] == "idempotency_conflict"
 
     listed = client.get(
         "/api/v1/reconciliation-runs?page=1&per_page=10&status=requested&q=Nightly",
@@ -625,14 +952,6 @@ def test_reconciliation_run_pages_are_tenant_scoped_and_versioned(workflow_clien
     assert stale_update.get_json()["error"] == "version_conflict"
 
     from auth_rbac import AuthRBAC
-    from auth_seed import seed_account
-
-    seed_account(
-        app_module.SessionLocal,
-        user_id="workflow-admin-b",
-        tenant_id="tenant-b",
-        roles=["admin"],
-    )
     other_tenant_headers = {
         "Authorization": "Bearer " + AuthRBAC.generate_token(
             user_id="workflow-admin-b",
@@ -1134,6 +1453,7 @@ def test_manual_match_proposals_are_idempotent_tenant_scoped_and_review_only(wor
 def test_support_request_submission_queues_notification_and_admin_queue_is_restricted(workflow_client, monkeypatch):
     client, app_module, headers = workflow_client
     import workflow_api
+    from communications.models import CommunicationNotification, CommunicationOutboxEntry
 
     invalid = client.post(
         "/api/v1/support-cases",
@@ -1160,6 +1480,37 @@ def test_support_request_submission_queues_notification_and_admin_queue_is_restr
     assert draft["status"] == "draft"
     assert draft["payload"]["attachments"] == []
 
+    with app_module.SessionLocal() as session:
+        requester = session.query(app_module.UserAccount).filter_by(
+            id="workflow-admin",
+            tenant_id="tenant-a",
+        ).one()
+        requester.email = "REQUESTER@EXAMPLE.COM"
+        requester.attributes = {
+            "email_verified": True,
+            "onboarding_completed": True,
+            "organization_id": "support-organization",
+        }
+        organization = app_module.Organization(
+            id="support-organization",
+            tenant_id="tenant-a",
+            name="Support Tenant",
+            slug="support-tenant",
+            owner_user_id="workflow-admin",
+            status="active",
+            settings={},
+        )
+        session.add(organization)
+        session.add(app_module.OrganizationMembership(
+            id="membership-support-organization-workflow-admin",
+            tenant_id="tenant-a",
+            organization_id="support-organization",
+            user_id="workflow-admin",
+            role="owner",
+            active=True,
+        ))
+        session.commit()
+
     monkeypatch.setenv("PESAGUARD_SUPPORT_RECIPIENT", "support@example.com")
     queued = []
 
@@ -1184,6 +1535,19 @@ def test_support_request_submission_queues_notification_and_admin_queue_is_restr
     assert len(queued) == 1
     assert queued[0].recipient == "support@example.com"
     assert queued[0].idempotency_key == f"support-case-submission:{draft['id']}"
+    with app_module.SessionLocal() as session:
+        notification = session.query(CommunicationNotification).filter_by(
+            tenant_id="tenant-a",
+            template_id="email.catalog.support_request_received",
+        ).one()
+        outbox = session.query(CommunicationOutboxEntry).filter_by(
+            notification_id=notification.id,
+        ).one()
+        assert notification.recipient == "requester@example.com"
+        assert notification.status == "queued"
+        assert "We cannot sign in to the workspace." not in notification.metadata_json["text"]
+        assert "PG-SUP-" in notification.metadata_json["text"]
+        assert outbox.status == "pending"
 
     replay = client.post(f"/api/v1/support-cases/{draft['id']}/submit", headers=headers)
     assert replay.status_code == 200
@@ -1214,6 +1578,52 @@ def test_support_request_submission_queues_notification_and_admin_queue_is_restr
     assert admin_queue.status_code == 200
     assert admin_queue.get_json()["total"] == 1
     assert admin_queue.get_json()["items"][0]["id"] == draft["id"]
+    version = admin_queue.get_json()["items"][0]["version"]
+    for status in (
+        "triage",
+        "in_progress",
+        "needs_information",
+        "in_progress",
+        "needs_information",
+        "in_progress",
+        "resolved",
+    ):
+        updated = client.patch(
+            f"/api/v1/admin/support-cases/{draft['id']}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"status": status, "version": version},
+        )
+        assert updated.status_code == 200
+        version = updated.get_json()["item"]["version"]
+    with app_module.SessionLocal() as session:
+        update_notifications = session.query(CommunicationNotification).filter_by(
+            tenant_id="tenant-a",
+            template_id="email.catalog.support_request_updated",
+        ).all()
+        notification = session.query(CommunicationNotification).filter_by(
+            tenant_id="tenant-a",
+            template_id="email.catalog.support_request_resolved",
+        ).one()
+        outbox = session.query(CommunicationOutboxEntry).filter_by(
+            notification_id=notification.id,
+        ).one()
+        assert len(update_notifications) == 2
+        assert all(item.recipient == "requester@example.com" for item in update_notifications)
+        assert all(item.status == "queued" for item in update_notifications)
+        assert all(
+            "needs more information" in item.metadata_json["text"]
+            for item in update_notifications
+        )
+        assert all(
+            session.query(CommunicationOutboxEntry).filter_by(
+                notification_id=item.id,
+            ).one().status == "pending"
+            for item in update_notifications
+        )
+        assert notification.recipient == "requester@example.com"
+        assert notification.status == "queued"
+        assert "marked this request resolved" in notification.metadata_json["text"]
+        assert outbox.status == "pending"
 
 
 def test_support_request_attachments_use_tenant_scoped_storage(workflow_client, monkeypatch):

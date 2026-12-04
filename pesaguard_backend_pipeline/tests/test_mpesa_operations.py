@@ -1,8 +1,8 @@
 import importlib
-import json
+import hashlib
 from datetime import datetime
+from decimal import Decimal
 from types import SimpleNamespace
-from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -14,9 +14,8 @@ from models import (
     MpesaServiceConfiguration,
     Organization,
     PaymentProvider,
-    Transaction,
 )
-from mpesa_configuration import MpesaConfigurationError, MpesaConfigurationService
+from mpesa_configuration import MpesaConfigurationService
 from mpesa_integration_service import MpesaIntegrationService
 from mpesa_operation_service import MpesaOperationService
 from sqlalchemy import create_engine
@@ -60,8 +59,6 @@ def operation_context(monkeypatch):
             "environment": "sandbox",
             "consumer_key": "test-consumer-key",
             "consumer_secret": "test-consumer-secret",
-            "security_credential": "encrypted-daraja-credential",
-            "initiator_name": "initiator",
         },
         organization_id="org-a",
     )
@@ -71,13 +68,7 @@ def operation_context(monkeypatch):
         saved["id"],
         actor_id="admin-a",
         organization_id="org-a",
-        submitted_profile={
-            "use_cases": [
-                "supplier_payouts",
-                "business_transfers",
-                "payment_reversals",
-            ]
-        },
+        submitted_profile={"use_cases": ["receive_payments"]},
     )
     assert integration is not None
     with factory() as session:
@@ -90,37 +81,12 @@ def operation_context(monkeypatch):
         saved["id"],
         actor_id="admin-a",
         organization_id="org-a",
-        submitted_profile={
-            "use_cases": [
-                "supplier_payouts",
-                "business_transfers",
-                "payment_reversals",
-            ]
-        },
+        submitted_profile={"use_cases": ["receive_payments"]},
     )
     assert integration is not None
-    captured = {}
+    callback_token = "legacy-operation-callback-token-123456789012"
+    captured = {"callback_token": callback_token}
     ingestion_calls = []
-
-    def fake_request(request, timeout):
-        if "oauth/v1/generate" in request.full_url:
-            return b'{"access_token":"mock-access-token"}'
-        body = json.loads(request.data)
-        route = body["ResultURL"]
-        captured["callback_token"] = parse_qs(urlsplit(route).query)["token"][0]
-        captured["request_body"] = body
-        captured["request_url"] = request.full_url
-        with factory() as session:
-            records = session.query(MpesaOperationCorrelation).all()
-            captured["pre_dispatch_state"] = records[-1].state
-            captured["pre_dispatch_ids"] = (
-                records[-1].originator_conversation_id,
-                records[-1].conversation_id,
-            )
-        return (
-            b'{"ResponseCode":"0","OriginatorConversationID":"originator-001",'
-            b'"ConversationID":"conversation-001"}'
-        )
 
     class FakeIngestion:
         def ingest_mpesa_operation(self, payload, *, tenant_id):
@@ -130,11 +96,27 @@ def operation_context(monkeypatch):
                 envelope=SimpleNamespace(idempotency_key="operation-receipt-RCPT123"),
             )
 
+    with factory() as session:
+        session.add(MpesaOperationCorrelation(
+            id="legacy-operation-001",
+            tenant_id="tenant-a",
+            organization_id="org-a",
+            integration_id=integration["id"],
+            service_code="B2C",
+            environment="sandbox",
+            idempotency_key="legacy-operation-request-001",
+            callback_token_digest=hashlib.sha256(callback_token.encode("ascii")).hexdigest(),
+            amount=Decimal("150.00"),
+            party_masked="****5678",
+            originator_conversation_id="originator-001",
+            conversation_id="conversation-001",
+            state="PENDING",
+        ))
+        session.commit()
+
     operations = MpesaOperationService(
         factory,
-        configuration,
         FakeIngestion(),
-        request_url=fake_request,
     )
     yield factory, operations, captured, ingestion_calls, integration["id"]
     engine.dispose()
@@ -158,75 +140,28 @@ def _successful_result():
     }
 
 
-def _initiate(context, service_code="B2C", **overrides):
-    _, operations, _, _, integration_id = context
-    options = {
-        "amount": "150",
-        "idempotency_key": f"request-{service_code.lower()}-01",
-        "confirmed": True,
-        "party_b": "+254712345678" if service_code == "B2C" else "600002",
-        "account_reference": "INVOICE123",
+def test_operation_service_is_read_only_and_status_is_organization_scoped(operation_context):
+    factory, operations, _, _, _ = operation_context
+    assert not hasattr(operations, "initiate")
+    assert operations.get_status(
+        "tenant-a", "org-a", "legacy-operation-001"
+    ) == {
+        "requestId": "legacy-operation-001",
+        "serviceCode": "B2C",
+        "status": "pending",
     }
-    options.update(overrides)
-    return operations.initiate(
-        "tenant-a",
-        "org-a",
-        integration_id,
-        service_code,
-        **options,
-    )
-
-
-def test_b2c_and_b2b_requests_are_scoped_idempotent_and_securely_correlated(operation_context):
-    factory, operations, captured, _, integration_id = operation_context
-    result = _initiate(operation_context, "B2C")
-
-    assert result["status"] == "pending"
-    assert captured["pre_dispatch_state"] == "DISPATCHING"
-    assert captured["pre_dispatch_ids"] == (None, None)
-    assert captured["request_url"].endswith("/mpesa/b2c/v3/paymentrequest")
-    assert captured["request_body"]["InitiatorName"] == "initiator"
-    assert captured["request_body"]["PartyA"] == "600001"
-    assert captured["request_body"]["PartyB"] == "254712345678"
-    assert captured["request_body"]["Amount"] == 150
+    assert operations.get_status(
+        "tenant-b", "org-a", "legacy-operation-001"
+    ) is None
     with factory() as session:
         correlation = session.query(MpesaOperationCorrelation).one()
         assert correlation.organization_id == "org-a"
         assert correlation.environment == "sandbox"
-        assert correlation.originator_conversation_id == "originator-001"
         assert correlation.party_masked.endswith("5678")
-        assert correlation.party_digest != "254712345678"
-
-    duplicate = _initiate(operation_context, "B2C")
-    assert duplicate == result
-    with pytest.raises(MpesaConfigurationError) as error:
-        operations.initiate(
-            "tenant-a",
-            "org-b",
-            integration_id,
-            "B2C",
-            amount="151",
-            idempotency_key="request-b2c-02",
-            confirmed=True,
-            party_b="+254712345678",
-        )
-    assert error.value.status_code == 404
-
-    b2b = _initiate(
-        operation_context,
-        "B2B",
-        idempotency_key="request-b2b-01",
-    )
-    assert b2b["status"] == "pending"
-    assert captured["request_url"].endswith("/mpesa/b2b/v1/paymentrequest")
-    assert captured["request_body"]["CommandID"] == "BusinessPayBill"
-    assert captured["request_body"]["RecieverIdentifierType"] == "2"
-    assert captured["request_body"]["AccountReference"] == "INVOICE123"
 
 
 def test_operation_callbacks_authenticate_environment_match_and_replay_safely(operation_context):
     factory, operations, captured, ingestion_calls, integration_id = operation_context
-    _initiate(operation_context)
     payload = _successful_result()
 
     result, status = operations.ingest_callback(
@@ -277,71 +212,13 @@ def test_operation_callbacks_authenticate_environment_match_and_replay_safely(op
             service_code="B2C",
         ).one()
         assert correlation.state == "SUCCEEDED"
-        assert service.enabled is True
-        assert service.operational_status == "ENABLED"
-        assert service.verification_status == "VERIFIED"
-
-
-@pytest.mark.parametrize(
-    "uncertain_state", ["PENDING", "DISPATCH_FAILED", "REVIEW_REQUIRED"]
-)
-def test_reversal_reserves_amount_and_rejects_over_reversal(operation_context, uncertain_state):
-    factory, operations, captured, _, integration_id = operation_context
-    with factory() as session:
-        session.add(Transaction(
-            id="txn-original-001",
-            trans_id="ORIGINAL123",
-            tenant_id="tenant-a",
-            provider_account_id="600001",
-            provider="mpesa",
-            idempotency_key="original-idempotency",
-            provider_transaction_id="ORIGINAL123",
-            trans_amount=1000,
-            currency="KES",
-            msisdn="+254712345678",
-            business_short_code="600001",
-            trans_time="20260101090000",
-            raw_payload={"TransID": "ORIGINAL123"},
-            status="RECONCILED",
-            lifecycle_stage="STORED",
-        ))
-        session.commit()
-
-    result = _initiate(
-        operation_context,
-        "REVERSAL",
-        amount="600",
-        idempotency_key="request-reversal-1",
-        original_transaction_id="ORIGINAL123",
-        party_b=None,
-    )
-    assert result["status"] == "pending"
-    assert captured["request_url"].endswith("/mpesa/reversal/v1/request")
-    assert captured["request_body"]["TransactionID"] == "ORIGINAL123"
-    assert captured["request_body"]["CommandID"] == "TransactionReversal"
-
-    with factory() as session:
-        correlation = session.query(MpesaOperationCorrelation).one()
-        correlation.state = uncertain_state
-        session.commit()
-
-    with pytest.raises(MpesaConfigurationError) as error:
-        operations.initiate(
-            "tenant-a",
-            "org-a",
-            integration_id,
-            "REVERSAL",
-            amount="500",
-            idempotency_key="request-reversal-2",
-            confirmed=True,
-            original_transaction_id="ORIGINAL123",
-        )
-    assert error.value.code == "reversal_amount_exceeds_original"
+        assert service.enabled is False
+        assert service.operational_status == "NOT_DETECTED"
+        assert service.verification_status == "NOT_DETECTED"
 
 
 def test_malformed_operation_callback_does_not_change_correlation(operation_context):
     factory, operations, captured, _, _ = operation_context
-    _initiate(operation_context)
     malformed = {
         "Result": {
             "OriginatorConversationID": "originator-001",
@@ -364,7 +241,6 @@ def test_malformed_operation_callback_does_not_change_correlation(operation_cont
 
 def test_operation_callback_timeout_is_terminal_and_does_not_ingest(operation_context):
     factory, operations, captured, ingestion_calls, _ = operation_context
-    _initiate(operation_context)
     timeout_payload = {
         "Result": {
             "OriginatorConversationID": "originator-001",
@@ -381,7 +257,9 @@ def test_operation_callback_timeout_is_terminal_and_does_not_ingest(operation_co
         assert session.query(MpesaOperationCorrelation).one().state == "TIMED_OUT"
 
 
-def test_operation_requires_explicit_financial_confirmation(operation_context):
-    with pytest.raises(MpesaConfigurationError) as error:
-        _initiate(operation_context, "B2C", confirmed=False)
-    assert error.value.code == "confirmation_required"
+def test_operation_callback_rejects_execution_service_not_in_legacy_scope(operation_context):
+    _, operations, captured, _, _ = operation_context
+    response, status = operations.ingest_callback(
+        "sandbox", "STK_PUSH", "result", captured["callback_token"], _successful_result()
+    )
+    assert (response["ResultCode"], status) == (1, 400)

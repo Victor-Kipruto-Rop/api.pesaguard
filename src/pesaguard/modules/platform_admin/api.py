@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import re
 import logging
 from collections.abc import Generator
 from datetime import UTC, datetime, time
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Response
 from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 
@@ -30,10 +31,27 @@ from pesaguard_backend_pipeline.models import (
     Organization,
     ReconciliationMatch,
     Transaction,
+    UserIdentity,
+)
+from pesaguard_backend_pipeline.communications.email_catalog import (
+    EMAIL_CATALOG,
+    queue_catalog_email,
+)
+from pesaguard_backend_pipeline.communications.email_studio import (
+    email_studio_catalog,
+    email_studio_recipient_verified,
+    email_studio_sample_content,
+    email_studio_test_event_id,
+    render_email_studio_preview,
+)
+from pesaguard_backend_pipeline.communications.email_preview import (
+    email_template_preview_catalog,
+    render_email_template_preview,
 )
 
 logger = logging.getLogger("pesaguard.admin_api")
 router = APIRouter(prefix="/api/v1/admin", tags=["Platform administration"])
+_EMAIL_STUDIO_IDEMPOTENCY_KEY = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
 
 
 def require_platform_admin(
@@ -90,8 +108,162 @@ def get_admin_session() -> Generator[Session, None, None]:
         session.close()
 
 
+def get_email_studio_write_session() -> Generator[Session, None, None]:
+    """Use the primary database for durable test-send outbox writes."""
+    from pesaguard_backend_pipeline.api.dashboard_app import SessionLocal
+
+    session = SessionLocal(read_only=False)
+    try:
+        yield session
+    finally:
+        session.close()
+
+
 AdminPrincipal = Annotated[User, Depends(require_platform_admin)]
 AdminSession = Annotated[Session, Depends(get_admin_session)]
+EmailStudioWriteSession = Annotated[Session, Depends(get_email_studio_write_session)]
+
+
+@router.get("/email-studio/catalog")
+def admin_email_studio_catalog(
+    principal: AdminPrincipal,
+    session: AdminSession,
+    response: Response,
+) -> dict:
+    response.headers["Cache-Control"] = "no-store"
+    catalog_payload = email_studio_catalog()
+    catalog_payload["recipient_verified"] = email_studio_recipient_verified(
+        session,
+        tenant_id=principal.tenant_id,
+        user_id=principal.user_id,
+    )
+    return catalog_payload
+
+
+@router.post("/email-studio/preview")
+def admin_email_studio_preview(
+    payload: dict,
+    principal: AdminPrincipal,
+    response: Response,
+) -> dict:
+    response.headers["Cache-Control"] = "no-store"
+    if set(payload) != {"key"} or not isinstance(payload.get("key"), str):
+        raise HTTPException(status_code=400, detail={"error": "invalid_email_studio_request"})
+    try:
+        return render_email_studio_preview(
+            payload["key"],
+            recipient_name=principal.username or "Platform administrator",
+        )
+    except ValueError as exc:
+        status_code = 404 if payload["key"] not in EMAIL_CATALOG else 400
+        raise HTTPException(
+            status_code=status_code,
+            detail={"error": "email_preview_unavailable", "message": str(exc)},
+        ) from exc
+
+
+@router.get("/email-templates/catalog")
+def admin_email_template_preview_catalog(
+    principal: AdminPrincipal,
+    response: Response,
+) -> dict:
+    del principal
+    response.headers["Cache-Control"] = "no-store"
+    return email_template_preview_catalog()
+
+
+@router.get("/email-templates/{template_key}/preview")
+def admin_email_template_preview(
+    principal: AdminPrincipal,
+    response: Response,
+    template_key: str = Path(min_length=1, max_length=128),
+) -> dict:
+    del principal
+    response.headers["Cache-Control"] = "no-store"
+    if template_key not in EMAIL_CATALOG:
+        raise HTTPException(
+            status_code=404,
+            detail={"error": "email_template_not_found"},
+        )
+    try:
+        preview = render_email_template_preview(template_key)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "email_preview_render_failed",
+                "message": str(exc),
+            },
+        ) from exc
+    return preview
+
+
+@router.post("/email-studio/test-send")
+def admin_email_studio_test_send(
+    payload: dict,
+    principal: AdminPrincipal,
+    session: EmailStudioWriteSession,
+    response: Response,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> dict:
+    response.headers["Cache-Control"] = "no-store"
+    normalized_key = (idempotency_key or "").strip()
+    if (
+        set(payload) != {"key"}
+        or not isinstance(payload.get("key"), str)
+        or not _EMAIL_STUDIO_IDEMPOTENCY_KEY.fullmatch(normalized_key)
+    ):
+        raise HTTPException(status_code=400, detail={"error": "invalid_email_studio_request"})
+    template = EMAIL_CATALOG.get(payload["key"])
+    if template is None:
+        raise HTTPException(status_code=404, detail={"error": "email_template_not_found"})
+    if template.secure_existing_flow or template.feature_gate is not None:
+        raise HTTPException(status_code=409, detail={"error": "email_template_cannot_be_test_sent"})
+
+    identity = session.query(UserIdentity).filter_by(
+        tenant_id=principal.tenant_id,
+        user_id=principal.user_id,
+    ).one_or_none()
+    if (
+        identity is None
+        or identity.email_verified is not True
+        or not isinstance(identity.email, str)
+        or identity.status in {"DELETED", "DEACTIVATED", "SUSPENDED", "LOCKED"}
+    ):
+        raise HTTPException(status_code=403, detail={"error": "verified_account_email_required"})
+
+    try:
+        details, template_variables = email_studio_sample_content(payload["key"])
+        event_id = email_studio_test_event_id(
+            principal.tenant_id,
+            principal.user_id,
+            normalized_key,
+        )
+        queued = queue_catalog_email(
+            session,
+            key=payload["key"],
+            tenant_id=principal.tenant_id,
+            recipient_user_id=principal.user_id,
+            event_id=event_id,
+            details=details,
+            template_variables=template_variables,
+            event_timestamp=datetime.now(UTC),
+            test_mode=True,
+        )
+    except ValueError as exc:
+        session.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail={"error": "email_test_send_unavailable"},
+        ) from exc
+    if queued is None:
+        session.rollback()
+        raise HTTPException(status_code=409, detail={"error": "email_preference_blocks_test_send"})
+    session.commit()
+    return {
+        "status": "queued",
+        "message": "Test email queued for delivery. Queue acceptance does not confirm delivery.",
+    }
 
 
 def _count(session: Session, model, *filters) -> int:

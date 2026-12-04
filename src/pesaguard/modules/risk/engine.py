@@ -293,7 +293,7 @@ def assess_transaction(
 
 def persist_assessment(session: Any, tenant_id: str, transaction_id: str, decision: RiskDecision) -> Any:
     """Upsert the explainable decision for a tenant-scoped transaction."""
-    from pesaguard_backend_pipeline.models import FraudRiskAssessment
+    from pesaguard.modules.risk.models import FraudRiskAssessment
 
     assessment = session.query(FraudRiskAssessment).filter_by(
         tenant_id=tenant_id,

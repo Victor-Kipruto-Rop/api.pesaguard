@@ -45,6 +45,9 @@ if config.config_file_name is not None:
 project_root = str(Path(__file__).resolve().parents[1])
 if project_root not in sys.path:
     sys.path.insert(0, project_root)
+source_root = str(Path(project_root).parent / "src")
+if source_root not in sys.path:
+    sys.path.insert(0, source_root)
 alembic_dir = str(Path(__file__).resolve().parent)
 if alembic_dir not in sys.path:
     sys.path.insert(0, alembic_dir)

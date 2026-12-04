@@ -14,8 +14,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 from typing import List
 
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
+from pesaguard.infrastructure.database import create_database_engine, create_session_factory
 
 # Resilient import handling across backend package layouts
 try:
@@ -45,7 +44,11 @@ def get_engine():
     db_url = os.getenv("DATABASE_URL")
     if not db_url:
         raise RuntimeError("DATABASE_URL must be explicitly configured for staging seeding")
-    return create_engine(db_url, pool_pre_ping=True)
+    return create_database_engine(
+        db_url,
+        pool_pre_ping=True,
+        sqlite_pool_mode="sqlalchemy_default",
+    )
 
 
 def seed_staging_data() -> None:
@@ -53,14 +56,15 @@ def seed_staging_data() -> None:
     engine = get_engine()
     
     try:
-        Base.metadata.create_all(engine)
-    except Exception as exc:
-        logger.warning("Database schema check notice: %s", exc)
+        try:
+            Base.metadata.create_all(engine)
+        except Exception as exc:
+            logger.warning("Database schema check notice: %s", exc)
 
-    Session = sessionmaker(bind=engine, expire_on_commit=False)
-    now = datetime.now(timezone.utc)
+        Session = create_session_factory(engine, expire_on_commit=False)
+        now = datetime.now(timezone.utc)
 
-    records: List[Discrepancy] = [
+        records: List[Discrepancy] = [
         Discrepancy(
             id="stg-001",
             trans_id="STG-001",
@@ -134,22 +138,24 @@ def seed_staging_data() -> None:
                 "reason": "Callback arrived >60 minutes after transaction timestamp",
             },
         ),
-    ]
+        ]
 
-    with Session() as session:
-        try:
-            logger.info("Purging existing staging discrepancy data...")
-            session.query(Discrepancy).delete()
-            
-            logger.info("Adding %d staging test discrepancies...", len(records))
-            session.add_all(records)
-            
-            session.commit()
-            logger.info("Successfully seeded staging database with dispute test fixtures!")
-        except Exception as exc:
-            session.rollback()
-            logger.exception("Failed to seed staging database: %s", exc)
-            raise
+        with Session() as session:
+            try:
+                logger.info("Purging existing staging discrepancy data...")
+                session.query(Discrepancy).delete()
+
+                logger.info("Adding %d staging test discrepancies...", len(records))
+                session.add_all(records)
+
+                session.commit()
+                logger.info("Successfully seeded staging database with dispute test fixtures!")
+            except Exception as exc:
+                session.rollback()
+                logger.exception("Failed to seed staging database: %s", exc)
+                raise
+    finally:
+        engine.dispose()
 
 
 if __name__ == "__main__":

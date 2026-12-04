@@ -4,7 +4,11 @@ import pytest
 
 import app_4_advanced_features as advanced_features
 from app_4_advanced_features import SessionLocal, app
-from communications.models import CommunicationOtpChallenge
+from communications.models import (
+    CommunicationNotification,
+    CommunicationOtpChallenge,
+    CommunicationOutboxEntry,
+)
 from models import PasswordCredential, PasswordHistory, PasswordResetState, UserAccount, UserIdentity
 
 
@@ -34,6 +38,12 @@ def _clean(email: str, tenant_id: str = "credential-tenant"):
             session.query(PasswordResetState).filter(PasswordResetState.user_id.in_(user_ids)).delete(synchronize_session=False)
             session.query(PasswordHistory).filter(PasswordHistory.user_id.in_(user_ids)).delete(synchronize_session=False)
             session.query(PasswordCredential).filter(PasswordCredential.user_id.in_(user_ids)).delete(synchronize_session=False)
+        session.query(CommunicationOutboxEntry).filter_by(tenant_id=tenant_id).delete(
+            synchronize_session=False,
+        )
+        session.query(CommunicationNotification).filter_by(tenant_id=tenant_id).delete(
+            synchronize_session=False,
+        )
         session.query(CommunicationOtpChallenge).filter_by(
             recipient=email,
             tenant_id=tenant_id,
@@ -43,21 +53,14 @@ def _clean(email: str, tenant_id: str = "credential-tenant"):
         session.commit()
 
 
-def test_argon2id_credential_rotation_history_and_single_use_reset(client, monkeypatch):
+def test_argon2id_credential_rotation_history_and_single_use_reset(client):
     email = "credential-user@example.com"
     tenant_id = "credential-tenant"
     _clean(email, tenant_id)
-    password_change_alerts = []
-    monkeypatch.setattr(
-        advanced_features,
-        "send_password_changed_email",
-        lambda **kwargs: password_change_alerts.append(kwargs)
-        or SimpleNamespace(ok=True, message_id="password-change-message", error_code=None),
-    )
 
     registration = client.post(
         "/auth/register",
-        json={"username": "credential-user", "email": email, "password": "OriginalPass123!", "tenant_id": tenant_id},
+        json={"username": "credential-user", "email": email, "password": "OriginalPass123!", "tenant_id": tenant_id, "terms_accepted": True},
     )
     assert registration.status_code == 201, registration.get_data(as_text=True)
     verification_token = registration.get_json()["verification_token"]
@@ -98,9 +101,6 @@ def test_argon2id_credential_rotation_history_and_single_use_reset(client, monke
         json={"email": email, "token": reset_token, "new_password": "RotatedPass45678!", "tenant_id": tenant_id},
     )
     assert reset_confirm.status_code == 200, reset_confirm.get_data(as_text=True)
-    assert len(password_change_alerts) == 1
-    assert password_change_alerts[0]["to"] == email
-    assert password_change_alerts[0]["event_id"] == reset_challenge.id
 
     reused = client.post(
         "/auth/password-reset/confirm",
@@ -110,6 +110,15 @@ def test_argon2id_credential_rotation_history_and_single_use_reset(client, monke
 
     with SessionLocal() as session:
         account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
+        notification = session.query(CommunicationNotification).filter_by(
+            tenant_id=tenant_id,
+            recipient=email,
+            template_id="email.catalog.password_changed",
+        ).one()
+        outbox = session.query(CommunicationOutboxEntry).filter_by(
+            notification_id=notification.id,
+            tenant_id=tenant_id,
+        ).one()
         active = session.query(PasswordCredential).filter_by(user_id=account.id, status="ACTIVE").one()
         revoked = session.query(PasswordCredential).filter_by(user_id=account.id, status="REVOKED").all()
         history = session.query(PasswordHistory).filter_by(user_id=account.id).all()
@@ -123,6 +132,11 @@ def test_argon2id_credential_rotation_history_and_single_use_reset(client, monke
         assert history
         assert reset_challenge.consumed_at is not None
         assert reset_challenge.attempts == 1
+        assert notification.status == "queued"
+        assert notification.idempotency_key == f"password-changed/{account.id}/{reset_challenge.id}"
+        assert notification.metadata_json["catalog_key"] == "password_changed"
+        assert notification.metadata_json["event_reference"] == reset_challenge.id
+        assert outbox.status == "pending"
 
     assert client.post(
         "/auth/login",

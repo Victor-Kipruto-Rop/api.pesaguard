@@ -123,6 +123,28 @@ def test_gateway_to_notification_trace_survives_every_boundary(monkeypatch, capl
     assert response.status_code == 200, response.get_data(as_text=True)
     assert response.headers.get("X-Trace-ID") == trace_id
 
+    import api_core_jobs
+    import reconciliation_job
+    from pesaguard.modules.transactions.application.mpesa_callback_inbox import (
+        MpesaCallbackInbox,
+    )
+    from pesaguard.workers.transactions import outbox_queue
+
+    monkeypatch.setattr(reconciliation_job, "event_store", gateway.event_store)
+    monkeypatch.setattr(reconciliation_job, "AuditSession", gateway.event_store.Session)
+    monkeypatch.setattr(
+        MpesaCallbackInbox,
+        "_warm_processed_cache",
+        staticmethod(lambda _result: None),
+    )
+    monkeypatch.setattr(
+        outbox_queue,
+        "enqueue_transaction_outbox_drain",
+        lambda: {"status": "queued"},
+    )
+    drain_result = api_core_jobs.drain_mpesa_callback_inbox(limit=10)
+    assert drain_result["processed"] == 1
+
     # 2. PostgreSQL boundary: transaction and audit rows persisted.
     store = gateway.event_store
     session = store.Session()

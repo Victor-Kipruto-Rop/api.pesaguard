@@ -11,3 +11,8 @@ and rejects incomplete configuration.
 
 Google tenant values, issuer/audience validation, state, nonce handling, and safe account linking
 remain subject to final console credential verification against the live provider.
+
+Google sign-in is intentionally rejected for accounts with an enrolled PesaGuard MFA factor or
+mandatory MFA enrollment. Those users must complete the existing password/MFA flow; do not treat
+Google provider MFA as a substitute for the configured PesaGuard factor. Enterprise SSO and
+tenant-managed OIDC provider configuration are not supported; their API routes are unregistered.

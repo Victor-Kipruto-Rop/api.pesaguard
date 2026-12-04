@@ -7,6 +7,7 @@ from pesaguard_backend_pipeline import app as _webhook_gateway
 from pesaguard_backend_pipeline import app_4_advanced_features as _advanced_features
 from pesaguard_backend_pipeline.api.dashboard_app import (
     create_app as create_dashboard_app,
+    _cors_allowed_origins,
 )
 from pesaguard_backend_pipeline.communications.diagnostics import (
     build_mail_config_diagnostics,
@@ -35,6 +36,7 @@ app = create_app(
         build_mail_config_diagnostics=build_mail_config_diagnostics,
         runtime_environment=runtime_environment,
         init_opentelemetry=init_opentelemetry,
+        cors_allowed_origins=tuple(sorted(_cors_allowed_origins())),
     )
 )
 

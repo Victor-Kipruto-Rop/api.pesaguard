@@ -14,6 +14,7 @@ def create_database_engine(
     *,
     pool_size: int | None = None,
     max_overflow: int | None = None,
+    pool_pre_ping: bool | None = None,
     connect_timeout: int | None = 5,
     isolation_level: str | None = None,
     sqlite_pool_mode: Literal[
@@ -26,6 +27,8 @@ def create_database_engine(
     """Create a process-owned engine with explicit SQLite pooling semantics."""
     if database_url.startswith("sqlite"):
         kwargs = {"connect_args": {"check_same_thread": False}}
+        if pool_pre_ping is not None:
+            kwargs["pool_pre_ping"] = pool_pre_ping
         if sqlite_pool_mode == "isolated":
             if database_url in {"sqlite://", "sqlite:///:memory:"}:
                 kwargs["poolclass"] = StaticPool
@@ -48,7 +51,7 @@ def create_database_engine(
             kwargs["isolation_level"] = isolation_level
         return create_engine(database_url, **kwargs)
     kwargs = {
-        "pool_pre_ping": True,
+        "pool_pre_ping": True if pool_pre_ping is None else pool_pre_ping,
         "pool_size": int(
             os.getenv("DB_POOL_SIZE", "10") if pool_size is None else pool_size
         ),

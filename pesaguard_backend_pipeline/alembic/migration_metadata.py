@@ -2,28 +2,6 @@
 
 from __future__ import annotations
 
-from sqlalchemy import MetaData
+from pesaguard.infrastructure.database.metadata import build_migration_metadata
 
-
-def build_migration_metadata() -> MetaData:
-    combined = MetaData()
-
-    from pesaguard_backend_pipeline import action_audit
-    from pesaguard_backend_pipeline import auth_rbac
-    from pesaguard_backend_pipeline import models
-    from pesaguard_backend_pipeline import workflow_models
-    from pesaguard_backend_pipeline.communications import fcm_outbox  # noqa: F401
-    from pesaguard_backend_pipeline.communications import models as communications_models
-
-    sources = (
-        models.Base.metadata,
-        action_audit.Base.metadata,
-        auth_rbac._RevocationBase.metadata,
-        workflow_models.Base.metadata,
-        communications_models.Base.metadata,
-    )
-    for source in sources:
-        for table in source.tables.values():
-            if table.name not in combined.tables:
-                table.to_metadata(combined)
-    return combined
+__all__ = ["build_migration_metadata"]

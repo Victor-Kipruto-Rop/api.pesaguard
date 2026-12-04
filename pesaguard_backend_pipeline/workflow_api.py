@@ -35,7 +35,9 @@ from models import (
     ExpectedLedgerEntry,
     IdempotencyRecord,
     ImportJob,
+    Organization,
     Transaction,
+    UserAccount,
 )
 from deletion_workflow import DeletionWorkflow, DeletionWorkflowError
 from pesaguard.modules.transactions.application.validation_rules import (
@@ -44,6 +46,7 @@ from pesaguard.modules.transactions.application.validation_rules import (
     validation_rule_matches,
 )
 from r2_storage import R2ConfigurationError, R2ObjectStore, R2StorageError
+from reconciliation_sources import validate_reconciliation_selection
 from workflow_models import ManualMatchAssociation, TenantWorkflowRecord
 
 DOMAIN_PATHS = {
@@ -119,6 +122,147 @@ def _normalize_utc(value: datetime) -> datetime:
     if value.tzinfo is None or value.utcoffset() is None:
         return value.replace(tzinfo=timezone.utc)
     return value.astimezone(timezone.utc)
+
+
+def _verified_support_requester(session, record):
+    requester = session.query(UserAccount).filter_by(
+        id=record.created_by,
+        tenant_id=record.tenant_id,
+    ).one_or_none()
+    attributes = (
+        requester.attributes
+        if requester is not None and isinstance(requester.attributes, dict)
+        else {}
+    )
+    organization_id = attributes.get("organization_id")
+    organization = (
+        session.query(Organization).filter_by(
+            id=organization_id,
+            tenant_id=record.tenant_id,
+        ).one_or_none()
+        if isinstance(organization_id, str) and organization_id.strip()
+        else None
+    )
+    if (
+        requester is None
+        or attributes.get("email_verified") is not True
+        or not isinstance(requester.email, str)
+        or requester.status in {"suspended", "deactivated", "deleted"}
+        or organization is None
+    ):
+        return None
+    return requester, organization
+
+
+INVESTIGATION_EMAIL_ROLES = {
+    "risk-investigator",
+    "compliance-officer",
+    "security-admin",
+}
+INVESTIGATION_EMAIL_PERMISSIONS = {
+    "manage:risk_investigations",
+    "write:discrepancies",
+}
+
+
+def _is_verified_investigation_account(account, tenant_id):
+    attributes = account.attributes if isinstance(account.attributes, dict) else {}
+    roles = {
+        role.strip().lower().replace("_", "-")
+        for role in account.roles
+        if isinstance(role, str) and role.strip()
+    } if isinstance(account.roles, list) else set()
+    permissions = (
+        {permission.strip().lower() for permission in account.permissions if isinstance(permission, str)}
+        if isinstance(account.permissions, list)
+        else set()
+    )
+    return (
+        account.tenant_id == tenant_id
+        and account.status == "active"
+        and attributes.get("email_verified") is True
+        and isinstance(account.email, str)
+        and bool(account.email.strip())
+        and isinstance(account.username, str)
+        and bool(account.username.strip())
+        and (
+            roles.intersection(INVESTIGATION_EMAIL_ROLES)
+            or permissions.intersection(INVESTIGATION_EMAIL_PERMISSIONS)
+        )
+    )
+
+
+def _queue_investigation_catalog_email(
+    session,
+    record,
+    *,
+    key,
+    event_id,
+    event_timestamp,
+    details,
+    recipient_accounts=None,
+):
+    from communications.email_catalog import queue_catalog_email_for_account
+
+    accounts = (
+        recipient_accounts
+        if recipient_accounts is not None
+        else session.query(UserAccount)
+        .filter_by(tenant_id=record.tenant_id, status="active")
+        .order_by(UserAccount.id.asc())
+        .all()
+    )
+    organization = session.query(Organization).filter_by(
+        tenant_id=record.tenant_id,
+    ).first()
+    organization_name = (
+        organization.name.strip()
+        if organization is not None and isinstance(organization.name, str) and organization.name.strip()
+        else "Your organization"
+    )
+    queued = 0
+    for account in accounts:
+        if not _is_verified_investigation_account(account, record.tenant_id):
+            continue
+        recipient_digest = hashlib.sha256(
+            f"{record.tenant_id}:{account.id}".encode("utf-8")
+        ).hexdigest()[:32]
+        notification = queue_catalog_email_for_account(
+            session,
+            key=key,
+            tenant_id=record.tenant_id,
+            account=account,
+            event_id=event_id,
+            action_url="https://app.pesaguard.co.ke/dashboard",
+            event_timestamp=event_timestamp,
+            idempotency_key=f"email-catalog:{key}:{event_id}:{recipient_digest}",
+            template_variables={"case_id": record.id},
+            details={"organization_name": organization_name, **details},
+        )
+        if notification is not None:
+            queued += 1
+    return queued
+
+
+def _queue_investigation_created_emails(session, record, *, event_timestamp):
+    return _queue_investigation_catalog_email(
+        session,
+        record,
+        key="investigation_case_created",
+        event_id=record.id,
+        event_timestamp=event_timestamp,
+        details={
+            "case_id": record.id,
+            "case_creation_timestamp": event_timestamp,
+            "risk_category": "Unspecified",
+            "priority": "Unspecified",
+            "related_alert_reference": "Not linked",
+            "masked_transaction_references": "None attached",
+            "initial_case_status": record.status,
+            "assignment_status": "Unassigned",
+            "investigation_dashboard_link": "https://app.pesaguard.co.ke/dashboard",
+        },
+    )
 
 
 ALLOWED_TRANSITIONS = {
@@ -385,6 +529,13 @@ def create_workflow_blueprint(session_factory):
                 return None, "evidence must be a list with at most 100 items"
             if any(not isinstance(item, dict) for item in evidence):
                 return None, "each evidence item must be an object"
+            assignment_fields = {
+                "assigned_investigator_user_id",
+                "assigned_at",
+                "assigned_by",
+            }
+            if (creating or "payload" in body) and assignment_fields.intersection(payload):
+                return None, "investigator assignment fields must use the assignment workflow"
         elif domain == "support_case":
             if not isinstance(description, str) or len(description.strip()) < 10:
                 return None, "description must be at least 10 characters"
@@ -484,16 +635,15 @@ def create_workflow_blueprint(session_factory):
                 "status": status}, None
 
     def _list_domain(domain):
-        tenant_id, _ = _tenant_user()
+        tenant_id, user_id = _tenant_user()
         if not tenant_id:
             return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
-        if domain in {"manual_match_proposal", "column_mapping", "validation_rule"}:
-            principal = get_current_user()
-            if str(getattr(principal, "organization_id", "") or "").strip():
-                return jsonify({
-                    "error": "organization_scope_unsupported",
-                    "message": "This workflow is tenant-scoped and cannot be safely narrowed to this organization.",
-                }), 409
+        principal = get_current_user()
+        if domain in {"manual_match_proposal", "column_mapping", "validation_rule"} and getattr(principal, "organization_id_explicit", False):
+            return jsonify({
+                "error": "organization_scope_unsupported",
+                "message": "This workflow is tenant-scoped and cannot be safely narrowed to this organization.",
+            }), 409
         try:
             page = max(1, min(1000000, int(request.args.get("page", "1"))))
             per_page = max(1, min(100, int(request.args.get("per_page", "25"))))
@@ -510,6 +660,8 @@ def create_workflow_blueprint(session_factory):
                 TenantWorkflowRecord.tenant_id == tenant_id,
                 TenantWorkflowRecord.domain == domain,
             )
+            if domain == "support_case":
+                query = query.filter(TenantWorkflowRecord.created_by == user_id)
             if statuses:
                 query = query.filter(TenantWorkflowRecord.status.in_(statuses))
             if search:
@@ -524,7 +676,8 @@ def create_workflow_blueprint(session_factory):
         tenant_id, user_id = _tenant_user()
         if not tenant_id:
             return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
-        if domain in {"column_mapping", "validation_rule"} and str(getattr(get_current_user(), "organization_id", "") or "").strip():
+        principal = get_current_user()
+        if domain in {"reconciliation_run", "column_mapping", "validation_rule"} and getattr(principal, "organization_id_explicit", False):
             return jsonify({
                 "error": "organization_scope_unsupported",
                 "message": "This workflow is tenant-scoped and cannot be safely narrowed to this organization.",
@@ -555,9 +708,20 @@ def create_workflow_blueprint(session_factory):
             if not isinstance(schedule, dict) or schedule.get("enabled", True) is not True:
                 return jsonify({"error": "schedule_required", "message": "An enabled, valid schedule is required before a report definition can be scheduled."}), 400
         if domain == "reconciliation_run":
-            # This field is worker-owned; never trust a client-supplied execution state.
+            worker_fields = {
+                "execution_status",
+                "progress",
+                "started_at",
+                "completed_at",
+                "lease_expires_at",
+                "failure_reason",
+            }
             valid["payload"] = {
-                **valid["payload"],
+                **{
+                    key: value
+                    for key, value in valid["payload"].items()
+                    if key not in worker_fields
+                },
                 "execution_status": "queued_for_reconciliation_worker",
             }
         status = requested_status or {
@@ -611,16 +775,100 @@ def create_workflow_blueprint(session_factory):
         session = session_factory()
         manual_idempotency_key = None
         manual_request_hash = None
-        try:
+        reconciliation_idempotency_key = None
+        reconciliation_request_hash = None
+        if domain in {"manual_match_proposal", "reconciliation_run"}:
+            idempotency_key = request.headers.get("Idempotency-Key", "").strip()
+            if not idempotency_key or len(idempotency_key) > 200:
+                session.close()
+                return jsonify({
+                    "error": "invalid_idempotency_key",
+                    "message": "A valid Idempotency-Key header of at most 200 characters is required.",
+                }), 400
             if domain == "manual_match_proposal":
-                manual_idempotency_key = request.headers.get("Idempotency-Key", "").strip()
-                if not manual_idempotency_key or len(manual_idempotency_key) > 200:
+                manual_idempotency_key = idempotency_key
+            else:
+                reconciliation_idempotency_key = idempotency_key
+                reconciliation_request_hash = hashlib.sha256(
+                    json.dumps(
+                        {
+                            "tenant_id": tenant_id,
+                            "title": valid["title"],
+                            "description": valid["description"],
+                            "payload": valid["payload"],
+                            "status": status,
+                        },
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+                ).hexdigest()
+        try:
+            if domain == "reconciliation_run":
+                existing_idempotency = session.query(IdempotencyRecord).filter(
+                    IdempotencyRecord.tenant_id == tenant_id,
+                    IdempotencyRecord.provider == "reconciliation-run-api",
+                    IdempotencyRecord.idempotency_key == reconciliation_idempotency_key,
+                ).one_or_none()
+                if existing_idempotency is not None:
+                    if existing_idempotency.request_hash != reconciliation_request_hash:
+                        return jsonify({
+                            "error": "idempotency_conflict",
+                            "message": "This Idempotency-Key was already used for a different reconciliation run.",
+                        }), 409
+                    if isinstance(existing_idempotency.response, dict):
+                        return jsonify({
+                            **existing_idempotency.response,
+                            "idempotent_replay": True,
+                        }), 200
                     return jsonify({
-                        "error": "invalid_idempotency_key",
-                        "message": "A valid Idempotency-Key header of at most 200 characters is required.",
-                    }), 400
-                principal = get_current_user()
-                if str(getattr(principal, "organization_id", "") or "").strip():
+                        "error": "idempotency_conflict",
+                        "message": "The original reconciliation response is unavailable; use a new Idempotency-Key.",
+                    }), 409
+                validation = validate_reconciliation_selection(
+                    session,
+                    tenant_id,
+                    valid["payload"],
+                )
+                if not validation["ready"]:
+                    return jsonify({
+                        "error": "reconciliation_selection_invalid",
+                        "message": "The selected reconciliation sources or configuration are not ready.",
+                        "validation": validation,
+                    }), 422
+                active_runs = session.query(TenantWorkflowRecord).filter(
+                    TenantWorkflowRecord.tenant_id == tenant_id,
+                    TenantWorkflowRecord.domain == "reconciliation_run",
+                    TenantWorkflowRecord.status.in_(("requested", "queued", "running")),
+                ).with_for_update().limit(100).all()
+                selected = validation["selection"]
+                for active_run in active_runs:
+                    active_payload = active_run.payload if isinstance(active_run.payload, dict) else {}
+                    try:
+                        active_start = datetime.fromisoformat(
+                            str(active_payload.get("start_at") or "").replace("Z", "+00:00")
+                        ).astimezone(timezone.utc)
+                        active_end = datetime.fromisoformat(
+                            str(active_payload.get("end_at") or "").replace("Z", "+00:00")
+                        ).astimezone(timezone.utc)
+                        selected_start = datetime.fromisoformat(selected["start_at"])
+                        selected_end = datetime.fromisoformat(selected["end_at"])
+                    except (TypeError, ValueError):
+                        continue
+                    if (
+                        active_start == selected_start
+                        and active_end == selected_end
+                        and active_payload.get("provider_account_id") == selected.get("provider_account_id")
+                        and active_payload.get("expected_ledger_import_id") == selected.get("expected_ledger_import_id")
+                    ):
+                        return jsonify({
+                            "error": "reconciliation_already_running",
+                            "message": "A reconciliation for this period and selected sources is already active.",
+                            "run_id": active_run.id,
+                            "status": active_run.status,
+                        }), 409
+            if domain == "manual_match_proposal":
+                if getattr(get_current_user(), "organization_id_explicit", False):
                     return jsonify({
                         "error": "organization_scope_unsupported",
                         "message": "Expected-ledger imports are tenant-scoped and cannot be safely narrowed to this organization.",
@@ -723,6 +971,21 @@ def create_workflow_blueprint(session_factory):
             session.add(record)
             session.flush()
             response_body = {"item": _serialize(record)}
+            if domain == "reconciliation_run":
+                response_body["validation"] = {
+                    "summary": validation["summary"],
+                    "warnings": validation["warnings"],
+                }
+            if domain == "fraud_investigation":
+                _queue_investigation_created_emails(
+                    session,
+                    record,
+                    event_timestamp=(
+                        _normalize_utc(record.created_at)
+                        if record.created_at is not None
+                        else datetime.now(timezone.utc)
+                    ),
+                )
             _record_workflow_audit(
                 session, tenant_id=tenant_id, user_id=user_id,
                 action="configuration.created", domain=domain, record_id=record.id,
@@ -738,21 +1001,46 @@ def create_workflow_blueprint(session_factory):
                     request_hash=manual_request_hash,
                     response=response_body,
                 ))
+            elif domain == "reconciliation_run":
+                session.add(IdempotencyRecord(
+                    id="idem_" + uuid.uuid4().hex,
+                    tenant_id=tenant_id,
+                    provider="reconciliation-run-api",
+                    idempotency_key=reconciliation_idempotency_key,
+                    provider_transaction_id=f"reconciliation-run:{record.id}",
+                    request_hash=reconciliation_request_hash,
+                    response=response_body,
+                ))
             session.commit()
             return jsonify(response_body), 201
         except IntegrityError:
             session.rollback()
-            if domain == "manual_match_proposal":
+            if domain in {"manual_match_proposal", "reconciliation_run"}:
+                idempotency_provider = (
+                    "manual-match-review"
+                    if domain == "manual_match_proposal"
+                    else "reconciliation-run-api"
+                )
+                idempotency_key = (
+                    manual_idempotency_key
+                    if domain == "manual_match_proposal"
+                    else reconciliation_idempotency_key
+                )
+                request_hash = (
+                    manual_request_hash
+                    if domain == "manual_match_proposal"
+                    else reconciliation_request_hash
+                )
                 replay_session = session_factory()
                 try:
                     existing = replay_session.query(IdempotencyRecord).filter(
                         IdempotencyRecord.tenant_id == tenant_id,
-                        IdempotencyRecord.provider == "manual-match-review",
-                        IdempotencyRecord.idempotency_key == manual_idempotency_key,
+                        IdempotencyRecord.provider == idempotency_provider,
+                        IdempotencyRecord.idempotency_key == idempotency_key,
                     ).one_or_none()
                     if (
                         existing is not None
-                        and existing.request_hash == manual_request_hash
+                        and existing.request_hash == request_hash
                         and isinstance(existing.response, dict)
                     ):
                         return jsonify({
@@ -762,38 +1050,44 @@ def create_workflow_blueprint(session_factory):
                     if existing is not None:
                         return jsonify({
                             "error": "idempotency_conflict",
-                            "message": "This Idempotency-Key was already used for a different proposal.",
+                            "message": "This Idempotency-Key was already used for a different request.",
                         }), 409
                 finally:
                     replay_session.close()
                 return jsonify({
                     "error": "workflow_persistence_failed",
-                    "message": "The proposal could not be saved.",
+                    "message": "The workflow record could not be saved.",
                 }), 500
             return jsonify({"error": "workflow_persistence_failed", "message": "Workflow record could not be saved."}), 500
-        except Exception:
+        except Exception as error:
             session.rollback()
+            if domain == "fraud_investigation":
+                current_app.logger.error(
+                    "Fraud investigation creation failed (error_type=%s).",
+                    type(error).__name__,
+                )
             return jsonify({"error": "workflow_persistence_failed", "message": "Workflow record could not be saved."}), 500
         finally:
             session.close()
 
     def _get_domain_record(domain, record_id, *, for_update=False):
-        tenant_id, _ = _tenant_user()
+        tenant_id, user_id = _tenant_user()
         if not tenant_id:
             return None, (jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403)
-        if domain in {"manual_match_proposal", "column_mapping", "validation_rule"}:
-            principal = get_current_user()
-            if str(getattr(principal, "organization_id", "") or "").strip():
-                return None, (jsonify({
-                    "error": "organization_scope_unsupported",
-                    "message": "This workflow is tenant-scoped and cannot be safely narrowed to this organization.",
-                }), 409)
+        principal = get_current_user()
+        if domain in {"manual_match_proposal", "column_mapping", "validation_rule"} and getattr(principal, "organization_id_explicit", False):
+            return None, (jsonify({
+                "error": "organization_scope_unsupported",
+                "message": "This workflow is tenant-scoped and cannot be safely narrowed to this organization.",
+            }), 409)
         session = session_factory()
         query = session.query(TenantWorkflowRecord).filter_by(
             id=record_id,
             tenant_id=tenant_id,
             domain=domain,
         )
+        if domain == "support_case":
+            query = query.filter(TenantWorkflowRecord.created_by == user_id)
         if for_update:
             query = query.with_for_update()
         record = query.first()
@@ -838,11 +1132,20 @@ def create_workflow_blueprint(session_factory):
                 return jsonify({"error": "version_conflict", "message": "The record changed; reload it before retrying.", "current_version": record.version}), 409
             validation_body = body
             if "payload" not in body:
-                validation_body = {**body, "payload": record.payload or {}}
+                existing_payload = dict(record.payload or {})
+                if domain == "fraud_investigation":
+                    for field_name in {
+                        "assigned_investigator_user_id",
+                        "assigned_at",
+                        "assigned_by",
+                    }:
+                        existing_payload.pop(field_name, None)
+                validation_body = {**body, "payload": existing_payload}
             valid, message = _validate(domain, validation_body, creating=False)
             if message:
                 return jsonify({"error": "validation_error", "message": message}), 400
             target_payload = valid["payload"] if "payload" in body else dict(record.payload or {})
+            previous_status = record.status
             target_status = valid["status"] or record.status
             if domain == "scheduled_reconciliation" and target_status == "scheduled":
                 cadence = target_payload.get("cadence")
@@ -872,6 +1175,15 @@ def create_workflow_blueprint(session_factory):
                     previous_payload = dict(record.payload or {})
                     for field_name in worker_fields:
                         next_payload.pop(field_name, None)
+                        if field_name in previous_payload:
+                            next_payload[field_name] = previous_payload[field_name]
+                if domain == "fraud_investigation":
+                    previous_payload = dict(record.payload or {})
+                    for field_name in {
+                        "assigned_investigator_user_id",
+                        "assigned_at",
+                        "assigned_by",
+                    }:
                         if field_name in previous_payload:
                             next_payload[field_name] = previous_payload[field_name]
                 record.payload = next_payload
@@ -1003,6 +1315,56 @@ def create_workflow_blueprint(session_factory):
             record.updated_by = user_id
             record.version += 1
             record.updated_at = datetime.now(timezone.utc)
+            if (
+                domain == "fraud_investigation"
+                and valid["status"] is not None
+                and valid["status"] != previous_status
+            ):
+                event_timestamp = _normalize_utc(record.updated_at)
+                event_id = f"{record.id}:{record.version}"
+                if record.status == "resolved":
+                    _queue_investigation_catalog_email(
+                        session,
+                        record,
+                        key="investigation_case_resolved",
+                        event_id=event_id,
+                        event_timestamp=event_timestamp,
+                        details={
+                            "case_id": record.id,
+                            "resolution_timestamp": event_timestamp,
+                            "resolution_category": "Not specified",
+                            "final_case_status": record.status,
+                            "authorized_resolution_summary": (
+                                "The investigation was marked resolved. Sign in to review "
+                                "the case record and any documented follow-up."
+                            ),
+                            "investigator": "Not assigned",
+                            "follow_up_action_if_required": "No additional follow-up is recorded.",
+                            "case_reference": record.id,
+                        },
+                    )
+                else:
+                    _queue_investigation_catalog_email(
+                        session,
+                        record,
+                        key="investigation_case_updated",
+                        event_id=event_id,
+                        event_timestamp=event_timestamp,
+                        details={
+                            "case_id": record.id,
+                            "previous_status": previous_status,
+                            "new_status": record.status,
+                            "update_timestamp": event_timestamp,
+                            "update_category": "Status transition",
+                            "public_authorized_summary": (
+                                "The investigation status changed. Sign in to review "
+                                "the latest case record."
+                            ),
+                            "assigned_investigator": "Not assigned",
+                            "next_action": "Review the case in the PesaGuard dashboard.",
+                            "secure_case_link": "https://app.pesaguard.co.ke/dashboard",
+                        },
+                    )
             _record_workflow_audit(
                 session, tenant_id=tenant_id, user_id=user_id,
                 action="configuration.updated", domain=domain, record_id=record.id,
@@ -1187,6 +1549,7 @@ def create_workflow_blueprint(session_factory):
         endpoint = slug.replace("-", "_")
         read_permission = (
             "read:discrepancies" if domain == "manual_match_proposal"
+            else "read:transactions" if domain == "reconciliation_run"
             else "read:settings" if domain in {"column_mapping", "validation_rule"}
             else "read:analytics" if domain in {"report_definition", "report_run"}
             else "read:settings" if domain in {"privacy_request", "support_case"}
@@ -1207,7 +1570,7 @@ def create_workflow_blueprint(session_factory):
         tenant_id, _ = _tenant_user()
         if not tenant_id:
             return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
-        if str(getattr(get_current_user(), "organization_id", "") or "").strip():
+        if getattr(get_current_user(), "organization_id_explicit", False):
             return jsonify({
                 "error": "organization_scope_unsupported",
                 "message": "Column mapping previews are tenant-scoped and cannot be safely narrowed to this organization.",
@@ -1360,7 +1723,7 @@ def create_workflow_blueprint(session_factory):
         tenant_id, _ = _tenant_user()
         if not tenant_id:
             return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
-        if str(getattr(get_current_user(), "organization_id", "") or "").strip():
+        if getattr(get_current_user(), "organization_id_explicit", False):
             return jsonify({
                 "error": "organization_scope_unsupported",
                 "message": "Validation rule previews are tenant-scoped and cannot be safely narrowed to this organization.",
@@ -1627,6 +1990,161 @@ def create_workflow_blueprint(session_factory):
         finally:
             session.close()
 
+    @bp.post("/api/v1/fraud-investigations/<record_id>/assignment")
+    @require_auth("write:discrepancies")
+    def assign_investigation(record_id):
+        tenant_id, user_id = _tenant_user()
+        if not tenant_id:
+            return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+        body, error = _json_object()
+        if error:
+            return error
+        investigator_user_id = body.get("investigator_user_id")
+        version = body.get("version")
+        if (
+            set(body) != {"investigator_user_id", "version"}
+            or not isinstance(investigator_user_id, str)
+            or not investigator_user_id.strip()
+            or len(investigator_user_id.strip()) > 128
+            or not isinstance(version, int)
+            or isinstance(version, bool)
+        ):
+            return jsonify({
+                "error": "invalid_assignment",
+                "message": "A verified investigator_user_id and current integer version are required.",
+            }), 400
+        investigator_user_id = investigator_user_id.strip()
+        result, error = _get_domain_record("fraud_investigation", record_id, for_update=True)
+        if error:
+            return error
+        session, record = result
+        try:
+            if version != record.version:
+                return jsonify({
+                    "error": "version_conflict",
+                    "message": "The investigation changed; reload it before retrying.",
+                    "current_version": record.version,
+                }), 409
+            investigator = session.query(UserAccount).filter_by(
+                id=investigator_user_id,
+                tenant_id=tenant_id,
+                status="active",
+            ).one_or_none()
+            if investigator is None or not _is_verified_investigation_account(investigator, tenant_id):
+                return jsonify({
+                    "error": "investigator_not_found",
+                    "message": "An active, verified investigator in this tenant was not found.",
+                }), 404
+
+            payload = dict(record.payload or {})
+            previous_user_id = payload.get("assigned_investigator_user_id")
+            if previous_user_id == investigator.id:
+                return jsonify({"item": _serialize(record), "already_assigned": True}), 200
+            previous_assignee = None
+            if isinstance(previous_user_id, str) and previous_user_id:
+                previous_assignee = session.query(UserAccount).filter_by(
+                    id=previous_user_id,
+                    tenant_id=tenant_id,
+                    status="active",
+                ).one_or_none()
+                if (
+                    previous_assignee is None
+                    or not _is_verified_investigation_account(previous_assignee, tenant_id)
+                ):
+                    previous_assignee = None
+
+            actor = session.query(UserAccount).filter_by(
+                id=user_id,
+                tenant_id=tenant_id,
+            ).one_or_none()
+            assigned_by = (
+                actor.username.strip()
+                if actor is not None and isinstance(actor.username, str) and actor.username.strip()
+                else "Authorized PesaGuard user"
+            )
+            now = datetime.now(timezone.utc)
+            payload.update({
+                "assigned_investigator_user_id": investigator.id,
+                "assigned_at": now.isoformat(),
+                "assigned_by": user_id,
+            })
+            record.payload = payload
+            record.updated_by = user_id
+            record.updated_at = now
+            record.version += 1
+            is_reassignment = isinstance(previous_user_id, str) and bool(previous_user_id)
+            _record_workflow_audit(
+                session,
+                tenant_id=tenant_id,
+                user_id=user_id,
+                action="configuration.updated",
+                domain="fraud_investigation",
+                record_id=record.id,
+                operation="investigator_reassigned" if is_reassignment else "investigator_assigned",
+                version=record.version,
+                details={
+                    "assigned_investigator_user_id": investigator.id,
+                    **({"previous_investigator_user_id": previous_user_id} if is_reassignment else {}),
+                },
+            )
+            event_timestamp = _normalize_utc(now)
+            event_id = f"{record.id}:{record.version}"
+            if is_reassignment:
+                recipients = [investigator]
+                if previous_assignee is not None:
+                    recipients.append(previous_assignee)
+                _queue_investigation_catalog_email(
+                    session,
+                    record,
+                    key="investigation_case_reassigned",
+                    event_id=event_id,
+                    event_timestamp=event_timestamp,
+                    recipient_accounts=recipients,
+                    details={
+                        "case_id": record.id,
+                        "previous_assignee": previous_assignee.username if previous_assignee else "Former assignee",
+                        "new_assignee": investigator.username,
+                        "reassignment_timestamp": event_timestamp,
+                        "current_case_status": record.status,
+                        "next_action": "Review the case in the PesaGuard dashboard.",
+                        "investigation_link": "https://app.pesaguard.co.ke/dashboard",
+                    },
+                )
+            else:
+                _queue_investigation_catalog_email(
+                    session,
+                    record,
+                    key="investigation_case_assigned",
+                    event_id=event_id,
+                    event_timestamp=event_timestamp,
+                    recipient_accounts=[investigator],
+                    details={
+                        "case_id": record.id,
+                        "investigator_name": investigator.username,
+                        "risk_category": "Unspecified",
+                        "priority": "Unspecified",
+                        "assignment_timestamp": event_timestamp,
+                        "assigned_by": assigned_by,
+                        "required_next_action": "Review the case in the PesaGuard dashboard.",
+                        "investigation_link": "https://app.pesaguard.co.ke/dashboard",
+                    },
+                )
+            session.commit()
+            return jsonify({"item": _serialize(record)}), 200
+        except Exception as error:
+            session.rollback()
+            current_app.logger.error(
+                "Investigation assignment failed (record_id=%s error_type=%s).",
+                record_id,
+                type(error).__name__,
+            )
+            return jsonify({
+                "error": "investigation_assignment_failed",
+                "message": "The investigation assignment could not be saved.",
+            }), 500
+        finally:
+            session.close()
+
     def support_attachment_key(tenant_id: str, record_id: str, attachment_id: str) -> str:
         safe_tenant = re.sub(r"[^A-Za-z0-9._-]", "_", tenant_id)
         return f"support-case-attachments/{safe_tenant}/{record_id}/{attachment_id}"
@@ -1657,6 +2175,7 @@ def create_workflow_blueprint(session_factory):
         with session_factory() as session:
             record = session.query(TenantWorkflowRecord).filter_by(
                 id=record_id, tenant_id=tenant_id, domain="support_case",
+                created_by=user_id,
             ).with_for_update().one_or_none()
             if record is None:
                 return jsonify({"error": "not_found", "message": "Support request was not found."}), 404
@@ -1773,6 +2292,7 @@ def create_workflow_blueprint(session_factory):
         with session_factory() as session:
             record = session.query(TenantWorkflowRecord).filter_by(
                 id=record_id, tenant_id=tenant_id, domain="support_case",
+                created_by=user_id,
             ).one_or_none()
             if record is None:
                 return jsonify({"error": "not_found", "message": "Support request was not found."}), 404
@@ -1802,6 +2322,7 @@ def create_workflow_blueprint(session_factory):
         with session_factory() as session:
             record = session.query(TenantWorkflowRecord).filter_by(
                 id=record_id, tenant_id=tenant_id, domain="support_case",
+                created_by=user_id,
             ).with_for_update().one_or_none()
             if record is None or record.status != "draft":
                 try:
@@ -1867,12 +2388,13 @@ def create_workflow_blueprint(session_factory):
     @bp.get("/api/v1/support-cases/<record_id>/attachments/<attachment_id>")
     @require_auth("read:settings")
     def download_support_case_attachment(record_id: str, attachment_id: str):
-        tenant_id, _ = _tenant_user()
+        tenant_id, user_id = _tenant_user()
         if not tenant_id:
             return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
         with session_factory() as session:
             record = session.query(TenantWorkflowRecord).filter_by(
                 id=record_id, tenant_id=tenant_id, domain="support_case",
+                created_by=user_id,
             ).one_or_none()
             if record is None:
                 return jsonify({"error": "not_found", "message": "Support request was not found."}), 404
@@ -1910,11 +2432,12 @@ def create_workflow_blueprint(session_factory):
         tenant_id, user_id = _tenant_user()
         if not tenant_id:
             return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
-        from public_contact import configured_contact_recipient
+        from pesaguard.modules.support.public_contact import configured_contact_recipient
 
         with session_factory() as session:
             record = session.query(TenantWorkflowRecord).filter_by(
                 id=record_id, tenant_id=tenant_id, domain="support_case",
+                created_by=user_id,
             ).with_for_update().one_or_none()
             if record is None:
                 return jsonify({"error": "not_found", "message": "Support request was not found."}), 404
@@ -1945,6 +2468,35 @@ def create_workflow_blueprint(session_factory):
                 "<p>Open the authenticated PesaGuard support request queue to review the request.</p>"
             )
             try:
+                support_context = _verified_support_requester(session, record)
+                if support_context is not None:
+                    requester, organization = support_context
+                    from communications.email_catalog import (
+                        queue_catalog_email_for_account,
+                    )
+
+                    queue_catalog_email_for_account(
+                        session,
+                        key="support_request_received",
+                        tenant_id=tenant_id,
+                        account=requester,
+                        event_id=record.id,
+                        event_timestamp=now,
+                        idempotency_key=(
+                            f"email-catalog:support-request-received:{record.id}"
+                        ),
+                        details={
+                            "organization_name": organization.name,
+                            "ticket_id": reference,
+                            "support_category": payload["category"],
+                            "subject": record.title,
+                            "submitted_description_summary": (
+                                "Your request was recorded. Sign in to view the details "
+                                "in your support request."
+                            ),
+                            "current_ticket_status": "Open",
+                        },
+                    )
                 provider = build_default_provider_for_channel(CommunicationChannel.EMAIL)
                 EmailService(session, provider=provider).enqueue(NotificationRequest(
                     tenant_id="pesaguard-platform-support",
@@ -1965,7 +2517,8 @@ def create_workflow_blueprint(session_factory):
             except Exception as error:
                 session.rollback()
                 current_app.logger.error(
-                    "Support request notification could not be queued (record_id=%s error_type=%s).",
+                    "Support request notification could not be queued "
+                    "(record_id=%s error_type=%s).",
                     record.id,
                     type(error).__name__,
                 )
@@ -2076,6 +2629,72 @@ def create_workflow_blueprint(session_factory):
                     action="configuration.updated", domain="support_case", record_id=record.id,
                     operation="admin_status_updated", version=record.version,
                 )
+                if status == "needs_information":
+                    support_context = _verified_support_requester(session, record)
+                    payload = record.payload if isinstance(record.payload, dict) else {}
+                    ticket_id = payload.get("request_reference")
+                    if support_context is not None and isinstance(ticket_id, str) and ticket_id:
+                        requester, _organization = support_context
+                        from communications.email_catalog import (
+                            queue_catalog_email_for_account,
+                        )
+
+                        queue_catalog_email_for_account(
+                            session,
+                            key="support_request_updated",
+                            tenant_id=record.tenant_id,
+                            account=requester,
+                            event_id=f"{record.id}:{record.version}",
+                            event_timestamp=record.updated_at,
+                            idempotency_key=(
+                                "email-catalog:support-request-needs-information:"
+                                f"{record.id}:{record.version}"
+                            ),
+                            details={
+                                "ticket_id": ticket_id,
+                                "ticket_subject": record.title,
+                                "update_timestamp": record.updated_at,
+                                "support_response_summary": (
+                                    "Support needs more information to continue. Sign in to "
+                                    "your PesaGuard support request to review and respond."
+                                ),
+                                "current_status": "Needs information",
+                                "secure_conversation_link": (
+                                    "https://app.pesaguard.co.ke/dashboard"
+                                ),
+                            },
+                        )
+                if status == "resolved":
+                    support_context = _verified_support_requester(session, record)
+                    payload = record.payload if isinstance(record.payload, dict) else {}
+                    ticket_id = payload.get("request_reference")
+                    if support_context is not None and isinstance(ticket_id, str) and ticket_id:
+                        requester, organization = support_context
+                        from communications.email_catalog import (
+                            queue_catalog_email_for_account,
+                        )
+
+                        queue_catalog_email_for_account(
+                            session,
+                            key="support_request_resolved",
+                            tenant_id=record.tenant_id,
+                            account=requester,
+                            event_id=record.id,
+                            event_timestamp=record.updated_at,
+                            idempotency_key=(
+                                f"email-catalog:support-request-resolved:{record.id}"
+                            ),
+                            details={
+                                "ticket_id": ticket_id,
+                                "ticket_subject": record.title,
+                                "resolution_timestamp": record.updated_at,
+                                "resolution_summary": (
+                                    "Support marked this request resolved. Sign in to view "
+                                    "the latest status of your request."
+                                ),
+                                "resolution_status": "Resolved",
+                            },
+                        )
             session.commit()
             return jsonify({"item": _serialize(record)})
         except Exception as error:

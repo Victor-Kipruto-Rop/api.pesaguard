@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-import os
 from typing import Any
 
 
-def process_reconciliation_request(tenant_id: str, transaction_id: str) -> dict[str, Any]:
+def process_reconciliation_request(
+    tenant_id: str,
+    transaction_id: str,
+    reconciliation_run_id: str | None = None,
+) -> dict[str, Any]:
     """Process a stored tenant transaction through the canonical reconciliation worker."""
     import reconciliation_job
     from base_connector import ConnectorRegistry
@@ -43,11 +46,200 @@ def process_reconciliation_request(tenant_id: str, transaction_id: str) -> dict[
         connector_registry=ConnectorRegistry.from_env(
             session_factory=reconciliation_job.AuditSession
         ),
+        reconciliation_run_id=reconciliation_run_id,
     )
     return {
         "status": "completed" if processed else "retryable_failure",
         "transaction_id": transaction_id,
     }
+
+
+def process_reconciliation_batch_run(tenant_id: str, run_id: str) -> dict[str, Any]:
+    """Execute persisted batch members through the canonical per-transaction engine."""
+    from datetime import datetime, timezone
+
+    import reconciliation_job
+    from sqlalchemy import func
+    from models import ReconciliationMatch, Transaction
+    from workflow_models import ReconciliationBatchRunItem, TenantWorkflowRecord
+
+    def utc_now():
+        return datetime.now(timezone.utc)
+
+    session = reconciliation_job.AuditSession()
+    try:
+        with session.begin():
+            run = session.query(TenantWorkflowRecord).filter_by(
+                id=run_id,
+                tenant_id=tenant_id,
+                domain="reconciliation_run",
+            ).with_for_update().one_or_none()
+            if run is None:
+                return {"status": "not_found", "run_id": run_id}
+            if run.status == "completed":
+                return {"status": "completed", "run_id": run_id}
+            if run.status not in {"queued", "running", "failed", "requested"}:
+                return {"status": "not_executable", "run_id": run_id}
+            payload = dict(run.payload or {})
+            payload.update({
+                "execution_status": "running",
+                "started_at": payload.get("started_at") or utc_now().isoformat(),
+                "failure_code": None,
+            })
+            run.payload = payload
+            run.status = "running"
+            run.updated_at = utc_now()
+        session.commit()
+    except Exception:
+        session.rollback()
+        session.close()
+        raise
+    finally:
+        if session.is_active:
+            session.close()
+
+    failed_items = 0
+    try:
+        with reconciliation_job.AuditSession() as item_session:
+            item_ids = [row.id for row in item_session.query(
+                ReconciliationBatchRunItem.id
+            ).filter(
+                ReconciliationBatchRunItem.tenant_id == tenant_id,
+                ReconciliationBatchRunItem.run_id == run_id,
+                ReconciliationBatchRunItem.status.in_({"queued", "failed"}),
+            ).order_by(ReconciliationBatchRunItem.created_at.asc()).all()]
+
+        total = len(item_ids)
+        for index, item_id in enumerate(item_ids, start=1):
+            with reconciliation_job.AuditSession() as item_session:
+                with item_session.begin():
+                    item = item_session.query(ReconciliationBatchRunItem).filter_by(
+                        id=item_id,
+                        tenant_id=tenant_id,
+                        run_id=run_id,
+                    ).with_for_update().one_or_none()
+                    if item is None or item.status == "completed":
+                        continue
+                    item.status = "running"
+                    item.error_code = None
+                    item.started_at = item.started_at or utc_now()
+                    item_session.query(TenantWorkflowRecord).filter_by(
+                        id=run_id,
+                        tenant_id=tenant_id,
+                        domain="reconciliation_run",
+                    ).update({TenantWorkflowRecord.updated_at: utc_now()})
+                    transaction_id = item.transaction_id
+
+            result = process_reconciliation_request(
+                tenant_id,
+                transaction_id,
+                reconciliation_run_id=run_id,
+            )
+            with reconciliation_job.AuditSession() as item_session:
+                with item_session.begin():
+                    item = item_session.query(ReconciliationBatchRunItem).filter_by(
+                        id=item_id,
+                        tenant_id=tenant_id,
+                        run_id=run_id,
+                    ).with_for_update().one_or_none()
+                    if item is None:
+                        raise RuntimeError("reconciliation_run_item_missing")
+                    if result.get("status") != "completed":
+                        item.status = "failed"
+                        item.error_code = "RECONCILIATION_PROCESSING_FAILED"
+                        failed_items += 1
+                    else:
+                        item.status = "completed"
+                        item.error_code = None
+                    item.completed_at = utc_now()
+                    run = item_session.query(TenantWorkflowRecord).filter_by(
+                        id=run_id,
+                        tenant_id=tenant_id,
+                        domain="reconciliation_run",
+                    ).with_for_update().one()
+                    payload = dict(run.payload or {})
+                    payload["progress"] = {
+                        "completed": index if result.get("status") == "completed" else max(0, index - failed_items),
+                        "total": total,
+                        "failed": failed_items,
+                    }
+                    run.payload = payload
+                    run.updated_at = utc_now()
+                item_session.commit()
+            if result.get("status") != "completed":
+                raise RuntimeError("reconciliation_transaction_processing_failed")
+
+        with reconciliation_job.AuditSession() as final_session:
+            with final_session.begin():
+                run = final_session.query(TenantWorkflowRecord).filter_by(
+                    id=run_id,
+                    tenant_id=tenant_id,
+                    domain="reconciliation_run",
+                ).with_for_update().one()
+                counts = dict(final_session.query(
+                    ReconciliationMatch.status,
+                    func.count(ReconciliationMatch.id),
+                ).join(
+                    Transaction,
+                    (Transaction.tenant_id == ReconciliationMatch.tenant_id)
+                    & (Transaction.trans_id == ReconciliationMatch.transaction_id),
+                ).join(
+                    ReconciliationBatchRunItem,
+                    (ReconciliationBatchRunItem.tenant_id == Transaction.tenant_id)
+                    & (ReconciliationBatchRunItem.transaction_id == Transaction.id),
+                ).filter(
+                    ReconciliationBatchRunItem.tenant_id == tenant_id,
+                    ReconciliationBatchRunItem.run_id == run_id,
+                    ReconciliationBatchRunItem.status == "completed",
+                ).group_by(ReconciliationMatch.status).all())
+                matched = int(counts.get("MATCHED", 0))
+                partial = int(counts.get("PARTIAL", 0))
+                unmatched = int(counts.get("UNMATCHED", 0))
+                discrepancy = sum(int(counts.get(status, 0)) for status in ("MISMATCH", "DUPLICATE", "EXCEPTION"))
+                pending = int(counts.get("PENDING", 0))
+                considered = matched + partial + unmatched + discrepancy
+                payload = dict(run.payload or {})
+                payload.update({
+                    "execution_status": "completed_with_exceptions" if discrepancy else "completed",
+                    "completed_at": utc_now().isoformat(),
+                    "progress": {"completed": total, "total": total, "failed": 0},
+                    "results": {
+                        "source_records": total,
+                        "internal_records": payload.get("internal_records", 0),
+                        "matched": matched,
+                        "unmatched": unmatched,
+                        "discrepancies": discrepancy,
+                        "partial_matches": partial,
+                        "pending": pending,
+                        "considered": considered,
+                        "excluded": max(0, total - considered),
+                        "match_rate": round(matched * 100 / considered, 2) if considered else None,
+                    },
+                })
+                run.payload = payload
+                run.status = "completed"
+                run.updated_at = utc_now()
+            final_session.commit()
+        return {"status": "completed", "run_id": run_id}
+    except Exception:
+        with reconciliation_job.AuditSession() as failed_session:
+            with failed_session.begin():
+                run = failed_session.query(TenantWorkflowRecord).filter_by(
+                    id=run_id,
+                    tenant_id=tenant_id,
+                    domain="reconciliation_run",
+                ).with_for_update().one_or_none()
+                if run is not None:
+                    payload = dict(run.payload or {})
+                    payload.update({
+                        "execution_status": "failed",
+                        "failure_code": "RECONCILIATION_RUN_INCOMPLETE",
+                        "failure_reason": "The reconciliation run could not be completed. Retry the run or contact support.",
+                    })
+                    run.payload = payload
+                    run.status = "failed"
+                    run.updated_at = utc_now()
+        raise
 
 
 def verify_mpesa_integration(
@@ -72,6 +264,27 @@ def verify_mpesa_integration(
     )
 
 
+def drain_mpesa_callback_inbox(limit: int = 50) -> dict[str, int | str]:
+    """Process a bounded batch of durable Daraja callbacks."""
+    import reconciliation_job
+    from pesaguard.modules.transactions.application.ingestion import IngestionService
+    from pesaguard.modules.transactions.application.mpesa_callback_inbox import (
+        MpesaCallbackInbox,
+    )
+    from pesaguard.workers.transactions.outbox_queue import (
+        enqueue_transaction_outbox_drain,
+    )
+
+    inbox = MpesaCallbackInbox(
+        reconciliation_job.AuditSession,
+        IngestionService(reconciliation_job.event_store),
+    )
+    result = inbox.drain(limit=limit)
+    if result["processed"]:
+        enqueue_transaction_outbox_drain()
+    return result
+
+
 def process_onboarding_submission(
     tenant_id: str,
     organization_id: str,
@@ -82,12 +295,11 @@ def process_onboarding_submission(
     from datetime import datetime, timezone
     import hashlib
     from models import (
-        OnboardingAgreementAcceptance,
+        OnboardingEvidenceDocument,
         OnboardingSubmission,
         Organization,
         OrganizationApproval,
         UserAccount,
-        UserIdentity,
     )
 
     session = reconciliation_job.AuditSession()
@@ -155,28 +367,11 @@ def process_onboarding_submission(
             organization_name = str(onboarding_data.get("organization_name") or "").strip()
             if not organization_name:
                 raise RuntimeError("The submitted organization name is unavailable.")
-            identity = session.get(UserIdentity, account.id)
-            user_name = (
-                (identity.display_name if identity else None)
-                or " ".join(filter(None, (
-                    identity.first_name if identity else None,
-                    identity.last_name if identity else None,
-                )))
-                or account.username
-            )
-            accepted_documents = session.query(OnboardingAgreementAcceptance).filter_by(
+            evidence_documents = session.query(OnboardingEvidenceDocument).filter_by(
                 tenant_id=tenant_id,
                 organization_id=organization_id,
-                submission_id=submission.id,
+                is_current=True,
             ).all()
-            agreement_urls = {
-                item.agreement_id: item.document_url
-                for item in accepted_documents
-            }
-            privacy_url = agreement_urls.get("privacy_policy")
-            terms_url = agreement_urls.get("terms_of_service")
-            if not privacy_url or not terms_url:
-                raise RuntimeError("Required onboarding agreement links are unavailable.")
 
             settings = organization.settings if isinstance(organization.settings, dict) else {}
             dashboard_state = settings.get("dashboard_state")
@@ -189,59 +384,55 @@ def process_onboarding_submission(
                 if isinstance(account_data, dict)
             ] if isinstance(raw_accounts, list) else []
 
-            from communications.mailer import (
-                EmailEvent,
-                render_application_submission_confirmation,
-            )
-            from communications.application.notification_service import NotificationService
-            from communications.core.enums import CommunicationChannel, CommunicationPriority
-            from communications.core.interfaces import NotificationRequest
-            from communications.models import CommunicationNotification
-            from communications.providers.email import CentralizedTransactionalEmailProvider
-
-            template_id = "onboarding.application_submission_confirmation"
-            previous_confirmation = session.query(CommunicationNotification.id).filter_by(
-                tenant_id=tenant_id,
-                correlation_id=submission.id,
-                template_id=template_id,
-            ).first()
-            app_url = os.getenv("PESAGUARD_APP_URL", "https://app.pesaguard.co.ke").rstrip("/")
-            rendered_email = render_application_submission_confirmation(
-                user_name=user_name,
-                organization_name=organization_name,
-                application_reference=submission.application_reference,
-                submitted_at=submission.submitted_at or submission.created_at,
-                application_status=submission.status,
-                mpesa_accounts=mpesa_accounts,
-                tracking_url=f"{app_url}/onboarding/status",
-                privacy_url=privacy_url,
-                terms_url=terms_url,
-                is_resubmission=previous_confirmation is not None,
-            )
+            tracking_url = "https://app.pesaguard.co.ke/onboarding"
+            submission_timestamp = submission.submitted_at or submission.created_at
+            if submission_timestamp.tzinfo is None:
+                submission_timestamp = submission_timestamp.replace(tzinfo=timezone.utc)
             cycle_key = hashlib.sha256(
                 f"{submission.id}\0{submission.idempotency_key}".encode("utf-8"),
             ).hexdigest()
-            notification_request = NotificationRequest(
-                tenant_id=tenant_id,
-                recipient=str(account.email or "").strip().lower(),
-                message=rendered_email.text,
-                channel=CommunicationChannel.EMAIL,
-                priority=CommunicationPriority.NORMAL,
-                notification_id=f"onboarding_email_{cycle_key[:32]}",
-                idempotency_key=f"onboarding-application-submitted:{cycle_key}",
-                template_id=template_id,
-                variables={
-                    "purpose": EmailEvent.ONBOARDING_APPLICATION_SUBMITTED.value,
-                    "subject": rendered_email.subject,
-                    "text": rendered_email.text,
-                    "html": rendered_email.html,
-                },
-                correlation_id=submission.id,
-            )
-            NotificationService(
+            from communications.email_catalog import queue_catalog_email_for_account
+
+            notification = queue_catalog_email_for_account(
                 session,
-                CentralizedTransactionalEmailProvider(),
-            ).enqueue(notification_request)
+                key="organization_application_submitted",
+                tenant_id=tenant_id,
+                account=account,
+                event_id=submission.application_reference,
+                event_timestamp=submission_timestamp,
+                action_url=tracking_url,
+                idempotency_key=f"onboarding-application-submitted:{cycle_key}",
+                template_variables={"event_timezone": "Africa/Nairobi"},
+                details={
+                    "organization_name": organization_name,
+                    "application_id": submission.application_reference,
+                    "application_owner": account.username,
+                    "submission_timestamp": submission_timestamp,
+                    "organization_profile_summary": (
+                        "Organization profile details are available in the secure application tracker."
+                    ),
+                    "document_submission_status": (
+                        f"{len(evidence_documents)} supporting document(s) are available for review."
+                        if evidence_documents
+                        else (
+                            "No supporting documents were attached; PesaGuard will identify any required "
+                            "documents during review."
+                        )
+                    ),
+                    "m_pesa_configuration_status": (
+                        "Configuration is saved; connection status has not been verified by this submission."
+                        if mpesa_accounts
+                        else "M-Pesa integration: Not configured."
+                    ),
+                    "current_application_status": submission.status.upper(),
+                    "next_steps": (
+                        "PesaGuard will review the application and contact you if more information is needed."
+                    ),
+                    "secure_application_tracking_link": tracking_url,
+                },
+            )
+            if notification is None:
+                raise RuntimeError("The application submission email could not be queued.")
             return {
                 "status": "submitted",
                 "application_reference": application_reference,

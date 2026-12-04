@@ -10,9 +10,11 @@ import time
 import uuid
 from typing import Any, Dict, Optional
 
-import redis
+import redis  # noqa: F401
 from auth_rbac import AuthRBAC, get_current_user, require_auth
-from background_tasks import enqueue_transaction_outbox_drain
+from pesaguard.workers.transactions.outbox_queue import (
+    enqueue_transaction_outbox_drain,
+)
 from daraja_tenant_routing import (
     DarajaTenantResolutionError,
     resolve_daraja_integration,
@@ -25,11 +27,14 @@ from environment import (
     validate_payload_encryption_environment,
     validate_trusted_proxy_environment,
 )
-from event_store import EventStore, ProcessResult, provider_account_id
+from event_store import EventStore, ProcessResult
 from flask import Flask, Response, abort, g, jsonify, request
 from health import build_health_payload, sanitize_health_payload
-from idempotency import derive_idempotency_key
+from pesaguard.modules.transactions.application.mpesa_callback_inbox import (
+    MpesaCallbackInbox,
+)
 from ingestion import IngestionError, IngestionService
+from pesaguard.workers.mpesa.callback_queue import enqueue_mpesa_callback_drain
 from logging_utils import (
     bind_observability_context,
     clear_observability_context,
@@ -118,12 +123,11 @@ mpesa_integration_registry = MpesaIntegrationService(
 mpesa_stk_service = MpesaStkService(
     _mpesa_session_factory,
     mpesa_configuration,
-    mpesa_integration_registry,
     ingestion_service,
 )
+mpesa_callback_inbox = MpesaCallbackInbox(_mpesa_session_factory, ingestion_service)
 mpesa_operation_service = MpesaOperationService(
     _mpesa_session_factory,
-    mpesa_configuration,
     ingestion_service,
 )
 app.register_blueprint(
@@ -499,7 +503,7 @@ def health():
 @app.route("/webhook/mpesa/confirmation", defaults={"environment": None}, methods=["POST"])
 @app.route("/webhook/mpesa/<environment>/confirmation", methods=["POST"])
 def mpesa_confirmation(environment=None):
-    """Handles C2B confirmation callbacks from Daraja with strict idempotency and atomicity safeguards."""
+    """Durably accepts authenticated C2B callbacks for asynchronous ingestion."""
     started = time.perf_counter()
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict) or not payload:
@@ -512,6 +516,12 @@ def mpesa_confirmation(environment=None):
         return jsonify({"ResultCode": 1, "ResultDesc": "Request body too large"}), 413
 
     shortcode = payload.get("BusinessShortCode") or payload.get("business_short_code")
+    if environment is None:
+        shared_secret = os.getenv("DARAJA_SHARED_SECRET", "").strip()
+        provided_secret = request.headers.get("X-Daraja-Shared-Secret", "")
+        if not shared_secret or not hmac.compare_digest(provided_secret, shared_secret):
+            record_security_event()
+            return jsonify({"ResultCode": 1, "ResultDesc": "Callback authentication failed"}), 403
     try:
         event_store._ensure_ready()
         if environment is None:
@@ -530,11 +540,59 @@ def mpesa_confirmation(environment=None):
         )
         return jsonify({"ResultCode": 1, "ResultDesc": "Unregistered or ambiguous M-Pesa shortcode"}), 403
 
+    if environment is not None:
+        try:
+            token_valid = mpesa_configuration.verify_callback_token(
+                tenant_id,
+                organization_id,
+                integration_id,
+                request.args.get("token"),
+            )
+        except MpesaConfigurationError:
+            logger.error("M-Pesa callback authentication is unavailable.")
+            return jsonify({"ResultCode": 1, "ResultDesc": "Callback authentication unavailable"}), 503
+        except SQLAlchemyError as error:
+            logger.error(
+                "M-Pesa callback authentication lookup failed (error_type=%s).",
+                type(error).__name__,
+            )
+            return jsonify({"ResultCode": 1, "ResultDesc": "Temporary processing error"}), 503
+        if token_valid is not True:
+            record_security_event()
+            return jsonify({"ResultCode": 1, "ResultDesc": "Callback authentication failed"}), 403
+
+    callback_environment = environment or "legacy"
+    callback_payload = dict(payload)
+    observability_context = get_observability_context()
+    if observability_context.get("traceparent"):
+        callback_payload["traceparent"] = observability_context["traceparent"]
+    if observability_context.get("correlation_id"):
+        callback_payload["correlation_id"] = observability_context["correlation_id"]
+    try:
+        receipt = mpesa_callback_inbox.accept_confirmation(
+            tenant_id=tenant_id,
+            organization_id=organization_id,
+            integration_id=integration_id,
+            environment=callback_environment,
+            shortcode=str(shortcode or ""),
+            payload=callback_payload,
+        )
+    except ValueError as error:
+        logger.warning(
+            "Daraja callback payload could not be persisted (error_type=%s)",
+            type(error).__name__,
+        )
+        return jsonify({"ResultCode": 1, "ResultDesc": "Invalid callback payload"}), 400
+    except (RuntimeError, SQLAlchemyError) as error:
+        logger.error(
+            "Daraja callback persistence failed (error_type=%s).",
+            type(error).__name__,
+        )
+        return jsonify({"ResultCode": 1, "ResultDesc": "Temporary processing error"}), 503
+
     if environment is None:
         mpesa_configuration.mark_callback_received_for_tenant(tenant_id, shortcode)
     else:
-        payload["provider_account_id"] = integration_id
-        payload["environment"] = environment
         mpesa_configuration.mark_callback_received_for_tenant(
             tenant_id,
             shortcode,
@@ -549,86 +607,28 @@ def mpesa_confirmation(environment=None):
             organization_id=organization_id,
         )
 
-    try:
-        record_pipeline_event("entered", tenant_id=tenant_id)
-        ingestion = ingestion_service.ingest("mpesa", payload, tenant_id=tenant_id)
-    except IngestionError as error:
-        record_pipeline_event("failed", tenant_id=tenant_id, duration_ms=(time.perf_counter() - started) * 1000)
-        logger.warning("Payload validation failed: %s", error)
-        try:
-            event_store.write_dead_letter(payload, reason="validation_failed", error_detail=str(error), tenant_id=tenant_id)
-        except Exception:
-            logger.debug("Failed to persist dead-letter for validation failure", exc_info=True)
-        return jsonify({"ResultCode": 1, "ResultDesc": sanitize_error_message(error)}), 400
-
-    trans_id = ingestion.envelope.external_reference
-    idempotency_key = ingestion.envelope.idempotency_key
-
-    if ingestion.result == ProcessResult.QUARANTINED:
-        record_pipeline_event("dead_lettered", tenant_id=tenant_id, duration_ms=(time.perf_counter() - started) * 1000)
-        logger.warning(
-            "M-Pesa transaction durably quarantined by the provenance quality gate",
-            extra={"tenant_id": tenant_id, "trans_id": trans_id, "idempotency_key": idempotency_key},
-        )
-        return jsonify({"ResultCode": 0, "ResultDesc": "Received and quarantined for data-quality review"}), 200
-
-    if ingestion.result == ProcessResult.CONFLICT:
-        record_pipeline_event("dead_lettered", tenant_id=tenant_id, duration_ms=(time.perf_counter() - started) * 1000)
-        logger.error(
-            "Conflicting M-Pesa replay quarantined; acknowledging callback to prevent retry storm",
-            extra={"tenant_id": tenant_id, "trans_id": trans_id, "idempotency_key": idempotency_key},
-        )
-        return jsonify({"ResultCode": 0, "ResultDesc": "Conflicting replay quarantined for review"}), 200
-
-    if ingestion.result == ProcessResult.DUPLICATE:
-        record_pipeline_event("duplicate", tenant_id=tenant_id, duration_ms=(time.perf_counter() - started) * 1000)
-        record_business_metric("duplicates")
-        logger.info(
-            "Duplicate transaction (pre-check)",
-            extra={"tenant_id": tenant_id, "trans_id": trans_id, "idempotency_key": idempotency_key},
-        )
-        return jsonify({"ResultCode": 0, "ResultDesc": "Accepted (duplicate ignored)"}), 200
-
-    result = ingestion.result
-
-    if result == ProcessResult.DUPLICATE:
-        record_pipeline_event("duplicate", tenant_id=tenant_id, duration_ms=(time.perf_counter() - started) * 1000)
-        record_business_metric("duplicates")
-        logger.info(
-            "Duplicate transaction (caught at write time)",
-            extra={"tenant_id": tenant_id, "trans_id": trans_id, "idempotency_key": idempotency_key},
-        )
-        return jsonify({"ResultCode": 0, "ResultDesc": "Accepted (duplicate ignored)"}), 200
-
-    if result == ProcessResult.ERROR:
-        record_pipeline_event("failed", tenant_id=tenant_id, duration_ms=(time.perf_counter() - started) * 1000)
-        logger.error(
-            "Failed to record transaction, requesting Daraja retry",
-            extra={"tenant_id": tenant_id, "trans_id": trans_id, "idempotency_key": idempotency_key},
-        )
-        return jsonify({"ResultCode": 1, "ResultDesc": "Temporary processing error, please retry"}), 500
-
-    record_business_metric("transactions_received")
-    record_pipeline_event("succeeded", tenant_id=tenant_id, duration_ms=(time.perf_counter() - started) * 1000)
-
-    # Best-effort Redis cache warm: maintain both the canonical idempotency key and
-    # the legacy trans-id key expected by older callers and tests.
-    try:
-        redis_conn = redis.from_url(os.getenv("REDIS_URL", "redis://localhost:6379/0"), socket_connect_timeout=2)
-        cache_key = f"processed:{idempotency_key}"
-        legacy_cache_key = f"processed_trans_id:{trans_id}"
-        redis_conn.set(cache_key, "1", ex=86400)
-        redis_conn.set(legacy_cache_key, "1", ex=86400)
-    except Exception:
-        logger.debug("Redis warm-cache update skipped for transaction %s.", trans_id, exc_info=True)
-
-    queued = enqueue_transaction_outbox_drain()
-    logger.info(
-        "Transaction outbox delivery scheduled",
-        extra={"trans_id": trans_id, "delivery_status": queued.get("status")},
+    queued = (
+        enqueue_mpesa_callback_drain()
+        if receipt.status in {"pending", "processing", "retrying"}
+        else {"status": "not_required"}
     )
-
-    return jsonify({"ResultCode": 0, "ResultDesc": "Accepted"}), 200
+    logger.info(
+        "M-Pesa callback persisted for asynchronous processing",
+        extra={
+            "callback_event_id": receipt.event_id,
+            "callback_status": receipt.status,
+            "callback_created": receipt.created,
+            "queue_status": queued.get("status"),
+            "duration_ms": (time.perf_counter() - started) * 1000,
+        },
+    )
+    record_pipeline_event("entered", tenant_id=tenant_id)
+    description = (
+        "Accepted for durable processing"
+        if receipt.created
+        else "Accepted (duplicate callback ignored)"
+    )
+    return jsonify({"ResultCode": 0, "ResultDesc": description}), 200
 
 
 @app.route("/api/v1/ingest/safaricom", methods=["POST"])
@@ -703,6 +703,12 @@ def mpesa_validation(environment=None):
     if not is_valid:
         logger.warning("Validation callback rejected: %s", error)
         return jsonify({"ResultCode": 1, "ResultDesc": sanitize_error_message(error)}), 400
+    if environment is None:
+        shared_secret = os.getenv("DARAJA_SHARED_SECRET", "").strip()
+        provided_secret = request.headers.get("X-Daraja-Shared-Secret", "")
+        if not shared_secret or not hmac.compare_digest(provided_secret, shared_secret):
+            record_security_event()
+            return jsonify({"ResultCode": 1, "ResultDesc": "Callback authentication failed"}), 403
     if environment is not None:
         shortcode = payload.get("BusinessShortCode") or payload.get("business_short_code")
         try:
@@ -713,6 +719,25 @@ def mpesa_validation(environment=None):
         except DarajaTenantResolutionError:
             record_security_event()
             return jsonify({"ResultCode": 1, "ResultDesc": "Unregistered M-Pesa account"}), 403
+        try:
+            token_valid = mpesa_configuration.verify_callback_token(
+                tenant_id,
+                organization_id,
+                integration_id,
+                request.args.get("token"),
+            )
+        except MpesaConfigurationError:
+            logger.error("M-Pesa callback authentication is unavailable.")
+            return jsonify({"ResultCode": 1, "ResultDesc": "Callback authentication unavailable"}), 503
+        except SQLAlchemyError as error:
+            logger.error(
+                "M-Pesa callback authentication lookup failed (error_type=%s).",
+                type(error).__name__,
+            )
+            return jsonify({"ResultCode": 1, "ResultDesc": "Temporary processing error"}), 503
+        if token_valid is not True:
+            record_security_event()
+            return jsonify({"ResultCode": 1, "ResultDesc": "Callback authentication failed"}), 403
         mpesa_integration_registry.record_callback(
             tenant_id,
             integration_id,

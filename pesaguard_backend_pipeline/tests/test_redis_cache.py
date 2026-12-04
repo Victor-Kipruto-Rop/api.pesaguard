@@ -74,8 +74,8 @@ def webhook_client(monkeypatch):
             if nested_store is not None and hasattr(nested_store, "engine") and nested_store.engine is not None:
                 nested_store.engine.dispose()
 
-def test_redis_cache_used(webhook_client, monkeypatch):
-    """Test that Redis cache is used for duplicate detection."""
+def test_redis_cache_warmed_after_durable_callback_processing(webhook_client, monkeypatch):
+    """Cache transaction identities only after the worker persists them."""
     # Mock redis connection
     class FakeRedis:
         def __init__(self, *args, **kwargs):
@@ -119,13 +119,16 @@ def test_redis_cache_used(webhook_client, monkeypatch):
     )
     assert r1.status_code == 200
 
+    import app as webhook_app
+
+    drain_result = webhook_app.mpesa_callback_inbox.drain(limit=10)
+    assert drain_result["processed"] == 1
     assert "processed_trans_id:REDIS-123" in fake_redis_instance.store
 
-    # Second request should hit redis and return duplicate accepted
     r2 = webhook_client.post(
         "/webhook/mpesa/confirmation",
         json=payload,
         headers={"X-Daraja-Shared-Secret": "test-secret"}
     )
     assert r2.status_code == 200
-    assert "duplicate ignored" in r2.json["ResultDesc"].lower()
+    assert "duplicate callback ignored" in r2.json["ResultDesc"].lower()

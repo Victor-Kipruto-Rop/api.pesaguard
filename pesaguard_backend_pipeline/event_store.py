@@ -34,7 +34,7 @@ from models import (
     TransactionOutbox,
 )
 from normalization import normalize_amount
-from sqlalchemy import or_
+from sqlalchemy import and_, or_
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 from transformation_store import record_transformation_stage
@@ -999,9 +999,23 @@ class EventStore:
             rows = (
                 session.query(TransactionOutbox)
                 .filter(
-                    TransactionOutbox.status.in_(["pending", "failed"]),
-                    TransactionOutbox.available_at <= now,
-                    or_(TransactionOutbox.locked_until.is_(None), TransactionOutbox.locked_until < now),
+                    or_(
+                        and_(
+                            TransactionOutbox.status.in_(["pending", "failed"]),
+                            TransactionOutbox.available_at <= now,
+                            or_(
+                                TransactionOutbox.locked_until.is_(None),
+                                TransactionOutbox.locked_until < now,
+                            ),
+                        ),
+                        and_(
+                            TransactionOutbox.status == "processing",
+                            or_(
+                                TransactionOutbox.locked_until.is_(None),
+                                TransactionOutbox.locked_until < now,
+                            ),
+                        ),
+                    )
                 )
                 .order_by(TransactionOutbox.created_at.asc())
                 .with_for_update(skip_locked=True)

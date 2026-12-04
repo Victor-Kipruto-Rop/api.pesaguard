@@ -125,7 +125,10 @@ def test_new_verification_code_email_has_high_contrast_html_and_plain_text_safet
     assert "SMS" not in markup + text
     icon_reference = 'src="https://app.pesaguard.co.ke/pesaguard-brand-mark-email.png"'
     assert "http://" not in markup + text
-    assert "https://" not in markup.replace(icon_reference, "") + text
+    assert icon_reference in markup
+    assert 'href="https://www.pesaguard.co.ke/support"' in markup
+    assert 'href="https://www.pesaguard.co.ke"' in markup
+    assert "https://attacker.example" not in markup + text
     assert request.variables["reply_to"] == "support@pesaguard.co.ke"
     assert "739204" not in caplog.text
     assert "private-app-password" not in caplog.text
@@ -219,8 +222,10 @@ def test_welcome_email_renders_safe_actionable_html_and_plain_text(monkeypatch, 
     assert markup.replace(
         'src="https://app.pesaguard.co.ke/pesaguard-brand-mark-email.png"',
         "",
-    ).count("https://") == 1
-    assert text.count("https://") == 1
+    ).count("https://") == 3
+    assert text.count("https://") == 3
+    assert "https://www.pesaguard.co.ke/support" in text
+    assert "https://www.pesaguard.co.ke" in text
     assert request.variables["reply_to"] == "support@pesaguard.co.ke"
     assert "welcome-private-token" not in caplog.text
     assert "private-app-password" not in caplog.text
@@ -496,6 +501,75 @@ def test_resend_success_does_not_attempt_smtp(monkeypatch):
     assert [name for name, _request in calls] == ["resend"]
 
 
+def test_ambiguous_resend_failure_does_not_fall_back_to_smtp(monkeypatch):
+    from communications import mailer
+    from communications.core.exceptions import TransientCommunicationError
+
+    calls = []
+
+    class Resend:
+        def send(self, request):
+            calls.append(("resend", request))
+            raise TransientCommunicationError(
+                "provider timed out after accepting the request",
+                code="PROVIDER_TIMEOUT",
+            )
+
+    monkeypatch.setenv("RESEND_API_KEY", "re_test_key")
+    monkeypatch.setattr(mailer, "build_resend_email_provider", lambda **_kwargs: Resend())
+    monkeypatch.setattr(
+        mailer,
+        "build_smtp_email_provider",
+        lambda: pytest.fail("SMTP must not be used when Resend acceptance is uncertain"),
+    )
+
+    result = mailer.send_verification_otp_email(
+        to="alex@example.test",
+        code="483921",
+        expires_in_minutes=5,
+        user_id="user-7",
+        otp_window_id="window-timeout",
+    )
+
+    assert result.ok is False
+    assert result.error_code == "PROVIDER_TIMEOUT"
+    assert result.retryable is True
+    assert result.provider == "resend"
+    assert result.fallback_used is False
+    assert [name for name, _request in calls] == ["resend"]
+
+
+def test_resend_success_without_message_id_does_not_fall_back_to_smtp(monkeypatch):
+    from communications import mailer
+    from communications.core.interfaces import ProviderMessage
+
+    class Resend:
+        def send(self, _request):
+            return ProviderMessage("resend", None, "accepted")
+
+    monkeypatch.setenv("RESEND_API_KEY", "re_test_key")
+    monkeypatch.setattr(mailer, "build_resend_email_provider", lambda **_kwargs: Resend())
+    monkeypatch.setattr(
+        mailer,
+        "build_smtp_email_provider",
+        lambda: pytest.fail("SMTP must not be used when Resend acceptance lacks a message ID"),
+    )
+
+    result = mailer.send_verification_otp_email(
+        to="alex@example.test",
+        code="483921",
+        expires_in_minutes=5,
+        user_id="user-7",
+        otp_window_id="window-no-message-id",
+    )
+
+    assert result.ok is False
+    assert result.error_code == "PROVIDER_RESPONSE_INVALID"
+    assert result.retryable is True
+    assert result.provider == "resend"
+    assert result.fallback_used is False
+
+
 def test_explicit_smtp_diagnostic_bypasses_resend(monkeypatch):
     from communications import mailer
     from communications.core.interfaces import ProviderMessage
@@ -710,7 +784,7 @@ def test_last_auth_delivery_errors_preserve_sanitized_provider_details(monkeypat
         ),
     ],
 )
-def test_auth_delivery_diagnostics_capture_reset_and_login_email_failures(
+def test_auth_delivery_diagnostics_preserve_uncertain_resend_without_smtp_fallback(
     monkeypatch, send_email, kwargs, expected_event
 ):
     from communications import mailer
@@ -735,7 +809,10 @@ def test_auth_delivery_diagnostics_capture_reset_and_login_email_failures(
 
     errors = mailer.last_auth_delivery_errors()
     assert result.ok is False
+    assert result.error_code == "PROVIDER_UNAVAILABLE"
+    assert result.retryable is True
+    assert result.fallback_used is False
     assert errors["resend"]["event"] == expected_event
-    assert errors["smtp"]["event"] == expected_event
+    assert errors["smtp"] is None
     assert "483921" not in str(errors)
     assert "sample-reset-token" not in str(errors)

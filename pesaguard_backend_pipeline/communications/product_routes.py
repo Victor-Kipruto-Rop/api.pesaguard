@@ -2,14 +2,26 @@ from __future__ import annotations
 
 import csv
 import io
+import re
 import uuid
 from datetime import datetime, timezone
 
 from flask import Blueprint, jsonify, request, Response
 
 from .core.enums import CommunicationChannel
-from .domain import approve_template, create_template, issue_otp, set_consent, verify_otp
-from .models import CommunicationCampaign, CommunicationConsent, CommunicationNotification, CommunicationOtpChallenge, CommunicationPreference, CommunicationTemplate
+from .email_catalog import EMAIL_CATALOG, queue_catalog_email
+from .email_studio import (
+    email_studio_catalog,
+    email_studio_recipient_verified,
+    email_studio_sample_content,
+    email_studio_test_event_id,
+    render_email_studio_preview,
+)
+from .models import CommunicationPreference, CommunicationTemplate, CommunicationCampaign, CommunicationConsent, CommunicationNotification, CommunicationOtpChallenge
+from pesaguard_backend_pipeline.models import UserIdentity
+from pesaguard.modules.identity.otp import issue_otp, verify_otp
+
+from .domain import approve_template, create_template, set_consent
 
 # Mirrors CommunicationNotification.ck_communication_notification_status so the
 # API rejects unknown filter/export values instead of leaking query behavior.
@@ -18,6 +30,7 @@ NOTIFICATION_STATUSES = frozenset({
     "delivered", "opened", "clicked", "bounced", "complained", "failed",
     "rejected", "expired", "cancelled", "retrying", "dead_letter",
 })
+_EMAIL_STUDIO_IDEMPOTENCY_KEY = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
 
 
 def create_product_blueprint(session_factory, require_auth_fn, current_user_fn):
@@ -26,6 +39,107 @@ def create_product_blueprint(session_factory, require_auth_fn, current_user_fn):
     def tenant_id():
         user = current_user_fn()
         return getattr(user, "tenant_id", None)
+
+    @blueprint.get("/email-studio/catalog")
+    @require_auth_fn("read:communications")
+    def email_studio_catalog_route():
+        user = current_user_fn()
+        session = session_factory()
+        try:
+            response = email_studio_catalog()
+            response["recipient_verified"] = email_studio_recipient_verified(
+                session,
+                tenant_id=tenant_id(),
+                user_id=getattr(user, "user_id", ""),
+            )
+            return jsonify(response), 200, {"Cache-Control": "no-store"}
+        finally:
+            session.close()
+
+    @blueprint.post("/email-studio/preview")
+    @require_auth_fn("read:communications")
+    def email_studio_preview_route():
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict) or set(payload) != {"key"} or not isinstance(payload["key"], str):
+            return jsonify({"error": "invalid_email_studio_request"}), 400
+        user = current_user_fn()
+        try:
+            rendered = render_email_studio_preview(
+                payload["key"],
+                recipient_name=getattr(user, "username", None) or "PesaGuard user",
+            )
+        except ValueError as exc:
+            error = str(exc)
+            status = 404 if payload["key"] not in EMAIL_CATALOG else 400
+            return jsonify({"error": "email_preview_unavailable", "message": error}), status
+        return jsonify(rendered), 200, {"Cache-Control": "no-store"}
+
+    @blueprint.post("/email-studio/test-send")
+    @require_auth_fn("send:communications")
+    def email_studio_test_send_route():
+        user = current_user_fn()
+        payload = request.get_json(silent=True)
+        idempotency_key = request.headers.get("Idempotency-Key", "").strip()
+        if (
+            not isinstance(payload, dict)
+            or set(payload) != {"key"}
+            or not isinstance(payload["key"], str)
+            or not _EMAIL_STUDIO_IDEMPOTENCY_KEY.fullmatch(idempotency_key)
+        ):
+            return jsonify({"error": "invalid_email_studio_request"}), 400
+        if getattr(user, "principal_type", "user") != "user":
+            return jsonify({"error": "verified_user_session_required"}), 403
+        template = EMAIL_CATALOG.get(payload["key"])
+        if template is None:
+            return jsonify({"error": "email_template_not_found"}), 404
+        if template.secure_existing_flow or template.feature_gate is not None:
+            return jsonify({"error": "email_template_cannot_be_test_sent"}), 409
+
+        session = session_factory()
+        try:
+            identity = session.query(UserIdentity).filter_by(
+                tenant_id=tenant_id(),
+                user_id=getattr(user, "user_id", None),
+            ).one_or_none()
+            if (
+                identity is None
+                or identity.email_verified is not True
+                or not isinstance(identity.email, str)
+                or identity.status in {"DELETED", "DEACTIVATED", "SUSPENDED", "LOCKED"}
+            ):
+                return jsonify({"error": "verified_account_email_required"}), 403
+            details, template_variables = email_studio_sample_content(payload["key"])
+            event_id = email_studio_test_event_id(
+                tenant_id(),
+                getattr(user, "user_id", ""),
+                idempotency_key,
+            )
+            queued = queue_catalog_email(
+                session,
+                key=payload["key"],
+                tenant_id=tenant_id(),
+                recipient_user_id=getattr(user, "user_id", ""),
+                event_id=event_id,
+                details=details,
+                template_variables=template_variables,
+                event_timestamp=datetime.now(timezone.utc),
+                test_mode=True,
+            )
+            if queued is None:
+                session.rollback()
+                return jsonify({"error": "email_preference_blocks_test_send"}), 409
+            session.commit()
+            return jsonify(
+                {
+                    "status": "queued",
+                    "message": "Test email queued for delivery. Queue acceptance does not confirm delivery.",
+                }
+            ), 202, {"Cache-Control": "no-store"}
+        except ValueError:
+            session.rollback()
+            return jsonify({"error": "email_test_send_unavailable"}), 409
+        finally:
+            session.close()
 
     @blueprint.get("/templates")
     @require_auth_fn("read:communications")
@@ -73,15 +187,32 @@ def create_product_blueprint(session_factory, require_auth_fn, current_user_fn):
         session = session_factory()
         try:
             payload = request.get_json(silent=True) or {}
-            preference = session.query(CommunicationPreference).filter_by(tenant_id=tenant_id(), recipient=recipient).one_or_none()
+            normalized_recipient = recipient.strip()
+            if "@" in normalized_recipient:
+                normalized_recipient = normalized_recipient.lower()
+            if "channels" in payload:
+                channels = payload["channels"]
+                if (
+                    not isinstance(channels, list)
+                    or any(channel not in {"email", "push"} for channel in channels)
+                ):
+                    return jsonify({"error": "channels must contain only email or push"}), 400
+            preference = session.query(CommunicationPreference).filter_by(
+                tenant_id=tenant_id(),
+                recipient=normalized_recipient,
+            ).one_or_none()
             if preference is None:
-                preference = CommunicationPreference(id=f"preference_{uuid.uuid4().hex}", tenant_id=tenant_id(), recipient=recipient)
+                preference = CommunicationPreference(
+                    id=f"preference_{uuid.uuid4().hex}",
+                    tenant_id=tenant_id(),
+                    recipient=normalized_recipient,
+                )
                 session.add(preference)
             for key in ("channels", "quiet_hours_start", "quiet_hours_end", "timezone", "marketing_opt_in"):
                 if key in payload:
                     setattr(preference, key, payload[key])
             session.commit()
-            return jsonify({"recipient": recipient, "channels": preference.channels, "quiet_hours_start": preference.quiet_hours_start, "quiet_hours_end": preference.quiet_hours_end, "timezone": preference.timezone, "marketing_opt_in": bool(preference.marketing_opt_in)})
+            return jsonify({"recipient": normalized_recipient, "channels": preference.channels, "quiet_hours_start": preference.quiet_hours_start, "quiet_hours_end": preference.quiet_hours_end, "timezone": preference.timezone, "marketing_opt_in": bool(preference.marketing_opt_in)})
         finally:
             session.close()
 

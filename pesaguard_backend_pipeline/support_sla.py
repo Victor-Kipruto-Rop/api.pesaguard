@@ -1,6 +1,16 @@
-"""Configurable business-time targets for Support ticket triage."""
+
+"""Legacy compatibility import for the canonical Support SLA module."""
 
 from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+_SRC_ROOT = Path(__file__).resolve().parents[1] / "src"
+if str(_SRC_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SRC_ROOT))
+
+from pesaguard.modules.support.sla import *  # noqa: F401,F403
 
 import os
 from datetime import UTC, date, datetime, time, timedelta
@@ -24,9 +34,10 @@ def enquiry_sla_deadline(
     now: datetime | None = None,
 ) -> datetime:
     """Return a UTC first-response deadline after configured business minutes."""
-    if enquiry_type in {"contact", "sales"}:
+    if enquiry_type in {"contact", "sales", "security"}:
         target_name = f"PESAGUARD_{enquiry_type.upper()}_SLA_MINUTES"
-        target_minutes = _positive_minutes(target_name, _DEFAULT_FIRST_RESPONSE_MINUTES)
+        default_minutes = 120 if enquiry_type == "security" else _DEFAULT_FIRST_RESPONSE_MINUTES
+        target_minutes = _positive_minutes(target_name, default_minutes)
     elif enquiry_type == "support" and priority in _DEFAULT_TARGET_MINUTES:
         target_name = (
             "PESAGUARD_SUPPORT_SLA_CRITICAL_MINUTES"

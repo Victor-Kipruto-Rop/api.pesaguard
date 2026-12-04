@@ -1,4 +1,5 @@
 """Isolated checks for deployment configuration; no external services required."""
+import base64
 import os
 import re
 from pathlib import Path
@@ -439,6 +440,8 @@ def _set_valid_production_url_environment(monkeypatch):
         "REDIS_URL": "rediss://redis:6379/0",
         "KAFKA_BOOTSTRAP_SERVERS": "redpanda:9092",
         "OTP_HMAC_SECRET": "otp-hmac-secret-for-isolated-test-only",
+        "PESAGUARD_EMAIL_DELIVERY_ENCRYPTION_KEY": base64.b64encode(b"e" * 32).decode(),
+        "PESAGUARD_EMAIL_DELIVERY_KEY_VERSION": "1",
         "DARAJA_BASE_URL": "https://api.safaricom.co.ke",
         "DARAJA_OAUTH_URL": (
             "https://api.safaricom.co.ke/oauth/v1/generate"
@@ -465,6 +468,7 @@ def test_production_url_environment_requires_explicit_secure_origins(monkeypatch
         "REDIS_URL",
         "KAFKA_BOOTSTRAP_SERVERS",
         "OTP_HMAC_SECRET",
+        "PESAGUARD_EMAIL_DELIVERY_ENCRYPTION_KEY",
         "DARAJA_BASE_URL",
     )
     for name in required:
@@ -538,6 +542,7 @@ def test_api_production_template_has_required_keys_and_no_sms_settings():
         "KAFKA_BOOTSTRAP_SERVERS_DOCKER",
         "JWT_SECRET_KEY",
         "OTP_HMAC_SECRET",
+        "PESAGUARD_EMAIL_DELIVERY_ENCRYPTION_KEY",
         "GOOGLE_CLIENT_ID",
         "GOOGLE_CLIENT_SECRET",
         "GOOGLE_REDIRECT_URI",

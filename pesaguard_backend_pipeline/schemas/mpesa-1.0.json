@@ -6,14 +6,21 @@
   "additionalProperties": true,
   "anyOf": [
     {
-      "required": ["TransactionType", "TransID", "TransTime", "TransAmount", "BusinessShortCode", "MSISDN"],
+      "required": ["TransID", "TransTime", "TransAmount", "BusinessShortCode"],
       "properties": {
-        "TransactionType": {"type": "string", "enum": ["Pay Bill", "Buy Goods", "CustomerPayBillOnline", "CustomerBuyGoodsOnline", "C2B"]},
+        "TransactionType": {"type": ["string", "null"], "maxLength": 64},
         "TransID": {"type": "string", "minLength": 1, "maxLength": 255},
         "TransTime": {"type": "string", "pattern": "^[0-9]{14}$"},
         "TransAmount": {"type": ["string", "number"], "pattern": "^[+]?[0-9]+(\\.[0-9]+)?$"},
         "BusinessShortCode": {"type": ["string", "number"], "minLength": 1},
-        "MSISDN": {"type": "string", "pattern": "^254[17][0-9]{8}$"},
+        "MSISDN": {"type": ["string", "null"], "maxLength": 32, "pattern": "^(?:|254[17][0-9]{8}|[+0-9* ()-]*\\*[+0-9* ()-]*)$"},
+        "BillRefNumber": {"type": ["string", "null"], "maxLength": 255},
+        "InvoiceNumber": {"type": ["string", "number", "null"], "maxLength": 255},
+        "ThirdPartyTransID": {"type": ["string", "null"], "maxLength": 255},
+        "OrgAccountBalance": {"type": ["string", "number", "null"]},
+        "FirstName": {"type": ["string", "null"], "maxLength": 255},
+        "MiddleName": {"type": ["string", "null"], "maxLength": 255},
+        "LastName": {"type": ["string", "null"], "maxLength": 255},
         "Currency": {"type": "string", "pattern": "^[A-Z]{3}$"}
       }
     },

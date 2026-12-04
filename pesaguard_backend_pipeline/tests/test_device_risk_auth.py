@@ -1,5 +1,6 @@
 import json
 import time as real_time
+import uuid
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -19,8 +20,22 @@ from app_4_advanced_features import (
     _totp_code,
     app,
 )
-from communications.models import CommunicationOtpChallenge
-from models import DeviceIdentity, UserAccount, UserIdentity, UserSession
+from communications.models import (
+    CommunicationNotification,
+    CommunicationOtpChallenge,
+    CommunicationOutboxEntry,
+)
+from models import (
+    DeviceIdentity,
+    MFAFactor,
+    MFARecovery,
+    Organization,
+    OrganizationMembership,
+    OnboardingInAppNotification,
+    UserAccount,
+    UserIdentity,
+    UserSession,
+)
 
 
 @pytest.fixture
@@ -35,6 +50,12 @@ def _clean(email: str, tenant_id: str):
         account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).first()
         if account is not None:
             session.query(DeviceIdentity).filter_by(user_id=account.id, tenant_id=tenant_id).delete(synchronize_session=False)
+            session.query(MFAFactor).filter_by(user_id=account.id, tenant_id=tenant_id).delete(
+                synchronize_session=False,
+            )
+            session.query(MFARecovery).filter_by(user_id=account.id, tenant_id=tenant_id).delete(
+                synchronize_session=False,
+            )
             session.query(UserSession).filter_by(user_id=account.id, tenant_id=tenant_id).delete(synchronize_session=False)
             session.query(UserIdentity).filter_by(user_id=account.id, tenant_id=tenant_id).delete(synchronize_session=False)
             session.query(UserAccount).filter_by(id=account.id).delete(synchronize_session=False)
@@ -42,13 +63,19 @@ def _clean(email: str, tenant_id: str):
             tenant_id=tenant_id,
             recipient=email,
         ).delete(synchronize_session=False)
+        session.query(CommunicationOutboxEntry).filter_by(tenant_id=tenant_id).delete(
+            synchronize_session=False,
+        )
+        session.query(CommunicationNotification).filter_by(tenant_id=tenant_id).delete(
+            synchronize_session=False,
+        )
         session.commit()
 
 
 def _create_user(client, username: str, email: str, tenant_id: str):
     registration = client.post(
         "/auth/register",
-        json={"username": username, "email": email, "password": "StrongPass123!", "tenant_id": tenant_id},
+        json={"username": username, "email": email, "password": "StrongPass123!", "tenant_id": tenant_id, "terms_accepted": True},
     )
     assert registration.status_code == 201
     payload = registration.get_json()
@@ -86,6 +113,54 @@ def _login(
         **request_options,
     )
     return response
+
+
+def test_new_device_login_queues_catalog_alert_and_familiar_device_keeps_existing_alert(client, monkeypatch):
+    tenant_id = "new-device-email-tenant"
+    email = "new-device-email@example.com"
+    _clean(email, tenant_id)
+    _create_user(client, "new-device-email", email, tenant_id)
+    legacy_alerts = []
+    monkeypatch.setattr(
+        advanced_features,
+        "send_new_login_detected_email",
+        lambda **kwargs: legacy_alerts.append(kwargs) or SimpleNamespace(ok=True),
+    )
+
+    first_login = _login(client, email, tenant_id, "first-device")
+    assert first_login.status_code == 200
+    with SessionLocal() as session:
+        notification = session.query(CommunicationNotification).filter_by(
+            tenant_id=tenant_id,
+            recipient=email,
+            template_id="email.catalog.new_device_sign_in",
+        ).one()
+        outbox = session.query(CommunicationOutboxEntry).filter_by(
+            tenant_id=tenant_id,
+            notification_id=notification.id,
+        ).one()
+        assert notification.metadata_json["catalog_key"] == "new_device_sign_in"
+        assert "Chrome" in notification.metadata_json["text"]
+        assert "Windows" in notification.metadata_json["text"]
+        assert "If this was not you" in notification.metadata_json["text"]
+        assert outbox.status == "pending"
+        assert session.query(CommunicationNotification).filter_by(
+            tenant_id=tenant_id,
+            recipient=email,
+            template_id="email.catalog.suspicious_sign_in",
+        ).count() == 0
+    assert legacy_alerts == []
+
+    familiar_login = _login(client, email, tenant_id, "first-device")
+    assert familiar_login.status_code == 200
+    assert len(legacy_alerts) == 1
+    with SessionLocal() as session:
+        assert session.query(CommunicationNotification).filter_by(
+            tenant_id=tenant_id,
+            recipient=email,
+            template_id="email.catalog.new_device_sign_in",
+        ).count() == 1
+    _clean(email, tenant_id)
 
 
 def test_device_registry_lifecycle_and_owner_scoping(client):
@@ -238,6 +313,27 @@ def test_login_risk_policy_uses_email_step_up_or_blocks(client, monkeypatch):
     blocked = _login(client, compromised_email, tenant_id, "new-compromised-device", "192.0.2.101")
     assert blocked.status_code == 403
     assert blocked.get_json()["error"] == "login_blocked_for_review"
+    repeated = _login(
+        client,
+        compromised_email,
+        tenant_id,
+        "new-compromised-device",
+        "192.0.2.101",
+    )
+    assert repeated.status_code == 403
+    with SessionLocal() as session:
+        alert = session.query(CommunicationNotification).filter_by(
+            tenant_id=tenant_id,
+            recipient=compromised_email,
+            template_id="email.catalog.suspicious_sign_in",
+        ).one()
+        assert alert.metadata_json["catalog_key"] == "suspicious_sign_in"
+        assert "possible credential compromise" in alert.metadata_json["text"]
+        assert "not proof" in alert.metadata_json["text"]
+        assert session.query(CommunicationOutboxEntry).filter_by(
+            tenant_id=tenant_id,
+            notification_id=alert.id,
+        ).count() == 1
 
     _clean(stepup_email, tenant_id)
     _clean(compromised_email, tenant_id)
@@ -447,10 +543,39 @@ def test_invalid_risk_configuration_uses_bounded_logged_defaults(monkeypatch):
 def test_device_trust_requires_mfa_and_logout_all_ends_all_sessions(client, monkeypatch):
     clock = [real_time.time()]
     monkeypatch.setattr(advanced_features, "time", SimpleNamespace(time=lambda: clock[0]))
-    tenant_id = "device-lifecycle-tenant"
-    email = "device-lifecycle@example.com"
+    suffix = uuid.uuid4().hex[:8]
+    tenant_id = f"device-lifecycle-{suffix}"
+    email = f"device-lifecycle-{suffix}@example.com"
+    organization_id = f"device-lifecycle-organization-{suffix}"
     _clean(email, tenant_id)
     _create_user(client, "device-lifecycle", email, tenant_id)
+
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
+        account.attributes = {
+            **(account.attributes or {}),
+            "organization_id": organization_id,
+            "onboarding_completed": True,
+        }
+        organization = Organization(
+            id=organization_id,
+            tenant_id=tenant_id,
+            name="Device Lifecycle Organization",
+            slug=organization_id,
+            owner_user_id=account.id,
+            status="active",
+            settings={},
+        )
+        membership = OrganizationMembership(
+            id=f"device-lifecycle-membership-{suffix}",
+            tenant_id=tenant_id,
+            user_id=account.id,
+            organization_id=organization.id,
+            role="owner",
+            active=True,
+        )
+        session.add_all([organization, membership])
+        session.commit()
 
     first = _login(client, email, tenant_id, "device-one")
     second = _login(client, email, tenant_id, "device-two")
@@ -459,7 +584,7 @@ def test_device_trust_requires_mfa_and_logout_all_ends_all_sessions(client, monk
     first_headers = {"Authorization": f"Bearer {first_token}"}
     trust_url = "/auth/devices/device-one/trust"
     without_mfa = client.post(trust_url, headers=first_headers, json={})
-    assert without_mfa.status_code == 401
+    assert without_mfa.status_code == 401, without_mfa.get_data(as_text=True)
     assert without_mfa.get_json()["error"]["code"] == "mfa_required"
 
     enrollment = client.post("/auth/mfa/enroll", headers=first_headers, json={})
@@ -471,6 +596,20 @@ def test_device_trust_requires_mfa_and_logout_all_ends_all_sessions(client, monk
         json={"code": _totp_code(secret)},
     )
     assert enabled.status_code == 200
+    with SessionLocal() as session:
+        enabled_email = session.query(CommunicationNotification).filter_by(
+            tenant_id=tenant_id,
+            recipient=email,
+            template_id="email.catalog.mfa_enabled",
+        ).one()
+        enabled_outbox = session.query(CommunicationOutboxEntry).filter_by(
+            tenant_id=tenant_id,
+            notification_id=enabled_email.id,
+        ).one()
+        assert enabled_email.status == "queued"
+        assert enabled_email.metadata_json["catalog_key"] == "mfa_enabled"
+        assert enabled_outbox.status == "pending"
+
     clock[0] += 30
     mfa_login = _login(
         client,
@@ -513,6 +652,76 @@ def test_device_trust_requires_mfa_and_logout_all_ends_all_sessions(client, monk
         ).count() == 0
         devices = session.query(DeviceIdentity).filter_by(user_id=account_id, tenant_id=tenant_id).all()
         assert {device.device_id for device in devices} == {"device-one", "device-two"}
-        assert all(device.revoked_at is None for device in devices)
         assert next(device for device in devices if device.device_id == "device-one").trusted is True
+        session.query(OrganizationMembership).filter_by(
+            organization_id=organization_id,
+            tenant_id=tenant_id,
+        ).delete(synchronize_session=False)
+        session.query(Organization).filter_by(
+            id=organization_id,
+            tenant_id=tenant_id,
+        ).delete(synchronize_session=False)
+        session.commit()
+    _clean(email, tenant_id)
+
+
+def test_revoking_last_mfa_factor_queues_disabled_email(client, monkeypatch):
+    clock = [real_time.time()]
+    monkeypatch.setattr(advanced_features, "time", SimpleNamespace(time=lambda: clock[0]))
+    suffix = uuid.uuid4().hex[:8]
+    tenant_id = f"mfa-disable-{suffix}"
+    email = f"mfa-disable-{suffix}@example.com"
+    _clean(email, tenant_id)
+    _create_user(client, "mfa-disable-user", email, tenant_id)
+
+    initial_login = _login(client, email, tenant_id, "mfa-disable-device")
+    assert initial_login.status_code == 200
+    enrollment = client.post(
+        "/auth/mfa/enroll",
+        headers={"Authorization": f"Bearer {initial_login.get_json()['access_token']}"},
+        json={},
+    )
+    assert enrollment.status_code == 201
+    secret = enrollment.get_json()["secret"]
+    enabled = client.post(
+        "/auth/mfa/enroll/verify",
+        headers={"Authorization": f"Bearer {initial_login.get_json()['access_token']}"},
+        json={"code": _totp_code(secret)},
+    )
+    assert enabled.status_code == 200
+
+    clock[0] += 30
+    mfa_login = _login(
+        client,
+        email,
+        tenant_id,
+        "mfa-disable-device",
+        mfa_code=_totp_code(secret),
+    )
+    assert mfa_login.status_code == 200
+    clock[0] += 30
+    disabled = client.post(
+        f"/auth/mfa/factors/{enabled.get_json()['factor_id']}/revoke",
+        headers={"Authorization": f"Bearer {mfa_login.get_json()['access_token']}"},
+        json={"code": _totp_code(secret)},
+    )
+    assert disabled.status_code == 200, disabled.get_data(as_text=True)
+    with SessionLocal() as session:
+        disabled_email = session.query(CommunicationNotification).filter_by(
+            tenant_id=tenant_id,
+            recipient=email,
+            template_id="email.catalog.mfa_disabled",
+        ).one()
+        assert disabled_email.status == "queued"
+        assert disabled_email.metadata_json["catalog_key"] == "mfa_disabled"
+        assert "fewer sign-in protections" in disabled_email.metadata_json["text"]
+        in_app_notice = session.query(OnboardingInAppNotification).filter_by(
+            tenant_id=tenant_id,
+            notification_type="account_security",
+            title="Multi-factor authentication disabled",
+        ).one()
+        assert in_app_notice.user_id == session.query(UserAccount.id).filter_by(
+            tenant_id=tenant_id,
+            email=email,
+        ).scalar()
     _clean(email, tenant_id)

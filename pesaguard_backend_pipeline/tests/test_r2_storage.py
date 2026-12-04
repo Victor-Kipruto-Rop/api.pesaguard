@@ -9,6 +9,15 @@ from pesaguard_backend_pipeline.r2_storage import (
 )
 
 
+def test_legacy_r2_import_is_the_canonical_storage_module():
+    import r2_storage
+    from pesaguard.infrastructure.storage import r2
+
+    import pesaguard_backend_pipeline.r2_storage as package_legacy
+
+    assert r2_storage is package_legacy is r2
+
+
 class FakeR2Client:
     def __init__(self):
         self.objects = {}

@@ -5,16 +5,15 @@ from test_config import configure_test_database
 
 configure_test_database()
 
-import app_4_advanced_features as advanced_features
 from app_4_advanced_features import SessionLocal, app
 from auth_rbac import ACCESS_TOKEN_TTL_MINUTES, AuthRBAC
-from data_protection import decrypt_value
 from models import (
     ApiClientIdentity,
     ExternalIdentity,
     IAMRole,
     IAMRoleBinding,
-    OIDCProvider,
+    Organization,
+    OrganizationMembership,
     ServiceIdentity,
     UserAccount,
 )
@@ -35,10 +34,33 @@ def iam_token(monkeypatch):
         session.query(UserAccount).filter(
             UserAccount.id.in_(["iam_admin", "iam_other", "iam_limited", "iam_resource_reader"])
         ).delete(synchronize_session=False)
-        session.add_all([
-            UserAccount(id="iam_admin", username="iam-admin", tenant_id="iam-tenant", roles=["admin"], permissions=[], status="active", authorization_version=1),
-            UserAccount(id="iam_other", username="iam-other", tenant_id="other-tenant", roles=["admin"], permissions=[], status="active", authorization_version=1),
-        ])
+        for organization in (
+            Organization(id="org-iam-tenant", tenant_id="iam-tenant", name="IAM Tenant", slug="iam-tenant", status="active"),
+            Organization(id="org-other-tenant", tenant_id="other-tenant", name="Other Tenant", slug="other-tenant", status="active"),
+        ):
+            session.merge(organization)
+        for account in (
+            UserAccount(
+                id="iam_admin", username="iam-admin", tenant_id="iam-tenant", roles=["admin"], permissions=[], status="active", authorization_version=1,
+                attributes={"email_verified": True, "onboarding_completed": True, "organization_id": "org-iam-tenant"},
+            ),
+            UserAccount(
+                id="iam_other", username="iam-other", tenant_id="other-tenant", roles=["admin"], permissions=[], status="active", authorization_version=1,
+                attributes={"email_verified": True, "onboarding_completed": True, "organization_id": "org-other-tenant"},
+            ),
+        ):
+            session.merge(account)
+        for membership in (
+            OrganizationMembership(
+                id="membership-iam-admin", tenant_id="iam-tenant", organization_id="org-iam-tenant",
+                user_id="iam_admin", role="owner", active=True,
+            ),
+            OrganizationMembership(
+                id="membership-iam-other", tenant_id="other-tenant", organization_id="org-other-tenant",
+                user_id="iam_other", role="owner", active=True,
+            ),
+        ):
+            session.merge(membership)
         session.commit()
     token = AuthRBAC.generate_token("iam_admin", "iam-admin", "iam-tenant", ["admin"])
     try:
@@ -48,7 +70,6 @@ def iam_token(monkeypatch):
             session.query(ServiceIdentity).filter(ServiceIdentity.tenant_id.in_(["iam-tenant", "other-tenant"])).delete(synchronize_session=False)
             session.query(ApiClientIdentity).filter(ApiClientIdentity.tenant_id.in_(["iam-tenant", "other-tenant"])).delete(synchronize_session=False)
             session.query(ExternalIdentity).filter(ExternalIdentity.tenant_id.in_(["iam-tenant", "other-tenant"])).delete(synchronize_session=False)
-            session.query(OIDCProvider).filter(OIDCProvider.tenant_id.in_(["iam-tenant", "other-tenant"])).delete(synchronize_session=False)
             session.query(IAMRoleBinding).filter(IAMRoleBinding.tenant_id.in_(["iam-tenant", "other-tenant"])).delete(synchronize_session=False)
             session.query(IAMRole).filter(IAMRole.tenant_id.in_(["iam-tenant", "other-tenant"])).delete(synchronize_session=False)
             session.query(UserAccount).filter(
@@ -191,34 +212,6 @@ def test_privileged_iam_mutations_require_mfa_but_reads_do_not(client, iam_token
     )
     assert created.status_code == 401
     assert created.get_json()["error"]["code"] == "step_up_required"
-
-
-def test_oidc_client_secret_is_encrypted_at_rest(client, iam_token, monkeypatch):
-    monkeypatch.setattr(advanced_features, "_fetch_oidc_metadata", lambda _issuer: {})
-    monkeypatch.setattr(advanced_features, "_validate_provider_trust_policy", lambda *_args: True)
-    headers = {"Authorization": f"Bearer {iam_token}"}
-    response = client.post(
-        "/auth/sso/providers",
-        headers=headers,
-        json={
-            "issuer": "https://identity.example.test",
-            "client_id": "pesaguard",
-            "client_secret": "oidc-client-secret",
-            "authorization_endpoint": "https://identity.example.test/authorize",
-            "token_endpoint": "https://identity.example.test/token",
-            "jwks_uri": "https://identity.example.test/jwks",
-        },
-    )
-    assert response.status_code == 201, response.get_data(as_text=True)
-
-    with SessionLocal() as session:
-        provider = session.query(OIDCProvider).filter_by(
-            tenant_id="iam-tenant",
-            issuer="https://identity.example.test",
-        ).one()
-        assert provider.client_secret.startswith("enc:v1:")
-        assert decrypt_value(provider.client_secret) == "oidc-client-secret"
-    assert "client_secret" not in response.get_json()
 
 
 def test_payload_encryption_supports_previous_key_and_rewrapping(monkeypatch):
@@ -369,6 +362,19 @@ def test_resource_scoped_role_is_enforced_on_service_identity_route(client, iam_
             permissions=[],
             status="active",
             authorization_version=1,
+            attributes={
+                "email_verified": True,
+                "onboarding_completed": True,
+                "organization_id": "org-iam-tenant",
+            },
+        ))
+        session.merge(OrganizationMembership(
+            id="membership-iam-limited",
+            tenant_id="iam-tenant",
+            organization_id="org-iam-tenant",
+            user_id="iam_limited",
+            role="member",
+            active=True,
         ))
         session.commit()
 

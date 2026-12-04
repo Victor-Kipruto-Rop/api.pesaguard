@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import importlib
 
+import pytest
+from flask import Flask
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -22,6 +24,34 @@ def test_legacy_organization_imports_use_domain_modules():
         "pesaguard.modules.organizations.presentation.routes"
     )
     assert legacy_routes is canonical_routes
+
+
+def test_organization_routes_use_the_host_session_factory():
+    routes = importlib.import_module(
+        "pesaguard.modules.organizations.presentation.routes"
+    )
+    app = Flask(__name__)
+
+    def session_factory():
+        return object()
+
+    routes.configure_organization_session_factory(app, session_factory)
+
+    with app.app_context():
+        assert routes._resolve_session_factory() is session_factory
+
+
+def test_organization_routes_require_a_configured_host_session_factory():
+    routes = importlib.import_module(
+        "pesaguard.modules.organizations.presentation.routes"
+    )
+    app = Flask(__name__)
+
+    with app.app_context(), pytest.raises(RuntimeError, match="not configured"):
+        routes._resolve_session_factory()
+
+    with pytest.raises(RuntimeError, match="application context"):
+        routes._resolve_session_factory()
 
 
 def _build_service():

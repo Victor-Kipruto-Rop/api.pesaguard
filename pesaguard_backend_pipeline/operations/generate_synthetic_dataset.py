@@ -16,8 +16,7 @@ BACKEND = Path(__file__).resolve().parents[1]
 if str(BACKEND) not in sys.path:
     sys.path.insert(0, str(BACKEND))
 
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
+from pesaguard.infrastructure.database import create_database_engine, create_session_factory
 
 from environment import runtime_environment
 from models import (
@@ -300,10 +299,14 @@ def main() -> int:
     if not database_url:
         raise RuntimeError("DATABASE_URL must explicitly target the disposable test database")
 
-    engine = create_engine(database_url, pool_pre_ping=True)
+    engine = create_database_engine(
+        database_url,
+        pool_pre_ping=True,
+        sqlite_pool_mode="sqlalchemy_default",
+    )
     try:
         Base.metadata.create_all(engine)
-        build_dataset(sessionmaker(bind=engine, expire_on_commit=False))
+        build_dataset(create_session_factory(engine, expire_on_commit=False))
         print(json.dumps({
             "tenant_id": TENANT_ID,
             "transactions": 50,

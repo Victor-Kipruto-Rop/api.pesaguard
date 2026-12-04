@@ -47,12 +47,18 @@ def test_session_policy_uses_role_based_limits_and_trusted_device_caps():
 
 def test_session_creation_renewal_device_logout_and_global_logout(client):
     email = "session-user@example.com"
-    tenant_id = "session-tenant"
+    tenant_id = "default"
     _clean(email, tenant_id)
 
     registration = client.post(
         "/auth/register",
-        json={"username": "session-user", "email": email, "password": "StrongPass123!", "tenant_id": tenant_id},
+        json={
+            "username": "session-user",
+            "email": email,
+            "password": "StrongPass123!",
+            "tenant_id": tenant_id,
+            "terms_accepted": True,
+        },
     ).get_json()
     with SessionLocal() as session:
         account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
@@ -64,6 +70,9 @@ def test_session_creation_renewal_device_logout_and_global_logout(client):
     )
     assert verified.status_code == 200
     first = verified.get_json()
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
+        assert account.status == "active"
     first_headers = {"Authorization": f"Bearer {first['access_token']}"}
     assert len(first["session_id"].removeprefix("sess_")) >= 40
     assert "refresh_token" not in first
@@ -155,11 +164,17 @@ def test_session_creation_renewal_device_logout_and_global_logout(client):
 
 def test_refresh_token_lifetime_is_capped_by_role_and_session_absolute_expiry(client):
     email = "session-refresh-policy@example.com"
-    tenant_id = "session-refresh-policy-tenant"
+    tenant_id = "default"
     _clean(email, tenant_id)
     registration = client.post(
         "/auth/register",
-        json={"username": "session-refresh-policy", "email": email, "password": "StrongPass123!", "tenant_id": tenant_id},
+        json={
+            "username": "session-refresh-policy",
+            "email": email,
+            "password": "StrongPass123!",
+            "tenant_id": tenant_id,
+            "terms_accepted": True,
+        },
     ).get_json()
     verified = client.post(
         "/auth/verify-email",
@@ -204,11 +219,17 @@ def test_refresh_token_lifetime_is_capped_by_role_and_session_absolute_expiry(cl
 
 def test_idle_expiry_marks_session_expired_and_rejects_access(client):
     email = "session-idle-expiry@example.com"
-    tenant_id = "session-idle-expiry-tenant"
+    tenant_id = "default"
     _clean(email, tenant_id)
     registration = client.post(
         "/auth/register",
-        json={"username": "session-idle-expiry", "email": email, "password": "StrongPass123!", "tenant_id": tenant_id},
+        json={
+            "username": "session-idle-expiry",
+            "email": email,
+            "password": "StrongPass123!",
+            "tenant_id": tenant_id,
+            "terms_accepted": True,
+        },
     ).get_json()
     verified = client.post(
         "/auth/verify-email",

@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from pesaguard.integrations.mpesa.configuration import (
     MpesaConfigurationError,
     MpesaConfigurationService,
+    _queue_integration_catalog_email,
 )
 
 SERVICE_CODES = ("C2B", "STK_PUSH", "B2C", "B2B", "REVERSAL")
@@ -32,20 +33,9 @@ SERVICE_CALLBACKS = {
     "REVERSAL": ("result", "timeout"),
 }
 CALLBACK_SERVICE_NAMES = {
-    "online_payments": "STK_PUSH",
-    "checkout": "STK_PUSH",
-    "customer_payments": "STK_PUSH",
     "receive_payments": "C2B",
     "collect_payments": "C2B",
     "customer_collections": "C2B",
-    "supplier_payouts": "B2C",
-    "customer_disbursements": "B2C",
-    "payroll": "B2C",
-    "bulk_payouts": "B2C",
-    "business_payments": "B2B",
-    "supplier_settlements": "B2B",
-    "business_transfers": "B2B",
-    "payment_reversals": "REVERSAL",
 }
 SERVICE_LABELS = {
     "C2B": "Customer-to-business collections",
@@ -81,12 +71,7 @@ def detect_mpesa_services(
         if use_case in CALLBACK_SERVICE_NAMES
     }
 
-    industry_rules = {
-        "STK_PUSH": {"e_commerce", "ecommerce", "retail", "hospitality", "education"},
-        "B2C": {"payroll", "logistics", "insurance"},
-        "B2B": {"wholesale", "manufacturing", "distribution"},
-        "REVERSAL": set(),
-    }
+    industry_rules: dict[str, set[str]] = {}
     results: dict[str, dict[str, Any]] = {}
     for service_code in SERVICE_CODES:
         reasons: list[str] = []
@@ -340,6 +325,8 @@ class MpesaIntegrationService:
                     service.detection_reason = detection["reason"]
                 service.updated_at = now
 
+                if service_code != "C2B":
+                    continue
                 for callback_type in SERVICE_CALLBACKS[service_code]:
                     callback = session.query(MpesaCallbackEndpoint).filter_by(
                         tenant_id=tenant_id,
@@ -633,8 +620,8 @@ class MpesaIntegrationService:
             )
         if service_code != "C2B":
             raise MpesaConfigurationError(
-                "service_authorization_requires_review",
-                "This service requires separate Safaricom approval and cannot be verified without a transaction.",
+                "service_out_of_scope",
+                "PesaGuard does not initiate or control Daraja payment operations.",
                 409,
             )
         now = datetime.now(UTC)
@@ -753,12 +740,48 @@ class MpesaIntegrationService:
                 ).with_for_update().one_or_none()
                 if provider is not None:
                     health = dict(provider.health_details or {})
+                    previously_connected = provider.connection_status == "connected"
+                    if previously_connected or not isinstance(health.get("degraded_since"), str):
+                        health["degraded_since"] = now.isoformat()
                     health["connection_test_status"] = "failed"
                     health["connection_test_error"] = safe_error_code[:64]
                     provider.connection_status = "failed"
                     provider.health_status = "degraded"
                     provider.health_details = health
                     provider.updated_at = now
+                    if previously_connected:
+                        organization = session.query(Organization).filter_by(
+                            id=organization_id,
+                            tenant_id=tenant_id,
+                        ).one_or_none()
+                        _queue_integration_catalog_email(
+                            session,
+                            tenant_id=tenant_id,
+                            actor_id=log.requested_by,
+                            organization_name=organization.name if organization else "Your organization",
+                            key="mpesa_connection_degraded",
+                            event_id=f"{integration.id}:{log.id}",
+                            event_timestamp=now,
+                            details={
+                                "integration_reference": integration.id,
+                                "affected_component": SERVICE_LABELS.get(
+                                    log.service_code,
+                                    "M-Pesa connection verification",
+                                ),
+                                "incident_reference": log.id,
+                                "degradation_start_timestamp": now,
+                                "current_integration_status": "Degraded",
+                                "known_customer_impact": (
+                                    "Payments using this integration could be delayed while "
+                                    "the connection is unavailable."
+                                ),
+                                "recommended_action": (
+                                    "Review the connection health and verify the saved credentials "
+                                    "and callback configuration."
+                                ),
+                                "status_page_link": "https://app.pesaguard.co.ke/workspace",
+                            },
+                        )
             session.commit()
         except Exception:
             session.rollback()
@@ -835,6 +858,7 @@ class MpesaIntegrationService:
             ).with_for_update().one_or_none()
             if integration is None or log is None or service is None:
                 raise MpesaConfigurationError("configuration_not_found", "M-Pesa integration not found.", 404)
+            previously_connected = integration.status == "connected"
             integration.status = "connected"
             integration.updated_at = now
             service.configuration_status = "CONFIGURED"
@@ -862,6 +886,30 @@ class MpesaIntegrationService:
                 "verifiedAt": now.isoformat(),
             }
             log.completed_at = now
+            if not previously_connected and log.requested_by:
+                organization = session.query(Organization).filter_by(
+                    id=organization_id,
+                    tenant_id=tenant_id,
+                ).one_or_none()
+                if organization is not None:
+                    _queue_integration_catalog_email(
+                        session,
+                        tenant_id=tenant_id,
+                        actor_id=log.requested_by,
+                        organization_name=organization.name,
+                        key="mpesa_connection_established",
+                        event_id=verification_id,
+                        event_timestamp=now,
+                        details={
+                            "integration_reference": integration.id,
+                            "environment": environment.capitalize(),
+                            "connection_confirmation": "Daraja accepted the credentials and registered C2B callbacks.",
+                            "validation_timestamp": now,
+                            "successfully_validated_capabilities": "C2B confirmation and validation callbacks.",
+                            "integration_status": "Connected.",
+                            "next_steps": "Monitor callback delivery and complete a test transaction.",
+                        },
+                    )
             session.commit()
             return {"status": "verified"}
         except Exception:
@@ -929,6 +977,12 @@ class MpesaIntegrationService:
             ).with_for_update().one_or_none()
             if service is None:
                 raise MpesaConfigurationError("service_not_found", "The requested M-Pesa service was not found.", 404)
+            if enabled and service_code != "C2B":
+                raise MpesaConfigurationError(
+                    "service_out_of_scope",
+                    "PesaGuard records and reconciles M-Pesa transaction data; it does not initiate payments.",
+                    409,
+                )
             if enabled and service_code in {"B2C", "B2B", "REVERSAL"}:
                 raise MpesaConfigurationError(
                     "service_correlation_pending",

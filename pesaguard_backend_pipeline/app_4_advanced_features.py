@@ -29,7 +29,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 from io import BytesIO
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, List, Optional
 from urllib.parse import quote, urlencode, urlparse
 
 import jwt
@@ -56,13 +56,13 @@ from flask import Flask, Response, jsonify, redirect, request, g, send_file
 from sqlalchemy import func, or_
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm.attributes import flag_modified
 from werkzeug.utils import secure_filename
 from werkzeug.exceptions import HTTPException
 
 from pesaguard_backend_pipeline.webhook_manager import WebhookManager
-from pesaguard_backend_pipeline.auth_rbac import AuthenticationUnavailable, AuthRBAC, IdentityAccessService, RefreshTokenRotationInProgress, _jwt_signing_key, configure_revocation_store, dev_auth_bypass_active_for_request, dev_auth_bypass_principal, require_auth, require_tenant_access, require_resource_access, get_current_user, session_policy_for_roles
+from pesaguard_backend_pipeline.auth_rbac import AuthenticationUnavailable, AuthRBAC, IdentityAccessService, RefreshTokenRotationInProgress, _ensure_revocation_store_ready, _jwt_signing_key, configure_revocation_store, dev_auth_bypass_active_for_request, dev_auth_bypass_principal, require_auth, require_tenant_access, require_resource_access, get_current_user, session_policy_for_roles
 from pesaguard_backend_pipeline.rate_limiter import ENABLE_REDIS_RATE_LIMITING, RateLimiter, rate_limit, get_rate_limit_status
 from pesaguard_backend_pipeline.email_service import EmailService
 from pesaguard_backend_pipeline.escalation_engine import EscalationEngine
@@ -71,6 +71,31 @@ from pesaguard_backend_pipeline.search_engine import AdvancedSearchEngine
 from pesaguard_backend_pipeline.action_audit import ActionAuditEntry
 from pesaguard_backend_pipeline.onboarding_roles import ASSISTED_ONBOARDING_REPRESENTATIVE_ROLES
 from pesaguard.infrastructure.database import create_database_engine, create_session_factory
+from pesaguard.modules.identity.google_oidc import (
+    GoogleOIDCError,
+    verify_google_id_token,
+)
+from pesaguard.modules.identity.account_projection import (
+    identity_status as _identity_status,
+    upsert_user_identity as _upsert_user_identity_projection,
+)
+from pesaguard.modules.identity.device_identity import (
+    browser_and_os as _browser_and_os,
+    upsert_device_identity as _upsert_device_identity,
+)
+from pesaguard.modules.identity.session_records import add_user_session
+from pesaguard.modules.identity.google_oauth_client import (
+    GOOGLE_TOKEN_ENDPOINT,
+    exchange_code_for_id_token,
+)
+from pesaguard.modules.identity.google_oauth_state import (
+    consume_oauth_state,
+    create_oauth_state,
+)
+from pesaguard.modules.identity.google_oauth_accounts import (
+    GoogleSignIn,
+    link_google_account,
+)
 from pesaguard_backend_pipeline.models import (
     Base,
     Discrepancy,
@@ -82,6 +107,7 @@ from pesaguard_backend_pipeline.models import (
     OnboardingEvidenceDocument,
     OnboardingSubmission,
     OnboardingSubmissionRevision,
+    OnboardingVerificationRequest,
     OnboardingApplicationDecision,
     OnboardingInformationRequest,
     OnboardingReapplication,
@@ -113,7 +139,6 @@ from pesaguard_backend_pipeline.models import (
     Team,
     UserSession,
     ApiKeyRecord,
-    OIDCProvider,
     MFAChallenge,
     PasswordlessChallenge,
     PlatformIdentity,
@@ -132,21 +157,21 @@ from pesaguard_backend_pipeline.models import (
 )
 from pesaguard_backend_pipeline.tenant_settings import TenantSettingsStore
 from pesaguard_backend_pipeline.data_protection import encrypt_value, decrypt_value
-from pesaguard_backend_pipeline.communications.domain import issue_otp, verify_otp, OtpRateLimited
+from pesaguard.modules.identity.otp import OtpRateLimited, issue_otp, verify_otp
+from pesaguard.modules.identity.email import normalize_email as _normalize_registration_email
 from pesaguard_backend_pipeline.communications.models import CommunicationOtpChallenge
 from pesaguard_backend_pipeline.communications.mailer import (
     AccessUpdatedEmail,
     MailResult,
     OnboardingSavedReminderEmail,
     VerificationStatusEmail,
-    WorkspaceActivatedEmail,
     dispatch_email_template,
     send_account_notice_email,
     send_credentials_changed_email,
+    send_email_change_verification_email,
     send_excess_otp_attempts_email,
     send_login_security_otp_email,
     send_new_login_detected_email,
-    send_password_changed_email,
     send_password_reset_email,
     send_password_reset_otp_email,
     send_resend_otp_email,
@@ -168,10 +193,13 @@ if getattr(app, "_got_first_request", False):
     app._got_first_request = False
 
 from pesaguard_backend_pipeline.onboarding_workflow_routes import (
+    _activation_email_notification,
+    _enqueue_workspace_activation_email,
     _event as _onboarding_event,
     _notify as _onboarding_notify,
     _serialize_information_request,
     bp as onboarding_workflow_bp,
+    configure_onboarding_session_factory,
 )
 from pesaguard_backend_pipeline.assisted_onboarding_intake import (
     create_assisted_onboarding_blueprint,
@@ -245,6 +273,7 @@ def _instrument_engine_query_timing(engine) -> None:
 engine = create_db_engine(DATABASE_URL)
 SessionLocal = create_session_factory(engine)
 configure_revocation_store(engine, SessionLocal)
+configure_onboarding_session_factory(app, SessionLocal)
 
 email_service = EmailService()
 settings_store = TenantSettingsStore()
@@ -264,127 +293,6 @@ ERROR_CODE_TAXONOMY = {
 
 def _request_id_value() -> str:
     return request.headers.get("X-Request-ID") or request.headers.get("X-Correlation-ID") or str(uuid.uuid4())
-
-
-def _provider_trust_policy_for_tenant(tenant_id: Optional[str] = None) -> Dict[str, Any]:
-    """Return the tenant's external-IdP trust policy with sensible provider defaults."""
-    tenant_key = tenant_id or request.args.get("tenant_id") or os.getenv("TENANT_ID") or "default"
-    provider_family = str(os.getenv("OIDC_PROVIDER_FAMILY", "")).strip().lower() or "generic"
-    env_issuer = str(os.getenv("OIDC_ISSUER", "")).strip()
-    env_jwks = str(os.getenv("OIDC_JWKS_URI", "")).strip()
-
-    def _normalize_list(values: Iterable[str]) -> List[str]:
-        return [str(item).strip() for item in values if str(item).strip()]
-
-    policy = {
-        "provider_type": "oidc",
-        "allowed_issuers": _normalize_list((os.getenv("OIDC_ALLOWED_ISSUERS", "")).split(",")),
-        "allowed_jwks_hosts": _normalize_list(item.strip().lower() for item in (os.getenv("OIDC_ALLOWED_JWKS_HOSTS", "")).split(",")),
-        "allow_legacy_pkce": True,
-        "pin_jwks": os.getenv("OIDC_PIN_JWKS", "1") == "1",
-        "require_verified_email": os.getenv("OIDC_REQUIRE_VERIFIED_EMAIL", "1") == "1",
-        "require_mfa": os.getenv("OIDC_REQUIRE_MFA", "0") == "1",
-        "saml_entity_id": os.getenv("SAML_ENTITY_ID") or None,
-        "allowed_saml_idps": _normalize_list((os.getenv("SAML_ALLOWED_IDPS", "")).split(",")),
-        "provider_family": provider_family,
-    }
-
-    if provider_family == "okta":
-        issuer_hint = env_issuer or "https://{tenant}.okta.com/oauth2/default"
-        if "{tenant}" in issuer_hint and tenant_key and tenant_key != "default":
-            issuer_hint = issuer_hint.format(tenant=tenant_key)
-        policy["allowed_issuers"].append(issuer_hint.rstrip("/"))
-        if "okta.com" in issuer_hint:
-            policy["allowed_jwks_hosts"].append(issuer_hint.split("//", 1)[-1].split("/", 1)[0].lower())
-    elif provider_family == "auth0":
-        issuer_hint = env_issuer or "https://{tenant}.auth0.com"
-        if "{tenant}" in issuer_hint and tenant_key and tenant_key != "default":
-            issuer_hint = issuer_hint.format(tenant=tenant_key)
-        policy["allowed_issuers"].append(issuer_hint.rstrip("/"))
-        if "auth0.com" in issuer_hint:
-            policy["allowed_jwks_hosts"].append(issuer_hint.split("//", 1)[-1].split("/", 1)[0].lower())
-    elif provider_family == "google":
-        policy["allowed_issuers"].extend(["https://accounts.google.com", "https://openidconnect.googleapis.com/"])
-        policy["allowed_jwks_hosts"].extend(["accounts.google.com", "www.googleapis.com", "openidconnect.googleapis.com"])
-        policy["pin_jwks"] = bool(env_jwks) or True
-
-    policy["allowed_issuers"] = list(dict.fromkeys(policy["allowed_issuers"]))
-    policy["allowed_jwks_hosts"] = list(dict.fromkeys(host.lower() for host in policy["allowed_jwks_hosts"]))
-
-    try:
-        tenant_cfg = settings_store.get(str(tenant_key)) if hasattr(settings_store, "get") else {}
-        if isinstance(tenant_cfg, dict):
-            external_policy = tenant_cfg.get("external_idp_policy") or tenant_cfg.get("sso_policy") or {}
-            if isinstance(external_policy, dict):
-                for key, value in external_policy.items():
-                    if value is not None:
-                        policy[key] = value
-    except Exception:
-        logger.debug("No tenant trust policy configured for %s; using env defaults.", tenant_key)
-
-    return policy
-
-
-def _validate_provider_trust_policy(tenant_id: Optional[str], policy: Optional[Dict[str, Any]], metadata: Optional[Dict[str, Any]]) -> bool:
-    """Enforce tenant-specific provider trust rules for OIDC or SAML providers."""
-    provider_policy = (policy or _provider_trust_policy_for_tenant(tenant_id)) or {}
-    provider_type = str(provider_policy.get("provider_type", "oidc")).lower()
-    metadata = metadata or {}
-
-    if provider_type == "saml":
-        return _validate_saml_provider_policy(provider_policy, metadata)
-
-    issuer = str(metadata.get("issuer") or provider_policy.get("issuer") or "").strip()
-    allowed_issuers = {str(item).strip() for item in (provider_policy.get("allowed_issuers") or []) if str(item).strip()}
-    if allowed_issuers and issuer and issuer not in allowed_issuers:
-        return False
-
-    jwks_uri = str(metadata.get("jwks_uri") or provider_policy.get("jwks_uri") or "").strip()
-    if jwks_uri:
-        allowed_hosts = {
-            str(item).strip().lower() for item in (provider_policy.get("allowed_jwks_hosts") or []) if str(item).strip()
-        }
-        if allowed_hosts:
-            host = (jwks_uri.split("//", 1)[-1].split("/", 1)[0]).split(":", 1)[0].lower()
-            if host not in allowed_hosts:
-                return False
-
-    if provider_policy.get("pin_jwks"):
-        expected_jwks = str(provider_policy.get("jwks_uri") or "").strip()
-        if expected_jwks and jwks_uri and jwks_uri.lower() != expected_jwks.lower():
-            return False
-
-    if provider_policy.get("require_verified_email") and metadata.get("email_verified") is False:
-        return False
-
-    if provider_policy.get("review_required") and not str(provider_policy.get("approved_by") or "").strip():
-        return False
-
-    return True
-
-
-def _validate_saml_provider_policy(provider_policy: Optional[Dict[str, Any]], metadata: Optional[Dict[str, Any]] = None) -> bool:
-    """Validate SAML IdP trust policy requirements. This is intentionally explicit and fail-closed."""
-    provider = provider_policy or {}
-    if str(provider.get("provider_type", "")).lower() != "saml":
-        return True
-
-    metadata = metadata or {}
-    entity_id = str(provider.get("entity_id") or metadata.get("entity_id") or metadata.get("issuer") or "").strip()
-    if not entity_id:
-        return False
-
-    allowed = {str(item).strip() for item in (provider.get("allowed_saml_idps") or []) if str(item).strip()}
-    if allowed and entity_id not in allowed:
-        return False
-
-    if provider.get("require_signed_assertions") and not bool(metadata.get("want_authn_requests_signed") or metadata.get("signed_assertions") or metadata.get("x509_cert")):
-        return False
-
-    if provider.get("require_explicit_entity_id") and not str(provider.get("entity_id") or metadata.get("entity_id") or "").strip():
-        return False
-
-    return True
 
 
 def _redis_fail_closed_config() -> Dict[str, Any]:
@@ -636,21 +544,304 @@ def _send_login_detected_alert_for_email(user_id: str, email: Optional[str], log
 
 
 def _send_login_detected_alert(user_record: UserAccount, login_session_id: str) -> None:
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(
+            id=user_record.id,
+            tenant_id=user_record.tenant_id,
+        ).one_or_none()
+        login_session = session.query(UserSession).filter_by(
+            id=login_session_id,
+            tenant_id=user_record.tenant_id,
+            user_id=user_record.id,
+        ).one_or_none()
+        session_metadata = (
+            login_session.session_metadata
+            if login_session and isinstance(login_session.session_metadata, dict)
+            else {}
+        )
+        risk = session_metadata.get("risk") if isinstance(session_metadata.get("risk"), dict) else {}
+        signals = risk.get("signals") if isinstance(risk.get("signals"), dict) else {}
+        if account is not None and login_session is not None and signals.get("new_device") is True:
+            attributes = account.attributes if isinstance(account.attributes, dict) else {}
+            if (
+                attributes.get("email_verified") is True
+                and isinstance(account.email, str)
+                and account.email.strip()
+            ):
+                user_agent = str(login_session.user_agent or "")
+                browser, operating_system = _browser_and_os(user_agent)
+                user_agent_lower = user_agent.lower()
+                device_type = (
+                    "Tablet"
+                    if "ipad" in user_agent_lower
+                    else "Mobile device"
+                    if any(marker in user_agent_lower for marker in ("iphone", "android", "mobile"))
+                    else "Computer"
+                )
+                location = (
+                    login_session.location_info
+                    if isinstance(login_session.location_info, dict)
+                    else {}
+                )
+                sign_in_timestamp = login_session.issued_at
+                if sign_in_timestamp.tzinfo is None:
+                    sign_in_timestamp = sign_in_timestamp.replace(tzinfo=timezone.utc)
+                else:
+                    sign_in_timestamp = sign_in_timestamp.astimezone(timezone.utc)
+                details = {
+                    "recipient_s_name": account.username,
+                    "sign_in_timestamp": sign_in_timestamp,
+                    "device_type": device_type,
+                    "browser": browser,
+                    "operating_system": operating_system,
+                    "security_notification_explanation": (
+                        "This alert was sent because your PesaGuard account was accessed "
+                        "from a device not previously associated with it."
+                    ),
+                    "instructions_if_the_sign_in_is_unfamiliar": (
+                        "If this was not you, reset your password and review active sessions "
+                        "from your account security settings."
+                    ),
+                }
+                country = str(location.get("country") or "").strip()
+                if country and len(country) <= 64:
+                    details["approximate_location_if_safely_available"] = country
+                from pesaguard_backend_pipeline.communications.email_catalog import (
+                    queue_catalog_email_for_account,
+                )
+
+                try:
+                    notification = queue_catalog_email_for_account(
+                        session,
+                        key="new_device_sign_in",
+                        tenant_id=account.tenant_id,
+                        account=account,
+                        event_id=login_session.id,
+                        action_url="https://app.pesaguard.co.ke/dashboard",
+                        details=details,
+                        event_timestamp=sign_in_timestamp,
+                        idempotency_key=f"new-device-sign-in/{account.id}/{login_session.id}",
+                    )
+                    if notification is None:
+                        logger.warning(
+                            "New-device sign-in alert suppressed (user_id=%s, session_id=%s).",
+                            account.id,
+                            login_session.id,
+                        )
+                    else:
+                        session.commit()
+                    return
+                except (SQLAlchemyError, ValueError) as error:
+                    session.rollback()
+                    logger.error(
+                        "New-device sign-in alert could not be queued (user_id=%s, session_id=%s, error_type=%s).",
+                        account.id,
+                        login_session.id,
+                        type(error).__name__,
+                    )
+                    return
     _send_login_detected_alert_for_email(user_record.id, user_record.email, login_session_id)
 
 
-def _send_password_changed_alert(user_id: str, email: Optional[str], event_id: str) -> None:
-    email = str(email or "").strip()
-    if not email:
+def _queue_suspicious_sign_in_alert(
+    user_record: UserAccount,
+    risk_result: Dict[str, Any],
+) -> None:
+    signals = risk_result.get("signals")
+    if not isinstance(signals, dict):
         return
-    result = send_password_changed_email(to=email, user_id=user_id, event_id=event_id)
-    if not result.ok:
-        logger.error(
-            "Password change alert delivery failed (user_id=%s, event_id=%s, error_code=%s).",
-            user_id,
-            event_id,
-            result.error_code or "EMAIL_DELIVERY_FAILED",
+    signal_labels = {
+        "credential_compromise": "possible credential compromise",
+        "suspicious_ip": "sign-in from a suspicious network",
+        "impossible_travel": "impossible-travel pattern",
+        "high_risk_session": "high-risk session history",
+        "revoked_device": "attempt from a revoked device",
+    }
+    detected = sorted(
+        label for signal, label in signal_labels.items() if signals.get(signal) is True
+    )
+    if not detected:
+        return
+
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(
+            id=user_record.id,
+            tenant_id=user_record.tenant_id,
+        ).one_or_none()
+        if account is None:
+            return
+        detected_at = _now_utc()
+        event_id = (
+            f"{account.id}:suspicious-sign-in:"
+            f"{detected_at.strftime('%Y%m%d')}"
         )
+        user_agent = str(request.headers.get("User-Agent") or "")
+        browser, operating_system = _browser_and_os(user_agent)
+        details = {
+            "recipient_s_name": account.username,
+            "security_alert_classification": ", ".join(detected),
+            "detection_timestamp": detected_at,
+            "device_browser_information": f"{browser} on {operating_system}",
+            "safe_explanation_of_the_suspicious_activity": (
+                "PesaGuard detected sign-in activity that requires your attention. "
+                "This signal is not proof that your account was compromised."
+            ),
+            "recommended_account_protection_steps": (
+                "If you do not recognize this activity, request a password reset, "
+                "review active sessions, and contact PesaGuard support."
+            ),
+            "password_reset_link": "https://app.pesaguard.co.ke/auth/forgot-password",
+            "support_security_reporting_link": "https://www.pesaguard.co.ke/contact",
+        }
+        from pesaguard_backend_pipeline.communications.email_catalog import (
+            queue_catalog_email_for_account,
+        )
+
+        try:
+            notification = queue_catalog_email_for_account(
+                session,
+                key="suspicious_sign_in",
+                tenant_id=account.tenant_id,
+                account=account,
+                event_id=event_id,
+                action_url="https://app.pesaguard.co.ke/dashboard",
+                details=details,
+                event_timestamp=detected_at,
+                idempotency_key=f"suspicious-sign-in/{account.id}/{detected_at:%Y%m%d}",
+            )
+            if notification is None:
+                logger.warning(
+                    "Suspicious sign-in alert suppressed (user_id=%s, event_id=%s).",
+                    account.id,
+                    event_id,
+                )
+            else:
+                session.commit()
+        except (SQLAlchemyError, ValueError) as error:
+            session.rollback()
+            logger.error(
+                "Suspicious sign-in alert could not be queued (user_id=%s, event_id=%s, error_type=%s).",
+                account.id,
+                event_id,
+                type(error).__name__,
+            )
+
+
+def _send_password_changed_alert(
+    user_id: str,
+    tenant_id: str,
+    email: Optional[str],
+    event_id: str,
+) -> None:
+    recipient = str(email or "").strip().lower()
+    if not recipient:
+        return
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(
+            id=user_id,
+            tenant_id=tenant_id,
+        ).one_or_none()
+        attributes = account.attributes if account and isinstance(account.attributes, dict) else {}
+        if (
+            account is None
+            or str(account.email or "").strip().lower() != recipient
+            or attributes.get("email_verified") is not True
+        ):
+            logger.warning(
+                "Password change alert not queued (user_id=%s, reason=verified_account_unavailable).",
+                user_id,
+            )
+            return
+
+        event_timestamp = _now_utc()
+        from communications.email_catalog import queue_catalog_email_for_account
+
+        try:
+            notification = queue_catalog_email_for_account(
+                session,
+                key="password_changed",
+                tenant_id=tenant_id,
+                account=account,
+                event_id=event_id,
+                event_timestamp=event_timestamp,
+                idempotency_key=f"password-changed/{user_id}/{event_id}",
+                details={
+                    "recipient_s_name": (
+                        str(attributes.get("display_name") or "").strip()
+                        or account.username
+                    ),
+                    "confirmation_of_successful_password_change": (
+                        "Your password was changed successfully."
+                    ),
+                    "account_email": recipient,
+                    "change_timestamp": event_timestamp,
+                    "instructions_if_the_change_was_unauthorized": (
+                        "If you did not make this change, reset your password and contact support immediately."
+                    ),
+                    "account_recovery_link": "https://app.pesaguard.co.ke/forgot-password",
+                    "session_security_information_where_appropriate": (
+                        "Previous sessions were revoked. Sign in again on your devices."
+                    ),
+                },
+            )
+            if notification is None:
+                logger.warning(
+                    "Password change alert suppressed by communication policy (user_id=%s).",
+                    user_id,
+                )
+                return
+            session.commit()
+        except (SQLAlchemyError, ValueError) as error:
+            session.rollback()
+            logger.error(
+                "Password change alert could not be queued (user_id=%s error_type=%s).",
+                user_id,
+                type(error).__name__,
+            )
+
+
+def _queue_mfa_security_email(
+    session,
+    account: UserAccount,
+    *,
+    key: str,
+    event_id: str,
+    event_timestamp: datetime,
+    details: Dict[str, Any],
+) -> bool:
+    attributes = account.attributes if isinstance(account.attributes, dict) else {}
+    if attributes.get("email_verified") is not True:
+        logger.warning(
+            "MFA security email not queued (user_id=%s reason=email_not_verified).",
+            account.id,
+        )
+        return False
+    from communications.email_catalog import queue_catalog_email_for_account
+
+    notification = queue_catalog_email_for_account(
+        session,
+        key=key,
+        tenant_id=account.tenant_id,
+        account=account,
+        event_id=event_id,
+        event_timestamp=event_timestamp,
+        template_variables={"event_timezone": "UTC"},
+        details={
+            "recipient_s_name": (
+                str(attributes.get("display_name") or "").strip()
+                or account.username
+            ),
+            **details,
+        },
+    )
+    if notification is None:
+        logger.warning(
+            "MFA security email suppressed by communication policy (user_id=%s template=%s).",
+            account.id,
+            key,
+        )
+        return False
+    return True
 
 
 def _send_excess_otp_attempt_alert(
@@ -719,21 +910,6 @@ def _distance_km(first: Dict[str, Any], second: Dict[str, Any]) -> Optional[floa
     delta_lat, delta_lon = lat2 - lat1, lon2 - lon1
     value = math.sin(delta_lat / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin(delta_lon / 2) ** 2
     return 6371.0 * 2 * math.atan2(math.sqrt(value), math.sqrt(max(0.0, 1 - value)))
-
-
-def _browser_and_os(user_agent: Optional[str]) -> tuple[str, str]:
-    agent = str(user_agent or "")[:2048]
-    browser = "Unknown browser"
-    for marker, label in (("Edg/", "Edge"), ("OPR/", "Opera"), ("Firefox/", "Firefox"), ("Chrome/", "Chrome"), ("Safari/", "Safari")):
-        if marker in agent:
-            browser = label
-            break
-    operating_system = "Unknown OS"
-    for marker, label in (("Windows", "Windows"), ("Android", "Android"), ("iPhone", "iOS"), ("iPad", "iPadOS"), ("Mac OS", "macOS"), ("Linux", "Linux")):
-        if marker in agent:
-            operating_system = label
-            break
-    return browser, operating_system
 
 
 def require_privileged_operation_mfa(view_func):
@@ -815,78 +991,6 @@ def require_privileged_operation_mfa(view_func):
             db_session.close()
         return view_func(*args, **kwargs)
     return guarded
-
-
-def _fetch_oidc_metadata(issuer: str) -> Dict[str, Any]:
-    """Fetch and validate the OIDC metadata document from a real provider issuer."""
-    if not issuer:
-        raise ValueError("issuer is required")
-    issuer_url = issuer.strip().rstrip("/")
-    parsed_issuer = urlparse(issuer_url)
-    if parsed_issuer.scheme != "https" or not parsed_issuer.hostname:
-        raise ValueError("OIDC issuer must use HTTPS and include a hostname")
-    metadata_url = f"{issuer_url}/.well-known/openid-configuration"
-    try:
-        response = requests.get(
-            metadata_url,
-            headers={"Accept": "application/json"},
-            timeout=10,
-            allow_redirects=False,
-        )
-        response.raise_for_status()
-        payload = response.json()
-    except (requests.RequestException, ValueError, json.JSONDecodeError) as exc:
-        raise ValueError(f"unable to fetch OIDC metadata for issuer {issuer}: {exc}") from exc
-
-    required_fields = ["issuer", "authorization_endpoint", "token_endpoint", "jwks_uri"]
-    missing = [field for field in required_fields if not payload.get(field)]
-    if missing:
-        raise ValueError(f"OIDC metadata missing required fields: {missing}")
-    return payload
-
-
-def _resolve_oidc_provider(tenant_id: Optional[str] = None, issuer: Optional[str] = None) -> Optional[OIDCProvider]:
-    """Resolve the configured tenant OIDC provider, or fall back to the environment/default issuer when no explicit provider has been registered."""
-    session = SessionLocal()
-    try:
-        query = session.query(OIDCProvider).filter(OIDCProvider.enabled.is_(True))
-        candidate_tenant = tenant_id or request.args.get("tenant_id") or os.getenv("TENANT_ID") or "default"
-        if issuer:
-            provider = query.filter(OIDCProvider.issuer == issuer, OIDCProvider.tenant_id == candidate_tenant).first()
-            if provider:
-                return provider
-        if tenant_id or request.args.get("tenant_id"):
-            provider = query.filter(OIDCProvider.tenant_id == candidate_tenant).order_by(OIDCProvider.created_at.desc()).first()
-            if provider:
-                return provider
-        env_issuer = os.getenv("OIDC_ISSUER") or (request.url_root.rstrip("/") if request.url_root else "https://api.pesaguard.co.ke")
-        provider = query.filter(OIDCProvider.issuer == env_issuer).order_by(OIDCProvider.created_at.desc()).first()
-        if provider:
-            return provider
-        if not issuer and not query.count():
-            return OIDCProvider(
-                id=str(uuid.uuid4()),
-                tenant_id=candidate_tenant,
-                provider_name="default-local-oidc",
-                issuer=env_issuer,
-                authorization_endpoint=f"{env_issuer.rstrip('/')}/auth/sso/oidc/authorize",
-                token_endpoint=f"{env_issuer.rstrip('/')}/auth/sso/oidc/token",
-                userinfo_endpoint=f"{env_issuer.rstrip('/')}/auth/sso/oidc/userinfo",
-                jwks_uri=f"{env_issuer.rstrip('/')}/auth/sso/oidc/jwks",
-                scopes=["openid", "profile", "email"],
-                enabled=True,
-                provider_metadata={
-                    "issuer": env_issuer,
-                    "authorization_endpoint": f"{env_issuer.rstrip('/')}/auth/sso/oidc/authorize",
-                    "token_endpoint": f"{env_issuer.rstrip('/')}/auth/sso/oidc/token",
-                    "userinfo_endpoint": f"{env_issuer.rstrip('/')}/auth/sso/oidc/userinfo",
-                    "jwks_uri": f"{env_issuer.rstrip('/')}/auth/sso/oidc/jwks",
-                    "scopes_supported": ["openid", "profile", "email"],
-                },
-            )
-        return None
-    finally:
-        session.close()
 
 
 def _api_success(payload: Any, status_code: int = 200, meta: Optional[Dict[str, Any]] = None):
@@ -1438,16 +1542,6 @@ def _is_expired(value: Optional[datetime]) -> bool:
     return normalized <= _now_utc()
 
 
-def _identity_status(account_status: str, email_verified: bool) -> str:
-    if account_status == "pending_verification" or not email_verified:
-        return "PENDING_VERIFICATION"
-    if account_status == "locked":
-        return "LOCKED"
-    if account_status in {"suspended", "deactivated", "deleted"}:
-        return account_status.upper()
-    return "ACTIVE"
-
-
 def _upsert_user_identity(
     session,
     account: UserAccount,
@@ -1460,46 +1554,19 @@ def _upsert_user_identity(
     phone: Optional[str] = None,
     phone_verified: Optional[bool] = None,
 ) -> UserIdentity:
-    """Synchronize the canonical identity projection from the credential account."""
-    attrs = dict(account.attributes or {})
-    verified = bool(attrs.get("email_verified", False)) if email_verified is None else email_verified
-    identity = session.get(UserIdentity, account.id)
-    if identity is None:
-        identity = session.query(UserIdentity).filter_by(tenant_id=account.tenant_id, email=account.email).first()
-    if identity is None:
-        identity = UserIdentity(
-            user_id=account.id,
-            tenant_id=account.tenant_id,
-            external_id=f"ext_{uuid.uuid4().hex}",
-            email=account.email,
-            email_verified=verified,
-            email_verified_at=email_verified_at if verified else None,
-            phone=phone,
-            phone_verified=bool(phone_verified) if phone_verified is not None else False,
-            first_name=first_name,
-            last_name=last_name,
-            display_name=display_name or account.username,
-            status=_identity_status(account.status, verified),
-        )
-        session.add(identity)
-    else:
-        identity.email = account.email
-        identity.email_verified = verified
-        if verified and email_verified_at is not None:
-            identity.email_verified_at = email_verified_at
-        if first_name is not None:
-            identity.first_name = first_name
-        if last_name is not None:
-            identity.last_name = last_name
-        if display_name is not None:
-            identity.display_name = display_name
-        if phone is not None:
-            identity.phone = phone
-        if phone_verified is not None:
-            identity.phone_verified = phone_verified
-        identity.status = _identity_status(account.status, verified)
-    identity.updated_at = _now_utc()
-    return identity
+    """Preserve the legacy helper while delegating identity projection ownership."""
+    return _upsert_user_identity_projection(
+        session,
+        account,
+        now=_now_utc(),
+        email_verified=email_verified,
+        email_verified_at=email_verified_at,
+        first_name=first_name,
+        last_name=last_name,
+        display_name=display_name,
+        phone=phone,
+        phone_verified=phone_verified,
+    )
 
 
 def _get_user_account_by_email(email: str, tenant_id: Optional[str] = None) -> Optional[UserAccount]:
@@ -1564,18 +1631,6 @@ def _persist_email_verification(user_record: UserAccount, token: Optional[str] =
     attrs.setdefault("onboarding_completed", False)
     user_record.attributes = attrs
     return generated
-
-
-def _normalize_registration_email(value: Any) -> Optional[str]:
-    """Normalize and validate an email without accepting display-name or control input."""
-    if not isinstance(value, str):
-        return None
-    normalized = value.strip().lower()
-    if len(normalized) > 254 or any(ord(char) < 33 for char in normalized):
-        return None
-    if not re.fullmatch(r"[^@\s]{1,64}@[^@\s]{1,255}\.[^@\s]{2,63}", normalized):
-        return None
-    return normalized
 
 
 def _mask_email(email: Optional[str]) -> Optional[str]:
@@ -1985,7 +2040,10 @@ def _register_local_user(data: Dict[str, Any]) -> Dict[str, Any]:
     username = str(data.get("username") or "").strip()
     email = _normalize_registration_email(data.get("email"))
     password = data.get("password")
-    tenant_id = str(data.get("tenant_id") or "default").strip() or "default"
+    requested_tenant_id = str(data.get("tenant_id") or "").strip()
+    tenant_id = requested_tenant_id or "default"
+    if not re.fullmatch(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$", tenant_id):
+        return {"error": "invalid_request", "message": "tenant_id is invalid."}
     first_name = str(data.get("first_name") or "").strip() or None
     last_name = str(data.get("last_name") or "").strip() or None
     display_name = str(data.get("display_name") or "").strip() or None
@@ -1993,6 +2051,11 @@ def _register_local_user(data: Dict[str, Any]) -> Dict[str, Any]:
 
     if data.get("website") or data.get("company_website"):
         return {"status": "accepted"}
+    if data.get("terms_accepted") is not True:
+        return {
+            "error": "terms_acceptance_required",
+            "message": "Accept the Terms of Service and Privacy Policy to create an account.",
+        }
     if not username or not email or not isinstance(password, str):
         return {"error": "invalid_request", "message": "username, email, and password are required."}
     policy_error = _password_policy_error(password)
@@ -2043,6 +2106,9 @@ def _register_local_user(data: Dict[str, Any]) -> Dict[str, Any]:
                 "display_name": display_name,
                 "phone": phone,
             }
+            existing_attributes["registration_terms_accepted"] = True
+            existing_attributes["registration_terms_accepted_at"] = _now_utc().isoformat()
+            existing.attributes = existing_attributes
             try:
                 verification_token = _create_email_verification_state(
                     session,
@@ -2134,6 +2200,8 @@ def _register_local_user(data: Dict[str, Any]) -> Dict[str, Any]:
             attributes={
                 "email_verified": False,
                 "onboarding_completed": False,
+                "registration_terms_accepted": True,
+                "registration_terms_accepted_at": _now_utc().isoformat(),
                 "failed_login_count": 0,
                 "password_expires_at": (_now_utc() + timedelta(days=int(os.getenv("PESAGUARD_PASSWORD_EXPIRY_DAYS", "90")))).isoformat(),
             },
@@ -2656,7 +2724,7 @@ def _normalize_mfa_policy(
     return None if strict and invalid else policy
 
 
-def _mfa_policy_for_tenant(tenant_id: Optional[str]) -> Dict[str, Any]:
+def _mfa_policy_for_tenant(tenant_id: Optional[str], session=None) -> Dict[str, Any]:
     """Resolve and bound environment-backed defaults and persisted tenant MFA policy."""
     policy = dict(_DEFAULT_MFA_POLICY)
     raw = os.getenv("PESAGUARD_MFA_POLICY", "")
@@ -2669,10 +2737,13 @@ def _mfa_policy_for_tenant(tenant_id: Optional[str]) -> Dict[str, Any]:
             logger.error("PESAGUARD_MFA_POLICY is invalid JSON; using defaults")
 
     if tenant_id:
-        with SessionLocal() as session:
+        if session is None:
+            with SessionLocal() as lookup_session:
+                stored = lookup_session.query(MFAPolicy).filter_by(tenant_id=tenant_id).first()
+        else:
             stored = session.query(MFAPolicy).filter_by(tenant_id=tenant_id).first()
-            if stored is not None and isinstance(stored.policy, dict):
-                policy.update(stored.policy)
+        if stored is not None and isinstance(stored.policy, dict):
+            policy.update(stored.policy)
 
     normalized = _normalize_mfa_policy(policy, tenant_id)
     if normalized is None:
@@ -2704,9 +2775,13 @@ def _record_mfa_event(
     ))
 
 
-def _mfa_is_required(user_record: UserAccount) -> bool:
+def _mfa_is_required(user_record: UserAccount, session=None) -> bool:
     """Require factors only when tenant MFA enrollment enforcement is explicitly enabled."""
-    policy = _mfa_policy_for_tenant(user_record.tenant_id)
+    policy = (
+        _mfa_policy_for_tenant(user_record.tenant_id)
+        if session is None
+        else _mfa_policy_for_tenant(user_record.tenant_id, session=session)
+    )
     roles = {AuthRBAC.normalize_role_name(role) for role in (user_record.roles or [])}
     enforced = os.getenv("PESAGUARD_MFA_ADMIN_ENFORCED", "0").strip().lower() in {"1", "true", "yes"}
     return enforced and bool(roles.intersection(policy["required_for_roles"]))
@@ -2889,7 +2964,14 @@ def _revoke_user_sessions(user_id: str, tenant_id: str, reason: str) -> None:
         AuthRBAC.revoke_session_tokens(session_id, reason=reason)
 
 
-def _issue_refresh_and_access_tokens(user_record: UserAccount, device_id: Optional[str] = None, user_agent: Optional[str] = None, ip_address: Optional[str] = None):
+def _issue_refresh_and_access_tokens(
+    user_record: UserAccount,
+    device_id: Optional[str] = None,
+    user_agent: Optional[str] = None,
+    ip_address: Optional[str] = None,
+    *,
+    database_session=None,
+):
     session_id = _new_session_id()
     roles = list(user_record.roles or []) or ["operator"]
     attrs = dict(user_record.attributes or {})
@@ -2905,6 +2987,7 @@ def _issue_refresh_and_access_tokens(user_record: UserAccount, device_id: Option
         organization_id=organization_id,
         email_verified=email_verified,
         onboarding_completed=onboarding_completed,
+        database_session=database_session,
     )
     refresh_token = AuthRBAC.generate_refresh_token(
         user_id=user_record.id,
@@ -2918,6 +3001,7 @@ def _issue_refresh_and_access_tokens(user_record: UserAccount, device_id: Option
         ip_address=ip_address,
         email_verified=email_verified,
         onboarding_completed=onboarding_completed,
+        database_session=database_session,
     )
     return access_token, refresh_token, session_id
 
@@ -2934,13 +3018,13 @@ def _create_session_record(
     mfa_verified: bool = False,
     location_info: Optional[Dict[str, Any]] = None,
     risk_result: Optional[Dict[str, Any]] = None,
+    database_session=None,
 ) -> None:
     now = _now_utc()
     attributes = dict(user_record.attributes or {})
-    roles = AuthRBAC._normalize_roles_for_token(list(user_record.roles or []) or ["operator"])
-    permissions = AuthRBAC._get_permissions_for_roles(roles)
     organization_id = organization_id or str(attributes.get("organization_id") or "").strip() or None
-    session = SessionLocal()
+    owns_database_session = database_session is None
+    session = database_session or SessionLocal()
     try:
         device = None
         if device_id:
@@ -2961,137 +3045,26 @@ def _create_session_record(
             and device.trusted_expires_at
             and not _is_expired(device.trusted_expires_at)
         )
-        session_policy = session_policy_for_roles(roles, trusted_device=trusted_device)
-        absolute_expires_at = now + timedelta(seconds=session_policy["absolute_lifetime_seconds"])
-        session.add(UserSession(
-            id=session_id,
-            tenant_id=user_record.tenant_id,
-            user_id=user_record.id,
-            organization_id=organization_id,
+        add_user_session(
+            session,
+            user_record,
+            now=now,
+            session_id=session_id,
             device_id=device_id,
             user_agent=user_agent,
             ip_address=ip_address,
-            location_info=location_info or {},
-            state="ACTIVE",
-            active=True,
-            issued_at=now,
-            last_activity_at=now,
-            expires_at=min(
-                now + timedelta(seconds=session_policy["idle_timeout_seconds"]),
-                absolute_expires_at,
-            ),
-            absolute_expires_at=absolute_expires_at,
+            organization_id=organization_id,
             authentication_method=authentication_method,
             mfa_verified=mfa_verified,
-            session_metadata={
-                "source": authentication_method,
-                "device_id": device_id,
-                "email_verified": bool(attributes.get("email_verified", False)),
-                "onboarding_completed": bool(attributes.get("onboarding_completed", False)),
-                "roles": roles,
-                "permissions": permissions,
-                "session_policy": session_policy,
-                "risk": {
-                    "score": (risk_result or {}).get("risk_score", 0),
-                    "level": (risk_result or {}).get("risk_level", "low"),
-                    "signals": (risk_result or {}).get("signals", {}),
-                },
-            },
-        ))
-        session.commit()
-    finally:
-        session.close()
-
-
-def _upsert_device_identity(
-    session,
-    user_record: UserAccount,
-    device_id: str,
-    user_agent: Optional[str],
-    ip_address: Optional[str],
-    now: datetime,
-    risk_result: Dict[str, Any],
-) -> DeviceIdentity:
-    """Create or update the user-owned device row under a row lock."""
-    browser, operating_system = _browser_and_os(user_agent)
-    risk_metadata = {
-        "last_risk_score": (risk_result or {}).get("risk_score", 0),
-        "last_risk_level": (risk_result or {}).get("risk_level", "low"),
-        "last_risk_signals": (risk_result or {}).get("signals", {}),
-    }
-    if session.bind is not None and session.bind.dialect.name == "postgresql":
-        statement = postgresql_insert(DeviceIdentity).values(
-            id=f"dev_{hashlib.sha256(f'{user_record.tenant_id}:{user_record.id}:{device_id}'.encode('utf-8')).hexdigest()[:32]}",
-            tenant_id=user_record.tenant_id,
-            user_id=user_record.id,
-            device_id=device_id,
-            device_name=f"{browser} on {operating_system}",
-            browser=browser,
-            operating_system=operating_system,
-            user_agent=str(user_agent or "")[:2048] or None,
-            first_seen_at=now,
-            last_seen_at=now,
-            last_ip_address=ip_address,
-            session_count=1,
-            trusted=False,
-            revoked_at=None,
-            risk_metadata=risk_metadata,
-        ).on_conflict_do_update(
-            index_elements=["tenant_id", "user_id", "device_id"],
-            set_={
-                "browser": browser,
-                "operating_system": operating_system,
-                "user_agent": str(user_agent or "")[:2048] or DeviceIdentity.user_agent,
-                "last_seen_at": now,
-                "last_ip_address": ip_address,
-                "session_count": DeviceIdentity.session_count + 1,
-                "risk_metadata": risk_metadata,
-            },
-            where=DeviceIdentity.revoked_at.is_(None),
-        ).returning(DeviceIdentity)
-        device = session.execute(statement).scalar_one_or_none()
-        if device is None:
-            raise ValueError("revoked device cannot create a new session")
-        return device
-
-    device = session.query(DeviceIdentity).filter_by(
-        tenant_id=user_record.tenant_id,
-        user_id=user_record.id,
-        device_id=device_id,
-    ).with_for_update().one_or_none()
-    if device is None:
-        device = DeviceIdentity(
-            id=f"dev_{hashlib.sha256(f'{user_record.tenant_id}:{user_record.id}:{device_id}'.encode('utf-8')).hexdigest()[:32]}",
-            tenant_id=user_record.tenant_id,
-            user_id=user_record.id,
-            device_id=device_id,
-            device_name=f"{browser} on {operating_system}",
-            browser=browser,
-            operating_system=operating_system,
-            user_agent=str(user_agent or "")[:2048] or None,
-            first_seen_at=now,
-            last_seen_at=now,
-            last_ip_address=ip_address,
-            session_count=0,
-            trusted=False,
-            risk_metadata={},
+            location_info=location_info,
+            risk_result=risk_result or {},
+            trusted_device=trusted_device,
         )
-        session.add(device)
-        session.flush()
-    elif device.revoked_at is not None:
-        raise ValueError("revoked device cannot create a new session")
-    else:
-        device.browser = browser
-        device.operating_system = operating_system
-        device.user_agent = str(user_agent or "")[:2048] or device.user_agent
-        device.last_seen_at = now
-        device.last_ip_address = ip_address
-
-    device.session_count = int(device.session_count or 0) + 1
-    device.last_seen_at = now
-    device.last_ip_address = ip_address
-    device.risk_metadata = risk_metadata
-    return device
+        if owns_database_session:
+            session.commit()
+    finally:
+        if owns_database_session:
+            session.close()
 
 
 def _record_auth_risk_metrics(result: Dict[str, Any]) -> None:
@@ -3506,6 +3479,8 @@ def _start_login_email_mfa_challenge(
     next_path: str,
     device_id: str,
     risk_result: dict[str, Any],
+    authentication_method: str = "password+email_otp",
+    welcome_required: bool = False,
 ) -> Response:
     session = SessionLocal()
     try:
@@ -3530,6 +3505,8 @@ def _start_login_email_mfa_challenge(
                 "next_path": next_path,
                 "device_id": device_id,
                 "risk": risk_result,
+                "authentication_method": authentication_method,
+                "welcome_required": welcome_required,
             },
         )
         session.commit()
@@ -3832,6 +3809,7 @@ def login():
             request.headers.get("User-Agent"),
             location_info,
         )
+        _queue_suspicious_sign_in_alert(user_record, risk_result)
         if revoked_device or risk_result.get("action") in {"block", "review"}:
             _authentication_audit(
                 tenant_id,
@@ -4138,6 +4116,13 @@ def verify_login_email_otp():
             user_agent=request.headers.get("User-Agent"),
             ip_address=get_client_ip(request),
         )
+        authentication_method = str(context.get("authentication_method") or "password+email_otp")
+        if authentication_method not in {
+            "password+email_otp",
+            "google_oidc+email_otp",
+            "oidc+email_otp",
+        }:
+            authentication_method = "password+email_otp"
         location_info = _trusted_location_from_request()
         _create_session_record(
             account,
@@ -4145,13 +4130,18 @@ def verify_login_email_otp():
             device_id,
             request.headers.get("User-Agent"),
             get_client_ip(request),
-            authentication_method="password+email_otp",
+            authentication_method=authentication_method,
             mfa_verified=True,
             location_info=location_info,
             risk_result=risk_result,
         )
         _clear_login_failures(account)
-        _send_login_detected_alert(account, session_id)
+        try:
+            _send_login_detected_alert(account, session_id)
+            if context.get("welcome_required"):
+                _send_welcome_email_once(account)
+        except (AuthenticationUnavailable, SQLAlchemyError, ValueError):
+            logger.error("External identity MFA completion notifications could not be queued.")
         principal = _build_local_jwt_user(account)
         onboarding_completed = bool((account.attributes or {}).get("onboarding_completed", False))
         requested_next = _validated_post_otp_path(context.get("next_path"))
@@ -4185,6 +4175,70 @@ def verify_login_email_otp():
         }), 200
     finally:
         session.close()
+
+
+@_idempotent_route("/auth/login/email-otp/resend", methods=["POST"])
+@rate_limit(max_requests_per_minute=5, tokens_per_request=1, endpoint_name="auth_login_email_otp_resend", fail_closed=True)
+def resend_login_email_otp():
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return _api_error("invalid_request", "A JSON object is required.", 400)
+    challenge_id = str(payload.get("challenge_id") or "").strip()
+    tenant_id = str(payload.get("tenant_id") or "").strip()
+    if not challenge_id or not tenant_id:
+        return _api_error("invalid_login_challenge", "The verification request is invalid or has expired.", 400)
+
+    session = SessionLocal()
+    try:
+        challenge = session.query(CommunicationOtpChallenge).filter_by(
+            id=challenge_id,
+            tenant_id=tenant_id,
+            purpose="login_mfa",
+            consumed_at=None,
+        ).first()
+        if challenge is None:
+            return _api_error("invalid_login_challenge", "The verification request is invalid or has expired.", 400)
+        now = _now_utc()
+        expires_at = challenge.expires_at
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        if expires_at <= now:
+            return _api_error("invalid_login_challenge", "The verification request is invalid or has expired.", 400)
+
+        context = challenge.context_json if isinstance(challenge.context_json, dict) else {}
+        account = session.query(UserAccount).filter_by(
+            id=str(context.get("user_id") or ""),
+            tenant_id=tenant_id,
+            email=challenge.recipient,
+        ).first()
+        if account is None:
+            return _api_error("invalid_login_challenge", "The verification request is invalid or has expired.", 400)
+
+        next_path = _validated_post_otp_path(context.get("next_path")) or "/dashboard"
+        device_id = str(context.get("device_id") or "")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", device_id):
+            device_id = uuid.uuid4().hex
+        risk_result = context.get("risk")
+        if not isinstance(risk_result, dict):
+            risk_result = {"risk_score": 0, "risk_level": "low", "signals": {}}
+        authentication_method = context.get("authentication_method")
+        if authentication_method not in {
+            "password+email_otp",
+            "google_oidc+email_otp",
+            "oidc+email_otp",
+        }:
+            authentication_method = "password+email_otp"
+    finally:
+        session.close()
+
+    return _start_login_email_mfa_challenge(
+        account,
+        next_path=next_path,
+        device_id=device_id,
+        risk_result=risk_result,
+        authentication_method=authentication_method,
+        welcome_required=bool(context.get("welcome_required")),
+    )
 
 
 @_idempotent_route("/auth/refresh", methods=["POST"])
@@ -4299,12 +4353,10 @@ def check_registered_email():
 def sign_in_options():
     return jsonify({
         "password_enabled": True,
-        "sso_providers": [],
-        "sso_exchange_available": False,
         "password": True,
         "mfa": True,
         "passkey": False,
-        "social": [],
+        "social": ["google"],
     }), 200
 
 
@@ -4383,32 +4435,64 @@ def verify_email():
     """Verify a local-user email using the issued token."""
     data = request.json or {}
     email = _normalize_registration_email(data.get("email"))
-    tenant_id = str(data.get("tenant_id") or "default").strip() or "default"
     token = str(data.get("token") or "").strip()
+    verification_session_id = str(
+        data.get("verification_session_id") or data.get("verificationSessionId") or ""
+    ).strip()
 
     if not email or not token:
         return jsonify({"error": "invalid_request", "message": "email and verification token are required."}), 400
 
-    user_record = _get_user_account_by_email(email, tenant_id)
-    if user_record is None:
-        return jsonify({"error": "invalid_verification_token", "message": "The verification token is invalid or expired."}), 400
+    try:
+        _ensure_revocation_store_ready()
+    except AuthenticationUnavailable:
+        logger.error("Email verification session state is unavailable.")
+        return _api_error(
+            "session_creation_failed",
+            "The verified account session could not be completed.",
+            500,
+        )
 
     challenge = SessionLocal()
+    user_record = None
+    verification_user_id = None
     verified_account = None
     verified_full_name = None
     verification_state = "invalid"
     remaining_attempts = 0
     excess_attempt_challenge_id = None
+    verified_session_tokens = None
     verification_context: Dict[str, Any] = {}
-    verification_session_id = str(
-        data.get("verification_session_id") or data.get("verificationSessionId") or ""
-    ).strip()
     try:
-        stored_challenge = challenge.query(CommunicationOtpChallenge).filter_by(
-            tenant_id=tenant_id,
+        challenge_query = challenge.query(CommunicationOtpChallenge).filter_by(
             recipient=email,
             purpose="email_verification",
-        ).order_by(CommunicationOtpChallenge.created_at.desc()).with_for_update().first()
+        )
+        if verification_session_id:
+            challenge_query = challenge_query.filter_by(id=verification_session_id)
+        stored_challenge = challenge_query.order_by(
+            CommunicationOtpChallenge.created_at.desc()
+        ).with_for_update().first()
+        if stored_challenge is None:
+            challenge.rollback()
+            return jsonify({
+                "error": "invalid_verification_token",
+                "message": "The verification token is invalid or expired.",
+            }), 400
+
+        tenant_id = stored_challenge.tenant_id
+        user_record = challenge.query(UserAccount).filter_by(
+            email=email,
+            tenant_id=tenant_id,
+        ).with_for_update().first()
+        if user_record is None:
+            challenge.rollback()
+            return jsonify({
+                "error": "invalid_verification_token",
+                "message": "The verification token is invalid or expired.",
+            }), 400
+        verification_user_id = user_record.id
+
         if stored_challenge is not None:
             now = _now_utc()
             expires_at = stored_challenge.expires_at
@@ -4486,7 +4570,38 @@ def verify_email():
                                 "user_id": stored.id,
                                 "delivery_status": "CONSUMED",
                             }
-                        challenge.commit()
+                        try:
+                            access_token, refresh_token, session_id = _issue_refresh_and_access_tokens(
+                                stored,
+                                device_id=data.get("device_id"),
+                                user_agent=request.headers.get("User-Agent"),
+                                ip_address=get_client_ip(request),
+                                database_session=challenge,
+                            )
+                            _create_session_record(
+                                stored,
+                                session_id,
+                                data.get("device_id"),
+                                request.headers.get("User-Agent"),
+                                get_client_ip(request),
+                                authentication_method="email_verification",
+                                database_session=challenge,
+                            )
+                            if not all((access_token, refresh_token, session_id, stored.id, stored.email)):
+                                raise ValueError("verified account session is incomplete")
+                            challenge.commit()
+                            verified_session_tokens = (access_token, refresh_token, session_id)
+                        except Exception:
+                            challenge.rollback()
+                            logger.error(
+                                "Email verification and session transaction failed (user_id=%s).",
+                                stored.id,
+                            )
+                            return _api_error(
+                                "session_creation_failed",
+                                "The verified account session could not be completed.",
+                                500,
+                            )
                         verified_account = stored
                         verified_full_name = (
                             identity.display_name
@@ -4507,7 +4622,7 @@ def verify_email():
 
     if excess_attempt_challenge_id:
         _send_excess_otp_attempt_alert(
-            user_record.id,
+            verification_user_id,
             email,
             excess_attempt_challenge_id,
             "email verification",
@@ -4528,21 +4643,14 @@ def verify_email():
 
     if verified_account is None:
         return _api_error("user_not_found", "User account could not be activated.", 404)
+    if verified_session_tokens is None:
+        return _api_error(
+            "session_creation_failed",
+            "The verified account session could not be completed.",
+            500,
+        )
     _send_welcome_email_once(verified_account)
-    access_token, refresh_token, session_id = _issue_refresh_and_access_tokens(
-        verified_account,
-        device_id=data.get("device_id"),
-        user_agent=request.headers.get("User-Agent"),
-        ip_address=get_client_ip(request),
-    )
-    _create_session_record(
-        verified_account,
-        session_id,
-        data.get("device_id"),
-        request.headers.get("User-Agent"),
-        get_client_ip(request),
-        authentication_method="email_verification",
-    )
+    access_token, refresh_token, session_id = verified_session_tokens
     onboarding_completed = bool(
         (verified_account.attributes or {}).get("onboarding_completed", False)
     )
@@ -4550,28 +4658,6 @@ def verify_email():
     redirect_to = (requested_next if onboarding_completed else "/onboarding") or (
         "/dashboard" if onboarding_completed else "/onboarding"
     )
-    missing_session_fields = [
-        name
-        for name, value in (
-            ("access_token", access_token),
-            ("refresh_token", refresh_token),
-            ("session_id", session_id),
-            ("user.id", verified_account.id),
-            ("user.email", verified_account.email),
-        )
-        if not value
-    ]
-    if missing_session_fields:
-        logger.error(
-            "Email verification session validation failed (missing_fields=%s, user_id=%s).",
-            ",".join(missing_session_fields),
-            verified_account.id,
-        )
-        return _api_error(
-            "session_creation_failed",
-            "The verified account session could not be completed.",
-            500,
-        )
     return jsonify({
         "ok": True,
         "status": "VERIFIED",
@@ -4579,7 +4665,7 @@ def verify_email():
         "redirect_to": redirect_to,
         "email_verified": True,
         "onboarding_completed": onboarding_completed,
-        "user_id": user_record.id,
+        "user_id": verification_user_id,
         "email": email,
         "tenant_id": tenant_id,
         "username": verified_account.username,
@@ -4666,6 +4752,10 @@ class _AssistedCaseEvidenceConflict(Exception):
 
 
 class _OnboardingDocumentRequirementsConfigurationError(ValueError):
+    pass
+
+
+class _OnboardingEvidenceEmailQueueError(RuntimeError):
     pass
 
 
@@ -5715,6 +5805,7 @@ def get_onboarding_status():
             "supported_currencies": ["KES"],
             "supported_time_zones": ["Africa/Nairobi", "UTC"],
             "organization_id": organization_id or None,
+            "organization_status": organization.status if organization is not None else None,
             "completed_steps": state["completed_steps"],
             "step_statuses": state["step_statuses"],
             "completion_percentage": state["completion_percentage"],
@@ -5740,6 +5831,8 @@ def get_onboarding_status():
                     "appeal_deadline": decision.appeal_deadline.isoformat() if decision and decision.appeal_deadline else None,
                     "workflow_status": activation_workflow.status if activation_workflow else "unavailable",
                     "submitted_at": submission.submitted_at.isoformat() if submission.submitted_at else None,
+                    "updated_at": submission.updated_at.isoformat() if submission.updated_at else None,
+                    "decision_at": decision.decided_at.isoformat() if decision and decision.decided_at else None,
                     "review_message": (
                         str(activation_workflow.reason or "")[:2000]
                         if submission.status == "needs_information" and activation_workflow else None
@@ -5750,6 +5843,7 @@ def get_onboarding_status():
                 "display_name": display_name,
                 "email": account.email,
                 "email_verified": bool(attributes.get("email_verified", False)),
+                "registered_at": account.created_at.isoformat() if account.created_at else None,
             },
         }), 200
 
@@ -5947,6 +6041,58 @@ def _serialize_onboarding_evidence(document: OnboardingEvidenceDocument) -> Dict
     }
 
 
+def _queue_onboarding_document_uploaded_email(session, document, organization):
+    owner = session.query(UserAccount).filter_by(
+        id=organization.owner_user_id,
+        tenant_id=document.tenant_id,
+        status="active",
+    ).one_or_none() if organization.owner_user_id else None
+    attributes = owner.attributes if owner and isinstance(owner.attributes, dict) else {}
+    if (
+        owner is None
+        or attributes.get("email_verified") is not True
+        or not str(owner.email or "").strip()
+    ):
+        return None
+
+    submission = session.query(OnboardingSubmission).filter_by(
+        tenant_id=document.tenant_id,
+        organization_id=organization.id,
+    ).order_by(OnboardingSubmission.created_at.desc()).first()
+    application_reference = submission.application_reference if submission else organization.id
+
+    from communications.email_catalog import queue_catalog_email_for_account
+
+    try:
+        notification = queue_catalog_email_for_account(
+            session,
+            key="document_uploaded_confirmation",
+            tenant_id=document.tenant_id,
+            account=owner,
+            event_id=document.id,
+            event_timestamp=document.uploaded_at,
+            template_variables={"organization_name": organization.name},
+            details={
+                "organization_name": organization.name,
+                "application_reference": application_reference,
+                "document_category": document.document_type.replace("_", " ").title(),
+                "document_display_name": document.file_name,
+                "upload_timestamp": document.uploaded_at,
+            },
+        )
+    except ValueError as exc:
+        raise _OnboardingEvidenceEmailQueueError(
+            "The document upload email could not be queued."
+        ) from exc
+    except SQLAlchemyError as exc:
+        raise _OnboardingEvidenceEmailQueueError(
+            "The document upload email could not be queued."
+        ) from exc
+    if notification is None:
+        raise _OnboardingEvidenceEmailQueueError("The document upload email could not be queued.")
+    return notification
+
+
 @_idempotent_route("/auth/onboarding/admin/document-reviews", methods=["GET"])
 @require_auth("manage:all_tenants")
 def list_onboarding_evidence_reviews():
@@ -6134,6 +6280,25 @@ def review_onboarding_evidence_document(document_id: str):
                         workflow.reason = customer_reason
                         workflow.approver_id = actor_id
                         workflow.reviewed_at = now
+                    verification_request = session.query(OnboardingVerificationRequest).filter(
+                        OnboardingVerificationRequest.tenant_id == document.tenant_id,
+                        OnboardingVerificationRequest.organization_id == document.organization_id,
+                        OnboardingVerificationRequest.status.in_({"REQUESTED", "SUBMITTED", "UNDER_REVIEW"}),
+                    ).order_by(
+                        OnboardingVerificationRequest.requested_at.desc(),
+                    ).with_for_update().first()
+                    requirements = verification_request.requirements if verification_request else None
+                    if (
+                        verification_request is not None
+                        and isinstance(requirements, list)
+                        and document.document_type in requirements
+                    ):
+                        verification_request.status = "REJECTED"
+                        verification_request.customer_message = customer_reason or (
+                            f"Please replace your {document.document_type.replace('_', ' ')} document."
+                        )
+                        verification_request.reviewer_user_id = actor_id
+                        verification_request.reviewed_at = now
                 _onboarding_event(
                     session,
                     tenant_id=document.tenant_id,
@@ -6194,6 +6359,47 @@ def review_onboarding_evidence_document(document_id: str):
                         href="/onboarding/verification",
                         idempotency_key=f"evidence-review-notification:{document.id}:{request_digest}",
                     )
+                if decision == "request_reupload":
+                    owner = session.query(UserAccount).filter_by(
+                        id=organization.owner_user_id,
+                        tenant_id=document.tenant_id,
+                        status="active",
+                    ).one_or_none() if organization.owner_user_id else None
+                    owner_attributes = owner.attributes if owner and isinstance(owner.attributes, dict) else {}
+                    if (
+                        owner is not None
+                        and owner_attributes.get("email_verified") is True
+                        and str(owner.email or "").strip()
+                    ):
+                        from communications.email_catalog import queue_catalog_email_for_account
+
+                        application_id = (
+                            submission.application_reference
+                            if submission is not None
+                            else organization.id
+                        )
+                        email_notification = queue_catalog_email_for_account(
+                            session,
+                            key="document_rejected",
+                            tenant_id=document.tenant_id,
+                            account=owner,
+                            event_id=f"{document.id}:{request_digest[:16]}",
+                            event_timestamp=now,
+                            details={
+                                "organization_name": organization.name,
+                                "application_id": application_id,
+                                "document_category": document.document_type.replace("_", " ").title(),
+                                "document_filename": document.file_name,
+                                "rejection_reason": customer_reason or "",
+                                "verification_date": now,
+                                "required_correction": customer_reason or "",
+                                "replacement_instructions": (
+                                    "Sign in to PesaGuard and upload a corrected document under the same category."
+                                ),
+                            },
+                        )
+                        if email_notification is None:
+                            raise RuntimeError("The document review email could not be queued.")
                 session.add(ActionAuditEntry(
                     id=f"audit_{uuid.uuid4().hex[:32]}",
                     tenant_id=document.tenant_id,
@@ -6216,6 +6422,9 @@ def review_onboarding_evidence_document(document_id: str):
                     "status": status,
                     "version": document.version,
                 }), 200
+    except RuntimeError:
+        logger.exception("Onboarding evidence review email could not be queued (document_id=%s).", document_id)
+        return _api_error("document_review_notification_failed", "The document review could not be completed. Retry safely.", 503)
     except SQLAlchemyError as error:
         logger.error(
             "Onboarding evidence review failed (document_id=%s error_type=%s).",
@@ -7208,7 +7417,7 @@ def submit_onboarding_application():
 
         if not should_enqueue:
             return _api_error("application_submission_failed", "The application could not be submitted. Try again.", 503)
-        from background_tasks import enqueue_onboarding_submission
+        from pesaguard.workers.onboarding.queue import enqueue_onboarding_submission
 
         queued = enqueue_onboarding_submission(tenant_id, organization_id, submission_id)
         if queued.get("status") != "queued" or not isinstance(queued.get("job_id"), str):
@@ -7425,6 +7634,19 @@ def get_onboarding_submission(application_reference: str):
             OnboardingInformationRequest.requested_at.asc(),
             OnboardingInformationRequest.id.asc(),
         ).all()
+        is_rejected = submission.application_status == "REJECTED"
+        rejection_reason = None
+        if is_rejected:
+            rejection_reason = submission.customer_status_explanation
+            if decision and decision.decision == "reject":
+                rejection_reason = decision.customer_reason or rejection_reason
+        appeal_deadline = (
+            decision.appeal_deadline
+            if is_rejected and decision and decision.decision == "reject"
+            else None
+        )
+        if appeal_deadline and appeal_deadline.tzinfo is None:
+            appeal_deadline = appeal_deadline.replace(tzinfo=timezone.utc)
         return jsonify({
             "application_reference": submission.application_reference,
             "status": getattr(submission, "application_status", None) or _canonical_application_status(submission.status),
@@ -7437,6 +7659,16 @@ def get_onboarding_submission(application_reference: str):
             "customer_status_explanation": getattr(submission, "customer_status_explanation", None),
             "workflow_status": workflow.status if workflow else "unavailable",
             "submitted_at": submission.submitted_at.isoformat() if submission.submitted_at else None,
+            "updated_at": submission.updated_at.isoformat() if submission.updated_at else None,
+            "decision_at": decision.decided_at.isoformat() if decision and decision.decided_at else None,
+            "customer_reason": str(rejection_reason or "")[:2000] or None,
+            "reapplication_allowed": bool(
+                is_rejected and decision and decision.decision == "reject" and decision.reapplication_allowed
+            ),
+            "appeal_allowed": bool(
+                is_rejected and decision and decision.decision == "reject" and decision.appeal_allowed
+            ),
+            "appeal_deadline": appeal_deadline.isoformat() if appeal_deadline else None,
             "review_message": (
                 str(workflow.reason or "")[:2000]
                 if submission.status == "needs_information" and workflow else None
@@ -7645,10 +7877,11 @@ def upload_onboarding_verification_document():
         return _api_error("onboarding_workspace_unavailable", "Save your organization profile before uploading verification documents.", 409)
 
     digest = hashlib.sha256(content).hexdigest()
+    document_id = f"onboard_doc_{uuid.uuid4().hex[:16]}"
+    object_key = None
+    object_store = None
     try:
         encrypted_payload = encrypt_value(base64.b64encode(content).decode("ascii"))
-        document_id = f"onboard_doc_{uuid.uuid4().hex[:16]}"
-        object_key = None
         if os.getenv("PESAGUARD_DOCUMENT_STORAGE", "database").strip().lower() == "r2":
             validate_cloudflare_r2_environment(required=True)
             from r2_storage import R2ObjectStore, document_object_key
@@ -7660,7 +7893,8 @@ def upload_onboarding_verification_document():
                 file_name,
                 organization_id=organization_id,
             )
-            R2ObjectStore().put(
+            object_store = R2ObjectStore()
+            object_store.put(
                 object_key,
                 encrypted_payload.encode("utf-8"),
                 "application/octet-stream",
@@ -7722,13 +7956,55 @@ def upload_onboarding_verification_document():
                 uploaded_at=_now_utc(),
             )
             session.add(document)
+            session.flush()
+            organization = session.query(Organization).filter_by(
+                id=organization_id,
+                tenant_id=tenant_id,
+            ).one_or_none()
+            submission = session.query(OnboardingSubmission).filter_by(
+                tenant_id=tenant_id,
+                organization_id=organization_id,
+            ).order_by(OnboardingSubmission.created_at.desc()).first()
+            _onboarding_event(
+                session,
+                tenant_id=tenant_id,
+                organization_id=organization_id,
+                submission_id=submission.id if submission is not None else None,
+                event_type="application_document_uploaded",
+                idempotency_key=f"application-document-uploaded:{document.id}",
+                actor_user_id=user_id,
+                details={
+                    "document_type": document.document_type,
+                    "version": document.version,
+                },
+            )
+            if organization is not None:
+                _queue_onboarding_document_uploaded_email(session, document, organization)
             session.commit()
             session.refresh(document)
             return jsonify({"document": _serialize_onboarding_evidence(document)}), 201
+    except _OnboardingEvidenceEmailQueueError:
+        if object_store is not None and object_key:
+            try:
+                object_store.delete(object_key)
+            except Exception:
+                logger.exception("Onboarding evidence notification cleanup failed (document_id=%s).", document_id)
+        logger.exception("Onboarding evidence notification could not be queued (document_id=%s).", document_id)
+        return _api_error("document_notification_failed", "The document could not be saved with its notification. Try again.", 503)
     except SQLAlchemyError:
+        if object_store is not None and object_key:
+            try:
+                object_store.delete(object_key)
+            except Exception:
+                logger.exception("Onboarding evidence cleanup failed (document_id=%s).", document_id)
         logger.exception("Onboarding evidence persistence failed (user_id=%s, document_type=%s).", user_id, document_type)
         return _api_error("document_storage_failed", "The document could not be stored securely. Try again.", 503)
     except Exception:
+        if object_store is not None and object_key:
+            try:
+                object_store.delete(object_key)
+            except Exception:
+                logger.exception("Onboarding evidence cleanup failed (document_id=%s).", document_id)
         logger.exception("Cloudflare R2 onboarding evidence upload failed (user_id=%s, document_type=%s).", user_id, document_type)
         return _api_error("document_storage_failed", "The document could not be stored securely. Try again.", 503)
 
@@ -7737,7 +8013,7 @@ def upload_onboarding_verification_document():
     "/auth/onboarding/admin/assisted-cases/<case_id>/documents",
     methods=["GET"],
 )
-@require_auth()
+@require_auth("manage:all_tenants")
 def list_assisted_case_evidence_documents(case_id: str):
     principal = getattr(g, "user", None)
     user_id = str(getattr(principal, "user_id", "") or "").strip()
@@ -7777,7 +8053,7 @@ def list_assisted_case_evidence_documents(case_id: str):
     "/auth/onboarding/admin/assisted-cases/<case_id>/documents",
     methods=["POST"],
 )
-@require_auth()
+@require_auth("manage:all_tenants")
 def upload_assisted_case_evidence_document(case_id: str):
     request.max_content_length = _MAX_ONBOARDING_EVIDENCE_BYTES + 1024 * 1024
     principal = getattr(g, "user", None)
@@ -7913,6 +8189,12 @@ def upload_assisted_case_evidence_document(case_id: str):
                     uploaded_at=_now_utc(),
                 )
                 session.add(document)
+                upload_organization = session.query(Organization).filter_by(
+                    id=case.organization_id,
+                    tenant_id=tenant_id,
+                ).one_or_none()
+                if upload_organization is not None:
+                    _queue_onboarding_document_uploaded_email(session, document, upload_organization)
                 if case.status in {"open", "information_collection"}:
                     case.status = "document_collection"
                 case.updated_at = _now_utc()
@@ -7969,6 +8251,18 @@ def upload_assisted_case_evidence_document(case_id: str):
                     created_at=_now_utc(),
                 ))
             return jsonify({"document": _serialize_onboarding_evidence(document)}), 201
+    except _OnboardingEvidenceEmailQueueError:
+        if object_store is not None and object_key:
+            try:
+                object_store.delete(object_key)
+            except Exception:
+                logger.exception("Assisted onboarding evidence cleanup failed (document_id=%s).", document_id)
+        logger.exception("Assisted onboarding evidence notification could not be queued (document_id=%s).", document_id)
+        return _api_error(
+            "document_notification_failed",
+            "The document could not be saved with its notification. Try again.",
+            503,
+        )
     except _AssistedCaseEvidenceConflict as conflict:
         if object_store is not None and object_key:
             try:
@@ -8190,9 +8484,17 @@ def submit_onboarding_verification():
                     "Organization document requirements are temporarily unavailable.",
                     503,
                 )
+            organization_id = _onboarding_organization_id(session, user_id, tenant_id)
+            if organization_id is None:
+                return _api_error(
+                    "organization_not_found",
+                    "An authorized organization could not be resolved for verification.",
+                    409,
+                )
             documents = session.query(OnboardingEvidenceDocument.document_type).filter_by(
                 tenant_id=tenant_id,
                 user_id=user_id,
+                organization_id=organization_id,
                 storage_status="stored",
                 is_current=True,
             ).all()
@@ -8253,7 +8555,7 @@ def _find_onboarding_review_job(session, tenant_id: str, job_id: str, *, lock: b
 
 
 @_idempotent_route("/auth/review/onboarding-verification", methods=["GET"])
-@require_auth("manage:organizations")
+@require_auth("manage:all_tenants")
 def list_onboarding_verification_reviews():
     principal = getattr(g, "user", None)
     tenant_id = str(getattr(principal, "tenant_id", "default") or "default").strip() or "default"
@@ -8269,6 +8571,9 @@ def list_onboarding_verification_reviews():
             verification = attributes.get("organization_verification", {})
             if not isinstance(verification, dict) or verification.get("status") != "review_required":
                 continue
+            job_id = verification.get("job_id")
+            if not isinstance(job_id, str) or not job_id.strip():
+                continue
             try:
                 data = _default_onboarding_data(account, account.username)
                 data.update(_read_onboarding_draft(attributes))
@@ -8276,7 +8581,7 @@ def list_onboarding_verification_reviews():
                 logger.exception("Review queue contains an unreadable onboarding draft (user_id=%s).", account.id)
                 continue
             items.append({
-                "job_id": verification.get("job_id", ""),
+                "job_id": job_id,
                 "organization_name": data.get("organization_name", ""),
                 "status": "review_required",
                 "reason_code": verification.get("reason_code"),
@@ -8291,7 +8596,7 @@ def list_onboarding_verification_reviews():
 
 
 @_idempotent_route("/auth/review/onboarding-verification/<job_id>", methods=["GET"])
-@require_auth("manage:organizations")
+@require_auth("manage:all_tenants")
 def get_onboarding_verification_review(job_id: str):
     principal = getattr(g, "user", None)
     tenant_id = str(getattr(principal, "tenant_id", "default") or "default").strip() or "default"
@@ -8371,7 +8676,7 @@ def get_onboarding_verification_review(job_id: str):
     "/auth/review/onboarding-verification/<job_id>/documents/<document_id>",
     methods=["GET"],
 )
-@require_auth("manage:organizations")
+@require_auth("manage:all_tenants")
 def download_onboarding_verification_review_document(job_id: str, document_id: str):
     principal = getattr(g, "user", None)
     tenant_id = str(getattr(principal, "tenant_id", "default") or "default").strip() or "default"
@@ -8409,7 +8714,7 @@ def download_onboarding_verification_review_document(job_id: str, document_id: s
 
 
 @_idempotent_route("/auth/review/onboarding-verification/<job_id>", methods=["POST"])
-@require_auth("manage:organizations")
+@require_auth("manage:all_tenants")
 def decide_onboarding_verification_review(job_id: str):
     principal = getattr(g, "user", None)
     reviewer_id = str(getattr(principal, "user_id", "") or "").strip()
@@ -8540,6 +8845,19 @@ def decide_onboarding_verification_review(job_id: str):
                     }
                     account.attributes = dict(attributes)
                     flag_modified(account, "attributes")
+                account_attributes = account.attributes if isinstance(account.attributes, dict) else {}
+                if (
+                    activation_status == "ACTIVE"
+                    and account_attributes.get("email_verified") is True
+                    and str(account.email or "").strip()
+                    and not _enqueue_workspace_activation_email(
+                        session,
+                        organization=organization,
+                        owner=account,
+                        event_timestamp=updated_at,
+                    )
+                ):
+                    raise RuntimeError("Workspace activation email could not be queued.")
             recipient = str(account.email or "").strip().lower()
             if recipient and organization is not None:
                 verification_email = {
@@ -8566,6 +8884,9 @@ def decide_onboarding_verification_review(job_id: str):
             "review_id": review_id,
             "updated_at": updated_at,
         }), 200
+    except RuntimeError:
+        logger.exception("Organization verification activation email could not be queued (job_id=%s).", job_id)
+        return _api_error("activation_email_queue_failed", "The verification decision could not be saved. Retry safely.", 503)
     except SQLAlchemyError:
         logger.exception("Organization verification decision failed (job_id=%s).", job_id)
         return _api_error("verification_decision_failed", "The verification decision could not be saved. Retry safely.", 503)
@@ -9181,6 +9502,15 @@ def create_onboarding_team_invitation():
                 expires_at=_now_utc() + timedelta(days=7),
             )
             session.add(invitation)
+            from pesaguard.workers.notifications.delivery_capabilities import (
+                create_invitation_issuance_capability,
+            )
+
+            create_invitation_issuance_capability(
+                session,
+                invitation,
+                invitation_token,
+            )
             _add_onboarding_audit(
                 session,
                 tenant_id,
@@ -9431,6 +9761,36 @@ def accept_organization_invitation():
             if invitation.status != "pending" or expires_at <= _now_utc():
                 if invitation.status == "pending":
                     invitation.status = "expired"
+                    from pesaguard.workers.notifications.secure_reminders import (
+                        cancel_secure_reminders_for_invitation,
+                    )
+
+                    cancel_secure_reminders_for_invitation(session, invitation.id)
+                    expired_at = _now_utc()
+                    organization = session.query(Organization).filter_by(
+                        id=invitation.organization_id,
+                        tenant_id=tenant_id,
+                    ).one_or_none()
+                    inviter = session.query(UserAccount).filter_by(
+                        id=invitation.invited_by_user_id,
+                        tenant_id=tenant_id,
+                    ).first()
+                    if organization is not None:
+                        from communications.email_catalog import (
+                            queue_invitation_expired_email,
+                        )
+
+                        queue_invitation_expired_email(
+                            session,
+                            tenant_id=tenant_id,
+                            recipient=invitation.email,
+                            recipient_name=invitation.intended_administrator_name or "Invited user",
+                            organization_id=organization.id,
+                            organization_name=organization.name,
+                            inviter_name=inviter.username if inviter is not None else "Workspace administrator",
+                            invitation_id=invitation.id,
+                            expires_at=expires_at,
+                        )
                     session.commit()
                 return _api_error("invitation_expired", "This invitation is no longer available. Ask the workspace owner for a new one.", 410)
             organization = session.query(Organization).filter_by(
@@ -9495,6 +9855,11 @@ def accept_organization_invitation():
             invitation.status = "accepted"
             invitation.accepted_by_user_id = user_id
             invitation.accepted_at = _now_utc()
+            from pesaguard.workers.notifications.secure_reminders import (
+                cancel_secure_reminders_for_invitation,
+            )
+
+            cancel_secure_reminders_for_invitation(session, invitation.id)
             if onboarding_admin_invitation:
                 session.add(OnboardingTimelineEvent(
                     id=f"onboard_event_{uuid.uuid4().hex[:20]}",
@@ -9510,6 +9875,61 @@ def accept_organization_invitation():
                     idempotency_key=f"onboarding-invitation-accepted:{invitation.id}",
                     created_at=_now_utc(),
                 ))
+            elif invitation.invited_by_user_id != user_id:
+                inviter = session.query(UserAccount).filter_by(
+                    id=invitation.invited_by_user_id,
+                    tenant_id=tenant_id,
+                    status="active",
+                ).with_for_update().one_or_none()
+                inviter_attributes = (
+                    inviter.attributes
+                    if inviter and isinstance(inviter.attributes, dict)
+                    else {}
+                )
+                if (
+                    inviter is not None
+                    and inviter_attributes.get("email_verified") is True
+                    and str(inviter.email or "").strip()
+                ):
+                    from communications.email_catalog import queue_catalog_email_for_account
+
+                    accepted_at = invitation.accepted_at
+                    notification = queue_catalog_email_for_account(
+                        session,
+                        key="invitation_accepted",
+                        tenant_id=tenant_id,
+                        account=inviter,
+                        event_id=invitation.id,
+                        event_timestamp=accepted_at,
+                        template_variables={
+                            "organization_name": organization.name,
+                            "recipient_name": (
+                                str(attributes.get("display_name") or "").strip()
+                                or account.username
+                            ),
+                        },
+                        details={
+                            "invited_member_s_name": (
+                                str(attributes.get("display_name") or "").strip()
+                                or account.username
+                            ),
+                            "member_email_address": normalized_email,
+                            "organization_name": organization.name,
+                            "role_granted": membership_role,
+                            "acceptance_timestamp": accepted_at,
+                            "inviter_information": (
+                                str(inviter_attributes.get("display_name") or "").strip()
+                                or inviter.username
+                            ),
+                            "organization_management_link": (
+                                "https://app.pesaguard.co.ke/workspace"
+                            ),
+                        },
+                    )
+                    if notification is None:
+                        raise RuntimeError(
+                            "The invitation acceptance notification could not be queued."
+                        )
             _add_onboarding_audit(
                 session,
                 tenant_id,
@@ -9551,10 +9971,7 @@ def complete_onboarding():
         return _api_error("invalid_idempotency_key", "Refresh and try again with a valid idempotency key.", 400)
 
     organization_id = ""
-    organization_name = ""
     recipient = ""
-    should_send_notification = False
-    notification_claim_id = ""
     try:
         with SessionLocal() as session:
             with session.begin():
@@ -9595,7 +10012,6 @@ def complete_onboarding():
                     return _api_error("workspace_not_found", "The requested workspace could not be found.", 404)
                 if attributes.get("onboarding_completed", False):
                     organization_id = organization.id
-                    organization_name = organization.name
                 else:
                     try:
                         data = _default_onboarding_data(account, account.username)
@@ -9818,26 +10234,27 @@ def complete_onboarding():
                     notification = attributes.get("onboarding_notification", {})
                     if not isinstance(notification, dict):
                         notification = {}
-                    claim_is_stale = True
-                    if notification.get("status") == "sending":
-                        try:
-                            claimed_at = datetime.fromisoformat(str(notification.get("claimed_at", "")))
-                            claim_is_stale = _now_utc() - claimed_at >= timedelta(minutes=5)
-                        except ValueError:
-                            claim_is_stale = True
-                    if notification.get("status") != "accepted" and (
-                        notification.get("status") != "sending" or claim_is_stale
-                    ):
-                        notification_claim_id = uuid.uuid4().hex
-                        notification.update({
-                            "status": "sending",
-                            "claim_id": notification_claim_id,
-                            "claimed_at": _now_utc().isoformat(),
-                            "attempt_count": int(notification.get("attempt_count", 0)) + 1,
-                        })
-                        attributes["onboarding_notification"] = notification
+                    if notification.get("status") != "accepted":
+                        if not _enqueue_workspace_activation_email(
+                            session,
+                            organization=organization,
+                            owner=account,
+                        ):
+                            raise RuntimeError("Workspace activation email could not be queued.")
+                        queued_notification = _activation_email_notification(
+                            session,
+                            tenant_id=tenant_id,
+                            organization=organization,
+                            owner=account,
+                        )
+                        if queued_notification is None:
+                            raise RuntimeError("Workspace activation email could not be found after queuing.")
+                        attributes["onboarding_notification"] = {
+                            "status": queued_notification.status,
+                            "notification_id": queued_notification.id,
+                            "updated_at": _now_utc().isoformat(),
+                        }
                         account.attributes = attributes
-                        should_send_notification = True
                 elif recipient:
                     attributes["onboarding_notification"] = {
                         "status": "skipped",
@@ -9852,49 +10269,274 @@ def complete_onboarding():
                         "updated_at": _now_utc().isoformat(),
                     }
                     account.attributes = attributes
-        if should_send_notification and recipient:
-            activation_email: WorkspaceActivatedEmail = {
-                "template": "workspace_activated",
-                "to": recipient.strip().lower(),
-                "user_id": user_id,
-                "event_id": organization_id,
-                "workspace_name": organization_name,
-                "dashboard_url": os.getenv("PESAGUARD_APP_URL", "https://app.pesaguard.co.ke").rstrip("/") + "/dashboard",
-            }
-            result = dispatch_email_template(activation_email)
-            with SessionLocal() as session:
-                with session.begin():
-                    account = session.query(UserAccount).filter_by(id=user_id, tenant_id=tenant_id).with_for_update().first()
-                    if account is not None:
-                        attributes = dict(account.attributes or {})
-                        notification = attributes.get("onboarding_notification", {})
-                        if (
-                            isinstance(notification, dict)
-                            and notification.get("claim_id") == notification_claim_id
-                        ):
-                            notification.update({
-                                "status": "accepted" if result.ok else "failed",
-                                "updated_at": _now_utc().isoformat(),
-                                "error_code": None if result.ok else (result.error_code or "EMAIL_DELIVERY_FAILED"),
-                            })
-                            if result.ok:
-                                notification["accepted_at"] = notification["updated_at"]
-                            attributes["onboarding_notification"] = notification
-                            attributes["onboarding_notification_accepted_at"] = (
-                                notification["accepted_at"] if result.ok else None
-                            )
-                            account.attributes = attributes
-            if not result.ok:
-                logger.error("Onboarding completion email delivery failed (user_id=%s, error_code=%s).", user_id, result.error_code or "EMAIL_DELIVERY_FAILED")
         return jsonify({
             "onboarding_required": False,
             "organization_id": organization_id,
             "onboarding_completed": True,
             "activation_status": activation_status,
         }), 200
+    except RuntimeError:
+        logger.exception("Atomic onboarding completion notification queue failed (user_id=%s).", user_id)
+        return _api_error("onboarding_notification_queue_failed", "Workspace setup could not be completed. Retry safely.", 503)
     except SQLAlchemyError:
         logger.exception("Atomic onboarding completion failed (user_id=%s).", user_id)
         return _api_error("onboarding_completion_failed", "Workspace setup could not be completed. Retry safely.", 503)
+
+
+@_idempotent_route("/auth/account/email/change/request", methods=["POST"])
+@rate_limit(max_requests_per_minute=3, tokens_per_request=1, endpoint_name="auth_email_change_request")
+@require_auth()
+@require_privileged_operation_mfa
+def request_account_email_change():
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return _api_error("invalid_request", "A JSON object is required.", 400)
+    new_email = _normalize_registration_email(payload.get("email"))
+    if not new_email:
+        return _api_error("invalid_email", "A valid email address is required.", 400)
+    principal = get_current_user()
+    tenant_id = str(principal.tenant_id or "default").strip() or "default"
+    session = SessionLocal()
+    try:
+        account = session.query(UserAccount).filter_by(
+            id=principal.user_id,
+            tenant_id=tenant_id,
+        ).with_for_update().one_or_none()
+        if account is None or account.status != "active":
+            return _api_error("account_unavailable", "The account email cannot be changed.", 403)
+        attributes = dict(account.attributes or {})
+        if attributes.get("email_verified") is not True:
+            return _api_error("email_verification_required", "Verify your current email before changing it.", 403)
+        if not account.email or _normalize_registration_email(account.email) == new_email:
+            return _api_error("email_unchanged", "Choose a different email address.", 400)
+        existing_account = session.query(UserAccount.id).filter(
+            UserAccount.tenant_id == tenant_id,
+            UserAccount.email == new_email,
+            UserAccount.id != account.id,
+        ).first()
+        existing_identity = session.query(UserIdentity.user_id).filter(
+            UserIdentity.tenant_id == tenant_id,
+            UserIdentity.email == new_email,
+            UserIdentity.user_id != account.id,
+        ).first()
+        if existing_account is not None or existing_identity is not None:
+            return _api_error("email_already_in_use", "That email address is already associated with an account.", 409)
+        try:
+            challenge, code = issue_otp(
+                session,
+                tenant_id=tenant_id,
+                recipient=new_email,
+                purpose="email_change",
+                ttl_seconds=300,
+                context={
+                    "user_id": account.id,
+                    "original_email_hash": _password_reset_token_hash(account.email, account.id),
+                },
+                ip_address=get_client_ip(request),
+            )
+        except OtpRateLimited as exc:
+            session.rollback()
+            return jsonify({
+                "error": "COOLDOWN_ACTIVE" if exc.reason == "resend_cooldown" else "RESEND_RATE_LIMITED",
+                "retryAfterSeconds": exc.retry_after_seconds,
+            }), 429
+        account_id = account.id
+        session.commit()
+    except SQLAlchemyError:
+        session.rollback()
+        logger.exception("Email change verification could not be initialized (user_id=%s).", principal.user_id)
+        return _api_error("email_change_unavailable", "Email change verification is temporarily unavailable.", 503)
+    finally:
+        session.close()
+
+    try:
+        delivery = send_email_change_verification_email(
+            to=new_email,
+            code=code,
+            user_id=account_id,
+            challenge_id=challenge.id,
+        )
+    except Exception as error:
+        logger.error(
+            "Email change verification delivery failed (user_id=%s, error_type=%s).",
+            account_id,
+            type(error).__name__,
+        )
+        delivery = MailResult(False, error_code="EMAIL_DELIVERY_FAILED")
+    if not delivery.ok:
+        with SessionLocal() as update_session:
+            pending = update_session.query(CommunicationOtpChallenge).filter_by(
+                id=challenge.id,
+                tenant_id=tenant_id,
+            ).one_or_none()
+            if pending is not None:
+                context = dict(pending.context_json or {})
+                context["delivery_failed"] = True
+                pending.context_json = context
+                update_session.commit()
+        return jsonify({
+            "status": "accepted",
+            "verification_session_id": challenge.id,
+            "masked_email": _mask_email(new_email),
+            "delivery_status": "FAILED",
+            "expires_in_seconds": 300,
+            "resend_cooldown_seconds": 60,
+        }), 202
+    return jsonify({
+        "status": "verification_required",
+        "verification_session_id": challenge.id,
+        "masked_email": _mask_email(new_email),
+        "delivery_status": "SENT",
+        "expires_in_seconds": 300,
+        "resend_cooldown_seconds": 60,
+        **({"verification_code": code} if _allow_test_verification_tokens() else {}),
+    }), 202
+
+
+@_idempotent_route("/auth/account/email/change/verify", methods=["POST"])
+@rate_limit(max_requests_per_minute=5, tokens_per_request=1, endpoint_name="auth_email_change_verify")
+@require_auth()
+@require_privileged_operation_mfa
+def verify_account_email_change():
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return _api_error("invalid_request", "A JSON object is required.", 400)
+    challenge_id = str(payload.get("verification_session_id") or "").strip()
+    code = str(payload.get("code") or "").strip()
+    if not re.fullmatch(r"otp_[A-Za-z0-9]{16,64}", challenge_id) or not re.fullmatch(r"[0-9]{6}", code):
+        return _api_error("invalid_verification", "A valid verification session and six-digit code are required.", 400)
+    principal = get_current_user()
+    tenant_id = str(principal.tenant_id or "default").strip() or "default"
+    now = _now_utc()
+    session = SessionLocal()
+    try:
+        account = session.query(UserAccount).filter_by(
+            id=principal.user_id,
+            tenant_id=tenant_id,
+        ).with_for_update().one_or_none()
+        challenge = session.query(CommunicationOtpChallenge).filter_by(
+            id=challenge_id,
+            tenant_id=tenant_id,
+            purpose="email_change",
+        ).with_for_update().one_or_none()
+        context = dict(challenge.context_json or {}) if challenge is not None else {}
+        if (
+            account is None
+            or account.status != "active"
+            or challenge is None
+            or context.get("user_id") != account.id
+            or not account.email
+        ):
+            return _api_error("invalid_verification", "The email change verification is unavailable or expired.", 400)
+        previous_email = _normalize_registration_email(account.email)
+        if not verify_otp(session, challenge, code, now=now):
+            session.commit()
+            return _api_error("invalid_verification", "The email change verification is invalid or expired.", 400)
+        original_hash = context.get("original_email_hash")
+        if (
+            not isinstance(original_hash, str)
+            or not hmac.compare_digest(
+                original_hash,
+                _password_reset_token_hash(account.email, account.id),
+            )
+        ):
+            session.commit()
+            return _api_error("email_change_conflict", "The account email changed after verification began.", 409)
+        new_email = challenge.recipient
+        existing_identity = session.query(UserIdentity.user_id).filter(
+            UserIdentity.tenant_id == tenant_id,
+            UserIdentity.email == new_email,
+            UserIdentity.user_id != account.id,
+        ).first()
+        existing_account = session.query(UserAccount.id).filter(
+            UserAccount.tenant_id == tenant_id,
+            UserAccount.email == new_email,
+            UserAccount.id != account.id,
+        ).first()
+        if existing_identity is not None or existing_account is not None:
+            session.commit()
+            return _api_error("email_already_in_use", "That email address is already associated with an account.", 409)
+        account.email = new_email
+        account.updated_at = now
+        attributes = dict(account.attributes or {})
+        attributes["email_verified"] = True
+        account.attributes = attributes
+        _upsert_user_identity(
+            session,
+            account,
+            email_verified=True,
+            email_verified_at=now,
+        )
+        from pesaguard_backend_pipeline.communications.mailer import queue_account_email_changed_email
+
+        notification = queue_account_email_changed_email(
+            session,
+            tenant_id=tenant_id,
+            user_id=account.id,
+            organization_id=(
+                attributes.get("organization_id")
+                if isinstance(attributes.get("organization_id"), str)
+                else None
+            ),
+            recipient=new_email,
+            recipient_name=(
+                str(attributes.get("display_name") or "").strip()
+                or account.username
+            ),
+            event_id=challenge.id,
+            changed_at=now,
+        )
+        previous_notification = queue_account_email_changed_email(
+            session,
+            tenant_id=tenant_id,
+            user_id=account.id,
+            organization_id=(
+                attributes.get("organization_id")
+                if isinstance(attributes.get("organization_id"), str)
+                else None
+            ),
+            recipient=previous_email,
+            recipient_name=(
+                str(attributes.get("display_name") or "").strip()
+                or account.username
+            ),
+            event_id=challenge.id,
+            changed_at=now,
+            recipient_role="previous",
+        )
+        session.add(ActionAuditEntry(
+            tenant_id=tenant_id,
+            actor=account.id,
+            actor_type="user",
+            action="account.email_changed",
+            category="authentication",
+            outcome="success",
+            resource_type="user_identity",
+            resource_id=account.id,
+            details={
+                "email_hash": _password_reset_token_hash(new_email, account.id),
+                "previous_email_hash": _password_reset_token_hash(previous_email, account.id),
+            },
+            idempotency_key=f"account.email_changed:{challenge.id}",
+        ))
+        session.commit()
+        return jsonify({
+            "status": "email_changed",
+            "email": new_email,
+            "email_verified": True,
+            "notification_status": (
+                "queued" if notification is not None and previous_notification is not None else "skipped"
+            ),
+        }), 200
+    except IntegrityError:
+        session.rollback()
+        return _api_error("email_already_in_use", "That email address is already associated with an account.", 409)
+    except SQLAlchemyError:
+        session.rollback()
+        logger.exception("Account email change could not be completed (user_id=%s).", principal.user_id)
+        return _api_error("email_change_unavailable", "The account email could not be changed. Retry safely.", 503)
+    finally:
+        session.close()
 
 
 @_idempotent_route("/auth/verify-email/resend", methods=["POST"])
@@ -9903,7 +10545,7 @@ def resend_verification_email():
     """Resend verification without revealing whether an account exists."""
     data = request.json or {}
     email = _normalize_registration_email(data.get("email"))
-    tenant_id = str(data.get("tenant_id") or "default").strip() or "default"
+    tenant_id = "default"
     response = {
         "ok": True,
         "status": "accepted",
@@ -10006,7 +10648,7 @@ def _validated_post_otp_path(value: Any) -> Optional[str]:
         return None
     sensitive_prefixes = (
         "/login", "/sign-in", "/register", "/signup", "/verify-email",
-        "/forgot-password", "/reset-password", "/mfa", "/sso",
+        "/forgot-password", "/reset-password", "/mfa",
         "/session-expired", "/reauthenticate",
     )
     if any(parsed.path == prefix or parsed.path.startswith(prefix + "/") for prefix in sensitive_prefixes):
@@ -10606,7 +11248,7 @@ def reset_password_link_confirm():
                 "Refresh-token revocation failed after session invalidation (session_id=%s).",
                 session_id,
             )
-    _send_password_changed_alert(account_id, account_email, reset_id)
+    _send_password_changed_alert(account_id, account_tenant_id, account_email, reset_id)
     logger.info(
         "Password reset completed (correlation_id=%s, user_id=%s, reset_id=%s, session_count=%s).",
         correlation_id,
@@ -10812,7 +11454,7 @@ def password_reset_confirm():
     finally:
         session.close()
 
-    _send_password_changed_alert(user_record.id, user_record.email, reset_challenge_id)
+    _send_password_changed_alert(user_record.id, tenant_id, user_record.email, reset_challenge_id)
     _authentication_audit(tenant_id, "password.reset.completed", "success", user_id=user_record.id, identifier=email, reason="credential_rotated")
     if was_locked:
         _authentication_audit(
@@ -10876,6 +11518,7 @@ def change_password():
         session.close()
     _send_password_changed_alert(
         current_user.user_id,
+        current_user.tenant_id,
         account.email,
         f"user-password-change-{uuid.uuid4().hex}",
     )
@@ -10925,6 +11568,7 @@ def admin_password_reset(user_id: str):
         session.close()
     _send_password_changed_alert(
         user_id,
+        current_user.tenant_id,
         account.email,
         f"administrator-password-reset-{uuid.uuid4().hex}",
     )
@@ -10973,6 +11617,7 @@ def emergency_credential_rotation(user_id: str):
         session.close()
     _send_password_changed_alert(
         user_id,
+        current_user.tenant_id,
         account.email,
         f"emergency-password-rotation-{uuid.uuid4().hex}",
     )
@@ -11188,6 +11833,197 @@ def unlock_account_route():
         session.close()
 
 
+def _transition_user_account_status(
+    tenant_id: str,
+    user_id: str,
+    *,
+    target_status: str,
+):
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return _api_error("invalid_request", "A JSON object is required.", 400)
+    reason_categories = {
+        "security_review": "Security review",
+        "policy_compliance": "Policy compliance review",
+        "legal_requirement": "Legal requirement",
+        "administrative_review": "Administrative review",
+    }
+    reason_category = payload.get("reason_category")
+    if reason_category not in reason_categories:
+        return _api_error("invalid_reason_category", "Choose a permitted reason category.", 400)
+
+    caller = get_current_user()
+    normalized_tenant = str(tenant_id or "").strip()
+    if not normalized_tenant or not user_id:
+        return _api_error("invalid_request", "A tenant and user account are required.", 400)
+    event_time = _now_utc()
+    session_ids: list[str] = []
+    try:
+        with SessionLocal() as session:
+            account = session.query(UserAccount).filter_by(
+                id=user_id,
+                tenant_id=normalized_tenant,
+            ).with_for_update().one_or_none()
+            if account is None:
+                return _api_error("resource_not_found", "User account not found for this tenant.", 404)
+            if account.status == target_status:
+                return _api_success({
+                    "status": "suspended" if target_status == "suspended" else "active",
+                    "user_id": account.id,
+                    "email_status": "unchanged",
+                }, 200)
+            if target_status == "suspended" and account.status not in {"active", "locked"}:
+                return _api_error("account_status_conflict", "Only an active or locked account can be suspended.", 409)
+            if target_status == "active" and account.status != "suspended":
+                return _api_error("account_status_conflict", "Only a suspended account can be restored.", 409)
+
+            attributes = dict(account.attributes or {})
+            verified_email = (
+                attributes.get("email_verified") is True
+                and isinstance(account.email, str)
+                and bool(account.email.strip())
+            )
+            event_id = f"{account.id}:{target_status}:{uuid.uuid4().hex}"
+            if verified_email:
+                from pesaguard_backend_pipeline.communications.email_catalog import (
+                    queue_catalog_email_for_account,
+                )
+
+                if target_status == "suspended":
+                    queue_catalog_email_for_account(
+                        session,
+                        key="account_suspended",
+                        tenant_id=normalized_tenant,
+                        account=account,
+                        event_id=event_id,
+                        action_url="https://app.pesaguard.co.ke/dashboard",
+                        event_timestamp=event_time,
+                        idempotency_key=f"account-suspended/{account.id}/{event_id}",
+                        details={
+                            "recipient_s_name": (
+                                str(attributes.get("display_name") or "").strip()
+                                or account.username
+                            ),
+                            "account_identifier": account.username,
+                            "suspension_status": "Suspended",
+                            "effective_timestamp": event_time,
+                            "permitted_reason_category": reason_categories[reason_category],
+                            "access_restrictions": (
+                                "Sign-in and protected account access are disabled until access is restored."
+                            ),
+                            "required_next_steps": (
+                                "Contact PesaGuard support and reference this account notice."
+                            ),
+                            "appeal_or_support_instructions": (
+                                "Contact support@pesaguard.co.ke to request a review."
+                            ),
+                        },
+                    )
+
+            account.status = target_status
+            account.authorization_version = int(account.authorization_version or 0) + 1
+            account.updated_at = event_time
+            _upsert_user_identity(session, account)
+            if target_status == "suspended":
+                session_ids = [
+                    row.id for row in session.query(UserSession.id).filter_by(
+                        tenant_id=normalized_tenant,
+                        user_id=account.id,
+                        active=True,
+                    ).all()
+                ]
+                if session_ids:
+                    session.query(UserSession).filter(
+                        UserSession.id.in_(session_ids),
+                    ).update(
+                        {
+                            UserSession.active: False,
+                            UserSession.state: "REVOKED",
+                            UserSession.revoked_at: event_time,
+                        },
+                        synchronize_session=False,
+                    )
+            elif verified_email:
+                from pesaguard_backend_pipeline.communications.email_catalog import (
+                    queue_catalog_email_for_account,
+                )
+
+                queue_catalog_email_for_account(
+                    session,
+                    key="account_restored",
+                    tenant_id=normalized_tenant,
+                    account=account,
+                    event_id=event_id,
+                    action_url="https://app.pesaguard.co.ke/dashboard",
+                    event_timestamp=event_time,
+                    idempotency_key=f"account-restored/{account.id}/{event_id}",
+                    details={
+                        "recipient_s_name": (
+                            str(attributes.get("display_name") or "").strip()
+                            or account.username
+                        ),
+                        "account_identifier": account.username,
+                        "confirmation_of_restored_access": (
+                            "Your PesaGuard account is active and account access has been restored."
+                        ),
+                        "restoration_timestamp": event_time,
+                        "available_next_steps": "Sign in and review your recent account activity.",
+                        "sign_in_link": "https://app.pesaguard.co.ke/sign-in",
+                        "support_information": "Contact support@pesaguard.co.ke if you need help.",
+                    },
+                )
+            session.add(ActionAuditEntry(
+                tenant_id=normalized_tenant,
+                actor=str(caller.user_id),
+                actor_type="user",
+                action=f"account.{target_status}",
+                category="security",
+                outcome="success",
+                resource_type="user_account",
+                resource_id=account.id,
+                details={"reason_category": reason_category},
+                idempotency_key=f"account.status:{account.id}:{event_id}",
+            ))
+            session.commit()
+    except SQLAlchemyError:
+        logger.exception(
+            "User account status transition failed (tenant_id=%s, user_id=%s, target_status=%s).",
+            normalized_tenant,
+            user_id,
+            target_status,
+        )
+        return _api_error("account_status_update_failed", "The account status could not be updated. Retry safely.", 503)
+
+    for session_id in session_ids:
+        try:
+            AuthRBAC.revoke_session_tokens(session_id, reason="account suspended")
+        except Exception as error:
+            logger.error(
+                "Suspended account session-token revocation failed (user_id=%s, error_type=%s).",
+                user_id,
+                type(error).__name__,
+            )
+    return _api_success({
+        "status": "suspended" if target_status == "suspended" else "active",
+        "user_id": user_id,
+        "email_status": "queued" if verified_email else "skipped_unverified",
+    }, 200)
+
+
+@_idempotent_route("/auth/admin/accounts/<tenant_id>/<user_id>/suspend", methods=["POST"])
+@require_auth("manage:all_tenants")
+@require_privileged_operation_mfa
+def suspend_user_account_route(tenant_id: str, user_id: str):
+    return _transition_user_account_status(tenant_id, user_id, target_status="suspended")
+
+
+@_idempotent_route("/auth/admin/accounts/<tenant_id>/<user_id>/restore", methods=["POST"])
+@require_auth("manage:all_tenants")
+@require_privileged_operation_mfa
+def restore_user_account_route(tenant_id: str, user_id: str):
+    return _transition_user_account_status(tenant_id, user_id, target_status="active")
+
+
 @_idempotent_route("/auth/service-credentials/<credential_id>/revoke", methods=["POST"])
 @require_auth("manage:settings")
 def revoke_service_credential_route(credential_id: str):
@@ -11333,316 +12169,6 @@ def logout_all_sessions():
         except AuthenticationUnavailable:
             logger.exception("Failed revoking refresh tokens for session %s", session_id)
     return _api_success({"status": "logged_out_all_devices", "revoked_sessions": len(session_ids)}, 200)
-
-
-def _oidc_roles_from_claims(claims: Dict[str, Any]) -> List[str]:
-    """Map incoming IdP claims like groups or roles to the local canonical role model."""
-    candidates: List[str] = []
-    raw_groups = claims.get("groups") or claims.get("roles") or claims.get("group") or []
-    if isinstance(raw_groups, str):
-        raw_groups = [raw_groups]
-    if isinstance(raw_groups, (list, tuple, set)):
-        for item in raw_groups:
-            if isinstance(item, str):
-                candidates.extend(part.strip() for part in item.split(",") if part.strip())
-    if not candidates:
-        role_claim = claims.get("role")
-        if isinstance(role_claim, str):
-            candidates = [role_claim]
-    mapped = []
-    for role in candidates:
-        normalized = AuthRBAC.normalize_role_name(role)
-        if normalized and normalized in AuthRBAC.ROLE_PERMISSIONS:
-            mapped.append(normalized)
-    return mapped or ["read_only"]
-
-
-def _allowed_oidc_groups() -> set[str]:
-    raw = os.getenv("OIDC_ALLOWED_GROUPS", "")
-    if not raw:
-        return set()
-    return {AuthRBAC.normalize_role_name(part.strip()) for part in raw.split(",") if part.strip()}
-
-
-def _apply_provider_claim_mapping(claims: Dict[str, Any], claim_mapping: Optional[Dict[str, str]]) -> Dict[str, Any]:
-    """Normalize provider claim names to the standard internal names used by the callback policy layer."""
-    normalized = dict(claims)
-    if not claim_mapping:
-        return normalized
-    for external_name, internal_name in (claim_mapping or {}).items():
-        if external_name in claims and internal_name not in normalized:
-            normalized[internal_name] = claims[external_name]
-    return normalized
-
-
-def _provision_external_user_from_claims(tenant_id: str, email: Optional[str], username: str, roles: List[str], claims: Dict[str, Any]) -> UserAccount:
-    """Provision or update a local UserAccount from validated external claims."""
-    session = SessionLocal()
-    try:
-        user_record = session.query(UserAccount).filter(UserAccount.tenant_id == tenant_id, UserAccount.email == email).first()
-        if user_record is None:
-            username = username or (email.split("@", 1)[0] if email else f"oidc_{uuid.uuid4().hex[:8]}")
-            user_record = UserAccount(
-                id=f"user_{uuid.uuid4().hex[:12]}",
-                tenant_id=tenant_id,
-                username=username,
-                email=email,
-                password_hash="external-idp",
-                # nosec B106: this is an external IdP placeholder tag, not a user password or secret.
-                password_salt="external-idp",
-                roles=roles,
-                permissions=AuthRBAC._get_permissions_for_roles(roles),
-                attributes={
-                    "external_claims": claims,
-                    "idp_provider": claims.get("issuer") or "oidc",
-                },
-                mfa_enabled=False,
-                status="active",
-            )
-            session.add(user_record)
-            session.commit()
-            return user_record
-
-        merged_roles = sorted({*user_record.roles, *roles})
-        if merged_roles != sorted(user_record.roles):
-            user_record.authorization_version += 1
-        user_record.username = username or user_record.username
-        user_record.email = email or user_record.email
-        user_record.roles = merged_roles
-        user_record.permissions = AuthRBAC._get_permissions_for_roles(merged_roles)
-        user_record.attributes = {**(user_record.attributes or {}), "external_claims": claims, "idp_provider": claims.get("issuer") or "oidc"}
-        session.commit()
-        return user_record
-    finally:
-        session.close()
-
-
-@_idempotent_route("/auth/sso/providers", methods=["GET", "POST"])
-@require_auth("manage:sso")
-@require_privileged_operation_mfa
-def oidc_provider_registry():
-    """Register or list external OIDC providers for a tenant."""
-    if request.method == "GET":
-        tenant_id = request.args.get("tenant_id") or get_current_user().tenant_id
-        session = SessionLocal()
-        try:
-            providers = session.query(OIDCProvider).filter(OIDCProvider.tenant_id == tenant_id).all()
-            return _api_success({
-                "providers": [{
-                    "id": row.id,
-                    "name": row.provider_name,
-                    "issuer": row.issuer,
-                    "client_id": row.client_id,
-                    "enabled": row.enabled,
-                    "authorization_endpoint": row.authorization_endpoint,
-                    "token_endpoint": row.token_endpoint,
-                    "userinfo_endpoint": row.userinfo_endpoint,
-                    "jwks_uri": row.jwks_uri,
-                } for row in providers]}, 200)
-        finally:
-            session.close()
-
-    data = request.get_json(silent=True) or {}
-    tenant_id = data.get("tenant_id") or get_current_user().tenant_id
-    provider_name = data.get("provider_name") or data.get("name") or "default-oidc"
-    issuer = data.get("issuer")
-    if not issuer:
-        return _api_error("invalid_request", "issuer is required to register an OIDC provider.", 400)
-
-    metadata = data.get("metadata") or {}
-    provider_type = str(data.get("provider_type", "oidc")).strip().lower()
-    if provider_type not in {"oidc", "saml"}:
-        return _api_error("invalid_provider", "provider_type must be oidc or saml.", 400)
-    try:
-        if provider_type == "oidc":
-            discovered = _fetch_oidc_metadata(issuer)
-            if discovered:
-                metadata = discovered
-    except ValueError:
-        if not metadata and not any(data.get(key) for key in ["authorization_endpoint", "token_endpoint", "jwks_uri"]):
-            return _api_error("invalid_provider", f"unable to fetch OIDC metadata for issuer {issuer} and no static metadata was provided.", 400)
-
-    trust_policy = data.get("trust_policy") or _provider_trust_policy_for_tenant(tenant_id)
-    if provider_type == "saml":
-        if not _validate_saml_provider_policy(trust_policy, metadata):
-            return _api_error("policy_denied", "The SAML trust policy does not allow the supplied provider configuration.", 403)
-    else:
-        provider_metadata = {"issuer": issuer, "jwks_uri": data.get("jwks_uri") or metadata.get("jwks_uri"), **metadata}
-        if not _validate_provider_trust_policy(tenant_id, trust_policy, provider_metadata):
-            return _api_error("policy_denied", "The tenant's external IdP trust policy rejects this issuer or JWKS binding.", 403)
-
-    session = SessionLocal()
-    try:
-        existing = session.query(OIDCProvider).filter_by(tenant_id=tenant_id, issuer=issuer).first()
-        if existing:
-            existing.provider_name = provider_name
-            existing.client_id = data.get("client_id") or existing.client_id
-            if data.get("client_secret"):
-                existing.client_secret = encrypt_value(data["client_secret"])
-            existing.authorization_endpoint = data.get("authorization_endpoint") or metadata.get("authorization_endpoint") or existing.authorization_endpoint
-            existing.token_endpoint = data.get("token_endpoint") or metadata.get("token_endpoint") or existing.token_endpoint
-            existing.userinfo_endpoint = data.get("userinfo_endpoint") or metadata.get("userinfo_endpoint") or existing.userinfo_endpoint
-            existing.jwks_uri = data.get("jwks_uri") or metadata.get("jwks_uri") or existing.jwks_uri
-            existing.scopes = data.get("scopes") or metadata.get("scopes_supported") or existing.scopes or ["openid", "profile", "email"]
-            existing.allowed_roles = data.get("allowed_roles") or existing.allowed_roles or []
-            existing.auto_provision = bool(data.get("auto_provision", existing.auto_provision))
-            existing.claim_mapping = data.get("claim_mapping") or existing.claim_mapping or {"groups": "groups", "role": "role"}
-            existing.provider_metadata = metadata
-            existing.enabled = data.get("enabled", True)
-            session.commit()
-            record = existing
-        else:
-            record = OIDCProvider(
-                id=f"oidc_{uuid.uuid4().hex[:12]}",
-                tenant_id=tenant_id,
-                provider_name=provider_name,
-                issuer=issuer,
-                client_id=data.get("client_id"),
-                client_secret=encrypt_value(data["client_secret"]) if data.get("client_secret") else None,
-                authorization_endpoint=data.get("authorization_endpoint") or metadata.get("authorization_endpoint"),
-                token_endpoint=data.get("token_endpoint") or metadata.get("token_endpoint"),
-                userinfo_endpoint=data.get("userinfo_endpoint") or metadata.get("userinfo_endpoint"),
-                jwks_uri=data.get("jwks_uri") or metadata.get("jwks_uri"),
-                scopes=data.get("scopes") or metadata.get("scopes_supported") or ["openid", "profile", "email"],
-                allowed_roles=data.get("allowed_roles") or [],
-                auto_provision=bool(data.get("auto_provision", False)),
-                claim_mapping=data.get("claim_mapping") or {"groups": "groups", "role": "role"},
-                enabled=data.get("enabled", True),
-                provider_metadata=metadata,
-            )
-            session.add(record)
-            session.commit()
-
-        return _api_success({
-            "id": record.id,
-            "provider_name": record.provider_name,
-            "tenant_id": record.tenant_id,
-            "issuer": record.issuer,
-            "authorization_endpoint": record.authorization_endpoint,
-            "token_endpoint": record.token_endpoint,
-            "userinfo_endpoint": record.userinfo_endpoint,
-            "jwks_uri": record.jwks_uri,
-            "enabled": record.enabled,
-            "allowed_roles": record.allowed_roles,
-            "auto_provision": record.auto_provision,
-            "claim_mapping": record.claim_mapping,
-            "trust_policy": trust_policy,
-            "metadata": record.provider_metadata,
-        }, 201)
-    finally:
-        session.close()
-
-
-@_idempotent_route("/auth/sso/policy", methods=["GET", "POST"])
-@require_auth("manage:sso")
-@require_privileged_operation_mfa
-def external_idp_policy_route():
-    """Get or configure tenant-level external IdP trust policy for OIDC/SAML providers."""
-    tenant_id = request.args.get("tenant_id") or request.get_json(silent=True, force=False).get("tenant_id") if request.get_json(silent=True) else None or get_current_user().tenant_id
-    if request.method == "GET":
-        return _api_success({"policy": _provider_trust_policy_for_tenant(tenant_id)}, 200)
-
-    data = request.get_json(silent=True) or {}
-    trust_policy = data.get("trust_policy") or data
-    policy = _provider_trust_policy_for_tenant(tenant_id)
-    if isinstance(trust_policy, dict):
-        policy.update(trust_policy)
-
-    if bool(policy.get("review_required")) and not str(policy.get("approved_by") or "").strip():
-        return _api_error("policy_denied", "The tenant external IdP policy requires admin approval before activation.", 403)
-
-    if policy.get("provider_type", "oidc").lower() == "saml":
-        if not _validate_saml_provider_policy(policy):
-            return _api_error("policy_denied", "The SAML trust policy is missing the required explicit entity identifier.", 403)
-
-    return _api_success({"policy": policy, "tenant_id": tenant_id}, 200)
-
-
-@_idempotent_route("/auth/sso/policy/review", methods=["POST"])
-@require_auth("manage:sso")
-@require_privileged_operation_mfa
-def external_idp_policy_review_route():
-    """Approve or reject a tenant external IdP policy after admin review."""
-    data = request.get_json(silent=True) or {}
-    tenant_id = data.get("tenant_id") or get_current_user().tenant_id
-    decision = str(data.get("decision") or "approve").strip().lower()
-    reviewer = str(data.get("reviewer") or get_current_user().username or "admin").strip()
-    policy = _provider_trust_policy_for_tenant(tenant_id)
-    if isinstance(data.get("trust_policy"), dict):
-        policy.update(data.get("trust_policy"))
-
-    if decision not in {"approve", "reject"}:
-        return _api_error("invalid_request", "decision must be either approve or reject.", 400)
-
-    if decision == "approve":
-        policy["review_required"] = False
-        policy["approved_by"] = reviewer
-        policy["approved_at"] = datetime.now(timezone.utc).isoformat()
-    else:
-        policy["approved_by"] = None
-        policy["approved_at"] = None
-        policy["review_required"] = True
-
-    return _api_success({"policy": policy, "tenant_id": tenant_id, "decision": decision}, 200)
-
-
-@_idempotent_route("/auth/sso/oidc/validate", methods=["POST"])
-@require_auth("manage:sso")
-def oidc_provider_validate():
-    """Validate a real issuer by fetching and checking its OIDC metadata document."""
-    data = request.get_json(silent=True) or {}
-    issuer = data.get("issuer") or data.get("provider_issuer")
-    if not issuer:
-        return _api_error("invalid_request", "issuer is required.", 400)
-
-    try:
-        metadata = _fetch_oidc_metadata(issuer)
-    except ValueError as exc:
-        return _api_error("invalid_provider", str(exc), 400)
-
-    return _api_success({
-        "valid": True,
-        "issuer": metadata["issuer"],
-        "authorization_endpoint": metadata.get("authorization_endpoint"),
-        "token_endpoint": metadata.get("token_endpoint"),
-        "jwks_uri": metadata.get("jwks_uri"),
-        "metadata": metadata,
-    }, 200)
-
-
-@_idempotent_route("/auth/sso/oidc/config", methods=["GET"])
-@require_auth("manage:sso")
-def oidc_config_route():
-    """Expose a minimal OIDC discovery document for external identity providers."""
-    provider = None
-    tenant_id = get_current_user().tenant_id
-    if tenant_id:
-        session = SessionLocal()
-        try:
-            provider = session.query(OIDCProvider).filter_by(tenant_id=tenant_id, enabled=True).first()
-        finally:
-            session.close()
-    if provider is None:
-        issuer = os.getenv("OIDC_ISSUER") or (request.url_root.rstrip("/") or "https://api.pesaguard.co.ke")
-        base_url = issuer.rstrip("/")
-    else:
-        base_url = provider.issuer.rstrip("/")
-
-    config = {
-        "issuer": base_url,
-        "authorization_endpoint": f"{base_url}/auth/sso/oidc/authorize",
-        "token_endpoint": f"{base_url}/auth/sso/oidc/token",
-        "userinfo_endpoint": f"{base_url}/auth/sso/oidc/userinfo",
-        "jwks_uri": f"{base_url}/auth/sso/oidc/jwks",
-        "callback_endpoint": f"{base_url}/auth/sso/oidc/callback",
-        "response_types_supported": ["code"],
-        "subject_types_supported": ["public"],
-        "id_token_signing_alg_values_supported": ["HS256"],
-        "scopes_supported": ["openid", "profile", "email", "offline_access"],
-        "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials"],
-        "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"],
-    }
-    return _api_success(config, 200)
 
 
 @_idempotent_route("/auth/devices", methods=["GET"])
@@ -11862,16 +12388,9 @@ def revoke_managed_device(device_id: str):
     return _api_success({"status": "device_revoked", "device_id": device_id, "sessions_revoked": len(session_ids)}, 200)
 
 
-class GoogleOIDCError(Exception):
-    def __init__(self, code: str, status_code: int) -> None:
-        super().__init__(code)
-        self.code = code
-        self.status_code = status_code
-
-
 _GOOGLE_OAUTH_COOKIE = "pesaguard_google_oauth"
 _GOOGLE_OAUTH_TTL_SECONDS = 10 * 60
-_GOOGLE_TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token"
+_GOOGLE_TOKEN_ENDPOINT = GOOGLE_TOKEN_ENDPOINT
 _GOOGLE_JWKS_URI = "https://www.googleapis.com/oauth2/v3/certs"
 _GOOGLE_JWKS_CLIENT = None
 
@@ -11923,9 +12442,45 @@ def _clear_google_oauth_cookie(response: Response) -> Response:
     return _google_no_store_response(response)
 
 
-def _google_login_redirect(error_code: str) -> Response:
+def _google_login_redirect(error_code: str, intent: str = "login") -> Response:
     app_url = os.getenv("PESAGUARD_APP_URL", "https://app.pesaguard.co.ke").rstrip("/")
-    return redirect(f"{app_url}/login?{urlencode({'error': error_code})}", code=302)
+    destination = "/register" if intent == "register" else (
+        "/settings/security" if intent == "link" else "/login"
+    )
+    return redirect(f"{app_url}{destination}?{urlencode({'error': error_code})}", code=302)
+
+
+def _google_email_mfa_redirect(
+    account: UserAccount,
+    next_path: str,
+    *,
+    device_id: str,
+    welcome_required: bool,
+) -> Response:
+    challenge_response = _start_login_email_mfa_challenge(
+        account,
+        next_path=next_path,
+        device_id=device_id,
+        risk_result={"risk_score": 0, "risk_level": "low", "signals": {"external_google": True}},
+        authentication_method="google_oidc+email_otp",
+        welcome_required=welcome_required,
+    )
+    if isinstance(challenge_response, tuple):
+        challenge_response = challenge_response[0]
+    challenge = challenge_response.get_json(silent=True) or {}
+    if challenge.get("error") != "login_email_mfa_required":
+        return _clear_google_oauth_cookie(_google_login_redirect("oauth_error"))
+    params = {
+        "challenge_id": challenge.get("login_challenge_id", ""),
+        "tenant_id": challenge.get("login_challenge_tenant_id", ""),
+        "email": challenge.get("masked_login_email", ""),
+        "resend_at": challenge.get("login_challenge_resend_available_at", ""),
+        "next": next_path,
+    }
+    app_url = os.getenv("PESAGUARD_APP_URL", "https://app.pesaguard.co.ke").rstrip("/")
+    return _clear_google_oauth_cookie(
+        redirect(f"{app_url}/mfa-challenge?{urlencode(params)}", code=302)
+    )
 
 
 def _google_error_response(code: str, status_code: int) -> Response:
@@ -11934,250 +12489,106 @@ def _google_error_response(code: str, status_code: int) -> Response:
     return _clear_google_oauth_cookie(response)
 
 
+def _google_callback_error(code: str, intent: str = "login") -> Response:
+    return _clear_google_oauth_cookie(_google_login_redirect(code, intent))
+
+
 def _google_userinfo_from_id_token(token: str, client_id: str) -> Dict[str, Any]:
-    try:
-        header = jwt.get_unverified_header(token)
-        if header.get("alg") != "RS256" or not isinstance(header.get("kid"), str):
-            raise GoogleOIDCError("invalid_id_token", 401)
-        signing_key = _google_jwks_client().get_signing_key_from_jwt(token)
-        claims = jwt.decode(
-            token,
-            signing_key.key,
-            algorithms=["RS256"],
-            audience=client_id,
-            issuer=["https://accounts.google.com", "accounts.google.com"],
-            options={
-                "require": ["iss", "aud", "exp", "iat", "sub", "nonce", "email", "email_verified"],
-                "verify_signature": True,
-                "verify_exp": True,
-                "verify_iat": True,
-                "verify_aud": True,
-                "verify_iss": True,
-            },
-        )
-    except GoogleOIDCError:
-        raise
-    except (jwt.PyJWTError, ValueError, requests.RequestException) as exc:
-        raise GoogleOIDCError("invalid_id_token", 401) from exc
-
-    if not isinstance(claims.get("aud"), str) or not hmac.compare_digest(claims["aud"], client_id):
-        raise GoogleOIDCError("invalid_id_token", 401)
-    if claims.get("email_verified") is not True:
-        raise GoogleOIDCError("EMAIL_NOT_VERIFIED", 403)
-    if not isinstance(claims.get("sub"), str) or not claims["sub"].strip():
-        raise GoogleOIDCError("invalid_id_token", 401)
-    if not isinstance(claims.get("email"), str) or not claims["email"].strip():
-        raise GoogleOIDCError("invalid_id_token", 401)
-    return claims
+    return verify_google_id_token(token, client_id, _google_jwks_client)
 
 
-def _consume_google_oauth_state(state: str, nonce: str) -> Optional[str]:
-    now = _now_utc()
-    session = SessionLocal()
-    try:
-        record = session.query(GoogleOAuthState).filter_by(
-            id=hashlib.sha256(state.encode("utf-8")).hexdigest(),
-        ).with_for_update().first()
-        if record is None or record.consumed_at is not None:
-            session.rollback()
-            return None
-        expires_at = record.expires_at
-        if expires_at.tzinfo is None:
-            expires_at = expires_at.replace(tzinfo=timezone.utc)
-        if expires_at <= now or not hmac.compare_digest(
-            record.nonce_hash,
-            hashlib.sha256(nonce.encode("utf-8")).hexdigest(),
-        ):
-            session.rollback()
-            return None
-        record.consumed_at = now
-        next_path = _validated_post_otp_path(record.next_path) or "/dashboard"
-        session.commit()
-        return next_path
-    except SQLAlchemyError:
-        session.rollback()
-        logger.error("Google OAuth state could not be consumed.")
-        return None
-    finally:
-        session.close()
+def _consume_google_oauth_state(state: str, nonce: str):
+    return consume_oauth_state(
+        SessionLocal,
+        state=state,
+        nonce=nonce,
+        now=_now_utc(),
+        validate_next_path=_validated_post_otp_path,
+    )
 
 
-def _link_google_account(claims: Dict[str, Any]) -> tuple[UserAccount, bool]:
-    email = str(claims["email"]).strip().lower()
-    subject = str(claims["sub"]).strip()
-    now = _now_utc()
-    session = SessionLocal()
-    try:
-        subject_match = session.query(UserAccount).filter_by(
-            google_sub=subject,
-        ).with_for_update().first()
-        email_matches = session.query(UserAccount).filter(
-            func.lower(func.trim(UserAccount.email)) == email,
-        ).with_for_update().all()
-        if len(email_matches) > 1:
-            raise GoogleOIDCError("account_link_failed", 409)
-        email_match = email_matches[0] if email_matches else None
-        if subject_match is not None and email_match is not None and subject_match.id != email_match.id:
-            raise GoogleOIDCError("account_link_failed", 409)
-        account = subject_match or email_match
-        is_new_user = account is None
-        if account is None:
-            tenant_id = f"tenant-{uuid.uuid4().hex}"
-            username = email.split("@", 1)[0][:64] or f"google-{uuid.uuid4().hex[:12]}"
-            account = UserAccount(
-                id=f"user_{uuid.uuid4().hex}",
-                tenant_id=tenant_id,
-                username=username,
-                email=email,
-                google_sub=subject,
-                roles=["operator"],
-                permissions=AuthRBAC._get_permissions_for_roles(["operator"]),
-                attributes={
-                    "email_verified": True,
-                    "email_verified_at": now.isoformat(),
-                    "onboarding_completed": False,
-                    "failed_login_count": 0,
-                },
-                mfa_enabled=False,
-                status="active",
-            )
-            session.add(account)
-            session.flush()
-            given_name = claims.get("given_name")
-            family_name = claims.get("family_name")
-            display_name = claims.get("name")
-            _upsert_user_identity(
-                session,
-                account,
-                email_verified=True,
-                email_verified_at=now,
-                first_name=given_name.strip() if isinstance(given_name, str) and given_name.strip() else None,
-                last_name=family_name.strip() if isinstance(family_name, str) and family_name.strip() else None,
-                display_name=display_name.strip() if isinstance(display_name, str) and display_name.strip() else None,
-            )
-            welcome_required = True
-        else:
-            if account.status not in {"active", "pending_verification"}:
-                raise GoogleOIDCError("account_link_failed", 403)
-            if account.google_sub and not hmac.compare_digest(account.google_sub, subject):
-                raise GoogleOIDCError("account_link_failed", 409)
-            if account.email and account.email.strip().lower() != email:
-                raise GoogleOIDCError("account_link_failed", 409)
-            attributes = dict(account.attributes or {})
-            was_unverified = not bool(attributes.get("email_verified", False))
-            attributes["email_verified"] = True
-            attributes["email_verified_at"] = now.isoformat()
-            attributes.setdefault("onboarding_completed", False)
-            account.attributes = attributes
-            account.email = email
-            account.google_sub = subject
-            account.status = "active"
-            identity = _upsert_user_identity(
-                session,
-                account,
-                email_verified=True,
-                email_verified_at=now,
-            )
-            identity.last_login_at = now
-            identity.last_activity_at = now
-            welcome_required = was_unverified
-
-        device_id = uuid.uuid4().hex
-        session_id = _new_session_id()
-        user_agent = request.headers.get("User-Agent")
-        ip_address = get_client_ip(request)
-        onboarding_completed = bool((account.attributes or {}).get("onboarding_completed", False))
-        roles = AuthRBAC._normalize_roles_for_token(list(account.roles or []) or ["operator"])
-        session_policy = session_policy_for_roles(roles)
-        absolute_expires_at = now + timedelta(seconds=session_policy["absolute_lifetime_seconds"])
-        session.add(UserSession(
-            id=session_id,
-            tenant_id=account.tenant_id,
-            user_id=account.id,
-            organization_id=str((account.attributes or {}).get("organization_id") or "").strip() or None,
-            device_id=device_id,
-            user_agent=user_agent,
-            ip_address=ip_address,
-            location_info=_trusted_location_from_request(),
-            state="ACTIVE",
-            active=True,
-            issued_at=now,
-            last_activity_at=now,
-            expires_at=min(
-                now + timedelta(seconds=session_policy["idle_timeout_seconds"]),
-                absolute_expires_at,
-            ),
-            absolute_expires_at=absolute_expires_at,
-            authentication_method="google_oidc",
-            mfa_verified=False,
-            session_metadata={
-                "source": "google-oidc",
-                "device_id": device_id,
-                "email_verified": True,
-                "onboarding_completed": onboarding_completed,
-                "roles": roles,
-                "permissions": AuthRBAC._get_permissions_for_roles(roles),
-                "session_policy": session_policy,
-            },
-        ))
-        identity = session.get(UserIdentity, account.id)
-        if identity is not None:
-            identity.last_login_at = now
-            identity.last_activity_at = now
-        session.commit()
-        account = session.get(UserAccount, account.id)
-        if account is None:
-            raise SQLAlchemyError("Google OIDC account disappeared after commit")
-        account._google_session_id = session_id
-        account._google_device_id = device_id
-        account._google_ip_address = ip_address
-        account._google_user_agent = user_agent
-        account._google_welcome_required = welcome_required
-        return account, welcome_required
-    except GoogleOIDCError:
-        session.rollback()
-        raise
-    except SQLAlchemyError as exc:
-        session.rollback()
-        logger.error("Google OIDC account linking transaction failed.")
-        raise GoogleOIDCError("account_link_failed", 503) from exc
-    finally:
-        session.close()
+def _google_correlation_id() -> str:
+    value = _request_id_value()
+    return value if re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", value) else "invalid"
 
 
-def _google_sign_in_response(account: UserAccount, next_path: str) -> Response:
-    session_id = account._google_session_id
-    device_id = account._google_device_id
-    user_agent = account._google_user_agent
-    ip_address = account._google_ip_address
+def _link_google_account(
+    claims: Dict[str, Any],
+    *,
+    intent: str,
+    link_user_id: str | None,
+    link_tenant_id: str | None,
+) -> GoogleSignIn:
+    return link_google_account(
+        SessionLocal,
+        claims,
+        now=_now_utc(),
+        user_agent=request.headers.get("User-Agent"),
+        ip_address=get_client_ip(request),
+        location_info=_trusted_location_from_request(),
+        mfa_required_for_account=_mfa_is_required,
+        intent=intent,
+        link_user_id=link_user_id,
+        link_tenant_id=link_tenant_id,
+        correlation_id=_google_correlation_id(),
+    )
+
+
+def _google_sign_in_response(sign_in: GoogleSignIn, next_path: str) -> Response:
+    account = sign_in.account
+    session_id = sign_in.session_id
+    device_id = sign_in.device_id
+    user_agent = sign_in.user_agent
+    ip_address = sign_in.ip_address
     roles = list(account.roles or []) or ["operator"]
     attributes = dict(account.attributes or {})
     organization_id = str(attributes.get("organization_id") or "").strip() or None
     onboarding_completed = bool(attributes.get("onboarding_completed", False))
-    access_token = AuthRBAC.generate_token(
-        user_id=account.id,
-        username=account.username,
-        tenant_id=account.tenant_id,
-        roles=roles,
-        session_id=session_id,
-        organization_id=organization_id,
-        email_verified=True,
-        onboarding_completed=onboarding_completed,
-    )
-    refresh_token = AuthRBAC.generate_refresh_token(
-        user_id=account.id,
-        username=account.username,
-        tenant_id=account.tenant_id,
-        roles=roles,
-        session_id=session_id,
-        organization_id=organization_id,
-        device_id=device_id,
-        user_agent=user_agent,
-        ip_address=ip_address,
-        email_verified=True,
-        onboarding_completed=onboarding_completed,
-    )
-    if account._google_welcome_required:
+    try:
+        access_token = AuthRBAC.generate_token(
+            user_id=account.id,
+            username=account.username,
+            tenant_id=account.tenant_id,
+            roles=roles,
+            session_id=session_id,
+            organization_id=organization_id,
+            email_verified=True,
+            onboarding_completed=onboarding_completed,
+        )
+        refresh_token = AuthRBAC.generate_refresh_token(
+            user_id=account.id,
+            username=account.username,
+            tenant_id=account.tenant_id,
+            roles=roles,
+            session_id=session_id,
+            organization_id=organization_id,
+            device_id=device_id,
+            user_agent=user_agent,
+            ip_address=ip_address,
+            email_verified=True,
+            onboarding_completed=onboarding_completed,
+        )
+    except Exception as exc:
+        try:
+            AuthRBAC.revoke_session_tokens(session_id, reason="Google session token issuance failed")
+        except Exception:
+            logger.error("Google session token cleanup failed (user_id=%s).", account.id)
+        cleanup_session = SessionLocal()
+        try:
+            stored_session = cleanup_session.get(UserSession, session_id)
+            if stored_session is not None:
+                stored_session.active = False
+                stored_session.state = "REVOKED"
+                stored_session.revoked_at = _now_utc()
+                cleanup_session.commit()
+        except SQLAlchemyError:
+            cleanup_session.rollback()
+            logger.error("Google session record cleanup failed (user_id=%s).", account.id)
+        finally:
+            cleanup_session.close()
+        logger.error("Google session token issuance failed (user_id=%s, error_type=%s).", account.id, type(exc).__name__)
+        raise
+    if sign_in.welcome_required:
         _send_welcome_email_once(account)
     _send_login_detected_alert(account, session_id)
     destination = "/onboarding" if not onboarding_completed else next_path
@@ -12190,32 +12601,42 @@ def _google_sign_in_response(account: UserAccount, next_path: str) -> Response:
     return _clear_google_oauth_cookie(response)
 
 
-def google_auth_start():
+def _start_google_auth(
+    intent: str,
+    *,
+    link_user_id: str | None = None,
+    link_tenant_id: str | None = None,
+    json_response: bool = False,
+):
     try:
         validate_google_oidc_environment(required=True)
         client_id = required_env("GOOGLE_CLIENT_ID").strip()
         redirect_uri = required_env("GOOGLE_REDIRECT_URI").strip()
     except RuntimeError:
-        return _clear_google_oauth_cookie(_google_login_redirect("sso_not_configured"))
+        return _clear_google_oauth_cookie(_google_login_redirect("google_not_configured"))
 
     state = secrets.token_urlsafe(32)
     nonce = secrets.token_urlsafe(32)
+    code_verifier = secrets.token_urlsafe(64)
+    code_challenge = base64.urlsafe_b64encode(
+        hashlib.sha256(code_verifier.encode("ascii")).digest()
+    ).rstrip(b"=").decode("ascii")
     next_path = _validated_post_otp_path(request.args.get("next")) or "/dashboard"
     now = _now_utc()
     session = SessionLocal()
     try:
-        expired = session.query(GoogleOAuthState).filter(
-            GoogleOAuthState.expires_at < now - timedelta(days=1),
-        ).order_by(GoogleOAuthState.expires_at.asc()).limit(100).all()
-        for record in expired:
-            session.delete(record)
-        session.add(GoogleOAuthState(
-            id=hashlib.sha256(state.encode("utf-8")).hexdigest(),
-            nonce_hash=hashlib.sha256(nonce.encode("utf-8")).hexdigest(),
+        create_oauth_state(
+            SessionLocal,
+            state=state,
+            nonce=nonce,
             next_path=next_path,
-            expires_at=now + timedelta(seconds=_GOOGLE_OAUTH_TTL_SECONDS),
-        ))
-        session.commit()
+            now=now,
+            ttl=timedelta(seconds=_GOOGLE_OAUTH_TTL_SECONDS),
+            code_verifier=code_verifier,
+            intent=intent,
+            link_user_id=link_user_id,
+            link_tenant_id=link_tenant_id,
+        )
     except SQLAlchemyError:
         session.rollback()
         logger.error("Google OAuth could not initialize its one-use state.")
@@ -12230,6 +12651,8 @@ def google_auth_start():
         "scope": "openid email profile",
         "state": state,
         "nonce": nonce,
+        "code_challenge": code_challenge,
+        "code_challenge_method": "S256",
     })
     response = redirect(authorization_url, code=302)
     response.set_cookie(
@@ -12237,7 +12660,34 @@ def google_auth_start():
         _google_oauth_serializer().dumps({"state": state, "nonce": nonce}),
         **_google_callback_cookie_options(),
     )
+    if json_response:
+        api_response = jsonify({"authorization_url": authorization_url})
+        for cookie_header in response.headers.getlist("Set-Cookie"):
+            api_response.headers.add("Set-Cookie", cookie_header)
+        return _google_no_store_response(api_response)
     return _google_no_store_response(response)
+
+
+@rate_limit(max_requests_per_minute=10, tokens_per_request=1, endpoint_name="google_oauth_start", fail_closed=True)
+def google_auth_start():
+    intent = request.args.get("intent", "login").strip().lower()
+    if intent not in {"login", "register"}:
+        return _google_callback_error("OAUTH_STATE_INVALID")
+    return _start_google_auth(intent)
+
+
+@require_auth()
+@rate_limit(max_requests_per_minute=5, tokens_per_request=1, endpoint_name="google_oauth_link_start", fail_closed=True)
+def google_auth_link_start():
+    user = getattr(g, "user", None)
+    if not user or getattr(user, "principal_type", "user") != "user":
+        return jsonify({"error": "ACCOUNT_NOT_FOUND", "code": "ACCOUNT_NOT_FOUND"}), 403
+    return _start_google_auth(
+        "link",
+        link_user_id=str(user.user_id),
+        link_tenant_id=str(user.tenant_id),
+        json_response=True,
+    )
 
 
 def google_auth_callback():
@@ -12249,7 +12699,7 @@ def google_auth_callback():
             max_age=_GOOGLE_OAUTH_TTL_SECONDS,
         )
     except (BadSignature, SignatureExpired, TypeError):
-        return _google_error_response("invalid_state", 400)
+        return _google_callback_error("OAUTH_STATE_INVALID")
     if (
         not isinstance(cookie_data, dict)
         or not isinstance(cookie_data.get("state"), str)
@@ -12257,77 +12707,89 @@ def google_auth_callback():
         or not returned_state
         or not hmac.compare_digest(cookie_data["state"], returned_state)
     ):
-        return _google_error_response("invalid_state", 400)
+        return _google_callback_error("OAUTH_STATE_INVALID")
 
-    next_path = _consume_google_oauth_state(returned_state, cookie_data["nonce"])
-    if next_path is None:
-        return _google_error_response("invalid_state", 400)
+    try:
+        oauth_context = _consume_google_oauth_state(returned_state, cookie_data["nonce"])
+    except GoogleOIDCError as exc:
+        return _google_callback_error(exc.code)
+    if oauth_context is None:
+        return _google_callback_error("OAUTH_STATE_INVALID")
+    next_path = oauth_context.next_path
 
     provider_error = request.args.get("error")
     if provider_error:
-        safe_error = "access_denied" if provider_error == "access_denied" else "oauth_error"
-        return _clear_google_oauth_cookie(_google_login_redirect(safe_error))
+        code = "OAUTH_CANCELLED" if provider_error == "access_denied" else "OAUTH_PROVIDER_UNAVAILABLE"
+        return _google_callback_error(code, oauth_context.intent)
 
     code = request.args.get("code", "")
     if not code or len(code) > 4096:
-        return _google_error_response("invalid_request", 400)
+        return _google_callback_error("OAUTH_TOKEN_INVALID", oauth_context.intent)
     try:
         client_id = required_env("GOOGLE_CLIENT_ID").strip()
         client_secret = required_env("GOOGLE_CLIENT_SECRET").strip()
         redirect_uri = required_env("GOOGLE_REDIRECT_URI").strip()
     except RuntimeError:
-        return _clear_google_oauth_cookie(_google_login_redirect("sso_not_configured"))
+        return _google_callback_error("OAUTH_PROVIDER_UNAVAILABLE", oauth_context.intent)
 
     try:
-        token_response = requests.post(
-            _GOOGLE_TOKEN_ENDPOINT,
-            data={
-                "code": code,
-                "client_id": client_id,
-                "client_secret": client_secret,
-                "redirect_uri": redirect_uri,
-                "grant_type": "authorization_code",
-            },
-            headers={"Accept": "application/json"},
-            timeout=(3, 8),
-            allow_redirects=False,
+        id_token = exchange_code_for_id_token(
+            code,
+            client_id=client_id,
+            client_secret=client_secret,
+            redirect_uri=redirect_uri,
+            code_verifier=oauth_context.code_verifier,
+            post=requests.post,
         )
-    except requests.RequestException:
-        logger.warning("Google OAuth token endpoint could not be reached.")
-        return _clear_google_oauth_cookie(_google_login_redirect("oauth_error"))
-    if token_response.status_code != 200:
-        logger.warning("Google OAuth token endpoint rejected a code (status=%s).", token_response.status_code)
-        return _clear_google_oauth_cookie(_google_login_redirect("oauth_error"))
-    try:
-        token_payload = token_response.json()
-    except ValueError:
-        return _clear_google_oauth_cookie(_google_login_redirect("oauth_error"))
-    if not isinstance(token_payload, dict):
-        return _clear_google_oauth_cookie(_google_login_redirect("oauth_error"))
-    id_token = token_payload.get("id_token") or token_payload.get("oidcJwt")
-    if not isinstance(id_token, str) or not id_token:
-        return _clear_google_oauth_cookie(_google_login_redirect("oauth_error"))
+    except GoogleOIDCError as exc:
+        logger.warning(
+            "auth.google.failure event=%s correlation_id=%s",
+            exc.code,
+            _google_correlation_id(),
+        )
+        return _google_callback_error(exc.code, oauth_context.intent)
     try:
         claims = _google_userinfo_from_id_token(id_token, client_id)
     except GoogleOIDCError as exc:
-        if exc.code == "EMAIL_NOT_VERIFIED":
-            return _google_error_response(exc.code, exc.status_code)
-        return _google_error_response(exc.code, exc.status_code)
+        logger.warning(
+            "auth.google.failure event=%s correlation_id=%s",
+            exc.code,
+            _google_correlation_id(),
+        )
+        return _google_callback_error(exc.code, oauth_context.intent)
     nonce = claims.get("nonce")
     if not isinstance(nonce, str) or not hmac.compare_digest(nonce, cookie_data["nonce"]):
-        return _google_error_response("invalid_nonce", 401)
+        return _google_callback_error("OAUTH_NONCE_INVALID", oauth_context.intent)
     try:
         email = str(claims["email"]).strip().lower()
         claims["email"] = email
-        account, _welcome_required = _link_google_account(claims)
+        sign_in = _link_google_account(
+            claims,
+            intent=oauth_context.intent,
+            link_user_id=oauth_context.link_user_id,
+            link_tenant_id=oauth_context.link_tenant_id,
+        )
     except GoogleOIDCError as exc:
-        return _google_error_response(exc.code, exc.status_code)
+        logger.warning(
+            "auth.google.failure event=%s correlation_id=%s",
+            exc.code,
+            _google_correlation_id(),
+        )
+        return _google_callback_error(exc.code, oauth_context.intent)
+
+    if sign_in.mfa_required:
+        return _google_email_mfa_redirect(
+            sign_in.account,
+            next_path,
+            device_id=sign_in.device_id,
+            welcome_required=sign_in.welcome_required,
+        )
 
     try:
-        return _google_sign_in_response(account, next_path)
+        return _google_sign_in_response(sign_in, next_path)
     except (AuthenticationUnavailable, SQLAlchemyError, ValueError):
         logger.error("Google OIDC session could not be issued.")
-        return _clear_google_oauth_cookie(_google_login_redirect("oauth_error"))
+        return _google_callback_error("AUTH_SESSION_CREATION_FAILED", oauth_context.intent)
 
 
 for _google_start_rule, _google_start_endpoint in (
@@ -12341,6 +12803,17 @@ for _google_start_rule, _google_start_endpoint in (
         endpoint=_google_start_endpoint,
     )(google_auth_start)
 
+for _google_link_rule, _google_link_endpoint in (
+    ("/auth/google/link", "google_auth_link_start"),
+    ("/api/auth/google/link", "google_auth_link_start_api"),
+    ("/api/v1/auth/google/link", "google_auth_link_start_v1"),
+):
+    _idempotent_route(
+        _google_link_rule,
+        methods=["POST"],
+        endpoint=_google_link_endpoint,
+    )(google_auth_link_start)
+
 for _google_callback_rule, _google_callback_endpoint in (
     ("/auth/google/callback", "google_auth_callback"),
     ("/api/auth/google/callback", "google_auth_callback_api"),
@@ -12351,210 +12824,6 @@ for _google_callback_rule, _google_callback_endpoint in (
         methods=["GET"],
         endpoint=_google_callback_endpoint,
     )(google_auth_callback)
-
-
-@_idempotent_route("/auth/sso/oidc/authorize", methods=["GET"])
-@require_auth("manage:sso")
-def oidc_authorize():
-    """Issue a one-time authorization code only for a validated, configured external Issuer."""
-    return _api_error(
-        "oidc_provider_exchange_required",
-        "OIDC authorization requires a configured provider integration and is not available through the local mock flow.",
-        501,
-    )
-
-
-@_idempotent_route("/auth/sso/oidc/callback", methods=["GET", "POST"])
-def oidc_callback():
-    """Handle an external OIDC callback, enforce tenant policy, and provision the user from claims."""
-    return _api_error(
-        "oidc_exchange_required",
-        "OIDC callbacks must be processed through a validated provider code exchange.",
-        501,
-    )
-
-    payload = request.get_json(silent=True) or request.args.to_dict(flat=True)
-    code = payload.get("code")
-    state = payload.get("state")
-    email = payload.get("email") or payload.get("preferred_username") or payload.get("email_address")
-    tenant_id = payload.get("tenant_id") or payload.get("tenant") or "default"
-    issuer = payload.get("issuer")
-
-    provider = _resolve_oidc_provider(tenant_id=tenant_id, issuer=issuer)
-    policy = _provider_trust_policy_for_tenant(tenant_id)
-    if provider is not None:
-        trust_metadata = {
-            "issuer": provider.issuer,
-            "jwks_uri": provider.jwks_uri,
-            "email_verified": bool(payload.get("email_verified") or payload.get("email_verified") is True),
-        }
-        if not _validate_provider_trust_policy(tenant_id, policy, trust_metadata):
-            return _api_error("policy_denied", "The tenant's external IdP trust policy rejects this authentication attempt.", 403)
-
-    claim_mapping = provider.claim_mapping if provider else {"groups": "groups", "role": "role"}
-    normalized_payload = _apply_provider_claim_mapping(payload, claim_mapping)
-
-    raw_groups = normalized_payload.get("groups") or normalized_payload.get("roles") or normalized_payload.get("group") or []
-    if isinstance(raw_groups, str):
-        groups = [role.strip() for role in raw_groups.split(",") if role.strip()]
-    elif isinstance(raw_groups, (list, tuple, set)):
-        groups = [str(role).strip() for role in raw_groups if str(role).strip()]
-    else:
-        groups = []
-
-    roles = _oidc_roles_from_claims({"groups": groups, "role": normalized_payload.get("role")})
-    allowed_roles = set((provider.allowed_roles or []) if provider else [])
-    global_allowed = _allowed_oidc_groups()
-    if allowed_roles:
-        allowed = {AuthRBAC.normalize_role_name(role) for role in allowed_roles}
-        filtered_roles = [role for role in roles if role in allowed or role == "read_only"]
-        if not filtered_roles:
-            return _api_error("policy_denied", "The external IdP claims do not satisfy the allowed-role policy for this tenant.", 403)
-        roles = filtered_roles
-    elif global_allowed:
-        filtered_roles = [role for role in roles if role in global_allowed or role == "read_only"]
-        if not filtered_roles:
-            return _api_error("policy_denied", "The external IdP claims do not satisfy the allowed-role policy for this tenant.", 403)
-        roles = filtered_roles
-
-    username = payload.get("username") or (email.split("@", 1)[0] if email else "oidc-user")
-    auto_provision = bool((provider.auto_provision if provider else False) or os.getenv("OIDC_AUTO_PROVISION", "0") == "1")
-    if auto_provision:
-        user_record = _provision_external_user_from_claims(tenant_id, email, username, roles, normalized_payload)
-        if user_record.status != "active":
-            return _api_error("account_disabled", "This account is not active.", 403)
-        user = IdentityAccessService.create_principal(
-            user_id=user_record.id,
-            username=user_record.username,
-            tenant_id=user_record.tenant_id,
-            roles=user_record.roles,
-            permissions=user_record.permissions,
-            attributes=user_record.attributes or {},
-        )
-    else:
-        user = IdentityAccessService.create_principal(
-            user_id=f"oidc_{uuid.uuid4().hex[:12]}",
-            username=username,
-            tenant_id=tenant_id,
-            roles=roles,
-        )
-
-    access_token = AuthRBAC.generate_token(
-        user_id=user.user_id,
-        username=user.username,
-        tenant_id=user.tenant_id,
-        roles=user.roles,
-    )
-    return _api_success({
-        "user_id": user.user_id,
-        "username": user.username,
-        "tenant_id": user.tenant_id,
-        "roles": user.roles,
-        "email": email,
-        "code": code,
-        "state": state,
-        "token": access_token,
-    }, 200)
-
-
-@_idempotent_route("/auth/sso/oidc/token", methods=["POST"])
-def oidc_token():
-    """Exchange an authorization code for a signed access token and ID token."""
-    data = request.get_json(silent=True) or {}
-    grant_type = data.get("grant_type")
-    if grant_type == "refresh_token":
-        rotated = AuthRBAC.rotate_refresh_token(
-            data.get("refresh_token", ""),
-            device_id=data.get("device_id"),
-            user_agent=request.headers.get("User-Agent"),
-            ip_address=get_client_ip(request),
-        )
-        if rotated is None:
-            return _api_error("invalid_grant", "Refresh token is invalid, expired, revoked, or already used.", 401)
-        user, refresh_token = rotated
-        access_token = AuthRBAC.generate_token(
-            user_id=user.user_id,
-            username=user.username,
-            tenant_id=user.tenant_id,
-            roles=user.roles,
-        )
-        return _api_success({
-            "access_token": access_token,
-            "token_type": "Bearer",
-            "expires_in": AuthRBAC.ACCESS_TOKEN_TTL_MINUTES * 60,
-            "refresh_token": refresh_token,
-        }, 200)
-
-    code = data.get("code")
-    client_id = data.get("client_id")
-    redirect_uri = data.get("redirect_uri")
-    if grant_type != "authorization_code" or not code or not client_id or not redirect_uri:
-        return _api_error("invalid_request", "authorization_code grant requires client_id, code, and redirect_uri.", 400)
-
-    return _api_error(
-        "oidc_exchange_required",
-        "Authorization-code exchange is unavailable until provider token and state validation is configured.",
-        501,
-    )
-
-    session_id = _new_session_id("oidc")
-    access_token = AuthRBAC.generate_token(
-        user_id=user.user_id,
-        username=user.username,
-        tenant_id=user.tenant_id,
-        roles=user.roles,
-        session_id=session_id,
-        organization_id=user.organization_id,
-    )
-    id_token = AuthRBAC.generate_token(
-        user_id=user.user_id,
-        username=user.username,
-        tenant_id=user.tenant_id,
-        roles=user.roles,
-        session_id=session_id,
-        organization_id=user.organization_id,
-    )
-    session = SessionLocal()
-    try:
-        session.add(UserSession(
-            id=session_id,
-            tenant_id=user.tenant_id,
-            user_id=user.user_id,
-            organization_id=user.organization_id,
-            device_id=data.get("device_id"),
-            user_agent=request.headers.get("User-Agent"),
-            ip_address=get_client_ip(request),
-            active=True,
-            state="ACTIVE",
-            issued_at=_now_utc(),
-            last_activity_at=_now_utc(),
-            session_metadata={
-                "source": "oidc",
-                "roles": user.roles,
-                "permissions": user.permissions,
-            },
-        ))
-        session.commit()
-    finally:
-        session.close()
-    return _api_success({
-        "access_token": access_token,
-        "token_type": "Bearer",
-        "expires_in": AuthRBAC.ACCESS_TOKEN_TTL_MINUTES * 60,
-        "id_token": id_token,
-        "scope": "openid profile email",
-        "refresh_token": AuthRBAC.generate_refresh_token(
-            user_id=user.user_id,
-            username=user.username,
-            tenant_id=user.tenant_id,
-            roles=user.roles,
-            session_id=session_id,
-            organization_id=user.organization_id,
-            device_id=data.get("device_id"),
-            user_agent=request.headers.get("User-Agent"),
-            ip_address=get_client_ip(request),
-        ),
-    }, 200)
 
 
 @_idempotent_route("/auth/users", methods=["GET"])
@@ -13195,6 +13464,48 @@ def create_iam_role_binding():
         session.close()
 
 
+@_idempotent_route("/auth/api-keys", methods=["GET"])
+@require_auth("manage:api_keys")
+def list_tenant_api_keys_route():
+    """List safe API-key metadata; the one-time secret and stored hash are never returned."""
+    user = get_current_user()
+    page = request.args.get("page", "1")
+    per_page = request.args.get("per_page", "25")
+    try:
+        page_number = int(page)
+        page_size = int(per_page)
+    except (TypeError, ValueError):
+        return _api_error("invalid_pagination", "page and per_page must be integers.", 400)
+    if not 1 <= page_number <= 1_000_000 or not 1 <= page_size <= 100:
+        return _api_error("invalid_pagination", "page must be positive and per_page must be between 1 and 100.", 400)
+
+    session = SessionLocal()
+    try:
+        query = session.query(ApiKeyRecord).filter_by(tenant_id=user.tenant_id)
+        total = query.count()
+        rows = query.order_by(ApiKeyRecord.created_at.desc(), ApiKeyRecord.id.asc()).offset(
+            (page_number - 1) * page_size
+        ).limit(page_size).all()
+        return _api_success({
+            "items": [{
+                "id": row.id,
+                "key_prefix": row.key_prefix,
+                "role": row.role,
+                "scopes": row.scopes or [],
+                "active": row.active,
+                "expires_at": row.expires_at.isoformat() if row.expires_at else None,
+                "last_used_at": row.last_used_at.isoformat() if row.last_used_at else None,
+                "created_at": row.created_at.isoformat() if row.created_at else None,
+                "revoked_at": row.revoked_at.isoformat() if row.revoked_at else None,
+            } for row in rows],
+            "page": page_number,
+            "per_page": page_size,
+            "total": total,
+        }, 200)
+    finally:
+        session.close()
+
+
 @_idempotent_route("/auth/api-keys", methods=["POST"])
 @require_auth("manage:api_keys")
 @require_privileged_operation_mfa
@@ -13699,6 +14010,7 @@ def verify_webauthn_enrollment_route():
         ).with_for_update().first()
         if account is None:
             return _api_error("resource_not_found", "MFA user not found.", 404)
+        mfa_was_enabled = bool(account.mfa_enabled)
         account.mfa_enabled = True
         account.authorization_version += 1
         challenge.status = "verified"
@@ -13721,6 +14033,27 @@ def verify_webauthn_enrollment_route():
             challenge_id=challenge.id,
             details={"factor_kind": factor_kind},
         )
+        if not mfa_was_enabled:
+            _queue_mfa_security_email(
+                session,
+                account,
+                key="mfa_enabled",
+                event_id=factor.id,
+                event_timestamp=now,
+                details={
+                    "confirmation_of_mfa_activation": "Multi-factor authentication is enabled.",
+                    "activation_timestamp": now,
+                    "authentication_method_category": (
+                        "Passkey" if factor_kind == "passkey" else "Security key"
+                    ),
+                    "recovery_method_guidance": (
+                        "Store your recovery codes securely. They are shown only once."
+                    ),
+                    "instructions_if_activation_was_unauthorized": (
+                        "If you did not enable this, contact PesaGuard support immediately."
+                    ),
+                },
+            )
         session.commit()
         return _api_success({
             "status": "enabled",
@@ -14298,6 +14631,7 @@ def verify_mfa_enrollment_route():
         ).first()
         if account is None:
             return _api_error("resource_not_found", "MFA user not found.", 404)
+        mfa_was_enabled = bool(account.mfa_enabled)
         now = _now_utc()
         factor.status = "active"
         factor.last_used_counter = counter
@@ -14347,6 +14681,25 @@ def verify_mfa_enrollment_route():
             factor_id=factor.id,
             details={"replacement": bool(replacement_factor_id)},
         )
+        if not mfa_was_enabled:
+            _queue_mfa_security_email(
+                session,
+                account,
+                key="mfa_enabled",
+                event_id=factor.id,
+                event_timestamp=now,
+                details={
+                    "confirmation_of_mfa_activation": "Multi-factor authentication is enabled.",
+                    "activation_timestamp": now,
+                    "authentication_method_category": "Authenticator app",
+                    "recovery_method_guidance": (
+                        "Store your recovery codes securely. They are shown only once."
+                    ),
+                    "instructions_if_activation_was_unauthorized": (
+                        "If you did not enable this, contact PesaGuard support immediately."
+                    ),
+                },
+            )
         session.commit()
         return _api_success({
             "status": "enabled",
@@ -14398,12 +14751,14 @@ def revoke_mfa_factor_route(factor_id: str):
             return _api_error("required_factor", "Privileged account policy requires at least one active factor.", 409)
         factor.status = "revoked"
         factor.revoked_at = _now_utc()
+        now = factor.revoked_at
         factor.secret_encrypted = None
         factor.credential_public_key = None
         account = session.query(UserAccount).filter_by(
             id=current_user.user_id,
             tenant_id=current_user.tenant_id,
         ).with_for_update().first()
+        mfa_was_enabled = bool(account and account.mfa_enabled)
         if account is not None:
             account.mfa_enabled = remaining > 0
             account.authorization_version += 1
@@ -14415,6 +14770,30 @@ def revoke_mfa_factor_route(factor_id: str):
             "success",
             factor_id=factor.id,
         )
+        if account is not None and mfa_was_enabled and remaining == 0:
+            _queue_mfa_security_email(
+                session,
+                account,
+                key="mfa_disabled",
+                event_id=factor.id,
+                event_timestamp=now,
+                details={
+                    "confirmation_of_mfa_deactivation": (
+                        "Multi-factor authentication was disabled for your account."
+                    ),
+                    "timestamp": now,
+                    "security_implications": (
+                        "Your account has fewer sign-in protections. Enable MFA again if this was intentional."
+                    ),
+                    "instructions_for_re_enabling_mfa": (
+                        "Sign in and enable MFA from your account security settings."
+                    ),
+                    "unauthorized_activity_reporting_link": (
+                        "https://www.pesaguard.co.ke/support"
+                    ),
+                    "change_source_where_appropriate": "User-initiated factor revocation.",
+                },
+            )
         session.commit()
     finally:
         session.close()
@@ -14601,6 +14980,8 @@ def confirm_mfa_reset_route():
         account = session.query(UserAccount).filter_by(id=target_user_id, tenant_id=current_user.tenant_id).first()
         if account is None:
             return _api_error("resource_not_found", "MFA user not found.", 404)
+        mfa_was_enabled = bool(account.mfa_enabled)
+        now = _now_utc()
         attrs = dict(account.attributes or {})
         for key in ("mfa_totp_secret", "mfa_pending_secret", "mfa_recovery_code_hashes", "mfa_pending_recovery_code_hashes"):
             attrs.pop(key, None)
@@ -14608,6 +14989,30 @@ def confirm_mfa_reset_route():
         account.mfa_enabled = False
         account.authorization_version += 1
         record.status = "verified"
+        if mfa_was_enabled:
+            _queue_mfa_security_email(
+                session,
+                account,
+                key="mfa_disabled",
+                event_id=record.id,
+                event_timestamp=now,
+                details={
+                    "confirmation_of_mfa_deactivation": (
+                        "Multi-factor authentication was disabled for your account."
+                    ),
+                    "timestamp": now,
+                    "security_implications": (
+                        "Your account has fewer sign-in protections. Enable MFA again if this was intentional."
+                    ),
+                    "instructions_for_re_enabling_mfa": (
+                        "Sign in and enable MFA from your account security settings."
+                    ),
+                    "unauthorized_activity_reporting_link": (
+                        "https://www.pesaguard.co.ke/support"
+                    ),
+                    "change_source_where_appropriate": "Verified MFA reset.",
+                },
+            )
         session.commit()
     finally:
         session.close()

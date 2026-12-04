@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 import re
 from typing import Any, Dict, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from flask import Blueprint, g, jsonify, request
+from flask import Blueprint, Flask, current_app, g, has_app_context, jsonify, request
 from auth_rbac import AuthRBAC, get_current_user, require_auth
 from pesaguard.modules.organizations.application.service import (
     OrganizationOwnerNotFound,
@@ -21,18 +22,23 @@ from pesaguard_backend_pipeline.models import (
 )
 
 bp = Blueprint("tenant_org_routes", __name__, url_prefix="/api/v1")
+_SESSION_FACTORY_EXTENSION = "pesaguard.organizations.session_factory"
 service = None
 
 
-def _resolve_session_factory():
-    """Resolve the active session factory lazily to avoid import-order and circular dependency issues."""
-    try:
-        from pesaguard_backend_pipeline import app_2
-        session_factory = getattr(app_2, "SessionLocal", None)
-    except ImportError as exc:
-        raise RuntimeError("The application session factory is unavailable") from exc
+def configure_organization_session_factory(
+    app: Flask,
+    session_factory: Callable[[], Any],
+) -> None:
+    app.extensions[_SESSION_FACTORY_EXTENSION] = session_factory
+
+
+def _resolve_session_factory() -> Callable[[], Any]:
+    if not has_app_context():
+        raise RuntimeError("Organization routes require an application context")
+    session_factory = current_app.extensions.get(_SESSION_FACTORY_EXTENSION)
     if session_factory is None:
-        raise RuntimeError("The application session factory is unavailable")
+        raise RuntimeError("The organization session factory is not configured")
     return session_factory
 
 

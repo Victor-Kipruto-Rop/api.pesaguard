@@ -20,7 +20,7 @@ def dashboard_app(monkeypatch):
         app_2.Base.metadata.create_all(app_2.engine)
         from action_audit import Base as AuditBase
         from auth_rbac import _RevocationBase
-        from models import Organization
+        from models import AuditEvent, Organization
 
         AuditBase.metadata.create_all(app_2.primary_engine)
         _RevocationBase.metadata.create_all(app_2.primary_engine)
@@ -92,6 +92,29 @@ def dashboard_auth_token(dashboard_app):
         tenant_id="tenant-a",
         roles=["admin"],
     )
+    with app_module.SessionLocal() as session:
+        account = session.query(app_module.UserAccount).filter_by(
+            id="test-admin",
+            tenant_id="tenant-a",
+        ).one()
+        account.attributes = {
+            "email_verified": True,
+            "onboarding_completed": True,
+            "organization_id": "org-a",
+        }
+        if session.query(app_module.OrganizationMembership).filter_by(
+            id="membership-test-admin",
+            tenant_id="tenant-a",
+        ).one_or_none() is None:
+            session.add(app_module.OrganizationMembership(
+                id="membership-test-admin",
+                tenant_id="tenant-a",
+                organization_id="org-a",
+                user_id="test-admin",
+                role="owner",
+                active=True,
+            ))
+        session.commit()
     return AuthRBAC.generate_token(
         user_id="test-admin",
         username="admin",
@@ -99,6 +122,16 @@ def dashboard_auth_token(dashboard_app):
         roles=["admin"],
         organization_id="org-a",
     )
+
+
+def activate_test_organization(app_module):
+    with app_module.SessionLocal() as session:
+        organization = session.query(app_module.Organization).filter_by(
+            id="org-a",
+            tenant_id="tenant-a",
+        ).one()
+        organization.settings = {"activation": {"status": "ACTIVE"}}
+        session.commit()
 
 
 def test_dashboard_filters_and_resolves_discrepancies(dashboard_app, dashboard_auth_token):
@@ -170,6 +203,7 @@ def test_dashboard_setup_status_reports_tenant_scoped_onboarding_progress(
             "currency": "KES",
             "date_format": "DD MMM YYYY",
         }
+        now = datetime.now(timezone.utc)
         session.add_all([
             app_module.OrganizationMembership(
                 id="membership-owner",
@@ -188,6 +222,16 @@ def test_dashboard_setup_status_reports_tenant_scoped_onboarding_progress(
                 active=True,
             ),
             app_module.ImportJob(
+                id="import-failed-older",
+                tenant_id="tenant-a",
+                source="transactions",
+                filename="older.csv",
+                file_format="csv",
+                object_key="tenant-a/imports/older.csv",
+                status="failed",
+                created_at=now.replace(year=now.year - 1),
+            ),
+            app_module.ImportJob(
                 id="import-complete",
                 tenant_id="tenant-a",
                 source="transactions",
@@ -195,6 +239,7 @@ def test_dashboard_setup_status_reports_tenant_scoped_onboarding_progress(
                 file_format="csv",
                 object_key="tenant-a/imports/transactions.csv",
                 status="completed",
+                created_at=now,
             ),
             app_module.ReconciliationMatch(
                 id="match-complete",
@@ -203,12 +248,26 @@ def test_dashboard_setup_status_reports_tenant_scoped_onboarding_progress(
                 matched_record={},
                 matching_rules=[],
                 match_score=1,
-                match_timestamp=datetime.now(timezone.utc),
+                match_timestamp=now,
                 engine_version="test",
-                status="MATCHED",
+                status="PENDING",
                 processing_latency_ms=0,
             ),
         ])
+        session.commit()
+
+    pending_status = client.get("/api/v1/dashboard/setup-status", headers=headers)
+    assert pending_status.status_code == 200
+    pending_steps = {step["id"]: step["status"] for step in pending_status.get_json()["steps"]}
+    assert pending_steps["data_import"] == "complete"
+    assert pending_steps["first_reconciliation"] == "in_progress"
+
+    with app_module.SessionLocal() as session:
+        match = session.query(app_module.ReconciliationMatch).filter_by(
+            id="match-complete",
+            tenant_id="tenant-a",
+        ).one()
+        match.status = "MATCHED"
         session.commit()
 
     completed_status = client.get("/api/v1/dashboard/setup-status", headers=headers)
@@ -221,6 +280,66 @@ def test_dashboard_setup_status_reports_tenant_scoped_onboarding_progress(
         {"id": "data_import", "status": "complete"},
         {"id": "first_reconciliation", "status": "complete"},
     ]
+
+    with app_module.SessionLocal() as session:
+        match = session.query(app_module.ReconciliationMatch).filter_by(
+            id="match-complete",
+            tenant_id="tenant-a",
+        ).one()
+        match.status = "EXCEPTION"
+        session.commit()
+
+    failed_status = client.get("/api/v1/dashboard/setup-status", headers=headers)
+    failed_steps = {step["id"]: step["status"] for step in failed_status.get_json()["steps"]}
+    assert failed_steps["first_reconciliation"] == "needs_attention"
+
+
+def test_tenant_audit_event_listing_returns_safe_tenant_scoped_metadata(
+    dashboard_app,
+    dashboard_auth_token,
+):
+    from models import AuditEvent
+
+    client, app_module = dashboard_app
+    with app_module.SessionLocal() as session:
+        session.add_all([
+            AuditEvent(
+                id="audit-tenant-a",
+                tenant_id="tenant-a",
+                event_key="event-key-a",
+                event_type="credential.rotated",
+                aggregate_type="provider",
+                aggregate_id="provider-a",
+                actor="test-admin",
+                payload_hash="a" * 64,
+                details={"consumer_secret": "never-return-this"},
+                created_at=datetime.now(timezone.utc),
+            ),
+            AuditEvent(
+                id="audit-tenant-b",
+                tenant_id="tenant-b",
+                event_key="event-key-b",
+                event_type="credential.rotated",
+                aggregate_type="provider",
+                aggregate_id="provider-b",
+                actor="other-user",
+                payload_hash="b" * 64,
+                details={},
+                created_at=datetime.now(timezone.utc),
+            ),
+        ])
+        session.commit()
+
+    response = client.get(
+        "/api/v1/audit-events?page=1&per_page=10",
+        headers={"Authorization": f"Bearer {dashboard_auth_token}", "X-Tenant-ID": "tenant-b"},
+    )
+    assert response.status_code == 200
+    payload = response.get_json()
+    assert payload["total"] == 1
+    assert [item["id"] for item in payload["items"]] == ["audit-tenant-a"]
+    assert "details" not in payload["items"][0]
+    assert "payload_hash" not in payload["items"][0]
 
 
 def test_organization_updates_cannot_bypass_lifecycle_or_invitation_acceptance(
@@ -331,6 +450,133 @@ def test_discrepancy_review_resolution_history_is_tenant_scoped_and_review_only(
         assert discrepancy.status == "resolved"
         assert discrepancy.resolved is True
         assert session.query(app_module.Transaction).count() == 0
+
+
+def test_discrepancy_filters_export_and_anomaly_aggregation_are_tenant_scoped(
+    dashboard_app, dashboard_auth_token, monkeypatch
+):
+    client, app_module = dashboard_app
+    headers = {"Authorization": f"Bearer {dashboard_auth_token}"}
+    activate_test_organization(app_module)
+    with app_module.SessionLocal() as session:
+        discrepancy = session.get(app_module.Discrepancy, "tx-3-review")
+        discrepancy.status = "reviewed"
+        discrepancy.detected_at = datetime.now(timezone.utc)
+        session.commit()
+
+    reviewed = client.get("/discrepancies?status=reviewed", headers=headers)
+    assert reviewed.status_code == 200
+    assert [item["id"] for item in reviewed.get_json()["items"]] == ["tx-3-review"]
+
+    typed = client.get(
+        "/discrepancies?anomaly_type=needs_review&q=tx-3-review",
+        headers=headers,
+    )
+    assert typed.status_code == 200
+    assert [item["id"] for item in typed.get_json()["items"]] == ["tx-3-review"]
+
+    literal_wildcard = client.get("/discrepancies?q=%25", headers=headers)
+    assert literal_wildcard.status_code == 200
+    assert literal_wildcard.get_json()["total"] == 0
+
+    exported = client.get(
+        "/discrepancies/export/csv?anomaly_type=needs_review&q=tx-3-review",
+        headers=headers,
+    )
+    assert exported.status_code == 200
+    assert "tx-3-review" in exported.get_data(as_text=True)
+    assert "tx-2-duplicate" not in exported.get_data(as_text=True)
+
+    monkeypatch.setattr(app_module, "_current_organization_id", lambda: None)
+    overview = client.get("/api/v1/dashboard/overview", headers=headers)
+    assert overview.status_code == 200
+    assert overview.get_json()["discrepancies"]["by_anomaly_type"]["needs_review"] == 1
+    assert "duplicate" not in overview.get_json()["discrepancies"]["by_anomaly_type"]
+
+
+def test_discrepancy_escalation_is_audited_idempotent_and_tenant_scoped(
+    dashboard_app, dashboard_auth_token
+):
+    client, app_module = dashboard_app
+    headers = {"Authorization": f"Bearer {dashboard_auth_token}"}
+    activate_test_organization(app_module)
+    payload = {"reason": "Requires a second-line financial review."}
+
+    escalation = client.post(
+        "/discrepancies/tx-1-missing/escalate",
+        headers=headers,
+        json=payload,
+    )
+    assert escalation.status_code == 200
+    assert escalation.get_json()["status"] == "escalated"
+
+    replay = client.post(
+        "/discrepancies/tx-1-missing/escalate",
+        headers=headers,
+        json=payload,
+    )
+    assert replay.status_code == 200
+    assert replay.get_json()["idempotent_replay"] is True
+
+    foreign = client.post(
+        "/discrepancies/tx-2-duplicate/escalate",
+        headers=headers,
+        json=payload,
+    )
+    assert foreign.status_code == 404
+
+    read_only_token = AuthRBAC.generate_token(
+        user_id="test-admin",
+        username="admin",
+        tenant_id="tenant-a",
+        roles=["read-only"],
+        organization_id="org-a",
+    )
+    unauthorized = client.post(
+        "/discrepancies/tx-1-missing/escalate",
+        headers={"Authorization": f"Bearer {read_only_token}"},
+        json=payload,
+    )
+    assert unauthorized.status_code == 403
+
+    invalid_reason = client.post(
+        "/discrepancies/tx-3-review/escalate",
+        headers=headers,
+        json={"reason": "  "},
+    )
+    assert invalid_reason.status_code == 400
+    with app_module.SessionLocal() as session:
+        resolved = session.get(app_module.Discrepancy, "tx-3-review")
+        resolved.status = "resolved"
+        resolved.resolved = True
+        session.commit()
+    invalid_transition = client.post(
+        "/discrepancies/tx-3-review/escalate",
+        headers=headers,
+        json=payload,
+    )
+    assert invalid_transition.status_code == 409
+
+    history = client.get("/discrepancies/tx-1-missing/events", headers=headers)
+    assert history.status_code == 200
+    events = history.get_json()["items"]
+    assert len(events) == 1
+    assert events[0]["from_state"] == "needs_review"
+    assert events[0]["to_state"] == "escalated"
+    assert events[0]["reason"] == payload["reason"]
+    assert events[0]["actor"] == "test-admin"
+
+    from action_audit import ActionAuditEntry
+
+    with app_module.SessionLocal() as session:
+        discrepancy = session.get(app_module.Discrepancy, "tx-1-missing")
+        assert discrepancy.status == "escalated"
+        audit = session.query(ActionAuditEntry).filter_by(
+            tenant_id="tenant-a",
+            action="escalate_discrepancy",
+        ).one()
+        assert audit.details["from_state"] == "needs_review"
+        assert audit.details["to_state"] == "escalated"
 
 
 def test_discrepancy_assignment_and_notes_write_auditable_events(dashboard_app, dashboard_auth_token):
@@ -578,7 +824,9 @@ def test_dead_letter_replay_worker_publishes_and_marks_entry_processed(
     dashboard_app, monkeypatch
 ):
     import background_tasks
-    import data_protection
+    data_protection = importlib.import_module(
+        "pesaguard_backend_pipeline.data_protection"
+    )
     import producer
 
     _, app_module = dashboard_app
@@ -756,6 +1004,21 @@ def test_dashboard_exposes_openapi_docs(dashboard_app):
     assert "/discrepancies" in spec_payload["paths"]
     assert "/discrepancies/{discrepancy_id}/events" in spec_payload["paths"]
     assert "/discrepancies/{discrepancy_id}/review" in spec_payload["paths"]
+    assert "/discrepancies/{discrepancy_id}/escalate" in spec_payload["paths"]
+    assert (
+        spec_payload["paths"]["/discrepancies/{discrepancy_id}/escalate"]["post"]["operationId"]
+        == "escalate_discrepancy"
+    )
+    list_parameters = {
+        parameter["name"]
+        for parameter in spec_payload["paths"]["/discrepancies"]["get"]["parameters"]
+    }
+    export_parameters = {
+        parameter["name"]
+        for parameter in spec_payload["paths"]["/discrepancies/export/csv"]["get"]["parameters"]
+    }
+    assert {"anomaly_type", "q"} <= list_parameters
+    assert {"anomaly_type", "q"} <= export_parameters
 
     docs_response = client.get("/docs")
     assert docs_response.status_code == 200
@@ -1083,6 +1346,11 @@ def test_draft_workspace_owner_can_configure_mpesa_during_onboarding_without_ten
         headers=headers,
         json={},
     )
+    payout_operation = client.post(
+        "/api/v1/integrations/mpesa/operations/b2c",
+        headers=headers,
+        json={},
+    )
 
     assert configuration.status_code == 200
     assert configuration.get_json()["isConfigured"] is False
@@ -1090,8 +1358,8 @@ def test_draft_workspace_owner_can_configure_mpesa_during_onboarding_without_ten
     assert saved_draft.get_json()["draftSaved"] is True
     assert integration_status.status_code == 200, integration_status.get_json()
     assert tenant_wide_sources.status_code == 403
-    assert financial_operation.status_code == 403
-    assert financial_operation.get_json()["error"] == "ONBOARDING_REQUIRED"
+    assert financial_operation.status_code == 404
+    assert payout_operation.status_code == 404
 
     non_owner_id = "onboarding-org-admin-non-owner"
     seed_account(
@@ -1407,8 +1675,6 @@ def test_mpesa_configuration_cross_tenant_reads_and_updates_return_not_found(
             "environment": "sandbox",
             "consumerKey": "tenant-a-key",
             "consumerSecret": "tenant-a-secret",
-            "passkey": "tenant-a-passkey",
-            "initiatorName": "tenant-a-initiator",
             "registerCallbacks": True,
         },
     )
@@ -1502,8 +1768,6 @@ def test_mpesa_channel_routes_persist_paybill_and_till_independently(
                 "businessName": "Channel Merchants",
                 "environment": "sandbox",
                 "consumerSecret": "consumer-secret-value",
-                "passkey": "passkey-value",
-                "initiatorName": "workspace-initiator",
                 "registerCallbacks": True,
             },
         )
@@ -1547,8 +1811,6 @@ def test_mpesa_configuration_failure_logs_do_not_include_credentials(
                 "environment": "sandbox",
                 "consumerKey": "consumer-key-value",
                 "consumerSecret": secret,
-                "passkey": "passkey-value",
-                "initiatorName": "workspace-initiator",
                 "registerCallbacks": True,
             },
         )
@@ -1590,7 +1852,6 @@ def test_final_save_updates_an_incomplete_autosaved_channel(
             "tillNumber": "123456",
             "businessName": "Till Merchants",
             "environment": "sandbox",
-            "initiatorName": "till-initiator",
             "registerCallbacks": True,
         },
     )
@@ -1607,7 +1868,6 @@ def test_final_save_updates_an_incomplete_autosaved_channel(
             "environment": "sandbox",
             "consumerKey": "till-consumer-key",
             "consumerSecret": "till-consumer-secret",
-            "passkey": "till-passkey",
             "registerCallbacks": True,
         },
     )
@@ -1630,12 +1890,71 @@ def test_mpesa_configuration_final_save_requires_business_name(
             "environment": "sandbox",
             "consumerKey": "consumer-key",
             "consumerSecret": "consumer-secret",
-            "passkey": "passkey",
             "registerCallbacks": True,
         },
     )
     assert response.status_code == 400
     assert response.get_json()["message"] == "businessName is required."
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("passkey", "legacy-passkey"),
+        ("securityCredential", "legacy-security-credential"),
+        ("initiatorName", "legacy-initiator"),
+    ],
+)
+def test_mpesa_configuration_rejects_payment_execution_fields(
+    dashboard_app,
+    dashboard_auth_token,
+    field,
+    value,
+):
+    client, _ = dashboard_app
+    response = client.post(
+        "/api/v1/mpesa/configuration",
+        headers={"Authorization": f"Bearer {dashboard_auth_token}"},
+        json={
+            "accountType": "PAYBILL",
+            "shortcode": "600001",
+            "businessName": "Test Business",
+            "environment": "sandbox",
+            "consumerKey": "consumer-key",
+            "consumerSecret": "consumer-secret",
+            "registerCallbacks": True,
+            field: value,
+        },
+    )
+    assert response.status_code == 400
+    assert response.get_json()["error"] == "invalid_request"
+    assert value not in response.get_data(as_text=True)
+
+
+def test_mpesa_callback_secret_rejects_low_entropy_values(
+    dashboard_app,
+    dashboard_auth_token,
+):
+    client, _ = dashboard_app
+    response = client.post(
+        "/api/v1/mpesa/configuration",
+        headers={"Authorization": f"Bearer {dashboard_auth_token}"},
+        json={
+            "accountType": "PAYBILL",
+            "shortcode": "600001",
+            "businessName": "Tenant Merchants",
+            "environment": "sandbox",
+            "consumerKey": "consumer-key",
+            "consumerSecret": "consumer-secret",
+            "callbackSecret": "too-short",
+            "registerCallbacks": True,
+        },
+    )
+
+    assert response.status_code == 400
+    assert response.get_json()["message"] == (
+        "callbackSecret must contain at least 32 characters."
+    )
 
 
 def test_local_sandbox_configuration_can_be_saved_without_connection_verification(
@@ -1747,8 +2066,6 @@ def test_mpesa_configuration_final_save_rejects_incomplete_identifier(
             "environment": "sandbox",
             "consumerKey": "consumer-key",
             "consumerSecret": "consumer-secret",
-            "passkey": "passkey",
-            "initiatorName": "tenant-initiator",
             "registerCallbacks": True,
         },
     )
@@ -1834,8 +2151,6 @@ def test_mpesa_paybill_and_till_configuration_encrypts_credentials(
             "environment": "sandbox",
             "consumerKey": "consumer-key-plain",
             "consumerSecret": "consumer-secret-plain",
-            "passkey": "passkey-plain",
-            "initiatorName": "test-initiator",
             "registerCallbacks": True,
         },
     )
@@ -1846,7 +2161,6 @@ def test_mpesa_paybill_and_till_configuration_encrypts_credentials(
     assert public["consumerKeyLast4"] == "lain"
     assert "consumer-key-plain" not in str(public)
     assert "consumer-secret-plain" not in str(public)
-    assert "passkey-plain" not in str(public)
 
     from models import PaymentProvider
     session = app_module.SessionLocal(read_only=False)
@@ -1859,7 +2173,6 @@ def test_mpesa_paybill_and_till_configuration_encrypts_credentials(
         serialized = str(stored.credentials)
         assert "consumer-key-plain" not in serialized
         assert "consumer-secret-plain" not in serialized
-        assert "passkey-plain" not in serialized
         assert stored.credentials["consumer_key"]["algorithm"] == "AES-256-GCM"
     finally:
         session.close()
@@ -1921,6 +2234,36 @@ def test_mpesa_provider_denies_user_without_manage_provider_permission(dashboard
     assert "consumer-key" not in str(response.get_json())
 
 
+def test_generic_mpesa_provider_route_rejects_payment_execution_credentials(
+    dashboard_app,
+    dashboard_auth_token,
+):
+    client, _ = dashboard_app
+    response = client.post(
+        "/providers",
+        headers={"Authorization": f"Bearer {dashboard_auth_token}"},
+        json={
+            "name": "Legacy M-Pesa",
+            "provider_type": "mpesa",
+            "credentials": {
+                "consumer_key": "consumer-key",
+                "consumer_secret": "consumer-secret",
+                "passkey": "execution-only-passkey",
+            },
+            "account_configuration": {
+                "shortcode": "600000",
+                "shortcode_type": "paybill",
+            },
+            "api_configuration": {
+                "register_callbacks": True,
+            },
+        },
+    )
+    assert response.status_code == 400
+    assert response.get_json()["error"] == "invalid_request"
+    assert "execution-only-passkey" not in response.get_data(as_text=True)
+
+
 def test_mpesa_connection_test_marks_provider_connected_without_returning_secrets(
     dashboard_app,
     dashboard_auth_token,
@@ -1939,8 +2282,6 @@ def test_mpesa_connection_test_marks_provider_connected_without_returning_secret
             "environment": "sandbox",
             "consumerKey": "test-consumer-key",
             "consumerSecret": "test-consumer-secret",
-            "passkey": "test-passkey",
-            "initiatorName": "test-initiator",
             "registerCallbacks": True,
         },
     )
@@ -1963,7 +2304,6 @@ def test_mpesa_connection_test_marks_provider_connected_without_returning_secret
     assert public["status"] == "pending_callback"
     assert "test-consumer-key" not in str(public)
     assert "test-consumer-secret" not in str(public)
-    assert "test-passkey" not in str(public)
     assert "provider-access-token" not in str(public)
     from models import PaymentProvider
 
@@ -1977,14 +2317,30 @@ def test_mpesa_connection_test_marks_provider_connected_without_returning_secret
         assert provider.connection_status == "connected"
 
 
+def test_mpesa_execution_status_routes_have_no_request_methods(dashboard_app):
+    _, app_module = dashboard_app
+    status_routes = [
+        rule
+        for rule in app_module.app.url_map.iter_rules()
+        if "/webhook/" not in rule.rule
+        and "mpesa" in rule.rule.casefold()
+        and any(
+            segment in rule.rule.casefold()
+            for segment in ("stk-push", "operations", "b2c", "b2b", "reversal")
+        )
+    ]
+    assert status_routes
+    assert all("POST" not in rule.methods for rule in status_routes)
+
+
 def test_sandbox_environment_credentials_save_encrypted_and_activate_c2b_for_tunnel_callbacks(
     dashboard_app,
     dashboard_auth_token,
     monkeypatch,
 ):
     client, app_module = dashboard_app
-    import background_tasks
     from models import PaymentProvider
+    mpesa_queue = importlib.import_module("pesaguard.workers.mpesa.queue")
 
     monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "development")
     monkeypatch.setenv("DARAJA_BASE_URL", "https://sandbox.safaricom.co.ke")
@@ -1993,7 +2349,7 @@ def test_sandbox_environment_credentials_save_encrypted_and_activate_c2b_for_tun
     monkeypatch.setenv("MPESA_CREDENTIALS_ENCRYPTION_KEY", "ef" * 32)
     monkeypatch.setenv("MPESA_CREDENTIALS_ENCRYPTION_KEY_VERSION", "1")
     monkeypatch.setattr(
-        background_tasks,
+        mpesa_queue,
         "enqueue_mpesa_verification",
         lambda *_args: {"status": "queued", "job_id": "local-mpesa-verification"},
     )

@@ -1,6 +1,6 @@
 # PesaGuard Backend Pipeline Restructuring Implementation Plan
 
-**Status:** Phase zero baseline in progress
+**Status:** Restructuring implementation complete for the verified safe scope; remaining megamodule and infrastructure migrations remain explicitly blocked
 **Scope:** `api.pesaguard/pesaguard_backend_pipeline/`, related `src/pesaguard/`, imports, tests and deployment references
 **Implementation objective:** Complete the package restructuring as a controlled incremental migration, not a rewrite
 **Production/deployment changes:** None planned or executed
@@ -28,6 +28,8 @@ Conflict resolution:
 | Starting HEAD | `914fdd4a9aa8b3200dfab4dd42938614ce32cf2d` |
 | Starting subject | `docs(architecture): publish stabilized deployment verification` |
 | Dedicated branch ref | `refactor/backend-pipeline-architecture` |
+| Observed final branch | `chore/pre-restructure-snapshot` |
+| Observed final HEAD | `c087885b600d5c0745fba25c5e080b4a2e37562c` |
 | Active Git operation | Revert currently in progress |
 | Working tree | Dirty, with existing modified/deleted tracked files and untracked files |
 
@@ -167,9 +169,6 @@ cd api.pesaguard
 The full baseline suite will be recorded below after execution.
 
 ## 9. Baseline test result
-Baseline test execution is running or completed by the validation process; this
-plan is updated with exact pass/fail totals before closure.
-
 Verified baseline gates:
 
 - Alembic head: `20261243_import_submission_correlation`
@@ -178,6 +177,8 @@ Verified baseline gates:
 - Architecture guard: passed
 - Focused architecture, app-route, ingestion and batch-ingestion tests:
   36 passed
+- Full suite: `1540 passed, 24 skipped, 2 warnings, 2 subtests passed`
+- Full-suite duration: `655.59 seconds`
 
 ## 10. Risk assessment
 
@@ -304,7 +305,7 @@ PYTHONPYCACHEPREFIX=/tmp/pesaguard-pycache .venv/bin/python -m compileall -q pes
 - Compile: passed using an external bytecode cache prefix
 - Architecture guard: passed
 - Focused tests: 36 passed
-- Full pytest result: pending exact completion at report closure
+- Full pytest: 1540 passed, 24 skipped, 2 warnings, 2 subtests passed
 
 ## 20. Known unresolved issues
 

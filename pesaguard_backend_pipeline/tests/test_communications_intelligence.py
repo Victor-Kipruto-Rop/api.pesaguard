@@ -1,4 +1,5 @@
 """Intelligence and resilience tests for the hardened communications platform."""
+
 from __future__ import annotations
 
 import os
@@ -46,6 +47,7 @@ from pesaguard_backend_pipeline.communications.incidents import (
     transition_incident,
 )
 from pesaguard_backend_pipeline.communications.models import (
+    CommunicationDeliveryReport,
     CommunicationIncident,
     CommunicationNotification,
     CommunicationOtpChallenge,
@@ -67,6 +69,40 @@ from pesaguard_backend_pipeline.communications.webhooks import (
     replay_webhook_event,
 )
 from pesaguard_backend_pipeline.models import Base
+
+
+def _catalog_event_inputs(key: str):
+    import re
+
+    from pesaguard_backend_pipeline.communications.email_catalog_spec import (
+        EMAIL_CONTENT_SPECS,
+    )
+
+    spec = EMAIL_CONTENT_SPECS[key]
+    details = {
+        field_key: (
+            datetime.now(timezone.utc)
+            if field_key == "timestamp" or field_key.endswith("_timestamp")
+            else f"Example {field_key.replace('_', ' ')}"
+        )
+        for field_key, _label in spec.required_fields
+    }
+    variable_names = set(re.findall(r"\{\{([a-z][a-z0-9_]*)\}\}", spec.subject))
+    template_variables = {
+        name: (
+            "Example Organization"
+            if name == "organization_name"
+            else "2026-12-03"
+            if name in {"date", "maintenance_date"}
+            else "2026-12-01 to 2026-12-03"
+            if name == "week_range"
+            else f"example-{name}"
+        )
+        for name in variable_names
+    }
+    template_variables["event_timestamp"] = datetime.now(timezone.utc)
+    template_variables["event_timezone"] = "UTC"
+    return details, template_variables
 
 
 class StubProvider:
@@ -98,17 +134,22 @@ def session():
 
 # --- error classification ------------------------------------------------------
 
+
 def test_error_categories_map_adapter_codes_and_gate_failover():
     assert category_for_code("PROVIDER_TIMEOUT") is ProviderErrorCategory.TIMEOUT
     assert category_for_code("PROVIDER_NOT_CONFIGURED") is ProviderErrorCategory.AUTHENTICATION_ERROR
     assert category_for_code("INVALID_RECIPIENT") is ProviderErrorCategory.INVALID_RECIPIENT
-    assert category_for_exception(TransientCommunicationError("x", code="PROVIDER_TIMEOUT")) is ProviderErrorCategory.TIMEOUT
+    assert (
+        category_for_exception(TransientCommunicationError("x", code="PROVIDER_TIMEOUT"))
+        is ProviderErrorCategory.TIMEOUT
+    )
     assert failover_eligible(ProviderErrorCategory.TIMEOUT) is True
     assert failover_eligible(ProviderErrorCategory.INVALID_RECIPIENT) is False
     assert failover_eligible(ProviderErrorCategory.INSUFFICIENT_BALANCE) is False
 
 
 # --- circuit breaker -------------------------------------------------------------
+
 
 def test_circuit_breaker_opens_half_opens_and_closes():
     breaker = CircuitBreaker("test", failure_threshold=2, recovery_seconds=0)
@@ -133,8 +174,12 @@ def test_router_fails_over_on_transient_but_not_permanent_errors():
     router = ProviderRouter({"primary": primary, "backup": backup}, {CommunicationChannel.SMS: ["primary", "backup"]})
     assert router.send(request).provider == "backup"
 
-    permanent_primary = StubProvider("primary", error=PermanentCommunicationError("bad number", code="INVALID_RECIPIENT"))
-    router2 = ProviderRouter({"primary": permanent_primary, "backup": backup}, {CommunicationChannel.SMS: ["primary", "backup"]})
+    permanent_primary = StubProvider(
+        "primary", error=PermanentCommunicationError("bad number", code="INVALID_RECIPIENT")
+    )
+    router2 = ProviderRouter(
+        {"primary": permanent_primary, "backup": backup}, {CommunicationChannel.SMS: ["primary", "backup"]}
+    )
     try:
         router2.send(request)
     except PermanentCommunicationError:
@@ -147,18 +192,29 @@ def test_router_fails_over_on_transient_but_not_permanent_errors():
 
 # --- incidents -------------------------------------------------------------------
 
+
 def test_incident_fingerprint_deduplicates_and_aggregates():
     db = session()
     now = datetime.now(timezone.utc)
     first = report_incident(
-        db, category="provider", title="Africa's Talking degradation",
-        fingerprint="provider_degradation_africas_talking", severity="high",
-        tenant_id="tenant-a", metrics={"error_category": "TIMEOUT"}, now=now,
+        db,
+        category="provider",
+        title="Africa's Talking degradation",
+        fingerprint="provider_degradation_africas_talking",
+        severity="high",
+        tenant_id="tenant-a",
+        metrics={"error_category": "TIMEOUT"},
+        now=now,
     )
     second = report_incident(
-        db, category="provider", title="Africa's Talking degradation",
-        fingerprint="provider_degradation_africas_talking", severity="high",
-        tenant_id="tenant-a", metrics={"error_category": "TIMEOUT"}, now=now,
+        db,
+        category="provider",
+        title="Africa's Talking degradation",
+        fingerprint="provider_degradation_africas_talking",
+        severity="high",
+        tenant_id="tenant-a",
+        metrics={"error_category": "TIMEOUT"},
+        now=now,
     )
     assert first.id == second.id
     assert second.occurrence_count == 2
@@ -167,7 +223,9 @@ def test_incident_fingerprint_deduplicates_and_aggregates():
 
 def test_incident_status_workflow_is_enforced():
     db = session()
-    incident = report_incident(db, category="sla", title="SLA breach", fingerprint="sla_breach_tenant-a_critical", severity="medium")
+    incident = report_incident(
+        db, category="sla", title="SLA breach", fingerprint="sla_breach_tenant-a_critical", severity="medium"
+    )
     transition_incident(db, incident, "investigating")
     assert incident.status == "investigating" and incident.acknowledged_at is not None
     transition_incident(db, incident, "mitigated")
@@ -183,6 +241,7 @@ def test_incident_status_workflow_is_enforced():
 
 # --- SLA --------------------------------------------------------------------------
 
+
 def test_sla_breach_detection_uses_priority_targets():
     now = datetime.now(timezone.utc)
     assert sla_breach(now - timedelta(seconds=2), "critical") is None
@@ -193,6 +252,7 @@ def test_sla_breach_detection_uses_priority_targets():
 
 # --- policy engine ------------------------------------------------------------------
 
+
 def test_policy_engine_decides_channels_priorities_and_escalations():
     engine = NotificationPolicyEngine()
 
@@ -202,7 +262,8 @@ def test_policy_engine_decides_channels_priorities_and_escalations():
     assert "routine_transaction_recorded_without_notification" in small.reasons
 
     tenant_opt_in = engine.decide(
-        "transaction.completed", tenant_id="tenant-a",
+        "transaction.completed",
+        tenant_id="tenant-a",
         tenant_config={"notify_routine_transactions": True},
         context={"amount": 1500},
     )
@@ -245,11 +306,14 @@ def test_policy_quiet_hours_defers_normal_but_not_critical():
     assert normal.quiet_hours_deferred is True and normal.delay_until is not None
     assert normal.delay_until.hour == 6
 
-    critical = engine.decide("fraud.confirmed", tenant_id="tenant-a", tenant_config=quiet_config, context={"risk_score": 95})
+    critical = engine.decide(
+        "fraud.confirmed", tenant_id="tenant-a", tenant_config=quiet_config, context={"risk_score": 95}
+    )
     assert critical.quiet_hours_deferred is False and critical.delay_until is None
 
 
 # --- cost engine -------------------------------------------------------------------
+
 
 def test_segment_estimation_and_cost_build_are_accurate():
     assert estimate_segments("x" * 160) == 1
@@ -262,6 +326,7 @@ def test_segment_estimation_and_cost_build_are_accurate():
 
 # --- anomaly detection -----------------------------------------------------------
 
+
 def test_rolling_zscore_and_classification_detect_spikes():
     baseline = [100.0] * 20 + [104.0, 96.0]
     assert classify_anomaly(rolling_zscore(baseline, 420.0), sensitivity=3.0) == "spike"
@@ -273,18 +338,31 @@ def test_otp_abuse_detection_flags_recipient_flood_and_ip_enumeration():
     db = session()
     now = datetime.now(timezone.utc)
     for index in range(7):
-        db.add(CommunicationOtpChallenge(
-            id=f"otp_{os.urandom(8).hex()}",
-            tenant_id="tenant-a", recipient="+254700000001", purpose="login",
-            code_hash="x" * 64, expires_at=now + timedelta(minutes=5), created_at=now - timedelta(minutes=1),
-            consumed_at=now if index < 6 else None,
-        ))
+        db.add(
+            CommunicationOtpChallenge(
+                id=f"otp_{os.urandom(8).hex()}",
+                tenant_id="tenant-a",
+                recipient="+254700000001",
+                purpose="login",
+                code_hash="x" * 64,
+                expires_at=now + timedelta(minutes=5),
+                created_at=now - timedelta(minutes=1),
+                consumed_at=now if index < 6 else None,
+            )
+        )
     for index in range(25):
-        db.add(CommunicationOtpChallenge(
-            id=f"otp_{os.urandom(8).hex()}",
-            tenant_id="tenant-a", recipient=f"+254700000{index:05d}", purpose="login",
-            code_hash="x" * 64, expires_at=now + timedelta(minutes=5), ip_address="203.0.113.9", created_at=now - timedelta(minutes=1),
-        ))
+        db.add(
+            CommunicationOtpChallenge(
+                id=f"otp_{os.urandom(8).hex()}",
+                tenant_id="tenant-a",
+                recipient=f"+254700000{index:05d}",
+                purpose="login",
+                code_hash="x" * 64,
+                expires_at=now + timedelta(minutes=5),
+                ip_address="203.0.113.9",
+                created_at=now - timedelta(minutes=1),
+            )
+        )
     db.commit()
     findings = detect_otp_abuse(db, window_minutes=60, now=now)
     types = {finding["type"] for finding in findings}
@@ -293,6 +371,7 @@ def test_otp_abuse_detection_flags_recipient_flood_and_ip_enumeration():
 
 
 # --- OTP hardening -----------------------------------------------------------------
+
 
 def test_otp_issue_verify_cooldown_and_attempt_limits():
     from communications.domain import _hash_otp
@@ -352,6 +431,7 @@ def test_otp_wipes_the_hash_after_five_failed_attempts():
 
 # --- rate governor + flags -----------------------------------------------------------
 
+
 def test_rate_governor_enforces_bucket_and_backpressure():
     governor = RateGovernor(provider_rates={"africas_talking": 2}, queue_depth=0)
     assert governor.acquire("africas_talking") is True
@@ -374,12 +454,18 @@ def test_feature_flags_default_and_env_override(monkeypatch):
 
 # --- webhook replay protection + inbox ---------------------------------------------
 
+
 def _notification_with_provider_message(db, provider_message_id="AT-1"):
     notification = CommunicationNotification(
         id=f"notification_{os.urandom(8).hex()}",
-        tenant_id="tenant-a", channel="sms", recipient="+254700000001",
-        message="Payment received", priority="normal", status="submitted",
-        idempotency_key=f"idemp-{os.urandom(4).hex()}", provider="africas_talking",
+        tenant_id="tenant-a",
+        channel="sms",
+        recipient="+254700000001",
+        message="Payment received",
+        priority="normal",
+        status="submitted",
+        idempotency_key=f"idemp-{os.urandom(4).hex()}",
+        provider="africas_talking",
         provider_message_id=provider_message_id,
         created_at=datetime.now(timezone.utc) - timedelta(seconds=2),
         submitted_at=datetime.now(timezone.utc) - timedelta(seconds=1),
@@ -434,6 +520,7 @@ def test_webhook_processing_records_payload_hash_and_inbox_status():
 
 # --- worker error classification ------------------------------------------------------
 
+
 def test_worker_classifies_errors_and_schedules_retry():
     from pesaguard_backend_pipeline.communications.application.notification_service import (
         NotificationService,
@@ -444,18 +531,25 @@ def test_worker_classifies_errors_and_schedules_retry():
     email_provider = StubProvider("email")
     email_provider.supported_channels = frozenset({CommunicationChannel.EMAIL})
     service = NotificationService(db, email_provider)
-    notification = service.enqueue(NotificationRequest(
-        tenant_id="tenant-a", recipient="worker@example.com", message="hello",
-        idempotency_key="worker-classify-1", channel=CommunicationChannel.EMAIL,
-        priority=CommunicationPriority.NORMAL,
-    ))
+    notification = service.enqueue(
+        NotificationRequest(
+            tenant_id="tenant-a",
+            recipient="worker@example.com",
+            message="hello",
+            idempotency_key="worker-classify-1",
+            channel=CommunicationChannel.EMAIL,
+            priority=CommunicationPriority.NORMAL,
+        )
+    )
     db.commit()
 
     class FailingProvider(StubProvider):
         def send(self, request):
             raise TransientCommunicationError("provider timed out", code="PROVIDER_TIMEOUT")
 
-    process_outbox_once(db, provider_factory=lambda: FailingProvider("africas_talking"), worker_id="w1", publish_events=False)
+    process_outbox_once(
+        db, provider_factory=lambda: FailingProvider("africas_talking"), worker_id="w1", publish_events=False
+    )
     db.commit()
     from pesaguard_backend_pipeline.communications.models import CommunicationAttempt
 
@@ -472,15 +566,25 @@ def test_worker_classifies_errors_and_schedules_retry():
 
 # --- persisted product models ----------------------------------------------------------
 
+
 def test_saved_filters_and_quotas_persist_per_tenant():
     db = session()
-    db.add(CommunicationSavedFilter(id="sf1", tenant_id="tenant-a", name="Failed SMS today", query={"status": "failed", "channel": "sms"}))
+    db.add(
+        CommunicationSavedFilter(
+            id="sf1", tenant_id="tenant-a", name="Failed SMS today", query={"status": "failed", "channel": "sms"}
+        )
+    )
     db.add(CommunicationTenantQuota(id="q1", tenant_id="tenant-a", scope="sms_daily", limit_value=10000))
-    db.add(CommunicationSavedFilter(id="sf2", tenant_id="tenant-b", name="Failed SMS today", query={"status": "failed"}))
+    db.add(
+        CommunicationSavedFilter(id="sf2", tenant_id="tenant-b", name="Failed SMS today", query={"status": "failed"})
+    )
     db.commit()
     assert db.query(CommunicationSavedFilter).filter_by(tenant_id="tenant-a").count() == 1
     assert db.query(CommunicationSavedFilter).filter_by(name="Failed SMS today").count() == 2
-    assert db.query(CommunicationTenantQuota).filter_by(tenant_id="tenant-a", scope="sms_daily").one().limit_value == 10000
+    assert (
+        db.query(CommunicationTenantQuota).filter_by(tenant_id="tenant-a", scope="sms_daily").one().limit_value == 10000
+    )
+
 
 def test_notification_event_worker_uses_policy_to_suppress_routine_sms():
     from pesaguard_backend_pipeline.communications.worker import (
@@ -541,15 +645,20 @@ def test_resend_delivery_events_update_email_outbox_and_never_regress(monkeypatc
 
     delivered_payload = {"type": "email.delivered", "data": {"email_id": "re_email_1", "to": ["member@example.com"]}}
     delivered = process_resend_delivery_event(
-        db, provider_event_id="svix-delivered-1", event_type="email.delivered",
-        payload=delivered_payload, raw_body=b'{"type":"email.delivered"}',
+        db,
+        provider_event_id="svix-delivered-1",
+        event_type="email.delivered",
+        payload=delivered_payload,
+        raw_body=b'{"type":"email.delivered"}',
     )
     assert delivered["status"] == "processed"
     assert notification.status == "delivered"
     assert notification.delivered_at is not None
 
     late_sent = process_resend_delivery_event(
-        db, provider_event_id="svix-sent-late", event_type="email.sent",
+        db,
+        provider_event_id="svix-sent-late",
+        event_type="email.sent",
         payload={"type": "email.sent", "data": {"email_id": "re_email_1"}},
         raw_body=b'{"type":"email.sent"}',
     )
@@ -557,18 +666,67 @@ def test_resend_delivery_events_update_email_outbox_and_never_regress(monkeypatc
     assert notification.status == "delivered"
 
     duplicate = process_resend_delivery_event(
-        db, provider_event_id="svix-delivered-1", event_type="email.delivered",
-        payload=delivered_payload, raw_body=b'{"type":"email.delivered"}',
+        db,
+        provider_event_id="svix-delivered-1",
+        event_type="email.delivered",
+        payload=delivered_payload,
+        raw_body=b'{"type":"email.delivered"}',
     )
     assert duplicate["status"] == "duplicate"
 
     complaint = process_resend_delivery_event(
-        db, provider_event_id="svix-complaint-1", event_type="email.complained",
+        db,
+        provider_event_id="svix-complaint-1",
+        event_type="email.complained",
         payload={"type": "email.complained", "data": {"email_id": "re_email_1"}},
         raw_body=b'{"type":"email.complained"}',
     )
     assert complaint["status"] == "processed"
     assert notification.status == "complained"
+    db.close()
+
+
+def test_resend_delivery_confirmation_updates_workspace_activation_email():
+    from pesaguard_backend_pipeline.communications.webhooks import process_resend_delivery_event
+
+    db = session()
+    notification = CommunicationNotification(
+        id="workspace-activation-email-notification",
+        tenant_id="tenant-activation",
+        channel="email",
+        recipient="owner@example.com",
+        message="Your workspace is ready.",
+        priority="high",
+        status="accepted",
+        idempotency_key="workspace-activated/owner-1/organization-1",
+        provider="resend",
+        provider_message_id="re_workspace_activation_1",
+        template_id="email.catalog.organization_provisioned_successfully",
+        metadata_json={"organization_id": "organization-1"},
+    )
+    db.add(notification)
+    db.flush()
+
+    delivered = process_resend_delivery_event(
+        db,
+        provider_event_id="svix-workspace-activation-delivered",
+        event_type="email.delivered",
+        payload={
+            "type": "email.delivered",
+            "data": {"email_id": "re_workspace_activation_1", "to": ["owner@example.com"]},
+        },
+        raw_body=b'{"type":"email.delivered","data":{"email_id":"re_workspace_activation_1"}}',
+    )
+
+    assert delivered["status"] == "processed"
+    assert notification.status == "delivered"
+    assert notification.delivered_at is not None
+    report = db.query(CommunicationDeliveryReport).filter_by(
+        notification_id=notification.id,
+        provider_event_id="svix-workspace-activation-delivered",
+    ).one()
+    assert report.status == "delivered"
+    assert report.raw_payload["data"]["email_id"] == "re_workspace_activation_1"
     db.close()
 
 
@@ -579,7 +737,9 @@ def test_resend_delivery_event_for_unknown_message_is_retained_for_replay():
 
     db = session()
     result = process_resend_delivery_event(
-        db, provider_event_id="svix-unknown-1", event_type="email.delivered",
+        db,
+        provider_event_id="svix-unknown-1",
+        event_type="email.delivered",
         payload={"type": "email.delivered", "data": {"email_id": "re_not_yet_persisted"}},
         raw_body=b'{"type":"email.delivered"}',
     )
@@ -616,6 +776,397 @@ def test_notification_worker_enqueues_policy_approved_resend_email(monkeypatch):
     db.close()
 
 
+def test_workspace_activation_outbox_uses_the_centralized_email_template(monkeypatch):
+    import importlib
+
+    from communications.application.notification_service import NotificationService
+    from communications.core.enums import (
+        CommunicationChannel as OutboxCommunicationChannel,
+        CommunicationPriority as OutboxCommunicationPriority,
+    )
+    from communications.core.interfaces import NotificationRequest as OutboxNotificationRequest
+    from communications.providers.email import CentralizedTransactionalEmailProvider
+
+    mailer = importlib.import_module("communications.mailer")
+    worker = importlib.import_module("pesaguard.workers.notifications.worker")
+    db = session()
+    sent = []
+
+    def accepted_email(**payload):
+        sent.append(payload)
+        return mailer.MailResult(
+            ok=True,
+            message_id="activation-email-accepted",
+            provider="resend",
+        )
+
+    monkeypatch.setattr(mailer, "send_workspace_activated_email", accepted_email)
+    notification = NotificationService(
+        db,
+        CentralizedTransactionalEmailProvider(),
+    ).enqueue(
+        OutboxNotificationRequest(
+            tenant_id="tenant-activation",
+            recipient="owner@example.com",
+            message="Your PesaGuard workspace is active.",
+            channel=OutboxCommunicationChannel.EMAIL,
+            priority=OutboxCommunicationPriority.HIGH,
+            template_id="onboarding.workspace_activated",
+            idempotency_key="workspace-activated/owner-1/org-1",
+            variables={
+                "user_id": "owner-1",
+                "event_id": "org-1",
+                "workspace_name": "Example Workspace",
+                "dashboard_url": "https://app.pesaguard.co.ke/dashboard",
+            },
+        )
+    )
+    db.commit()
+
+    assert worker.process_outbox_once(db, publish_events=False) == 1
+    db.refresh(notification)
+    assert notification.status == "accepted"
+    assert notification.provider == "resend"
+    assert notification.provider_message_id == "activation-email-accepted"
+    assert sent == [
+        {
+            "to": "owner@example.com",
+            "user_id": "owner-1",
+            "event_id": "org-1",
+            "workspace_name": "Example Workspace",
+            "dashboard_url": "https://app.pesaguard.co.ke/dashboard",
+        }
+    ]
+    db.close()
+
+
+def test_workspace_activation_email_explains_dashboard_setup_progress(monkeypatch):
+    import importlib
+
+    mailer = importlib.import_module("communications.mailer")
+    sent = {}
+
+    def capture_email(**payload):
+        sent.update(payload)
+        return mailer.MailResult(ok=True, message_id="activation-email", provider="resend")
+
+    monkeypatch.setattr(mailer, "send_event_email", capture_email)
+    mailer.send_workspace_activated_email(
+        to="owner@example.com",
+        user_id="owner-1",
+        event_id="org-1",
+        workspace_name="Example Workspace",
+        dashboard_url="https://app.pesaguard.co.ke/dashboard",
+    )
+
+    assert sent["idempotency_key"] == "workspace-activated/owner-1/org-1"
+    assert "Get set up checklist" in sent["text"]
+    assert "do not block workspace access" in sent["text"]
+    assert "https://app.pesaguard.co.ke/dashboard" in sent["text"]
+    assert "Get set up" in sent["markup"]
+
+
+def test_workspace_activation_email_is_skipped_for_unverified_owner(caplog):
+    import importlib
+    from types import SimpleNamespace
+
+    onboarding_routes = importlib.import_module("pesaguard.modules.onboarding.workflow_routes")
+    onboarding_routes._enqueue_workspace_activation_email(
+        None,
+        organization=SimpleNamespace(
+            id="org-1",
+            tenant_id="tenant-activation",
+            name="Example Workspace",
+        ),
+        owner=SimpleNamespace(
+            id="owner-1",
+            email="owner@example.com",
+            attributes={"email_verified": False},
+        ),
+    )
+
+    assert "reason=email_not_verified" in caplog.text
+    assert "owner@example.com" not in caplog.text
+
+
+def test_catalog_email_event_queues_only_verified_same_tenant_users():
+    from pesaguard_backend_pipeline.communications.events import build_notification_event
+    from pesaguard_backend_pipeline.communications.models import CommunicationOutboxEntry
+    from pesaguard_backend_pipeline.models import UserIdentity
+    from pesaguard.workers.notifications import worker
+
+    db = session()
+    db.add(
+        UserIdentity(
+            user_id="user-a",
+            tenant_id="tenant-a",
+            external_id="external-a",
+            email="Owner@Example.com",
+            display_name="Owner Example",
+            email_verified=True,
+            status="ACTIVE",
+        )
+    )
+    db.flush()
+    details, template_variables = _catalog_event_inputs("report_generation_completed")
+    event = build_notification_event(
+        "email.catalog",
+        tenant_id="tenant-a",
+        recipient="user-a",
+        context={
+            "template_key": "report_generation_completed",
+            "event_details": details,
+            "template_variables": template_variables,
+        },
+        event_id="report-ready-1",
+        delivery_channel="email",
+    )
+
+    assert worker._enqueue_policy_email_event(db, event) is True
+    notification = db.query(CommunicationNotification).filter_by(channel="email").one()
+    outbox = db.query(CommunicationOutboxEntry).filter_by(notification_id=notification.id).one()
+    assert notification.recipient == "owner@example.com"
+    assert notification.status == "queued"
+    assert notification.template_id == "email.catalog.report_generation_completed"
+    assert notification.metadata_json["purpose"] == "SYSTEM_ALERT"
+    from communications.email_catalog_spec import SPEC_VERSION
+
+    assert notification.metadata_json["template_version"] == SPEC_VERSION
+    assert "Hello Owner Example" in notification.metadata_json["text"]
+    assert outbox.status == "pending"
+    assert "report-ready-1" in notification.metadata_json["text"]
+    assert db.query(CommunicationNotification).count() == 1
+
+    assert worker._enqueue_policy_email_event(db, event) is True
+    assert db.query(CommunicationNotification).count() == 1
+
+    cross_tenant = {**event, "tenant_id": "tenant-b"}
+    with pytest.raises(ValueError, match="verified user in this tenant"):
+        worker._enqueue_policy_email_event(db, cross_tenant)
+    db.close()
+
+
+def test_catalog_digest_requires_explicit_email_preference():
+    from pesaguard_backend_pipeline.communications.email_catalog import queue_catalog_email
+    from pesaguard_backend_pipeline.communications.models import CommunicationPreference
+    from pesaguard_backend_pipeline.models import UserIdentity
+
+    db = session()
+    db.add(
+        UserIdentity(
+            user_id="user-digest",
+            tenant_id="tenant-digest",
+            external_id="external-digest",
+            email="finance@example.com",
+            display_name="Finance Example",
+            email_verified=True,
+            status="ACTIVE",
+        )
+    )
+    db.flush()
+    details, template_variables = _catalog_event_inputs("daily_reconciliation_summary")
+
+    assert (
+        queue_catalog_email(
+            db,
+            key="daily_reconciliation_summary",
+            tenant_id="tenant-digest",
+            recipient_user_id="user-digest",
+            event_id="digest-1",
+            details=details,
+            template_variables=template_variables,
+        )
+        is None
+    )
+
+    db.add(
+        CommunicationPreference(
+            id="preference-digest",
+            tenant_id="tenant-digest",
+            recipient="finance@example.com",
+            channels=["push"],
+        )
+    )
+    db.flush()
+    assert (
+        queue_catalog_email(
+            db,
+            key="daily_reconciliation_summary",
+            tenant_id="tenant-digest",
+            recipient_user_id="user-digest",
+            event_id="digest-1",
+            details=details,
+            template_variables=template_variables,
+        )
+        is None
+    )
+
+    preference = db.query(CommunicationPreference).filter_by(id="preference-digest").one()
+    preference.channels = ["email"]
+    db.flush()
+    notification = queue_catalog_email(
+        db,
+        key="daily_reconciliation_summary",
+        tenant_id="tenant-digest",
+        recipient_user_id="user-digest",
+        event_id="digest-1",
+        details=details,
+        template_variables=template_variables,
+    )
+    assert notification is not None
+    assert notification.template_id == "email.catalog.daily_reconciliation_summary"
+    db.close()
+
+
+def test_catalog_workspace_activation_queues_verified_account_once_with_catalog_content():
+    from pesaguard_backend_pipeline.communications.email_catalog import queue_catalog_email_for_account
+    from pesaguard_backend_pipeline.communications.models import CommunicationOutboxEntry
+    from pesaguard_backend_pipeline.models import UserAccount
+
+    db = session()
+    account = UserAccount(
+        id="workspace-owner",
+        tenant_id="tenant-workspace",
+        username="Workspace Owner",
+        email="OWNER@EXAMPLE.COM",
+        status="active",
+        attributes={"email_verified": True},
+    )
+    db.add(account)
+    db.flush()
+    details, template_variables = _catalog_event_inputs("organization_provisioned_successfully")
+    first = queue_catalog_email_for_account(
+        db,
+        key="organization_provisioned_successfully",
+        tenant_id="tenant-workspace",
+        account=account,
+        event_id="organization-workspace",
+        details=details,
+        template_variables=template_variables,
+        event_timestamp="2026-10-18T12:00:00+00:00",
+    )
+    replay = queue_catalog_email_for_account(
+        db,
+        key="organization_provisioned_successfully",
+        tenant_id="tenant-workspace",
+        account=account,
+        event_id="organization-workspace",
+        details=details,
+        template_variables=template_variables,
+        event_timestamp="2026-10-18T12:00:00+00:00",
+    )
+
+    assert first is not None
+    assert replay.id == first.id
+    assert first.recipient == "owner@example.com"
+    assert first.template_id == "email.catalog.organization_provisioned_successfully"
+    assert first.metadata_json["event_reference"] == "organization-workspace"
+    assert 'data-pesaguard-email-design="PG-E26"' in first.metadata_json["html"]
+    assert 'data-pesaguard-email-template="organization_provisioned_successfully"' in first.metadata_json["html"]
+    assert 'data-pesaguard-email-layout="workspace_activation"' in first.metadata_json["html"]
+    assert (
+        "your organization is active and its owner membership is in place"
+        in first.metadata_json["text"].lower()
+    )
+    assert (
+        db.query(CommunicationNotification)
+        .filter_by(
+            tenant_id="tenant-workspace",
+            template_id="email.catalog.organization_provisioned_successfully",
+        )
+        .count()
+        == 1
+    )
+    assert (
+        db.query(CommunicationOutboxEntry)
+        .filter_by(
+            tenant_id="tenant-workspace",
+            notification_id=first.id,
+        )
+        .count()
+        == 1
+    )
+
+    with pytest.raises(ValueError, match="verified user in this tenant"):
+        queue_catalog_email_for_account(
+            db,
+            key="organization_provisioned_successfully",
+            tenant_id="different-tenant",
+            account=account,
+            event_id="organization-workspace",
+            details=details,
+            template_variables=template_variables,
+            event_timestamp="2026-10-18T12:00:00+00:00",
+        )
+    db.close()
+
+
+def test_catalog_email_is_delivered_only_by_the_outbox_worker(monkeypatch):
+    from importlib import import_module
+
+    from pesaguard_backend_pipeline.communications.events import build_notification_event
+    from pesaguard_backend_pipeline.models import UserIdentity
+    from pesaguard.workers.notifications import worker
+
+    db = session()
+    db.add(
+        UserIdentity(
+            user_id="user-report",
+            tenant_id="tenant-report",
+            external_id="external-report",
+            email="reports@example.com",
+            display_name="Reports Example",
+            email_verified=True,
+            status="ACTIVE",
+        )
+    )
+    db.flush()
+    details, template_variables = _catalog_event_inputs("report_generation_completed")
+    event = build_notification_event(
+        "email.catalog",
+        tenant_id="tenant-report",
+        recipient="user-report",
+        context={
+            "template_key": "report_generation_completed",
+            "event_details": details,
+            "template_variables": template_variables,
+        },
+        event_id="report-ready-outbox-1",
+        delivery_channel="email",
+    )
+    assert worker._enqueue_policy_email_event(db, event) is True
+    notification = db.query(CommunicationNotification).filter_by(channel="email").one()
+    sent_requests = []
+
+    class AcceptedEmailProvider:
+        name = "resend"
+
+        def send(self, request):
+            sent_requests.append(request)
+            return ProviderMessage("resend", "resend-message-1", "accepted")
+
+    provider = AcceptedEmailProvider()
+    email_provider_module = import_module("communications.providers.email")
+    monkeypatch.setattr(
+        email_provider_module,
+        "CentralizedTransactionalEmailProvider",
+        lambda: provider,
+    )
+
+    assert sent_requests == []
+    assert worker.process_outbox_once(db, publish_events=False) == 1
+    db.refresh(notification)
+    assert notification.status == "accepted"
+    assert notification.provider_message_id == "resend-message-1"
+    assert len(sent_requests) == 1
+    assert sent_requests[0].idempotency_key == notification.idempotency_key
+    assert sent_requests[0].variables["subject"] == "Your PesaGuard report is ready"
+    assert 'data-pesaguard-email-design="PG-E61"' in sent_requests[0].variables["html"]
+    assert 'data-pesaguard-email-template="report_generation_completed"' in sent_requests[0].variables["html"]
+    assert 'data-pesaguard-email-layout="report_ready"' in sent_requests[0].variables["html"]
+    db.close()
+
+
 def test_terminal_sms_failure_queues_resend_email_fallback(monkeypatch):
     import pesaguard_backend_pipeline.communications.worker as worker
     from pesaguard_backend_pipeline.communications.application.notification_service import (
@@ -627,21 +1178,23 @@ def test_terminal_sms_failure_queues_resend_email_fallback(monkeypatch):
     email_provider.supported_channels = frozenset({CommunicationChannel.EMAIL})
     monkeypatch.setattr(worker, "build_resend_email_provider", lambda: email_provider)
 
-    sms_notification = NotificationService(db, StubProvider("africas_talking")).enqueue(NotificationRequest(
-        tenant_id="tenant-a",
-        recipient="+254700000001",
-        message="Transaction failed.",
-        channel=CommunicationChannel.SMS,
-        priority=CommunicationPriority.HIGH,
-        idempotency_key="failed-sms-with-email-fallback",
-        template_id="transaction.failure_notice",
-        variables={
-            "policy_fallback_channels": ["email"],
-            "fallback_email_recipient": "finance@example.com",
-            "fallback_email_subject": "Transaction failure",
-            "fallback_email_message": "A transaction failed and requires your review.",
-        },
-    ))
+    sms_notification = NotificationService(db, StubProvider("africas_talking")).enqueue(
+        NotificationRequest(
+            tenant_id="tenant-a",
+            recipient="+254700000001",
+            message="Transaction failed.",
+            channel=CommunicationChannel.SMS,
+            priority=CommunicationPriority.HIGH,
+            idempotency_key="failed-sms-with-email-fallback",
+            template_id="transaction.failure_notice",
+            variables={
+                "policy_fallback_channels": ["email"],
+                "fallback_email_recipient": "finance@example.com",
+                "fallback_email_subject": "Transaction failure",
+                "fallback_email_message": "A transaction failed and requires your review.",
+            },
+        )
+    )
     db.commit()
 
     class PermanentSmsFailure(StubProvider):
@@ -671,16 +1224,26 @@ def test_unmatched_resend_webhook_can_be_replayed_after_notification_is_persiste
     db = session()
     payload = {"type": "email.delivered", "data": {"email_id": "re_email_late"}}
     result = process_resend_delivery_event(
-        db, provider_event_id="svix-late-1", event_type="email.delivered",
-        payload=payload, raw_body=b'{"type":"email.delivered"}',
+        db,
+        provider_event_id="svix-late-1",
+        event_type="email.delivered",
+        payload=payload,
+        raw_body=b'{"type":"email.delivered"}',
     )
     assert result["status"] == "pending_review"
     event = db.query(CommunicationWebhookEvent).filter_by(provider="resend", provider_event_id="svix-late-1").one()
     notification = CommunicationNotification(
-        id="email-late-notification", tenant_id="tenant-a", channel="email",
-        recipient="member@example.com", message="Report ready", priority="normal",
-        status="accepted", idempotency_key="email-late-1", provider="resend",
-        provider_message_id="re_email_late", metadata_json={},
+        id="email-late-notification",
+        tenant_id="tenant-a",
+        channel="email",
+        recipient="member@example.com",
+        message="Report ready",
+        priority="normal",
+        status="accepted",
+        idempotency_key="email-late-1",
+        provider="resend",
+        provider_message_id="re_email_late",
+        metadata_json={},
     )
     db.add(notification)
     db.flush()

@@ -3,21 +3,30 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 import secrets
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import quote, urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from flask import Blueprint, g, jsonify, request
-from sqlalchemy import func
+from flask import Blueprint, Flask, current_app, g, has_app_context, jsonify, request
+from sqlalchemy import and_, func, or_
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
-from auth_rbac import AuthenticationUnavailable, AuthRBAC, get_current_user, require_auth
+from pesaguard.modules.identity.auth_rbac import (
+    AuthenticationUnavailable,
+    AuthRBAC,
+    get_current_user,
+    require_auth,
+)
 from pesaguard_backend_pipeline.data_protection import decrypt_value, encrypt_value
-from onboarding_roles import ASSISTED_ONBOARDING_REPRESENTATIVE_ROLES
+from pesaguard_backend_pipeline.onboarding_roles import (
+    ASSISTED_ONBOARDING_REPRESENTATIVE_ROLES,
+)
 from pesaguard_backend_pipeline.models import (
     AuditEvent,
     AssistedOnboardingCase,
@@ -36,6 +45,7 @@ from pesaguard_backend_pipeline.models import (
     OnboardingTimelineEvent,
     OnboardingVerificationRequest,
     OnboardingEvidenceDocument,
+    OnboardingSubmissionRevision,
     Organization,
     OrganizationApproval,
     OrganizationInvitation,
@@ -48,6 +58,7 @@ from pesaguard_backend_pipeline.models import (
 
 logger = logging.getLogger("pesaguard.onboarding")
 bp = Blueprint("onboarding_workflow_routes", __name__, url_prefix="/auth/onboarding")
+_SESSION_FACTORY_EXTENSION = "pesaguard.onboarding.session_factory"
 METHODS = {"SELF_SERVICE", "ASSISTED"}
 INFORMATION_REQUEST_SECTIONS = {
     "business_information",
@@ -59,6 +70,78 @@ INFORMATION_REQUEST_SECTIONS = {
     "review",
 }
 MAX_CASE_DETAILS_BYTES = 64 * 1024
+ONBOARDING_EVIDENCE_TYPES = frozenset({
+    "certificate_of_incorporation",
+    "memorandum_articles",
+    "beneficial_ownership_disclosure",
+    "kra_pin_certificate",
+    "authorized_signatory_id",
+    "authorization_letter",
+    "mpesa_account_proof",
+    "bank_settlement_proof",
+    "regulatory_license",
+})
+ADMIN_APPLICATION_REVIEW_FIELDS = frozenset({
+    "organization_name",
+    "organization_description",
+    "legal_registered_name",
+    "organization_type",
+    "organization_type_other",
+    "industry",
+    "industry_other",
+    "registration_status",
+    "registration_number",
+    "incorporation_date",
+    "registration_country",
+    "registration_authority",
+    "tax_identifier",
+    "employee_count",
+    "branch_count",
+    "business_size",
+    "finance_user_count",
+    "country",
+    "region",
+    "city",
+    "physical_address",
+    "postal_address",
+    "postal_code",
+    "business_email",
+    "contact_phone",
+    "business_website",
+    "primary_contact_name",
+    "primary_contact_title",
+    "primary_contact_email",
+    "primary_contact_phone",
+    "preferred_display_name",
+    "workspace_name",
+    "workspace_slug",
+    "default_currency",
+    "time_zone",
+    "use_cases",
+    "verification_people",
+    "ownership_records",
+    "authorized_representatives",
+    "submitter_is_director",
+    "license_sector",
+    "payment_source",
+    "record_source",
+    "selected_source_ids",
+    "selected_service_ids",
+    "monthly_volume",
+})
+ADMIN_APPLICATION_NESTED_FIELDS = {
+    "verification_people": frozenset({
+        "name", "role", "id_type", "id_number", "email", "phone",
+    }),
+    "ownership_records": frozenset({
+        "id", "owner_type", "name", "relationship", "percentage",
+        "voting_rights", "control_basis", "directness", "parent_entity",
+        "country", "evidence",
+    }),
+    "authorized_representatives": frozenset({
+        "id", "name", "role", "email", "phone", "permissions", "authority_basis",
+    }),
+}
 CASE_PROFILE_FIELD_LIMITS = {
     "administrator_email": 254,
     "administrator_name": 160,
@@ -105,10 +188,21 @@ ASSISTED_SESSION_TYPES = {"in_person", "video_meeting", "telephone", "other"}
 ACTIVE_ASSISTED_SESSION_STATUSES = {"scheduled", "confirmed", "rescheduled"}
 
 
-def _session_factory():
-    from pesaguard_backend_pipeline.app_4_advanced_features import SessionLocal
+def configure_onboarding_session_factory(
+    app: Flask,
+    session_factory: Callable[[], Any],
+) -> None:
+    """Bind the host application's database session factory to onboarding routes."""
+    app.extensions[_SESSION_FACTORY_EXTENSION] = session_factory
 
-    return SessionLocal
+
+def _session_factory() -> Callable[[], Any]:
+    if not has_app_context():
+        raise RuntimeError("Onboarding database access requires an application context")
+    session_factory = current_app.extensions.get(_SESSION_FACTORY_EXTENSION)
+    if not callable(session_factory):
+        raise RuntimeError("Onboarding database session factory is not configured")
+    return session_factory
 
 
 def _now() -> datetime:
@@ -556,6 +650,11 @@ def _make_organization_and_invitation(
         session.add(organization)
     session.add(invitation)
     session.flush()
+    from pesaguard.workers.notifications.delivery_capabilities import (
+        create_invitation_issuance_capability,
+    )
+
+    create_invitation_issuance_capability(session, invitation, token)
     _event(
         session,
         tenant_id=tenant_id,
@@ -632,6 +731,359 @@ def _create_invited_submission(
     return submission
 
 
+def _enqueue_workspace_activation_email(
+    session,
+    *,
+    organization: Organization,
+    owner: UserAccount,
+    event_timestamp: datetime | str | None = None,
+) -> bool:
+    attributes = owner.attributes if isinstance(owner.attributes, dict) else {}
+    recipient = str(owner.email or "").strip().lower()
+    if attributes.get("email_verified") is not True:
+        logger.error(
+            "Workspace activation email not queued (user_id=%s, reason=email_not_verified).",
+            owner.id,
+        )
+        return False
+    if not recipient:
+        logger.error(
+            "Workspace activation email not queued (user_id=%s, reason=missing_recipient).",
+            owner.id,
+        )
+        return False
+
+    prior_notification = attributes.get("onboarding_notification")
+    if isinstance(prior_notification, dict) and prior_notification.get("status") == "accepted":
+        return True
+
+    tenant_id = organization.tenant_id
+    if _activation_email_notification(
+        session,
+        tenant_id=tenant_id,
+        organization=organization,
+        owner=owner,
+    ) is not None:
+        return True
+
+    from communications.email_catalog import queue_catalog_email_for_account
+
+    activation_timestamp = event_timestamp or _activation_event_timestamp(organization)
+    notification = queue_catalog_email_for_account(
+        session,
+        key="organization_provisioned_successfully",
+        tenant_id=tenant_id,
+        account=owner,
+        event_id=organization.id,
+        event_timestamp=activation_timestamp,
+        idempotency_key=_activation_email_idempotency_key(organization, owner),
+        template_variables={"event_timezone": "Africa/Nairobi"},
+        details={
+            "organization_name": organization.name,
+            "organization_id": organization.id,
+            "workspace_activation_status": organization.status.upper(),
+            "provisioning_completion_timestamp": activation_timestamp,
+            "primary_organization_administrator": owner.username,
+            "sign_in_url": "https://app.pesaguard.co.ke/dashboard",
+            "initial_setup_instructions": ("Sign in, review workspace settings, and invite authorized team members."),
+            "user_member_management_guidance": (
+                "Invite only people who need access and assign the least-privileged role."
+            ),
+            "integration_configuration_status": (
+                "Review integration settings; workspace activation does not confirm a provider connection."
+            ),
+            "documentation_link": "https://www.pesaguard.co.ke/assistance/faq",
+        },
+    )
+    return notification is not None
+
+
+def _activation_email_idempotency_key(
+    organization: Organization,
+    owner: UserAccount,
+) -> str:
+    return f"workspace-activated/{owner.id}/{organization.id}"
+
+
+def _activation_email_catalog_idempotency_key(
+    tenant_id: str,
+    organization: Organization,
+    owner: UserAccount,
+) -> str:
+    recipient = str(owner.email or "").strip().lower()
+    digest = hashlib.sha256(
+        f"{tenant_id.strip()}:organization_provisioned_successfully:{organization.id}:{recipient}".encode("utf-8")
+    ).hexdigest()
+    return f"email-catalog:{digest}"
+
+
+def _activation_email_notification(
+    session,
+    *,
+    tenant_id: str,
+    organization: Organization,
+    owner: UserAccount,
+):
+    from communications.models import CommunicationNotification
+
+    notification = (
+        session.query(CommunicationNotification)
+        .filter(
+            CommunicationNotification.tenant_id == tenant_id,
+            CommunicationNotification.idempotency_key
+            == _activation_email_idempotency_key(organization, owner),
+            CommunicationNotification.template_id.in_(
+                (
+                    "email.catalog.organization_provisioned_successfully",
+                    "onboarding.workspace_activated",
+                )
+            ),
+        )
+        .one_or_none()
+    )
+    if notification is not None:
+        return notification
+    notification = (
+        session.query(CommunicationNotification)
+        .filter_by(
+            tenant_id=tenant_id,
+            idempotency_key=_activation_email_catalog_idempotency_key(tenant_id, organization, owner),
+            template_id="email.catalog.organization_provisioned_successfully",
+        )
+        .one_or_none()
+    )
+    if notification is not None:
+        return notification
+    return None
+
+
+def _activation_event_timestamp(organization: Organization) -> str:
+    settings = organization.settings if isinstance(organization.settings, dict) else {}
+    activation = settings.get("activation")
+    timestamp = activation.get("activated_at") if isinstance(activation, dict) else None
+    if not isinstance(timestamp, str) or not timestamp.strip():
+        raise ValueError("Workspace activation timestamp is unavailable.")
+    try:
+        parsed = datetime.fromisoformat(timestamp.strip().replace("Z", "+00:00"))
+    except ValueError:
+        raise ValueError("Workspace activation timestamp is invalid.") from None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError("Workspace activation timestamp must include a timezone.")
+    return timestamp.strip()
+
+
+def _activation_email_skip_reason(owner: UserAccount | None) -> str | None:
+    if owner is None:
+        return "owner_missing"
+    attributes = owner.attributes if isinstance(owner.attributes, dict) else {}
+    if attributes.get("email_verified") is not True:
+        return "owner_email_not_verified"
+    if not str(owner.email or "").strip():
+        return "owner_email_missing"
+    return None
+
+
+def _queue_application_review_email(
+    session,
+    *,
+    submission: OnboardingSubmission,
+    organization: Organization,
+    decision_record: OnboardingApplicationDecision,
+    decision: str,
+    reason: str,
+    information_requests: list[dict[str, Any]],
+    evidence_required: list[str],
+    reapplication_allowed: bool,
+    appeal_allowed: bool,
+    appeal_deadline: datetime | None,
+) -> None:
+    key_by_decision = {
+        "start_review": "organization_application_under_review",
+        "approve": "organization_application_approved",
+        "reject": "organization_application_rejected",
+        "request_information": "additional_information_required",
+        "request_verification": "additional_information_required",
+    }
+    key = key_by_decision.get(decision)
+    if key is None:
+        return
+
+    owner = session.query(UserAccount).filter_by(
+        id=organization.owner_user_id,
+        tenant_id=submission.tenant_id,
+    ).one_or_none() if organization.owner_user_id else None
+    skip_reason = _activation_email_skip_reason(owner)
+    if owner is None or skip_reason is not None:
+        logger.warning(
+            "Application review email not queued (organization_id=%s, template=%s, reason=%s).",
+            organization.id,
+            key,
+            skip_reason or "owner_missing",
+        )
+        return
+
+    if decision == "start_review":
+        details = {
+            "organization_name": organization.name,
+            "application_reference": submission.application_reference,
+            "review_status": submission.application_status,
+            "review_commencement_date": decision_record.decided_at.date(),
+            "verification_stage": submission.organization_verification_status,
+            "next_steps": "PesaGuard will contact you if more information or verification is needed.",
+        }
+    elif decision == "approve":
+        details = {
+            "organization_name": organization.name,
+            "organization_id": organization.id,
+            "application_reference": submission.application_reference,
+            "approval_confirmation": "Your organization application has been approved.",
+            "approval_timestamp": decision_record.decided_at,
+            "approved_organization_status": organization.status.upper(),
+            "workspace_provisioning_status": submission.provisioning_status,
+            "next_steps": (
+                "Sign in to your active workspace."
+                if submission.provisioning_status == "ACTIVE"
+                else "Check your application status while workspace provisioning proceeds."
+            ),
+            "information_about_account_access": (
+                "Sign in with your verified account. Workspace access is available after provisioning completes."
+            ),
+        }
+    elif decision == "reject":
+        details = {
+            "organization_name": organization.name,
+            "application_id": submission.id,
+            "decision_status": submission.application_status,
+            "decision_timestamp": decision_record.decided_at,
+            "permitted_rejection_reason": reason,
+            "whether_resubmission_is_possible": "Yes" if reapplication_allowed else "No",
+            "appeal_support_information": (
+                "An appeal is available through PesaGuard support."
+                if appeal_allowed
+                else "Contact PesaGuard support if you have questions about this decision."
+            ),
+        }
+        if reapplication_allowed:
+            details["required_corrections_if_permitted"] = reason
+        if appeal_allowed and appeal_deadline is not None:
+            details["appeal_support_information"] += f" Appeal deadline: {appeal_deadline.isoformat()}."
+    else:
+        requested_sections = list(dict.fromkeys(
+            item["section"] for item in information_requests
+        ))
+        document_categories = list(dict.fromkeys([*requested_sections, *evidence_required]))
+        requested_count = len(information_requests) or len(evidence_required)
+        details = {
+            "organization_name": organization.name,
+            "application_id": submission.id,
+            "request_reference": decision_record.id,
+            "reviewer_request_summary": reason,
+            "missing_information_checklist": (
+                f"{requested_count} item(s) require attention. Sign in to view the complete checklist."
+            ),
+            "instructions_for_submitting_corrections": (
+                "Sign in to PesaGuard and provide each requested item through the application workflow."
+            ),
+        }
+        if document_categories:
+            details["document_categories_involved"] = document_categories
+        due_dates = [
+            item["due_at"]
+            for item in information_requests
+            if isinstance(item.get("due_at"), datetime)
+        ]
+        if due_dates:
+            details["deadline_if_applicable"] = min(due_dates).isoformat()
+
+    from communications.email_catalog import queue_catalog_email_for_account
+
+    notification = queue_catalog_email_for_account(
+        session,
+        key=key,
+        tenant_id=submission.tenant_id,
+        account=owner,
+        event_id=decision_record.id,
+        event_timestamp=decision_record.decided_at,
+        template_variables={"event_timezone": "Africa/Nairobi"},
+        details=details,
+    )
+    if notification is None:
+        logger.warning(
+            "Application review email suppressed by communication policy (organization_id=%s, template=%s).",
+            organization.id,
+            key,
+        )
+
+
+def _activation_email_projection(session, submission: OnboardingSubmission, organization: Organization) -> dict[str, Any]:
+    from communications.models import CommunicationOutboxEntry
+
+    owner = session.query(UserAccount).filter_by(
+        id=organization.owner_user_id,
+        tenant_id=submission.tenant_id,
+    ).one_or_none() if organization.owner_user_id else None
+    skip_reason = _activation_email_skip_reason(owner)
+    if owner is None:
+        return {
+            "status": "not_queued",
+            "outbox_status": None,
+            "attempt_count": 0,
+            "max_attempts": 0,
+            "failure_code": None,
+            "reason": skip_reason,
+            "retryable": False,
+        }
+
+    notification = _activation_email_notification(
+        session,
+        tenant_id=submission.tenant_id,
+        organization=organization,
+        owner=owner,
+    )
+    if notification is None:
+        return {
+            "status": "not_queued",
+            "outbox_status": None,
+            "attempt_count": 0,
+            "max_attempts": 0,
+            "failure_code": None,
+            "reason": skip_reason or "activation_email_not_queued",
+            "retryable": (
+                submission.application_status == "ACTIVE"
+                and organization.status == "active"
+                and skip_reason is None
+            ),
+        }
+
+    outbox_entry = session.query(CommunicationOutboxEntry).filter_by(
+        tenant_id=submission.tenant_id,
+        notification_id=notification.id,
+    ).one_or_none()
+    failure_code = notification.failure_code
+    if not isinstance(failure_code, str) or not re.fullmatch(r"[A-Z0-9_]{1,64}", failure_code):
+        failure_code = "delivery_failed" if notification.failure_reason else None
+    return {
+        "status": notification.status,
+        "outbox_status": outbox_entry.status if outbox_entry else None,
+        "attempt_count": outbox_entry.attempt_count if outbox_entry else 0,
+        "max_attempts": outbox_entry.max_attempts if outbox_entry else 0,
+        "failure_code": failure_code,
+        "reason": None,
+        "retryable": bool(
+            skip_reason is None
+            and submission.application_status == "ACTIVE"
+            and organization.status == "active"
+            and outbox_entry
+            and outbox_entry.status == "dead_letter"
+        ) or bool(
+            skip_reason is None
+            and submission.application_status == "ACTIVE"
+            and organization.status == "active"
+            and outbox_entry is None
+        ),
+    }
+
+
 def _activate_workspace(session, submission: OnboardingSubmission, actor_user_id: str) -> bool:
     organization = session.query(Organization).filter_by(
         id=submission.organization_id,
@@ -644,6 +1096,14 @@ def _activate_workspace(session, submission: OnboardingSubmission, actor_user_id
         tenant_id=organization.tenant_id,
     ).with_for_update().first()
     if owner is None:
+        return False
+    email_skip_reason = _activation_email_skip_reason(owner)
+    if email_skip_reason:
+        logger.error(
+            "Workspace activation blocked (organization_id=%s, reason=%s).",
+            organization.id,
+            email_skip_reason,
+        )
         return False
     verification = (owner.attributes or {}).get("organization_verification", {})
     if not isinstance(verification, dict) or verification.get("status") not in {"verified", "not_required"}:
@@ -723,6 +1183,18 @@ def _activate_workspace(session, submission: OnboardingSubmission, actor_user_id
         tenant_id=submission.tenant_id,
         organization_id=organization.id,
         submission_id=submission.id,
+        event_type="provisioning_completed",
+        idempotency_key=f"provisioning-completed:{submission.id}",
+        actor_user_id=actor_user_id,
+        from_status="PROVISIONING",
+        to_status="PROVISIONED",
+        visibility="customer",
+    )
+    _event(
+        session,
+        tenant_id=submission.tenant_id,
+        organization_id=organization.id,
+        submission_id=submission.id,
         event_type="workspace_activated",
         idempotency_key=f"workspace-activated:{submission.id}",
         actor_user_id=actor_user_id,
@@ -741,6 +1213,13 @@ def _activate_workspace(session, submission: OnboardingSubmission, actor_user_id
         href="/",
         idempotency_key=f"workspace-activated:{submission.id}",
     )
+    if not _enqueue_workspace_activation_email(
+        session,
+        organization=organization,
+        owner=owner,
+        event_timestamp=now,
+    ):
+        raise RuntimeError("workspace activation email prerequisites changed during activation")
     for step_order, step_key in enumerate((
         "organization_validation",
         "administrator_membership",
@@ -758,6 +1237,197 @@ def _activate_workspace(session, submission: OnboardingSubmission, actor_user_id
             step_order=step_order,
         )
     return True
+
+
+def process_queued_onboarding_provisioning(session_factory, *, now=None, limit: int = 20) -> dict[str, int]:
+    """Execute a bounded batch of durable, database-backed provisioning jobs."""
+    now = now or _now()
+    stats = {"claimed": 0, "completed": 0, "failed": 0}
+    with session_factory() as session:
+        ids = [row[0] for row in session.query(OnboardingProvisioningJob.id)
+               .filter(OnboardingProvisioningJob.status == "queued")
+               .order_by(OnboardingProvisioningJob.created_at)
+               .limit(max(1, min(int(limit), 100))).all()]
+    for job_id in ids:
+        with session_factory() as session:
+            try:
+                with session.begin():
+                    job = session.query(OnboardingProvisioningJob).filter_by(id=job_id).with_for_update(skip_locked=True).first()
+                    if job is None or job.status != "queued":
+                        continue
+                    submission = session.query(OnboardingSubmission).filter_by(
+                        id=job.submission_id, tenant_id=job.tenant_id,
+                    ).with_for_update().first()
+                    organization = session.query(Organization).filter_by(
+                        id=job.organization_id, tenant_id=job.tenant_id,
+                    ).with_for_update().first()
+                    if (
+                        submission is not None
+                        and organization is not None
+                        and submission.application_status == "ACTIVE"
+                        and submission.provisioning_status == "ACTIVE"
+                        and organization.status == "active"
+                    ):
+                        job.status = "completed"
+                        job.completed_at = job.completed_at or now
+                        job.updated_at = now
+                        stats["completed"] += 1
+                        continue
+                    if submission is None or organization is None or submission.application_status != "APPROVED":
+                        job.status = "failed"
+                        job.last_error_code = "application_not_eligible"
+                        job.updated_at = now
+                        if submission is not None and submission.application_status == "APPROVED":
+                            submission.provisioning_status = "PROVISIONING_FAILED"
+                            submission.updated_at = now
+                            _event(
+                                session,
+                                tenant_id=job.tenant_id,
+                                organization_id=job.organization_id,
+                                submission_id=submission.id,
+                                event_type="provisioning_failed",
+                                idempotency_key=f"provisioning-failed:{job.id}:cycle:{job.cycle_number}",
+                                actor_user_id="system:onboarding-provisioning-worker",
+                                from_status=submission.provisioning_status or "NOT_STARTED",
+                                to_status="PROVISIONING_FAILED",
+                                visibility="customer",
+                                details={"cycle_number": job.cycle_number},
+                            )
+                            owner = session.query(UserAccount).filter_by(
+                                id=submission.requested_by_user_id,
+                                tenant_id=job.tenant_id,
+                            ).one_or_none()
+                            if owner is not None:
+                                _notify(
+                                    session,
+                                    tenant_id=job.tenant_id,
+                                    user_id=owner.id,
+                                    organization_id=job.organization_id,
+                                    notification_type="provisioning_failed",
+                                    title="Workspace provisioning needs attention",
+                                    message="Your approval is preserved. Contact support for help with workspace activation.",
+                                    href="/onboarding/support",
+                                    idempotency_key=f"provisioning-failed:{job.id}:cycle:{job.cycle_number}",
+                                )
+                        stats["failed"] += 1
+                        continue
+                    job.status = "processing"
+                    job.attempt_count += 1
+                    job.started_at = now
+                    job.updated_at = now
+                    submission.provisioning_status = "PROVISIONING"
+                    stats["claimed"] += 1
+                    _event(
+                        session,
+                        tenant_id=job.tenant_id,
+                        organization_id=job.organization_id,
+                        submission_id=submission.id,
+                        event_type="provisioning_started",
+                        idempotency_key=f"provisioning-start:{job.id}:cycle:{job.cycle_number}",
+                        actor_user_id="system:onboarding-provisioning-worker",
+                        from_status="queued",
+                        to_status="processing",
+                        visibility="customer",
+                        details={"cycle_number": job.cycle_number},
+                    )
+                    owner = session.query(UserAccount).filter_by(
+                        id=organization.owner_user_id, tenant_id=job.tenant_id,
+                    ).one_or_none() if organization.owner_user_id else None
+                    if owner is not None:
+                        _notify(
+                            session,
+                            tenant_id=job.tenant_id,
+                            user_id=owner.id,
+                            organization_id=organization.id,
+                            notification_type="provisioning_started",
+                            title="Workspace provisioning started",
+                            message="Your approved application is being prepared for workspace activation.",
+                            href="/onboarding/status",
+                            idempotency_key=f"provisioning-start:{job.id}:cycle:{job.cycle_number}",
+                        )
+                    if owner is not None and _activation_email_skip_reason(owner) is None:
+                        from communications.email_catalog import queue_catalog_email_for_account
+                        queue_catalog_email_for_account(
+                            session, key="organization_provisioning_started",
+                            tenant_id=job.tenant_id, account=owner,
+                            event_id=f"{job.id}-cycle-{job.cycle_number}-started",
+                            event_timestamp=now,
+                            details={
+                                "organization_name": organization.name,
+                                "organization_id": organization.id,
+                                "application_reference": submission.application_reference,
+                                "provisioning_start_timestamp": now.isoformat(),
+                                "provisioning_status": "PROVISIONING",
+                                "services_resources_being_configured": "Workspace, owner membership, and tenant defaults.",
+                                "next_steps": "Check your application status for progress.",
+                                "support_link": "https://pesaguard.co.ke/contact",
+                            },
+                        )
+                    if _activate_workspace(session, submission, "system:onboarding-provisioning-worker"):
+                        stats["completed"] += 1
+                    else:
+                        job.status = "failed"
+                        job.last_error_code = "activation_requirements_pending"
+                        job.updated_at = now
+                        submission.provisioning_status = "PROVISIONING_FAILED"
+                        _event(
+                            session,
+                            tenant_id=job.tenant_id,
+                            organization_id=job.organization_id,
+                            submission_id=submission.id,
+                            event_type="provisioning_failed",
+                            idempotency_key=f"provisioning-failed:{job.id}:cycle:{job.cycle_number}",
+                            actor_user_id="system:onboarding-provisioning-worker",
+                            from_status="PROVISIONING",
+                            to_status="PROVISIONING_FAILED",
+                            visibility="customer",
+                            details={"cycle_number": job.cycle_number},
+                        )
+                        if owner is not None:
+                            _notify(
+                                session,
+                                tenant_id=job.tenant_id,
+                                user_id=owner.id,
+                                organization_id=organization.id,
+                                notification_type="provisioning_failed",
+                                title="Workspace provisioning needs attention",
+                                message="Your approval is preserved. Contact support for help with workspace activation.",
+                                href="/onboarding/support",
+                                idempotency_key=f"provisioning-failed:{job.id}:cycle:{job.cycle_number}",
+                            )
+                        _record_provisioning_step(session, job, "organization_validation", "failed",
+                                                  now=now, step_order=1,
+                                                  error_code="activation_requirements_pending")
+                        stats["failed"] += 1
+                        from communications.email_catalog import catalog_admin_action_url, queue_catalog_email_for_platform_admins
+                        action_url = catalog_admin_action_url("organization_provisioning_failed", reference=submission.application_reference)
+                        event_id = f"{job.id}-cycle-{job.cycle_number}-failed"
+                        queue_catalog_email_for_platform_admins(
+                            session, key="organization_provisioning_failed", event_id=event_id,
+                            action_url=action_url, event_timestamp=_utc_isoformat(now),
+                            idempotency_key_prefix=f"email-catalog:organization-provisioning-failed:{event_id}",
+                            template_variables={"organization_name": organization.name},
+                            details={"organization_name": organization.name,
+                                     "organization_id": organization.id,
+                                     "application_id": submission.application_reference,
+                                     "failed_provisioning_stage": "workspace_activation_preconditions",
+                                     "failure_timestamp": _utc_isoformat(now),
+                                     "safe_error_category": "Workspace activation requirements are unmet.",
+                                     "retry_status": "Retry is available after the requirements are corrected.",
+                                     "correlation_id": job.id,
+                                     "relevant_admin_diagnostic_link": action_url,
+                                     "assigned_operational_owner": "Unassigned; sent to verified platform administrators."},
+                        )
+            except Exception as exc:
+                # The transaction rollback leaves the job queued for the next poll.
+                # Do not log exception messages: connectors may include sensitive data.
+                logger.error(
+                    "Onboarding provisioning worker transaction failed (job_id=%s, error_type=%s).",
+                    job_id,
+                    type(exc).__name__,
+                )
+                continue
+    return stats
 
 
 @bp.get("/invitations/validate/<token>")
@@ -1041,9 +1711,19 @@ def revoke_onboarding_invitation(invitation_id: str):
                     expires_at = expires_at.replace(tzinfo=timezone.utc)
                 if expires_at <= now:
                     invitation.status = "expired"
+                    from pesaguard.workers.notifications.secure_reminders import (
+                        cancel_secure_reminders_for_invitation,
+                    )
+
+                    cancel_secure_reminders_for_invitation(session, invitation.id)
                     return jsonify({"error": "invitation_expired"}), 409
                 invitation.status = "revoked"
                 invitation.revoked_at = now
+                from pesaguard.workers.notifications.secure_reminders import (
+                    cancel_secure_reminders_for_invitation,
+                )
+
+                cancel_secure_reminders_for_invitation(session, invitation.id)
                 _event(
                     session,
                     tenant_id=invitation.tenant_id,
@@ -1090,6 +1770,15 @@ def resend_onboarding_invitation(invitation_id: str):
                 invitation.token_digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
                 invitation.expires_at = now + timedelta(days=7)
                 invitation.provider_status = "unknown"
+                from pesaguard.workers.notifications.secure_reminders import (
+                    cancel_secure_reminders_for_invitation,
+                )
+                from pesaguard.workers.notifications.delivery_capabilities import (
+                    create_invitation_issuance_capability,
+                )
+
+                cancel_secure_reminders_for_invitation(session, invitation.id)
+                create_invitation_issuance_capability(session, invitation, token)
                 invitation_snapshot = {
                     "id": invitation.id,
                     "email": invitation.email,
@@ -1191,6 +1880,11 @@ def extend_onboarding_invitation(invitation_id: str):
                     return jsonify({"error": "invitation_not_extendable"}), 409
                 if expires_at <= current_expiry:
                     return jsonify({"error": "expiry_must_be_extended"}), 400
+                from pesaguard.workers.notifications.secure_reminders import (
+                    cancel_secure_reminders_for_invitation,
+                )
+
+                cancel_secure_reminders_for_invitation(session, invitation.id)
                 invitation.expires_at = expires_at
                 _event(
                     session,
@@ -1317,6 +2011,122 @@ def onboarding_admin_applications():
         }), 200
 
 
+@bp.get("/admin/applications/<application_reference>")
+@require_auth("manage:all_tenants")
+def onboarding_admin_application_detail(application_reference: str):
+    with _session_factory()() as session:
+        matches = session.query(OnboardingSubmission, Organization).join(
+            Organization,
+            (Organization.id == OnboardingSubmission.organization_id)
+            & (Organization.tenant_id == OnboardingSubmission.tenant_id),
+        ).filter(
+            OnboardingSubmission.application_reference == application_reference,
+        ).limit(2).all()
+        if not matches:
+            return jsonify({"error": "application_not_found"}), 404
+        if len(matches) > 1:
+            return jsonify({"error": "ambiguous_application_reference"}), 409
+        submission, organization = matches[0]
+        revision = session.query(OnboardingSubmissionRevision).filter_by(
+            tenant_id=submission.tenant_id,
+            organization_id=submission.organization_id,
+            submission_id=submission.id,
+        ).order_by(
+            OnboardingSubmissionRevision.revision_number.desc(),
+        ).first()
+
+        revision_payload = None
+        if revision is not None:
+            try:
+                snapshot = decrypt_value(revision.encrypted_snapshot)
+            except (TypeError, ValueError):
+                logger.exception(
+                    "Unable to decrypt onboarding application revision %s.",
+                    revision.id,
+                )
+                return jsonify({"error": "application_detail_unavailable"}), 503
+            if not isinstance(snapshot, dict):
+                logger.error("Onboarding application revision %s has an invalid snapshot.", revision.id)
+                return jsonify({"error": "application_detail_unavailable"}), 503
+
+            submitted_data = snapshot.get("onboarding_data")
+            if not isinstance(submitted_data, dict):
+                submitted_data = {}
+            profile: dict[str, Any] = {}
+            for field in sorted(ADMIN_APPLICATION_REVIEW_FIELDS):
+                if field not in submitted_data:
+                    continue
+                value = submitted_data[field]
+                nested_fields = ADMIN_APPLICATION_NESTED_FIELDS.get(field)
+                if nested_fields is not None:
+                    if not isinstance(value, list):
+                        continue
+                    records = []
+                    for item in value:
+                        if not isinstance(item, dict):
+                            continue
+                        record = {}
+                        for nested_field in sorted(nested_fields):
+                            nested_value = item.get(nested_field)
+                            if isinstance(nested_value, (str, bool, int, float)):
+                                record[nested_field] = nested_value
+                            elif nested_field == "permissions" and isinstance(nested_value, list):
+                                record[nested_field] = [
+                                    permission for permission in nested_value
+                                    if isinstance(permission, str)
+                                ]
+                        records.append(record)
+                    profile[field] = records
+                elif field in {"use_cases", "selected_source_ids", "selected_service_ids"}:
+                    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+                        profile[field] = value
+                elif isinstance(value, (str, bool, int, float)):
+                    profile[field] = value
+
+            raw_documents = snapshot.get("documents")
+            documents = []
+            if isinstance(raw_documents, list):
+                for item in raw_documents:
+                    if not isinstance(item, dict):
+                        continue
+                    documents.append({
+                        key: item[key]
+                        for key in ("id", "document_type", "version", "file_name", "verification_status", "uploaded_at")
+                        if key in item and isinstance(item[key], (str, int))
+                    })
+            raw_agreements = snapshot.get("agreements")
+            agreements = {
+                key: value
+                for key, value in raw_agreements.items()
+                if isinstance(key, str) and isinstance(value, str)
+            } if isinstance(raw_agreements, dict) else {}
+            revision_payload = {
+                "number": revision.revision_number,
+                "status": revision.status,
+                "submitted_at": snapshot.get("submitted_at")
+                if isinstance(snapshot.get("submitted_at"), str)
+                else revision.created_at.isoformat(),
+                "profile": profile,
+                "documents": documents,
+                "agreement_versions": agreements,
+            }
+
+        response = jsonify({
+            "application": {
+                "application_reference": submission.application_reference,
+                "tenant_id": submission.tenant_id,
+                "organization_id": organization.id,
+                "organization_name": organization.name,
+                "method": submission.onboarding_method,
+                "status": submission.application_status,
+                "provisioning_status": submission.provisioning_status,
+                "revision": revision_payload,
+            },
+        })
+        response.headers["Cache-Control"] = "private, no-store"
+        return response, 200
+
+
 @bp.post("/admin/applications/<application_reference>/review")
 @require_auth("manage:all_tenants")
 def review_onboarding_application(application_reference: str):
@@ -1333,12 +2143,19 @@ def review_onboarding_application(application_reference: str):
     evidence_required = payload.get("evidence_required")
     if evidence_required is None:
         evidence_required = []
-    if not isinstance(evidence_required, list) or len(evidence_required) > 20:
+    if (
+        not isinstance(evidence_required, list)
+        or len(evidence_required) > 20
+        or any(
+            not isinstance(item, str)
+            or not item.strip()
+            or len(item.strip()) > 128
+            or item.strip() not in ONBOARDING_EVIDENCE_TYPES
+            for item in evidence_required
+        )
+    ):
         return jsonify({"error": "invalid_review"}), 400
-    evidence_required = [
-        str(item).strip() for item in evidence_required
-        if isinstance(item, str) and str(item).strip() and len(str(item).strip()) <= 128
-    ]
+    evidence_required = list(dict.fromkeys(item.strip() for item in evidence_required))
     raw_information_requests = payload.get("information_requests", [])
     if not isinstance(raw_information_requests, list) or len(raw_information_requests) > 20:
         return jsonify({"error": "invalid_information_requests"}), 400
@@ -1384,6 +2201,8 @@ def review_onboarding_application(application_reference: str):
     }
     if decision not in {"approve", "reject", "request_information", "request_verification", "start_review"} or not reason or len(reason) > 1000:
         return jsonify({"error": "invalid_review"}), 400
+    if decision == "request_verification" and not evidence_required:
+        return jsonify({"error": "verification_evidence_required"}), 400
     if category not in allowed_categories or len(internal_reason or "") > 4000:
         return jsonify({"error": "invalid_review"}), 400
     deadline = None
@@ -1610,8 +2429,29 @@ def review_onboarding_application(application_reference: str):
                 if decision == "approve":
                     if submission.organization_verification_status in {"VERIFIED", "NOT_REQUIRED"}:
                         submission.provisioning_status = "PROVISIONING"
-                        if not _activate_workspace(session, submission, actor_id):
-                            submission.provisioning_status = "NOT_STARTED"
+                        job = session.query(OnboardingProvisioningJob).filter_by(
+                            tenant_id=submission.tenant_id,
+                            organization_id=organization.id,
+                        ).with_for_update().first()
+                        if job is None:
+                            job = OnboardingProvisioningJob(
+                                id=f"provision_{uuid.uuid4().hex[:20]}",
+                                tenant_id=submission.tenant_id,
+                                organization_id=organization.id,
+                                submission_id=submission.id,
+                                status="queued",
+                                attempt_count=0,
+                                cycle_number=1,
+                                idempotency_key=f"onboarding-provision:{submission.id}",
+                                created_at=_now(),
+                                updated_at=_now(),
+                            )
+                            session.add(job)
+                        elif job.status not in {"completed", "processing", "queued"}:
+                            job.status = "queued"
+                            job.cycle_number += 1
+                            job.last_error_code = None
+                            job.updated_at = _now()
                     else:
                         submission.provisioning_status = "NOT_STARTED"
                 elif decision == "reject":
@@ -1645,11 +2485,24 @@ def review_onboarding_application(application_reference: str):
                         actor_user_id=actor_id,
                         created_at=_now(),
                     ))
+                _queue_application_review_email(
+                    session,
+                    submission=submission,
+                    organization=organization,
+                    decision_record=decision_record,
+                    decision=decision,
+                    reason=reason,
+                    information_requests=information_requests,
+                    evidence_required=evidence_required,
+                    reapplication_allowed=reapplication_allowed,
+                    appeal_allowed=appeal_allowed,
+                    appeal_deadline=deadline,
+                )
                 return jsonify({
                     "application_reference": submission.application_reference,
                     "status": submission.application_status,
                     "provisioning_status": submission.provisioning_status,
-                }), 200
+                }), (202 if decision == "approve" and submission.provisioning_status == "PROVISIONING" else 200)
     except SQLAlchemyError:
         logger.exception("Onboarding application review failed (application_reference=%s).", application_reference)
         return jsonify({"error": "application_review_unavailable"}), 503
@@ -3092,6 +3945,11 @@ def cancel_assisted_onboarding_case(case_id: str):
             if invitation is not None and invitation.status == "pending":
                 invitation.status = "revoked"
                 invitation.revoked_at = _now()
+                from pesaguard.workers.notifications.secure_reminders import (
+                    cancel_secure_reminders_for_invitation,
+                )
+
+                cancel_secure_reminders_for_invitation(session, invitation.id)
         session.commit()
         return jsonify({"id": case.id, "status": case.status}), 200
 
@@ -3202,15 +4060,23 @@ def onboarding_provisioning_status(organization_id: str):
             tenant_id=submission.tenant_id,
             organization_id=organization_id,
         ).first()
-        return jsonify({
+        organization = session.query(Organization).filter_by(
+            id=organization_id,
+            tenant_id=submission.tenant_id,
+        ).one_or_none()
+        if organization is None:
+            return jsonify({"error": "provisioning_not_found"}), 404
+        response = jsonify({
             "application_status": submission.application_status,
             "provisioning_status": submission.provisioning_status,
+            "activation_email": _activation_email_projection(session, submission, organization),
             "job": None if job is None else {
                 "id": job.id,
                 "status": job.status,
                 "attempt_count": job.attempt_count,
+                "cycle_number": job.cycle_number,
                 "last_error_code": job.last_error_code,
-                "started_at": job.created_at.isoformat(),
+                "started_at": job.started_at.isoformat() if job.started_at else None,
                 "completed_at": job.completed_at.isoformat() if job.completed_at else None,
             },
             "steps": [
@@ -3236,75 +4102,185 @@ def onboarding_provisioning_status(organization_id: str):
                     .all()
                 )
             ],
-        }), 200
+        })
+        response.headers["Cache-Control"] = "private, no-store"
+        return response, 200
 
 
-@bp.post("/admin/organizations/<organization_id>/provisioning/retry")
+@bp.post("/admin/organizations/<organization_id>/activation-email/retry")
 @require_auth("manage:all_tenants")
-def retry_onboarding_provisioning(organization_id: str):
-    actor = _principal()
-    actor_id = _user_id(actor)
-    now = _now()
+def retry_workspace_activation_email(organization_id: str):
+    from communications.outbox import replay_dead_letter
+    from communications.models import CommunicationOutboxEntry
+    from pesaguard.modules.audit.action_audit import ActionAuditRecord, persist_audit_event
+
+    actor_id = _user_id(_principal())
+
     with _session_factory()() as session:
         submission = session.query(OnboardingSubmission).filter_by(
             organization_id=organization_id,
         ).with_for_update().first()
         if submission is None:
             return jsonify({"error": "provisioning_not_found"}), 404
-        if submission.application_status not in {"APPROVED", "PROVISIONING_FAILED"}:
-            return jsonify({"error": "application_not_approved"}), 409
-        job = session.query(OnboardingProvisioningJob).filter_by(
+        organization = session.query(Organization).filter_by(
+            id=organization_id,
             tenant_id=submission.tenant_id,
-            organization_id=organization_id,
-        ).with_for_update().first()
-        if job is None:
-            job = OnboardingProvisioningJob(
-                id=f"provision_{uuid.uuid4().hex[:20]}",
+        ).with_for_update().one_or_none()
+        if organization is None:
+            return jsonify({"error": "provisioning_not_found"}), 404
+        if submission.application_status != "ACTIVE" or organization.status != "active":
+            return jsonify({"error": "workspace_not_active"}), 409
+        owner = session.query(UserAccount).filter_by(
+            id=organization.owner_user_id,
+            tenant_id=submission.tenant_id,
+        ).one_or_none() if organization.owner_user_id else None
+        skip_reason = _activation_email_skip_reason(owner)
+        if skip_reason:
+            return jsonify({"error": skip_reason}), 409
+
+        notification = _activation_email_notification(
+            session,
+            tenant_id=submission.tenant_id,
+            organization=organization,
+            owner=owner,
+        )
+        if notification is None:
+            if not _enqueue_workspace_activation_email(
+                session,
+                organization=organization,
+                owner=owner,
+                event_timestamp=_activation_event_timestamp(organization),
+            ):
+                return jsonify({"error": "activation_email_not_eligible"}), 409
+            notification = _activation_email_notification(
+                session,
+                tenant_id=submission.tenant_id,
+                organization=organization,
+                owner=owner,
+            )
+            if notification is None:
+                return jsonify({"error": "activation_email_not_queued"}), 409
+            outbox_entry = session.query(CommunicationOutboxEntry).filter_by(
+                tenant_id=submission.tenant_id,
+                notification_id=notification.id,
+            ).one()
+            persist_audit_event(session, ActionAuditRecord(
+                tenant_id=submission.tenant_id,
+                actor=actor_id,
+                actor_id=actor_id,
+                actor_type="user",
+                action="onboarding.activation_email_retry_queued",
+                category="operations",
+                outcome="success",
+                severity="notice",
+                resource_type="organization",
+                resource_id=organization.id,
+                correlation_id=submission.id,
+                idempotency_key=f"activation-email-retry:{outbox_entry.id}:{uuid.uuid4().hex}",
+                details={"notification_id": notification.id, "outbox_id": outbox_entry.id},
+            ))
+            session.commit()
+            return jsonify({"status": "queued"}), 202
+
+        outbox_entry = session.query(CommunicationOutboxEntry).filter_by(
+            tenant_id=submission.tenant_id,
+            notification_id=notification.id,
+        ).with_for_update().one_or_none()
+        if outbox_entry is None:
+            return jsonify({"error": "activation_email_outbox_missing"}), 409
+        if outbox_entry.status == "dead_letter":
+            replay_dead_letter(session, outbox_entry.id)
+            persist_audit_event(session, ActionAuditRecord(
+                tenant_id=submission.tenant_id,
+                actor=actor_id,
+                actor_id=actor_id,
+                actor_type="user",
+                action="onboarding.activation_email_retry_queued",
+                category="operations",
+                outcome="success",
+                severity="notice",
+                resource_type="organization",
+                resource_id=organization.id,
+                correlation_id=submission.id,
+                idempotency_key=f"activation-email-retry:{outbox_entry.id}:{uuid.uuid4().hex}",
+                details={"notification_id": notification.id, "outbox_id": outbox_entry.id},
+            ))
+            session.commit()
+            return jsonify({"status": "queued"}), 202
+        if outbox_entry.status in {"pending", "retrying", "leased"}:
+            return jsonify({"status": notification.status}), 200
+        return jsonify({"error": "activation_email_not_retryable"}), 409
+
+
+@bp.post("/admin/organizations/<organization_id>/provisioning/retry")
+@require_auth("manage:all_tenants")
+def retry_onboarding_provisioning(organization_id: str):
+    actor_id = _user_id(_principal())
+    now = _now()
+    with _session_factory()() as session:
+        with session.begin():
+            submission = session.query(OnboardingSubmission).filter_by(
+                organization_id=organization_id,
+            ).with_for_update().first()
+            if submission is None:
+                return jsonify({"error": "provisioning_not_found"}), 404
+            if submission.application_status != "APPROVED":
+                return jsonify({"error": "application_not_approved"}), 409
+            job = session.query(OnboardingProvisioningJob).filter_by(
                 tenant_id=submission.tenant_id,
                 organization_id=organization_id,
-                submission_id=submission.id,
-                status="queued",
-                attempt_count=0,
-                idempotency_key=f"onboarding-provision:{submission.id}",
-                created_at=now,
-                updated_at=now,
-            )
-            session.add(job)
-            session.flush()
-        job.status = "processing"
-        job.attempt_count += 1
-        job.last_error_code = None
-        job.updated_at = now
-        submission.application_status = "APPROVED"
-        submission.provisioning_status = "PROVISIONING"
-        activated = _activate_workspace(session, submission, actor_id)
-        if activated:
-            session.commit()
-            return jsonify({
-                "application_status": submission.application_status,
-                "provisioning_status": submission.provisioning_status,
-                "attempt_count": job.attempt_count,
-            }), 200
-        submission.application_status = "PROVISIONING_FAILED"
-        submission.provisioning_status = "PROVISIONING_FAILED"
-        job.status = "failed"
-        job.last_error_code = "activation_requirements_pending"
-        job.updated_at = now
-        _record_provisioning_step(
-            session,
-            job,
-            "organization_validation",
-            "failed",
-            now=now,
-            step_order=1,
-            error_code="activation_requirements_pending",
-        )
-        session.commit()
-        return jsonify({
-            "application_status": submission.application_status,
-            "provisioning_status": submission.provisioning_status,
-            "error": "activation_requirements_pending",
-        }), 409
+            ).with_for_update().first()
+            if job is None:
+                job = OnboardingProvisioningJob(
+                    id=f"provision_{uuid.uuid4().hex[:20]}", tenant_id=submission.tenant_id,
+                    organization_id=organization_id, submission_id=submission.id,
+                    status="queued", attempt_count=0, cycle_number=1,
+                    idempotency_key=f"onboarding-provision:{submission.id}",
+                    created_at=now, updated_at=now,
+                )
+                session.add(job)
+            elif job.status in {"queued", "processing"}:
+                return jsonify({"application_status": submission.application_status,
+                                "provisioning_status": submission.provisioning_status,
+                                "provisioning_job_id": job.id, "status": job.status,
+                                "attempt_count": job.attempt_count,
+                                "cycle_number": job.cycle_number}), 202
+            elif job.status == "completed":
+                return jsonify({"application_status": submission.application_status,
+                                "provisioning_status": submission.provisioning_status,
+                                "provisioning_job_id": job.id, "status": job.status,
+                                "attempt_count": job.attempt_count,
+                                "cycle_number": job.cycle_number}), 200
+            else:
+                job.cycle_number += 1
+                job.status = "queued"
+                job.last_error_code = None
+                job.completed_at = None
+                job.started_at = None
+                job.updated_at = now
+            submission.application_status = "APPROVED"
+            submission.provisioning_status = "PROVISIONING"
+            from pesaguard.modules.audit.action_audit import ActionAuditRecord, persist_audit_event
+            persist_audit_event(session, ActionAuditRecord(
+                tenant_id=submission.tenant_id,
+                actor=actor_id,
+                actor_id=actor_id,
+                actor_type="user",
+                action="onboarding.provisioning_retry_queued",
+                category="operations",
+                outcome="success",
+                severity="notice",
+                resource_type="organization",
+                resource_id=organization_id,
+                correlation_id=submission.id,
+                idempotency_key=f"onboarding-provisioning-retry:{job.id}:cycle:{job.cycle_number}",
+                details={"provisioning_job_id": job.id, "cycle_number": job.cycle_number},
+            ))
+        return jsonify({"application_status": submission.application_status,
+                        "provisioning_status": submission.provisioning_status,
+                        "provisioning_job_id": job.id, "status": "queued",
+                        "attempt_count": job.attempt_count,
+                        "cycle_number": job.cycle_number}), 202
 
 
 @bp.post("/admin/organizations/<organization_id>/lifecycle")
@@ -3409,7 +4385,7 @@ def change_tenant_lifecycle(organization_id: str):
         elif action == "terminate":
             for membership in memberships:
                 membership.active = False
-        session.add(TenantLifecycleEvent(
+        lifecycle_event = TenantLifecycleEvent(
             id=f"tenant_lifecycle_{uuid.uuid4().hex[:20]}",
             tenant_id=organization.tenant_id,
             organization_id=organization.id,
@@ -3418,22 +4394,92 @@ def change_tenant_lifecycle(organization_id: str):
             reason=reason,
             actor_user_id=actor_id,
             created_at=_now(),
-        ))
+        )
+        session.add(lifecycle_event)
+        email_queued = False
+        owner = session.query(UserAccount).filter_by(
+            id=organization.owner_user_id,
+            tenant_id=organization.tenant_id,
+            status="active",
+        ).one_or_none() if organization.owner_user_id else None
+        owner_attributes = owner.attributes if owner and isinstance(owner.attributes, dict) else {}
+        if owner is not None and owner_attributes.get("email_verified") is True and str(owner.email or "").strip():
+            from communications.email_catalog import queue_catalog_email_for_account
+
+            changed_at = lifecycle_event.created_at
+            notification = queue_catalog_email_for_account(
+                session,
+                key="organization_status_changed",
+                tenant_id=organization.tenant_id,
+                account=owner,
+                event_id=lifecycle_event.id,
+                event_timestamp=changed_at,
+                template_variables={"organization_name": organization.name},
+                details={
+                    "organization_name": organization.name,
+                    "organization_id": organization.id,
+                    "previous_status": current_status,
+                    "new_status": organization.status,
+                    "change_timestamp": changed_at,
+                    "permitted_reason": reason,
+                    "impact_on_workspace_access_or_operations": (
+                        "Workspace access has been restored."
+                        if action == "reactivate"
+                        else "Workspace access is restricted while this status is active."
+                    ),
+                    "support_link": "https://www.pesaguard.co.ke/support",
+                    "required_action_if_any": (
+                        "Contact PesaGuard support if access is not restored."
+                        if action == "reactivate"
+                        else "Contact PesaGuard support if you believe this change is incorrect."
+                    ),
+                },
+            )
+            if notification is None:
+                logger.warning(
+                    "Organization status email suppressed by communication policy (organization_id=%s).",
+                    organization.id,
+                )
+            else:
+                email_queued = True
+        else:
+            logger.warning(
+                "Organization status email not queued (organization_id=%s reason=verified_owner_unavailable).",
+                organization.id,
+            )
         session.commit()
         return jsonify({
             "organization_id": organization.id,
             "status": organization.status,
+            "email_notification_status": "queued" if email_queued else "not_queued",
         }), 200
 
 
 @bp.get("/admin/verification-requests")
 @require_auth("manage:all_tenants")
 def list_verification_requests():
-    limit = min(100, max(1, int(request.args.get("limit", "50"))))
-    offset = max(0, int(request.args.get("offset", "0")))
+    try:
+        limit = min(100, max(1, int(request.args.get("limit", "50"))))
+        offset = max(0, int(request.args.get("offset", "0")))
+    except ValueError:
+        return jsonify({"error": "invalid_pagination"}), 400
+    if offset > 100_000:
+        return jsonify({"error": "invalid_pagination"}), 400
     status = str(request.args.get("status") or "").strip().upper()
     with _session_factory()() as session:
-        query = session.query(OnboardingVerificationRequest)
+        query = session.query(
+            OnboardingVerificationRequest,
+            OnboardingSubmission,
+            Organization,
+        ).join(
+            OnboardingSubmission,
+            (OnboardingSubmission.id == OnboardingVerificationRequest.submission_id)
+            & (OnboardingSubmission.tenant_id == OnboardingVerificationRequest.tenant_id),
+        ).join(
+            Organization,
+            (Organization.id == OnboardingVerificationRequest.organization_id)
+            & (Organization.tenant_id == OnboardingVerificationRequest.tenant_id),
+        )
         if status:
             query = query.filter(OnboardingVerificationRequest.status == status)
         total = query.count()
@@ -3443,6 +4489,32 @@ def list_verification_requests():
             .limit(limit)
             .all()
         )
+        evidence_by_scope: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        scope_filters = [
+            and_(
+                OnboardingEvidenceDocument.tenant_id == item.tenant_id,
+                OnboardingEvidenceDocument.organization_id == item.organization_id,
+            )
+            for item, _submission, _organization in rows
+        ]
+        if scope_filters:
+            evidence_rows = session.query(OnboardingEvidenceDocument).filter(
+                or_(*scope_filters),
+                OnboardingEvidenceDocument.is_current.is_(True),
+                OnboardingEvidenceDocument.storage_status == "stored",
+            ).order_by(
+                OnboardingEvidenceDocument.uploaded_at.asc(),
+            ).all()
+            for document in evidence_rows:
+                scope = (document.tenant_id, document.organization_id)
+                evidence_by_scope.setdefault(scope, []).append({
+                    "id": document.id,
+                    "document_type": document.document_type,
+                    "file_name": document.file_name,
+                    "version": document.version,
+                    "verification_status": document.verification_status,
+                    "uploaded_at": document.uploaded_at.isoformat(),
+                })
         return jsonify({
             "items": [{
                 "id": item.id,
@@ -3456,7 +4528,15 @@ def list_verification_requests():
                 "submitted_at": item.submitted_at.isoformat() if item.submitted_at else None,
                 "reviewed_at": item.reviewed_at.isoformat() if item.reviewed_at else None,
                 "reviewer_user_id": item.reviewer_user_id,
-            } for item in rows],
+                "application_reference": submission.application_reference,
+                "application_status": submission.application_status,
+                "organization_name": organization.name,
+                "onboarding_method": submission.onboarding_method,
+                "documents": evidence_by_scope.get(
+                    (item.tenant_id, item.organization_id),
+                    [],
+                ),
+            } for item, submission, organization in rows],
             "total": total,
             "limit": limit,
             "offset": offset,
@@ -3483,6 +4563,41 @@ def review_verification_request(request_id: str):
             return jsonify({"error": "verification_request_not_found"}), 404
         if verification_request.status not in {"REQUESTED", "SUBMITTED", "UNDER_REVIEW"}:
             return jsonify({"error": "verification_request_not_reviewable"}), 409
+        documents = []
+        verified_types = set()
+        if decision == "satisfied":
+            requirements = verification_request.requirements
+            if not isinstance(requirements, list) or any(
+                not isinstance(item, str)
+                or not item.strip()
+                or item.strip() not in ONBOARDING_EVIDENCE_TYPES
+                for item in requirements
+            ):
+                return jsonify({"error": "verification_requirements_invalid"}), 409
+            required_types = {
+                item.strip()
+                for item in requirements
+                if isinstance(item, str) and item.strip()
+            }
+            if required_types:
+                documents = session.query(OnboardingEvidenceDocument).filter(
+                    OnboardingEvidenceDocument.tenant_id == verification_request.tenant_id,
+                    OnboardingEvidenceDocument.organization_id == verification_request.organization_id,
+                    OnboardingEvidenceDocument.document_type.in_(required_types),
+                    OnboardingEvidenceDocument.is_current.is_(True),
+                    OnboardingEvidenceDocument.storage_status == "stored",
+                ).with_for_update().all()
+                verified_types = {
+                    document.document_type
+                    for document in documents
+                    if document.verification_status == "VERIFIED"
+                }
+                missing_types = sorted(required_types - verified_types)
+                if missing_types:
+                    return jsonify({
+                        "error": "verification_evidence_not_verified",
+                        "missing_document_types": missing_types,
+                    }), 409
         verification_request.reviewer_user_id = actor_id
         verification_request.reviewed_at = _now()
         verification_request.status = {
@@ -3535,6 +4650,79 @@ def review_verification_request(request_id: str):
                 href="/onboarding/status",
                 idempotency_key=f"verification-notify:{verification_request.id}:{decision}",
             )
+            if decision == "satisfied":
+                organization = session.query(Organization).filter_by(
+                    id=submission.organization_id,
+                    tenant_id=submission.tenant_id,
+                ).one_or_none()
+                owner_user_id = (
+                    organization.owner_user_id
+                    if organization is not None and organization.owner_user_id
+                    else submission.requested_by_user_id
+                )
+                owner = session.query(UserAccount).filter_by(
+                    id=owner_user_id,
+                    tenant_id=submission.tenant_id,
+                ).one_or_none()
+                if organization is not None and owner is not None:
+                    from communications.email_catalog import (
+                        catalog_admin_action_url,
+                        queue_catalog_email_for_platform_admins,
+                    )
+
+                    admin_review_link = catalog_admin_action_url(
+                        "organization_awaiting_approval",
+                        reference=submission.application_reference,
+                    )
+                    required_types = {
+                        item.strip()
+                        for item in verification_request.requirements
+                        if isinstance(item, str) and item.strip()
+                    }
+                    verification_summary = (
+                        f"{len(verified_types & required_types)}/{len(required_types)} "
+                        "required document categories verified."
+                        if required_types
+                        else "No additional verification documents were required."
+                    )
+                    queued = queue_catalog_email_for_platform_admins(
+                        session,
+                        key="organization_awaiting_approval",
+                        event_id=verification_request.id,
+                        action_url=admin_review_link,
+                        event_timestamp=_utc_isoformat(verification_request.reviewed_at),
+                        idempotency_key_prefix=(
+                            "email-catalog:organization-awaiting-approval:"
+                            f"{verification_request.id}"
+                        ),
+                        template_variables={"organization_name": organization.name},
+                        details={
+                            "organization_name": organization.name,
+                            "application_id": submission.application_reference,
+                            "owner_information": (
+                                f"{owner.username}"
+                                + (f" ({owner.email.strip().lower()})" if owner.email else "")
+                            ),
+                            "verification_completion_status": "All required verification checks are satisfied.",
+                            "document_review_summary": verification_summary,
+                            "outstanding_requirements": (
+                                "None; final organization approval is pending."
+                            ),
+                            "current_application_status": submission.application_status,
+                            "submission_timestamp": _utc_isoformat(
+                                verification_request.submitted_at
+                                or submission.submitted_at
+                                or submission.created_at
+                            ),
+                            "approval_action_link": admin_review_link,
+                        },
+                    )
+                    if queued == 0:
+                        logger.warning(
+                            "No verified platform administrator received approval review catalog email "
+                            "(verification_request_id=%s).",
+                            verification_request.id,
+                        )
         session.commit()
         return jsonify({
             "verification_request_id": verification_request.id,
@@ -3616,9 +4804,7 @@ def submit_application_verification(application_reference: str):
             for item in verification_request.requirements
             if isinstance(item, str) and str(item).strip()
         }
-        available_types = {
-            row.document_type
-            for row in session.query(OnboardingEvidenceDocument).filter(
+        evidence_documents = session.query(OnboardingEvidenceDocument).filter(
                 OnboardingEvidenceDocument.tenant_id == tenant_id,
                 (
                     (OnboardingEvidenceDocument.organization_id == submission.organization_id)
@@ -3626,8 +4812,13 @@ def submit_application_verification(application_reference: str):
                 ),
                 OnboardingEvidenceDocument.is_current.is_(True),
                 OnboardingEvidenceDocument.storage_status == "stored",
+                OnboardingEvidenceDocument.verification_status.in_({
+                    "UPLOADED",
+                    "UNDER_REVIEW",
+                    "VERIFIED",
+                }),
             ).all()
-        }
+        available_types = {row.document_type for row in evidence_documents}
         missing = sorted(required_types - available_types)
         if missing:
             return jsonify({
@@ -3665,6 +4856,62 @@ def submit_application_verification(application_reference: str):
             href="/onboarding/status",
             idempotency_key=f"verification-evidence-notify:{verification_request.id}",
         )
+        pending_documents = [
+            document
+            for document in evidence_documents
+            if document.document_type in required_types
+            and document.verification_status != "VERIFIED"
+        ]
+        organization = session.query(Organization).filter_by(
+            id=submission.organization_id,
+            tenant_id=submission.tenant_id,
+        ).one_or_none()
+        if pending_documents and organization is not None:
+            from communications.email_catalog import (
+                catalog_admin_action_url,
+                queue_catalog_email_for_platform_admins,
+            )
+
+            admin_review_link = catalog_admin_action_url("documents_awaiting_review")
+            submission_event_id = (
+                f"{verification_request.id}:"
+                f"{verification_request.submitted_at.astimezone(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')}"
+            )
+            queued = queue_catalog_email_for_platform_admins(
+                session,
+                key="documents_awaiting_review",
+                event_id=submission_event_id,
+                action_url=admin_review_link,
+                event_timestamp=_utc_isoformat(verification_request.submitted_at),
+                idempotency_key_prefix=(
+                    f"email-catalog:documents-awaiting-review:{submission_event_id}"
+                ),
+                template_variables={"organization_name": organization.name},
+                details={
+                    "organization_name": organization.name,
+                    "application_id": submission.application_reference,
+                    "document_count": len(pending_documents),
+                    "document_categories": sorted({
+                        document.document_type for document in pending_documents
+                    }),
+                    "upload_timestamps": [
+                        f"{document.document_type}: {document.uploaded_at.isoformat()}"
+                        for document in pending_documents
+                    ],
+                    "verification_status": "Submitted; admin verification is pending.",
+                    "pending_review_items": sorted({
+                        document.document_type for document in pending_documents
+                    }),
+                    "assigned_reviewer": "Unassigned; queued for authorized review.",
+                    "admin_review_link": admin_review_link,
+                },
+            )
+            if queued == 0:
+                logger.warning(
+                    "No verified platform administrator received document review catalog email "
+                    "(verification_request_id=%s).",
+                    verification_request.id,
+                )
         session.commit()
         return jsonify({
             "application_reference": application_reference,
@@ -3963,13 +5210,101 @@ def resolve_onboarding_access():
             if status in {"APPROVED", "PROVISIONING_FAILED"}:
                 return jsonify({"destination": "activation_status", "code": status}), 200
             if status == "ACTIVE":
-                if organization is not None and organization.status == "active":
+                if membership is None or not membership.active:
+                    return jsonify({"destination": "membership_revoked", "code": "MEMBERSHIP_REQUIRED"}), 200
+                if (
+                    submission.provisioning_status == "ACTIVE"
+                    and organization is not None
+                    and organization.status == "active"
+                ):
                     return jsonify({"destination": "dashboard", "code": "ACTIVE"}), 200
+                if submission.provisioning_status != "ACTIVE":
+                    return jsonify({
+                        "destination": "activation_status",
+                        "code": "WORKSPACE_NOT_PROVISIONED",
+                    }), 200
+                return jsonify({"destination": "activation_status", "code": "WORKSPACE_NOT_ACTIVE"}), 200
         if not attributes.get("onboarding_completed", False):
             return jsonify({"destination": "onboarding", "code": "ONBOARDING_INCOMPLETE"}), 200
         if organization is None:
             return jsonify({"destination": "account_setup", "code": "NO_MEMBERSHIP"}), 200
+        if membership is None or not membership.active:
+            return jsonify({"destination": "membership_revoked", "code": "MEMBERSHIP_REQUIRED"}), 200
+        if organization.status != "active":
+            return jsonify({"destination": "activation_status", "code": "WORKSPACE_NOT_ACTIVE"}), 200
         return jsonify({"destination": "dashboard", "code": "ACTIVE"}), 200
+
+
+@bp.get("/mpesa-status")
+@require_auth()
+def onboarding_mpesa_status():
+    from pesaguard_backend_pipeline.models import PaymentProvider
+
+    principal = _principal()
+    tenant_id = _tenant_id(principal)
+    user_id = _user_id(principal)
+    with _session_factory()() as session:
+        account = session.query(UserAccount).filter_by(
+            id=user_id,
+            tenant_id=tenant_id,
+        ).one_or_none()
+        if account is None:
+            return jsonify({"error": "account_not_found"}), 404
+        attributes = account.attributes if isinstance(account.attributes, dict) else {}
+        organization_id = attributes.get("organization_id")
+        if not isinstance(organization_id, str) or not organization_id.strip():
+            return jsonify({
+                "status": "NOT_CONFIGURED",
+                "optional": True,
+                "updated_at": None,
+            }), 200
+        organization = session.query(Organization).filter_by(
+            id=organization_id,
+            tenant_id=tenant_id,
+        ).one_or_none()
+        if organization is None:
+            return jsonify({"error": "organization_not_found"}), 404
+        if organization.owner_user_id != user_id:
+            membership = session.query(OrganizationMembership.id).filter_by(
+                tenant_id=tenant_id,
+                organization_id=organization_id,
+                user_id=user_id,
+                active=True,
+            ).first()
+            if membership is None:
+                return jsonify({"error": "organization_access_denied"}), 403
+        providers = session.query(PaymentProvider).filter_by(
+            tenant_id=tenant_id,
+            organization_id=organization_id,
+            provider_type="mpesa",
+        ).order_by(PaymentProvider.updated_at.desc()).all()
+        updated_at = providers[0].updated_at if providers else None
+        if not providers:
+            status = "NOT_CONFIGURED"
+        elif any(provider.health_status == "degraded" for provider in providers):
+            status = "DEGRADED"
+        elif any(provider.connection_status == "failed" for provider in providers):
+            status = "VALIDATION_FAILED"
+        elif any(
+            provider.connection_status == "validating"
+            or provider.status == "validating"
+            for provider in providers
+        ):
+            status = "VALIDATING"
+        elif any(
+            provider.status == "active" and provider.connection_status == "connected"
+            for provider in providers
+        ):
+            status = "CONNECTED"
+        else:
+            status = "CONFIGURATION_SUBMITTED"
+        response = jsonify({
+            "status": status,
+            "optional": True,
+            "updated_at": updated_at.isoformat() if updated_at else None,
+        })
+        response.headers["Cache-Control"] = "private, no-store"
+        return response, 200
 
 
 @bp.post("/applications/<application_reference>/reapply")

@@ -9,6 +9,7 @@ import pytest
 from action_audit import ActionAuditEntry
 from app_4_advanced_features import SessionLocal, app
 from communications import mailer
+from communications.models import CommunicationNotification, CommunicationOutboxEntry
 from models import EmailNotification, PasswordCredential, PasswordResetState, UserAccount, UserSession
 
 
@@ -35,6 +36,7 @@ def _register_verified_user(client, monkeypatch):
             "email": email,
             "password": "Cedar-River-135!Orchid",
             "tenant_id": tenant_id,
+            "terms_accepted": True,
         },
     )
     assert response.status_code == 201, response.get_data(as_text=True)
@@ -263,7 +265,6 @@ def test_reset_link_is_hashed_short_lived_single_use_and_revokes_sessions(client
         "send_password_reset_email",
         lambda **kwargs: delivered.append(kwargs) or _accepted_email(),
     )
-    monkeypatch.setattr(advanced_features, "send_password_changed_email", _accepted_email)
 
     login = client.post(
         "/auth/login",
@@ -313,6 +314,15 @@ def test_reset_link_is_hashed_short_lived_single_use_and_revokes_sessions(client
 
     with SessionLocal() as session:
         account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
+        notification = session.query(CommunicationNotification).filter_by(
+            tenant_id=tenant_id,
+            recipient=email,
+            template_id="email.catalog.password_changed",
+        ).one()
+        outbox = session.query(CommunicationOutboxEntry).filter_by(
+            notification_id=notification.id,
+            tenant_id=tenant_id,
+        ).one()
         credential = session.query(PasswordCredential).filter_by(
             user_id=account.id,
             tenant_id=tenant_id,
@@ -341,6 +351,16 @@ def test_reset_link_is_hashed_short_lived_single_use_and_revokes_sessions(client
         assert user_session.active is False
         assert user_session.revoked_at is not None
         assert audit.details == {"method": "email_reset_link"}
+        assert notification.status == "queued"
+        assert notification.metadata_json["catalog_key"] == "password_changed"
+        assert outbox.status == "pending"
+        session.query(CommunicationOutboxEntry).filter_by(tenant_id=tenant_id).delete(
+            synchronize_session=False,
+        )
+        session.query(CommunicationNotification).filter_by(tenant_id=tenant_id).delete(
+            synchronize_session=False,
+        )
+        session.commit()
 
 
 def test_expired_reset_link_is_rejected(client, monkeypatch):

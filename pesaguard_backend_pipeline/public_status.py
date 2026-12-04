@@ -379,7 +379,12 @@ def _status_events(previous: dict[str, Any] | None, current: dict[str, Any], pay
     new_maintenance_updates = current.get("maintenance_updates") if isinstance(current.get("maintenance_updates"), dict) else {}
     for maintenance_id, status in new_maintenance.items():
         if maintenance_id not in old_maintenance:
-            event_type = "maintenance_started" if status == "in-progress" else "maintenance_scheduled"
+            if status == "in-progress":
+                event_type = "maintenance_started"
+            elif status == "scheduled":
+                event_type = "maintenance_scheduled"
+            else:
+                continue
             events.append((event_type, "maintenance", maintenance_by_id.get(maintenance_id)))
         elif old_maintenance.get(maintenance_id) != status:
             event_type = {
@@ -394,6 +399,15 @@ def _status_events(previous: dict[str, Any] | None, current: dict[str, Any], pay
     if previous.get("overall") != current.get("overall") or previous.get("services") != current.get("services"):
         events.append(("service_status_change", "service_status", None))
     return events
+
+
+def _status_email_summary(record: dict[str, Any], fallback: str) -> str:
+    parts = [
+        value.strip()
+        for value in (record.get("title"), record.get("description"))
+        if isinstance(value, str) and value.strip()
+    ]
+    return ": ".join(parts)[:2000] or fallback
 
 
 def _fingerprint(payload: dict[str, Any]) -> str:
@@ -1051,6 +1065,7 @@ def create_public_status_blueprint(
             payload["fingerprint"] = fingerprint
             session = session_factory()
             sent_count = 0
+            queued_count = 0
             failed_count = 0
             try:
                 checked_at = datetime.fromisoformat(payload["generatedAt"].replace("Z", "+00:00"))
@@ -1122,6 +1137,147 @@ def create_public_status_blueprint(
                                 if item.get("status") in {"degraded", "outage"}
                             ) or "No affected services reported"
 
+                        if event_type in {
+                            "incident_opened",
+                            "incident_update",
+                            "incident_resolved",
+                            "maintenance_scheduled",
+                        } and isinstance(record.get("id"), str) and record["id"]:
+                            from pesaguard_backend_pipeline.communications.email_catalog import (
+                                queue_catalog_email_for_public_status_subscription,
+                            )
+
+                            affected_service_names = [
+                                str(service.get("name") or service.get("id"))
+                                for service in payload.get("services", [])
+                                if isinstance(service, dict)
+                                and service.get("id") in affected_services
+                            ]
+                            affected_services_text = ", ".join(affected_service_names) or "See status page"
+                            updated_at = str(record.get("updated") or payload["lastUpdated"])
+                            if event_type.startswith("incident_"):
+                                timeline = record.get("timeline")
+                                latest_update = (
+                                    timeline[-1].get("description")
+                                    if isinstance(timeline, list)
+                                    and timeline
+                                    and isinstance(timeline[-1], dict)
+                                    else None
+                                )
+                                status_page_details = {
+                                    "incident_id": str(record["id"]),
+                                    "affected_service": affected_services_text,
+                                }
+                                impact_summary = _status_email_summary(record, "See incident status")
+                                mitigation_progress = str(
+                                    latest_update or "Investigation is in progress."
+                                )
+                                if event_type == "incident_opened":
+                                    incident_details = {
+                                        **status_page_details,
+                                        "status_page_link": action_url,
+                                        "incident_severity": str(record.get("severity") or "unknown"),
+                                        "incident_declaration_timestamp": str(
+                                            record.get("created") or updated_at
+                                        ),
+                                        "current_status": str(record.get("status") or "under investigation"),
+                                        "customer_impact_summary": impact_summary,
+                                        "affected_functionality": affected_services_text,
+                                        "current_mitigation_status": mitigation_progress,
+                                        "next_update_expectation": "No specific time has been announced for the next update.",
+                                    }
+                                elif event_type == "incident_update":
+                                    incident_details = {
+                                        **status_page_details,
+                                        "status_page_link": action_url,
+                                        "current_severity": str(record.get("severity") or "unknown"),
+                                        "current_incident_status": str(record.get("status") or "under investigation"),
+                                        "update_timestamp": updated_at,
+                                        "known_impact": impact_summary,
+                                        "mitigation_progress": mitigation_progress,
+                                        "next_update_expectation": "No specific time has been announced for the next update.",
+                                    }
+                                else:
+                                    started_at = record.get("created") or updated_at
+                                    resolved_at = record.get("resolvedAt") or updated_at
+                                    try:
+                                        start = datetime.fromisoformat(str(started_at).replace("Z", "+00:00"))
+                                        end = datetime.fromisoformat(str(resolved_at).replace("Z", "+00:00"))
+                                        duration = str(max(end - start, timedelta(0)))
+                                    except ValueError:
+                                        duration = "Not available"
+                                    incident_details = {
+                                        **status_page_details,
+                                        "incident_start_timestamp": str(started_at),
+                                        "resolution_timestamp": str(resolved_at),
+                                        "duration": duration,
+                                        "resolution_summary": impact_summary,
+                                        "confirmed_customer_impact": impact_summary,
+                                        "current_service_status": ", ".join(
+                                            f"{service.get('name', service.get('id'))}: {service.get('status')}"
+                                            for service in payload.get("services", [])
+                                            if isinstance(service, dict)
+                                            and service.get("id") in affected_services
+                                        ) or "Resolved",
+                                    }
+                                event_reference = _digest(
+                                    f"{fingerprint}:{event_type}:{record['id']}"
+                                )
+                                token = _unsubscribe_token(subscriber.id)
+                                queued = queue_catalog_email_for_public_status_subscription(
+                                    session,
+                                    subscription=subscriber,
+                                    event_type=event_type,
+                                    event_id=event_reference,
+                                    action_url=action_url,
+                                    details=incident_details,
+                                    event_timestamp=updated_at,
+                                    manage_url=f"{STATUS_SITE_URL}#manage={token}",
+                                    unsubscribe_url=f"{STATUS_SITE_URL}#unsubscribe={token}",
+                                    one_click_unsubscribe_url=(
+                                        "https://api.pesaguard.co.ke/public/status/subscriptions/unsubscribe?token="
+                                        + quote(token, safe="")
+                                    ),
+                                )
+                                queued_count += int(queued is not None)
+                                continue
+
+                            maintenance_details: dict[str, object] = {
+                                "maintenance_reference": str(record["id"]),
+                                "affected_services": affected_services_text,
+                                "maintenance_date": str(record.get("scheduledStart") or updated_at),
+                                "start_time": str(record.get("scheduledStart") or updated_at),
+                                "expected_end_time": str(record.get("scheduledEnd") or "Not provided"),
+                                "timezone": "UTC",
+                                "expected_downtime": str(record.get("expectedDuration") or "Not provided"),
+                                "expected_customer_impact": str(
+                                    _status_email_summary(record, "See maintenance details")
+                                ),
+                                "required_user_action": "Review the maintenance window and affected services.",
+                                "status_page_link": action_url,
+                            }
+                            event_reference = _digest(
+                                f"{fingerprint}:{event_type}:{record['id']}"
+                            )
+                            token = _unsubscribe_token(subscriber.id)
+                            queued = queue_catalog_email_for_public_status_subscription(
+                                session,
+                                subscription=subscriber,
+                                event_type=event_type,
+                                event_id=event_reference,
+                                action_url=action_url,
+                                details=maintenance_details,
+                                event_timestamp=updated_at,
+                                manage_url=f"{STATUS_SITE_URL}#manage={token}",
+                                unsubscribe_url=f"{STATUS_SITE_URL}#unsubscribe={token}",
+                                one_click_unsubscribe_url=(
+                                    "https://api.pesaguard.co.ke/public/status/subscriptions/unsubscribe?token="
+                                    + quote(token, safe="")
+                                ),
+                            )
+                            queued_count += int(queued is not None)
+                            continue
+
                         subject, text, html = render_status_email(event_type, {
                             "message": message,
                             "action_url": action_url,
@@ -1164,9 +1320,14 @@ def create_public_status_blueprint(
                 return jsonify({
                     "status": "partial_failure",
                     "emails_sent": sent_count,
+                    "emails_queued": queued_count,
                     "emails_failed": failed_count,
                 }), 502
-            return jsonify({"status": "ok", "emails_sent": sent_count}), 200
+            return jsonify({
+                "status": "ok",
+                "emails_sent": sent_count,
+                "emails_queued": queued_count,
+            }), 200
         except Exception:
             current_app.logger.exception("Public status monitoring job failed.")
             return jsonify({"error": "status_monitor_failed"}), 503

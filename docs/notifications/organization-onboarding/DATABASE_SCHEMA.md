@@ -1,0 +1,3 @@
+# Database schema
+
+`OnboardingSubmission` stores application/provisioning state. `OnboardingApplicationDecision`, timeline events, evidence records, and in-app notifications preserve workflow history. `OnboardingProvisioningJob` is unique per tenant and organization and stores status, attempt count, cycle number, safe last error, idempotency key, and queue/start/completion timestamps. `OnboardingProvisioningStep` is append-only per tenant/job/attempt/step. Communication notifications and outbox entries store delivery state and idempotency. Migration `20261249_provisioning_cycles` adds the explicit cycle counter and start timestamp. Run migrations before deploying code that reads these fields.

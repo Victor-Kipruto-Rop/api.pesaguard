@@ -280,6 +280,45 @@ class BaseSchemaMigrationTests(unittest.TestCase):
         finally:
             engine.dispose()
 
+    def test_import_uploader_migration_preserves_stored_identities(self):
+        migration = load_migration("20261246_import_job_uploader_identity.py")
+        self.assertEqual(migration.down_revision, "20261245_add_oidc_login_states")
+
+        engine = sa.create_engine("sqlite://")
+        try:
+            with engine.begin() as connection:
+                connection.execute(sa.text(
+                    "CREATE TABLE import_jobs (id VARCHAR(64) PRIMARY KEY)"
+                ))
+                context = MigrationContext.configure(connection)
+                with Operations.context(context):
+                    migration.upgrade()
+
+                columns = {
+                    column["name"]
+                    for column in sa.inspect(connection).get_columns("import_jobs")
+                }
+                self.assertIn("uploader_user_id", columns)
+                connection.execute(sa.text(
+                    "INSERT INTO import_jobs (id, uploader_user_id) "
+                    "VALUES ('owned-import', 'verified-uploader')"
+                ))
+                with Operations.context(context):
+                    with self.assertRaisesRegex(RuntimeError, "stored import ownership"):
+                        migration.downgrade()
+                connection.execute(sa.text(
+                    "DELETE FROM import_jobs WHERE id = 'owned-import'"
+                ))
+                with Operations.context(context):
+                    migration.downgrade()
+                downgraded = {
+                    column["name"]
+                    for column in sa.inspect(connection).get_columns("import_jobs")
+                }
+                self.assertNotIn("uploader_user_id", downgraded)
+        finally:
+            engine.dispose()
+
     def test_provider_encryption_migration_preserves_mpesa_envelopes(self):
         migration = load_migration("20260908_encrypt_provider_configuration.py")
 
@@ -522,6 +561,63 @@ class BaseSchemaMigrationTests(unittest.TestCase):
         }
         self.assertIn(head_revision, revisions)
 
+    def test_mpesa_ingestion_scope_migration_disables_execution_without_deleting_history(self):
+        migration = load_migration("20261208_mpesa_ingestion_only.py")
+        self.assertEqual(migration.down_revision, "20261207_mpesa_operations")
+
+        engine = sa.create_engine("sqlite://")
+        try:
+            with engine.begin() as connection:
+                connection.execute(sa.text(
+                    "CREATE TABLE mpesa_service_configurations ("
+                    "id VARCHAR PRIMARY KEY, service_code VARCHAR NOT NULL, "
+                    "requirement_status VARCHAR NOT NULL, configuration_status VARCHAR NOT NULL, "
+                    "authorization_status VARCHAR NOT NULL, verification_status VARCHAR NOT NULL, "
+                    "operational_status VARCHAR NOT NULL, enabled BOOLEAN NOT NULL, "
+                    "detection_reason VARCHAR, updated_at DATETIME)"
+                ))
+                connection.execute(sa.text(
+                    "INSERT INTO mpesa_service_configurations "
+                    "(id, service_code, requirement_status, configuration_status, "
+                    "authorization_status, verification_status, operational_status, enabled) "
+                    "VALUES "
+                    "('stk-1', 'STK_PUSH', 'DETECTED', 'CONFIGURED', 'VERIFIED', 'VERIFIED', 'ENABLED', true), "
+                    "('b2c-1', 'B2C', 'DETECTED', 'CONFIGURED', 'VERIFIED', 'VERIFIED', 'ENABLED', true), "
+                    "('b2b-1', 'B2B', 'DETECTED', 'CONFIGURED', 'VERIFIED', 'VERIFIED', 'ENABLED', true), "
+                    "('reversal-1', 'REVERSAL', 'DETECTED', 'CONFIGURED', 'VERIFIED', 'VERIFIED', 'ENABLED', true), "
+                    "('c2b-1', 'C2B', 'DETECTED', 'CONFIGURED', 'VERIFIED', 'VERIFIED', 'ENABLED', true)"
+                ))
+                context = MigrationContext.configure(connection)
+                with Operations.context(context):
+                    migration.upgrade()
+
+                rows = {
+                    row.id: row
+                    for row in connection.execute(sa.text(
+                        "SELECT id, service_code, requirement_status, configuration_status, "
+                        "authorization_status, verification_status, operational_status, enabled, "
+                        "detection_reason FROM mpesa_service_configurations"
+                    ))
+                }
+                self.assertEqual(
+                    set(rows), {"stk-1", "b2c-1", "b2b-1", "reversal-1", "c2b-1"}
+                )
+                for row_id in ("stk-1", "b2c-1", "b2b-1", "reversal-1"):
+                    row = rows[row_id]
+                    self.assertEqual(row.requirement_status, "NOT_DETECTED")
+                    self.assertEqual(row.configuration_status, "NOT_DETECTED")
+                    self.assertEqual(row.authorization_status, "NOT_DETECTED")
+                    self.assertEqual(row.verification_status, "NOT_DETECTED")
+                    self.assertEqual(row.operational_status, "DISABLED")
+                    self.assertFalse(row.enabled)
+                    self.assertIn("outside PesaGuard product scope", row.detection_reason)
+                self.assertEqual(rows["c2b-1"].operational_status, "ENABLED")
+                with Operations.context(context):
+                    with self.assertRaisesRegex(RuntimeError, "intentionally irreversible"):
+                        migration.downgrade()
+        finally:
+            engine.dispose()
+
     def test_discrepancy_event_immutability_migration_is_safe_without_postgres(self):
         migration = load_migration("20261226_discrepancy_event_immutability.py")
         self.assertEqual(migration.down_revision, "20261225_expected_ledger_imports")
@@ -733,6 +829,52 @@ class BaseSchemaMigrationTests(unittest.TestCase):
                     {"id", "tenant_id", "transaction_id", "dq_completeness"} <= columns
                 )
                 self.assertNotIn("dq_dimension_status", columns)
+        finally:
+            engine.dispose()
+
+    def test_mpesa_callback_inbox_migration_preserves_callback_evidence(self):
+        migration = load_migration("20261250_mpesa_callback_inbox.py")
+        self.assertEqual(migration.down_revision, "20261249_provisioning_cycles")
+
+        engine = sa.create_engine("sqlite://")
+        try:
+            with engine.begin() as connection:
+                context = MigrationContext.configure(connection)
+                with Operations.context(context):
+                    migration.upgrade()
+
+                columns = {
+                    column["name"]
+                    for column in sa.inspect(connection).get_columns(
+                        "mpesa_callback_inbox_events"
+                    )
+                }
+                self.assertTrue({
+                    "tenant_id",
+                    "organization_id",
+                    "integration_id",
+                    "payload_hash",
+                    "payload_ciphertext",
+                    "status",
+                    "attempt_count",
+                    "lease_expires_at",
+                } <= columns)
+                connection.execute(sa.text(
+                    "INSERT INTO mpesa_callback_inbox_events "
+                    "(id, tenant_id, environment, provider_account_scope, "
+                    "provider_transaction_id, payload_hash, payload_ciphertext) "
+                    "VALUES ('event-1', 'tenant-a', 'sandbox', 'sandbox:integration-a', "
+                    "'TX-1', :payload_hash, 'encrypted-payload')"
+                ), {"payload_hash": "a" * 64})
+                with Operations.context(context):
+                    with self.assertRaisesRegex(RuntimeError, "would delete it"):
+                        migration.downgrade()
+                self.assertEqual(
+                    connection.execute(sa.text(
+                        "SELECT count(*) FROM mpesa_callback_inbox_events"
+                    )).scalar_one(),
+                    1,
+                )
         finally:
             engine.dispose()
 

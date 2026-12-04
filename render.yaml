@@ -37,6 +37,14 @@ projects:
                 generateValue: true
               - key: PESAGUARD_PAYLOAD_ENCRYPTION_KEY
                 sync: false
+              - key: PESAGUARD_EMAIL_DELIVERY_ENCRYPTION_KEY
+                sync: false
+              - key: PESAGUARD_EMAIL_DELIVERY_KEY_VERSION
+                value: "1"
+              - key: PESAGUARD_EMAIL_DELIVERY_ENCRYPTION_KEY_PREVIOUS
+                sync: false
+              - key: PESAGUARD_EMAIL_DELIVERY_KEY_PREVIOUS_VERSION
+                value: ""
               - key: PROVIDER_ENCRYPTION_KEY
                 sync: false
               - key: PROVIDER_ENCRYPTION_KEY_VERSION
@@ -49,6 +57,8 @@ projects:
                 value: resend
               - key: OTP_HMAC_SECRET
                 sync: false
+              - key: PESAGUARD_RESEND_IDEMPOTENCY_REPLAY_MAX_AGE_SECONDS
+                value: "82800"
               - key: RESEND_API_KEY
                 sync: false
               - key: RESEND_FROM_EMAIL
@@ -242,6 +252,9 @@ projects:
                   name: pesaguard-staging-api
                   envVarKey: RENDER_EXTERNAL_URL
               - key: PESAGUARD_CORS_ALLOWED_ORIGINS
+                sync: false
+              # Set only after the Operations app origin has been deployed and verified.
+              - key: PESAGUARD_ADMIN_APP_URL
                 sync: false
               - key: PESAGUARD_CONTACT_RECIPIENT
                 sync: false

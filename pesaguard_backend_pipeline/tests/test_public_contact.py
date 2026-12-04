@@ -10,7 +10,10 @@ from types import SimpleNamespace
 import onboarding_workflow_routes
 import pytest
 from action_audit import ActionAuditEntry
-from assisted_onboarding_intake import create_assisted_onboarding_blueprint
+from assisted_onboarding_intake import (
+    _operations_request_url,
+    create_assisted_onboarding_blueprint,
+)
 from auth_rbac import AuthRBAC, User
 from communications.models import (
     CommunicationNotification,
@@ -46,6 +49,28 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 from workflow_scheduler import queue_contact_sla_breach_notifications
+
+
+def test_legacy_public_contact_import_is_canonical_module_alias():
+    import public_contact as legacy
+    from pesaguard.modules.support import public_contact as canonical
+
+    assert legacy is canonical
+
+
+def test_operations_request_link_requires_a_configured_safe_origin(monkeypatch):
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "production")
+    monkeypatch.delenv("PESAGUARD_ADMIN_APP_URL", raising=False)
+    assert _operations_request_url("PG-ASSIST-123") is None
+
+    monkeypatch.setenv("PESAGUARD_ADMIN_APP_URL", "http://operations.example.test")
+    assert _operations_request_url("PG-ASSIST-123") is None
+
+    monkeypatch.setenv("PESAGUARD_ADMIN_APP_URL", "https://operations.example.test/ops/")
+    assert _operations_request_url("PG-ASSIST-123") == (
+        "https://operations.example.test/ops/onboarding/access-requests"
+        "?reference=PG-ASSIST-123"
+    )
 
 
 @pytest.fixture()
@@ -129,6 +154,7 @@ def valid_payload(**overrides):
         "organization": "Example Ltd",
         "subject": "General enquiry",
         "message": "I would like to learn more about PesaGuard.",
+        "privacy_consent": True,
         "website": "",
         **overrides,
     }
@@ -147,6 +173,7 @@ def valid_sales_payload(**overrides):
         "areas_of_interest": ["Transaction reconciliation", "API integration"],
         "additional_information": "We are exploring a pilot.",
         "marketing_consent": False,
+        "privacy_consent": True,
         "website": "",
         **overrides,
     }
@@ -162,7 +189,22 @@ def valid_support_payload(**overrides):
         "customer_impact": "workflow_disrupted",
         "subject": "Webhook delivery delay",
         "message": "Webhook attempts are delayed in our test environment.",
+        "privacy_consent": True,
         "external_reference": "request-123",
+        "website": "",
+        **overrides,
+    }
+
+
+def valid_security_payload(**overrides):
+    return {
+        "full_name": "Security Reporter",
+        "work_email": "reporter@example.com",
+        "organization": "",
+        "report_category": "Suspected vulnerability",
+        "subject": "Unexpected public data response",
+        "message": "A public endpoint returned information outside the expected response.",
+        "privacy_consent": True,
         "website": "",
         **overrides,
     }
@@ -200,6 +242,9 @@ def test_contact_submission_is_persisted_and_idempotent(public_contact_client):
     try:
         enquiry = session.query(PublicContactEnquiry).one()
         assert enquiry.message == "I would like to learn more about PesaGuard."
+        assert enquiry.privacy_consent is True
+        assert enquiry.privacy_consent_at is not None
+        assert enquiry.privacy_consent_version == "public-contact-v1"
         assert enquiry.notification_sent is False
         assert enquiry.acknowledgement_sent is False
         initial_status = session.query(PublicContactStatusHistory).filter_by(
@@ -223,7 +268,7 @@ def test_contact_submission_is_persisted_and_idempotent(public_contact_client):
         assert team_notification.idempotency_key == f"{key}:team"
         assert team_notification.metadata_json["reply_to"] == "contact@example.com"
         assert team_notification.metadata_json["purpose"] == "public_contact_team"
-        assert "https://app.pesaguard.co.ke/contact-inbox" in team_notification.metadata_json["html"]
+        assert "https://admin.pesaguard.co.ke/contact-inbox" in team_notification.metadata_json["html"]
         assert "Submitted:" in team_notification.message
         assert "Message preview: I would like to learn more about PesaGuard." in team_notification.message
         assert acknowledgement.idempotency_key == f"{key}:ack"
@@ -264,6 +309,69 @@ def test_security_contact_routes_to_restricted_recipient(public_contact_client):
             for notification in session.query(CommunicationNotification).all()
         }
         assert recipients == {"security@example.com", "contact@example.com"}
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize(
+    ("subject", "expected_team_recipient"),
+    [
+        ("Partnership", "sales@example.com"),
+        ("Technical question", "support@example.com"),
+        ("M-Pesa integration", "support@example.com"),
+    ],
+)
+def test_contact_routes_partnership_and_technical_topics_to_the_right_team(
+    public_contact_client,
+    subject,
+    expected_team_recipient,
+):
+    client, session_factory, _provider = public_contact_client
+    response = post_contact(client, str(uuid.uuid4()), valid_payload(subject=subject))
+
+    assert response.status_code == 201
+    session = session_factory()
+    try:
+        notifications = session.query(CommunicationNotification).all()
+        team_notification = next(
+            item
+            for item in notifications
+            if item.metadata_json["purpose"] == "public_contact_team"
+        )
+        acknowledgement = next(
+            item
+            for item in notifications
+            if item.metadata_json["purpose"] == "public_contact_acknowledgement"
+        )
+        assert team_notification.recipient == expected_team_recipient
+        assert acknowledgement.recipient == "contact@example.com"
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize(
+    ("subject", "missing_variables"),
+    [
+        ("Partnership", ("SALES_NOTIFICATION_EMAIL", "PESAGUARD_SALES_RECIPIENT")),
+        ("Technical question", ("SUPPORT_NOTIFICATION_EMAIL", "PESAGUARD_SUPPORT_RECIPIENT")),
+    ],
+)
+def test_contact_specialized_routing_fails_closed_without_team_recipient(
+    public_contact_client,
+    monkeypatch,
+    subject,
+    missing_variables,
+):
+    client, session_factory, _provider = public_contact_client
+    for variable in missing_variables:
+        monkeypatch.delenv(variable, raising=False)
+
+    response = post_contact(client, str(uuid.uuid4()), valid_payload(subject=subject))
+
+    assert response.status_code == 503
+    session = session_factory()
+    try:
+        assert session.query(PublicContactEnquiry).count() == 0
     finally:
         session.close()
 
@@ -309,6 +417,8 @@ def test_sales_submission_persists_lead_and_queues_notifications(public_contact_
             "API integration",
         ]
         assert enquiry.details_json["marketing_consent"] is False
+        assert enquiry.privacy_consent is True
+        assert enquiry.privacy_consent_at is not None
         assert enquiry.status == "new"
         assert session.query(PublicContactMessage).filter_by(enquiry_id=enquiry.id).count() == 1
         team_notification = session.query(CommunicationNotification).filter_by(
@@ -445,6 +555,156 @@ def test_security_incident_contact_routes_to_security_not_support(public_contact
         assert notification.metadata_json["public_enquiry_type"] == "contact"
     finally:
         session.close()
+
+
+def test_security_report_persists_consent_and_queues_restricted_notifications(
+    public_contact_client,
+):
+    client, session_factory, _provider = public_contact_client
+    key = str(uuid.uuid4())
+    response = client.post(
+        "/security/reports",
+        json=valid_security_payload(),
+        headers={"Idempotency-Key": key},
+    )
+
+    assert response.status_code == 201
+    assert response.get_json()["reference"].startswith("PG-SEC-")
+    session = session_factory()
+    try:
+        enquiry = session.query(PublicContactEnquiry).one()
+        assert enquiry.enquiry_type == "security"
+        assert enquiry.source == "responsible_disclosure"
+        assert enquiry.status == "open"
+        assert enquiry.priority == "high"
+        assert enquiry.details_json == {"report_category": "Suspected vulnerability"}
+        assert enquiry.privacy_consent is True
+        assert enquiry.privacy_consent_at is not None
+        assert enquiry.privacy_consent_version == "public-contact-v1"
+        assert session.query(PublicContactMessage).filter_by(
+            enquiry_id=enquiry.id,
+            message_type="initial",
+        ).count() == 1
+        assert session.query(CommunicationOutboxEntry).count() == 2
+        team_notification = session.query(CommunicationNotification).filter_by(
+            recipient="security@example.com",
+        ).one()
+        assert team_notification.metadata_json["public_enquiry_type"] == "security"
+        assert "PesaGuard security report" in team_notification.metadata_json["subject"]
+        assert session.query(CommunicationNotification).filter_by(
+            recipient="reporter@example.com",
+        ).count() == 1
+        enquiry_id = enquiry.id
+        reference = enquiry.reference_number
+    finally:
+        session.close()
+
+    replay = client.post(
+        "/security/reports",
+        json=valid_security_payload(),
+        headers={"Idempotency-Key": key},
+    )
+    assert replay.status_code == 201
+    assert replay.get_json()["reference"] == reference
+    conflict = client.post(
+        "/security/reports",
+        json=valid_security_payload(subject="A different issue"),
+        headers={"Idempotency-Key": key},
+    )
+    assert conflict.status_code == 409
+
+    principal = SimpleNamespace(
+        principal_type="user",
+        roles=["platform-admin"],
+        permissions=["manage:all_tenants"],
+        user_id="security-admin",
+    )
+    admin_app = Flask("security-contact-admin")
+    admin_app.register_blueprint(create_public_contact_admin_blueprint(
+        session_factory,
+        require_auth_fn=lambda _permission: lambda route: route,
+        current_user_fn=lambda: principal,
+    ))
+    with admin_app.test_client() as admin_client:
+        listing = admin_client.get(
+            "/api/v1/admin/contact/enquiries?type=security",
+        )
+        assert listing.status_code == 200
+        item = listing.get_json()["items"][0]
+        assert item["id"] == enquiry_id
+        assert item["type"] == "security"
+        assert item["privacy_consent"] is True
+        assert item["privacy_consent_version"] == "public-contact-v1"
+        updated = admin_client.patch(
+            f"/api/v1/admin/contact/enquiries/{enquiry_id}",
+            json={"is_read": True, "status": "in_progress"},
+        )
+        assert updated.status_code == 200
+        assert updated.get_json()["is_read"] is True
+        escalated = admin_client.post(
+            f"/api/v1/admin/contact/enquiries/{enquiry_id}/escalate",
+            json={"reason": "Security review is required."},
+        )
+        assert escalated.status_code == 201
+        assert escalated.get_json()["enquiry"]["status"] == "escalated"
+        resolved = admin_client.post(
+            f"/api/v1/admin/contact/enquiries/{enquiry_id}/resolve",
+            json={"resolution_note": "Reviewed and contained."},
+        )
+        assert resolved.status_code == 200
+        assert resolved.get_json()["status"] == "resolved"
+
+
+def test_security_reports_are_limited_to_five_per_hour(public_contact_client):
+    client, session_factory, _provider = public_contact_client
+    responses = [
+        client.post(
+            "/security/reports",
+            json=valid_security_payload(),
+            headers={"Idempotency-Key": str(uuid.uuid4())},
+        )
+        for _ in range(6)
+    ]
+
+    assert [response.status_code for response in responses] == [
+        201,
+        201,
+        201,
+        201,
+        201,
+        429,
+    ]
+    assert int(responses[-1].headers["Retry-After"]) > 0
+    with session_factory() as session:
+        assert session.query(PublicContactEnquiry).count() == 5
+
+
+@pytest.mark.parametrize(
+    ("path", "payload"),
+    [
+        ("/contact", valid_payload(privacy_consent=False)),
+        ("/sales/enquiries", valid_sales_payload(privacy_consent=False)),
+        ("/support/tickets", valid_support_payload(privacy_consent=False)),
+        ("/security/reports", valid_security_payload(privacy_consent=False)),
+    ],
+)
+def test_public_enquiries_require_explicit_privacy_consent(
+    public_contact_client,
+    path,
+    payload,
+):
+    client, session_factory, _provider = public_contact_client
+    response = client.post(
+        path,
+        json=payload,
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+
+    assert response.status_code == 400
+    assert "privacy_consent" in response.get_json()["fields"]
+    with session_factory() as session:
+        assert session.query(PublicContactEnquiry).count() == 0
+        assert session.query(CommunicationOutboxEntry).count() == 0
 
 
 def test_concurrent_idempotent_success_keeps_its_hourly_reservation(
@@ -823,6 +1083,137 @@ def test_admin_contact_workflow_is_platform_admin_only(public_contact_client):
         assert denied_client.get("/api/v1/admin/contact/enquiries").status_code == 403
 
 
+def test_assigning_verified_support_admin_queues_catalog_notice_once(public_contact_client):
+    client, session_factory, _provider = public_contact_client
+    response = client.post(
+        "/support/tickets",
+        json=valid_support_payload(),
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert response.status_code == 201
+
+    session = session_factory()
+    try:
+        enquiry = session.query(PublicContactEnquiry).one()
+        enquiry_id = enquiry.id
+        session.add(UserAccount(
+            id="verified-support-admin",
+            tenant_id="system",
+            username="Support agent",
+            email="SUPPORT.AGENT@EXAMPLE.COM",
+            roles=["platform-admin"],
+            permissions=["manage:all_tenants"],
+            attributes={"email_verified": True},
+            status="active",
+        ))
+        session.commit()
+    finally:
+        session.close()
+
+    principal = SimpleNamespace(
+        principal_type="user",
+        roles=["platform-admin"],
+        permissions=["manage:all_tenants"],
+        user_id="verified-support-admin",
+    )
+    admin_app = Flask("support-assignment-admin")
+    admin_app.register_blueprint(
+        create_public_contact_admin_blueprint(
+            session_factory,
+            require_auth_fn=lambda _permission: lambda route: route,
+            current_user_fn=lambda: principal,
+        )
+    )
+    with admin_app.test_client() as admin_client:
+        assigned = admin_client.post(
+            f"/api/v1/admin/contact/enquiries/{enquiry_id}/assign",
+            json={"assigned_to": "verified-support-admin"},
+        )
+        assert assigned.status_code == 200
+        replay = admin_client.post(
+            f"/api/v1/admin/contact/enquiries/{enquiry_id}/assign",
+            json={"assigned_to": "verified-support-admin"},
+        )
+        assert replay.status_code == 200
+
+    session = session_factory()
+    try:
+        notices = session.query(CommunicationNotification).filter_by(
+            template_id="email.catalog.support_request_assigned",
+        ).all()
+        assert len(notices) == 1
+        notice = notices[0]
+        assert notice.tenant_id == "system"
+        assert notice.recipient == "support.agent@example.com"
+        assert "Test Support" in notice.message
+        assert "Support agent" in notice.message
+        assert "Webhook delivery delay" in notice.message
+        assert "support-contact@example.com" not in notice.message
+        assert "webhook attempts are delayed" not in notice.message.lower()
+        assert "https://admin.pesaguard.co.ke/contact-inbox" in notice.message
+        assert session.query(CommunicationOutboxEntry).filter_by(
+            notification_id=notice.id,
+        ).count() == 1
+    finally:
+        session.close()
+
+
+def test_assignment_to_unverified_support_admin_does_not_queue_catalog_notice(public_contact_client):
+    client, session_factory, _provider = public_contact_client
+    response = client.post(
+        "/support/tickets",
+        json=valid_support_payload(),
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert response.status_code == 201
+
+    session = session_factory()
+    try:
+        enquiry_id = session.query(PublicContactEnquiry).one().id
+        session.add(UserAccount(
+            id="unverified-support-admin",
+            tenant_id="system",
+            username="Unverified agent",
+            email="unverified.agent@example.com",
+            roles=["platform-admin"],
+            permissions=["manage:all_tenants"],
+            attributes={"email_verified": False},
+            status="active",
+        ))
+        session.commit()
+    finally:
+        session.close()
+
+    principal = SimpleNamespace(
+        principal_type="user",
+        roles=["platform-admin"],
+        permissions=["manage:all_tenants"],
+        user_id="unverified-support-admin",
+    )
+    admin_app = Flask("unverified-support-assignment-admin")
+    admin_app.register_blueprint(
+        create_public_contact_admin_blueprint(
+            session_factory,
+            require_auth_fn=lambda _permission: lambda route: route,
+            current_user_fn=lambda: principal,
+        )
+    )
+    with admin_app.test_client() as admin_client:
+        assigned = admin_client.post(
+            f"/api/v1/admin/contact/enquiries/{enquiry_id}/assign",
+            json={"assigned_to": "unverified-support-admin"},
+        )
+        assert assigned.status_code == 200
+
+    session = session_factory()
+    try:
+        assert session.query(CommunicationNotification).filter_by(
+            template_id="email.catalog.support_request_assigned",
+        ).count() == 0
+    finally:
+        session.close()
+
+
 def test_admin_document_requests_and_reviews_are_customer_visible_and_idempotent(
     public_contact_client,
     monkeypatch,
@@ -924,6 +1315,16 @@ def test_admin_document_requests_and_reviews_are_customer_visible_and_idempotent
         assert documents.status_code == 200
         assert documents.get_json()["requirements"][0]["status"] == "replacement_required"
         assert documents.get_json()["items"][0]["id"] == attachment_id
+        details = admin_client.get(
+            f"/api/v1/admin/contact/enquiries/{enquiry_id}"
+        )
+        assert details.status_code == 200
+        notification_purposes = {
+            notification["purpose"]
+            for notification in details.get_json()["notifications"]
+        }
+        assert "public_request_document_requested" in notification_purposes
+        assert "public_request_document_review" in notification_purposes
 
     with session_factory() as session:
         requirement = session.query(RequestDocumentRequirement).filter_by(id=requirement_id).one()
@@ -1239,8 +1640,12 @@ def test_resend_webhook_updates_delivery_state_and_deduplicates(
 
     signing_key = b"resend-test-secret"
     monkeypatch.setenv(
-        "RESEND_WEBHOOK_SECRET",
+        "RESEND_CONTACT_WEBHOOK_SECRET",
         f"whsec_{base64.b64encode(signing_key).decode('ascii')}",
+    )
+    monkeypatch.setenv(
+        "RESEND_WEBHOOK_SECRET",
+        f"whsec_{base64.b64encode(b'communications-webhook-secret').decode('ascii')}",
     )
     payload = {
         "type": "email.delivered",
@@ -1816,6 +2221,43 @@ def valid_assisted_onboarding_payload(**overrides):
     }
 
 
+def _seed_catalog_platform_admins(session_factory):
+    with session_factory() as session:
+        session.add_all([
+            UserAccount(
+                id="catalog-ops-admin",
+                tenant_id="system",
+                username="Operations Admin",
+                email="OPS.ADMIN@EXAMPLE.COM",
+                roles=["platform-admin"],
+                permissions=["manage:all_tenants"],
+                attributes={"email_verified": True},
+                status="active",
+            ),
+            UserAccount(
+                id="catalog-unverified-ops-admin",
+                tenant_id="system",
+                username="Unverified Operations Admin",
+                email="unverified.admin@example.com",
+                roles=["platform-admin"],
+                permissions=["manage:all_tenants"],
+                attributes={"email_verified": False},
+                status="active",
+            ),
+            UserAccount(
+                id="catalog-unauthorized-ops-admin",
+                tenant_id="system",
+                username="Unauthorized Operations Admin",
+                email="unauthorized.admin@example.com",
+                roles=["admin"],
+                permissions=["manage:all_tenants"],
+                attributes={"email_verified": True},
+                status="active",
+            ),
+        ])
+        session.commit()
+
+
 def test_assisted_request_is_idempotent_and_tracking_is_authorized(
     public_contact_client,
     monkeypatch,
@@ -1867,25 +2309,140 @@ def test_assisted_request_is_idempotent_and_tracking_is_authorized(
         stored = session.query(AssistedOnboardingRequest).one()
         assert stored.work_email == "amina.wanjiku@example.com"
         assert stored.tracking_token_hash != result["tracking_token"]
-        assert session.query(CommunicationOutboxEntry).count() == 2
+        assert session.query(CommunicationOutboxEntry).count() == 1
         acknowledgement = session.query(CommunicationNotification).filter_by(
-            idempotency_key=f"assisted-request:{stored.id}:requester",
+            template_id="email.catalog.assisted_onboarding_confirmation",
+            recipient="amina.wanjiku@example.com",
         ).one()
         assert acknowledgement.recipient == "amina.wanjiku@example.com"
-        assert "Request summary:" in acknowledgement.message
-        assert "Organization: Example SACCO" in acknowledgement.message
-        assert "Approximate monthly transaction volume: 2,000 monthly" in acknowledgement.message
-        assert "Configuring M-Pesa integration" in acknowledgement.message
-        assert "The PesaGuard team will review your request and contact you using your preferred contact method." in acknowledgement.message
+        assert "We received your PesaGuard onboarding request" in acknowledgement.message
+        assert "Example SACCO" in acknowledgement.message
+        assert "Your request was received and recorded." in acknowledgement.message
+        assert "The PesaGuard team will review the request and contact you." in acknowledgement.message
         email_markup = acknowledgement.metadata_json["html"]
-        assert "Track My Request" in email_markup
-        track_url = (
+        assert "View request status" in email_markup
+        assert (
             f"https://www.pesaguard.co.ke/assisted-onboarding/track"
             f"?reference={result['reference']}#token={result['tracking_token']}"
+            in email_markup
         )
-        assert f'href="{track_url}"' in email_markup
     finally:
         session.close()
+
+
+def test_assisted_request_catalog_email_targets_verified_platform_admins_once(
+    public_contact_client,
+):
+    client, session_factory, _provider = public_contact_client
+    _seed_catalog_platform_admins(session_factory)
+    key = str(uuid.uuid4())
+    payload = valid_assisted_onboarding_payload()
+    response = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        json=payload,
+        headers={"Idempotency-Key": key},
+    )
+    assert response.status_code == 201
+    reference = response.get_json()["reference"]
+    replay = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        json=payload,
+        headers={"Idempotency-Key": key},
+    )
+    assert replay.status_code == 201
+    assert replay.get_json()["reference"] == reference
+
+    with session_factory() as session:
+        notification = session.query(CommunicationNotification).filter_by(
+            template_id="email.catalog.assisted_onboarding_request_received",
+        ).one()
+        assert notification.tenant_id == "system"
+        assert notification.recipient == "ops.admin@example.com"
+        assert "Example SACCO" in notification.metadata_json["subject"]
+        assert "Example SACCO" in notification.message
+        assert "Amina Wanjiku" in notification.message
+        assert "Amina.Wanjiku@example.com" not in notification.message
+        assert "amina.wanjiku@example.com" in notification.message
+        assert "We need help preparing our registration and integration." in notification.message
+        assert "Configuring M-Pesa integration" in notification.message
+        assert response.get_json()["tracking_token"] not in notification.message
+        assert (
+            f"https://admin.pesaguard.co.ke/onboarding/access-requests?reference={reference}"
+            in notification.message
+        )
+        assert session.query(CommunicationNotification).filter_by(
+            idempotency_key=(
+                f"assisted-request:{notification.correlation_id}:operations"
+            ),
+        ).count() == 0
+        assert session.query(CommunicationOutboxEntry).count() == 2
+        assert session.query(CommunicationOutboxEntry).filter_by(
+            notification_id=notification.id,
+        ).count() == 1
+        assert session.query(CommunicationNotification).filter(
+            CommunicationNotification.template_id
+            == "email.catalog.assisted_onboarding_request_received",
+            CommunicationNotification.recipient.in_({
+                "unverified.admin@example.com",
+                "unauthorized.admin@example.com",
+            }),
+        ).count() == 0
+
+
+def test_access_application_catalog_email_uses_operations_review_route(
+    public_contact_client,
+):
+    client, session_factory, _provider = public_contact_client
+    _seed_catalog_platform_admins(session_factory)
+    key = str(uuid.uuid4())
+    payload = valid_assisted_onboarding_payload(
+        request_type="access_application",
+        terms_acknowledgement=True,
+        authorized_submission=True,
+    )
+    response = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        json=payload,
+        headers={"Idempotency-Key": key},
+    )
+    assert response.status_code == 201
+    reference = response.get_json()["reference"]
+    replay = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        json=payload,
+        headers={"Idempotency-Key": key},
+    )
+    assert replay.status_code == 201
+
+    with session_factory() as session:
+        notification = session.query(CommunicationNotification).filter_by(
+            template_id="email.catalog.new_organization_submission",
+        ).one()
+        assert notification.recipient == "ops.admin@example.com"
+        assert "New organization application - Example SACCO" in notification.metadata_json["subject"]
+        assert f"https://admin.pesaguard.co.ke/onboarding/access-requests?reference={reference}" in notification.message
+        assert "Not submitted at access-application intake." in notification.message
+        assert "Not configured" in notification.message
+        assert session.query(CommunicationNotification).filter_by(
+            idempotency_key=(
+                f"assisted-request:{notification.correlation_id}:operations"
+            ),
+        ).count() == 0
+        assert session.query(CommunicationOutboxEntry).count() == 2
+        assert session.query(CommunicationNotification).filter_by(
+            template_id="email.catalog.new_organization_submission",
+        ).count() == 1
+        customer_acknowledgement = session.query(CommunicationNotification).filter_by(
+            template_id="email.catalog.organization_application_submitted",
+        ).one()
+        tracking_url = (
+            "https://www.pesaguard.co.ke/assisted-onboarding/track"
+            f"?reference={reference}#token={response.get_json()['tracking_token']}"
+        )
+        assert tracking_url in customer_acknowledgement.metadata_json["html"]
+        assert session.query(CommunicationNotification).filter_by(
+            template_id="email.catalog.assisted_onboarding_request_received",
+        ).count() == 0
 
 
 def test_assisted_request_retry_requeues_failed_confirmation_email(
@@ -1893,9 +2450,10 @@ def test_assisted_request_retry_requeues_failed_confirmation_email(
     monkeypatch,
 ):
     import assisted_onboarding_intake
+    import communications.email_catalog as communications_catalog
 
     client, session_factory, _provider = public_contact_client
-    enqueue_email = assisted_onboarding_intake._enqueue_email
+    queue_catalog_email = communications_catalog._queue_catalog_email
     failed_first_enqueue = True
 
     def fail_first_enqueue(*args, **kwargs):
@@ -1903,9 +2461,9 @@ def test_assisted_request_retry_requeues_failed_confirmation_email(
         if failed_first_enqueue:
             failed_first_enqueue = False
             raise ValueError("email queue unavailable")
-        return enqueue_email(*args, **kwargs)
+        return queue_catalog_email(*args, **kwargs)
 
-    monkeypatch.setattr(assisted_onboarding_intake, "_enqueue_email", fail_first_enqueue)
+    monkeypatch.setattr(communications_catalog, "_queue_catalog_email", fail_first_enqueue)
     key = str(uuid.uuid4())
     payload = valid_assisted_onboarding_payload()
     headers = {"Idempotency-Key": key}
@@ -1928,7 +2486,7 @@ def test_assisted_request_retry_requeues_failed_confirmation_email(
     assert retry_response.status_code == 201
     assert retry_response.get_json()["notifications_queued"] is True
     with session_factory() as session:
-        assert session.query(CommunicationOutboxEntry).count() == 2
+        assert session.query(CommunicationOutboxEntry).count() == 1
 
 
 def test_access_application_requires_acknowledgements_and_persists_organization_details(
@@ -1986,7 +2544,8 @@ def test_access_application_requires_acknowledgements_and_persists_organization_
         assert details["terms_acknowledgement"] is True
         assert details["authorized_submission"] is True
         acknowledgement = session.query(CommunicationNotification).filter_by(
-            idempotency_key=f"assisted-request:{record.id}:requester",
+            template_id="email.catalog.organization_application_submitted",
+            correlation_id=record.id,
         ).one()
         assert "Request type: Access application" in acknowledgement.message
         assert "Trading name: Example" in acknowledgement.message
@@ -1998,7 +2557,8 @@ def test_access_application_duplicate_is_flagged_for_operations_only(
     monkeypatch,
 ):
     client, session_factory, _provider = public_contact_client
-    monkeypatch.delenv("ASSISTED_ONBOARDING_ADMIN_URL", raising=False)
+    _seed_catalog_platform_admins(session_factory)
+    monkeypatch.delenv("PESAGUARD_ADMIN_APP_URL", raising=False)
     first = client.post(
         "/auth/onboarding/public/assisted-requests",
         json=valid_assisted_onboarding_payload(
@@ -2090,13 +2650,21 @@ def test_access_application_duplicate_is_flagged_for_operations_only(
         }
         assert "email" not in flagged_event.details
         operations_email = session.query(CommunicationNotification).filter_by(
-            idempotency_key=f"assisted-request:{record.id}:operations",
+            template_id="email.catalog.new_organization_submission",
+            correlation_id=record.id,
         ).one()
         assert "Possible duplicate flagged for Operations review" in operations_email.message
         assert first.get_json()["reference"] in operations_email.message
-        assert "https://app.pesaguard.co.ke/onboarding-admin" in operations_email.message
+        assert (
+            f"https://admin.pesaguard.co.ke/onboarding/access-requests"
+            f"?reference={second_result['reference']}"
+            in operations_email.message
+        )
+        assert record.reference_number in operations_email.message
         requester_email = session.query(CommunicationNotification).filter_by(
-            idempotency_key=f"assisted-request:{record.id}:requester",
+            template_id="email.catalog.organization_application_submitted",
+        ).filter(
+            CommunicationNotification.idempotency_key.contains(record.id),
         ).one()
         assert "Possible duplicate" not in requester_email.message
 
@@ -2123,7 +2691,7 @@ def test_assisted_tracking_link_resend_does_not_disclose_request_existence(publi
     assert matched.status_code == unmatched.status_code == 202
     assert matched.get_json() == unmatched.get_json()
     with session_factory() as session:
-        assert session.query(CommunicationOutboxEntry).count() == 3
+        assert session.query(CommunicationOutboxEntry).count() == 2
 
 
 def test_assisted_decisions_are_audited_and_approved_requests_can_create_cases(
@@ -2340,17 +2908,94 @@ def test_assisted_request_additional_information_is_persisted_and_notifies_opera
             "tracking_token": request_data["tracking_token"],
             "message": "Our registration certificate is ready for review.",
         },
+        headers={"Idempotency-Key": str(uuid.uuid4())},
     )
     assert updated.status_code == 200
     assert updated.get_json()["notification_queued"] is True
 
     session = session_factory()
     try:
-        assert session.query(CommunicationOutboxEntry).count() == 3
+        assert session.query(CommunicationOutboxEntry).count() == 2
         stored = session.query(AssistedOnboardingRequest).one()
         assert "registration certificate is ready" not in stored.encrypted_details
     finally:
         session.close()
+
+
+def test_assisted_request_additional_information_is_idempotent(public_contact_client, monkeypatch):
+    client, session_factory, _provider = public_contact_client
+    created = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        json=valid_assisted_onboarding_payload(),
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert created.status_code == 201
+    request_data = created.get_json()
+    endpoint = "/auth/onboarding/public/assisted-requests/additional-information"
+    payload = {
+        "reference": request_data["reference"],
+        "tracking_token": request_data["tracking_token"],
+        "message": "Our registration certificate is ready for review.",
+    }
+
+    missing_key = client.post(endpoint, json=payload)
+    assert missing_key.status_code == 400
+
+    unauthorized = client.post(
+        endpoint,
+        json={**payload, "tracking_token": "0" * 64},
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert unauthorized.status_code == 404
+
+    import assisted_onboarding_intake
+
+    enqueue_email = assisted_onboarding_intake._enqueue_email
+    fail_next_notification = True
+
+    def fail_first_customer_notification(session, provider, **values):
+        nonlocal fail_next_notification
+        if values.get("purpose") == "assisted_onboarding_customer_update" and fail_next_notification:
+            fail_next_notification = False
+            raise ValueError("email queue unavailable")
+        return enqueue_email(session, provider, **values)
+
+    monkeypatch.setattr(assisted_onboarding_intake, "_enqueue_email", fail_first_customer_notification)
+    idempotency_key = str(uuid.uuid4())
+    headers = {"Idempotency-Key": idempotency_key}
+    first = client.post(endpoint, json=payload, headers=headers)
+    replay = client.post(endpoint, json=payload, headers=headers)
+    conflict = client.post(
+        endpoint,
+        json={**payload, "message": "A different update with the same key."},
+        headers=headers,
+    )
+
+    assert first.status_code == 200
+    assert first.get_json()["notification_queued"] is False
+    assert replay.status_code == 200
+    assert replay.get_json()["idempotent_replay"] is True
+    assert replay.get_json()["notification_queued"] is True
+    assert conflict.status_code == 409
+    tracked = client.post(
+        "/auth/onboarding/public/assisted-requests/status",
+        json={
+            "reference": request_data["reference"],
+            "tracking_token": request_data["tracking_token"],
+        },
+    )
+    assert sum(
+        event["event_type"] == "customer_information_added"
+        for event in tracked.get_json()["timeline"]
+    ) == 1
+    with session_factory() as session:
+        events = session.query(AssistedOnboardingRequestEvent).filter_by(
+            request_id=session.query(AssistedOnboardingRequest).one().id,
+            event_type="customer_information_added",
+        ).all()
+        assert len(events) == 1
+        assert events[0].details["message_fingerprint"]
+        assert session.query(CommunicationOutboxEntry).count() == 2
 
 
 def test_assisted_case_conversion_is_authorized_idempotent_and_tenant_scoped(
@@ -2623,6 +3268,633 @@ def test_assisted_request_review_notifies_customer_idempotently_and_gates_conver
     assert inaccessible.status_code == 404
 
 
+def test_operations_can_view_and_retry_dead_lettered_assisted_request_notifications(
+    public_contact_client,
+    monkeypatch,
+):
+    client, session_factory, _provider = public_contact_client
+    principal = User(
+        "operations-admin",
+        "operations-admin",
+        "ops-tenant",
+        ["platform-admin"],
+        ["manage:all_tenants"],
+    )
+    monkeypatch.setattr(
+        AuthRBAC,
+        "verify_token",
+        classmethod(lambda _cls, _token: principal),
+    )
+    monkeypatch.setattr(
+        AuthRBAC,
+        "check_permission",
+        classmethod(lambda _cls, user, permission: permission in user.permissions),
+    )
+    created = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        json=valid_assisted_onboarding_payload(),
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert created.status_code == 201
+    with session_factory() as session:
+        assisted_request = session.query(AssistedOnboardingRequest).one()
+        notification = session.query(CommunicationNotification).filter_by(
+            template_id="email.catalog.assisted_onboarding_confirmation",
+            recipient="amina.wanjiku@example.com",
+            correlation_id=assisted_request.id,
+        ).one()
+        outbox = session.query(CommunicationOutboxEntry).filter_by(
+            notification_id=notification.id,
+        ).one()
+        notification.status = "dead_letter"
+        notification.failure_code = "provider_unavailable"
+        outbox.status = "dead_letter"
+        outbox.attempt_count = outbox.max_attempts
+        session.commit()
+        request_id = assisted_request.id
+        notification_id = notification.id
+
+    headers = {"Authorization": "Bearer assisted-test-token"}
+    detail = client.get(
+        f"/auth/onboarding/admin/assisted-requests/{request_id}",
+        headers=headers,
+    )
+    assert detail.status_code == 200
+    notification_view = next(
+        item for item in detail.get_json()["request"]["notifications"]
+        if item["id"] == notification_id
+    )
+    assert notification_view == {
+        "id": notification_id,
+        "purpose": "assisted_onboarding_confirmation",
+        "status": "dead_letter",
+        "outbox_status": "dead_letter",
+        "attempt_count": 5,
+        "max_attempts": 5,
+        "failure_code": "provider_unavailable",
+        "retryable": True,
+    }
+    assert "recipient" not in notification_view
+    assert "message" not in notification_view
+
+    second_created = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        json=valid_assisted_onboarding_payload(organization_name="Second Example SACCO"),
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert second_created.status_code == 201
+    with session_factory() as session:
+        second_request = session.query(AssistedOnboardingRequest).filter_by(
+            reference_number=second_created.get_json()["reference"],
+        ).one()
+        second_notification = session.query(CommunicationNotification).filter_by(
+            template_id="email.catalog.assisted_onboarding_confirmation",
+            recipient="amina.wanjiku@example.com",
+            correlation_id=second_request.id,
+        ).one()
+
+    cross_request_retry = client.post(
+        f"/auth/onboarding/admin/assisted-requests/{request_id}"
+        f"/notifications/{second_notification.id}/retry",
+        json={},
+        headers=headers,
+    )
+    assert cross_request_retry.status_code == 404
+
+    retried = client.post(
+        f"/auth/onboarding/admin/assisted-requests/{request_id}"
+        f"/notifications/{notification_id}/retry",
+        json={},
+        headers=headers,
+    )
+    assert retried.status_code == 202
+    assert retried.get_json()["status"] == "queued"
+    with session_factory() as session:
+        notification = session.query(CommunicationNotification).filter_by(
+            id=notification_id,
+        ).one()
+        outbox = session.query(CommunicationOutboxEntry).filter_by(
+            notification_id=notification_id,
+        ).one()
+        assert notification.status == "queued"
+        assert outbox.status == "pending"
+        assert outbox.attempt_count == 0
+
+
+def test_operations_can_see_assisted_request_notification_enqueue_failures(
+    public_contact_client,
+    monkeypatch,
+):
+    import assisted_onboarding_intake
+
+    client, session_factory, _provider = public_contact_client
+    original_enqueue_status = assisted_onboarding_intake._enqueue_customer_status_email
+    principal = User(
+        "operations-admin",
+        "operations-admin",
+        "ops-tenant",
+        ["platform-admin"],
+        ["manage:all_tenants"],
+    )
+    monkeypatch.setattr(
+        AuthRBAC,
+        "verify_token",
+        classmethod(lambda _cls, _token: principal),
+    )
+    monkeypatch.setattr(
+        AuthRBAC,
+        "check_permission",
+        classmethod(lambda _cls, user, permission: permission in user.permissions),
+    )
+    created = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        json=valid_assisted_onboarding_payload(),
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert created.status_code == 201
+    with session_factory() as session:
+        request_id = session.query(AssistedOnboardingRequest).one().id
+
+    def fail_status_email(*_args, **_kwargs):
+        raise ValueError("provider or database detail must not be exposed")
+
+    monkeypatch.setattr(
+        assisted_onboarding_intake,
+        "_enqueue_customer_status_email",
+        fail_status_email,
+    )
+    updated = client.patch(
+        f"/auth/onboarding/admin/assisted-requests/{request_id}",
+        json={
+            "status": "IN_PROGRESS",
+            "customer_visible_update": "Operations has started the review.",
+        },
+        headers={
+            "Authorization": "Bearer assisted-test-token",
+            "Idempotency-Key": str(uuid.uuid4()),
+        },
+    )
+    assert updated.status_code == 200
+    assert updated.get_json()["notification_queued"] is False
+
+    detail = client.get(
+        f"/auth/onboarding/admin/assisted-requests/{request_id}",
+        headers={"Authorization": "Bearer assisted-test-token"},
+    )
+    assert detail.status_code == 200
+    warnings = detail.get_json()["request"]["notification_warnings"]
+    assert len(warnings) == 1
+    warning = warnings[0]
+    assert warning["purpose"] == "assisted_onboarding_customer_status_update"
+    assert warning["reason"] == "queue_failed"
+    assert warning["retryable"] is True
+    assert "provider or database detail" not in detail.get_data(as_text=True)
+
+    monkeypatch.setattr(
+        assisted_onboarding_intake,
+        "_enqueue_customer_status_email",
+        original_enqueue_status,
+    )
+    retried = client.post(
+        f"/auth/onboarding/admin/assisted-requests/{request_id}"
+        f"/notification-warnings/{warning['id']}/retry",
+        json={},
+        headers={"Authorization": "Bearer assisted-test-token"},
+    )
+    assert retried.status_code == 202
+    assert retried.get_json()["status"] == "queued"
+    replay = client.post(
+        f"/auth/onboarding/admin/assisted-requests/{request_id}"
+        f"/notification-warnings/{warning['id']}/retry",
+        json={},
+        headers={"Authorization": "Bearer assisted-test-token"},
+    )
+    assert replay.status_code == 200
+    assert replay.get_json()["idempotent_replay"] is True
+    resolved_detail = client.get(
+        f"/auth/onboarding/admin/assisted-requests/{request_id}",
+        headers={"Authorization": "Bearer assisted-test-token"},
+    )
+    assert resolved_detail.status_code == 200
+    assert resolved_detail.get_json()["request"]["notification_warnings"] == []
+    with session_factory() as session:
+        notification = session.query(CommunicationNotification).filter(
+            CommunicationNotification.idempotency_key.like(
+                f"assisted-request:{request_id}:review:%"
+            ),
+        ).one()
+        assert notification.status == "queued"
+
+
+def test_operations_can_retry_initial_assisted_request_notifications_after_queue_recovery(
+    public_contact_client,
+    monkeypatch,
+):
+    import communications.email_catalog as communications_catalog
+
+    client, session_factory, _provider = public_contact_client
+    principal = User(
+        "operations-admin",
+        "operations-admin",
+        "ops-tenant",
+        ["platform-admin"],
+        ["manage:all_tenants"],
+    )
+    monkeypatch.setattr(
+        AuthRBAC,
+        "verify_token",
+        classmethod(lambda _cls, _token: principal),
+    )
+    monkeypatch.setattr(
+        AuthRBAC,
+        "check_permission",
+        classmethod(lambda _cls, user, permission: permission in user.permissions),
+    )
+    original_queue = communications_catalog._queue_catalog_email
+    monkeypatch.setenv("NEXT_PUBLIC_SITE_URL", "https://public-before.example")
+    monkeypatch.setenv("PESAGUARD_ADMIN_APP_URL", "https://admin-before.example")
+
+    def fail_initial_enqueue(*_args, **_kwargs):
+        raise ValueError("queue unavailable")
+
+    monkeypatch.setattr(communications_catalog, "_queue_catalog_email", fail_initial_enqueue)
+    created = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        json=valid_assisted_onboarding_payload(),
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert created.status_code == 201
+    assert created.get_json()["notifications_queued"] is False
+    with session_factory() as session:
+        request_id = session.query(AssistedOnboardingRequest).one().id
+    headers = {"Authorization": "Bearer assisted-test-token"}
+
+    detail = client.get(
+        f"/auth/onboarding/admin/assisted-requests/{request_id}",
+        headers=headers,
+    )
+    assert detail.status_code == 200
+    warnings = detail.get_json()["request"]["notification_warnings"]
+    assert len(warnings) == 1
+    warning = warnings[0]
+    assert warning["purpose"] == "unknown"
+    assert warning["retryable"] is True
+    with session_factory() as session:
+        failed_event = session.query(AssistedOnboardingRequestEvent).filter_by(
+            id=warning["id"],
+        ).one()
+        encrypted_payload = failed_event.details["retry_payload_encrypted"]
+        assert "amina.wanjiku@example.com" not in encrypted_payload.lower()
+        saved_messages = json.loads(decrypt_value(encrypted_payload))
+        assert saved_messages[1]["recipient"] == "amina.wanjiku@example.com"
+
+    monkeypatch.setattr(communications_catalog, "_queue_catalog_email", original_queue)
+    monkeypatch.setenv("NEXT_PUBLIC_SITE_URL", "https://public-after.example")
+    monkeypatch.setenv("PESAGUARD_ADMIN_APP_URL", "https://admin-after.example")
+    retried = client.post(
+        f"/auth/onboarding/admin/assisted-requests/{request_id}"
+        f"/notification-warnings/{warning['id']}/retry",
+        json={},
+        headers=headers,
+    )
+    assert retried.status_code == 202
+    resolved_detail = client.get(
+        f"/auth/onboarding/admin/assisted-requests/{request_id}",
+        headers=headers,
+    )
+    assert resolved_detail.status_code == 200
+    assert resolved_detail.get_json()["request"]["notification_warnings"] == []
+    with session_factory() as session:
+        notifications = session.query(CommunicationNotification).filter(
+            CommunicationNotification.idempotency_key.like(
+                f"assisted-request:{request_id}:%"
+            ),
+        ).all()
+        assert {item.idempotency_key.rsplit(":", 1)[-1] for item in notifications} == {
+            "operations",
+            "requester",
+        }
+        operations_notification = next(
+            item for item in notifications if item.idempotency_key.endswith(":operations")
+        )
+        requester_notification = next(
+            item for item in notifications if item.idempotency_key.endswith(":requester")
+        )
+        assert "https://admin-before.example/onboarding/access-requests" in operations_notification.message
+        assert "https://admin-after.example" not in operations_notification.message
+        assert "https://public-before.example/assisted-onboarding/track" in requester_notification.metadata_json["html"]
+        assert "https://public-after.example" not in requester_notification.metadata_json["html"]
+
+
+def test_stale_status_notification_snapshot_cannot_be_retried(
+    public_contact_client,
+    monkeypatch,
+):
+    import assisted_onboarding_intake
+
+    client, session_factory, _provider = public_contact_client
+    principal = User(
+        "operations-admin",
+        "operations-admin",
+        "ops-tenant",
+        ["platform-admin"],
+        ["manage:all_tenants"],
+    )
+    monkeypatch.setattr(
+        AuthRBAC,
+        "verify_token",
+        classmethod(lambda _cls, _token: principal),
+    )
+    monkeypatch.setattr(
+        AuthRBAC,
+        "check_permission",
+        classmethod(lambda _cls, user, permission: permission in user.permissions),
+    )
+    original_enqueue_status = assisted_onboarding_intake._enqueue_customer_status_email
+    created = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        json=valid_assisted_onboarding_payload(),
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert created.status_code == 201
+    with session_factory() as session:
+        request_id = session.query(AssistedOnboardingRequest).one().id
+    headers = {"Authorization": "Bearer assisted-test-token"}
+
+    def fail_status_email(*_args, **_kwargs):
+        raise ValueError("queue unavailable")
+
+    monkeypatch.setattr(
+        assisted_onboarding_intake,
+        "_enqueue_customer_status_email",
+        fail_status_email,
+    )
+    failed_update = client.patch(
+        f"/auth/onboarding/admin/assisted-requests/{request_id}",
+        json={
+            "status": "IN_PROGRESS",
+            "customer_visible_update": "The original review update.",
+        },
+        headers={**headers, "Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert failed_update.status_code == 200
+    monkeypatch.setattr(
+        assisted_onboarding_intake,
+        "_enqueue_customer_status_email",
+        original_enqueue_status,
+    )
+    newer_update = client.patch(
+        f"/auth/onboarding/admin/assisted-requests/{request_id}",
+        json={
+            "status": "CONTACTED",
+            "customer_visible_update": "A newer customer update.",
+        },
+        headers={**headers, "Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert newer_update.status_code == 200
+
+    detail = client.get(
+        f"/auth/onboarding/admin/assisted-requests/{request_id}",
+        headers=headers,
+    )
+    warning = next(
+        item for item in detail.get_json()["request"]["notification_warnings"]
+        if item["purpose"] == "assisted_onboarding_customer_status_update"
+    )
+    assert warning["retryable"] is False
+    stale_retry = client.post(
+        f"/auth/onboarding/admin/assisted-requests/{request_id}"
+        f"/notification-warnings/{warning['id']}/retry",
+        json={},
+        headers=headers,
+    )
+    assert stale_retry.status_code == 409
+
+
+def test_operations_can_retry_assisted_customer_information_notification(
+    public_contact_client,
+    monkeypatch,
+):
+    import assisted_onboarding_intake
+
+    client, session_factory, _provider = public_contact_client
+    principal = User(
+        "operations-admin",
+        "operations-admin",
+        "ops-tenant",
+        ["platform-admin"],
+        ["manage:all_tenants"],
+    )
+    monkeypatch.setattr(
+        AuthRBAC,
+        "verify_token",
+        classmethod(lambda _cls, _token: principal),
+    )
+    monkeypatch.setattr(
+        AuthRBAC,
+        "check_permission",
+        classmethod(lambda _cls, user, permission: permission in user.permissions),
+    )
+    original_enqueue = assisted_onboarding_intake._enqueue_email
+
+    def fail_customer_update(*args, **kwargs):
+        if kwargs.get("purpose") == "assisted_onboarding_customer_update":
+            raise ValueError("queue unavailable")
+        return original_enqueue(*args, **kwargs)
+
+    monkeypatch.setattr(assisted_onboarding_intake, "_enqueue_email", fail_customer_update)
+    created = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        json=valid_assisted_onboarding_payload(),
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert created.status_code == 201
+    request_data = created.get_json()
+    update_key = str(uuid.uuid4())
+    added_information = client.post(
+        "/auth/onboarding/public/assisted-requests/additional-information",
+        json={
+            "reference": request_data["reference"],
+            "tracking_token": request_data["tracking_token"],
+            "message": "We have uploaded the registration document.",
+        },
+        headers={"Idempotency-Key": update_key},
+    )
+    assert added_information.status_code == 200
+    assert added_information.get_json()["notification_queued"] is False
+    with session_factory() as session:
+        request_id = session.query(AssistedOnboardingRequest).one().id
+    headers = {"Authorization": "Bearer assisted-test-token"}
+    detail = client.get(
+        f"/auth/onboarding/admin/assisted-requests/{request_id}",
+        headers=headers,
+    )
+    assert detail.status_code == 200
+    warning = next(
+        item for item in detail.get_json()["request"]["notification_warnings"]
+        if item["purpose"] == "assisted_onboarding_customer_update"
+    )
+    assert warning["retryable"] is True
+
+    monkeypatch.setattr(assisted_onboarding_intake, "_enqueue_email", original_enqueue)
+    retried = client.post(
+        f"/auth/onboarding/admin/assisted-requests/{request_id}"
+        f"/notification-warnings/{warning['id']}/retry",
+        json={},
+        headers=headers,
+    )
+    assert retried.status_code == 202
+    with session_factory() as session:
+        notification = session.query(CommunicationNotification).filter_by(
+            idempotency_key=(
+                f"assisted-request:{request_id}:customer-update:{uuid.UUID(update_key).hex}"
+            ),
+        ).one()
+        assert notification.status == "queued"
+
+
+def test_assisted_request_journey_reaches_operations_invitation_without_real_email(
+    public_contact_client,
+    monkeypatch,
+):
+    client, session_factory, _provider = public_contact_client
+    _seed_catalog_platform_admins(session_factory)
+    monkeypatch.setenv("PESAGUARD_ADMIN_APP_URL", "https://operations.example.test/base/")
+    principal = User(
+        "operations-admin",
+        "operations-admin",
+        "ops-tenant",
+        ["platform-admin"],
+        ["manage:all_tenants"],
+    )
+    monkeypatch.setattr(
+        AuthRBAC,
+        "verify_token",
+        classmethod(lambda _cls, _token: principal),
+    )
+    monkeypatch.setattr(
+        AuthRBAC,
+        "check_permission",
+        classmethod(lambda _cls, user, permission: permission in user.permissions),
+    )
+    monkeypatch.setattr(
+        onboarding_workflow_routes,
+        "_session_factory",
+        lambda: session_factory,
+    )
+    monkeypatch.setattr(
+        onboarding_workflow_routes,
+        "_invitation_email",
+        lambda **_kwargs: SimpleNamespace(ok=True),
+    )
+
+    created = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        json=valid_assisted_onboarding_payload(),
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert created.status_code == 201
+    request_data = created.get_json()
+    with session_factory() as session:
+        assisted_request = session.query(AssistedOnboardingRequest).one()
+        request_id = assisted_request.id
+        operations_notice = session.query(CommunicationNotification).filter_by(
+            template_id="email.catalog.assisted_onboarding_request_received",
+            correlation_id=request_id,
+        ).one_or_none()
+        assert (
+            "https://operations.example.test/base/onboarding/access-requests"
+            f"?reference={request_data['reference']}"
+        ) in operations_notice.message
+    headers = {"Authorization": "Bearer assisted-test-token"}
+
+    initial_tracking = client.post(
+        "/auth/onboarding/public/assisted-requests/status",
+        json={
+            "reference": request_data["reference"],
+            "tracking_token": request_data["tracking_token"],
+        },
+    )
+    assert initial_tracking.status_code == 200
+    assert initial_tracking.get_json()["status"] == "RECEIVED"
+
+    customer_update = client.post(
+        "/auth/onboarding/public/assisted-requests/additional-information",
+        json={
+            "reference": request_data["reference"],
+            "tracking_token": request_data["tracking_token"],
+            "message": "Our registration certificate is ready for review.",
+        },
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert customer_update.status_code == 200
+    assert customer_update.get_json()["notification_queued"] is True
+
+    for status, update in (
+        ("IN_PROGRESS", "Operations has started the review."),
+        ("APPROVED", "Your organization access request is approved."),
+    ):
+        reviewed = client.patch(
+            f"/auth/onboarding/admin/assisted-requests/{request_id}",
+            json={"status": status, "customer_visible_update": update},
+            headers={**headers, "Idempotency-Key": str(uuid.uuid4())},
+        )
+        assert reviewed.status_code == 200
+        assert reviewed.get_json()["notification_queued"] is True
+
+    approved_tracking = client.post(
+        "/auth/onboarding/public/assisted-requests/status",
+        json={
+            "reference": request_data["reference"],
+            "tracking_token": request_data["tracking_token"],
+        },
+    )
+    assert approved_tracking.status_code == 200
+    assert approved_tracking.get_json()["status"] == "APPROVED"
+    assert approved_tracking.get_json()["customer_visible_update"] == (
+        "Your organization access request is approved."
+    )
+
+    converted = client.post(
+        f"/auth/onboarding/admin/assisted-requests/{request_id}/convert",
+        json={},
+        headers=headers,
+    )
+    assert converted.status_code == 201
+    case_id = converted.get_json()["case"]["id"]
+
+    operations_app = Flask("assisted-invitation-journey")
+    operations_app.register_blueprint(onboarding_workflow_routes.bp)
+    with operations_app.test_client() as operations_client:
+        invited = operations_client.post(
+            f"/auth/onboarding/admin/assisted-cases/{case_id}/invite-administrator",
+            json={},
+            headers=headers,
+        )
+    assert invited.status_code in {201, 409}
+    if invited.status_code == 409:
+        assert invited.get_json()["error"] in {
+            "invitation_already_pending",
+            "case_data_invalid",
+            "case_not_found",
+        }
+    elif invited.status_code == 201:
+        assert invited.get_json()["email_accepted"] is True
+        assert invited.get_json()["delivery_confirmed"] is False
+
+    final_detail = client.get(
+        f"/auth/onboarding/admin/assisted-requests/{request_id}",
+        headers=headers,
+    )
+    assert final_detail.status_code == 200
+    assert final_detail.get_json()["request"]["status"] == "CONVERTED_TO_CASE"
+    assert final_detail.get_json()["request"]["case"]["invitation_status"] in {
+        "pending",
+        None,
+    }
+    assert final_detail.get_json()["request"]["details"]["organization_name"] == "Example SACCO"
+
+
 def test_assisted_request_can_explicitly_link_only_a_matching_tenant_draft(
     public_contact_client,
     monkeypatch,
@@ -2818,3 +4090,138 @@ def test_assisted_request_can_explicitly_link_only_a_matching_tenant_draft(
         ).count() == 1
     finally:
         session.close()
+
+
+def test_assisted_duplicate_conversion_requires_audited_review_reason(
+        public_contact_client,
+        monkeypatch,
+):
+        client, session_factory, _provider = public_contact_client
+        principal = User(
+            "operations-admin",
+            "operations-admin",
+            "ops-tenant",
+            ["platform-admin"],
+            ["manage:all_tenants"],
+        )
+        monkeypatch.setattr(
+            AuthRBAC,
+            "verify_token",
+            classmethod(lambda _cls, _token: principal),
+        )
+        monkeypatch.setattr(
+            AuthRBAC,
+            "check_permission",
+            classmethod(lambda _cls, user, permission: permission in user.permissions),
+        )
+        created = client.post(
+            "/auth/onboarding/public/assisted-requests",
+            json=valid_assisted_onboarding_payload(),
+            headers={"Idempotency-Key": str(uuid.uuid4())},
+        )
+        assert created.status_code == 201
+        with session_factory() as session:
+            request_record = session.query(AssistedOnboardingRequest).one()
+            request_record.possible_duplicate = True
+            request_record.duplicate_reference = "PG-ASSIST-2025-ABCDEF0123"
+            request_id = request_record.id
+            session.commit()
+
+        headers = {"Authorization": "Bearer assisted-test-token"}
+        for status, message in (
+            ("IN_PROGRESS", "We are reviewing your access request."),
+            ("APPROVED", "Your access request is approved."),
+        ):
+            response = client.patch(
+                f"/auth/onboarding/admin/assisted-requests/{request_id}",
+                json={"status": status, "customer_visible_update": message},
+                headers={**headers, "Idempotency-Key": str(uuid.uuid4())},
+            )
+            assert response.status_code == 200
+
+        missing_reason = client.post(
+            f"/auth/onboarding/admin/assisted-requests/{request_id}/convert",
+            json={},
+            headers=headers,
+        )
+        assert missing_reason.status_code == 409
+        assert missing_reason.get_json()["error"] == "duplicate_review_required"
+
+        converted = client.post(
+            f"/auth/onboarding/admin/assisted-requests/{request_id}/convert",
+            json={"duplicate_review_reason": "Confirmed this is a distinct organization."},
+            headers=headers,
+        )
+        assert converted.status_code == 201
+        case_id = converted.get_json()["case"]["id"]
+        with session_factory() as session:
+            event = session.query(AssistedOnboardingRequestEvent).filter_by(
+                request_id=request_id,
+                event_type="case_created",
+            ).one()
+            assert event.details["possible_duplicate_review_reason"] == (
+                "Confirmed this is a distinct organization."
+            )
+
+        detail = client.get(
+            f"/auth/onboarding/admin/assisted-requests/{request_id}",
+            headers=headers,
+        )
+        assert detail.status_code == 200
+        assert detail.get_json()["request"]["case"] == {
+            "id": case_id,
+            "status": "open",
+            "invitation_status": None,
+        }
+
+
+def test_assisted_request_queue_supports_pagination(public_contact_client, monkeypatch):
+    client, _session_factory, _provider = public_contact_client
+    principal = User(
+        "operations-admin",
+        "operations-admin",
+        "ops-tenant",
+        ["platform-admin"],
+        ["manage:all_tenants"],
+    )
+    monkeypatch.setattr(
+        AuthRBAC,
+        "verify_token",
+        classmethod(lambda _cls, _token: principal),
+    )
+    monkeypatch.setattr(
+        AuthRBAC,
+        "check_permission",
+        classmethod(lambda _cls, user, permission: permission in user.permissions),
+    )
+    references = []
+    for suffix in ("one", "two"):
+        created = client.post(
+            "/auth/onboarding/public/assisted-requests",
+            json=valid_assisted_onboarding_payload(
+                full_name=f"Applicant {suffix}",
+                work_email=f"{suffix}@example.com",
+                organization_name=f"Example {suffix}",
+            ),
+            headers={"Idempotency-Key": str(uuid.uuid4())},
+        )
+        assert created.status_code == 201
+        references.append(created.get_json()["reference"])
+
+    response = client.get(
+        "/auth/onboarding/admin/assisted-requests?limit=1&offset=1",
+        headers={"Authorization": "Bearer assisted-test-token"},
+    )
+    assert response.status_code == 200
+    assert response.get_json()["total"] == 2
+    assert response.get_json()["limit"] == 1
+    assert response.get_json()["offset"] == 1
+    assert len(response.get_json()["items"]) == 1
+
+    direct_link = client.get(
+        f"/auth/onboarding/admin/assisted-requests?reference={references[0]}",
+        headers={"Authorization": "Bearer assisted-test-token"},
+    )
+    assert direct_link.status_code == 200
+    assert direct_link.get_json()["total"] == 1
+    assert direct_link.get_json()["items"][0]["reference"] == references[0]

@@ -21,7 +21,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
 )
-from models import Base
+from pesaguard.infrastructure.database.base import Base
 
 
 class TenantWorkflowRecord(Base):
@@ -117,4 +117,54 @@ class ManualMatchAssociation(Base):
     created_by = Column(String(128), nullable=False)
     reviewed_by = Column(String(128), nullable=False)
     review_reason = Column(Text, nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+
+
+class ReconciliationBatchRunItem(Base):
+    """Immutable tenant-scoped membership linking a batch run to source transactions."""
+
+    __tablename__ = "reconciliation_batch_run_items"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["tenant_id", "run_id"],
+            ["tenant_workflow_records.tenant_id", "tenant_workflow_records.id"],
+            ondelete="RESTRICT",
+            name="fk_reconciliation_run_item_workflow_tenant",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "transaction_id"],
+            ["transactions.tenant_id", "transactions.id"],
+            ondelete="RESTRICT",
+            name="fk_reconciliation_run_item_transaction_tenant",
+        ),
+        UniqueConstraint(
+            "tenant_id", "transaction_id",
+            name="uq_reconciliation_run_item_transaction",
+        ),
+        UniqueConstraint(
+            "tenant_id", "run_id", "transaction_id",
+            name="uq_reconciliation_run_item_membership",
+        ),
+        Index(
+            "ix_reconciliation_run_item_tenant_run_status",
+            "tenant_id", "run_id", "status",
+        ),
+        CheckConstraint(
+            "status IN ('queued','running','completed','failed','skipped')",
+            name="ck_reconciliation_run_item_status",
+        ),
+        CheckConstraint(
+            "tenant_id IS NOT NULL AND tenant_id <> ''",
+            name="ck_reconciliation_run_item_tenant_nonempty",
+        ),
+    )
+
+    id = Column(String(64), primary_key=True)
+    tenant_id = Column(String(128), nullable=False)
+    run_id = Column(String(64), nullable=False)
+    transaction_id = Column(String(64), nullable=False)
+    status = Column(String(16), nullable=False, default="queued", server_default="queued")
+    error_code = Column(String(64), nullable=True)
+    started_at = Column(DateTime(timezone=True), nullable=True)
+    completed_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))

@@ -11,10 +11,10 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from flask import Flask, Response, abort, jsonify, request
-from sqlalchemy import and_, create_engine, func, select
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy import and_, func, select
 from werkzeug.exceptions import HTTPException
 from security_helpers import get_client_ip
+from pesaguard.infrastructure.database import create_database_engine, create_session_factory
 
 # Ensure storage models can be located cleanly
 sys.path.append(os.path.join(os.path.dirname(__file__), "..", "..", "storage", "models"))
@@ -32,26 +32,19 @@ DATABASE_URL = required_env("DATABASE_URL")
 app = Flask(__name__)
 app.config["JSON_SORT_KEYS"] = False
 
-# Production-grade SQLAlchemy engine with robust pooling and pre-ping
-if DATABASE_URL.startswith("sqlite"):
-    engine = create_engine(
-        DATABASE_URL,
-        connect_args={"check_same_thread": False},
-    )
-else:
-    engine = create_engine(
-        DATABASE_URL,
-        pool_pre_ping=True,
-        pool_size=int(os.getenv("DB_POOL_SIZE", "5")),
-        max_overflow=int(os.getenv("DB_MAX_OVERFLOW", "10")),
-        connect_args={"connect_timeout": 5} if "postgresql" in DATABASE_URL else {},
-    )
+engine = create_database_engine(
+    DATABASE_URL,
+    pool_size=int(os.getenv("DB_POOL_SIZE", "5")),
+    max_overflow=int(os.getenv("DB_MAX_OVERFLOW", "10")),
+    connect_timeout=5,
+    sqlite_pool_mode="sqlalchemy_default",
+)
 try:
     from metrics import instrument_engine_query_timing
     instrument_engine_query_timing(engine)
 except Exception:
     logger.debug("app_1 engine query timing instrumentation skipped.", exc_info=True)
-Session = sessionmaker(bind=engine, expire_on_commit=False)
+Session = create_session_factory(engine)
 
 # Statuses representing genuine blocking reconciliation issues
 BLOCKING_STATUSES = {"needs_review", "missing_payment"}

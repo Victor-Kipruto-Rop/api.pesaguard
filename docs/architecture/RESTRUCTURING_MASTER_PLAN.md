@@ -37,8 +37,11 @@ deleting the local files.
 The tracked backend is concentrated in `pesaguard_backend_pipeline/`, which
 contains over 140 root-level Python modules, an `api/` package, a
 `communications/` package, connectors, workers, migrations, and 180 test
-modules/files. The checkout currently exposes 585 tracked and untracked Python
-files when the local changes are included. There are also 331 Markdown files,
+modules/files. A prior filesystem scan found 682 Python files across `src/`,
+`pesaguard_backend_pipeline/`, `tests/`, and `infra/`, excluding
+`__pycache__`. The expanded inventory also includes root `scripts/` and
+top-level Python files. These counts include tracked and untracked files. There are also
+331 Markdown files,
 36 YAML files, 12 JavaScript files, 56 untracked database files, and deployment,
 SQL, shell, and PowerShell assets. Cache directories and virtual environments
 are not source inventory.
@@ -50,11 +53,16 @@ The inventory counts and representative areas are recorded here so the ledger
 can be completed without treating the large flat package as a single module.
 
 A read-only AST pass parsed the previous 569 Python paths with no syntax/decode
-errors and found 1,287 static internal import edges. The inventory now contains
-585 Python paths after adding the M-Pesa, core, infrastructure, and identity
-domain packages; a fresh AST parse found no syntax/decode errors, but the static import
-graph must be regenerated for this snapshot. The previous scan found 383
-production-path modules without a detected internal
+errors and found 1,287 static internal import edges. The refreshed generated
+inventory covers 719 Python files: 132 canonical, 568 legacy, and 19
+supporting files. The route/deployment inventory records 34 route files and 12
+Compose definitions with 77 service records. Static imports are inventoried in
+`API_SOURCE_INVENTORY.json`, including reverse importer lists and 792 resolved
+internal import edges; unresolved bare imports, dynamic imports, runtime
+registration, deployment commands, and external callers remain outside that
+static graph. The separate file ownership/runtime ledger remains incomplete.
+The previous scan found 383 production-path
+modules without a detected internal
 importer; that set includes migration revisions, scripts, process entrypoints,
 and dynamically registered code, so zero static importers is not evidence
 that a file is dead. Dynamic import, Compose/systemd, Alembic, task-queue, and
@@ -86,9 +94,12 @@ provider delivery have not been exercised.
 
 - **Identity:** `app_4_advanced_features.py`, `auth_rbac.py`,
   `authorization_policy.py`, role/session models, and revocation storage.
-- **Organizations and onboarding:** `tenant_org_routes.py`,
-  `tenant_organization_service.py`, `tenant_settings*`, and onboarding routes,
-  intake, and models.
+- **Organizations and onboarding:** the organization service and route
+  blueprint live under `src/pesaguard/modules/organizations/`; legacy
+  `tenant_org_routes.py` and `tenant_organization_service.py` imports remain
+  adapters. The dashboard injects its session factory through a Flask extension.
+  Tenant settings and onboarding routes, intake, and models remain partly
+  legacy-owned.
 - **Transactions and M-Pesa:** transaction routes/lifecycle, `mpesa_*`,
   Daraja routing, operation callbacks, connectors, and the two Flask app
   registrations.
@@ -112,28 +123,40 @@ before its final disposition is marked.
 
 ### Persistence, workers, integration, and operations
 
-- Primary SQLAlchemy models live in `models.py`; authentication revocation,
-  audit, workflow, and communications maintain metadata that Alembic
-  explicitly aggregates.
-- Engines/session factories are independently constructed in the dashboard,
-  auth, webhook/event-store, health, and worker paths. There is no single
-  transaction/session owner yet. A repository search found 263 `create_engine`,
-  `sessionmaker`, or `scoped_session` occurrences in 76 Python files including
-  tests and operations scripts; this is a search count, not a count of live
-  production pools.
-- Alembic is under `pesaguard_backend_pipeline/alembic/`; the checked-out
-  current head is `20261235_access_request_duplicate_review`. This additional
-  revision was untracked before this restructuring work. Preserve history and
-  do not infer that the expected prior revision is the current head.
-- Redis clients are created by rate limiting, health, event, service-auth,
-  Daraja OAuth, queue, and worker code. Queue and retry semantics are
-  distributed. A focused search found direct Redis/RQ construction in 13
-  runtime files; classify lazy clients separately from process-owned pools
-  before consolidating them.
+- The shared SQLAlchemy `Base` lives in
+  `src/pesaguard/infrastructure/database/base.py`; legacy `models.py`
+  re-exports the same object. Audit, workflow, and communications models use
+  that shared base; authentication revocation retains a separate metadata
+  base that Alembic explicitly aggregates.
+- Engine and session-factory construction use shared constructors under
+  `src/pesaguard/infrastructure/database/` across the identified API, worker,
+  health-check, event-store, and operational-script paths. The current source
+  scan finds direct SQLAlchemy `create_engine` only in the canonical engine
+  constructor. Dashboard primary/replica routing and read-only fallback remain
+  specialized adapters. Metadata aggregation, transaction policy, and a
+  complete process lifecycle review remain open.
+- Alembic is under `pesaguard_backend_pipeline/alembic/`; the current head is
+  `20261243_import_submission_correlation`. Preserve revision history and
+  verify the head against the checked-out tree before migration operations.
+- Redis client construction uses the shared
+  `src/pesaguard/infrastructure/cache/redis.py` factory across identified
+  runtime callers; client caching and shutdown remain capability-owned. RQ
+  configuration and lifecycle compatibility remain in the canonical registry,
+  while queue producers and handlers have been extracted by capability. The
+  cross-domain RQ task registry now lives at
+  `src/pesaguard/workers/rq_tasks.py`; the legacy
+  `pesaguard_backend_pipeline.background_tasks` path is an identity-preserving
+  adapter. Queue names, retry settings, and job IDs are unchanged.
+  Notification event queueing and its handler now live under
+  `src/pesaguard/workers/notifications/event_queue.py`; the reconciliation
+  worker imports this domain module directly, while the historical task
+  attributes remain re-exported.
 - Production Compose includes webhook receiver, dashboard API,
   reconciliation, workflow scheduler, RQ, and communications processes.
-  Additional workers and timers exist; their production status requires
-  command/reference tracing.
+  The generated route/deployment inventory records 77 service definitions
+  across 12 Compose files and six systemd files, including two pairs with
+  duplicate parsed definitions. Additional workers and timers still require
+  production-host command/reference tracing.
 - Daraja, provider credential storage, callbacks, and email delivery are
   existing integrations. Do not invent another provider.
 - Docker, Nginx, systemd, environment examples, monitoring, CI, and operations
@@ -218,18 +241,78 @@ The manual-matching route itself is implemented and passed its focused route
 test at `/api/v1/manual-matching/candidates`; the remaining contract failure
 is in cross-source contract registration/comparison and was not rewritten
 because OpenAPI and runtime files have unrelated dirty edits in the checkout.
-That failure is historical: the latest full run of the checkout after the
-EventStore and workflow-worker shared database changes completed with
-**1532 passed, 24 skipped, 2 warnings, and 2 subtests passed**. The focused
-database/workflow selector passed **25 tests** after the worker change. Later
-dashboard and identity/OAuth engine/session migrations passed focused
-selectors: **66** dashboard session-routing/database tests and **69**
-identity/session/database tests. The full suite must be rerun after these
-latest changes. Compose configuration passed, and Alembic reports
-`20261243_import_submission_correlation` as head. API/worker images from
-before the latest changes excluded local DB artifacts and passed import
-checks; rebuild them from current source. These are local checks, not a
-staging or production deployment.
+The first full run after dashboard and identity/OAuth engine/session migration
+found one canonical ASGI import failure: workflow models were imported under
+both top-level and package-qualified names, attempting to register the same
+SQLAlchemy tables twice. The dashboard now imports through the package-qualified
+name; the existing subprocess regression test passes.
+
+The latest complete local suite, after the import fix and expanded shared
+database migration across identity, FCM, retention, metrics, scheduled
+workflows/reports, connectors, and batch-import workers, completed with
+**1545 passed, 24 skipped, 2 warnings, and 2 subtests passed**. Focused
+selectors passed: identity revocation/canonical database (**63**), dashboard
+session-routing/database (**66**), identity/session/database (**69**), worker
+database (**25**), scheduled reports/workflows (**52 plus 2 subtests**),
+connector lifecycle (**16**), batch/worker lifecycle (**29**), and canonical
+reporting compatibility (**2**).
+
+API and worker images rebuilt from the current source. Canonical ASGI identity
+and notification, FCM, scheduled worker, and canonical reporting imports
+passed, and the API image contained no SQLite database files. Compose config,
+architecture checks,
+`git diff --check`, and Alembic head
+`20261243_import_submission_correlation` passed. Ruff passed on touched
+infrastructure, connector, worker, and focused regression-test code; targeted
+metrics/notification checks exclude their unrelated pre-existing
+unused-import, unused-variable, and boolean-comparison findings. These are
+local checks only, not a staging or production deployment.
+
+The cross-domain RQ task registry was then moved to
+`src/pesaguard/workers/rq_tasks.py`, with both the top-level and
+package-qualified legacy module paths preserved as identity aliases. Its
+historical task attributes remain importable. Focused compatibility, outbox,
+readiness, and architecture tests passed (**33 passed**). The first full run
+found a bare legacy `environment` import in the new source module; after
+switching to the package-qualified compatibility module, the full suite passed
+with **1561 passed, 24 skipped, 2 warnings, and 2 subtests passed**.
+
+The organization route blueprint was also changed to resolve its session
+factory from the host Flask application's extensions instead of importing
+`app_2`. Focused organization, tenant, and architecture tests passed (**23
+passed**), and the complete suite passed with **1563 passed, 24 skipped, 2
+warnings, and 2 subtests passed**. API and worker images were rebuilt;
+the API's canonical ASGI import and organization session-injection smoke check,
+worker compatibility imports, and Compose configuration all passed with
+disposable development settings. Temporary image tags were removed.
+
+Notification event queueing and its handler were extracted to
+`src/pesaguard/workers/notifications/event_queue.py`; the reconciliation worker
+now imports this module directly, while the old RQ task names remain
+re-exported. Focused queue, identity, and outbox tests passed (**9 passed**).
+At that point, the full suite completed with **1565 passed, 24 skipped, 2
+warnings, and 2 subtests passed**. API and worker images were rebuilt, the historical RQ
+handler path resolved in the worker image, the canonical ASGI entrypoint
+resolved in the API image, and Compose validation passed. Temporary tags were
+removed after the smoke checks.
+
+Reconciliation request queueing now lives in
+`src/pesaguard/workers/reconciliation/queue.py`, and transaction routes import
+that module directly. The historical RQ registry re-exports the same function.
+The stable tenant/transaction/idempotency-derived job ID, duplicate-job check,
+timeout, retry schedule, and failure callback are covered by focused tests.
+Queue, transaction route, notification queue, and legacy import selectors
+passed (**31 passed**); the full suite then passed with **1567 passed, 24
+skipped, 2 warnings, and 2 subtests passed**. After that source change,
+Compose configuration validation and both API/worker image builds passed. The
+API image imported the canonical ASGI app with isolated development settings;
+the worker image resolved the legacy RQ module to the canonical registry and
+confirmed the reconciliation queue alias.
+
+Private Developer Platform/Core HMAC/JWT authentication now lives in
+`src/pesaguard/modules/identity/service_auth.py`. Dashboard bridge routes import
+the canonical module, and the legacy import path preserves module identity.
+Thirty-nine focused developer-key/service-auth tests passed.
 
 ## B. Target architecture
 
@@ -312,8 +395,8 @@ is authorized by this draft.
 
 For final acceptance, expand this table to one row per source/configuration/test
 file. Record an explicit disposition (`Keep`, `Move`, `Merge`, `Refactor`,
-`Replace`, or `Delete after verification`) and evidence for each. The 585-path
-count is a current inventory aid, not a completed migration ledger.
+`Replace`, or `Delete after verification`) and evidence for each. The recorded
+path-count snapshot is an inventory aid, not a completed migration ledger.
 
 ## D. Sequential implementation phases
 
@@ -322,22 +405,22 @@ marked complete.
 
 | Phase | Objective and main tasks | Dependencies and risks | Required verification | Status |
 |---|---|---|---|---|
-| 1. Repository audit | Trace all source/config/test files, entrypoints, imports, dynamic registrations, deployment commands, workers, DB/session/model ownership, and production contracts; finish file ledger | Large flat package; untracked work and external callers make deletion risky | Inventory completeness check, import graph, Compose/systemd command map | **In progress: topology is documented, but the per-file ledger and runtime/import graph are provisional** |
-| 2. Baseline and compatibility | Establish baseline and separate pre-existing failures from regressions; capture active deployment interfaces | Checkout contains pre-existing dirty changes and extra migrations | Full pytest, Alembic heads/history, Compose config, Docker baseline | **Latest full suite before dashboard and identity/OAuth engine changes: 1532 passed, 24 skipped, 2 warnings, 2 subtests; rerun required after those changes** |
+| 1. Repository audit | Trace all source/config/test files, entrypoints, imports, dynamic registrations, deployment commands, workers, DB/session/model ownership, and production contracts; finish file ledger | Large flat package; untracked work and external callers make deletion risky | Inventory completeness check, import graph, Compose/systemd command map | **Improved: machine-generated source, route, entrypoint and Compose inventories exist; dynamic registrations, external callers and per-file runtime ownership remain unverified** |
+| 2. Baseline and compatibility | Establish baseline and separate pre-existing failures from regressions; capture active deployment interfaces | Checkout contains pre-existing dirty changes and extra migrations | Full pytest, Alembic heads/history, Compose config, Docker baseline | **Full suite after notification-model extraction: 1591 passed, 24 skipped, 2 warnings, 2 subtests; subsequent canonical import selector: 192 passed, 2 subtests; latest API/worker images rebuilt and smoke-tested, API `/livez` and worker imports passed, Compose configurations and Alembic head confirmed; live deployment interfaces remain unverified** |
 | 3. Master plan | Save and maintain this codebase-specific plan before remaining moves | Earlier status entries overstated completion and conflicted with the audit | Review plan against source and update statuses after each phase | **In progress: phase claims are being reconciled; inventory remains provisional** |
 | 4. Canonical composition | One canonical FastAPI object, compatibility import, health/docs/security and explicit route composition | Avoid removing Flask capabilities or changing production process topology | Import identity, route parity, health, Docker startup | **Partial: canonical ASGI composition and compatibility entrypoint exist; Flask route ownership and lifecycle remain mixed** |
 | 5. Configuration, security, lifecycle | One typed settings source, startup validation, centralized auth policy and lifecycle ownership | Secret requirements, import-time startup, environment compatibility | Required/missing config matrix, OAuth/state, auth/session, startup/shutdown tests | **Partial: config and identity/RBAC extraction exist; OAuth route composition, shared policy, and lifecycle ownership remain** |
-| 6. Database and persistence | One engine/session provider and explicit transaction policy; domain model ownership without rewriting history | Multiple metadata bases/session factories, read-only routing, migration drift | Alembic graph, model metadata, rollback, concurrent/tenant tests | **In progress: shared constructors now serve EventStore, workflow worker, dashboard primary/replica engines and common sessions, and identity/OAuth engine/session; other workers/stores, metadata ownership, and transaction policies remain** |
-| 7. Identity, organizations, onboarding | Extract account/session/OAuth, membership, onboarding workflows and policies | Google OAuth, existing sessions, staged registration, dirty user changes | OAuth contract, session revocation, onboarding lifecycle, cross-tenant tests | **Partial: auth/RBAC and organization lifecycle have canonical modules; OAuth and onboarding route ownership remain in legacy composition** |
+| 6. Database and persistence | One engine/session provider and explicit transaction policy; domain model ownership without rewriting history | Multiple metadata bases/session factories, read-only routing, migration drift | Alembic graph, model metadata, rollback, concurrent/tenant tests | **In progress: canonical shared Base, constructors, metadata aggregation, and Support, risk, and notification/communications models are in place; other domain models, transaction policy, and full lifecycle inventory remain; offline SQL rendering is blocked by a historical migration's schema inspection** |
+| 7. Identity, organizations, onboarding | Extract account/session/OAuth, membership, onboarding workflows and policies | Google OAuth, existing sessions, staged registration, dirty user changes | OAuth contract, session revocation, onboarding lifecycle, cross-tenant tests | **Partial: auth/RBAC, internal service authentication, Google ID-token verification, hashed OAuth state, account linking/session persistence, OTP issuance/verification, organization service/routes, and onboarding route logic have canonical modules; OAuth request/cookie/redirect orchestration and Flask hosting remain** |
 | 8. Transactions, ingestion, Daraja | Extract transaction/ingestion domains and provider adapters; preserve callbacks and retries | Webhook source validation, idempotency, parser contracts, external provider | Callback replay, malformed payloads, import boundaries, route parity | **Partial: transaction routes, selected ingestion logic, M-Pesa operations/config/STK and callbacks are extracted; remaining routes, persistence and provider code are legacy-owned** |
-| 9. Reconciliation, matching, exceptions, risk | Move algorithms/services with stable transaction semantics | Existing algorithms and direct SQL paths; no speculative rewrites | Existing golden/regression tests, deterministic replay, tenant scoping | **Partial: selected algorithms and lifecycle modules moved; orchestration, persistence, route ownership and full dependency mapping remain** |
-| 10. Notifications, reporting, audit, support | Consolidate domain ownership and provider semantics | Current `communications/` package and legacy notifiers overlap | Failover/idempotency, exports, audit immutability, support access | **Incomplete: communications remains mostly in its existing package; audit/support/reporting extraction was rolled back and is not complete** |
-| 11. Workers, queues, events, schedulers | Organize entrypoints and share application services/resources | Preserve queue names, IDs, retry/scheduling, VPS memory | Worker import/startup, retry, shutdown, replay and Compose tests | **Partial: several canonical worker entrypoints and aliases exist; workflow-worker DB lifecycle uses the shared provider, but other worker resources and service reuse remain** |
-| 12. API routing and compatibility | Version routes and reduce Flask to explicit adapters, then remove only verified obsolete layers | Existing external paths and standalone webhook process | Contract tests, route comparison, deployment config review | **Incomplete: canonical ASGI entry exists, but major Flask route aggregation and compatibility ownership remain** |
-| 13. Observability and health | Centralize logging/metrics/tracing/health with existing semantics | Per-process instrumentation and multiprocess metrics | `/livez`, `/readyz`, `/health`, sanitized logs, metrics checks | **Partial: existing observability contracts are tested; initialization and resource ownership remain distributed** |
-| 14. Security and tenant isolation | Review auth, permissions, CORS/proxy, callback authenticity, tenant data access | Broad attack surface; code inspection alone is insufficient | Negative cross-tenant and privilege tests; OAuth/callback contracts | **Partial: focused local security/tenant selectors pass; no complete security review or provider/host validation was performed** |
+| 9. Reconciliation, matching, exceptions, risk | Move algorithms/services with stable transaction semantics | Existing algorithms and direct SQL paths; no speculative rewrites | Existing golden/regression tests, deterministic replay, tenant scoping | **Partial: explainable fraud-assessment persistence and selected algorithms/lifecycle modules are canonical; reconciliation/matching orchestration, broader risk workflows/routes, and full dependency mapping remain** |
+| 10. Notifications, reporting, audit, support | Consolidate domain ownership and provider semantics | Current `communications/` package and legacy notifiers overlap | Failover/idempotency, exports, audit immutability, support access | **Partial: 18 notification/communications ORM models, canonical callers, public contact/request routes and lifecycle, and 18 Support ORM models are canonical with legacy aliases; scheduled reports and append-only audit implementation are canonical; Cloudflare R2 has a canonical infrastructure adapter; reporting analytics and selected exception/reporting routes now have canonical ownership; provider orchestration, audit route/persistence ownership, and remaining support dependencies are partial** |
+| 11. Workers, queues, events, schedulers | Organize entrypoints and share application services/resources | Preserve queue names, IDs, retry/scheduling, VPS memory | Worker import/startup, retry, shutdown, replay and Compose tests | **Partial: RQ registry is reduced to shared configuration/lifecycle and identity-preserving compatibility aliases; transaction event/outbox/dead-letter, reconciliation, M-Pesa, onboarding, notification, batch-import and report worker logic is capability-owned; FCM and scheduled workflow workers now have canonical modules and compatibility commands; remaining resource ownership, service reuse, scheduler topology and live startup remain** |
+| 12. API routing and compatibility | Version routes and reduce Flask to explicit adapters, then remove only verified obsolete layers | Existing external paths and standalone webhook process | Contract tests, route comparison, deployment config review | **Incomplete: canonical ASGI entry exists and reporting plus selected discrepancy/incident routes are domain-owned; major Flask route aggregation and compatibility ownership remain** |
+| 13. Observability and health | Centralize logging/metrics/tracing/health with existing semantics | Per-process instrumentation and multiprocess metrics | `/livez`, `/readyz`, `/health`, sanitized logs, metrics checks | **Partial: health, metrics, structured logging, and tracing have canonical infrastructure modules and compatibility imports; initialization and resource ownership remain distributed** |
+| 14. Security and tenant isolation | Review auth, permissions, CORS/proxy, callback authenticity, tenant data access | Broad attack surface; code inspection alone is insufficient | Negative cross-tenant and privilege tests; OAuth/callback contracts | **Partial: request-security primitives are canonical and focused security/tenant selectors pass; no complete security review or provider/host validation was performed** |
 | 15. Cleanup | Remove only proven unused code/dependencies and publish cleanup report | External callers and deployment references not exhaustively known | Reference graph, tests, deployment evidence, `FILE_CLEANUP_REPORT.md` | **Incomplete: risky files and user-owned artifacts are deliberately retained; no complete usage ledger supports deletion** |
-| 16. Regression/integration | Run domain, integration, security, worker, migration, API and Docker checks | Local baseline failures and external infrastructure unavailable | Full suite and controlled integration environment | **Local full suite passes; image/Compose/migration and deployment-like checks must be rerun against the current checkout** |
+| 16. Regression/integration | Run domain, integration, security, worker, migration, API and Docker checks | Local baseline failures and external infrastructure unavailable | Full suite and controlled integration environment | **Latest local full suite passes (1533 passed, 24 skipped, 2 warnings, 2 subtests); Support model/migration tests (159), R2/caller tests (67), Alembic head, architecture guard, Ruff, current API/worker image builds, API `/livez`, worker imports, and base/full/production Compose validation pass; offline SQL render stops at a historical inspection-dependent revision; controlled staging/production checks remain** |
 | 17. Final audit | Re-run inventory and verify every file disposition and compatibility contract | Depends on all migrations and cleanup | No unresolved imports, route/worker/migration checks | **Not started: current inventory and static import counts are explicitly provisional** |
 | 18. Final reporting | Produce truthful final status and release/rollback instructions | No deployment authorization or live VPS access | Final report links to executed evidence only | **In progress: this plan records incomplete work; production readiness has not been established** |
 
@@ -416,9 +499,10 @@ for this work. Local checks cannot establish those external contracts.
 
 ## H. Per-file Python inventory (provisional)
 
-The following 585 Python paths are explicitly accounted for. The
-target column is provisional, not approval to move files. Each stays at its
-current path until its callers, runtime registrations, and tests are traced.
+The source inventory and filesystem census are refreshed snapshots, not a
+complete ownership/runtime ledger. The target column is not approval to move
+files. Each stays at its current path until its callers, runtime registrations,
+and tests are traced. Refresh both inventories before the final audit.
 Static imports are resolved from the checked-out Python AST; this can miss
 dynamic imports, import aliases, environment-driven loading, CLI commands,
 Alembic revision strings, and external callers. Verify those before acting.
@@ -437,7 +521,8 @@ Alembic revision strings, and external callers. Verify those before acting.
 | `performance/benchmarks/report.py` | Keep in current operational/support location pending command tracing | Keep pending command trace | Imports: none detected. CI, systemd, Compose, runbook, and script reference checks |
 | `performance/benchmarks/sample_prometheus.py` | Keep in current operational/support location pending command tracing | Keep pending command trace | Imports: `performance/benchmarks/report.py`. CI, systemd, Compose, runbook, and script reference checks |
 | `pesaguard_backend_pipeline/__init__.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `pesaguard_backend_pipeline/environment.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
-| `pesaguard_backend_pipeline/action_audit.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `pesaguard_backend_pipeline/communications/models.py`, `pesaguard_backend_pipeline/models.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
+| `pesaguard_backend_pipeline/action_audit.py` | `src/pesaguard/modules/audit/action_audit.py` | Identity-preserving adapter; keep current model metadata and migration aggregation unchanged | 40 focused audit/retention tests and 1560-test full suite passed |
+| `pesaguard_backend_pipeline/tests/test_action_audit_module_identity.py` | `tests/` layout by purpose, after fixture/import audit | Keep focused compatibility regression test | Legacy/canonical audit module identity |
 | `pesaguard_backend_pipeline/admin_api.py` | Compatibility alias to `src/pesaguard/modules/platform_admin/api.py` | Keep alias until callers migrate | Imports: `src/pesaguard/modules/platform_admin/__init__.py`, `src/pesaguard/modules/platform_admin/api.py`. Module identity and authorization/route tests |
 | `pesaguard_backend_pipeline/advanced_reconciliation_algorithms.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: none detected. Static/dynamic callers, DB/config/queue dependencies, focused tests |
 | `pesaguard_backend_pipeline/aggregation_service.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `pesaguard_backend_pipeline/communications/models.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
@@ -586,7 +671,7 @@ Alembic revision strings, and external callers. Verify those before acting.
 | `pesaguard_backend_pipeline/audit_events.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `pesaguard_backend_pipeline/action_audit.py`, `pesaguard_backend_pipeline/event_bus.py`, `pesaguard_backend_pipeline/producer.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
 | `pesaguard_backend_pipeline/auth_rbac.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `pesaguard_backend_pipeline/authorization_policy.py`, `pesaguard_backend_pipeline/communications/models.py`, `pesaguard_backend_pipeline/environment.py`, `pesaguard_backend_pipeline/logging_utils.py`, `pesaguard_backend_pipeline/metrics.py`, `pesaguard_backend_pipeline/models.py`, `pesaguard_backend_pipeline/security_helpers.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
 | `pesaguard_backend_pipeline/authorization_policy.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: none detected. Static/dynamic callers, DB/config/queue dependencies, focused tests |
-| `pesaguard_backend_pipeline/background_tasks.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `performance/benchmarks/redis.py`, `pesaguard_backend_pipeline/alerting_service.py`, `pesaguard_backend_pipeline/batch_ingestion.py`, `pesaguard_backend_pipeline/communications/models.py`, `pesaguard_backend_pipeline/data_protection.py`, `pesaguard_backend_pipeline/environment.py`, `pesaguard_backend_pipeline/event_store.py`, `pesaguard_backend_pipeline/metrics.py`, `pesaguard_backend_pipeline/observability.py`, `pesaguard_backend_pipeline/producer.py`, `pesaguard_backend_pipeline/tenant_settings.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
+| `pesaguard_backend_pipeline/background_tasks.py` | Compatibility import to `src/pesaguard/workers/rq_tasks.py` | Identity-preserving adapter; historical task attributes remain importable | Legacy import identity, RQ job-reference, queue-contract tests |
 | `pesaguard_backend_pipeline/backup_postgres.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `pesaguard_backend_pipeline/environment.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
 | `pesaguard_backend_pipeline/base_connector.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `pesaguard_backend_pipeline/expected_ledger.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
 | `pesaguard_backend_pipeline/batch_events.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `pesaguard_backend_pipeline/event_bus.py`, `pesaguard_backend_pipeline/producer.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
@@ -617,7 +702,7 @@ Alembic revision strings, and external callers. Verify those before acting.
 | `pesaguard_backend_pipeline/communications/governor.py` | Classify between `modules/notifications/` and `integrations/email/` | Keep pending provider trace | Imports: `pesaguard_backend_pipeline/communications/core/enums.py`. Provider contracts, retries, idempotency, imports |
 | `pesaguard_backend_pipeline/communications/incidents.py` | Classify between `modules/notifications/` and `integrations/email/` | Keep pending provider trace | Imports: `pesaguard_backend_pipeline/communications/models.py`. Provider contracts, retries, idempotency, imports |
 | `pesaguard_backend_pipeline/communications/mailer.py` | Classify between `modules/notifications/` and `integrations/email/` | Keep pending provider trace | Imports: `pesaguard_backend_pipeline/communications/core/enums.py`, `pesaguard_backend_pipeline/communications/core/exceptions.py`, `pesaguard_backend_pipeline/communications/core/interfaces.py`, `pesaguard_backend_pipeline/communications/providers/factory.py`, `pesaguard_backend_pipeline/email_branding.py`. Provider contracts, retries, idempotency, imports |
-| `pesaguard_backend_pipeline/communications/models.py` | Classify between `modules/notifications/` and `integrations/email/` | Keep pending provider trace | Imports: `pesaguard_backend_pipeline/models.py`. Provider contracts, retries, idempotency, imports |
+| `pesaguard_backend_pipeline/communications/models.py` | Compatibility adapter re-exporting `src/pesaguard/modules/notifications/models.py` | Keep while legacy callers or external imports remain | Bare/qualified import identity, class identity, metadata registration, and focused communications/auth/support tests |
 | `pesaguard_backend_pipeline/communications/operations_routes.py` | Classify between `modules/notifications/` and `integrations/email/` | Keep pending provider trace | Imports: `pesaguard_backend_pipeline/communications/campaigns.py`, `pesaguard_backend_pipeline/communications/core/state_machine.py`, `pesaguard_backend_pipeline/communications/cost.py`, `pesaguard_backend_pipeline/communications/flags.py`, `pesaguard_backend_pipeline/communications/incidents.py`, `pesaguard_backend_pipeline/communications/models.py`, `pesaguard_backend_pipeline/communications/outbox.py`, `pesaguard_backend_pipeline/communications/policy.py`, `pesaguard_backend_pipeline/communications/providers/email.py`, `pesaguard_backend_pipeline/communications/providers/health.py`, `pesaguard_backend_pipeline/communications/webhooks.py`. Provider contracts, retries, idempotency, imports |
 | `pesaguard_backend_pipeline/communications/outbox.py` | Classify between `modules/notifications/` and `integrations/email/` | Keep pending provider trace | Imports: `pesaguard_backend_pipeline/communications/core/state_machine.py`, `pesaguard_backend_pipeline/communications/models.py`. Provider contracts, retries, idempotency, imports |
 | `pesaguard_backend_pipeline/communications/policy.py` | Classify between `modules/notifications/` and `integrations/email/` | Keep pending provider trace | Imports: `pesaguard_backend_pipeline/communications/core/enums.py`, `pesaguard_backend_pipeline/communications/domain.py`, `pesaguard_backend_pipeline/communications/models.py`. Provider contracts, retries, idempotency, imports |
@@ -676,19 +761,19 @@ Alembic revision strings, and external callers. Verify those before acting.
 | `pesaguard_backend_pipeline/fastapi_app.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `src/pesaguard/main.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
 | `pesaguard_backend_pipeline/fraud_events.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `pesaguard_backend_pipeline/event_bus.py`, `pesaguard_backend_pipeline/fraud_risk_engine.py`, `pesaguard_backend_pipeline/producer.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
 | `pesaguard_backend_pipeline/fraud_risk_engine.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `pesaguard_backend_pipeline/algorithmic_intelligence.py`, `pesaguard_backend_pipeline/communications/models.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
-| `pesaguard_backend_pipeline/health.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `performance/benchmarks/redis.py`, `pesaguard_backend_pipeline/environment.py`, `pesaguard_backend_pipeline/metrics.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
+| `pesaguard_backend_pipeline/health.py` | `src/pesaguard/infrastructure/observability/health.py` | Compatibility adapter; implementation moved with module-identity regression coverage | Imports: canonical observability implementation. Health/readiness and legacy import identity tests |
 | `pesaguard_backend_pipeline/idempotency.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: none detected. Static/dynamic callers, DB/config/queue dependencies, focused tests |
 | `pesaguard_backend_pipeline/infra/configure.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: none detected. Static/dynamic callers, DB/config/queue dependencies, focused tests |
 | `pesaguard_backend_pipeline/infra/tests/test_configuration.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: none detected. Static/dynamic callers, DB/config/queue dependencies, focused tests |
 | `pesaguard_backend_pipeline/ingestion.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `pesaguard_backend_pipeline/event_store.py`, `pesaguard_backend_pipeline/idempotency.py`, `pesaguard_backend_pipeline/normalization.py`, `pesaguard_backend_pipeline/schema_validation.py`, `pesaguard_backend_pipeline/source_contracts.py`, `pesaguard_backend_pipeline/validators.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
 | `pesaguard_backend_pipeline/init_db.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `pesaguard_backend_pipeline/environment.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
-| `pesaguard_backend_pipeline/internal_service_auth.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `performance/benchmarks/redis.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
+| `pesaguard_backend_pipeline/internal_service_auth.py` | `src/pesaguard/modules/identity/service_auth.py` | Identity-preserving adapter; dashboard routes now import canonical module | 39 developer-key/service-auth tests passed; import identity and full-suite verification pending |
 | `pesaguard_backend_pipeline/lifecycle.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: none detected. Static/dynamic callers, DB/config/queue dependencies, focused tests |
 | `pesaguard_backend_pipeline/lifecycle_events.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `pesaguard_backend_pipeline/event_bus.py`, `pesaguard_backend_pipeline/event_store.py`, `pesaguard_backend_pipeline/lifecycle.py`, `pesaguard_backend_pipeline/producer.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
 | `pesaguard_backend_pipeline/lineage.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `pesaguard_backend_pipeline/communications/models.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
 | `pesaguard_backend_pipeline/localization_utils.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: none detected. Static/dynamic callers, DB/config/queue dependencies, focused tests |
-| `pesaguard_backend_pipeline/logging_utils.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: none detected. Static/dynamic callers, DB/config/queue dependencies, focused tests |
-| `pesaguard_backend_pipeline/metrics.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `performance/benchmarks/redis.py`, `pesaguard_backend_pipeline/communications/models.py`, `pesaguard_backend_pipeline/environment.py`, `pesaguard_backend_pipeline/event_bus.py`, `pesaguard_backend_pipeline/logging_utils.py`, `pesaguard_backend_pipeline/observability.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
+| `pesaguard_backend_pipeline/logging_utils.py` | `src/pesaguard/infrastructure/observability/logging.py` | Compatibility adapter; implementation moved with module-identity regression coverage | Imports: standard-library logging/context APIs. Correlation-context and legacy import identity tests |
+| `pesaguard_backend_pipeline/metrics.py` | `src/pesaguard/infrastructure/observability/metrics.py` | Compatibility adapter; implementation moved; further decomposition remains a candidate because it is broad | Imports: legacy application and infrastructure adapters. Telemetry, Redis-recovery, and legacy import identity tests |
 | `pesaguard_backend_pipeline/models.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: none detected. Static/dynamic callers, DB/config/queue dependencies, focused tests |
 | `pesaguard_backend_pipeline/mpesa_configuration.py` | `src/pesaguard/integrations/mpesa/configuration.py` | Retain compatibility adapter; implementation moved and class identity test added | Imports: `src/pesaguard/integrations/mpesa/configuration.py`. Legacy imports, encryption and provider-configuration tests |
 | `pesaguard_backend_pipeline/mpesa_integration_service.py` | `src/pesaguard/integrations/mpesa/integrations.py` | Compatibility adapter; implementation moved and class identity test added | Imports: `src/pesaguard/integrations/mpesa/integrations.py`. Legacy imports, lifecycle and service detection tests |
@@ -697,7 +782,7 @@ Alembic revision strings, and external callers. Verify those before acting.
 | `pesaguard_backend_pipeline/mpesa_stk_service.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `pesaguard_backend_pipeline/communications/models.py`, `pesaguard_backend_pipeline/event_store.py`, `pesaguard_backend_pipeline/ingestion.py`, `pesaguard_backend_pipeline/mpesa_configuration.py`, `pesaguard_backend_pipeline/validators.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
 | `pesaguard_backend_pipeline/normalization.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: none detected. Static/dynamic callers, DB/config/queue dependencies, focused tests |
 | `pesaguard_backend_pipeline/notifier.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `pesaguard_backend_pipeline/alert_template_loader.py`, `pesaguard_backend_pipeline/communications/mailer.py`, `pesaguard_backend_pipeline/email_branding.py`, `pesaguard_backend_pipeline/localization_utils.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
-| `pesaguard_backend_pipeline/observability.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `pesaguard_backend_pipeline/environment.py`, `pesaguard_backend_pipeline/logging_utils.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
+| `pesaguard_backend_pipeline/observability.py` | `src/pesaguard/infrastructure/observability/tracing.py` | Compatibility adapter; implementation moved with module-identity regression coverage | Imports: canonical logging and environment modules, optional OpenTelemetry/Sentry adapters. Trace/Sentry and legacy import identity tests |
 | `pesaguard_backend_pipeline/on_call_service.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `pesaguard_backend_pipeline/communications/models.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
 | `pesaguard_backend_pipeline/onboarding_roles.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: none detected. Static/dynamic callers, DB/config/queue dependencies, focused tests |
 | `pesaguard_backend_pipeline/onboarding_workflow_routes.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `pesaguard_backend_pipeline/app_4_advanced_features.py`, `pesaguard_backend_pipeline/auth_rbac.py`, `pesaguard_backend_pipeline/communications/mailer.py`, `pesaguard_backend_pipeline/communications/models.py`, `pesaguard_backend_pipeline/data_protection.py`, `pesaguard_backend_pipeline/onboarding_roles.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
@@ -718,10 +803,10 @@ Alembic revision strings, and external callers. Verify those before acting.
 | `pesaguard_backend_pipeline/operations/run_load_test.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `pesaguard_backend_pipeline/reconciliation_engine.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
 | `pesaguard_backend_pipeline/operations/run_postgres_load_test.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `performance/benchmarks/report.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
 | `pesaguard_backend_pipeline/operations/run_restore_drill.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: none detected. Static/dynamic callers, DB/config/queue dependencies, focused tests |
-| `pesaguard_backend_pipeline/operations/scheduled_reports.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `pesaguard_backend_pipeline/communications/models.py`, `pesaguard_backend_pipeline/environment.py`, `pesaguard_backend_pipeline/localization_utils.py`, `pesaguard_backend_pipeline/metrics.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
+| `pesaguard_backend_pipeline/operations/scheduled_reports.py` | `src/pesaguard/modules/reporting/scheduled_reports.py` | Compatibility adapter; preserves direct script and import paths | Imports canonical report module; verify scheduled command and tenant-scoped report tests |
 | `pesaguard_backend_pipeline/operations/seed_staging_data.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `pesaguard_backend_pipeline/communications/models.py`, `pesaguard_backend_pipeline/localization_utils.py`, `pesaguard_backend_pipeline/models.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
 | `pesaguard_backend_pipeline/operations/validate_restore.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: none detected. Static/dynamic callers, DB/config/queue dependencies, focused tests |
-| `pesaguard_backend_pipeline/otel_tracing.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `pesaguard_backend_pipeline/observability.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
+| `pesaguard_backend_pipeline/otel_tracing.py` | Shared tracing compatibility façade | Keep; re-exports canonical tracing operations | Imports: `pesaguard_backend_pipeline/observability.py`. Trace propagation contract tests |
 | `pesaguard_backend_pipeline/partitioning.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: none detected. Static/dynamic callers, DB/config/queue dependencies, focused tests |
 | `pesaguard_backend_pipeline/phase_manager.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: none detected. Static/dynamic callers, DB/config/queue dependencies, focused tests |
 | `pesaguard_backend_pipeline/producer.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `pesaguard_backend_pipeline/app_2.py`, `pesaguard_backend_pipeline/communications/models.py`, `pesaguard_backend_pipeline/data_protection.py`, `pesaguard_backend_pipeline/event_bus.py`, `pesaguard_backend_pipeline/logging_utils.py`, `pesaguard_backend_pipeline/observability.py`, `pesaguard_backend_pipeline/partitioning.py`, `pesaguard_backend_pipeline/topics.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
@@ -739,7 +824,7 @@ Alembic revision strings, and external callers. Verify those before acting.
 | `pesaguard_backend_pipeline/public_status.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `pesaguard_backend_pipeline/communications/application/email_service.py`, `pesaguard_backend_pipeline/communications/models.py`, `pesaguard_backend_pipeline/communications/webhooks.py`, `pesaguard_backend_pipeline/public_status_operations.py`, `pesaguard_backend_pipeline/status_email_templates.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
 | `pesaguard_backend_pipeline/public_status_operations.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `pesaguard_backend_pipeline/communications/models.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
 | `pesaguard_backend_pipeline/r2_storage.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `pesaguard_backend_pipeline/environment.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
-| `pesaguard_backend_pipeline/rate_limiter.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `performance/benchmarks/redis.py`, `pesaguard_backend_pipeline/auth_rbac.py`, `pesaguard_backend_pipeline/environment.py`, `pesaguard_backend_pipeline/metrics.py`, `pesaguard_backend_pipeline/security_helpers.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
+| `pesaguard_backend_pipeline/rate_limiter.py` | `src/pesaguard/infrastructure/cache/rate_limiter.py` | Identity-preserving compatibility adapter; preserve Flask extension and import contracts | 34 focused rate-limit/auth tests and import identity passed; full regression suite pending; legacy IP resolution remains a dependency |
 | `pesaguard_backend_pipeline/rbac.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `pesaguard_backend_pipeline/role_models.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
 | `pesaguard_backend_pipeline/realtime_pipeline.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `pesaguard_backend_pipeline/enrichment_service.py`, `pesaguard_backend_pipeline/event_bus.py`, `pesaguard_backend_pipeline/ingestion.py`, `pesaguard_backend_pipeline/producer.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
 | `pesaguard_backend_pipeline/realtime_worker.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `pesaguard_backend_pipeline/event_bus.py`, `pesaguard_backend_pipeline/producer.py`, `pesaguard_backend_pipeline/realtime_pipeline.py`, `pesaguard_backend_pipeline/topics.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
@@ -758,14 +843,14 @@ Alembic revision strings, and external callers. Verify those before acting.
 | `pesaguard_backend_pipeline/reversal_lifecycle_integration.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `pesaguard_backend_pipeline/communications/models.py`, `pesaguard_backend_pipeline/models.py`, `pesaguard_backend_pipeline/normalization.py`, `pesaguard_backend_pipeline/transaction_lifecycle_algorithms.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
 | `pesaguard_backend_pipeline/role_models.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: none detected. Static/dynamic callers, DB/config/queue dependencies, focused tests |
 | `pesaguard_backend_pipeline/runtime_config.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `pesaguard_backend_pipeline/environment.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
-| `pesaguard_backend_pipeline/scheduled_reports.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `pesaguard_backend_pipeline/operations/scheduled_reports.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
+| `pesaguard_backend_pipeline/scheduled_reports.py` | `src/pesaguard/modules/reporting/scheduled_reports.py` | Compatibility re-export | Imports canonical reporting module; verify runtime imports |
 | `pesaguard_backend_pipeline/schema_compatibility.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: none detected. Static/dynamic callers, DB/config/queue dependencies, focused tests |
 | `pesaguard_backend_pipeline/schema_evolution.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `pesaguard_backend_pipeline/data_lineage.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
 | `pesaguard_backend_pipeline/schema_validation.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: none detected. Static/dynamic callers, DB/config/queue dependencies, focused tests |
 | `pesaguard_backend_pipeline/scripts/encrypt_webhook_signing_secrets.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `pesaguard_backend_pipeline/communications/models.py`, `pesaguard_backend_pipeline/data_protection.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
 | `pesaguard_backend_pipeline/scripts/verify_daraja_env.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: none detected. Static/dynamic callers, DB/config/queue dependencies, focused tests |
 | `pesaguard_backend_pipeline/search_engine.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `pesaguard_backend_pipeline/communications/models.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
-| `pesaguard_backend_pipeline/security_helpers.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `pesaguard_backend_pipeline/proxy_config.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
+| `pesaguard_backend_pipeline/security_helpers.py` | `src/pesaguard/core/security/request_security.py` | Identity-preserving adapter; canonical domain modules import the implementation directly | 52 focused request-security/rate-limit tests passed; legacy module identity and full suite pending |
 | `pesaguard_backend_pipeline/settlement_arrival_algorithms.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: none detected. Static/dynamic callers, DB/config/queue dependencies, focused tests |
 | `pesaguard_backend_pipeline/shared/daraja/__init__.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `pesaguard_backend_pipeline/shared/daraja/oauth.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
 | `pesaguard_backend_pipeline/shared/daraja/auth_client.py` | Owning domain or shared infrastructure; determine from imports and behavior | Keep pending caller trace | Imports: `pesaguard_backend_pipeline/shared/daraja/oauth.py`, `pesaguard_backend_pipeline/utils/retries.py`. Static/dynamic callers, DB/config/queue dependencies, focused tests |
@@ -860,7 +945,7 @@ Alembic revision strings, and external callers. Verify those before acting.
 | `pesaguard_backend_pipeline/tests/test_fraud_risk_engine.py` | `tests/` layout by purpose, after fixture/import audit | Keep pending fixture trace | Imports: `pesaguard_backend_pipeline/fraud_risk_engine.py`. Existing selector, fixture ownership, then full regression suite |
 | `pesaguard_backend_pipeline/tests/test_frontend_dashboard.py` | `tests/` layout by purpose, after fixture/import audit | Keep pending fixture trace | Imports: none detected. Existing selector, fixture ownership, then full regression suite |
 | `pesaguard_backend_pipeline/tests/test_generate_synthetic_dataset.py` | `tests/` layout by purpose, after fixture/import audit | Keep pending fixture trace | Imports: `pesaguard_backend_pipeline/communications/models.py`, `pesaguard_backend_pipeline/operations/generate_synthetic_dataset.py`. Existing selector, fixture ownership, then full regression suite |
-| `pesaguard_backend_pipeline/tests/test_google_oidc.py` | `tests/` layout by purpose, after fixture/import audit | Keep pending fixture trace | Imports: `pesaguard_backend_pipeline/app_4_advanced_features.py`, `pesaguard_backend_pipeline/communications/models.py`. Existing selector, fixture ownership, then full regression suite |
+| `pesaguard_backend_pipeline/tests/test_google_oidc.py` | `tests/` layout by purpose, after fixture/import audit | Keep focused OIDC regression coverage | Imports: `pesaguard_backend_pipeline/app_4_advanced_features.py`, `pesaguard_backend_pipeline/communications/models.py`, `src/pesaguard/modules/identity/google_oidc.py`, `src/pesaguard/modules/identity/google_oauth_state.py`; 13 OIDC tests passed after state extraction |
 | `pesaguard_backend_pipeline/tests/test_ground_truth_certification.py` | `tests/` layout by purpose, after fixture/import audit | Keep pending fixture trace | Imports: `pesaguard_backend_pipeline/communications/models.py`, `pesaguard_backend_pipeline/operations/ground_truth_certification.py`. Existing selector, fixture ownership, then full regression suite |
 | `pesaguard_backend_pipeline/tests/test_iam_foundation.py` | `tests/` layout by purpose, after fixture/import audit | Keep pending fixture trace | Imports: `pesaguard_backend_pipeline/app_4_advanced_features.py`, `pesaguard_backend_pipeline/auth_rbac.py`, `pesaguard_backend_pipeline/communications/models.py`, `pesaguard_backend_pipeline/data_protection.py`, `pesaguard_backend_pipeline/tests/test_config.py`. Existing selector, fixture ownership, then full regression suite |
 | `pesaguard_backend_pipeline/tests/test_ingestion.py` | `tests/` layout by purpose, after fixture/import audit | Keep pending fixture trace | Imports: `pesaguard_backend_pipeline/connectors/registry.py`, `pesaguard_backend_pipeline/ingestion.py`. Existing selector, fixture ownership, then full regression suite |
@@ -910,6 +995,8 @@ Alembic revision strings, and external callers. Verify those before acting.
 | `pesaguard_backend_pipeline/tests/test_r2_storage.py` | `tests/` layout by purpose, after fixture/import audit | Keep pending fixture trace | Imports: `pesaguard_backend_pipeline/batch_ingestion.py`, `pesaguard_backend_pipeline/r2_storage.py`. Existing selector, fixture ownership, then full regression suite |
 | `pesaguard_backend_pipeline/tests/test_rate_limiter_production_fail_closed.py` | `tests/` layout by purpose, after fixture/import audit | Keep pending fixture trace | Imports: `pesaguard_backend_pipeline/rate_limiter.py`. Existing selector, fixture ownership, then full regression suite |
 | `pesaguard_backend_pipeline/tests/test_rate_limiter_redis_keys.py` | `tests/` layout by purpose, after fixture/import audit | Keep pending fixture trace | Imports: `pesaguard_backend_pipeline/rate_limiter.py`. Existing selector, fixture ownership, then full regression suite |
+| `pesaguard_backend_pipeline/tests/test_rate_limiter_module_identity.py` | `tests/` layout by purpose, after fixture/import audit | Keep focused compatibility regression test | Legacy/canonical module identity; included in focused rate-limiter test run |
+| `pesaguard_backend_pipeline/tests/test_security_helpers_module_identity.py` | `tests/` layout by purpose, after fixture/import audit | Keep focused compatibility regression test | Legacy/canonical request-security module identity |
 | `pesaguard_backend_pipeline/tests/test_rbac_enforcement.py` | `tests/` layout by purpose, after fixture/import audit | Keep pending fixture trace | Imports: `pesaguard_backend_pipeline/app_2.py`, `pesaguard_backend_pipeline/tests/test_config.py`. Existing selector, fixture ownership, then full regression suite |
 | `pesaguard_backend_pipeline/tests/test_readiness_hardening.py` | `tests/` layout by purpose, after fixture/import audit | Keep pending fixture trace | Imports: `pesaguard_backend_pipeline/api/dashboard_app.py`, `pesaguard_backend_pipeline/app.py`, `pesaguard_backend_pipeline/app_2.py`, `pesaguard_backend_pipeline/auth_rbac.py`, `pesaguard_backend_pipeline/background_tasks.py`, `pesaguard_backend_pipeline/communications/models.py`, `pesaguard_backend_pipeline/communications/providers/health.py`, `pesaguard_backend_pipeline/public_status.py`, `pesaguard_backend_pipeline/rate_limiter.py`, `pesaguard_backend_pipeline/shared/daraja/validator.py`, `src/pesaguard/modules/platform_admin/api.py`. Existing selector, fixture ownership, then full regression suite |
 | `pesaguard_backend_pipeline/tests/test_realtime_pipeline.py` | `tests/` layout by purpose, after fixture/import audit | Keep pending fixture trace | Imports: `pesaguard_backend_pipeline/event_bus.py`, `pesaguard_backend_pipeline/realtime_pipeline.py`. Existing selector, fixture ownership, then full regression suite |
@@ -936,7 +1023,7 @@ Alembic revision strings, and external callers. Verify those before acting.
 | `pesaguard_backend_pipeline/tests/test_retention_cleanup.py` | `tests/` layout by purpose, after fixture/import audit | Keep pending fixture trace | Imports: `pesaguard_backend_pipeline/action_audit.py`, `pesaguard_backend_pipeline/models.py`, `pesaguard_backend_pipeline/retention_cleanup.py`. Existing selector, fixture ownership, then full regression suite |
 | `pesaguard_backend_pipeline/tests/test_retention_policy.py` | `tests/` layout by purpose, after fixture/import audit | Keep pending fixture trace | Imports: `pesaguard_backend_pipeline/retention_policy.py`. Existing selector, fixture ownership, then full regression suite |
 | `pesaguard_backend_pipeline/tests/test_reversal_lifecycle_integration.py` | `tests/` layout by purpose, after fixture/import audit | Keep pending fixture trace | Imports: `pesaguard_backend_pipeline/models.py`, `pesaguard_backend_pipeline/reversal_lifecycle_integration.py`. Existing selector, fixture ownership, then full regression suite |
-| `pesaguard_backend_pipeline/tests/test_scheduled_reports.py` | `tests/` layout by purpose, after fixture/import audit | Keep pending fixture trace | Imports: `pesaguard_backend_pipeline/communications/models.py`, `pesaguard_backend_pipeline/operations/scheduled_reports.py`. Existing selector, fixture ownership, then full regression suite |
+| `pesaguard_backend_pipeline/tests/test_scheduled_reports.py` | `tests/` layout by purpose, after fixture/import audit | Keep pending fixture trace | Imports canonical reporting module and compatibility paths; existing selector and full regression suite |
 | `pesaguard_backend_pipeline/tests/test_schema_compatibility.py` | `tests/` layout by purpose, after fixture/import audit | Keep pending fixture trace | Imports: `pesaguard_backend_pipeline/schema_compatibility.py`. Existing selector, fixture ownership, then full regression suite |
 | `pesaguard_backend_pipeline/tests/test_schema_lineage_hardening.py` | `tests/` layout by purpose, after fixture/import audit | Keep pending fixture trace | Imports: `pesaguard_backend_pipeline/data_lineage.py`, `pesaguard_backend_pipeline/schema_evolution.py`. Existing selector, fixture ownership, then full regression suite |
 | `pesaguard_backend_pipeline/tests/test_schema_registry.py` | `tests/` layout by purpose, after fixture/import audit | Keep pending fixture trace | Imports: none detected. Existing selector, fixture ownership, then full regression suite |
@@ -987,8 +1074,26 @@ Alembic revision strings, and external callers. Verify those before acting.
 | `src/pesaguard/__init__.py` | Current `src/pesaguard/` package; validate domain ownership | Keep; test module ownership | Imports: none detected. Focused unit/API tests and import check |
 | `src/pesaguard/bootstrap.py` | Current `src/pesaguard/` package; validate domain ownership | Keep; test module ownership | Imports: none detected. Focused unit/API tests and import check |
 | `src/pesaguard/main.py` | Current `src/pesaguard/` package; validate domain ownership | Keep; test module ownership | Imports: `pesaguard_backend_pipeline/__init__.py`, `pesaguard_backend_pipeline/api/dashboard_app.py`, `pesaguard_backend_pipeline/app.py`, `pesaguard_backend_pipeline/app_4_advanced_features.py`, `pesaguard_backend_pipeline/communications/diagnostics.py`, `pesaguard_backend_pipeline/environment.py`, `pesaguard_backend_pipeline/health.py`, `pesaguard_backend_pipeline/observability.py`, `src/pesaguard/bootstrap.py`, `src/pesaguard/modules/platform_admin/api.py`. Focused unit/API tests and import check |
+| `src/pesaguard/core/security/__init__.py` | Shared request and transport security primitives | Keep package initializer | Package import check |
+| `src/pesaguard/core/security/request_security.py` | Trusted-proxy resolution, request limits, webhook source authentication, safe error messages | Canonical implementation; preserve the legacy import identity | Proxy-chain, webhook source, body-limit, and import-identity tests |
+| `src/pesaguard/infrastructure/cache/__init__.py` | Shared cache infrastructure package | Keep; package initializer | Package import check |
+| `src/pesaguard/infrastructure/cache/redis.py` | Redis client construction | Canonical factory; preserve timeout and decoding options at call sites | Factory options, Redis/queue contracts, full regression suite |
+| `src/pesaguard/infrastructure/cache/rate_limiter.py` | Distributed and in-process rate limiting | Canonical implementation; legacy module remains an identity-preserving adapter | Rate-limit/auth regression tests, import identity, full regression suite |
+| `src/pesaguard/infrastructure/observability/__init__.py` | Shared health, metrics, logging, and tracing infrastructure package | Keep; package initializer | Package import check |
+| `src/pesaguard/infrastructure/observability/health.py` | Shared health/readiness checks | Canonical implementation; preserve both legacy import paths | Health/readiness tests and import identity |
+| `src/pesaguard/infrastructure/observability/logging.py` | Structured logging and correlation context | Canonical implementation; preserve legacy import path | Logging/correlation tests and import identity |
+| `src/pesaguard/infrastructure/observability/metrics.py` | Application and worker telemetry | Canonical implementation; assess further decomposition separately | Telemetry, Redis-recovery, and import identity tests |
+| `src/pesaguard/infrastructure/observability/tracing.py` | Trace context, OpenTelemetry, and Sentry helpers | Canonical implementation; preserve `observability` and `otel_tracing` imports | Trace propagation, Sentry, and import identity tests |
 | `src/pesaguard/modules/platform_admin/__init__.py` | Current `src/pesaguard/` package; validate domain ownership | Keep; test module ownership | Imports: none detected. Focused unit/API tests and import check |
 | `src/pesaguard/modules/platform_admin/api.py` | Current `src/pesaguard/` package; validate domain ownership | Keep; test module ownership | Imports: `pesaguard_backend_pipeline/api/dashboard_app.py`, `pesaguard_backend_pipeline/auth_rbac.py`, `pesaguard_backend_pipeline/health.py`, `pesaguard_backend_pipeline/models.py`. Focused unit/API tests and import check |
+| `src/pesaguard/modules/identity/service_auth.py` | Identity domain private service-to-service authentication | Canonical HMAC/JWT verifier, replay protection, and JWKS cache | Developer-key/service-auth tests, legacy module identity, dashboard route contracts, full suite |
+| `src/pesaguard/modules/identity/google_oidc.py` | Identity domain Google OIDC token verification | Canonical ID-token validation; JWKS client is injected by legacy route adapter | Google OIDC signature, expiry, audience, nonce, email-verification, and malformed-token tests |
+| `src/pesaguard/modules/identity/google_oauth_state.py` | Google OAuth state/nonce persistence | Canonical hashed one-use state creation and atomic consumption; legacy route adapter supplies session factory and next-path validator | OIDC callback state, nonce, expiry, replay, and safe-next-path tests |
+| `src/pesaguard/modules/identity/google_oauth_client.py` | Google OAuth token endpoint adapter | Canonical authorization-code exchange; bounded timeout, redirects disabled, and provider errors sanitized | Token exchange contract and provider-error tests |
+| `pesaguard_backend_pipeline/tests/test_google_oauth_client.py` | Google OAuth token exchange regression | Keep provider HTTP contract and safe-error tests | Focused client tests and full regression suite |
+| `src/pesaguard/modules/audit/__init__.py` | Audit domain package | Keep package initializer | Package import check |
+| `src/pesaguard/modules/audit/action_audit.py` | Append-only audit records, integrity, privacy and retention logic | Canonical implementation; legacy module identity preserved; split oversized internals later | Audit, integrity, retention, Alembic metadata, full regression suite |
+| `pesaguard_backend_pipeline/tests/test_internal_service_auth_module_identity.py` | `tests/` layout by purpose, after fixture/import audit | Keep focused compatibility regression test | Legacy/canonical module identity |
 | `src/pesaguard/modules/transactions/__init__.py` | Current `src/pesaguard/` package; validate domain ownership | Keep; test module ownership | Imports: none detected. Focused unit/API tests and import check |
 | `src/pesaguard/modules/transactions/application/__init__.py` | Current `src/pesaguard/` package; validate domain ownership | Keep; test module ownership | Imports: none detected. Focused unit/API tests and import check |
 | `src/pesaguard/integrations/__init__.py` | Current `src/pesaguard/` package; validate domain ownership | Keep; establish provider integration package | Imports: none detected. Focused import check |
@@ -998,6 +1103,30 @@ Alembic revision strings, and external callers. Verify those before acting.
 | `src/pesaguard/integrations/mpesa/stk.py` | M-Pesa STK Push provider implementation | Keep implementation; test legacy class identity | Imports: `pesaguard_backend_pipeline/event_store.py`, `pesaguard_backend_pipeline/ingestion.py`, `pesaguard_backend_pipeline/models.py`, `src/pesaguard/integrations/mpesa/configuration.py`, `pesaguard_backend_pipeline/validators.py`. STK callback and replay tests |
 | `src/pesaguard/modules/transactions/application/mpesa_operations.py` | Current `src/pesaguard/` package; validate domain ownership | Keep; test module ownership | Imports: `pesaguard_backend_pipeline/communications/models.py`, `pesaguard_backend_pipeline/event_store.py`, `pesaguard_backend_pipeline/ingestion.py`, `src/pesaguard/integrations/mpesa/configuration.py`. Focused unit/API tests and import check |
 | `src/pesaguard/modules/transactions/mpesa_webhooks.py` | Current `src/pesaguard/` package; validate domain ownership | Keep; test module ownership | Imports: `pesaguard_backend_pipeline/metrics.py`, `src/pesaguard/integrations/mpesa/configuration.py`. Focused unit/API tests and import check |
+| `src/pesaguard/modules/reporting/__init__.py` | Reporting domain package | Keep; provides the implemented reporting module package | Import and architecture checks |
+| `src/pesaguard/modules/reporting/scheduled_reports.py` | Reporting domain implementation | Keep; compatibility adapters preserve older entry points | Tenant-scoped report tests, CLI help and module-identity checks |
+| `src/pesaguard/workers/rq_tasks.py` | RQ configuration, shared worker database lifecycle, and historical task aliases | Compatibility registry; task behavior is delegated to capability modules | Legacy module identity, historical task names, worker image import |
+| `pesaguard_backend_pipeline/tests/test_background_tasks_module_identity.py` | Worker compatibility regression | Keep; verifies both legacy import paths alias the canonical module | Module identity and historical task attributes |
+| `src/pesaguard/workers/failure.py` | Shared terminal RQ failure persistence and telemetry | Canonical failure handler; legacy task attribute aliases this callable | Failure callback registration, legacy identity, worker import |
+| `src/pesaguard/workers/ingestion/queue.py` | Batch-import queue producer | Capability-owned queue producer; preserves queue name and timeout | Import queue contract and batch-ingestion tests |
+| `src/pesaguard/workers/mpesa/queue.py` | M-Pesa verification queue producer | Identifier-only jobs, stable job ID, retries, existing-job check | M-Pesa integration route and retry contract tests |
+| `src/pesaguard/workers/onboarding/queue.py` | Onboarding submission queue and terminal failure handling | Capability-owned queue producer and lifecycle handler; preserves legacy task aliases | Stable job identity, active-job deduplication, failure state tests |
+| `src/pesaguard/workers/notifications/event_queue.py` | Notification event queue producer and handler | Canonical notification worker module; RQ task attributes remain re-exported from the compatibility registry | Queue/retry contract, invalid input, historical task reference tests |
+| `src/pesaguard/workers/reconciliation/queue.py` | Tenant-scoped reconciliation queue producer | Stable identity from tenant, transaction, and idempotency key; legacy task attribute aliases same callable | Duplicate-job, retry/failure callback, transaction-route contract tests |
+| `src/pesaguard/workers/reporting/reports.py` | Tenant-isolated report generation | Capability-owned RQ handler; legacy task attribute aliases same callable | Tenant isolation, reporting persistence, compatibility tests |
+| `src/pesaguard/workers/transactions/__init__.py` | Transaction worker package | Keep package initializer | Package import check |
+| `src/pesaguard/workers/transactions/dead_letter.py` | Tenant-scoped dead-letter replay producer and worker handler | Capability-owned replay with legacy serialized task attribute preserved | Tenant scope, replay status, failure and queue contract tests |
+| `src/pesaguard/workers/transactions/event_queue.py` | Transaction event queue producer and broker publisher | Capability-owned producer; historical task function aliases retained | Queue name, retry/failure callback, payload and import identity tests |
+| `src/pesaguard/workers/transactions/outbox.py` | Bounded transaction outbox delivery | Capability-owned publisher with existing retries, dead-letter transitions and result shape | Outbox claim/retry/dead-letter tests, full suite |
+| `src/pesaguard/workers/transactions/outbox_queue.py` | Transaction outbox drain queue producer | Capability-owned producer; historical task attribute remains available | Queue timeout, connection options, legacy task identity |
+| `pesaguard_backend_pipeline/tests/test_ingestion_queue.py` | Batch-import queue regression | Keep focused compatibility and queue contract coverage | Queue name and worker function identity |
+| `pesaguard_backend_pipeline/tests/test_mpesa_queue.py` | M-Pesa verification queue regression | Keep stable job ID and retry/failure contract coverage | Focused M-Pesa worker tests |
+| `pesaguard_backend_pipeline/tests/test_onboarding_queue.py` | Onboarding queue regression | Keep stable identity, retries, active-job deduplication coverage | Focused onboarding worker tests |
+| `pesaguard_backend_pipeline/tests/test_reconciliation_queue.py` | Reconciliation queue regression | Keep tenant/idempotency-derived job ID and duplicate suppression coverage | Focused reconciliation and transaction-route tests |
+| `pesaguard_backend_pipeline/tests/test_transaction_event_queue.py` | Transaction event queue regression | Keep retry and historical publisher alias coverage | Focused transaction event queue tests |
+| `pesaguard_backend_pipeline/tests/test_transaction_outbox_queue.py` | Transaction outbox producer regression | Keep connection and timeout contract coverage | Focused outbox producer tests |
+| `pesaguard_backend_pipeline/tests/test_notification_event_queue.py` | Notification queue contract regression | Keep focused behavior and queue-shape tests | Queue producer tests and full regression suite |
+| `pesaguard_backend_pipeline/tests/test_redis_client_factory.py` | Shared Redis client-construction contract | Keep; verifies option forwarding and invalid timeouts | Factory tests and Redis/queue integration tests |
 | `tests/test_firebase_messaging_provider.py` | `tests/` layout by purpose, after fixture/import audit | Keep pending fixture trace | Imports: `pesaguard_backend_pipeline/communications/core/enums.py`, `pesaguard_backend_pipeline/communications/core/exceptions.py`, `pesaguard_backend_pipeline/communications/core/interfaces.py`, `pesaguard_backend_pipeline/communications/events.py`, `pesaguard_backend_pipeline/communications/providers/firebase_messaging.py`. Existing selector, fixture ownership, then full regression suite |
 
 ## I. Per-file non-Python source and runtime inventory (provisional)
