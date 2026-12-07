@@ -19,12 +19,14 @@ from typing import Any
 from pesaguard_backend_pipeline.action_audit import Base as AuditBase  # noqa: F401 - registers audit metadata for migrations/tests
 from pesaguard_backend_pipeline.environment import required_env
 from pesaguard_backend_pipeline.models import Base  # noqa: F401 - registers application metadata
+from pesaguard.workers.reporting.reports import wake_report_artifact_worker
 from pesaguard_backend_pipeline.workflow_models import TenantWorkflowRecord  # noqa: F401 - registers workflow metadata
 from pesaguard.workers.scheduled.workflow import (
     process_queued_reconciliation_runs,
     run_due_workflows,
 )
 from pesaguard.modules.onboarding.workflow_routes import process_queued_onboarding_provisioning
+from pesaguard.modules.onboarding.assisted_intake import expire_stale_assisted_requests
 
 from pesaguard.infrastructure.database import (
     create_database_engine,
@@ -55,9 +57,13 @@ def run_worker_cycle(session_factory, *, now=None) -> dict[str, dict[str, int]]:
     """Run one bounded dispatcher/worker cycle; injectable for deterministic tests."""
     scheduled = run_due_workflows(session_factory, now=now)
     reconciliation = process_queued_reconciliation_runs(session_factory, now=now)
+    reports = wake_report_artifact_worker(session_factory, now=now)
     provisioning = process_queued_onboarding_provisioning(session_factory, now=now)
+    expired_requests = expire_stale_assisted_requests(session_factory, now=now)
     return {"scheduled_workflows": scheduled, "reconciliation_runs": reconciliation,
-            "onboarding_provisioning": provisioning}
+            "report_runs": reports,
+            "onboarding_provisioning": provisioning,
+            "expired_assisted_requests": expired_requests}
 
 
 def _request_stop(signum, _frame) -> None:

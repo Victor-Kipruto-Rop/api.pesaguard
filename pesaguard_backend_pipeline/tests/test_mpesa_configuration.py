@@ -1,3 +1,4 @@
+import base64
 import importlib
 import json
 from datetime import datetime, timedelta, timezone
@@ -84,6 +85,7 @@ def _save(service, tenant_id, actor_id, payload, **kwargs):
 def test_mpesa_secrets_are_encrypted_at_rest_and_round_trip(mpesa_service, monkeypatch):
     service, factory = mpesa_service
     monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "production")
+    monkeypatch.setenv("PESAGUARD_AUDIT_SIGNING_KEY", base64.b64encode(bytes(32)).decode())
     saved = _save(
         service,
         "tenant-a",
@@ -101,7 +103,9 @@ def test_mpesa_secrets_are_encrypted_at_rest_and_round_trip(mpesa_service, monke
             "register_callbacks": True,
         },
     )
-    assert saved["isConfigured"] is True
+    assert saved["isConfigured"] is False
+    assert saved["credentialsConfigured"]["consumerKey"] is True
+    assert saved["credentialsConfigured"]["consumerSecret"] is True
     assert saved["consumerKeyLast4"] == "cret"
     assert saved["callbackUrls"]["c2bConfirmation"] == "https://api.pesaguard.co.ke/webhook/mpesa/sandbox/confirmation"
     assert saved["callbackUrls"]["c2bValidation"] == "https://api.pesaguard.co.ke/webhook/mpesa/sandbox/validation"
@@ -256,7 +260,7 @@ def test_mpesa_save_and_connection_queue_catalog_emails_for_verified_actor(mpesa
         ]
         assert all(item.status == "queued" for item in notifications)
         assert session.query(CommunicationOutboxEntry).count() == 2
-    assert saved["isConfigured"] is True
+    assert saved["isConfigured"] is False
 
 
 def test_mpesa_recovery_callback_queues_one_catalog_email_to_verified_integration_owner(
@@ -633,6 +637,8 @@ def test_mpesa_service_detection_is_tenant_scoped_and_operation_callbacks_are_co
     assert integration is not None
     services = {service["code"]: service for service in integration["services"]}
     assert services["C2B"]["requirementStatus"] == "DETECTED"
+    assert services["C2B"]["configurationStatus"] == "CONFIGURATION_REQUIRED"
+    assert services["C2B"]["enabled"] is False
     for service_code in ("STK_PUSH", "B2C", "B2B", "REVERSAL"):
         assert services[service_code]["requirementStatus"] == "NOT_DETECTED"
         assert services[service_code]["enabled"] is False
@@ -971,6 +977,7 @@ def test_mpesa_connection_test_uses_saved_environment_and_registers_callbacks(
         account_type=account_type,
         organization_id="org-a",
     )
+    assert result["isConfigured"] is True
     assert result["status"] == "pending_callback"
     assert result["environment"] == environment
     assert result["callbackUrls"]["c2bConfirmation"].endswith("/confirmation")

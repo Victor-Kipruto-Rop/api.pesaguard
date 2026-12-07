@@ -87,8 +87,8 @@ def stk_context(monkeypatch):
     ingestion_calls = []
 
     class FakeIngestion:
-        def ingest(self, provider, payload, *, tenant_id):
-            ingestion_calls.append((provider, payload, tenant_id))
+        def ingest(self, provider, payload, *, tenant_id, organization_id):
+            ingestion_calls.append((provider, payload, tenant_id, organization_id))
             return SimpleNamespace(
                 result=ProcessResult.STORED,
                 envelope=SimpleNamespace(idempotency_key="stk-receipt-RCPT123"),
@@ -190,6 +190,7 @@ def test_stk_callback_rejects_spoof_replay_and_promotes_only_after_ingestion(stk
     assert len(ingestion_calls) == 1
     assert ingestion_calls[0][1]["Currency"] == "KES"
     assert ingestion_calls[0][1]["environment"] == "sandbox"
+    assert ingestion_calls[0][3] == "org-a"
 
     duplicate, duplicate_status = stk.ingest_callback(
         "sandbox", captured["callback_token"], payload

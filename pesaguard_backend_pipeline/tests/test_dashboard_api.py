@@ -8,6 +8,15 @@ from auth_rbac import AuthRBAC
 from auth_seed import seed_account
 
 
+@pytest.fixture(autouse=True)
+def platform_admin_sessions_are_mfa_verified(monkeypatch):
+    monkeypatch.setattr(
+        AuthRBAC,
+        "has_verified_mfa_session",
+        classmethod(lambda _cls, _user: True),
+    )
+
+
 @pytest.fixture()
 def dashboard_app(monkeypatch):
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -48,6 +57,7 @@ def dashboard_app(monkeypatch):
                     id="tx-1-missing",
                     trans_id="tx-1",
                     tenant_id="tenant-a",
+                    source_type="operational",
                     anomaly_type="missing_payment",
                     status="needs_review",
                     severity="critical",
@@ -58,6 +68,7 @@ def dashboard_app(monkeypatch):
                     id="tx-2-duplicate",
                     trans_id="tx-2",
                     tenant_id="tenant-b",
+                    source_type="operational",
                     anomaly_type="duplicate",
                     status="needs_review",
                     severity="warning",
@@ -68,6 +79,7 @@ def dashboard_app(monkeypatch):
                     id="tx-3-review",
                     trans_id="tx-3",
                     tenant_id="tenant-a",
+                    source_type="operational",
                     anomaly_type="needs_review",
                     status="needs_review",
                     severity="info",
@@ -134,6 +146,44 @@ def activate_test_organization(app_module):
         session.commit()
 
 
+def test_operations_job_health_is_tenant_scoped(dashboard_app, dashboard_auth_token):
+    client, app_module = dashboard_app
+    with app_module.SessionLocal() as session:
+        session.add_all([
+            app_module.ImportJob(
+                id="tenant-a-failed-import",
+                tenant_id="tenant-a",
+                source="bank",
+                filename="a.csv",
+                file_format="csv",
+                object_key="private/imports/tenant-a.csv",
+                status="failed",
+                error_summary=[{"code": "IMPORT_TECHNICAL_FAILURE"}],
+            ),
+            app_module.ImportJob(
+                id="tenant-b-failed-import",
+                tenant_id="tenant-b",
+                source="bank",
+                filename="b.csv",
+                file_format="csv",
+                object_key="private/imports/tenant-b.csv",
+                status="failed",
+                error_summary=[{"code": "IMPORT_TECHNICAL_FAILURE"}],
+            ),
+        ])
+        session.commit()
+
+    response = client.get(
+        "/api/v1/operations/jobs",
+        headers={"Authorization": f"Bearer {dashboard_auth_token}"},
+    )
+    assert response.status_code == 200
+    payload = response.get_json()
+    assert payload["tenant_id"] == "tenant-a"
+    assert payload["imports"]["statuses"] == {"failed": 1}
+    assert "tenant-b-failed-import" not in repr(payload)
+
+
 def test_dashboard_filters_and_resolves_discrepancies(dashboard_app, dashboard_auth_token):
     client, app_module = dashboard_app
     # Audit tables are created once by the dashboard_app fixture.
@@ -166,6 +216,126 @@ def test_dashboard_filters_and_resolves_discrepancies(dashboard_app, dashboard_a
         ).count() == 2
     finally:
         session.close()
+
+
+def test_organization_exceptions_are_isolated_and_assignments_require_membership(
+    dashboard_app,
+    dashboard_auth_token,
+):
+    from decimal import Decimal
+
+    client, app_module = dashboard_app
+    with app_module.SessionLocal() as session:
+        session.add(app_module.Organization(
+            id="org-b",
+            tenant_id="tenant-a",
+            name="Organization B",
+            slug="organization-b",
+        ))
+        session.add(app_module.OrganizationMembership(
+            id="membership-investigator-a",
+            tenant_id="tenant-a",
+            organization_id="org-a",
+            user_id="investigator-a",
+            role="analyst",
+            active=True,
+        ))
+        session.add(app_module.UserAccount(
+            id="investigator-a",
+            tenant_id="tenant-a",
+            username="investigator-a",
+            roles=["analyst"],
+            permissions=[],
+            status="active",
+            authorization_version=1,
+        ))
+        for organization_id, suffix in (("org-a", "a"), ("org-b", "b")):
+            transaction_id = f"transaction-{suffix}"
+            session.add(app_module.Transaction(
+                id=transaction_id,
+                trans_id=f"MP-{suffix.upper()}-001",
+                tenant_id="tenant-a",
+                organization_id=organization_id,
+                provider_account_id="123456",
+                provider="mpesa",
+                idempotency_key=f"test-key-{suffix}",
+                external_reference=f"reference-org-{suffix}",
+                provider_transaction_id=f"receipt-org-{suffix}",
+                trans_amount=Decimal("125.50"),
+                currency="KES",
+                msisdn="+254700000001",
+                business_short_code="123456",
+                trans_time="20261125120100",
+                raw_payload={"TransID": f"receipt-org-{suffix}"},
+            ))
+            session.add(app_module.Discrepancy(
+                id=f"exception-org-{suffix}",
+                trans_id=f"MP-{suffix.upper()}-001",
+                tenant_id="tenant-a",
+                source_type="transaction",
+                source_transaction_id=transaction_id,
+                anomaly_type="amount_mismatch",
+                status="needs_review",
+                severity="critical",
+                details="Amount differs from the internal record.",
+                resolved=False,
+            ))
+        session.commit()
+
+    headers = {"Authorization": f"Bearer {dashboard_auth_token}"}
+    response = client.get(
+        "/discrepancies?scope=organization&q=receipt-org-a",
+        headers=headers,
+    )
+    assert response.status_code == 200
+    payload = response.get_json()
+    assert payload["total"] == 1
+    assert [item["id"] for item in payload["items"]] == ["exception-org-a"]
+    assert payload["items"][0]["transaction"]["receipt"] == "receipt-org-a"
+    assert payload["summary"]["total"] == 1
+    assert payload["summary"]["open"] == 1
+    assert payload["summary"]["affected_value"] == [{"currency": "KES", "amount": "125.50"}]
+    assert payload["filter_options"]["categories"] == ["amount_mismatch"]
+    assert "exception-org-b" not in repr(payload)
+
+    hidden_detail = client.get(
+        "/discrepancies/exception-org-b",
+        headers=headers,
+    )
+    assert hidden_detail.status_code == 404
+
+    rejected_assignment = client.post(
+        "/discrepancies/exception-org-a/assign",
+        headers=headers,
+        json={"assignee": "not-an-organization-member"},
+    )
+    assert rejected_assignment.status_code == 400
+
+    accepted_assignment = client.post(
+        "/discrepancies/exception-org-a/assign",
+        headers=headers,
+        json={"assignee": "membership-investigator-a"},
+    )
+    assert accepted_assignment.status_code == 200
+    assert accepted_assignment.get_json()["assignee"] == "membership-investigator-a"
+
+    today = datetime.now(timezone.utc).date().isoformat()
+    scoped_export = client.get(
+        "/discrepancies/export/csv?scope=organization"
+        f"&assignee=membership-investigator-a&start_date={today}&end_date={today}"
+        "&q=receipt-org-a",
+        headers=headers,
+    )
+    assert scoped_export.status_code == 200
+    scoped_csv = scoped_export.get_data(as_text=True)
+    assert "MP-A-001" in scoped_csv
+    assert "MP-B-001" not in scoped_csv
+
+    invalid_export_date = client.get(
+        "/discrepancies/export/csv?scope=organization&start_date=not-a-date",
+        headers=headers,
+    )
+    assert invalid_export_date.status_code == 400
 
 
 def test_dashboard_setup_status_reports_tenant_scoped_onboarding_progress(
@@ -206,24 +376,17 @@ def test_dashboard_setup_status_reports_tenant_scoped_onboarding_progress(
         now = datetime.now(timezone.utc)
         session.add_all([
             app_module.OrganizationMembership(
-                id="membership-owner",
-                tenant_id="tenant-a",
-                organization_id="org-a",
-                user_id="test-admin",
-                role="owner",
-                active=True,
-            ),
-            app_module.OrganizationMembership(
                 id="membership-analyst",
                 tenant_id="tenant-a",
                 organization_id="org-a",
                 user_id="analyst-a",
-                role="member",
+                role="analyst",
                 active=True,
             ),
             app_module.ImportJob(
                 id="import-failed-older",
                 tenant_id="tenant-a",
+                organization_id="org-a",
                 source="transactions",
                 filename="older.csv",
                 file_format="csv",
@@ -234,6 +397,7 @@ def test_dashboard_setup_status_reports_tenant_scoped_onboarding_progress(
             app_module.ImportJob(
                 id="import-complete",
                 tenant_id="tenant-a",
+                organization_id="org-a",
                 source="transactions",
                 filename="transactions.csv",
                 file_format="csv",
@@ -298,6 +462,7 @@ def test_tenant_audit_event_listing_returns_safe_tenant_scoped_metadata(
     dashboard_app,
     dashboard_auth_token,
 ):
+    from action_audit import ActionAuditEntry
     from models import AuditEvent
 
     client, app_module = dashboard_app
@@ -340,6 +505,154 @@ def test_tenant_audit_event_listing_returns_safe_tenant_scoped_metadata(
     assert [item["id"] for item in payload["items"]] == ["audit-tenant-a"]
     assert "details" not in payload["items"][0]
     assert "payload_hash" not in payload["items"][0]
+    with app_module.SessionLocal() as session:
+        access_event = session.query(ActionAuditEntry).filter_by(
+            tenant_id="tenant-a",
+            action="audit.log.accessed",
+        ).one()
+        assert access_event.details["allowed"] is True
+
+
+def test_super_admin_request_category_changes_are_recorded_in_action_audit(
+    dashboard_app,
+):
+    from action_audit import ActionAuditEntry
+
+    client, app_module = dashboard_app
+    seed_account(
+        app_module.SessionLocal,
+        user_id="test-super-admin",
+        tenant_id="tenant-a",
+        roles=["super-admin"],
+    )
+    token = AuthRBAC.generate_token(
+        user_id="test-super-admin",
+        username="super-admin",
+        tenant_id="tenant-a",
+        roles=["super-admin"],
+    )
+    response = client.post(
+        "/api/v1/admin/requests/categories",
+        json={
+            "name": "Audit regression category",
+            "slug": "audit-regression-category",
+            "approvalRequired": True,
+        },
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 201
+    with app_module.SessionLocal() as session:
+        audit = session.query(ActionAuditEntry).filter_by(
+            tenant_id="pesaguard-public-contact",
+            action="support.request_category.created",
+            resource_id=response.get_json()["id"],
+        ).one()
+        assert audit.actor == "test-super-admin"
+        assert audit.details["approval_required"] is True
+
+
+def test_super_admin_request_category_is_not_created_when_audit_write_fails(
+    dashboard_app,
+    monkeypatch,
+):
+    client, app_module = dashboard_app
+    seed_account(
+        app_module.SessionLocal,
+        user_id="test-super-admin",
+        tenant_id="tenant-a",
+        roles=["super-admin"],
+    )
+    token = AuthRBAC.generate_token(
+        user_id="test-super-admin",
+        username="super-admin",
+        tenant_id="tenant-a",
+        roles=["super-admin"],
+    )
+    import pesaguard.modules.support.request_management as request_management
+
+    def fail_audit(*args, **kwargs):
+        raise RuntimeError("audit backend unavailable")
+
+    monkeypatch.setattr(request_management, "persist_audit_event", fail_audit)
+    response = client.post(
+        "/api/v1/admin/requests/categories",
+        json={
+            "name": "Must not persist",
+            "slug": "must-not-persist",
+            "approvalRequired": False,
+        },
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert response.status_code == 500
+
+    from pesaguard.modules.support.models import RequestCategory
+
+    with app_module.SessionLocal() as session:
+        assert session.query(RequestCategory).filter_by(
+            slug="must-not-persist",
+        ).one_or_none() is None
+
+
+def test_action_audit_search_is_tenant_scoped_filterable_and_itself_audited(
+    dashboard_app,
+    dashboard_auth_token,
+):
+    from action_audit import ActionAuditRecord, ActionAuditEntry, persist_audit_event
+
+    client, app_module = dashboard_app
+    with app_module.SessionLocal() as session:
+        persist_audit_event(
+            session,
+            ActionAuditRecord(
+                tenant_id="tenant-a",
+                actor="owner-a",
+                action="organization.membership.role_changed",
+                category="configuration",
+                resource_type="organization_membership",
+                resource_id="member-a",
+                details={"reason": "Access role changed after owner review."},
+            ),
+        )
+        persist_audit_event(
+            session,
+            ActionAuditRecord(
+                tenant_id="tenant-b",
+                actor="owner-b",
+                action="organization.membership.role_changed",
+                category="configuration",
+                resource_type="organization_membership",
+                resource_id="member-b",
+                details={"reason": "Other tenant event."},
+            ),
+        )
+        session.commit()
+
+    response = client.get(
+        "/api/v1/action-audit?action=organization.membership.role_changed&reason=Access%20role%20changed%20after%20owner%20review.",
+        headers={
+            "Authorization": f"Bearer {dashboard_auth_token}",
+            "X-Tenant-ID": "tenant-b",
+        },
+    )
+
+    assert response.status_code == 200
+    payload = response.get_json()
+    assert [item["resource_type"] for item in payload["items"]] == [
+        "organization_membership",
+    ]
+    assert payload["items"][0]["reason"] == "Access role changed after owner review."
+    assert payload["items"][0]["actor"] != "owner-a"
+    assert "owner-b" not in response.get_data(as_text=True)
+    with app_module.SessionLocal() as session:
+        access_event = session.query(ActionAuditEntry).filter_by(
+            tenant_id="tenant-a",
+            action="audit.log.accessed",
+        ).one()
+        assert access_event.details["allowed"] is True
+        assert access_event.details["filters"]["reason_filter_present"] is True
+        assert "reason" not in access_event.details["filters"]
+        assert "Access role changed after owner review." not in str(access_event.details)
 
 
 def test_organization_updates_cannot_bypass_lifecycle_or_invitation_acceptance(
@@ -487,6 +800,32 @@ def test_discrepancy_filters_export_and_anomaly_aggregation_are_tenant_scoped(
     assert "tx-3-review" in exported.get_data(as_text=True)
     assert "tx-2-duplicate" not in exported.get_data(as_text=True)
 
+    versioned_export = client.get(
+        "/api/v1/export/csv?tenant_id=tenant-a",
+        headers=headers,
+    )
+    assert versioned_export.status_code == 200
+    assert versioned_export.headers["Cache-Control"] == "private, no-store"
+    versioned_csv = versioned_export.get_data(as_text=True)
+    assert "tx-3-review" in versioned_csv
+    assert "tx-2-duplicate" not in versioned_csv
+    from action_audit import ActionAuditEntry
+    with app_module.SessionLocal() as session:
+        export_audit = session.query(ActionAuditEntry).filter_by(
+            tenant_id="tenant-a",
+            action="report.export_generated",
+            resource_type="discrepancy_export",
+        ).all()
+        assert len(export_audit) == 2
+        assert all(item.details["format"] == "csv" for item in export_audit)
+        filtered_export = next(
+            item for item in export_audit
+            if item.details["filters"].get("anomaly_type") == "needs_review"
+        )
+        assert filtered_export.details["filters"]["query_present"] is True
+        assert "q" not in filtered_export.details["filters"]
+        assert "tx-3-review" not in str(filtered_export.details["filters"])
+
     monkeypatch.setattr(app_module, "_current_organization_id", lambda: None)
     overview = client.get("/api/v1/dashboard/overview", headers=headers)
     assert overview.status_code == 200
@@ -525,11 +864,35 @@ def test_discrepancy_escalation_is_audited_idempotent_and_tenant_scoped(
     )
     assert foreign.status_code == 404
 
+    with app_module.SessionLocal() as session:
+        session.add(app_module.UserAccount(
+            id="test-auditor",
+            tenant_id="tenant-a",
+            username="auditor",
+            roles=["auditor"],
+            permissions=[],
+            status="active",
+            authorization_version=1,
+            attributes={
+                "email_verified": True,
+                "onboarding_completed": True,
+                "organization_id": "org-a",
+            },
+        ))
+        session.add(app_module.OrganizationMembership(
+            id="membership-test-auditor",
+            tenant_id="tenant-a",
+            organization_id="org-a",
+            user_id="test-auditor",
+            role="auditor",
+            active=True,
+        ))
+        session.commit()
     read_only_token = AuthRBAC.generate_token(
-        user_id="test-admin",
-        username="admin",
+        user_id="test-auditor",
+        username="auditor",
         tenant_id="tenant-a",
-        roles=["read-only"],
+        roles=["auditor"],
         organization_id="org-a",
     )
     unauthorized = client.post(
@@ -994,6 +1357,112 @@ def test_create_organization_rejects_owner_from_another_tenant(
         ).count() == 0
 
 
+def test_create_organization_stays_draft_until_independent_approval(
+    dashboard_app, dashboard_auth_token
+):
+    client, app_module = dashboard_app
+    from auth_rbac import AuthRBAC
+    from models import Organization, OrganizationApproval, OrganizationMembership, TenantLifecycleEvent, UserAccount
+    from pesaguard.modules.audit.action_audit import ActionAuditEntry
+
+    response = client.post(
+        "/api/v1/organizations",
+        headers={"Authorization": "Bearer " + dashboard_auth_token},
+        json={"name": "Approval-Gated Organization"},
+    )
+
+    assert response.status_code == 202
+    created = response.get_json()["organization"]
+    assert created["status"] == "draft"
+    approval_id = created["approval_id"]
+    organization_id = created["id"]
+
+    self_review = client.post(
+        f"/api/v1/organizations/{organization_id}/approvals/{approval_id}/review",
+        headers={"Authorization": "Bearer " + dashboard_auth_token},
+        json={"status": "approved"},
+    )
+    assert self_review.status_code == 409
+    assert self_review.get_json()["error"] == "approval_separation_of_duties"
+
+    with app_module.SessionLocal() as session:
+        session.add_all([
+            UserAccount(
+                id="independent-organization-approver",
+                username="independent-organization-approver",
+                tenant_id="tenant-a",
+                roles=["owner"],
+                permissions=[],
+                status="active",
+                authorization_version=1,
+                attributes={
+                    "email_verified": True,
+                    "onboarding_completed": True,
+                    "organization_id": "org-a",
+                },
+            ),
+            OrganizationMembership(
+                id="independent-organization-approver-membership",
+                tenant_id="tenant-a",
+                organization_id="org-a",
+                user_id="independent-organization-approver",
+                role="owner",
+                active=True,
+            ),
+        ])
+        session.commit()
+    reviewer_token = AuthRBAC.generate_token(
+        "independent-organization-approver",
+        "independent-organization-approver",
+        "tenant-a",
+        ["owner"],
+    )
+    approved = client.post(
+        f"/api/v1/organizations/{organization_id}/approvals/{approval_id}/review",
+        headers={"Authorization": f"Bearer {reviewer_token}"},
+        json={"status": "approved", "reason": "Identity and ownership verified."},
+    )
+    assert approved.status_code == 200
+    assert approved.get_json()["status"] == "approved"
+
+    with app_module.SessionLocal() as session:
+        organization = session.query(Organization).filter_by(
+            id=organization_id,
+            tenant_id="tenant-a",
+        ).one()
+        assert organization.status == "active"
+        assert session.query(TenantLifecycleEvent).filter_by(
+            organization_id=organization_id,
+            tenant_id="tenant-a",
+            event_type="activated",
+        ).count() == 1
+        assert session.query(OrganizationApproval).filter_by(
+            id=approval_id,
+            status="approved",
+            approver_id="independent-organization-approver",
+        ).count() == 1
+        organization_events = session.query(ActionAuditEntry).filter_by(
+            tenant_id="tenant-a",
+        ).all()
+        organization_events = [
+            entry for entry in organization_events
+            if entry.resource_id == organization_id
+            or entry.details.get("organization_id") == organization_id
+        ]
+        assert {
+            "organization.created",
+            "organization.membership.created",
+            "organization.approval.requested",
+            "organization.approval.reviewed",
+        } <= {entry.action for entry in organization_events}
+        approval_review = next(
+            entry for entry in organization_events
+            if entry.action == "organization.approval.reviewed"
+        )
+        assert approval_review.actor_id == "independent-organization-approver"
+        assert approval_review.details["reason"] == "Identity and ownership verified."
+
+
 def test_dashboard_exposes_openapi_docs(dashboard_app):
     client, _ = dashboard_app
 
@@ -1001,6 +1470,7 @@ def test_dashboard_exposes_openapi_docs(dashboard_app):
     assert spec_response.status_code == 200
     spec_payload = spec_response.get_json()
     assert spec_payload["openapi"] == "3.0.3"
+    assert spec_payload["paths"]["/api/v1/action-audit"]["get"]["x-required-permission"] == "read:audit_logs"
     assert "/discrepancies" in spec_payload["paths"]
     assert "/discrepancies/{discrepancy_id}/events" in spec_payload["paths"]
     assert "/discrepancies/{discrepancy_id}/review" in spec_payload["paths"]
@@ -1247,7 +1717,7 @@ def test_provider_creation_rejects_a_different_requested_tenant(dashboard_app, d
 
 
 @pytest.mark.parametrize("role", ["org-admin", "org-manager"])
-def test_organization_scoped_role_cannot_read_tenant_wide_mpesa_configuration(
+def test_organization_scoped_role_can_read_masked_mpesa_configuration(
     dashboard_app, dashboard_auth_token, role,
 ):
     client, app_module = dashboard_app
@@ -1265,12 +1735,14 @@ def test_organization_scoped_role_cannot_read_tenant_wide_mpesa_configuration(
         roles=[role],
     )
 
-    denied = client.get(
+    scoped = client.get(
         "/api/v1/mpesa/configuration",
         headers={"Authorization": f"Bearer {manager_token}"},
     )
-    assert denied.status_code == 403
-    assert denied.get_json()["error"] == "insufficient_scope"
+    assert scoped.status_code == 200
+    assert scoped.get_json()["isConfigured"] is False
+    assert "consumerSecret" not in scoped.get_json()
+    assert "credentials" not in scoped.get_json()
 
     allowed = client.get(
         "/api/v1/mpesa/configuration",
@@ -1280,29 +1752,33 @@ def test_organization_scoped_role_cannot_read_tenant_wide_mpesa_configuration(
     assert allowed.get_json()["isConfigured"] is False
 
 
-def test_draft_workspace_owner_can_configure_mpesa_during_onboarding_without_tenant_wide_access(
+def test_draft_workspace_operator_can_configure_mpesa_during_onboarding_without_tenant_wide_access(
     dashboard_app,
+    monkeypatch,
 ):
     client, app_module = dashboard_app
-    user_id = "onboarding-org-admin"
-    organization_id = "onboarding-org-admin-org"
+    user_id = "onboarding-operator"
+    organization_id = "onboarding-operator-org"
     seed_account(
         app_module.SessionLocal,
         user_id=user_id,
         tenant_id="tenant-a",
-        roles=["org-admin"],
+        roles=["operator"],
     )
     with app_module.SessionLocal() as session:
         account = session.query(app_module.UserAccount).filter_by(
             id=user_id,
             tenant_id="tenant-a",
         ).one()
-        account.attributes = {"organization_id": organization_id}
+        account.attributes = {
+            "email_verified": True,
+            "organization_id": organization_id,
+        }
         session.add(app_module.Organization(
             id=organization_id,
             tenant_id="tenant-a",
             name="Onboarding Workspace",
-            slug="onboarding-workspace-org-admin",
+            slug="onboarding-workspace-operator",
             owner_user_id=user_id,
             status="draft",
             settings={},
@@ -1313,7 +1789,7 @@ def test_draft_workspace_owner_can_configure_mpesa_during_onboarding_without_ten
         user_id=user_id,
         username=user_id,
         tenant_id="tenant-a",
-        roles=["org-admin"],
+        roles=["operator"],
         organization_id=organization_id,
         email_verified=True,
         onboarding_completed=False,
@@ -1356,6 +1832,48 @@ def test_draft_workspace_owner_can_configure_mpesa_during_onboarding_without_ten
     assert configuration.get_json()["isConfigured"] is False
     assert saved_draft.status_code == 200, saved_draft.get_json()
     assert saved_draft.get_json()["draftSaved"] is True
+
+    # The M-Pesa onboarding exception must reach the owner-scoped connection
+    # and credential-test handlers before lifecycle policy returns 403.
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "development")
+    monkeypatch.setenv("DARAJA_BASE_URL", "https://sandbox.safaricom.co.ke")
+    monkeypatch.setenv("DARAJA_CONSUMER_KEY", "onboarding-sandbox-key")
+    monkeypatch.setenv("DARAJA_CONSUMER_SECRET", "onboarding-sandbox-secret")
+    monkeypatch.setenv("MPESA_CREDENTIALS_ENCRYPTION_KEY", "ef" * 32)
+    monkeypatch.setenv("MPESA_CREDENTIALS_ENCRYPTION_KEY_VERSION", "1")
+    mpesa_queue = importlib.import_module("pesaguard.workers.mpesa.queue")
+    monkeypatch.setattr(
+        mpesa_queue,
+        "enqueue_mpesa_verification",
+        lambda *_args: {"status": "queued", "job_id": "onboarding-mpesa-verification"},
+    )
+    connected = client.post(
+        "/api/v1/integrations/mpesa/connect",
+        headers=headers,
+        json={
+            "accountType": "PAYBILL",
+            "shortcode": "600001",
+            "businessName": "Onboarding Workspace",
+            "environment": "sandbox",
+            "callbackUrl": "https://onboarding.example.test/daraja/callback",
+            "registerCallbacks": True,
+            "useCases": ["receive_payments"],
+        },
+    )
+    assert connected.status_code == 202, connected.get_json()
+
+    monkeypatch.setattr(
+        app_module.mpesa_configuration,
+        "test_connection",
+        lambda *_args, **_kwargs: {"isConfigured": True, "environment": "sandbox"},
+    )
+    credentials_test = client.post(
+        "/api/v1/mpesa/configuration/test",
+        headers=headers,
+        json={"environment": "sandbox", "accountType": "PAYBILL"},
+    )
+    assert credentials_test.status_code == 200, credentials_test.get_json()
+
     assert integration_status.status_code == 200, integration_status.get_json()
     assert tenant_wide_sources.status_code == 403
     assert financial_operation.status_code == 404
@@ -1368,6 +1886,19 @@ def test_draft_workspace_owner_can_configure_mpesa_during_onboarding_without_ten
         tenant_id="tenant-a",
         roles=["org-admin"],
     )
+    with app_module.SessionLocal() as session:
+        organization = session.query(app_module.Organization).filter_by(
+            id="org-tenant-a",
+            tenant_id="tenant-a",
+        ).one()
+        organization.owner_user_id = "different-owner"
+        membership = session.query(app_module.OrganizationMembership).filter_by(
+            tenant_id="tenant-a",
+            organization_id="org-tenant-a",
+            user_id=non_owner_id,
+        ).one()
+        membership.role = "auditor"
+        session.commit()
     non_owner_token = AuthRBAC.generate_token(
         user_id=non_owner_id,
         username=non_owner_id,
@@ -1380,9 +1911,23 @@ def test_draft_workspace_owner_can_configure_mpesa_during_onboarding_without_ten
         "/api/v1/mpesa/configuration?accountType=PAYBILL",
         headers={"Authorization": f"Bearer {non_owner_token}"},
     )
-    assert non_owner_configuration.status_code == 403
-    assert non_owner_configuration.get_json()["error"] == "insufficient_scope"
-    assert non_owner_configuration.get_json()["message"] == "Access denied."
+    non_owner_connect = client.post(
+        "/api/v1/integrations/mpesa/connect",
+        headers={"Authorization": f"Bearer {non_owner_token}"},
+        json={
+            "accountType": "PAYBILL",
+            "shortcode": "600002",
+            "businessName": "Another Workspace",
+            "environment": "sandbox",
+            "registerCallbacks": True,
+            "useCases": ["receive_payments"],
+        },
+    )
+    assert non_owner_configuration.status_code == 200
+    assert non_owner_configuration.get_json()["isConfigured"] is False
+    assert "consumerSecret" not in non_owner_configuration.get_json()
+    assert non_owner_connect.status_code == 403
+    assert non_owner_connect.get_json()["error"] == "insufficient_scope"
 
     viewer_id = "onboarding-viewer-owner"
     viewer_organization_id = "onboarding-viewer-owner-org"
@@ -1403,9 +1948,17 @@ def test_draft_workspace_owner_can_configure_mpesa_during_onboarding_without_ten
             tenant_id="tenant-a",
             name="Viewer Workspace",
             slug="onboarding-viewer-workspace",
-            owner_user_id=viewer_id,
+            owner_user_id="different-owner",
             status="draft",
             settings={},
+        ))
+        session.add(app_module.OrganizationMembership(
+            id=f"membership-{viewer_organization_id}-{viewer_id}",
+            tenant_id="tenant-a",
+            organization_id=viewer_organization_id,
+            user_id=viewer_id,
+            role="auditor",
+            active=True,
         ))
         session.commit()
 
@@ -1440,6 +1993,154 @@ def test_draft_workspace_owner_can_configure_mpesa_during_onboarding_without_ten
     assert viewer_save.get_json()["error"] == "insufficient_scope"
 
 
+def test_draft_organization_admin_can_configure_only_the_owned_workspace_mpesa(
+    dashboard_app,
+):
+    client, app_module = dashboard_app
+    user_id = "draft-org-admin-owner"
+    organization_id = "draft-org-admin-owner-workspace"
+    seed_account(
+        app_module.SessionLocal,
+        user_id=user_id,
+        tenant_id="tenant-a",
+        roles=["org-admin"],
+    )
+    with app_module.SessionLocal() as session:
+        account = session.query(app_module.UserAccount).filter_by(
+            id=user_id,
+            tenant_id="tenant-a",
+        ).one()
+        account.attributes = {
+            "email_verified": True,
+            "organization_id": organization_id,
+        }
+        session.add(app_module.Organization(
+            id=organization_id,
+            tenant_id="tenant-a",
+            name="Draft Admin Workspace",
+            slug="draft-admin-workspace",
+            owner_user_id=user_id,
+            status="draft",
+            settings={},
+        ))
+        session.commit()
+
+    token = AuthRBAC.generate_token(
+        user_id=user_id,
+        username=user_id,
+        tenant_id="tenant-a",
+        roles=["org-admin"],
+        organization_id=organization_id,
+        email_verified=True,
+        onboarding_completed=False,
+    )
+    headers = {"Authorization": f"Bearer {token}"}
+    configuration = client.get(
+        "/api/v1/mpesa/configuration?accountType=PAYBILL",
+        headers=headers,
+    )
+    saved_draft = client.put(
+        "/api/v1/mpesa/configuration",
+        headers=headers,
+        json={
+            "accountType": "PAYBILL",
+            "shortcode": "600003",
+            "businessName": "Draft Admin Workspace",
+            "environment": "sandbox",
+            "registerCallbacks": True,
+            "draft": True,
+        },
+    )
+    tenant_wide_sources = client.get("/providers", headers=headers)
+
+    assert configuration.status_code == 200
+    assert configuration.get_json()["isConfigured"] is False
+    assert saved_draft.status_code == 200, saved_draft.get_json()
+    assert saved_draft.get_json()["draftSaved"] is True
+    assert tenant_wide_sources.status_code == 403
+
+
+def test_mpesa_connection_test_is_available_while_organization_verification_is_pending(
+    dashboard_app,
+    monkeypatch,
+):
+    client, app_module = dashboard_app
+    user_id = "pending-verification-mpesa-operator"
+    organization_id = "org-tenant-a"
+    seed_account(
+        app_module.SessionLocal,
+        user_id=user_id,
+        tenant_id="tenant-a",
+        roles=["operator"],
+    )
+    with app_module.SessionLocal() as session:
+        account = session.query(app_module.UserAccount).filter_by(
+            id=user_id,
+            tenant_id="tenant-a",
+        ).one()
+        account.attributes = {
+            "email_verified": True,
+            "onboarding_completed": True,
+            "organization_id": organization_id,
+        }
+        organization = session.query(app_module.Organization).filter_by(
+            id=account.attributes["organization_id"],
+            tenant_id="tenant-a",
+        ).one()
+        organization.owner_user_id = user_id
+        organization.status = "pending_verification"
+        session.commit()
+
+    token = AuthRBAC.generate_token(
+        user_id=user_id,
+        username=user_id,
+        tenant_id="tenant-a",
+        roles=["operator"],
+        organization_id=organization_id,
+        email_verified=True,
+        onboarding_completed=True,
+    )
+    headers = {"Authorization": f"Bearer {token}"}
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "development")
+    monkeypatch.setenv("DARAJA_BASE_URL", "https://sandbox.safaricom.co.ke")
+    monkeypatch.setenv("DARAJA_CONSUMER_KEY", "pending-review-sandbox-key")
+    monkeypatch.setenv("DARAJA_CONSUMER_SECRET", "pending-review-sandbox-secret")
+    monkeypatch.setenv("MPESA_CREDENTIALS_ENCRYPTION_KEY", "ad" * 32)
+    monkeypatch.setenv("MPESA_CREDENTIALS_ENCRYPTION_KEY_VERSION", "1")
+    mpesa_queue = importlib.import_module("pesaguard.workers.mpesa.queue")
+    monkeypatch.setattr(
+        mpesa_queue,
+        "enqueue_mpesa_verification",
+        lambda *_args: {"status": "queued", "job_id": "pending-review-mpesa-job"},
+    )
+    connected = client.post(
+        "/api/v1/integrations/mpesa/connect",
+        headers=headers,
+        json={
+            "accountType": "PAYBILL",
+            "shortcode": "600003",
+            "businessName": "Pending Review Workspace",
+            "environment": "sandbox",
+            "callbackUrl": "https://pending-review.example.test/daraja/callback",
+            "registerCallbacks": True,
+            "useCases": ["receive_payments"],
+        },
+    )
+    assert connected.status_code == 202, connected.get_json()
+
+    monkeypatch.setattr(
+        app_module.mpesa_configuration,
+        "test_connection",
+        lambda *_args, **_kwargs: {"isConfigured": True, "environment": "sandbox"},
+    )
+    tested = client.post(
+        "/api/v1/mpesa/configuration/test",
+        headers=headers,
+        json={"environment": "sandbox", "accountType": "PAYBILL"},
+    )
+    assert tested.status_code == 200, tested.get_json()
+
+
 def test_mpesa_configuration_resolves_onboarded_organization_for_pre_onboarding_token(dashboard_app):
     client, app_module = dashboard_app
     user_id = "onboarding-owner"
@@ -1455,7 +2156,10 @@ def test_mpesa_configuration_resolves_onboarded_organization_for_pre_onboarding_
             id=user_id,
             tenant_id="tenant-a",
         ).one()
-        account.attributes = {"organization_id": organization_id}
+        account.attributes = {
+            "email_verified": True,
+            "organization_id": organization_id,
+        }
         session.add(app_module.Organization(
             id=organization_id,
             tenant_id="tenant-a",
@@ -1509,7 +2213,10 @@ def test_mpesa_configuration_scope_reads_primary_during_onboarding_replica_lag(
             id=user_id,
             tenant_id="tenant-a",
         ).one()
-        account.attributes = {"organization_id": organization_id}
+        account.attributes = {
+            "email_verified": True,
+            "organization_id": organization_id,
+        }
         session.add(app_module.Organization(
             id=organization_id,
             tenant_id="tenant-a",
@@ -1580,7 +2287,7 @@ def test_mpesa_configuration_does_not_resolve_another_users_organization(dashboa
         headers={"Authorization": f"Bearer {token}"},
     )
     assert response.status_code == 403
-    assert response.get_json()["error"] == "tenant_context_required"
+    assert response.get_json()["error"] == "insufficient_scope"
 
 
 def test_provider_configuration_rejects_non_finite_unknown_and_oversized_values(dashboard_app, dashboard_auth_token):
@@ -1687,17 +2394,8 @@ def test_mpesa_configuration_cross_tenant_reads_and_updates_return_not_found(
         user_id="test-admin-b",
         tenant_id="tenant-b",
         roles=["admin"],
+        organization_id="org-b",
     )
-    from models import Organization
-
-    with app_module.SessionLocal() as session:
-        session.add(Organization(
-            id="org-b",
-            tenant_id="tenant-b",
-            name="Organization B",
-            slug="organization-b",
-        ))
-        session.commit()
     tenant_b_token = AuthRBAC.generate_token(
         user_id="test-admin-b",
         username="admin-b",
@@ -1786,6 +2484,83 @@ def test_mpesa_channel_routes_persist_paybill_and_till_independently(
         assert response.get_json()["shortcode"] == expected_identifier
         assert response.get_json()["callbackUrls"]["c2bConfirmation"].startswith("https://")
 
+    provider_list = client.get("/providers", headers=headers)
+    assert provider_list.status_code == 200
+    mpesa_providers = [
+        item for item in provider_list.get_json()["providers"]
+        if item["provider_type"] == "mpesa"
+    ]
+    assert len(mpesa_providers) == 2
+    for provider in mpesa_providers:
+        assert provider["mpesa_environment"] == "sandbox"
+        assert provider["mpesa_account_type"] in {"PAYBILL", "BUY_GOODS"}
+        assert provider["mpesa_account_identifier"].startswith("••••")
+        assert "account_configuration" not in provider
+        assert "api_configuration" not in provider
+    assert all(
+        "consumer-secret-value" not in str(item)
+        for item in provider_list.get_json()["providers"]
+    )
+
+
+def test_mpesa_management_requires_active_organization_owner_membership(
+    dashboard_app,
+    dashboard_auth_token,
+):
+    client, app_module = dashboard_app
+    headers = {"Authorization": f"Bearer {dashboard_auth_token}"}
+    with app_module.SessionLocal() as session:
+        membership = session.query(app_module.OrganizationMembership).filter_by(
+            id="membership-test-admin",
+            tenant_id="tenant-a",
+            organization_id="org-a",
+            user_id="test-admin",
+        ).one()
+        membership.active = False
+        session.commit()
+
+    inactive = client.post(
+        "/api/v1/mpesa/configuration",
+        headers=headers,
+        json={},
+    )
+    assert inactive.status_code == 403
+
+    with app_module.SessionLocal() as session:
+        membership = session.query(app_module.OrganizationMembership).filter_by(
+            id="membership-test-admin",
+            tenant_id="tenant-a",
+            organization_id="org-a",
+            user_id="test-admin",
+        ).one()
+        membership.active = True
+        membership.role = "analyst"
+        session.commit()
+
+    non_admin = client.post(
+        "/api/v1/mpesa/configuration",
+        headers=headers,
+        json={},
+    )
+    assert non_admin.status_code == 403
+
+    with app_module.SessionLocal() as session:
+        membership = session.query(app_module.OrganizationMembership).filter_by(
+            id="membership-test-admin",
+            tenant_id="tenant-a",
+            organization_id="org-a",
+            user_id="test-admin",
+        ).one()
+        membership.role = "owner"
+        session.commit()
+
+    authorized = client.post(
+        "/api/v1/mpesa/configuration",
+        headers=headers,
+        json={},
+    )
+    assert authorized.status_code == 400
+
 
 def test_mpesa_configuration_failure_logs_do_not_include_credentials(
     dashboard_app,
@@ -1872,7 +2647,8 @@ def test_final_save_updates_an_incomplete_autosaved_channel(
         },
     )
     assert completed.status_code == 200, completed.get_json()
-    assert completed.get_json()["isConfigured"] is True
+    assert completed.get_json()["isConfigured"] is False
+    assert completed.get_json()["credentialsConfigured"]["consumerKey"] is True
     assert completed.get_json()["shortcode"] == "123456"
 
 
@@ -2006,7 +2782,7 @@ def test_local_sandbox_configuration_can_be_saved_without_connection_verificatio
 
     assert response.status_code == 200, response.get_json()
     public = response.get_json()
-    assert public["isConfigured"] is True
+    assert public["isConfigured"] is False
     assert public["status"] == "pending_callback"
     assert public["callbackStatus"] == "not_registered"
     assert "local-sandbox-consumer-key" not in response.get_data(as_text=True)
@@ -2156,7 +2932,7 @@ def test_mpesa_paybill_and_till_configuration_encrypts_credentials(
     )
     assert response.status_code == 201, response.get_json()
     public = response.get_json()
-    assert public["isConfigured"] is True
+    assert public["isConfigured"] is False
     assert public["credentialsConfigured"]["consumerKey"] is True
     assert public["consumerKeyLast4"] == "lain"
     assert "consumer-key-plain" not in str(public)

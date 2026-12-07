@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -137,6 +139,7 @@ def list_reconciliation_sources(
     session,
     tenant_id: str,
     *,
+    organization_id: str | None = None,
     start_at: datetime,
     end_at: datetime,
 ) -> dict[str, Any]:
@@ -150,7 +153,7 @@ def list_reconciliation_sources(
         ProcessedTransaction.reconciliation_status == "completed",
         Transaction.status == "RECONCILED",
     )
-    account_rows = (
+    account_query = (
         session.query(
             Transaction.provider_account_id,
             Transaction.business_short_code,
@@ -174,6 +177,13 @@ def list_reconciliation_sources(
             Transaction.provider == "mpesa",
             _transaction_period_filter(start_at, end_at),
         )
+    )
+    if organization_id:
+        account_query = account_query.filter(
+            Transaction.organization_id == organization_id
+        )
+    account_rows = (
+        account_query
         .group_by(
             Transaction.provider_account_id,
             Transaction.business_short_code,
@@ -238,13 +248,14 @@ def list_reconciliation_sources(
         )
         mpesa_sources.append(account)
 
+    job_query = session.query(ImportJob).filter(
+        ImportJob.tenant_id == tenant_id,
+        ImportJob.source == "expected_ledger",
+    )
+    if organization_id:
+        job_query = job_query.filter(ImportJob.organization_id == organization_id)
     jobs = (
-        session.query(ImportJob)
-        .filter(
-            ImportJob.tenant_id == tenant_id,
-            ImportJob.source == "expected_ledger",
-        )
-        .order_by(ImportJob.created_at.desc(), ImportJob.id.asc())
+        job_query.order_by(ImportJob.created_at.desc(), ImportJob.id.asc())
         .limit(MAX_DATASETS + 1)
         .all()
     )
@@ -332,6 +343,7 @@ def validate_reconciliation_selection(
     tenant_id: str,
     payload: Any,
     *,
+    organization_id: str | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Independently verify tenant ownership, eligibility, dates, currency, and rules."""
@@ -350,6 +362,7 @@ def validate_reconciliation_selection(
     sources = list_reconciliation_sources(
         session,
         tenant_id,
+        organization_id=organization_id,
         start_at=selection["start_at"],
         end_at=selection["end_at"],
     )
@@ -381,11 +394,14 @@ def validate_reconciliation_selection(
                 "message": "More than 5,000 transactions are eligible. Choose a shorter period.",
             })
 
-    job = session.query(ImportJob).filter(
+    job_query = session.query(ImportJob).filter(
         ImportJob.id == selection["expected_ledger_import_id"],
         ImportJob.tenant_id == tenant_id,
         ImportJob.source == "expected_ledger",
-    ).one_or_none()
+    )
+    if organization_id:
+        job_query = job_query.filter(ImportJob.organization_id == organization_id)
+    job = job_query.one_or_none()
     if job is None:
         errors.append({
             "code": "internal_dataset_not_found",
@@ -515,3 +531,74 @@ def validate_reconciliation_selection(
             "matching_configuration": selection["matching_configuration"],
         },
     }
+
+
+def select_reconciliation_transaction_ids(
+    session,
+    tenant_id: str,
+    organization_id: str,
+    selection: dict[str, Any],
+) -> list[str]:
+    """Freeze the exact eligible transaction set for an auditable run."""
+    start_at = _parse_aware_datetime(selection["start_at"], "start_at")
+    end_at = _parse_aware_datetime(selection["end_at"], "end_at")
+    query = session.query(Transaction.id).join(
+        ProcessedTransaction,
+        and_(
+            ProcessedTransaction.tenant_id == Transaction.tenant_id,
+            ProcessedTransaction.provider_account_id == Transaction.provider_account_id,
+            ProcessedTransaction.daraja_trans_id == Transaction.trans_id,
+        ),
+    ).filter(
+        Transaction.tenant_id == tenant_id,
+        Transaction.organization_id == organization_id,
+        Transaction.provider == "mpesa",
+        Transaction.provider_account_id == selection["provider_account_id"],
+        ProcessedTransaction.reconciliation_status == "pending",
+        ProcessedTransaction.status.in_(ELIGIBLE_TRANSACTION_STATUSES),
+        ProcessedTransaction.received_at >= start_at,
+        ProcessedTransaction.received_at <= end_at,
+    ).order_by(ProcessedTransaction.received_at.asc(), Transaction.id.asc())
+    transaction_ids = [row[0] for row in query.limit(MAX_RECONCILIATION_TRANSACTIONS + 1).all()]
+    if not transaction_ids or len(transaction_ids) > MAX_RECONCILIATION_TRANSACTIONS:
+        raise ValueError("the validated reconciliation input set changed; validate the selection again")
+    return transaction_ids
+
+
+def expected_ledger_snapshot_digest(
+    session,
+    tenant_id: str,
+    organization_id: str,
+    import_id: str,
+) -> tuple[int, str]:
+    """Fingerprint the selected immutable import evidence in stable row order."""
+    rows = session.query(ExpectedLedgerEntry).join(
+        ImportJob,
+        and_(
+            ImportJob.tenant_id == ExpectedLedgerEntry.tenant_id,
+            ImportJob.id == ExpectedLedgerEntry.import_id,
+        ),
+    ).filter(
+        ExpectedLedgerEntry.tenant_id == tenant_id,
+        ExpectedLedgerEntry.import_id == import_id,
+        ImportJob.organization_id == organization_id,
+        ImportJob.source == "expected_ledger",
+        ImportJob.status == "completed",
+    ).order_by(ExpectedLedgerEntry.id.asc()).all()
+    facts = [
+        {
+            "id": row.id,
+            "reference": row.expected_reference,
+            "amount": str(row.expected_amount),
+            "currency": row.currency,
+            "payer_phone": row.payer_phone,
+            "expected_at": _as_utc(row.expected_at).isoformat(),
+        }
+        for row in rows
+    ]
+    encoded = json.dumps(facts, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return len(facts), hashlib.sha256(encoded).hexdigest()
+
+
+def _as_utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)

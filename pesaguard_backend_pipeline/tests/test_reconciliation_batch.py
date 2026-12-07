@@ -20,8 +20,9 @@ def test_polled_batch_preserves_partition_order_and_bounds_batch(monkeypatch):
     assert seen == [0, 1, 2, 10, 11]
 
 
-def test_polled_batch_counts_failures_and_commits_only_successes(monkeypatch):
+def test_polled_batch_retries_at_the_failed_offset_and_continues_other_partitions(monkeypatch):
     committed = []
+    retried = []
 
     def fake_process(event, consumer, producer, registry):
         return event["ok"]
@@ -31,7 +32,12 @@ def test_polled_batch_counts_failures_and_commits_only_successes(monkeypatch):
     messages = {"partition-a": [
         SimpleNamespace(value={"ok": True}, offset=7),
         SimpleNamespace(value={"ok": False}, offset=8),
+        SimpleNamespace(value={"ok": True}, offset=9),
+    ], "partition-b": [
+        SimpleNamespace(value={"ok": True}, offset=21),
     ]}
 
-    assert reconciliation_job.process_polled_batch(messages, None, None, None) == {"processed": 1, "failed": 1}
-    assert committed == [7]
+    consumer = SimpleNamespace(seek=lambda partition, offset: retried.append((partition, offset)))
+    assert reconciliation_job.process_polled_batch(messages, consumer, None, None) == {"processed": 2, "failed": 1}
+    assert committed == [7, 21]
+    assert retried == [("partition-a", 8)]

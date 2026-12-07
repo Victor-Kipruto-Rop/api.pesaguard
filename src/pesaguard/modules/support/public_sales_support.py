@@ -391,6 +391,11 @@ def create_public_sales_support_blueprint(
                     or enquiry.idempotency_client_fingerprint != client_fingerprint
                 ):
                     return _error("idempotency_key_conflict", "Refresh the page and try again.", 409)
+                return jsonify({
+                    "status": "received",
+                    "reference": enquiry.reference_number,
+                    "message": "Your request has been received.",
+                }), 201
             else:
                 reserved, retry_after = _reserve_hourly_submission(
                     hourly_limiter,

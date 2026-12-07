@@ -1,6 +1,7 @@
 from ingestion import IngestionError, IngestionService, ProcessResult
 from connectors.registry import get_connector
 import importlib
+import pytest
 
 
 def test_legacy_ingestion_import_uses_transaction_module():
@@ -32,10 +33,11 @@ class FakeEventStore:
         payload,
         *,
         tenant_id,
+        organization_id,
         idempotency_key_override,
         provenance_required=False,
     ):
-        self.calls.append((payload, tenant_id, idempotency_key_override))
+        self.calls.append((payload, tenant_id, organization_id, idempotency_key_override))
         if idempotency_key_override in self.seen:
             return ProcessResult.DUPLICATE
         self.seen.add(idempotency_key_override)
@@ -46,17 +48,23 @@ def test_all_source_adapters_share_one_envelope_contract():
     service = IngestionService(FakeEventStore())
     records = {
         "mpesa": mpesa_payload(),
-        "airtel-money": {"transaction_id": "airtel-1", "amount": "4.25", "account_id": "airtel-acct"},
-        "bank": {"transaction_id": "bank-1", "amount": "8.00", "account_id": "bank-acct"},
-        "pos": {"transaction_id": "pos-1", "amount": "2.00", "account_id": "pos-acct", "merchant_id": "merchant-1", "terminal_id": "terminal-1"},
-        "csv": {"transaction_id": "csv-1", "amount": "3.00", "account_id": "file-1"},
-        "external-api": {"transaction_id": "api-1", "amount": "5.00", "account_id": "api-1"},
-        "webhook": {"transaction_id": "hook-1", "amount": "6.00", "account_id": "hook-1"},
+        "airtel-money": {"transaction_id": "airtel-1", "amount": "4.25", "account_id": "airtel-acct", "timestamp": "2026-09-23T18:29:54Z"},
+        "bank": {"transaction_id": "bank-1", "amount": "8.00", "account_id": "bank-acct", "timestamp": "2026-09-23T18:29:54Z"},
+        "pos": {"transaction_id": "pos-1", "amount": "2.00", "account_id": "pos-acct", "merchant_id": "merchant-1", "terminal_id": "terminal-1", "timestamp": "2026-09-23T18:29:54Z"},
+        "csv": {"transaction_id": "csv-1", "amount": "3.00", "account_id": "file-1", "timestamp": "2026-09-23T18:29:54Z"},
+        "external-api": {"transaction_id": "api-1", "amount": "5.00", "account_id": "api-1", "timestamp": "2026-09-23T18:29:54Z"},
+        "webhook": {"transaction_id": "hook-1", "amount": "6.00", "account_id": "hook-1", "timestamp": "2026-09-23T18:29:54Z"},
     }
     for provider, payload in records.items():
-        result = service.ingest(provider, payload, tenant_id="tenant-a")
+        result = service.ingest(
+            provider,
+            payload,
+            tenant_id="tenant-a",
+            organization_id="org-a",
+        )
         assert result.envelope.provider == provider
         assert result.envelope.tenant_id == "tenant-a"
+        assert result.envelope.organization_id == "org-a"
         assert result.envelope.external_reference
         assert result.envelope.schema_version == 1
 
@@ -64,8 +72,8 @@ def test_all_source_adapters_share_one_envelope_contract():
 def test_ingestion_service_uses_store_for_idempotency_without_direct_table_access():
     store = FakeEventStore()
     service = IngestionService(store)
-    first = service.ingest("mpesa", mpesa_payload(), tenant_id="tenant-a")
-    second = service.ingest("mpesa", mpesa_payload(), tenant_id="tenant-a")
+    first = service.ingest("mpesa", mpesa_payload(), tenant_id="tenant-a", organization_id="org-a")
+    second = service.ingest("mpesa", mpesa_payload(), tenant_id="tenant-a", organization_id="org-a")
     assert first.result is ProcessResult.STORED
     assert second.result is ProcessResult.DUPLICATE
     assert len(store.calls) == 2
@@ -83,6 +91,7 @@ def test_mpesa_ingestion_preserves_optional_and_masked_c2b_customer_data():
         "mpesa",
         missing_phone_payload,
         tenant_id="tenant-a",
+        organization_id="org-a",
     )
     assert missing_phone.envelope.canonical.phone_number == "unknown"
     assert missing_phone.envelope.raw_payload["FirstName"] == "Ada"
@@ -94,6 +103,7 @@ def test_mpesa_ingestion_preserves_optional_and_masked_c2b_customer_data():
         "mpesa",
         masked_payload,
         tenant_id="tenant-a",
+        organization_id="org-a",
     )
     assert masked.envelope.canonical.phone_number == "2547****0000"
 
@@ -101,14 +111,14 @@ def test_mpesa_ingestion_preserves_optional_and_masked_c2b_customer_data():
 def test_unknown_provider_and_invalid_payload_are_rejected():
     service = IngestionService(FakeEventStore())
     try:
-        service.ingest("unknown", {}, tenant_id="tenant-a")
+        service.ingest("unknown", {}, tenant_id="tenant-a", organization_id="org-a")
     except IngestionError as error:
         assert "unsupported" in str(error)
     else:
         raise AssertionError("unknown providers must not bypass the adapter registry")
 
     try:
-        service.ingest("bank", {"transaction_id": "bank-2"}, tenant_id="tenant-a")
+        service.ingest("bank", {"transaction_id": "bank-2"}, tenant_id="tenant-a", organization_id="org-a")
     except IngestionError as error:
         assert "amount" in str(error)
     else:
@@ -130,6 +140,7 @@ def test_safaricom_api_adapter_maps_provider_fields_at_boundary():
             }
         },
         tenant_id="tenant-a",
+        organization_id="org-a",
     )
     assert result.envelope.canonical.transaction_id.startswith("txn_")
     assert result.envelope.canonical.provider_transaction_id == "QWE123"
@@ -143,7 +154,9 @@ def test_mpesa_canonical_amount_preserves_large_decimal_digits():
     payload = mpesa_payload("large-decimal")
     payload["TransAmount"] = "90071992547409.93"
 
-    result = IngestionService(FakeEventStore()).ingest("mpesa", payload, tenant_id="tenant-a")
+    result = IngestionService(FakeEventStore()).ingest(
+        "mpesa", payload, tenant_id="tenant-a", organization_id="org-a"
+    )
 
     assert result.envelope.canonical.amount == "90071992547409.93"
     assert result.envelope.payload["TransAmount"] == "90071992547409.93"
@@ -154,7 +167,12 @@ def test_successful_b2c_callback_is_rejected_without_account_mapping():
     service = IngestionService(store)
 
     try:
-        service.ingest("mpesa", {"Result": {"ResultCode": 0}}, tenant_id="tenant-a")
+        service.ingest(
+            "mpesa",
+            {"Result": {"ResultCode": 0}},
+            tenant_id="tenant-a",
+            organization_id="org-a",
+        )
     except IngestionError as error:
         assert "provider account mapping" in str(error)
     else:
@@ -170,7 +188,7 @@ def test_connector_enforces_source_contract_before_persistence():
     payload["schema_version"] = "99.0"
 
     try:
-        connector.ingest(payload, tenant_id="tenant-a")
+        connector.ingest(payload, tenant_id="tenant-a", organization_id="org-a")
     except IngestionError as error:
         assert "unsupported mpesa contract version" in str(error)
     else:
@@ -184,7 +202,9 @@ def test_connector_emit_rejects_envelope_payload_tampering():
     store = FakeEventStore()
     service = IngestionService(store)
     connector = get_connector("mpesa", service)
-    envelope = connector.transform(mpesa_payload(), tenant_id="tenant-a")
+    envelope = connector.transform(
+        mpesa_payload(), tenant_id="tenant-a", organization_id="org-a"
+    )
     tampered_payload = {**envelope.payload, "TransAmount": "11.00"}
 
     try:
@@ -196,33 +216,25 @@ def test_connector_emit_rejects_envelope_payload_tampering():
     assert store.calls == []
 
 
-def test_connector_emit_accepts_sources_without_transaction_timestamp():
+def test_connector_rejects_sources_without_transaction_timestamp():
     store = FakeEventStore()
     service = IngestionService(store)
     connector = get_connector("bank", service)
     payload = {"transaction_id": "bank-no-time", "amount": "8.00", "account_id": "bank-acct"}
-    envelope = connector.transform(payload, tenant_id="tenant-a")
+    try:
+        connector.transform(payload, tenant_id="tenant-a", organization_id="org-a")
+    except IngestionError as error:
+        assert "timestamp" in str(error)
+    else:
+        raise AssertionError("a missing transaction timestamp must be rejected")
+    assert store.calls == []
 
-    result = connector.emit(envelope)
 
-    assert result.envelope is envelope
-    assert envelope.observed_at == envelope.canonical.transaction_time
-    assert envelope.payload["TransTime"] == envelope.observed_at
-    assert len(store.calls) == 1
-
-
-def test_safaricom_connector_emit_accepts_response_without_transaction_timestamp():
+def test_safaricom_connector_rejects_response_without_transaction_timestamp():
     store = FakeEventStore()
     service = IngestionService(store)
     connector = get_connector("safaricom-api", service)
     payloads = (
-        {
-            "data": {
-                "transactionId": "QWE-no-time",
-                "amount": "10.00",
-                "accountId": "safaricom-account",
-            }
-        },
         {
             "data": {
                 "transactionId": "QWE-with-time",
@@ -233,15 +245,32 @@ def test_safaricom_connector_emit_accepts_response_without_transaction_timestamp
         },
     )
 
-    envelopes = [connector.transform(payload, tenant_id="tenant-a") for payload in payloads]
+    with pytest.raises(IngestionError, match="timestamp"):
+        connector.transform(
+            {
+                "data": {
+                    "transactionId": "QWE-no-time",
+                    "amount": "10.00",
+                    "accountId": "safaricom-account",
+                }
+            },
+            tenant_id="tenant-a",
+            organization_id="org-a",
+        )
+    envelopes = [
+        connector.transform(
+            payload,
+            tenant_id="tenant-a",
+            organization_id="org-a",
+        )
+        for payload in payloads
+    ]
     results = [connector.emit(envelope) for envelope in envelopes]
 
     assert all(result.envelope is envelope for result, envelope in zip(results, envelopes))
-    assert envelopes[0].observed_at == envelopes[0].canonical.transaction_time
+    assert envelopes[0].observed_at == "2026-09-23T18:29:54Z"
     assert envelopes[0].payload["TransTime"] == envelopes[0].observed_at
-    assert envelopes[1].observed_at == "2026-09-23T18:29:54Z"
-    assert envelopes[1].payload["TransTime"] == envelopes[1].observed_at
-    assert len(store.calls) == 2
+    assert len(store.calls) == 1
 
 
 def test_generic_adapter_uses_transaction_time_alias_and_emit_preserves_it():
@@ -253,7 +282,11 @@ def test_generic_adapter_uses_transaction_time_alias_and_emit_preserves_it():
         "account_id": "api-account",
         "transaction_time": "2026-09-23T18:29:54Z",
     }
-    envelope = service.adapters["external-api"].normalize(payload, tenant_id="tenant-a")
+    envelope = service.adapters["external-api"].normalize(
+        payload,
+        tenant_id="tenant-a",
+        organization_id="org-a",
+    )
 
     result = service.emit(envelope)
 
@@ -269,10 +302,16 @@ def test_connector_emit_rejects_inconsistent_generated_timestamp():
     service = IngestionService(store)
     connector = get_connector("bank", service)
     envelope = connector.transform(
-        {"transaction_id": "bank-timestamp-tamper", "amount": "8.00", "account_id": "bank-acct"},
+        {
+            "transaction_id": "bank-timestamp-tamper",
+            "amount": "8.00",
+            "account_id": "bank-acct",
+            "timestamp": "2026-09-23T18:29:54Z",
+        },
         tenant_id="tenant-a",
+        organization_id="org-a",
     )
-    tampered_payload = {**envelope.payload, "TransTime": "2026-09-23T18:29:54Z"}
+    tampered_payload = {**envelope.payload, "TransTime": "2026-09-24T18:29:54Z"}
 
     try:
         service.emit(replace(envelope, payload=tampered_payload))

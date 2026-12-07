@@ -26,6 +26,7 @@ class FakeEventStore:
         payload,
         *,
         tenant_id,
+        organization_id,
         idempotency_key_override,
         provenance_required=False,
     ):
@@ -36,8 +37,14 @@ def test_connectors_share_the_same_lifecycle_and_emit_contract():
     service = IngestionService(FakeEventStore())
     connector = get_connector("safaricom-api", service, {"enabled": True})
     results = connector.ingest(
-        {"data": {"transactionId": "SF-1", "amount": "12.50", "accountId": "acct-1"}},
+        {"data": {
+            "transactionId": "SF-1",
+            "amount": "12.50",
+            "accountId": "acct-1",
+            "transactionTime": "2026-09-23T18:29:54Z",
+        }},
         tenant_id="tenant-a",
+        organization_id="org-a",
     )
     assert len(results) == 1
     assert results[0].result is ProcessResult.STORED

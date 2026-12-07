@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import logging
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -26,6 +27,7 @@ class GoogleOAuthContext:
     code_verifier: str
     link_user_id: str | None = None
     link_tenant_id: str | None = None
+    invitation_token_digest: str | None = None
 
 
 def create_oauth_state(
@@ -40,8 +42,11 @@ def create_oauth_state(
     intent: str = "login",
     link_user_id: str | None = None,
     link_tenant_id: str | None = None,
+    invitation_token_digest: str | None = None,
 ) -> None:
     """Persist hashed state and nonce values and prune a bounded expired batch."""
+    if invitation_token_digest is not None and not re.fullmatch(r"[a-f0-9]{64}", invitation_token_digest):
+        raise ValueError("invitation_token_digest must be a SHA-256 hex digest")
     session = session_factory()
     try:
         expired = (
@@ -61,6 +66,7 @@ def create_oauth_state(
                 intent=intent,
                 link_user_id=link_user_id,
                 link_tenant_id=link_tenant_id,
+                invitation_token_digest=invitation_token_digest,
                 next_path=next_path,
                 expires_at=now + ttl,
             )
@@ -110,6 +116,7 @@ def consume_oauth_state(
             code_verifier=str(decrypt_value(record.pkce_verifier)),
             link_user_id=record.link_user_id,
             link_tenant_id=record.link_tenant_id,
+            invitation_token_digest=record.invitation_token_digest,
         )
         session.commit()
         return result

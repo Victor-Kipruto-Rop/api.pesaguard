@@ -16,13 +16,18 @@ from sqlalchemy.exc import IntegrityError
 
 from pesaguard_backend_pipeline.data_protection import decrypt_value, encrypt_value
 from pesaguard_backend_pipeline.event_store import ProcessResult
-from pesaguard_backend_pipeline.models import MpesaCallbackInboxEvent
+from pesaguard_backend_pipeline.models import (
+    MpesaCallbackInboxEvent,
+    MpesaIntegration,
+    MpesaServiceConfiguration,
+    PaymentProvider,
+)
 from pesaguard.infrastructure.cache.redis import create_redis_client
 from pesaguard.modules.transactions.application.ingestion import (
     IngestionError,
     IngestionService,
 )
-from logging_utils import bind_observability_context
+from pesaguard_backend_pipeline.logging_utils import bind_observability_context
 from otel_tracing import extract_trace_context
 
 logger = logging.getLogger("pesaguard.mpesa.callback_inbox")
@@ -43,6 +48,7 @@ class CallbackReceipt:
 class _ClaimedEvent:
     event_id: str
     tenant_id: str
+    organization_id: str | None
     integration_id: str | None
     environment: str
     provider_account_scope: str
@@ -74,9 +80,10 @@ class MpesaCallbackInbox:
         payload: Mapping[str, Any],
     ) -> CallbackReceipt:
         tenant = tenant_id.strip()
+        organization = str(organization_id or "").strip()
         shortcode_value = shortcode.strip()
-        if not tenant or not shortcode_value:
-            raise ValueError("tenant and provider account context are required")
+        if not tenant or not organization or not shortcode_value:
+            raise ValueError("tenant, organization, and provider account context are required")
         if environment not in {"sandbox", "production", "legacy"}:
             raise ValueError("unsupported callback environment")
 
@@ -112,6 +119,41 @@ class MpesaCallbackInbox:
 
         session = self._session_factory()
         try:
+            if environment != "legacy":
+                if not organization_id or not integration_id:
+                    raise PermissionError("M-Pesa source scope is unavailable")
+                integration = session.query(MpesaIntegration).filter_by(
+                    id=integration_id,
+                    tenant_id=tenant,
+                    organization_id=organization,
+                    environment=environment,
+                    shortcode=shortcode_value,
+                ).with_for_update().one_or_none()
+                provider = (
+                    session.query(PaymentProvider).filter_by(
+                        id=integration.provider_id,
+                        tenant_id=tenant,
+                        organization_id=organization_id,
+                        provider_type="mpesa",
+                        status="active",
+                        connection_status="connected",
+                    ).with_for_update().one_or_none()
+                    if integration is not None
+                    else None
+                )
+                service = session.query(MpesaServiceConfiguration).filter_by(
+                    tenant_id=tenant,
+                    organization_id=organization_id,
+                    integration_id=integration_id,
+                    service_code="C2B",
+                    enabled=True,
+                    operational_status="ENABLED",
+                    authorization_status="VERIFIED",
+                    verification_status="VERIFIED",
+                ).with_for_update().one_or_none()
+                if integration is None or provider is None or service is None:
+                    raise PermissionError("M-Pesa source is disabled or unavailable")
+
             existing = session.query(MpesaCallbackInboxEvent).filter_by(**identity).one_or_none()
             if existing is not None:
                 return CallbackReceipt(existing.id, existing.status, False)
@@ -185,6 +227,7 @@ class MpesaCallbackInbox:
                     "mpesa",
                     payload,
                     tenant_id=event.tenant_id,
+                    organization_id=event.organization_id or "",
                 )
             except IngestionError:
                 if self._finish(event, status="quarantined", error_code="invalid_payload"):
@@ -296,6 +339,7 @@ class MpesaCallbackInbox:
                     _ClaimedEvent(
                         event_id=row.id,
                         tenant_id=row.tenant_id,
+                        organization_id=row.organization_id,
                         integration_id=row.integration_id,
                         environment=row.environment,
                         provider_account_scope=row.provider_account_scope,

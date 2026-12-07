@@ -16,6 +16,10 @@ def test_batch_import_queue_preserves_queue_and_worker_contract(monkeypatch):
             captured["queue_name"] = name
             captured["connection"] = connection
 
+        def fetch_job(self, job_id):
+            captured["lookup_job_id"] = job_id
+            return None
+
         def enqueue(self, function, **kwargs):
             captured["function"] = function
             captured["kwargs"] = kwargs
@@ -35,4 +39,8 @@ def test_batch_import_queue_preserves_queue_and_worker_contract(monkeypatch):
     assert captured["queue_name"] == "imports-test"
     assert captured["connection"] == ("redis", "redis://test/0")
     assert captured["function"] is batch_ingestion.process_queued_imports
-    assert captured["kwargs"] == {"job_timeout": 300}
+    assert captured["lookup_job_id"] == "batch-import-drain"
+    assert captured["kwargs"] == {
+        "job_id": "batch-import-drain",
+        "job_timeout": 300,
+    }

@@ -48,4 +48,9 @@ def test_mpesa_contract_accepts_optional_customer_fields_and_masked_phone():
 def test_invalid_source_contract_never_reaches_event_store():
     service = IngestionService(FakeEventStore())
     with pytest.raises(IngestionError, match="bank schema 1.0"):
-        service.ingest("bank", {"transaction_id": "bank-1"}, tenant_id="tenant-a")
+        service.ingest(
+            "bank",
+            {"transaction_id": "bank-1"},
+            tenant_id="tenant-a",
+            organization_id="org-a",
+        )

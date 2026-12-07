@@ -217,6 +217,7 @@ class MpesaOperationService:
                         "original_transaction_id": correlation.original_transaction_id,
                     },
                     tenant_id=correlation.tenant_id,
+                    organization_id=correlation.organization_id,
                 )
             except IngestionError:
                 return {"ResultCode": 1, "ResultDesc": "Callback could not be processed"}, 500

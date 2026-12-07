@@ -4,8 +4,11 @@
 **/.env
 **/.env.*
 .local-secrets/
+infra/docker/runtime-env/
+.aws/
 .git
 **/.venv
+**/.venv312
 **/node_modules
 **/__pycache__
 **/.pytest_cache

@@ -12,6 +12,11 @@ _TOKEN = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG"
 _INJECTION = '<img src=x onerror="alert(1)">'
 
 
+@pytest.fixture(autouse=True)
+def _production_email_urls(monkeypatch):
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "production")
+
+
 def _catalog_render_inputs(key):
     from communications.email_catalog_spec import EMAIL_CONTENT_SPECS
 
@@ -108,7 +113,7 @@ def _payloads():
             "user_id": "user-1",
             "event_id": "event-5",
             "workspace_name": _INJECTION,
-            "dashboard_url": "https://app.pesaguard.co.ke/workspace",
+            "dashboard_url": "https://app.pesaguard.co.ke/dashboard",
         },
         {
             "template": "team_invite",
@@ -130,7 +135,7 @@ def _payloads():
             "workspace_name": _INJECTION,
             "change": "role_changed",
             "previous_role": "finance",
-            "new_role": "read-only",
+            "new_role": "analyst",
         },
         {
             "template": "mpesa_source_alert",
@@ -140,7 +145,7 @@ def _payloads():
             "workspace_name": _INJECTION,
             "source_type": "Paybill",
             "issue": "credentials",
-            "dashboard_url": "https://app.pesaguard.co.ke/workspace",
+            "dashboard_url": "https://app.pesaguard.co.ke/dashboard",
         },
         {
             "template": "reconciliation_digest",
@@ -152,7 +157,7 @@ def _payloads():
             "matched_count": 8,
             "unmatched_count": 2,
             "exception_count": 1,
-            "dashboard_url": "https://app.pesaguard.co.ke/workspace",
+            "dashboard_url": "https://app.pesaguard.co.ke/dashboard",
         },
     ]
 
@@ -312,8 +317,9 @@ def test_notification_catalog_uses_per_template_design_for_all_events():
     from communications.email_catalog import EMAIL_CATALOG, render_catalog_email
     from communications.email_catalog_spec import EMAIL_CONTENT_SPECS
     from communications.email_catalog_design import email_design_spec, validate_email_design_catalog
+    from communications.urls import is_trusted_email_url
 
-    assert len(EMAIL_CATALOG) == 92
+    assert len(EMAIL_CATALOG) == 94
     mappings = validate_email_design_catalog()
     assert set(mappings) == set(EMAIL_CATALOG)
     for key, definition in EMAIL_CATALOG.items():
@@ -350,9 +356,28 @@ def test_notification_catalog_uses_per_template_design_for_all_events():
         assert f'data-pesaguard-email-layout="{design.composition}"' in rendered.html
         assert rendered.html.count('data-pesaguard-email-shell="1"') == 1
         assert rendered.html.count('mso-hide:all') == 1
+        destinations = re.findall(r'href="([^"]*)"', rendered.html)
+        assert destinations
+        for destination in destinations:
+            if destination.startswith(("http://", "https://")):
+                assert is_trusted_email_url(destination)
+                assert "localhost" not in destination
+                assert "127.0.0.1" not in destination
+            else:
+                assert destination.startswith("mailto:")
         assert spec.cta in rendered.text
-        assert "Hello Alex Test" in rendered.text
-        assert "Next step" in rendered.text
+        expected_greeting = (
+            "Hello Super Admin"
+            if key == "new_organization_submission"
+            else "Hello Alex Test"
+        )
+        assert expected_greeting in rendered.text
+        expected_action_heading = (
+            "Required action"
+            if key == "new_organization_submission"
+            else "Next step"
+        )
+        assert expected_action_heading in rendered.text
         assert "evt_email_test_1" in rendered.text
         assert "Event details" not in rendered.html
         assert not re.search(r"<[a-z][^>]*>", rendered.text, re.IGNORECASE)
@@ -382,6 +407,59 @@ def test_notification_catalog_uses_per_template_design_for_all_events():
             else:
                 assert note not in rendered.html
                 assert note not in rendered.text
+
+
+def test_catalog_action_uses_local_application_origin_in_development(monkeypatch):
+    from communications.email_catalog import render_catalog_email
+
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "development")
+    details, variables = _catalog_render_inputs("password_changed")
+    rendered = render_catalog_email(
+        "password_changed",
+        event_reference="evt_local_action_test",
+        details=details,
+        template_variables=variables,
+        recipient_name="Local Test",
+        recipient_email="local@example.test",
+    )
+
+    assert 'href="http://127.0.0.1:5173/dashboard"' in rendered.html
+    assert "https://app.pesaguard.co.ke" not in rendered.html
+
+
+def test_completed_onboarding_email_uses_application_portal_receipt_copy():
+    from communications.email_catalog import render_catalog_email
+
+    reference = "PG-APP-2026-ABCDEF1234"
+    rendered = render_catalog_email(
+        "organization_application_submitted",
+        event_reference=reference,
+        action_url="https://app.pesaguard.co.ke/applications/submitted",
+        onboarding_submission_confirmation=True,
+        details={
+            "organization_name": "Example Umoja SACCO",
+            "application_id": reference,
+            "submission_date": "January 15, 2026",
+            "current_application_status": "Pending Review",
+        },
+        recipient_name="Amina",
+        recipient_email="amina@example.test",
+    )
+
+    assert "Hello Amina," in rendered.text
+    assert "Your organization’s onboarding has been successfully completed" in rendered.text
+    assert "Application Details" in rendered.text
+    assert "Organization: Example Umoja SACCO" in rendered.text
+    assert f"Reference: {reference}" in rendered.text
+    assert "Submission Date: January 15, 2026" in rendered.text
+    assert "Status: Pending Review" in rendered.text
+    assert "You can track your application progress through your PesaGuard Application Portal." in rendered.text
+    assert "https://app.pesaguard.co.ke/applications/submitted" in rendered.text
+    assert "PesaGuard Team" in rendered.text
+    assert "https://www.pesaguard.co.ke/" in rendered.text
+    assert 'href="mailto:support@pesaguard.co.ke"' in rendered.html
+    assert 'href="https://www.pesaguard.co.ke/"' in rendered.html
+    assert "Next step" not in rendered.text
 
 
 @pytest.mark.parametrize(
@@ -452,7 +530,67 @@ def test_onboarding_layouts_are_explicit_and_supported():
     assert _ONBOARDING_COMPOSITIONS["organization_application_approved"] == "approval_milestone"
     assert _ONBOARDING_COMPOSITIONS["organization_application_rejected"] == "decision_notice"
     assert _ONBOARDING_COMPOSITIONS["organization_status_changed"] == "lifecycle_update"
-    assert len(validate_email_design_catalog()) == 92
+    assert len(validate_email_design_catalog()) == 94
+
+
+def test_application_withdrawal_email_confirms_cancellation_and_links_to_restart():
+    from communications.email_catalog import render_catalog_email
+
+    rendered = render_catalog_email(
+        "organization_application_withdrawn",
+        event_reference="submission-withdrawal-test",
+        action_url="https://app.pesaguard.co.ke/onboarding",
+        template_variables={"event_timestamp": "2026-12-09T10:00:00Z"},
+        details={
+            "organization_name": "Example Organization",
+            "application_reference": "PG-20261209-ORIGINAL",
+            "withdrawal_timestamp": "2026-12-09T10:00:00Z",
+            "new_application_reference": "PG-20261209-RESTART",
+        },
+        recipient_name="Alex Test",
+        recipient_email="alex@example.test",
+    )
+
+    assert rendered.subject == "Your PesaGuard application was canceled"
+    assert "canceled at your request" in rendered.text
+    assert "PG-20261209-ORIGINAL" in rendered.text
+    assert "PG-20261209-RESTART" in rendered.text
+    assert 'href="https://app.pesaguard.co.ke/onboarding"' in rendered.html
+    assert "review has stopped" in rendered.text.lower()
+    assert "user account remains active" in rendered.text.lower()
+
+
+def test_application_withdrawal_admin_notice_uses_the_environment_aware_admin_route():
+    from communications.email_catalog import catalog_admin_action_url, render_catalog_email
+
+    reference = "PG-20261205-ABCD1234EF56"
+    action_url = catalog_admin_action_url(
+        "application_withdrawal_admin_notice",
+        reference=reference,
+    )
+    rendered = render_catalog_email(
+        "application_withdrawal_admin_notice",
+        event_reference="admin-withdrawal-test",
+        action_url=action_url,
+        template_variables={
+            "organization_name": "Example Organization",
+            "event_timestamp": datetime(2026, 12, 5, 12, tzinfo=UTC),
+        },
+        details={
+            "organization_name": "Example Organization",
+            "application_reference": reference,
+            "previous_status": "UNDER_REVIEW",
+            "withdrawal_timestamp": datetime(2026, 12, 5, 12, tzinfo=UTC),
+            "reason": "No longer required.",
+        },
+        recipient_name="Super Admin",
+        recipient_email="admin@example.test",
+    )
+
+    assert rendered.subject == "Application withdrawn: Example Organization"
+    assert f"https://admin.pesaguard.co.ke/onboarding?reference={reference}" in rendered.text
+    assert "UNDER_REVIEW" in rendered.text
+    assert "No longer required." in rendered.text
 
 
 def test_field_group_matching_uses_whole_words_and_preserves_fields():
@@ -558,7 +696,7 @@ def test_public_status_catalog_links_are_clickable_and_host_restricted():
     assert "href=\"https://status.pesaguard.co.ke/#unsubscribe=abc.def\"" in rendered.html
     assert "Manage notification preferences: https://status.pesaguard.co.ke/#manage=abc.def" in rendered.text
 
-    with pytest.raises(ValueError, match="trusted status HTTPS host"):
+    with pytest.raises(ValueError, match="trusted status origin"):
         render_catalog_email(
             "service_incident_opened",
             event_reference="incident:abc",
@@ -621,7 +759,7 @@ def test_email_studio_catalog_and_safe_previews_cover_supported_templates():
     from communications.email_studio import email_studio_catalog, render_email_studio_preview
 
     catalog = email_studio_catalog()
-    assert len(catalog["templates"]) == 92
+    assert len(catalog["templates"]) == 94
     by_key = {template["key"]: template for template in catalog["templates"]}
     design_codes = {template["design"]["code"] for template in catalog["templates"]}
     design_compositions = {
@@ -630,8 +768,8 @@ def test_email_studio_catalog_and_safe_previews_cover_supported_templates():
     assert len(design_codes) == len(catalog["templates"])
     assert all(layout and motif == "none" for layout, motif in design_compositions)
     assert len(design_compositions) < len(catalog["templates"])
-    assert sum(template["can_preview"] for template in catalog["templates"]) == 86
-    assert sum(template["can_test_send"] for template in catalog["templates"]) == 78
+    assert sum(template["can_preview"] for template in catalog["templates"]) == 88
+    assert sum(template["can_test_send"] for template in catalog["templates"]) == 80
     assert by_key["email_verification"]["can_preview"] is False
     assert by_key["email_verification"]["can_test_send"] is False
     assert by_key["invoice_issued"]["can_preview"] is True
@@ -643,7 +781,12 @@ def test_email_studio_catalog_and_safe_previews_cover_supported_templates():
         preview = render_email_studio_preview(template["key"])
         assert preview["subject"]
         assert "<!doctype html>" in preview["html"]
-        assert "Hello PesaGuard user," in preview["text"]
+        expected_greeting = (
+            "Hello Super Admin,"
+            if template["key"] == "new_organization_submission"
+            else "Hello PesaGuard user,"
+        )
+        assert expected_greeting in preview["text"]
         assert "PREVIEW EMAIL" in preview["text"]
         assert "Design preview" in preview["html"]
         assert "<script" not in preview["html"].lower()
@@ -659,7 +802,7 @@ def test_all_catalog_templates_validate_and_render_one_canonical_shell():
 
     mappings = validate_email_design_catalog()
 
-    assert len(EMAIL_CATALOG) == len(EMAIL_CONTENT_SPECS) == 92
+    assert len(EMAIL_CATALOG) == len(EMAIL_CONTENT_SPECS) == 94
     assert set(mappings) == set(EMAIL_CATALOG)
     for key in EMAIL_CATALOG:
         visual = email_visual_design(key)

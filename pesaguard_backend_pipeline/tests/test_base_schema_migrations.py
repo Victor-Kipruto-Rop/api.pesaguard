@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import os
 import subprocess
 import sys
@@ -32,6 +33,363 @@ def load_migration(filename):
 
 
 class BaseSchemaMigrationTests(unittest.TestCase):
+    def test_expected_payment_method_migration_round_trips_and_protects_data(self):
+        migration = load_migration("20261282_expected_payment_method.py")
+        self.assertEqual(
+            migration.down_revision,
+            "20261281_expected_ledger_timezone",
+        )
+
+        engine = sa.create_engine("sqlite://")
+        try:
+            with engine.begin() as connection:
+                connection.execute(sa.text(
+                    "CREATE TABLE expected_ledger_entries (id VARCHAR(64) PRIMARY KEY)"
+                ))
+                context = MigrationContext.configure(connection)
+                with Operations.context(context):
+                    migration.upgrade()
+
+                columns = {
+                    column["name"]
+                    for column in sa.inspect(connection).get_columns(
+                        "expected_ledger_entries"
+                    )
+                }
+                self.assertIn("payment_method", columns)
+                connection.execute(sa.text(
+                    "INSERT INTO expected_ledger_entries (id, payment_method) "
+                    "VALUES ('manual-payment', 'mpesa')"
+                ))
+                with Operations.context(context):
+                    with self.assertRaisesRegex(RuntimeError, "metadata exists"):
+                        migration.downgrade()
+                connection.execute(sa.text(
+                    "DELETE FROM expected_ledger_entries WHERE id = 'manual-payment'"
+                ))
+                with Operations.context(context):
+                    migration.downgrade()
+                downgraded = {
+                    column["name"]
+                    for column in sa.inspect(connection).get_columns(
+                        "expected_ledger_entries"
+                    )
+                }
+                self.assertNotIn("payment_method", downgraded)
+        finally:
+            engine.dispose()
+
+    def test_expected_ledger_timezone_migration_round_trips_and_protects_snapshots(self):
+        migration = load_migration("20261281_expected_ledger_timezone.py")
+        self.assertEqual(
+            migration.down_revision,
+            "20261280_reconciliation_transaction_records",
+        )
+
+        engine = sa.create_engine("sqlite://")
+        try:
+            with engine.begin() as connection:
+                connection.execute(sa.text(
+                    "CREATE TABLE import_jobs (id VARCHAR(64) PRIMARY KEY)"
+                ))
+                context = MigrationContext.configure(connection)
+                with Operations.context(context):
+                    migration.upgrade()
+
+                columns = {
+                    column["name"]
+                    for column in sa.inspect(connection).get_columns("import_jobs")
+                }
+                self.assertIn("expected_at_timezone", columns)
+                connection.execute(sa.text(
+                    "INSERT INTO import_jobs (id, expected_at_timezone) "
+                    "VALUES ('timezone-import', 'Africa/Nairobi')"
+                ))
+                with Operations.context(context):
+                    with self.assertRaisesRegex(RuntimeError, "timezone snapshots exist"):
+                        migration.downgrade()
+                connection.execute(sa.text(
+                    "DELETE FROM import_jobs WHERE id = 'timezone-import'"
+                ))
+                with Operations.context(context):
+                    migration.downgrade()
+                downgraded = {
+                    column["name"]
+                    for column in sa.inspect(connection).get_columns("import_jobs")
+                }
+                self.assertNotIn("expected_at_timezone", downgraded)
+        finally:
+            engine.dispose()
+
+    def test_investigation_integrity_migration_backfills_only_verified_owners(self):
+        migration = load_migration("20261273_investigation_exception_integrity.py")
+        engine = sa.create_engine("sqlite://")
+        try:
+            with engine.begin() as connection:
+                connection.execute(sa.text(
+                    "CREATE TABLE organization_memberships ("
+                    "tenant_id VARCHAR(128) NOT NULL, "
+                    "organization_id VARCHAR(128) NOT NULL, "
+                    "user_id VARCHAR(128) NOT NULL, active BOOLEAN NOT NULL, "
+                    "UNIQUE (tenant_id, organization_id, user_id))"
+                ))
+                connection.execute(sa.text(
+                    "CREATE TABLE tenant_workflow_records ("
+                    "id VARCHAR(64) PRIMARY KEY, tenant_id VARCHAR(128) NOT NULL, "
+                    "organization_id VARCHAR(128), domain VARCHAR(40) NOT NULL, "
+                    "created_by VARCHAR(128) NOT NULL, payload JSON, "
+                    "UNIQUE (tenant_id, id))"
+                ))
+                connection.execute(sa.text(
+                    "CREATE TABLE transactions ("
+                    "id VARCHAR(64) PRIMARY KEY, tenant_id VARCHAR(128) NOT NULL, "
+                    "trans_id VARCHAR(128) NOT NULL, provider_account_id VARCHAR(128), "
+                    "UNIQUE (tenant_id, id))"
+                ))
+                connection.execute(sa.text(
+                    "CREATE TABLE discrepancies ("
+                    "id VARCHAR(64) PRIMARY KEY, tenant_id VARCHAR(128) NOT NULL, "
+                    "trans_id VARCHAR(128) NOT NULL, anomaly_type VARCHAR(64), details TEXT)"
+                ))
+                connection.execute(sa.text(
+                    "INSERT INTO organization_memberships VALUES "
+                    "('tenant-a', 'org-a', 'creator', 1), "
+                    "('tenant-a', 'org-a', 'assignee', 1)"
+                ))
+                connection.execute(sa.text(
+                    "INSERT INTO tenant_workflow_records VALUES "
+                    "('unscoped', 'tenant-a', NULL, 'fraud_investigation', 'creator', '{}'), "
+                    "('assigned', 'tenant-a', 'org-a', 'fraud_investigation', 'creator', "
+                    "'{\"assigned_investigator_user_id\":\"assignee\",\"evidence\":[{\"id\":\"keep\"}]}')"
+                ))
+                connection.execute(sa.text(
+                    "INSERT INTO transactions VALUES ('tx-1', 'tenant-a', 'TX-1', 'account-a')"
+                ))
+                connection.execute(sa.text(
+                    "INSERT INTO discrepancies VALUES "
+                    "('disc-1', 'tenant-a', 'TX-1', 'amount_mismatch', "
+                    "'{\"provider_account_id\":\"account-a\"}')"
+                ))
+                context = MigrationContext.configure(connection)
+                with Operations.context(context):
+                    migration.upgrade()
+
+                rows = connection.execute(sa.text(
+                    "SELECT id, organization_id, owner_user_id "
+                    "FROM tenant_workflow_records ORDER BY id"
+                )).all()
+                self.assertEqual(
+                    rows,
+                    [("assigned", "org-a", "assignee"), ("unscoped", "org-a", "creator")],
+                )
+                self.assertEqual(
+                    connection.execute(sa.text(
+                        "SELECT source_type, source_transaction_id "
+                        "FROM discrepancies WHERE id = 'disc-1'"
+                    )).one(),
+                    ("transaction", "tx-1"),
+                )
+                with self.assertRaises(sa.exc.IntegrityError):
+                    connection.execute(sa.text(
+                        "UPDATE tenant_workflow_records SET payload = "
+                        "'{\"evidence\":[]}' WHERE id = 'assigned'"
+                    ))
+                with self.assertRaises(sa.exc.IntegrityError):
+                    connection.execute(sa.text(
+                        "INSERT INTO discrepancies "
+                        "(id, tenant_id, trans_id, anomaly_type, details, source_type, "
+                        "source_transaction_id) VALUES "
+                        "('bad-disc', 'tenant-a', 'WRONG', 'amount_mismatch', '{}', "
+                        "'transaction', 'tx-1')"
+                    ))
+                connection.execute(sa.text(
+                    "UPDATE tenant_workflow_records SET payload = "
+                    "'{\"evidence\":[{\"id\":\"keep\"},{\"id\":\"added\"}]}' "
+                    "WHERE id = 'assigned'"
+                ))
+                with self.assertRaises(sa.exc.IntegrityError):
+                    connection.execute(sa.text(
+                        "INSERT INTO tenant_workflow_records "
+                        "(id, tenant_id, organization_id, domain, created_by, payload, owner_user_id) "
+                        "VALUES ('invalid', 'tenant-a', NULL, 'fraud_investigation', 'creator', '{}', NULL)"
+                    ))
+                with Operations.context(context):
+                    migration.downgrade()
+        finally:
+            engine.dispose()
+
+    def test_investigation_integrity_migration_fails_on_ambiguous_owner_evidence(self):
+        migration = load_migration("20261273_investigation_exception_integrity.py")
+        engine = sa.create_engine("sqlite://")
+        try:
+            with self.assertRaisesRegex(RuntimeError, "active membership evidence"):
+                with engine.begin() as connection:
+                    connection.execute(sa.text(
+                        "CREATE TABLE organization_memberships ("
+                        "tenant_id VARCHAR(128), organization_id VARCHAR(128), "
+                        "user_id VARCHAR(128), active BOOLEAN, "
+                        "UNIQUE (tenant_id, organization_id, user_id))"
+                    ))
+                    connection.execute(sa.text(
+                        "CREATE TABLE tenant_workflow_records ("
+                        "id VARCHAR(64) PRIMARY KEY, tenant_id VARCHAR(128), "
+                        "organization_id VARCHAR(128), domain VARCHAR(40), "
+                        "created_by VARCHAR(128), payload JSON, UNIQUE (tenant_id, id))"
+                    ))
+                    connection.execute(sa.text(
+                        "CREATE TABLE transactions ("
+                        "id VARCHAR(64) PRIMARY KEY, tenant_id VARCHAR(128), "
+                        "trans_id VARCHAR(128), provider_account_id VARCHAR(128), "
+                        "UNIQUE (tenant_id, id))"
+                    ))
+                    connection.execute(sa.text(
+                        "CREATE TABLE discrepancies ("
+                        "id VARCHAR(64) PRIMARY KEY, tenant_id VARCHAR(128), "
+                        "trans_id VARCHAR(128), anomaly_type VARCHAR(64), details TEXT)"
+                    ))
+                    connection.execute(sa.text(
+                        "INSERT INTO tenant_workflow_records VALUES "
+                        "('unresolved', 'tenant-a', NULL, 'fraud_investigation', 'missing-owner', '{}')"
+                    ))
+                    context = MigrationContext.configure(connection)
+                    with Operations.context(context):
+                        migration.upgrade()
+        finally:
+            engine.dispose()
+
+    def test_access_request_lifecycle_migration_adds_expiry_and_terminal_states(self):
+        migration = load_migration("20261265_access_request_lifecycle.py")
+        engine = sa.create_engine("sqlite://")
+        try:
+            with engine.begin() as connection:
+                connection.execute(sa.text(
+                    "CREATE TABLE assisted_onboarding_requests ("
+                    "id VARCHAR(64) PRIMARY KEY, status VARCHAR(32) NOT NULL, "
+                    "updated_at DATETIME, "
+                    "CONSTRAINT ck_assisted_request_status CHECK (status IN ("
+                    "'RECEIVED','CONTACT_PENDING','CONTACTED','IN_PROGRESS','ON_HOLD',"
+                    "'APPROVED','REJECTED','CONVERTED_TO_CASE','FULFILLED','CLOSED',"
+                    "'DUPLICATE','SPAM')))"
+                ))
+                context = MigrationContext.configure(connection)
+                with Operations.context(context):
+                    migration.upgrade()
+                connection.execute(sa.text(
+                    "INSERT INTO assisted_onboarding_requests (id, status) VALUES "
+                    "('cancelled', 'CANCELLED'), ('expired', 'EXPIRED')"
+                ))
+                self.assertEqual(connection.execute(sa.text(
+                    "SELECT COUNT(expired_at) FROM assisted_onboarding_requests"
+                )).scalar_one(), 0)
+                with Operations.context(context), self.assertRaisesRegex(
+                    RuntimeError,
+                    "cancelled or expired requests exist",
+                ):
+                    migration.downgrade()
+                connection.execute(sa.text("DELETE FROM assisted_onboarding_requests"))
+                with Operations.context(context):
+                    migration.downgrade()
+                self.assertNotIn(
+                    "expired_at",
+                    {column[1] for column in connection.execute(sa.text(
+                        "PRAGMA table_info(assisted_onboarding_requests)"
+                    ))},
+                )
+        finally:
+            engine.dispose()
+
+    def test_four_role_migration_canonicalizes_data_and_invalidates_account_claims(self):
+        migration = load_migration("20261260_canonical_four_roles.py")
+        self.assertEqual(migration.down_revision, "20261259_google_invitation_signup")
+
+        engine = sa.create_engine("sqlite://")
+        try:
+            with engine.begin() as connection:
+                connection.execute(sa.text(
+                    "CREATE TABLE user_accounts ("
+                    "id VARCHAR(64) PRIMARY KEY, roles JSON NOT NULL, permissions JSON NOT NULL, "
+                    "authorization_version INTEGER NOT NULL)"
+                ))
+                connection.execute(sa.text(
+                    "CREATE TABLE organization_memberships (id VARCHAR(64) PRIMARY KEY, role VARCHAR(32) NOT NULL)"
+                ))
+                connection.execute(sa.text(
+                    "CREATE TABLE api_key_records (id VARCHAR(64) PRIMARY KEY, "
+                    "role VARCHAR(32) NOT NULL DEFAULT 'read-only')"
+                ))
+                connection.execute(sa.text(
+                    "CREATE TABLE organization_invitations ("
+                    "id VARCHAR(64) PRIMARY KEY, role VARCHAR(32) NOT NULL, "
+                    "CONSTRAINT ck_org_invitations_role CHECK (role IN ('admin','finance','read-only','analyst','auditor')))"
+                ))
+                connection.execute(sa.text(
+                    "CREATE TABLE iam_roles ("
+                    "id VARCHAR(64) PRIMARY KEY, tenant_id VARCHAR(64) NOT NULL, "
+                    "name VARCHAR(128) NOT NULL, managed BOOLEAN NOT NULL, status VARCHAR(32) NOT NULL)"
+                ))
+                connection.execute(sa.text(
+                    "INSERT INTO user_accounts VALUES "
+                    "('owner', '[\"admin\"]', '[\"manage:all_tenants\"]', 2), "
+                    "('finance', '[\"finance\"]', '[\"write:settings\"]', 4), "
+                    "('unknown', '[\"legacy-unknown\"]', '[\"manage:users\"]', 1)"
+                ))
+                connection.execute(sa.text("INSERT INTO organization_memberships VALUES ('member', 'read-only')"))
+                connection.execute(sa.text("INSERT INTO api_key_records VALUES ('key', 'admin')"))
+                connection.execute(sa.text("INSERT INTO organization_invitations VALUES ('invite', 'admin')"))
+                connection.execute(sa.text(
+                    "INSERT INTO iam_roles VALUES "
+                    "('builtin-finance', 'tenant-1', 'builtin:finance', 1, 'active'), "
+                    "('custom', 'tenant-1', 'Treasury Lead', 0, 'active'), "
+                    "('platform-role', 'tenant-1', 'builtin:platform-admin', 1, 'active')"
+                ))
+
+                context = MigrationContext.configure(connection)
+                with Operations.context(context):
+                    migration.upgrade()
+
+                accounts = connection.execute(sa.text(
+                    "SELECT id, roles, permissions, authorization_version FROM user_accounts ORDER BY id"
+                )).mappings().all()
+                self.assertEqual([json.loads(row["roles"]) for row in accounts], [["analyst"], ["owner"], ["auditor"]])
+                self.assertTrue(all(json.loads(row["permissions"]) == [] for row in accounts))
+                self.assertEqual([row["authorization_version"] for row in accounts], [5, 3, 2])
+                self.assertEqual(connection.execute(sa.text(
+                    "SELECT role FROM organization_memberships WHERE id='member'"
+                )).scalar_one(), "auditor")
+                self.assertEqual(connection.execute(sa.text(
+                    "SELECT role FROM api_key_records WHERE id='key'"
+                )).scalar_one(), "owner")
+                connection.execute(sa.text("INSERT INTO api_key_records (id) VALUES ('defaulted')"))
+                self.assertEqual(connection.execute(sa.text(
+                    "SELECT role FROM api_key_records WHERE id='defaulted'"
+                )).scalar_one(), "auditor")
+                self.assertEqual(connection.execute(sa.text(
+                    "SELECT role FROM organization_invitations WHERE id='invite'"
+                )).scalar_one(), "owner")
+                migrated_iam_roles = connection.execute(sa.text(
+                    "SELECT id, name, managed, status FROM iam_roles ORDER BY id"
+                )).mappings().all()
+                self.assertEqual(
+                    [(row["name"], bool(row["managed"]), row["status"]) for row in migrated_iam_roles],
+                    [("builtin:analyst", True, "active"),
+                     ("retired:custom", False, "disabled"),
+                     ("retired:platform-role", False, "disabled")],
+                )
+                with self.assertRaises(sa.exc.IntegrityError):
+                    connection.execute(sa.text(
+                        "INSERT INTO organization_invitations VALUES ('invalid', 'super-admin')"
+                    ))
+                with self.assertRaises(sa.exc.IntegrityError):
+                    connection.execute(sa.text(
+                        "INSERT INTO organization_memberships VALUES ('invalid', 'super-admin')"
+                    ))
+                with self.assertRaises(sa.exc.IntegrityError):
+                    connection.execute(sa.text(
+                        "INSERT INTO api_key_records VALUES ('invalid', 'super-admin')"
+                    ))
+        finally:
+            engine.dispose()
+
     def test_column_mapping_draft_migration_round_trips_and_protects_rows(self):
         migration = load_migration("20261238_column_mapping_drafts.py")
         self.assertEqual(migration.down_revision, "20261237_manual_match_associations")
@@ -280,6 +638,46 @@ class BaseSchemaMigrationTests(unittest.TestCase):
         finally:
             engine.dispose()
 
+    def test_import_worker_lease_migration_preserves_existing_jobs(self):
+        migration = load_migration("20261275_import_worker_leases.py")
+        self.assertEqual(migration.down_revision, "20261274_expired_report_runs")
+
+        engine = sa.create_engine("sqlite://")
+        try:
+            with engine.begin() as connection:
+                connection.execute(sa.text(
+                    "CREATE TABLE import_jobs (id VARCHAR(64) PRIMARY KEY, status VARCHAR(16))"
+                ))
+                connection.execute(sa.text(
+                    "INSERT INTO import_jobs (id, status) VALUES ('existing-import', 'running')"
+                ))
+                context = MigrationContext.configure(connection)
+                with Operations.context(context):
+                    migration.upgrade()
+
+                columns = {
+                    column["name"]
+                    for column in sa.inspect(connection).get_columns("import_jobs")
+                }
+                self.assertIn("last_heartbeat_at", columns)
+                self.assertIn("worker_id", columns)
+                indexes = {
+                    index["name"]
+                    for index in sa.inspect(connection).get_indexes("import_jobs")
+                }
+                self.assertIn("ix_import_jobs_status_heartbeat", indexes)
+                existing = connection.execute(sa.text(
+                    "SELECT status, last_heartbeat_at, worker_id FROM import_jobs "
+                    "WHERE id = 'existing-import'"
+                )).one()
+                self.assertEqual(existing.status, "running")
+                self.assertIsNone(existing.last_heartbeat_at)
+                self.assertIsNone(existing.worker_id)
+                with Operations.context(context):
+                    migration.downgrade()
+        finally:
+            engine.dispose()
+
     def test_import_uploader_migration_preserves_stored_identities(self):
         migration = load_migration("20261246_import_job_uploader_identity.py")
         self.assertEqual(migration.down_revision, "20261245_add_oidc_login_states")
@@ -407,6 +805,95 @@ class BaseSchemaMigrationTests(unittest.TestCase):
                     for column in sa.inspect(connection).get_columns("email_notifications")
                 }
                 self.assertNotIn("provider_message_id", downgraded_columns)
+        finally:
+            engine.dispose()
+
+    def test_organization_invitation_role_migration_allows_analyst_and_auditor(self):
+        migration = load_migration("20261257_expand_org_invitation_roles.py")
+        self.assertEqual(
+            migration.down_revision,
+            "20261256_scope_user_account_canonical_email",
+        )
+
+        engine = sa.create_engine("sqlite://")
+        try:
+            with engine.begin() as connection:
+                connection.execute(sa.text(
+                    "CREATE TABLE organization_invitations ("
+                    "id VARCHAR(64) PRIMARY KEY, "
+                    "role VARCHAR NOT NULL CONSTRAINT ck_org_invitations_role "
+                    "CHECK (role IN ('admin', 'finance', 'read-only')))"
+                ))
+                context = MigrationContext.configure(connection)
+                with Operations.context(context):
+                    migration.upgrade()
+
+                role_check = next(
+                    constraint["sqltext"]
+                    for constraint in sa.inspect(connection).get_check_constraints(
+                        "organization_invitations",
+                    )
+                    if constraint["name"] == "ck_org_invitations_role"
+                )
+                self.assertIn("analyst", role_check)
+                self.assertIn("auditor", role_check)
+
+                connection.execute(sa.text(
+                    "INSERT INTO organization_invitations (id, role) VALUES "
+                    "('analyst-invite', 'analyst'), ('auditor-invite', 'auditor')"
+                ))
+                with Operations.context(context):
+                    with self.assertRaisesRegex(RuntimeError, "Analyst or Auditor invitations exist"):
+                        migration.downgrade()
+
+                connection.execute(sa.text(
+                    "DELETE FROM organization_invitations WHERE id IN "
+                    "('analyst-invite', 'auditor-invite')"
+                ))
+                with Operations.context(context):
+                    migration.downgrade()
+                downgraded_check = next(
+                    constraint["sqltext"]
+                    for constraint in sa.inspect(connection).get_check_constraints(
+                        "organization_invitations",
+                    )
+                    if constraint["name"] == "ck_org_invitations_role"
+                )
+                self.assertNotIn("analyst", downgraded_check)
+                self.assertNotIn("auditor", downgraded_check)
+        finally:
+            engine.dispose()
+
+    def test_organization_invitation_recipient_name_migration_round_trips(self):
+        migration = load_migration("20261258_org_invitation_recipient_name.py")
+        self.assertEqual(
+            migration.down_revision,
+            "20261257_expand_org_invitation_roles",
+        )
+
+        engine = sa.create_engine("sqlite://")
+        try:
+            with engine.begin() as connection:
+                connection.execute(sa.text(
+                    "CREATE TABLE organization_invitations (id VARCHAR(64) PRIMARY KEY)"
+                ))
+                context = MigrationContext.configure(connection)
+                with Operations.context(context):
+                    migration.upgrade()
+
+                columns = {
+                    column["name"]
+                    for column in sa.inspect(connection).get_columns("organization_invitations")
+                }
+                self.assertIn("invitee_name", columns)
+
+                with Operations.context(context):
+                    migration.downgrade()
+                downgraded_columns = {
+                    column["name"]
+                    for column in sa.inspect(connection).get_columns("organization_invitations")
+                }
+                self.assertNotIn("invitee_name", downgraded_columns)
         finally:
             engine.dispose()
 

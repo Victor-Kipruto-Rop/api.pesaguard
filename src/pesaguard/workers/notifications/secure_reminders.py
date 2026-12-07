@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import hmac
 from datetime import datetime, timezone
-from urllib.parse import quote
 
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -27,11 +26,17 @@ from pesaguard_backend_pipeline.models import (
     UserAccount,
 )
 from pesaguard.modules.identity.otp import otp_code_matches
+from communications.urls import app_url
 from pesaguard.modules.notifications.models import (
     CommunicationEmailDeliveryCapability,
     CommunicationNotification,
     CommunicationOutboxEntry,
     CommunicationOtpChallenge,
+)
+from pesaguard.modules.notifications.reminder_lifecycle import (
+    _audit_record,
+    cancel_secure_reminders_for_invitation,
+    cancel_secure_reminders_for_otp,
 )
 from pesaguard.workers.notifications.delivery_capabilities import (
     DeliveryCapabilityError,
@@ -52,16 +57,6 @@ def _utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=timezone.utc)
     return value.astimezone(timezone.utc)
-
-
-def _audit_record(session: Session, notification: CommunicationNotification) -> EmailNotification | None:
-    audit_id = str((notification.metadata_json or {}).get("email_notification_id") or "")
-    if not audit_id:
-        return None
-    return session.query(EmailNotification).filter_by(
-        id=audit_id,
-        tenant_id=notification.tenant_id,
-    ).one_or_none()
 
 
 def _cancel(
@@ -279,7 +274,7 @@ def _send_invitation_reminder(
             "secure invitation reminder snapshot is unavailable",
             code="REMINDER_SNAPSHOT_UNAVAILABLE",
         )
-    invite_url = "https://app.pesaguard.co.ke/accept-invite?token=" + quote(token, safe="")
+    invite_url = app_url("/accept-invite", query={"token": token})
 
     result = send_team_invitation_expiring_email(
         to=notification.recipient,
@@ -346,84 +341,6 @@ def record_secure_reminder_failure(
     audit.provider = notification.provider
     audit.failed_at = None if will_retry else datetime.now(timezone.utc)
     audit.delivery_updated_at = datetime.now(timezone.utc)
-
-
-def _invalidate_capabilities(
-    session: Session,
-    capabilities: list[CommunicationEmailDeliveryCapability],
-    *,
-    now: datetime,
-) -> int:
-    from communications.core.state_machine import transition
-
-    for capability in capabilities:
-        notification = session.query(CommunicationNotification).filter_by(
-            id=capability.notification_id,
-            tenant_id=capability.tenant_id,
-        ).with_for_update().one_or_none()
-        if notification is not None:
-            unresolved = notification.provider_outcome == "outcome_unknown"
-            target_status = "dead_letter" if unresolved else "cancelled"
-            try:
-                notification.status = transition(notification.status, target_status)
-            except ValueError:
-                notification.status = target_status
-            notification.updated_at = now
-            entry = session.query(CommunicationOutboxEntry).filter_by(
-                notification_id=notification.id,
-                tenant_id=notification.tenant_id,
-            ).with_for_update().one_or_none()
-            if entry is not None and entry.status != "completed":
-                entry.status = "dead_letter" if unresolved else "completed"
-                entry.completed_at = None if unresolved else now
-                entry.leased_by = None
-                entry.lease_expires_at = None
-                entry.last_error = (
-                    "provider outcome unknown; credential lifecycle ended"
-                    if unresolved
-                    else "secure reminder credential lifecycle ended"
-                )
-            audit = _audit_record(session, notification)
-            if audit is not None:
-                audit.status = "failed" if unresolved else "cancelled"
-                audit.delivery_status = "unknown" if unresolved else "cancelled"
-                audit.error_message = (
-                    "PROVIDER_OUTCOME_UNKNOWN"
-                    if unresolved
-                    else "REMINDER_EVENT_INVALIDATED"
-                )
-                audit.failed_at = now if unresolved else None
-                audit.delivery_updated_at = now
-        session.delete(capability)
-    return len(capabilities)
-
-
-def cancel_secure_reminders_for_otp(
-    session: Session,
-    challenge_id: str,
-) -> int:
-    now = datetime.now(timezone.utc)
-    capabilities = (
-        session.query(CommunicationEmailDeliveryCapability)
-        .filter_by(related_token_id=challenge_id)
-        .with_for_update(skip_locked=True)
-        .all()
-    )
-    return _invalidate_capabilities(session, capabilities, now=now)
-
-
-def cancel_secure_reminders_for_invitation(
-    session: Session,
-    invitation_id: str,
-) -> int:
-    now = datetime.now(timezone.utc)
-    capabilities = (
-        session.query(CommunicationEmailDeliveryCapability)
-        .filter_by(related_invitation_id=invitation_id)
-        .with_for_update(skip_locked=True)
-        .all()
-    )
-    return _invalidate_capabilities(session, capabilities, now=now)
 
 
 def cleanup_expired_delivery_capabilities(

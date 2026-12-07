@@ -10,21 +10,23 @@ import re
 import tempfile
 import uuid
 import zipfile
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any, BinaryIO
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from action_audit import ActionAuditRecord, persist_audit_event
 from base_connector import BaseConnector, ConnectorConfigurationError
 from batch_ingestion import (
+    MAX_IMPORT_RETRIES,
     MAX_IMPORT_RECORDS,
     BatchImportError,
+    ImportJobIneligibleError,
     ObjectStorage,
     _safe_filename,
 )
-from models import ExpectedLedgerEntry, ImportJob
+from models import ExpectedLedgerEntry, ExpectedPaymentChange, ImportJob, Organization, UserAccount
 from normalization import NormalizationError, normalize_currency, normalize_phone
 from r2_storage import R2StorageError
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -44,17 +46,18 @@ EXPECTED_LEDGER_FIELDS = frozenset(
 _AMOUNT_PATTERN = re.compile(r"^(?:0|[1-9][0-9]*)(?:\.[0-9]{1,2})?$")
 _KENYAN_MOBILE_PATTERN = re.compile(r"^254[71][0-9]{8}$")
 _MAX_PREVIEW_ROWS = 10
-_MAX_ERROR_ROWS = 20
+_MAX_ERROR_ROWS = 1000
 _COMMIT_EVERY = 100
 _MAX_XLSX_EXPANDED_BYTES = 64 * 1024 * 1024
 _EXPECTED_LEDGER_ALIASES = {
-    "expected_reference": {"expectedreference", "reference", "invoicereference", "invoice", "accountreference"},
-    "amount": {"amount", "expectedamount", "total"},
-    "currency": {"currency", "currencycode"},
-    "payer_phone": {"payerphone", "phonenumber", "phone", "msisdn", "customerphone"},
-    "expected_at": {"expectedat", "date", "transactiondate", "timestamp", "paymentdate"},
+    "expected_reference": ("expectedreference", "reference", "invoicereference", "invoice", "accountreference"),
+    "amount": ("amount", "expectedamount", "total"),
+    "currency": ("currency", "currencycode"),
+    "payer_phone": ("payerphone", "phonenumber", "phone", "msisdn", "customerphone"),
+    "expected_at": ("expectedat", "expecteddate", "date", "transactiondate", "timestamp", "paymentdate"),
 }
 _NAIROBI = ZoneInfo("Africa/Nairobi")
+_UTC = ZoneInfo("UTC")
 
 
 class IdempotencyConflictError(BatchImportError):
@@ -106,16 +109,20 @@ def _header_names(values: Any) -> list[str]:
 
 
 def _suggest_mapping(headers: list[str]) -> dict[str, str | None]:
-    normalized_headers = {
-        re.sub(r"[^a-z0-9]", "", header.lower()): header
-        for header in headers
-    }
+    normalized_headers: dict[str, str] = {}
+    ambiguous_headers: set[str] = set()
+    for header in headers:
+        normalized = re.sub(r"[^a-z0-9]", "", header.casefold())
+        if normalized in normalized_headers:
+            ambiguous_headers.add(normalized)
+        else:
+            normalized_headers[normalized] = header
     return {
         field: next(
             (
                 normalized_headers[alias]
                 for alias in aliases
-                if alias in normalized_headers
+                if alias in normalized_headers and alias not in ambiguous_headers
             ),
             None,
         )
@@ -281,11 +288,93 @@ def _iter_file_rows(
     content.seek(0)
 
 
-def _normalize_row(row: Mapping[str, Any]) -> dict[str, Any]:
+def _configured_timezone(timezone_name: str) -> ZoneInfo:
+    if not isinstance(timezone_name, str) or not timezone_name.strip():
+        raise BatchImportError("A valid organization timezone is required.")
+    try:
+        return ZoneInfo(timezone_name.strip())
+    except (ValueError, ZoneInfoNotFoundError) as exc:
+        raise BatchImportError("The organization timezone configuration is invalid.") from exc
+
+
+def resolve_expected_ledger_timezone(organization: Organization | None) -> str:
+    settings = (
+        organization.settings
+        if organization is not None and isinstance(organization.settings, dict)
+        else {}
+    )
+    configured = settings.get("time_zone") or settings.get("timezone")
+    if configured:
+        return _configured_timezone(configured).key
+
+    profile = settings.get("business_profile")
+    profile = profile if isinstance(profile, dict) else {}
+    onboarding = settings.get("onboarding_state")
+    onboarding = onboarding if isinstance(onboarding, dict) else {}
+    country = next(
+        (
+            str(value).strip().casefold()
+            for value in (
+                settings.get("country"),
+                settings.get("country_code"),
+                profile.get("country"),
+                onboarding.get("country"),
+            )
+            if isinstance(value, str) and value.strip()
+        ),
+        "",
+    )
+    currency = str(
+        settings.get("default_currency") or settings.get("currency") or ""
+    ).strip().upper()
+    if country in {"kenya", "ke", "ken"} or currency == "KES":
+        return _NAIROBI.key
+    return _UTC.key
+
+
+def _parse_expected_at(raw_timestamp: Any, default_timezone: ZoneInfo) -> datetime:
+    if isinstance(raw_timestamp, datetime):
+        expected_at = raw_timestamp
+    elif isinstance(raw_timestamp, date):
+        expected_at = datetime.combine(raw_timestamp, time.min)
+    else:
+        timestamp = str(raw_timestamp or "").strip()
+        if not timestamp:
+            raise ExpectedLedgerRowError("invalid_expected_at")
+        try:
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", timestamp):
+                expected_at = datetime.combine(date.fromisoformat(timestamp), time.min)
+            else:
+                iso_timestamp = (
+                    f"{timestamp[:-1]}+00:00"
+                    if timestamp.endswith(("Z", "z"))
+                    else timestamp
+                )
+                expected_at = datetime.fromisoformat(iso_timestamp)
+        except ValueError as exc:
+            raise ExpectedLedgerRowError("invalid_expected_at") from exc
+
+    if expected_at.tzinfo is None or expected_at.utcoffset() is None:
+        localized = expected_at.replace(tzinfo=default_timezone)
+        if (
+            localized.astimezone(UTC).astimezone(default_timezone).replace(tzinfo=None)
+            != expected_at
+        ):
+            raise ExpectedLedgerRowError("invalid_expected_at")
+        expected_at = localized
+    return expected_at
+
+
+def _normalize_row(
+    row: Mapping[str, Any],
+    default_timezone: ZoneInfo = _UTC,
+) -> dict[str, Any]:
     if row.get("__row_error__"):
         raise ExpectedLedgerRowError(str(row["__row_error__"]))
     reference = str(row.get("expected_reference") or "").strip()
     if not reference or len(reference) > 128:
+        raise ExpectedLedgerRowError("invalid_reference")
+    if any(ord(char) < 32 or ord(char) == 127 for char in reference):
         raise ExpectedLedgerRowError("invalid_reference")
 
     amount_text = str(row.get("amount") or "").strip()
@@ -318,27 +407,17 @@ def _normalize_row(row: Mapping[str, Any]) -> dict[str, Any]:
     if not _KENYAN_MOBILE_PATTERN.fullmatch(phone_digits):
         raise ExpectedLedgerRowError("invalid_payer_phone")
 
-    raw_timestamp = row.get("expected_at")
-    if isinstance(raw_timestamp, datetime):
-        expected_at = raw_timestamp
-        if expected_at.tzinfo is None or expected_at.utcoffset() is None:
-            expected_at = expected_at.replace(tzinfo=_NAIROBI)
-    elif isinstance(raw_timestamp, date):
-        expected_at = datetime.combine(raw_timestamp, time.min, tzinfo=_NAIROBI)
-    else:
-        try:
-            expected_at = datetime.fromisoformat(str(raw_timestamp or "").strip())
-        except (TypeError, ValueError) as exc:
-            raise ExpectedLedgerRowError("invalid_expected_at") from exc
-    if expected_at.tzinfo is None or expected_at.utcoffset() is None:
-        raise ExpectedLedgerRowError("expected_at_timezone_required")
+    expected_at = _parse_expected_at(row.get("expected_at"), default_timezone)
 
+    expected_date = expected_at.date()
     return {
         "expected_reference": reference,
+        "expected_reference_normalized": reference.upper(),
         "expected_amount": amount,
         "currency": currency,
         "payer_phone": phone_digits,
         "expected_at": expected_at.astimezone(UTC),
+        "due_at": expected_date,
     }
 
 
@@ -357,7 +436,7 @@ def _validate_idempotency_header(
 
 
 class ExpectedLedgerImportService:
-    """Preview, persist, and process tenant-scoped expected-ledger files."""
+    """Preview, persist, and process organization-scoped expected-ledger files."""
 
     def __init__(self, storage: ObjectStorage | None = None):
         self.storage = storage or ObjectStorage()
@@ -389,26 +468,56 @@ class ExpectedLedgerImportService:
         filename: str,
         content: bytes | BinaryIO,
         column_mapping: Mapping[str, Any] | None = None,
+        existing_reference_lookup: Callable[[set[str]], set[str]] | None = None,
+        default_timezone: str = "UTC",
     ) -> dict[str, Any]:
         safe_name = _safe_filename(filename)
+        interpreted_timezone = _configured_timezone(default_timezone)
         spool, _ = _spool_and_hash(content)
         received = accepted = rejected = 0
+        duplicates = 0
         seen_references: set[str] = set()
         preview_rows: list[dict[str, Any]] = []
         errors: list[dict[str, Any]] = []
+        errors_truncated = False
         try:
             headers = _detect_headers(safe_name, spool)
             resolved_mapping = _resolve_column_mapping(headers, column_mapping)
+            existing_references: set[str] = set()
+            if existing_reference_lookup is not None:
+                candidate_references: set[str] = set()
+                candidate_rows = 0
+                for _, candidate_row in _iter_file_rows(
+                    safe_name, spool, resolved_mapping
+                ):
+                    if candidate_rows >= MAX_IMPORT_RECORDS:
+                        raise BatchImportError("Import exceeds the maximum record limit.")
+                    candidate_rows += 1
+                    try:
+                        candidate_references.add(
+                            _normalize_row(
+                                candidate_row, interpreted_timezone
+                            )["expected_reference_normalized"]
+                        )
+                    except ExpectedLedgerRowError:
+                        continue
+                existing_references = existing_reference_lookup(candidate_references)
+
             for row_number, row in _iter_file_rows(safe_name, spool, resolved_mapping):
                 if received >= MAX_IMPORT_RECORDS:
                     raise BatchImportError("Import exceeds the maximum record limit.")
                 received += 1
                 try:
-                    normalized = _normalize_row(row)
+                    normalized = _normalize_row(row, interpreted_timezone)
                     reference = normalized["expected_reference"]
-                    if reference in seen_references:
+                    normalized_reference = normalized["expected_reference_normalized"]
+                    is_duplicate = (
+                        normalized_reference in seen_references
+                        or normalized_reference in existing_references
+                    )
+                    seen_references.add(normalized_reference)
+                    if is_duplicate:
                         raise ExpectedLedgerRowError("duplicate_reference")
-                    seen_references.add(reference)
                     accepted += 1
                     if len(preview_rows) < _MAX_PREVIEW_ROWS:
                         preview_rows.append(
@@ -421,9 +530,14 @@ class ExpectedLedgerImportService:
                             }
                         )
                 except ExpectedLedgerRowError as exc:
-                    rejected += 1
+                    if exc.code == "duplicate_reference":
+                        duplicates += 1
+                    else:
+                        rejected += 1
                     if len(errors) < _MAX_ERROR_ROWS:
                         errors.append({"row": row_number, "code": exc.code})
+                    else:
+                        errors_truncated = True
         finally:
             spool.close()
         if received == 0:
@@ -436,8 +550,11 @@ class ExpectedLedgerImportService:
             "records_received": received,
             "records_accepted": accepted,
             "records_rejected": rejected,
+            "records_duplicates": duplicates,
             "preview": preview_rows,
             "errors": errors,
+            "errors_truncated": errors_truncated,
+            "interpreted_timezone": interpreted_timezone.key,
         }
 
     def submit(
@@ -448,14 +565,29 @@ class ExpectedLedgerImportService:
         filename: str,
         content: bytes | BinaryIO,
         idempotency_key: str,
+        organization_id: str | None = None,
         column_mapping: Mapping[str, Any] | None = None,
         actor_id: str = "api",
+        expected_at_timezone: str = "UTC",
     ) -> tuple[ImportJob, bool]:
         tenant = str(tenant_id or "").strip()
         if not tenant:
             raise BatchImportError("tenant context is required")
+        organization = str(organization_id or "").strip()
+        if not organization:
+            raise BatchImportError("organization context is required")
+        if session.query(Organization.id).filter_by(
+            id=organization,
+            tenant_id=tenant,
+        ).first() is None:
+            raise BatchImportError("organization context is not valid for this tenant")
         safe_name = _safe_filename(filename)
+        interpreted_timezone = _configured_timezone(expected_at_timezone)
         key_digest = _idempotency_digest(idempotency_key)
+        if organization_id:
+            key_digest = hashlib.sha256(
+                f"{organization_id}:{key_digest}".encode("utf-8")
+            ).hexdigest()
         spool, content_digest = _spool_and_hash(content)
         object_key: str | None = None
         try:
@@ -467,6 +599,10 @@ class ExpectedLedgerImportService:
                 if (
                     existing.content_sha256 != content_digest
                     or (existing.column_mapping_snapshot or {}) != resolved_mapping
+                    or (
+                        existing.expected_at_timezone is not None
+                        and existing.expected_at_timezone != interpreted_timezone.key
+                    )
                 ):
                     raise IdempotencyConflictError(
                         "Idempotency-Key was already used with different file content or column mapping."
@@ -484,6 +620,8 @@ class ExpectedLedgerImportService:
             job = ImportJob(
                 id=job_id,
                 tenant_id=tenant,
+                organization_id=organization,
+                uploader_user_id=actor_id if actor_id != "api" else "system:api",
                 source="expected_ledger",
                 filename=safe_name,
                 file_format=safe_name.rsplit(".", 1)[-1].lower(),
@@ -491,6 +629,7 @@ class ExpectedLedgerImportService:
                 idempotency_key=key_digest,
                 content_sha256=content_digest,
                 column_mapping_snapshot=resolved_mapping,
+                expected_at_timezone=interpreted_timezone.key,
                 status="queued",
             )
             session.add(job)
@@ -527,6 +666,10 @@ class ExpectedLedgerImportService:
                 if (
                     existing.content_sha256 != content_digest
                     or (existing.column_mapping_snapshot or {}) != resolved_mapping
+                    or (
+                        existing.expected_at_timezone is not None
+                        and existing.expected_at_timezone != interpreted_timezone.key
+                    )
                 ):
                     raise IdempotencyConflictError(
                         "Idempotency-Key was already used with different file content or column mapping."
@@ -555,12 +698,56 @@ class ExpectedLedgerImportService:
         if job.status != "queued":
             return job
 
-        job.status = "running"
-        job.started_at = datetime.now(UTC)
+        now = datetime.now(UTC)
+        worker_id = uuid.uuid4().hex
+        claimed = query.filter(ImportJob.status == "queued").update(
+            {
+                ImportJob.status: "running",
+                ImportJob.current_stage: "processing_records",
+                ImportJob.started_at: now,
+                ImportJob.last_heartbeat_at: now,
+                ImportJob.worker_id: worker_id,
+            },
+            synchronize_session=False,
+        )
+        if claimed != 1:
+            session.rollback()
+            existing = query.populate_existing().first()
+            if existing is None:
+                raise BatchImportError("expected-ledger import job not found")
+            return existing
         session.commit()
+        job = query.filter(
+            ImportJob.status == "running",
+            ImportJob.worker_id == worker_id,
+        ).populate_existing().one_or_none()
+        if job is None:
+            raise BatchImportError("expected-ledger import claim could not be loaded")
         errors: list[dict[str, Any]] = []
         seen_references: set[str] = set()
         try:
+            if not isinstance(job.organization_id, str) or not job.organization_id.strip():
+                raise ImportJobIneligibleError("expected-payment import organization scope is required")
+            organization = session.query(Organization).filter_by(
+                id=job.organization_id,
+                tenant_id=job.tenant_id,
+                status="active",
+            ).one_or_none()
+            if organization is None:
+                raise ImportJobIneligibleError("expected-payment import organization is inactive or unavailable")
+            interpreted_timezone = _configured_timezone(
+                job.expected_at_timezone
+                or resolve_expected_ledger_timezone(organization)
+            )
+            job.expected_at_timezone = interpreted_timezone.key
+            if job.uploader_user_id and not job.uploader_user_id.startswith("system:"):
+                uploader = session.query(UserAccount.id).filter_by(
+                    id=job.uploader_user_id,
+                    tenant_id=job.tenant_id,
+                    status="active",
+                ).one_or_none()
+                if uploader is None:
+                    raise ImportJobIneligibleError("expected-payment import owner is inactive or unavailable")
             with self.storage.open(job.object_key) as content:
                 column_mapping = _resolve_column_mapping(
                     _detect_headers(job.filename, content),
@@ -575,24 +762,47 @@ class ExpectedLedgerImportService:
                         )
                     job.records_received += 1
                     try:
-                        normalized = _normalize_row(row)
-                        reference = normalized["expected_reference"]
-                        if reference in seen_references:
+                        normalized = _normalize_row(row, interpreted_timezone)
+                        normalized_reference = normalized["expected_reference_normalized"]
+                        if normalized_reference in seen_references:
                             raise ExpectedLedgerRowError("duplicate_reference")
-                        seen_references.add(reference)
+                        seen_references.add(normalized_reference)
                         entry = ExpectedLedgerEntry(
                             id=f"exp_{uuid.uuid4().hex}",
                             tenant_id=job.tenant_id,
+                            organization_id=job.organization_id,
                             import_id=job.id,
                             row_number=row_number,
+                            source_type="import",
+                            source_reference=job.id,
                             **normalized,
                         )
                         try:
                             with session.begin_nested():
                                 session.add(entry)
                                 session.flush()
+                                session.add(ExpectedPaymentChange(
+                                    tenant_id=entry.tenant_id,
+                                    organization_id=entry.organization_id,
+                                    expected_payment_id=entry.id,
+                                    actor_id="expected_ledger_import_worker",
+                                    action="created",
+                                    reason=f"Imported from expected-payment source {job.id} row {row_number}",
+                                    previous_values=None,
+                                    new_values={
+                                        "reference": entry.expected_reference,
+                                        "expected_amount": str(entry.expected_amount),
+                                        "currency": entry.currency,
+                                        "expected_at": entry.expected_at.isoformat(),
+                                        "due_at": entry.due_at.isoformat(),
+                                        "source_type": entry.source_type,
+                                        "source_reference": entry.source_reference,
+                                        "import_id": entry.import_id,
+                                        "row_number": entry.row_number,
+                                    },
+                                ))
                         except IntegrityError:
-                            job.records_failed += 1
+                            job.records_duplicates += 1
                             if len(errors) < _MAX_ERROR_ROWS:
                                 errors.append(
                                     {"row": row_number, "code": "duplicate_reference"}
@@ -600,10 +810,15 @@ class ExpectedLedgerImportService:
                         else:
                             job.records_valid += 1
                     except ExpectedLedgerRowError as exc:
-                        job.records_failed += 1
+                        if exc.code == "duplicate_reference":
+                            job.records_duplicates += 1
+                        else:
+                            job.records_failed += 1
                         if len(errors) < _MAX_ERROR_ROWS:
                             errors.append({"row": row_number, "code": exc.code})
                     if job.records_received % _COMMIT_EVERY == 0:
+                        job.last_heartbeat_at = datetime.now(UTC)
+                        job.worker_id = worker_id
                         session.commit()
         except (BatchImportError, OSError, R2StorageError) as exc:
             session.rollback()
@@ -619,19 +834,35 @@ class ExpectedLedgerImportService:
             )
             if job is None:
                 raise BatchImportError("expected-ledger import job not found") from exc
+            session.query(ExpectedPaymentChange).filter(
+                ExpectedPaymentChange.tenant_id == job.tenant_id,
+                ExpectedPaymentChange.expected_payment_id.in_(
+                    session.query(ExpectedLedgerEntry.id).filter(
+                        ExpectedLedgerEntry.tenant_id == job.tenant_id,
+                        ExpectedLedgerEntry.import_id == job.id,
+                    )
+                ),
+            ).delete(synchronize_session=False)
             session.query(ExpectedLedgerEntry).filter(
                 ExpectedLedgerEntry.tenant_id == job.tenant_id,
                 ExpectedLedgerEntry.import_id == job.id,
             ).delete(synchronize_session=False)
             job.records_valid = 0
-            job.records_failed = max(1, job.records_failed)
+            job.retryable = (
+                isinstance(exc, (OSError, R2StorageError))
+                and job.retry_count < MAX_IMPORT_RETRIES
+            )
             job.status = "failed"
             errors = [
                 {
                     "row": job.records_received,
-                    "code": "invalid_file"
-                    if isinstance(exc, BatchImportError)
-                    else "storage_unavailable",
+                    "code": (
+                        "storage_unavailable"
+                        if isinstance(exc, (OSError, R2StorageError))
+                        else "not_eligible"
+                        if isinstance(exc, ImportJobIneligibleError)
+                        else "invalid_file"
+                    ),
                 }
             ]
         except SQLAlchemyError:
@@ -700,7 +931,7 @@ class ExpectedLedgerImportService:
 
 
 class ExpectedLedgerConnector(BaseConnector):
-    """Bounded, tenant-scoped candidate query over completed expected-ledger imports."""
+    """Bounded candidate query over tenant-scoped expected payment records."""
 
     def __init__(
         self,
@@ -708,11 +939,13 @@ class ExpectedLedgerConnector(BaseConnector):
         session_factory: Any,
         *,
         import_id: str | None = None,
+        organization_id: str | None = None,
         date_tolerance_days: int | None = None,
     ):
         self.tenant_id = tenant_id
         self.session_factory = session_factory
         self.import_id = import_id
+        self.organization_id = organization_id
         self.date_tolerance_days = date_tolerance_days
 
     def fetch_recent_records(self, since_minutes: int = 15) -> list[dict[str, Any]]:
@@ -732,19 +965,21 @@ class ExpectedLedgerConnector(BaseConnector):
         bounded_since = max(1, min(int(since_minutes), 10080))
         bounded_limit = max(1, min(int(limit), 5000))
         with self.session_factory() as session:
-            has_completed_import = (
-                session.query(ImportJob.id)
-                .filter(
-                    ImportJob.tenant_id == self.tenant_id,
-                    ImportJob.source == "expected_ledger",
-                    ImportJob.status == "completed",
-                    ImportJob.records_valid > 0,
-                )
-                .first()
+            availability_query = session.query(ExpectedLedgerEntry.id).filter(
+                ExpectedLedgerEntry.tenant_id == self.tenant_id,
+                ExpectedLedgerEntry.cancelled_at.is_(None),
             )
-            if has_completed_import is None:
+            if self.import_id:
+                availability_query = availability_query.filter(
+                    ExpectedLedgerEntry.import_id == self.import_id
+                )
+            if self.organization_id:
+                availability_query = availability_query.filter(
+                    ExpectedLedgerEntry.organization_id == self.organization_id
+                )
+            if availability_query.first() is None:
                 raise ConnectorConfigurationError(
-                    "Expected-ledger data is not available for this tenant"
+                    "Expected-payment records are not available for this tenant"
                 )
 
             timestamp = event_timestamp or datetime.now(UTC)
@@ -753,9 +988,14 @@ class ExpectedLedgerConnector(BaseConnector):
             delta = timedelta(minutes=bounded_since)
             conditions = [
                 ExpectedLedgerEntry.tenant_id == self.tenant_id,
+                ExpectedLedgerEntry.cancelled_at.is_(None),
             ]
             if self.import_id:
                 conditions.append(ExpectedLedgerEntry.import_id == self.import_id)
+            if self.organization_id:
+                conditions.append(
+                    ExpectedLedgerEntry.organization_id == self.organization_id
+                )
             if self.date_tolerance_days is None:
                 conditions.extend((
                     ExpectedLedgerEntry.expected_at >= timestamp - delta,
@@ -814,6 +1054,7 @@ class ExpectedLedgerConnector(BaseConnector):
                         "status": "pending",
                         "tenant_id": entry.tenant_id,
                         "currency": entry.currency,
+                        "payment_method": entry.payment_method,
                     }
                 )
             return records

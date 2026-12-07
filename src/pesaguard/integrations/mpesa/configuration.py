@@ -18,6 +18,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 
+from communications.urls import app_url
 from pesaguard_backend_pipeline.action_audit import ActionAuditRecord, persist_audit_event
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -103,7 +104,7 @@ def _queue_integration_catalog_email(
         account is None
         or attributes.get("email_verified") is not True
         or not isinstance(account.email, str)
-        or account.status in {"suspended", "deactivated", "deleted"}
+        or account.status != "active"
     ):
         return
     from pesaguard_backend_pipeline.communications.email_catalog import (
@@ -451,15 +452,24 @@ class MpesaConfigurationService:
         account = provider.account_configuration or {}
         api = provider.api_configuration or {}
         credentials = provider.credentials or {}
-        configured = all(isinstance(credentials.get(field), dict) for field in _SECRET_FIELDS[:2])
+        credentials_saved = all(
+            isinstance(credentials.get(field), dict)
+            for field in _SECRET_FIELDS[:2]
+        )
         shortcode = str(account.get("shortcode") or "")
         callback_status = str((provider.health_details or {}).get("callback_status") or "not_registered")
         environment = str(api.get("environment") or "sandbox")
+        configured = (
+            credentials_saved
+            and provider.status == "active"
+            and provider.connection_status == "connected"
+            and callback_status in {"registered", "received"}
+        )
         status = (
             "live_verified" if callback_status == "received" and environment == "production"
             else "sandbox_verified" if callback_status == "received"
             else "verification_failed" if provider.connection_status == "failed"
-            else "pending_callback" if configured
+            else "pending_callback" if credentials_saved
             else "not_configured"
         )
         last4 = str((provider.provider_metadata or {}).get("consumer_key_last4") or "")
@@ -776,7 +786,7 @@ class MpesaConfigurationService:
                     ),
                     "configuration_field_requiring_attention": category,
                     "corrective_instructions": corrective_instructions,
-                    "retry_link": "https://app.pesaguard.co.ke/workspace",
+                    "retry_link": app_url("/dashboard"),
                 },
             )
             session.commit()

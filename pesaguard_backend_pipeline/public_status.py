@@ -16,13 +16,14 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from threading import Lock
 from time import monotonic
 from typing import Any, Callable
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.parse import parse_qs, urlparse
 
 from flask import Blueprint, current_app, jsonify, request
 import requests
 from sqlalchemy.exc import IntegrityError
 
 from email_service import EmailService
+from communications.urls import api_url, status_url
 from models import PublicStatusEmailWebhookEvent, PublicStatusSnapshot, PublicStatusSubscription
 from status_email_templates import render_status_email
 
@@ -290,7 +291,10 @@ def _deliver_email(
             parsed_unsubscribe = urlparse(unsubscribe_url)
             token = parse_qs(parsed_unsubscribe.query).get("unsubscribe", []) or parse_qs(parsed_unsubscribe.fragment).get("unsubscribe", [])
             if token:
-                one_click_url = "https://api.pesaguard.co.ke/public/status/subscriptions/unsubscribe?token=" + quote(token[0], safe="")
+                one_click_url = api_url(
+                    "/public/status/subscriptions/unsubscribe",
+                    query={"token": token[0]},
+                )
                 headers["List-Unsubscribe"] = f"<{one_click_url}>"
                 headers["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click"
         return mailer.send_email(
@@ -759,8 +763,10 @@ def create_public_status_blueprint(
             subscription.confirmation_expires_at = datetime.now(timezone.utc) + TOKEN_TTL
             subscription.email = address
             session.commit()
-            confirm_url = f"{STATUS_SITE_URL}#confirm={token}"
-            unsubscribe_url = f"{STATUS_SITE_URL}#unsubscribe={_unsubscribe_token(subscription.id)}"
+            confirm_url = status_url("/", fragment={"confirm": token})
+            unsubscribe_url = status_url(
+                "/", fragment={"unsubscribe": _unsubscribe_token(subscription.id)}
+            )
             subject, text, html = render_status_email(
                 "subscription_confirmation",
                 {
@@ -865,7 +871,9 @@ def create_public_status_blueprint(
                 return jsonify({"error": "subscription_not_found"}), 404
             subscription.notification_preferences = preferences
             session.commit()
-            manage_url = f"{STATUS_SITE_URL}#manage={_unsubscribe_token(subscription.id)}"
+            manage_url = status_url(
+                "/", fragment={"manage": _unsubscribe_token(subscription.id)}
+            )
             subject, text, html = render_status_email(
                 "subscription_preferences",
                 {
@@ -879,7 +887,9 @@ def create_public_status_blueprint(
                     },
                 },
             )
-            unsubscribe_url = f"{STATUS_SITE_URL}#unsubscribe={_unsubscribe_token(subscription.id)}"
+            unsubscribe_url = status_url(
+                "/", fragment={"unsubscribe": _unsubscribe_token(subscription.id)}
+            )
             text += f"\\n\\nManage preferences: {manage_url}\\nUnsubscribe: {unsubscribe_url}"
             html = html.replace("</body>", f'<p style="margin-top:16px;font-size:12px;color:#69776e;"><a href="{html_lib.escape(unsubscribe_url, quote=True)}">Unsubscribe</a></p></body>')
             try:
@@ -1110,7 +1120,7 @@ def create_public_status_blueprint(
                             "Updated": payload["lastUpdated"],
                         }
                         message = f"{event_type.replace('_', ' ').capitalize()}. {payload['overall']['label']}."
-                        action_url = STATUS_SITE_URL
+                        action_url = status_url("/")
                         if category == "incidents":
                             details.update({
                                 "Incident": record.get("title") or "PesaGuard service incident",
@@ -1232,11 +1242,11 @@ def create_public_status_blueprint(
                                     action_url=action_url,
                                     details=incident_details,
                                     event_timestamp=updated_at,
-                                    manage_url=f"{STATUS_SITE_URL}#manage={token}",
-                                    unsubscribe_url=f"{STATUS_SITE_URL}#unsubscribe={token}",
-                                    one_click_unsubscribe_url=(
-                                        "https://api.pesaguard.co.ke/public/status/subscriptions/unsubscribe?token="
-                                        + quote(token, safe="")
+                                    manage_url=status_url("/", fragment={"manage": token}),
+                                    unsubscribe_url=status_url("/", fragment={"unsubscribe": token}),
+                                    one_click_unsubscribe_url=api_url(
+                                        "/public/status/subscriptions/unsubscribe",
+                                        query={"token": token},
                                     ),
                                 )
                                 queued_count += int(queued is not None)
@@ -1268,11 +1278,11 @@ def create_public_status_blueprint(
                                 action_url=action_url,
                                 details=maintenance_details,
                                 event_timestamp=updated_at,
-                                manage_url=f"{STATUS_SITE_URL}#manage={token}",
-                                unsubscribe_url=f"{STATUS_SITE_URL}#unsubscribe={token}",
-                                one_click_unsubscribe_url=(
-                                    "https://api.pesaguard.co.ke/public/status/subscriptions/unsubscribe?token="
-                                    + quote(token, safe="")
+                                manage_url=status_url("/", fragment={"manage": token}),
+                                unsubscribe_url=status_url("/", fragment={"unsubscribe": token}),
+                                one_click_unsubscribe_url=api_url(
+                                    "/public/status/subscriptions/unsubscribe",
+                                    query={"token": token},
                                 ),
                             )
                             queued_count += int(queued is not None)
@@ -1284,8 +1294,12 @@ def create_public_status_blueprint(
                             "action_label": "View update",
                             "details": details,
                         })
-                        unsubscribe_url = f"{STATUS_SITE_URL}#unsubscribe={_unsubscribe_token(subscriber.id)}"
-                        manage_url = f"{STATUS_SITE_URL}#manage={_unsubscribe_token(subscriber.id)}"
+                        unsubscribe_url = status_url(
+                            "/", fragment={"unsubscribe": _unsubscribe_token(subscriber.id)}
+                        )
+                        manage_url = status_url(
+                            "/", fragment={"manage": _unsubscribe_token(subscriber.id)}
+                        )
                         text += f"\\n\\nManage preferences: {manage_url}\\nUnsubscribe: {unsubscribe_url}"
                         html = html.replace("</body>", f'<p style="margin-top:16px;font-size:12px;color:#69776e;"><a href="{html_lib.escape(manage_url, quote=True)}">Manage notification preferences</a> · <a href="{html_lib.escape(unsubscribe_url, quote=True)}">Unsubscribe</a></p></body>')
                         event_key = _digest(f"{fingerprint}:{event_type}:{record.get('id', '')}")

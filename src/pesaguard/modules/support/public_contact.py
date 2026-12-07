@@ -23,11 +23,20 @@ from pesaguard_backend_pipeline.communications.core.interfaces import (
     CommunicationProvider,
     NotificationRequest,
 )
+from pesaguard_backend_pipeline.communications.urls import admin_url
 from pesaguard.modules.notifications.models import CommunicationNotification
 from pesaguard_backend_pipeline.communications.providers.factory import (
     build_default_provider_for_channel,
 )
 from flask import Blueprint, current_app, jsonify, request
+from werkzeug.utils import secure_filename
+from pesaguard.infrastructure.storage.r2 import R2ObjectStore, R2ConfigurationError, R2StorageError
+from pesaguard.modules.support.attachment_scanning import (
+    AttachmentMalwareDetected,
+    AttachmentScannerUnavailable,
+    scan_request_attachment,
+)
+from pesaguard.modules.support.models import RequestAttachment
 from pesaguard_backend_pipeline.rate_limiter import RateLimiter, rate_limit
 from pesaguard_backend_pipeline.security_helpers import get_client_ip
 from pesaguard.modules.support.lifecycle import record_initial_status
@@ -57,13 +66,39 @@ MAX_MESSAGE_LENGTH = 10_000
 CONTACT_PRIVACY_NOTICE_VERSION = "public-contact-v1"
 CONTACT_SUBMISSION_LIMIT = 5
 CONTACT_SUBMISSION_WINDOW_SECONDS = 3600
-CONTACT_ADMIN_URL = "https://admin.pesaguard.co.ke/contact-inbox"
+CONTACT_CATEGORIES = (
+    "General Inquiry",
+    "Sales Inquiry",
+    "Technical Support",
+    "Account and Access Assistance",
+    "Billing and Subscription",
+    "M-Pesa Integration Assistance",
+    "Data and Reconciliation Assistance",
+    "Security Concern",
+    "Partnership Inquiry",
+    "Complaint",
+    "Feedback",
+    "Other",
+)
+PHONE_PATTERN = re.compile(r"^\+[1-9]\d{7,14}$")
+MAX_INITIAL_ATTACHMENTS = 3
+MAX_INITIAL_ATTACHMENT_BYTES = 10 * 1024 * 1024
+INITIAL_ATTACHMENT_TYPES = {
+    "pdf": ("application/pdf", b"%PDF-"),
+    "jpg": ("image/jpeg", b"\xff\xd8\xff"),
+    "jpeg": ("image/jpeg", b"\xff\xd8\xff"),
+    "png": ("image/png", b"\x89PNG\r\n\x1a\n"),
+}
 RECIPIENT_ENV_NAMES = {
     "contact": ("CONTACT_NOTIFICATION_EMAIL", "PESAGUARD_CONTACT_RECIPIENT"),
     "sales": ("SALES_NOTIFICATION_EMAIL", "PESAGUARD_SALES_RECIPIENT"),
     "support": ("SUPPORT_NOTIFICATION_EMAIL", "PESAGUARD_SUPPORT_RECIPIENT"),
     "security": ("SECURITY_NOTIFICATION_EMAIL", "PESAGUARD_SECURITY_RECIPIENT"),
 }
+
+
+def contact_admin_url() -> str:
+    return admin_url("/contact-inbox")
 
 
 def configured_contact_recipient(enquiry_type: str, *, subject: str | None = None) -> str:
@@ -119,11 +154,16 @@ def _validate_privacy_consent(payload: dict[str, Any], errors: dict[str, str]) -
         )
 
 
-def _validate_payload(payload: dict[str, Any]) -> tuple[dict[str, str], dict[str, str]]:
+def _validate_payload(payload: dict[str, Any]) -> tuple[dict[str, str], dict[str, Any], dict[str, str]]:
     errors: dict[str, str] = {}
     full_name = _clean_text(payload.get("full_name"))
     work_email = _clean_text(payload.get("work_email"))
+    phone = _clean_text(payload.get("phone", ""))
     organization = _clean_text(payload.get("organization", ""))
+    existing_customer = _clean_text(payload.get("existing_customer", ""))
+    category = _clean_text(payload.get("category", ""))
+    preferred_contact_method = _clean_text(payload.get("preferred_contact_method", ""))
+    external_reference = _clean_text(payload.get("external_reference", ""))
     subject = _clean_text(payload.get("subject"))
     message = _clean_text(payload.get("message"))
     _validate_privacy_consent(payload, errors)
@@ -140,11 +180,25 @@ def _validate_payload(payload: dict[str, Any]) -> tuple[dict[str, str], dict[str
     elif len(work_email) > 254 or not EMAIL_PATTERN.fullmatch(work_email):
         errors["work_email"] = "Enter a valid email address."
 
+    if phone and not PHONE_PATTERN.fullmatch(phone):
+        errors["phone"] = "Use an international phone number."
+    elif phone and len(phone) > 32:
+        errors["phone"] = "Use 32 characters or fewer."
+
     if organization is None:
         errors["organization"] = "Enter a valid organization."
         organization = ""
     elif len(organization) > 160:
         errors["organization"] = "Use 160 characters or fewer."
+
+    if category is not None and category and category not in CONTACT_CATEGORIES:
+        errors["category"] = "Choose a valid contact category."
+    if existing_customer not in {"", "yes", "no", None}:
+        errors["existing_customer"] = "Choose yes or no."
+    if preferred_contact_method not in {"", "email", "phone", "whatsapp", None}:
+        errors["preferred_contact_method"] = "Choose a valid contact method."
+    if external_reference and len(external_reference) > 160:
+        errors["external_reference"] = "Use 160 characters or fewer."
 
     if subject not in CONTACT_SUBJECTS:
         errors["subject"] = "Choose a subject."
@@ -159,11 +213,23 @@ def _validate_payload(payload: dict[str, Any]) -> tuple[dict[str, str], dict[str
     values = {
         "full_name": full_name or "",
         "work_email": work_email.lower() if work_email else "",
+        "phone": phone or "",
         "organization": organization,
         "subject": subject or "",
         "message": message or "",
     }
-    return values, errors
+    details: dict[str, Any] = {}
+    if category:
+        details["contact_category"] = category
+    if phone:
+        details["phone"] = phone
+    if existing_customer:
+        details["existing_customer"] = existing_customer
+    if preferred_contact_method:
+        details["preferred_contact_method"] = preferred_contact_method
+    if external_reference:
+        details["external_reference"] = external_reference
+    return values, details, errors
 
 
 def _enqueue_contact_email(
@@ -199,7 +265,7 @@ def _enqueue_contact_email(
             f"Subject: {values['subject']}\n\n"
             f"Submitted: {submitted_at.isoformat()}\n"
             f"Message preview: {message_preview}\n\n"
-            f"Open the contact inbox: {CONTACT_ADMIN_URL}"
+            f"Open the contact inbox: {contact_admin_url()}"
         )
         details = enquiry.details_json or {}
         detail_lines = [
@@ -240,7 +306,7 @@ def _enqueue_contact_email(
             f"<p><strong>Submitted:</strong> {html.escape(submitted_at.isoformat())}</p>"
             f"<p><strong>Message preview:</strong> "
             f"{html.escape(message_preview).replace(chr(10), '<br>')}</p>"
-            f'<p><a href="{html.escape(CONTACT_ADMIN_URL, quote=True)}">Open the contact inbox</a></p>'
+            f'<p><a href="{html.escape(contact_admin_url(), quote=True)}">Open the contact inbox</a></p>'
         )
         reply_to = values["work_email"]
     else:
@@ -375,13 +441,23 @@ def create_public_contact_blueprint(
         fail_closed=True,
     )
     def submit_contact():
-        if not request.is_json:
-            return _error("unsupported_media_type", "Send the form as JSON.", 415)
-        raw_body = request.get_data(cache=True)
-        if len(raw_body) > MAX_CONTACT_BODY_BYTES:
-            return _error("request_too_large", "The form is too large.", 413)
-
-        payload = request.get_json(silent=True)
+        if request.mimetype == "multipart/form-data":
+            if (request.content_length or 0) > (
+                MAX_CONTACT_BODY_BYTES + MAX_INITIAL_ATTACHMENTS * MAX_INITIAL_ATTACHMENT_BYTES
+            ):
+                return _error("request_too_large", "The attachments are too large.", 413)
+            payload = request.form.to_dict()
+            if payload.get("privacy_consent") in {"true", "1", "on"}:
+                payload["privacy_consent"] = True
+            else:
+                payload["privacy_consent"] = False
+        else:
+            if not request.is_json:
+                return _error("unsupported_media_type", "Send JSON or multipart form data.", 415)
+            raw_body = request.get_data(cache=True)
+            if len(raw_body) > MAX_CONTACT_BODY_BYTES:
+                return _error("request_too_large", "The form is too large.", 413)
+            payload = request.get_json(silent=True)
         if not isinstance(payload, dict):
             return _error("invalid_request", "Check the form and try again.", 400)
 
@@ -395,7 +471,7 @@ def create_public_contact_blueprint(
         except (ValueError, AttributeError):
             return _error("invalid_idempotency_key", "Refresh the page and try again.", 400)
 
-        values, validation_errors = _validate_payload(payload)
+        values, details, validation_errors = _validate_payload(payload)
         if validation_errors:
             return _error(
                 "validation_failed",
@@ -403,6 +479,82 @@ def create_public_contact_blueprint(
                 400,
                 validation_errors,
             )
+
+        uploaded_files = (
+            request.files.getlist("attachments")
+            if request.mimetype == "multipart/form-data"
+            else []
+        )
+        if len(uploaded_files) > MAX_INITIAL_ATTACHMENTS:
+            return _error(
+                "attachment_limit_reached",
+                f"A contact request can include at most {MAX_INITIAL_ATTACHMENTS} attachments.",
+                400,
+            )
+        attachment_specs: list[dict[str, Any]] = []
+        for uploaded in uploaded_files:
+            filename = secure_filename(uploaded.filename or "")
+            extension = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+            expected = INITIAL_ATTACHMENT_TYPES.get(extension)
+            if not filename or expected is None:
+                return _error(
+                    "unsupported_file_type",
+                    "Attachments must be PDF, JPEG, or PNG files.",
+                    400,
+                )
+            if uploaded.mimetype != expected[0]:
+                return _error(
+                    "invalid_file_type",
+                    "The attachment content does not match its file type.",
+                    400,
+                )
+            try:
+                uploaded.stream.seek(0, os.SEEK_END)
+                size = uploaded.stream.tell()
+                uploaded.stream.seek(0)
+            except (OSError, AttributeError):
+                return _error("invalid_file", "A contact attachment could not be read.", 400)
+            if size <= 0 or size > MAX_INITIAL_ATTACHMENT_BYTES:
+                return _error(
+                    "attachment_too_large",
+                    "Each attachment must be between 1 byte and 10 MB.",
+                    413,
+                )
+            signature = uploaded.stream.read(len(expected[1]))
+            uploaded.stream.seek(0)
+            if not signature.startswith(expected[1]):
+                return _error(
+                    "invalid_file_type",
+                    "The attachment content does not match its file type.",
+                    400,
+                )
+            content_hash = hashlib.sha256()
+            while chunk := uploaded.stream.read(64 * 1024):
+                content_hash.update(chunk)
+            digest = content_hash.hexdigest()
+            uploaded.stream.seek(0)
+            try:
+                scan_request_attachment(uploaded.stream)
+            except AttachmentMalwareDetected:
+                return _error(
+                    "attachment_rejected",
+                    "One attachment could not be accepted.",
+                    422,
+                )
+            except AttachmentScannerUnavailable:
+                return _error(
+                    "attachment_scan_unavailable",
+                    "Attachment scanning is temporarily unavailable.",
+                    503,
+                )
+            attachment_specs.append({
+                "stream": uploaded.stream,
+                "file_name": filename,
+                "content_type": expected[0],
+                "size_bytes": size,
+                "content_sha256": digest,
+                "object_key": "",
+            })
 
         try:
             sla_due_at = enquiry_sla_deadline("contact")
@@ -437,8 +589,24 @@ def create_public_contact_blueprint(
             hashlib.sha256,
         ).hexdigest()
 
+        category_hint = str(details.get("contact_category") or "")
+        if category_hint in {"Sales Inquiry", "Partnership Inquiry"}:
+            team_recipient_type = "sales"
+        elif category_hint == "Security Concern":
+            team_recipient_type = "security"
+        elif category_hint in {
+            "Technical Support",
+            "Account and Access Assistance",
+            "Billing and Subscription",
+            "M-Pesa Integration Assistance",
+            "Data and Reconciliation Assistance",
+            "Complaint",
+        }:
+            team_recipient_type = "support"
+        else:
+            team_recipient_type = "contact"
         team_recipient = configured_contact_recipient(
-            "contact",
+            team_recipient_type,
             subject=values["subject"],
         )
         if not team_recipient or not EMAIL_PATTERN.fullmatch(team_recipient):
@@ -453,6 +621,7 @@ def create_public_contact_blueprint(
             json.dumps(
                 {
                     "values": values,
+                    "details": details,
                     "privacy_consent": True,
                     "privacy_consent_version": CONTACT_PRIVACY_NOTICE_VERSION,
                 },
@@ -477,14 +646,37 @@ def create_public_contact_blueprint(
                     "Refresh the page and try again.",
                     409,
                 )
+            if enquiry is not None:
+                # The enquiry and its two outbox entries commit together.
+                # Returning the stored reference leaves delivery retries to the worker.
+                return jsonify({
+                    "status": "received",
+                    "reference": enquiry.reference_number,
+                    "message": "Your message has been received. Our team will get back to you.",
+                }), 201
 
-            if enquiry is None:
+            else:
                 try:
+                    category_hint = str(details.get("contact_category") or "")
+                    limiter_type = (
+                        "sales" if category_hint in {"Sales Inquiry", "Partnership Inquiry"}
+                        else "security" if category_hint == "Security Concern"
+                        else "support" if category_hint in {
+                            "Technical Support",
+                            "Account and Access Assistance",
+                            "Billing and Subscription",
+                            "M-Pesa Integration Assistance",
+                            "Data and Reconciliation Assistance",
+                            "Complaint",
+                        }
+                        else "contact"
+                    )
                     reserved, retry_after = _reserve_hourly_submission(
                         hourly_limiter,
                         client_ip=client_ip,
                         email=values["work_email"],
                         idempotency_key=idempotency_key,
+                        enquiry_type=limiter_type,
                     )
                 except RuntimeError as error:
                     current_app.logger.error(
@@ -512,8 +704,40 @@ def create_public_contact_blueprint(
                     return response, 429
                 reservations = reserved
                 enquiry_id = str(uuid.uuid4())
+                category = str(details.get("contact_category") or "")
+                if category in {"Sales Inquiry", "Partnership Inquiry"}:
+                    enquiry_type = "sales"
+                    prefix = "PG-SAL"
+                    status = "new"
+                    priority = "normal"
+                    sales_stage = "new_lead"
+                elif category in {
+                    "Technical Support",
+                    "Account and Access Assistance",
+                    "Billing and Subscription",
+                    "M-Pesa Integration Assistance",
+                    "Data and Reconciliation Assistance",
+                    "Complaint",
+                }:
+                    enquiry_type = "support"
+                    prefix = "PG-SUP"
+                    status = "open"
+                    priority = "high" if category == "Complaint" else "normal"
+                    sales_stage = None
+                elif category == "Security Concern":
+                    enquiry_type = "security"
+                    prefix = "PG-SEC"
+                    status = "open"
+                    priority = "critical"
+                    sales_stage = None
+                else:
+                    enquiry_type = "contact"
+                    prefix = "PG"
+                    status = "new"
+                    priority = "normal"
+                    sales_stage = None
                 reference_number = (
-                    f"PG-{datetime.now(UTC).year}-"
+                    f"{prefix}-{datetime.now(UTC).year}-"
                     f"{uuid.UUID(enquiry_id).hex[:12].upper()}"
                 )
                 enquiry = PublicContactEnquiry(
@@ -522,7 +746,11 @@ def create_public_contact_blueprint(
                     idempotency_key=idempotency_key,
                     payload_fingerprint=fingerprint,
                     idempotency_client_fingerprint=client_fingerprint,
-                    enquiry_type="contact",
+                    enquiry_type=enquiry_type,
+                    details_json=details,
+                    sales_stage=sales_stage,
+                    priority=priority,
+                    status=status,
                     full_name=values["full_name"],
                     work_email=values["work_email"],
                     organization=values["organization"] or None,
@@ -531,7 +759,6 @@ def create_public_contact_blueprint(
                     privacy_consent=True,
                     privacy_consent_at=datetime.now(UTC),
                     privacy_consent_version=CONTACT_PRIVACY_NOTICE_VERSION,
-                    status="new",
                     sla_due_at=sla_due_at,
                 )
                 session.add(enquiry)
@@ -553,6 +780,70 @@ def create_public_contact_blueprint(
                         email_delivery_status="not_applicable",
                     )
                 )
+            for index, attachment_spec in enumerate(attachment_specs):
+                attachment_id = str(uuid.uuid5(
+                    uuid.NAMESPACE_URL,
+                    f"pesaguard-contact-attachment:{idempotency_key}:{index}:{attachment_spec['content_sha256']}",
+                ))
+                existing_attachment = session.query(RequestAttachment).filter_by(
+                    id=attachment_id,
+                    request_id=enquiry.id,
+                ).one_or_none()
+                if existing_attachment is not None:
+                    continue
+                tenant_id = enquiry.tenant_id or "pesaguard-public-contact"
+                object_key = (
+                    f"public-requests/{tenant_id}/{enquiry.id}/"
+                    f"{attachment_id}/{attachment_spec['content_sha256']}"
+                )
+                attachment_spec["object_key"] = object_key
+                try:
+                    R2ObjectStore().put_stream(
+                        object_key,
+                        attachment_spec["stream"],
+                        attachment_spec["content_type"],
+                    )
+                except (R2ConfigurationError, R2StorageError, RuntimeError) as error:
+                    session.rollback()
+                    for stored_spec in attachment_specs:
+                        stored_key = stored_spec.get("object_key")
+                        if stored_key:
+                            try:
+                                R2ObjectStore().delete(stored_key)
+                            except (R2ConfigurationError, R2StorageError, RuntimeError):
+                                current_app.logger.error(
+                                    "Initial contact attachment cleanup failed "
+                                    "(reference=%s).",
+                                    enquiry.reference_number,
+                                )
+                    reservations_to_release = reservations
+                    reservations = []
+                    _release_hourly_reservations(hourly_limiter, reservations_to_release)
+                    current_app.logger.error(
+                        "Initial public contact attachment storage failed "
+                        "(reference=%s error_type=%s).",
+                        enquiry.reference_number,
+                        type(error).__name__,
+                    )
+                    return _error(
+                        "attachment_storage_unavailable",
+                        "Attachment storage is temporarily unavailable.",
+                        503,
+                    )
+                session.add(RequestAttachment(
+                    id=attachment_id,
+                    request_id=enquiry.id,
+                    tenant_id=tenant_id,
+                    uploaded_by="customer",
+                    file_name=attachment_spec["file_name"],
+                    content_type=attachment_spec["content_type"],
+                    size_bytes=attachment_spec["size_bytes"],
+                    content_sha256=attachment_spec["content_sha256"],
+                    object_key=object_key,
+                    visibility="customer",
+                    storage_status="stored",
+                    review_status="pending_review",
+                ))
             if not enquiry.notification_sent:
                 _enqueue_contact_email(
                     session,

@@ -52,7 +52,11 @@ def test_export_routes_and_deadletters_and_transactions(tmp_path):
     try:
         dl = DeadLetter(id="dl_test_1", tenant_id="t1", reason="invalid_json", payload={"a":1}, error_detail="bad", attempts=0, processed=False)
         session.add(dl)
-        tx = Transaction(trans_id="tx1", tenant_id="t1", trans_amount=100.0, msisdn="254700000001", business_short_code="12345", trans_time="20200101120000", raw_payload={})
+        tx = Transaction(
+            trans_id="tx1", tenant_id="t1", organization_id="org-t1",
+            provider_account_id="12345", trans_amount=100, msisdn="254700000001",
+            business_short_code="12345", trans_time="20200101120000", raw_payload={},
+        )
         session.add(tx)
         rep = Report(id="r_test_1", tenant_id="t1", report_type="daily", period_start=datetime.now(timezone.utc), period_end=datetime.now(timezone.utc), content={})
         session.add(rep)
@@ -60,6 +64,7 @@ def test_export_routes_and_deadletters_and_transactions(tmp_path):
             id="d_csv_test",
             trans_id="=1+1",
             tenant_id="t1",
+            source_type="operational",
             anomaly_type="missing_payment",
             status="needs_review",
             severity="warning",
@@ -94,7 +99,7 @@ def test_export_routes_and_deadletters_and_transactions(tmp_path):
             tenant_id="t1",
             organization_id="org-t1",
             user_id="test-user",
-            role="member",
+            role="analyst",
             active=True,
         ))
         session.commit()
@@ -186,7 +191,7 @@ def test_reconciliation_audit_writes(tmp_path):
 
         got = s.query(ActionAuditEntry).filter(ActionAuditEntry.id == "audit_test_1").first()
         assert got is not None
-        assert got.action == "matched"
+        assert got.action == "reconciliation.matched"
     finally:
         s.close()
 
@@ -202,8 +207,8 @@ def test_scheduled_reports_generation(tmp_path):
     # create some discrepancies for tenant t1
     session = app_2.SessionLocal()
     try:
-        d1 = Discrepancy(id="d1", trans_id="tx1", tenant_id="t1", anomaly_type="missing_payment", status="needs_review", severity="critical", detected_at=datetime.now(timezone.utc))
-        d2 = Discrepancy(id="d2", trans_id="tx2", tenant_id="t1", anomaly_type="partial", status="needs_review", severity="warning", detected_at=datetime.now(timezone.utc))
+        d1 = Discrepancy(id="d1", trans_id="tx1", tenant_id="t1", source_type="operational", anomaly_type="missing_payment", status="needs_review", severity="critical", detected_at=datetime.now(timezone.utc))
+        d2 = Discrepancy(id="d2", trans_id="tx2", tenant_id="t1", source_type="operational", anomaly_type="partial", status="needs_review", severity="warning", detected_at=datetime.now(timezone.utc))
         session.add(d1)
         session.add(d2)
         session.commit()

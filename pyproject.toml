@@ -7,12 +7,31 @@ name = "pesaguard"
 version = "1.0.0"
 description = "PesaGuard transaction reconciliation and financial control platform"
 requires-python = ">=3.12"
+dynamic = ["dependencies"]
 
-[tool.setuptools]
-package-dir = {"" = "src"}
+[tool.setuptools.package-dir]
+pesaguard = "src/pesaguard"
+pesaguard_backend_pipeline = "pesaguard_backend_pipeline"
 
 [tool.setuptools.packages.find]
-where = ["src"]
+where = ["src", "."]
+include = ["pesaguard", "pesaguard.*", "pesaguard_backend_pipeline", "pesaguard_backend_pipeline.*"]
+exclude = ["pesaguard_backend_pipeline.tests", "pesaguard_backend_pipeline.tests.*"]
+
+[tool.setuptools.dynamic]
+dependencies = {file = ["pesaguard_backend_pipeline/requirements.txt"]}
+
+[tool.setuptools.package-data]
+pesaguard_backend_pipeline = [
+    "*.json",
+    "schemas/*.json",
+    "dashboard/frontend/locales/*.json",
+    "frontend/communications/*",
+    "alembic/script.py.mako",
+]
+
+[tool.setuptools.data-files]
+"share/pesaguard/api" = ["docs/api/openapi.json", "docs/api/openapi.implemented.json"]
 
 [tool.ruff]
 target-version = "py312"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
 import math
 from statistics import mean, pstdev
@@ -11,6 +12,26 @@ from typing import Any, Iterable, Mapping, Sequence
 
 MODEL_VERSION = "fraud-rules-v2"
 RISK_LEVELS = ("LOW", "MEDIUM", "HIGH", "CRITICAL")
+RULE_EXPLANATIONS = {
+    "velocity": "Transaction velocity exceeded the configured limit.",
+    "amount_threshold": "Transaction amount exceeded the tenant threshold.",
+    "duplicate_activity": "Transaction identity was already observed.",
+    "unusual_time": "Transaction occurred during an unusual time window.",
+    "rapid_transaction_changes": "Recent transaction amounts changed rapidly.",
+    "cumulative_subthreshold_activity": (
+        "Distinct below-threshold transactions for the same customer reached "
+        "the configured threshold in the review window."
+    ),
+}
+RISK_SCORE_BASIS = (
+    "The score is the capped sum of the higher of the weighted feature score "
+    "and triggered-rule weights, plus a bounded interaction term. Feature "
+    "weights are amount deviation 0.25, velocity 0.25, tenant baseline 0.20, "
+    "time pattern 0.10, and lack of customer history 0.10. Rule weights are "
+    "velocity 0.30, amount threshold 0.20, duplicate activity 0.30, unusual "
+    "time 0.10, rapid transaction changes 0.15, and cumulative subthreshold "
+    "activity 0.25."
+)
 
 
 @dataclass(frozen=True)
@@ -45,6 +66,9 @@ class RuleResult:
     triggered: bool
     weight: float
     reason: str
+    rule_id: str | None = None
+    rule_version: int | None = None
+    priority: int = 50
 
 
 @dataclass(frozen=True)
@@ -57,6 +81,7 @@ class RiskDecision:
     rules_triggered: tuple[str, ...]
     features: FraudFeatures
     detected_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    rule_evaluations: tuple[RuleResult, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -66,6 +91,13 @@ class RiskDecision:
             "reason_codes": list(self.reason_codes),
             "model_version": self.model_version,
             "rules_triggered": list(self.rules_triggered),
+            "rule_evaluations": [{
+                "rule_id": rule.rule_id,
+                "rule_version": rule.rule_version,
+                "rule_code": rule.code,
+                "priority": rule.priority,
+                "matched": rule.triggered,
+            } for rule in self.rule_evaluations],
             "features": self.features.as_dict(),
             "detected_at": self.detected_at.isoformat(),
         }
@@ -77,6 +109,14 @@ def _number(value: Any, default: float = 0.0) -> float:
     except (TypeError, ValueError, OverflowError):
         return default
     return number if math.isfinite(number) else default
+
+
+def _money(value: Any) -> Decimal | None:
+    try:
+        amount = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return None
+    return amount if amount.is_finite() else None
 
 
 def _timestamp(transaction: Mapping[str, Any]) -> datetime | None:
@@ -104,37 +144,39 @@ def _identity(transaction: Mapping[str, Any], *keys: str) -> str:
     return "unknown"
 
 
-def detect_cumulative_subthreshold_activity(transaction: Mapping[str, Any], history: Sequence[Mapping[str, Any]] = (), *, threshold: float, window_seconds: int = 3600, min_transactions: int = 3) -> dict[str, Any]:
+def _currency(transaction: Mapping[str, Any]) -> str:
+    return str(transaction.get("Currency") or transaction.get("currency") or "KES").strip().upper()
+
+
+def detect_cumulative_subthreshold_activity(transaction: Mapping[str, Any], history: Sequence[Mapping[str, Any]] = (), *, threshold: Decimal | float | str, window_seconds: int = 3600, min_transactions: int = 3) -> dict[str, Any]:
     """Screen for cumulative below-threshold activity using tenant-scoped history.
 
     This produces explainable evidence for review only. It never blocks,
     reverses, or posts transactions.
     """
-    try:
-        limit = float(threshold)
-    except (TypeError, ValueError, OverflowError):
-        limit = float("nan")
-    if not math.isfinite(limit) or limit < 0:
+    limit = _money(threshold)
+    if limit is None or limit < 0:
         raise ValueError("threshold must be a finite non-negative number")
     window = max(0, int(window_seconds))
     minimum = max(2, int(min_transactions))
     result = {"evaluated": False, "triggered": False, "transaction_count": 0,
-              "total_amount": 0.0, "threshold": limit, "window_seconds": window,
+              "total_amount": 0.0, "threshold": float(limit), "window_seconds": window,
               "reason_codes": []}
     if limit <= 0:
         result["reason_codes"] = ["threshold_not_positive"]
         return result
     customer = _identity(transaction, "MSISDN", "customer_id", "customer")
+    currency = _currency(transaction)
     current_id = _identity(transaction, "TransID", "trans_id", "transaction_id")
     current_time = _timestamp(transaction)
-    current_amount = _number(transaction.get("TransAmount") or transaction.get("amount"), float("nan"))
-    if customer == "unknown" or current_id == "unknown" or current_time is None or not math.isfinite(current_amount) or current_amount <= 0 or current_amount >= limit:
+    current_amount = _money(transaction.get("TransAmount") or transaction.get("amount"))
+    if customer == "unknown" or current_id == "unknown" or current_time is None or current_amount is None or not 0 < current_amount < limit:
         result["reason_codes"] = ["insufficient_current_transaction_evidence"]
         return result
     observed = {current_id: (current_time, current_amount)}
     for item in history:
         item_id = _identity(item, "TransID", "trans_id", "transaction_id")
-        if _identity(item, "MSISDN", "customer_id", "customer") != customer or item_id == "unknown" or item_id in observed:
+        if _currency(item) != currency or _identity(item, "MSISDN", "customer_id", "customer") != customer or item_id == "unknown" or item_id in observed:
             continue
         item_time = _timestamp(item)
         if item_time is None:
@@ -142,15 +184,15 @@ def detect_cumulative_subthreshold_activity(transaction: Mapping[str, Any], hist
         age = (current_time - item_time).total_seconds()
         if age < 0 or age > window:
             continue
-        item_amount = _number(item.get("TransAmount") or item.get("amount"), float("nan"))
-        if not math.isfinite(item_amount) or item_amount <= 0 or item_amount >= limit:
+        item_amount = _money(item.get("TransAmount") or item.get("amount"))
+        if item_amount is None or not 0 < item_amount < limit:
             continue
         observed[item_id] = (item_time, item_amount)
     total = sum(amount for _, amount in observed.values())
     count = len(observed)
     triggered = count >= minimum and total >= limit
     return {"evaluated": True, "triggered": triggered, "transaction_count": count,
-            "total_amount": round(total, 2), "threshold": limit, "window_seconds": window,
+            "total_amount": float(round(total, 2)), "threshold": float(limit), "window_seconds": window,
             "reason_codes": ["cumulative_subthreshold_activity"] if triggered else []}
 
 
@@ -213,7 +255,7 @@ def evaluate_rules(
     features: FraudFeatures,
     history: Sequence[Mapping[str, Any]] = (),
     *,
-    amount_threshold: float = 150_000.0,
+    amount_threshold: Decimal | float | str = 150_000.0,
     velocity_limit: float = 5.0,
 ) -> tuple[RuleResult, ...]:
     transaction_id = _identity(transaction, "TransID", "trans_id", "transaction_id")
@@ -221,7 +263,8 @@ def evaluate_rules(
         _identity(item, "TransID", "trans_id", "transaction_id") == transaction_id
         for item in history
     )
-    amount = features.amount
+    amount = _money(transaction.get("TransAmount") or transaction.get("amount")) or Decimal(0)
+    limit = _money(amount_threshold)
     customer_id = _identity(transaction, "MSISDN", "customer_id", "customer")
     current_time = _timestamp(transaction)
     recent_customer_amounts = []
@@ -237,12 +280,12 @@ def evaluate_rules(
     rapid_changes = len(set(recent_customer_amounts[-5:])) >= 4
     cumulative_activity = detect_cumulative_subthreshold_activity(transaction, history, threshold=amount_threshold)
     return (
-        RuleResult("velocity", features.velocity * 5 >= velocity_limit, 0.30, "transaction velocity exceeded the configured limit"),
-        RuleResult("amount_threshold", amount > amount_threshold, 0.20, "transaction amount exceeded the tenant threshold"),
-        RuleResult("duplicate_activity", duplicate, 0.30, "transaction identity was already observed"),
-        RuleResult("unusual_time", features.time_pattern > 0, 0.10, "transaction occurred during an unusual time window"),
-        RuleResult("rapid_transaction_changes", rapid_changes, 0.15, "recent transaction amounts changed rapidly"),
-        RuleResult("cumulative_subthreshold_activity", cumulative_activity["triggered"], 0.25, "distinct below-threshold transactions for the same customer reached the configured threshold in the review window"),
+        RuleResult("velocity", features.velocity * 5 >= velocity_limit, 0.30, RULE_EXPLANATIONS["velocity"]),
+        RuleResult("amount_threshold", limit is not None and amount > limit, 0.20, RULE_EXPLANATIONS["amount_threshold"]),
+        RuleResult("duplicate_activity", duplicate, 0.30, RULE_EXPLANATIONS["duplicate_activity"]),
+        RuleResult("unusual_time", features.time_pattern > 0, 0.10, RULE_EXPLANATIONS["unusual_time"]),
+        RuleResult("rapid_transaction_changes", rapid_changes, 0.15, RULE_EXPLANATIONS["rapid_transaction_changes"]),
+        RuleResult("cumulative_subthreshold_activity", cumulative_activity["triggered"], 0.25, RULE_EXPLANATIONS["cumulative_subthreshold_activity"]),
     )
 
 
@@ -266,15 +309,80 @@ def assess_transaction(
     tenant_baseline: Mapping[str, Any] | None = None,
     *,
     model_version: str = MODEL_VERSION,
-    amount_threshold: float = 150_000.0,
+    amount_threshold: Decimal | float | str = 150_000.0,
     velocity_limit: float = 5.0,
+    rule_configs: Sequence[Mapping[str, Any]] | None = None,
 ) -> RiskDecision:
-    if not math.isfinite(float(amount_threshold)) or amount_threshold < 0:
+    limit = _money(amount_threshold)
+    if limit is None or limit < 0:
         raise ValueError("amount_threshold must be a finite non-negative number")
     if not math.isfinite(float(velocity_limit)) or velocity_limit <= 0:
         raise ValueError("velocity_limit must be a finite positive number")
     features = calculate_features(transaction, history, tenant_baseline)
-    rules = evaluate_rules(transaction, features, history, amount_threshold=amount_threshold, velocity_limit=velocity_limit)
+    rules = evaluate_rules(transaction, features, history, amount_threshold=limit, velocity_limit=velocity_limit)
+    if rule_configs is not None:
+        enabled: dict[str, Mapping[str, Any]] = {}
+        ordered_configs = sorted(
+            (
+                config for config in rule_configs
+                if isinstance(config, Mapping) and isinstance(config.get("rule_code"), str)
+            ),
+            key=lambda config: (
+                -(int(config.get("priority", 50)) if isinstance(config.get("priority", 50), int) else 50),
+                str(config.get("_rule_id") or ""),
+            ),
+        )
+        for config in ordered_configs:
+            enabled.setdefault(str(config["rule_code"]), config)
+        evaluated_by_code = {rule.code: rule for rule in rules}
+        filtered = []
+        for rule_code, config in enabled.items():
+            rule = evaluated_by_code.get(rule_code)
+            if rule is None:
+                continue
+            filtered_rule = rule
+            if rule.code == "amount_threshold":
+                override = _money(config.get("amount_threshold"))
+                if override is not None and override >= 0:
+                    amount = _money(transaction.get("TransAmount") or transaction.get("amount")) or Decimal(0)
+                    filtered_rule = RuleResult(rule.code, amount > override, rule.weight, rule.reason)
+            if rule.code == "velocity" and isinstance(config.get("velocity_limit"), (int, float)):
+                override = float(config["velocity_limit"])
+                if math.isfinite(override) and override > 0:
+                    filtered_rule = RuleResult(
+                        rule.code,
+                        features.velocity * 5 >= override,
+                        rule.weight,
+                        rule.reason,
+                    )
+            if rule.code == "cumulative_subthreshold_activity":
+                try:
+                    cumulative = detect_cumulative_subthreshold_activity(
+                        transaction,
+                        history,
+                        threshold=config.get("amount_threshold", limit),
+                        window_seconds=int(config.get("window_seconds", 3600)),
+                        min_transactions=int(config.get("min_transactions", 3)),
+                    )
+                    filtered_rule = RuleResult(
+                        rule.code,
+                        bool(cumulative["triggered"]),
+                        rule.weight,
+                        rule.reason,
+                    )
+                except (TypeError, ValueError, OverflowError):
+                    pass
+            filtered_rule = RuleResult(
+                filtered_rule.code,
+                filtered_rule.triggered,
+                filtered_rule.weight,
+                filtered_rule.reason,
+                str(config.get("_rule_id")) if config.get("_rule_id") is not None else None,
+                int(config.get("_rule_version")) if isinstance(config.get("_rule_version"), int) else None,
+                int(config.get("priority", 50)) if isinstance(config.get("priority", 50), int) else 50,
+            )
+            filtered.append(filtered_rule)
+        rules = tuple(filtered)
     feature_score = (
         features.amount_deviation * 0.25
         + features.velocity * 0.25
@@ -286,9 +394,27 @@ def assess_transaction(
     )
     rule_score = sum(rule.weight for rule in rules if rule.triggered)
     score = round(min(1.0, max(feature_score, rule_score) + min(feature_score * rule_score, 0.25)), 4)
-    triggered = tuple(rule.code for rule in rules if rule.triggered)
+    triggered_rules = [rule for rule in rules if rule.triggered]
+    triggered = tuple(rule.code for rule in triggered_rules)
     level = _risk_level(score)
-    return RiskDecision(score, level, _action(level), triggered, model_version, triggered, features)
+    # An explicitly configured severity is a minimum review level for a matching
+    # rule. It never marks the transaction as fraud and cannot lower the engine's
+    # independently calculated risk level.
+    severity_rank = {"LOW": 0, "MEDIUM": 1, "HIGH": 2, "CRITICAL": 3}
+    configured_severity = max(
+        (
+            str(config.get("severity", "")).upper()
+            for config in (rule_configs or ())
+            if isinstance(config, Mapping)
+            and config.get("rule_code") in triggered
+            and str(config.get("severity", "")).upper() in severity_rank
+        ),
+        key=lambda value: severity_rank[value],
+        default="LOW",
+    )
+    if severity_rank[configured_severity] > severity_rank[level]:
+        level = configured_severity
+    return RiskDecision(score, level, _action(level), triggered, model_version, triggered, features, rule_evaluations=tuple(rules))
 
 
 def persist_assessment(session: Any, tenant_id: str, transaction_id: str, decision: RiskDecision) -> Any:

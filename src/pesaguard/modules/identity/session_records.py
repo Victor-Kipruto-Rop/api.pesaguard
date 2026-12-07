@@ -31,7 +31,7 @@ def add_user_session(
 ) -> UserSession:
     attributes = dict(account.attributes or {})
     roles = AuthRBAC._normalize_roles_for_token(
-        list(account.roles or []) or ["operator"]
+        list(account.roles or []) or ["auditor"]
     )
     session_policy = session_policy_for_roles(roles, trusted_device=trusted_device)
     absolute_expires_at = now + timedelta(

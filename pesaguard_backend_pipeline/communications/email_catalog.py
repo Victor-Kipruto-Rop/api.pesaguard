@@ -23,6 +23,8 @@ from .core.enums import CommunicationChannel, CommunicationPriority
 from .core.interfaces import NotificationRequest
 from .email_catalog_spec import EMAIL_CONTENT_SPECS, SPEC_VERSION
 from .models import CommunicationNotification, CommunicationPreference
+from pesaguard.modules.identity.auth_rbac import AuthRBAC
+from .urls import admin_url, api_url, app_url, is_url_for, public_url, status_url
 
 if TYPE_CHECKING:
     from pesaguard_backend_pipeline.models import UserAccount
@@ -55,12 +57,12 @@ account_email_changed|Account email changed|account|Old and new addresses as app
 account_suspended|Account suspended|account|Affected user|After suspension is committed|/dashboard|SYSTEM_ALERT|
 account_restored|Account restored|account|Affected user|After restoration is committed|/dashboard|SYSTEM_ALERT|
 invitation_received|Organization invitation|onboarding|Invited user|Immediately after invitation creation|/onboarding|TEAM_INVITE_SENT|secure
-invitation_accepted|Invitation accepted|onboarding|Inviter and relevant organization admins|After membership is created|/workspace|TEAM_INVITE_SENT|
+invitation_accepted|Invitation accepted|onboarding|Inviter and relevant organization admins|After membership is created|/dashboard|TEAM_INVITE_SENT|
 invitation_expiring|Invitation expiring soon|onboarding|Invited user|Before expiry according to policy|/onboarding|TEAM_INVITE_SENT|secure
 invitation_expired|Invitation expired|onboarding|Invited user|When a pending invitation expires|/invite-expired|TEAM_INVITE_SENT|
 assisted_onboarding_request_received|Assisted onboarding request received|onboarding|Founder/Admin operations|Immediately|/onboarding|ONBOARDING_APPLICATION_SUBMITTED|
 assisted_onboarding_confirmation|Assisted onboarding confirmation|onboarding|Requester|Immediately after submission|/onboarding|ONBOARDING_APPLICATION_SUBMITTED|
-organization_application_submitted|Organization application submitted|onboarding|Organization owner and Founder/Admin|Immediately|/onboarding|ONBOARDING_APPLICATION_SUBMITTED|
+organization_application_submitted|Organization application submitted|onboarding|Organization owner and Founder/Admin|Immediately|/applications/submitted|ONBOARDING_APPLICATION_SUBMITTED|
 organization_application_under_review|Organization application under review|onboarding|Organization owner|When review begins|/onboarding|ORG_VERIFICATION_STATUS|
 document_uploaded_confirmation|Document uploaded|onboarding|Uploader|After successful upload|/onboarding|ORG_VERIFICATION_STATUS|
 document_rejected|Document rejected|onboarding|Organization owner/admin|Immediately after rejection|/onboarding|ORG_VERIFICATION_STATUS|
@@ -68,25 +70,25 @@ additional_information_required|Additional information required|onboarding|Organ
 organization_application_approved|Organization application approved|onboarding|Organization owner/admin|Immediately after approval|/onboarding|ORG_VERIFICATION_STATUS|
 organization_application_rejected|Organization application rejected|onboarding|Organization owner/admin|After the decision|/onboarding|ORG_VERIFICATION_STATUS|
 organization_provisioning_started|Organization provisioning started|onboarding|Organization owner/admin|When provisioning is asynchronous or delayed|/onboarding|ORG_VERIFICATION_STATUS|
-organization_provisioned_successfully|Organization workspace is ready|onboarding|Organization owner/admin|Immediately after successful provisioning|/workspace|WORKSPACE_ACTIVATED|
+organization_provisioned_successfully|Organization workspace is ready|onboarding|Organization owner/admin|Immediately after successful provisioning|/dashboard|WORKSPACE_ACTIVATED|
 organization_provisioning_failed|Organization provisioning failed|operations|Founder/Admin operations|Immediately after terminal failure|/onboarding|SYSTEM_ALERT|
-organization_status_changed|Organization status changed|onboarding|Organization owner/admin|After a material status change|/workspace|ORG_VERIFICATION_STATUS|
-mpesa_configuration_saved|M-Pesa configuration saved|integration|Configuring administrator|After configuration is saved|/workspace|MPESA_SOURCE_ALERT|
-mpesa_configuration_validation_failed|M-Pesa configuration validation failed|integration|Integration administrator|After validation failure|/workspace|MPESA_SOURCE_ALERT|
-mpesa_connection_established|M-Pesa connection established|integration|Integration administrators|After successful validation|/workspace|MPESA_SOURCE_ALERT|
-mpesa_connection_degraded|M-Pesa connection degraded|integration|Integration administrators and operations|After sustained degradation|/workspace|MPESA_SOURCE_ALERT|
-mpesa_connection_recovered|M-Pesa connection recovered|integration|Integration administrators and operations|After recovery is verified|/workspace|MPESA_SOURCE_ALERT|
-mpesa_callback_authentication_failure|M-Pesa callback authentication failures|integration|Integration administrators and operations|After configured failure threshold|/workspace|MPESA_SOURCE_ALERT|
-mpesa_callback_backlog_alert|M-Pesa callback backlog alert|integration|Operations and affected organization admins|When a threshold is sustained|/workspace|MPESA_SOURCE_ALERT|
-mpesa_credential_expiry_warning|M-Pesa credential expiry warning|integration|Integration administrators|Before known expiry|/workspace|MPESA_SOURCE_ALERT|optin
-data_upload_received|Data upload received|data|Uploader|After upload acceptance|/workspace|SYSTEM_ALERT|
-data_validation_completed|Data validation completed|data|Uploader and configured data administrators|After validation|/workspace|SYSTEM_ALERT|
-data_upload_rejected|Data upload rejected|data|Uploader|Immediately after rejection|/workspace|SYSTEM_ALERT|
-data_import_completed|Data import completed|data|Uploader and data administrators|After successful import|/workspace|SYSTEM_ALERT|
-data_import_failed|Data import failed|data|Uploader, data administrators and operations when systemic|After terminal failure|/workspace|SYSTEM_ALERT|
-data_quality_threshold_breached|Data quality threshold breached|data|Data administrators|When the configured threshold is breached|/workspace|SYSTEM_ALERT|
-data_source_stale|Data source is stale|data|Data/reconciliation administrators|After the freshness threshold is exceeded|/workspace|SYSTEM_ALERT|
-data_retention_deletion_notice|Data retention or deletion notice|data|Relevant organization administrators|According to retention policy|/workspace|SYSTEM_ALERT|optin
+organization_status_changed|Organization status changed|onboarding|Organization owner/admin|After a material status change|/dashboard|ORG_VERIFICATION_STATUS|
+mpesa_configuration_saved|M-Pesa configuration saved|integration|Configuring administrator|After configuration is saved|/dashboard|MPESA_SOURCE_ALERT|
+mpesa_configuration_validation_failed|M-Pesa configuration validation failed|integration|Integration administrator|After validation failure|/dashboard|MPESA_SOURCE_ALERT|
+mpesa_connection_established|M-Pesa connection established|integration|Integration administrators|After successful validation|/dashboard|MPESA_SOURCE_ALERT|
+mpesa_connection_degraded|M-Pesa connection degraded|integration|Integration administrators and operations|After sustained degradation|/dashboard|MPESA_SOURCE_ALERT|
+mpesa_connection_recovered|M-Pesa connection recovered|integration|Integration administrators and operations|After recovery is verified|/dashboard|MPESA_SOURCE_ALERT|
+mpesa_callback_authentication_failure|M-Pesa callback authentication failures|integration|Integration administrators and operations|After configured failure threshold|/dashboard|MPESA_SOURCE_ALERT|
+mpesa_callback_backlog_alert|M-Pesa callback backlog alert|integration|Operations and affected organization admins|When a threshold is sustained|/dashboard|MPESA_SOURCE_ALERT|
+mpesa_credential_expiry_warning|M-Pesa credential expiry warning|integration|Integration administrators|Before known expiry|/dashboard|MPESA_SOURCE_ALERT|optin
+data_upload_received|Data upload received|data|Uploader|After upload acceptance|/dashboard|SYSTEM_ALERT|
+data_validation_completed|Data validation completed|data|Uploader and configured data administrators|After validation|/dashboard|SYSTEM_ALERT|
+data_upload_rejected|Data upload rejected|data|Uploader|Immediately after rejection|/dashboard|SYSTEM_ALERT|
+data_import_completed|Data import completed|data|Uploader and data administrators|After successful import|/dashboard|SYSTEM_ALERT|
+data_import_failed|Data import failed|data|Uploader, data administrators and operations when systemic|After terminal failure|/dashboard|SYSTEM_ALERT|
+data_quality_threshold_breached|Data quality threshold breached|data|Data administrators|When the configured threshold is breached|/dashboard|SYSTEM_ALERT|
+data_source_stale|Data source is stale|data|Data/reconciliation administrators|After the freshness threshold is exceeded|/dashboard|SYSTEM_ALERT|
+data_retention_deletion_notice|Data retention or deletion notice|data|Relevant organization administrators|According to retention policy|/dashboard|SYSTEM_ALERT|optin
 reconciliation_run_started|Reconciliation run started|reconciliation|Requester and configured finance administrators|Only for configured long-running workflows|/reconciliation|RECONCILIATION_REPORT|optin
 reconciliation_completed|Reconciliation completed|reconciliation|Requester and configured finance/reconciliation administrators|After successful completion when configured|/reconciliation|RECONCILIATION_REPORT|optin
 reconciliation_failed|Reconciliation failed|reconciliation|Requester and reconciliation administrators|Immediately after terminal failure|/reconciliation|RECONCILIATION_REPORT|
@@ -95,7 +97,7 @@ unresolved_exceptions_alert|Unresolved reconciliation exceptions|reconciliation|
 reconciliation_backlog_alert|Reconciliation backlog alert|operations|Founder/Admin operations and affected organization administrators|When sustained backlog is detected|/reconciliation|SYSTEM_ALERT|
 daily_reconciliation_summary|Daily reconciliation summary|digest|Opted-in finance/reconciliation users|Daily, according to user preference|/reconciliation|RECONCILIATION_DIGEST|optin
 weekly_reconciliation_summary|Weekly reconciliation summary|digest|Opted-in organization administrators and finance leads|Weekly, according to user preference|/reconciliation|RECONCILIATION_DIGEST|optin
-high_priority_risk_alert|High-priority risk alert|risk|Authorized risk investigators|Immediately after detection|/dashboard|SYSTEM_ALERT|
+high_priority_risk_alert|High-priority risk alert|risk|Authorized risk investigators|Immediately after detection|/app/risk/alerts|SYSTEM_ALERT|
 investigation_case_created|Investigation case created|risk|Investigation team|After case creation|/dashboard|SYSTEM_ALERT|
 investigation_case_assigned|Investigation case assigned|risk|Assigned investigator|Immediately after assignment|/dashboard|SYSTEM_ALERT|
 investigation_case_reassigned|Investigation case reassigned|risk|New assignee and relevant previous assignee|After reassignment|/dashboard|SYSTEM_ALERT|
@@ -108,14 +110,14 @@ report_generation_failed|Report generation failed|reporting|Report requester|Aft
 export_ready|Export is ready|reporting|Requester|When the export is ready|/dashboard|SYSTEM_ALERT|
 export_expired|Export link expired|reporting|Requester|When the link expires|/dashboard|SYSTEM_ALERT|
 export_generation_failed|Export generation failed|reporting|Requester|After terminal failure|/dashboard|SYSTEM_ALERT|
-plan_changed|Subscription plan changed|billing|Billing contact and organization owner|After the plan change|/workspace|BILLING_EVENT|feature
-usage_approaching_limit|Usage is approaching its limit|billing|Organization owner/admin|At a configured warning threshold|/workspace|BILLING_EVENT|feature
-usage_limit_reached|Usage limit reached|billing|Organization owner/admin|When the limit is reached|/workspace|BILLING_EVENT|feature
-invoice_issued|Invoice issued|billing|Billing contact|After invoice finalization|/workspace|BILLING_EVENT|feature
-payment_receipt|Payment receipt|billing|Billing contact|After confirmed provider payment|/workspace|BILLING_EVENT|feature
-payment_failed|Billing payment failed|billing|Billing contact and organization owner|After terminal payment failure|/workspace|BILLING_EVENT|feature
-subscription_suspended|Subscription suspended|billing|Organization owner|After suspension|/workspace|BILLING_EVENT|feature
-subscription_restored|Subscription restored|billing|Organization owner|After restoration|/workspace|BILLING_EVENT|feature
+plan_changed|Subscription plan changed|billing|Billing contact and organization owner|After the plan change|/dashboard|BILLING_EVENT|feature
+usage_approaching_limit|Usage is approaching its limit|billing|Organization owner/admin|At a configured warning threshold|/dashboard|BILLING_EVENT|feature
+usage_limit_reached|Usage limit reached|billing|Organization owner/admin|When the limit is reached|/dashboard|BILLING_EVENT|feature
+invoice_issued|Invoice issued|billing|Billing contact|After invoice finalization|/dashboard|BILLING_EVENT|feature
+payment_receipt|Payment receipt|billing|Billing contact|After confirmed provider payment|/dashboard|BILLING_EVENT|feature
+payment_failed|Billing payment failed|billing|Billing contact and organization owner|After terminal payment failure|/dashboard|BILLING_EVENT|feature
+subscription_suspended|Subscription suspended|billing|Organization owner|After suspension|/dashboard|BILLING_EVENT|feature
+subscription_restored|Subscription restored|billing|Organization owner|After restoration|/dashboard|BILLING_EVENT|feature
 support_request_received|Support request received|support|Requester and Founder/Admin support inbox|Immediately|/dashboard|SYSTEM_ALERT|
 support_request_assigned|Support request assigned|support|Assigned support staff|After assignment|/dashboard|SYSTEM_ALERT|
 support_request_updated|Support request updated|support|Requester|After a meaningful update|/dashboard|SYSTEM_ALERT|
@@ -129,12 +131,14 @@ new_assisted_onboarding_request|New assisted onboarding request|operations|Found
 documents_awaiting_review|Documents awaiting review|operations|Founder/Admin operations|When documents are ready for review|/onboarding|SYSTEM_ALERT|
 organization_awaiting_approval|Organization awaiting approval|operations|Founder/Admin operations|Immediately after verification is complete|/onboarding|SYSTEM_ALERT|
 provisioning_failure|Provisioning failure|operations|Founder/Admin operations|Immediately after failure|/onboarding|SYSTEM_ALERT|
-mpesa_integration_incident|M-Pesa integration incident|operations|Founder/Admin operations|When a systemic incident is declared|/workspace|SYSTEM_ALERT|
-data_pipeline_failure|Data pipeline failure|operations|Founder/Admin operations|After terminal pipeline failure|/workspace|SYSTEM_ALERT|
+mpesa_integration_incident|M-Pesa integration incident|operations|Founder/Admin operations|When a systemic incident is declared|/dashboard|SYSTEM_ALERT|
+data_pipeline_failure|Data pipeline failure|operations|Founder/Admin operations|After terminal pipeline failure|/dashboard|SYSTEM_ALERT|
 reconciliation_worker_failure|Reconciliation worker failure|operations|Founder/Admin operations|After the configured failure threshold|/reconciliation|SYSTEM_ALERT|
 email_delivery_failure|Repeated email delivery failure|operations|Founder/Admin operations|After the configured failure threshold|/dashboard|SYSTEM_ALERT|
 platform_security_alert|Platform security alert|operations|Authorized security administrators|Immediately after a high-confidence event|/dashboard|SYSTEM_ALERT|
 daily_platform_operations_digest|Daily platform operations digest|digest|Founder/Admin operations|Daily, according to schedule|/dashboard|SYSTEM_ALERT|optin
+organization_application_withdrawn|Application canceled|onboarding|Organization owner/admin|Immediately after withdrawal|/onboarding|ORG_VERIFICATION_STATUS|
+application_withdrawal_admin_notice|Application withdrawal requires review queue update|operations|Super Admin|Immediately after application withdrawal|/onboarding|SYSTEM_ALERT|
 """
 
 _TEMPLATES: dict[str, EmailTemplate] = {}
@@ -161,10 +165,6 @@ for _number, _line in enumerate(_ROWS.strip().splitlines(), start=1):
 EMAIL_CATALOG: dict[str, EmailTemplate] = _TEMPLATES
 _EVENT_REFERENCE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 _SUBJECT_VARIABLE = re.compile(r"\{\{([a-z][a-z0-9_]*)\}\}")
-_APP_ORIGIN = "https://app.pesaguard.co.ke"
-_SUPPORT_URL = "https://www.pesaguard.co.ke/support"
-_HELP_CENTER_URL = "https://www.pesaguard.co.ke/assistance/faq"
-_WEBSITE_URL = "https://www.pesaguard.co.ke"
 _PUBLIC_STATUS_CATALOG_ACTIONS = {
     "scheduled_maintenance_announcement": "/maintenance.html",
     "service_incident_opened": "/incidents.html",
@@ -175,6 +175,10 @@ _PUBLIC_SUPPORT_CATALOG_ACTIONS = {
     "support_request_assigned": ("admin.pesaguard.co.ke", "/contact-inbox"),
 }
 _SECURITY_IN_APP_COPY = {
+    "high_priority_risk_alert": (
+        "Risk signal requires review",
+        "A configured risk rule matched activity. Review the signal; it is not a confirmed fraud finding.",
+    ),
     "password_changed": (
         "Password changed",
         "Your account password was changed. If you did not make this change, review your account security.",
@@ -238,6 +242,11 @@ _ADMIN_CATALOG_ACTIONS = {
         re.compile(r"^verification$"),
     ),
     "organization_awaiting_approval": (
+        "/onboarding",
+        "reference",
+        re.compile(r"^PG-[A-Z0-9-]{8,40}$"),
+    ),
+    "application_withdrawal_admin_notice": (
         "/onboarding",
         "reference",
         re.compile(r"^PG-[A-Z0-9-]{8,40}$"),
@@ -314,36 +323,16 @@ class RenderedCatalogEmail:
 
 
 def _validated_assisted_tracking_action_url(supplied: str) -> str:
-    import os
-
-    configured_public_site = (
-        os.getenv("NEXT_PUBLIC_SITE_URL")
-        or os.getenv("PESAGUARD_PUBLIC_SITE_URL")
-        or "https://www.pesaguard.co.ke"
-    ).strip().rstrip("/")
     try:
-        configured = urlsplit(configured_public_site)
         parsed = urlsplit(supplied.strip())
-        configured_port = configured.port
-        parsed_port = parsed.port
         query = parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True)
         fragment = parse_qs(parsed.fragment, keep_blank_values=True, strict_parsing=True)
     except (AttributeError, TypeError, ValueError):
         raise ValueError("action_url must be a trusted PesaGuard HTTPS URL.") from None
 
     if (
-        configured.scheme != "https"
-        or not configured.hostname
-        or configured.username is not None
-        or configured.password is not None
-        or configured.query
-        or configured.fragment
-        or parsed.scheme != "https"
-        or parsed.hostname != configured.hostname
-        or parsed_port != configured_port
-        or parsed.username is not None
-        or parsed.password is not None
-        or parsed.path != f"{configured.path.rstrip('/')}/assisted-onboarding/track"
+        not is_url_for("public", supplied)
+        or parsed.path != "/assisted-onboarding/track"
         or set(query) != {"reference"}
         or len(query["reference"]) != 1
         or re.fullmatch(r"PG-ASSIST-\d{4}-[A-F0-9]{10}", query["reference"][0]) is None
@@ -353,13 +342,10 @@ def _validated_assisted_tracking_action_url(supplied: str) -> str:
     ):
         raise ValueError("action_url must be a trusted PesaGuard HTTPS URL.")
 
-    origin = f"https://{configured.hostname}"
-    if configured_port not in (None, 443):
-        origin = f"{origin}:{configured_port}"
-    path = f"{configured.path.rstrip('/')}/assisted-onboarding/track"
-    return (
-        f"{origin}{path}?reference={query['reference'][0]}"
-        f"#token={fragment['token'][0]}"
+    return public_url(
+        "/assisted-onboarding/track",
+        query={"reference": query["reference"][0]},
+        fragment={"token": fragment["token"][0]},
     )
 
 
@@ -374,7 +360,6 @@ def _action_url(
             raise ValueError("Preview action URLs are generated from reserved example domains.")
         return f"https://example.invalid/email-preview/{template.key}"
 
-    import os
     if (
         template.key in {
             "assisted_onboarding_confirmation",
@@ -392,45 +377,18 @@ def _action_url(
     admin_action = _ADMIN_CATALOG_ACTIONS.get(template.key)
     if admin_action is not None:
         path, query_key, query_value_pattern = admin_action
-        configured_admin = os.getenv("PESAGUARD_ADMIN_APP_URL", "").strip()
-        if configured_admin:
-            configured = urlsplit(configured_admin)
-            if (
-                configured.scheme != "https"
-                or configured.username is not None
-                or configured.password is not None
-                or configured.query
-                or configured.fragment
-                or not configured.hostname
-            ):
-                raise ValueError("action_url must be a trusted PesaGuard HTTPS URL.")
-            base_path = configured.path.rstrip("/")
-            expected_origin = f"{configured.scheme}://{configured.netloc}"
-            expected = f"{expected_origin}{base_path}{path}"
-        else:
-            expected_origin = "https://admin.pesaguard.co.ke"
-            base_path = ""
-            expected = f"{expected_origin}{path}"
+        expected = admin_url(path)
         if supplied is None:
             if query_key == "review":
-                return f"{expected}?review=verification"
+                return admin_url(path, query={"review": "verification"})
             return expected
         try:
             parsed = urlsplit(supplied.strip())
         except ValueError:
             raise ValueError("action_url must be a trusted PesaGuard HTTPS URL.") from None
         if (
-            parsed.scheme != "https"
-            or configured_admin and (
-                parsed.scheme != configured.scheme
-                or parsed.hostname != configured.hostname
-                or parsed.port != configured.port
-            )
-            or not configured_admin and parsed.hostname != "admin.pesaguard.co.ke"
-            or parsed.port not in (None, 443)
-            or parsed.username is not None
-            or parsed.password is not None
-            or parsed.path != f"{base_path}{path}"
+            not is_url_for("admin", supplied, allow_fragment=False)
+            or parsed.path != urlsplit(expected).path
             or parsed.fragment
         ):
             raise ValueError("action_url must be a trusted PesaGuard HTTPS URL.")
@@ -449,11 +407,16 @@ def _action_url(
             )
         if not valid_query:
             raise ValueError("action_url must be a trusted PesaGuard HTTPS URL.")
-        return f"{expected}?{query_key}={values[0]}" if query_key != "review" else f"{expected}?review=verification"
+        return (
+            admin_url(path, query={query_key: values[0]})
+            if query_key != "review"
+            else admin_url(path, query={"review": "verification"})
+        )
     support_action = _PUBLIC_SUPPORT_CATALOG_ACTIONS.get(template.key)
     if support_action is not None:
         host, path = support_action
-        expected = f"https://{host}{path}"
+        target = "admin" if host == "admin.pesaguard.co.ke" else "public"
+        expected = admin_url(path) if target == "admin" else public_url(path)
         if supplied is None:
             return expected
         try:
@@ -461,9 +424,7 @@ def _action_url(
         except ValueError:
             raise ValueError("action_url must be a trusted PesaGuard HTTPS URL.") from None
         if (
-            parsed.scheme == "https"
-            and parsed.hostname == host
-            and parsed.port in (None, 443)
+            is_url_for(target, supplied, allow_query=False, allow_fragment=False)
             and parsed.username is None
             and parsed.password is None
             and parsed.path == path
@@ -474,7 +435,7 @@ def _action_url(
         raise ValueError("action_url must be a trusted PesaGuard HTTPS URL.")
     status_path = _PUBLIC_STATUS_CATALOG_ACTIONS.get(template.key)
     if status_path is not None:
-        expected = f"https://status.pesaguard.co.ke{status_path}"
+        expected = status_url(status_path)
         if supplied is None:
             return expected
         try:
@@ -482,9 +443,7 @@ def _action_url(
         except ValueError:
             raise ValueError("action_url must be a trusted PesaGuard HTTPS URL.") from None
         if (
-            parsed.scheme == "https"
-            and parsed.hostname == "status.pesaguard.co.ke"
-            and parsed.port in (None, 443)
+            is_url_for("status", supplied, allow_query=False, allow_fragment=False)
             and parsed.username is None
             and parsed.password is None
             and parsed.path == status_path
@@ -493,7 +452,7 @@ def _action_url(
         ):
             return expected
         raise ValueError("action_url must be a trusted PesaGuard HTTPS URL.")
-    expected = f"{_APP_ORIGIN}{template.action_path}"
+    expected = app_url(template.action_path)
     if supplied is None:
         return expected
     if not isinstance(supplied, str):
@@ -503,9 +462,7 @@ def _action_url(
     except ValueError:
         raise ValueError("action_url must be a trusted PesaGuard HTTPS URL.") from None
     if (
-        parsed.scheme == "https"
-        and parsed.hostname == "app.pesaguard.co.ke"
-        and parsed.port in (None, 443)
+        is_url_for("app", supplied, allow_query=False, allow_fragment=False)
         and parsed.username is None
         and parsed.password is None
         and parsed.path == template.action_path
@@ -521,16 +478,16 @@ def catalog_admin_action_url(key: str, *, reference: str | None = None) -> str:
     if action is None:
         raise ValueError("This email catalog event has no admin action route.")
     path, query_key, query_value_pattern = action
-    expected = f"https://admin.pesaguard.co.ke{path}"
+    expected = admin_url(path)
     if query_key == "review":
         if reference is not None:
             raise ValueError("This admin action route does not accept a reference.")
-        return f"{expected}?review=verification"
+        return admin_url(path, query={"review": "verification"})
     if reference is None:
         return expected
     if query_value_pattern.fullmatch(reference) is None:
         raise ValueError("The admin action reference is invalid.")
-    return f"{expected}?{query_key}={reference}"
+    return admin_url(path, query={query_key: reference})
 
 
 def _safe_value(value: object, *, field_name: str) -> str:
@@ -618,11 +575,11 @@ def _subject_values(
         "current_year": str(datetime.now(UTC).year),
         "dashboard_url": action_url,
         "event_id": event_reference,
-        "help_center_url": _HELP_CENTER_URL,
+        "help_center_url": public_url("/assistance/faq"),
         "recipient_email": recipient_email,
         "recipient_name": recipient_name,
-        "support_url": _SUPPORT_URL,
-        "website_url": _WEBSITE_URL,
+        "support_url": public_url("/support"),
+        "website_url": public_url("/"),
         "_identity_recipient_name": recipient_name,
     }
     values.update({name: _safe_value(value, field_name=name) for name, value in caller_values.items()})
@@ -681,6 +638,7 @@ def render_catalog_email(
     test_mode: bool = False,
     preview_only: bool = False,
     footer_links: Sequence[tuple[str, str]] = (),
+    onboarding_submission_confirmation: bool = False,
 ) -> RenderedCatalogEmail:
     try:
         template = EMAIL_CATALOG[key]
@@ -694,6 +652,8 @@ def render_catalog_email(
         if details is not None:
             raise ValueError("Email details must be a mapping.")
         details = {}
+    if onboarding_submission_confirmation and key != "organization_application_submitted":
+        raise ValueError("Onboarding submission copy is only valid for application submissions.")
     spec = EMAIL_CONTENT_SPECS[key]
     allowed_detail_keys = {field_key for field_key, _label in (*spec.required_fields, *spec.optional_fields)}
     if set(details) - allowed_detail_keys:
@@ -712,17 +672,15 @@ def render_catalog_email(
             try:
                 parsed_footer_url = urlsplit(footer_url)
             except (TypeError, ValueError):
-                raise ValueError("Public status footer links must use the trusted status HTTPS host.") from None
+                raise ValueError("Public status footer links must use the trusted status origin.") from None
             if (
-                parsed_footer_url.scheme != "https"
-                or parsed_footer_url.hostname != "status.pesaguard.co.ke"
-                or parsed_footer_url.port not in (None, 443)
+                not is_url_for("status", footer_url)
                 or parsed_footer_url.username is not None
                 or parsed_footer_url.password is not None
                 or parsed_footer_url.path not in ("", "/")
                 or parsed_footer_url.query
             ):
-                raise ValueError("Public status footer links must use the trusted status HTTPS host.")
+                raise ValueError("Public status footer links must use the trusted status origin.")
     if not isinstance(recipient_name, str) or not recipient_name.strip():
         raise ValueError("A recipient name is required for a personalized email.")
     if not isinstance(recipient_email, str) or not recipient_email.strip():
@@ -750,13 +708,28 @@ def render_catalog_email(
         subject = f"[TEST] {subject}"
     rendered_fields: list[tuple[str, str]] = []
     missing_fields: list[str] = []
-    for field_key, label in spec.required_fields:
+    required_fields = (
+        (
+            ("organization_name", "Organization"),
+            ("application_id", "Reference"),
+            ("submission_date", "Submission Date"),
+            ("current_application_status", "Status"),
+        )
+        if onboarding_submission_confirmation
+        else spec.required_fields
+    )
+    optional_fields = (
+        ()
+        if onboarding_submission_confirmation
+        else spec.optional_fields
+    )
+    for field_key, label in required_fields:
         value = _detail_value(field_key, details, values, template_key=key)
         if value is None:
             missing_fields.append(field_key)
         else:
             rendered_fields.append((label, value))
-    for field_key, label in spec.optional_fields:
+    for field_key, label in optional_fields:
         value = _detail_value(field_key, details, values, template_key=key)
         if value is not None:
             rendered_fields.append((label, value))
@@ -782,6 +755,7 @@ def render_catalog_email(
             event_reference=event_reference,
             test_mode=test_mode,
             footer_links=footer_links,
+            onboarding_submission_confirmation=onboarding_submission_confirmation,
         )
 
     return RenderedCatalogEmail(
@@ -800,6 +774,7 @@ def render_catalog_email(
                 event_reference=event_reference,
                 test_mode=test_mode,
                 footer_links=footer_links,
+                onboarding_submission_confirmation=onboarding_submission_confirmation,
         ),
         sender_event=template.sender_event,
     )
@@ -819,6 +794,7 @@ def _queue_catalog_email(
     event_timestamp: str | datetime | None,
     test_mode: bool,
     idempotency_key: str | None = None,
+    onboarding_submission_confirmation: bool = False,
     footer_links: Sequence[tuple[str, str]] = (),
     provider_headers: Mapping[str, str] | None = None,
     explicit_opt_in: bool = False,
@@ -887,6 +863,7 @@ def _queue_catalog_email(
         recipient_email=recipient,
         test_mode=test_mode,
         footer_links=footer_links,
+        onboarding_submission_confirmation=onboarding_submission_confirmation,
     )
     digest = hashlib.sha256(f"{tenant_id}:{key}:{event_id}:{recipient}".encode("utf-8")).hexdigest()
     priority = (
@@ -958,24 +935,18 @@ def queue_catalog_email_for_public_status_subscription(
     token = unsubscribe_parts.fragment.removeprefix("unsubscribe=")
     valid_token = (
         re.fullmatch(r"[a-f0-9]{32}\.[a-f0-9]{64}", token) is not None
-        and manage_parts.scheme == "https"
-        and manage_parts.hostname == "status.pesaguard.co.ke"
-        and manage_parts.port in (None, 443)
+        and is_url_for("status", manage_url, allow_query=False)
         and manage_parts.username is None
         and manage_parts.password is None
         and manage_parts.path in ("", "/")
         and not manage_parts.query
         and manage_parts.fragment == f"manage={token}"
-        and unsubscribe_parts.scheme == "https"
-        and unsubscribe_parts.hostname == "status.pesaguard.co.ke"
-        and unsubscribe_parts.port in (None, 443)
+        and is_url_for("status", unsubscribe_url, allow_query=False)
         and unsubscribe_parts.username is None
         and unsubscribe_parts.password is None
         and unsubscribe_parts.path in ("", "/")
         and not unsubscribe_parts.query
-        and one_click_parts.scheme == "https"
-        and one_click_parts.hostname == "api.pesaguard.co.ke"
-        and one_click_parts.port in (None, 443)
+        and is_url_for("api", one_click_unsubscribe_url, allow_fragment=False)
         and one_click_parts.username is None
         and one_click_parts.password is None
         and one_click_parts.path == "/public/status/subscriptions/unsubscribe"
@@ -1076,19 +1047,26 @@ def queue_catalog_email_for_account(
     tenant_id: str,
     account: UserAccount,
     event_id: str,
+    recipient_name: str | None = None,
+    onboarding_submission_confirmation: bool = False,
     action_url: str | None = None,
     details: Mapping[str, object] | None = None,
     template_variables: Mapping[str, object] | None = None,
     event_timestamp: str | datetime | None = None,
     idempotency_key: str | None = None,
+    allow_suspended: bool = False,
+    organization_id: str | None = None,
 ) -> CommunicationNotification | None:
-    """Queue a catalog email for a verified, tenant-scoped credential account."""
+    """Queue a verified account email; suspended accounts require an explicit recovery notice."""
+    if allow_suspended and key != "password_changed":
+        raise ValueError("Suspended accounts may receive only password-recovery notices.")
     attributes = account.attributes if isinstance(account.attributes, dict) else {}
+    allowed_statuses = {"active", "suspended"} if allow_suspended else {"active"}
     if (
         account.tenant_id != tenant_id.strip()
         or attributes.get("email_verified") is not True
         or not isinstance(account.email, str)
-        or account.status in {"suspended", "deactivated", "deleted"}
+        or account.status not in allowed_statuses
     ):
         raise ValueError("Email recipient is not a verified user in this tenant.")
     queue_security_in_app_notification(
@@ -1096,7 +1074,7 @@ def queue_catalog_email_for_account(
         key=key,
         tenant_id=tenant_id,
         user_id=account.id,
-        organization_id=attributes.get("organization_id"),
+        organization_id=organization_id or attributes.get("organization_id"),
         event_id=event_id,
     )
     return _queue_catalog_email(
@@ -1105,13 +1083,15 @@ def queue_catalog_email_for_account(
         tenant_id=tenant_id,
         event_id=event_id,
         recipient=account.email,
-        recipient_name=account.username,
+        recipient_name=(recipient_name.strip() if isinstance(recipient_name, str) else "")
+        or account.username,
         action_url=action_url,
         details=details,
         template_variables=template_variables,
         event_timestamp=event_timestamp,
         test_mode=False,
         idempotency_key=idempotency_key,
+        onboarding_submission_confirmation=onboarding_submission_confirmation,
     )
 
 
@@ -1156,10 +1136,10 @@ def queue_security_in_app_notification(
                 tenant_id=tenant,
                 user_id=user,
                 organization_id=organization,
-                notification_type="account_security",
+                notification_type="risk_alert" if key == "high_priority_risk_alert" else "account_security",
                 title=copy[0],
                 message=copy[1],
-                href=f"{_APP_ORIGIN}{action_path}",
+                href=app_url(action_path),
                 idempotency_key=idempotency_key,
                 created_at=datetime.now(UTC),
             ))
@@ -1249,6 +1229,8 @@ def queue_catalog_email_for_platform_admins(
     event_timestamp: str | datetime,
     idempotency_key_prefix: str,
     template_variables: Mapping[str, object] | None = None,
+    in_app_title: str | None = None,
+    in_app_message: str | None = None,
 ) -> int:
     """Queue an operations catalog event only to active, verified platform admins."""
     if key not in _ADMIN_CATALOG_ACTIONS:
@@ -1260,6 +1242,16 @@ def queue_catalog_email_for_platform_admins(
         or re.fullmatch(r"[A-Za-z0-9._:-]+", idempotency_key_prefix) is None
     ):
         raise ValueError("A stable operations email idempotency key is required.")
+    if (in_app_title is None) != (in_app_message is None):
+        raise ValueError("Both in-app notification fields must be provided together.")
+    if in_app_title is not None and (
+        not in_app_title.strip()
+        or len(in_app_title.strip()) > 160
+        or not in_app_message
+        or not in_app_message.strip()
+        or len(in_app_message.strip()) > 1000
+    ):
+        raise ValueError("The platform administrator in-app notification is invalid.")
     trusted_action_url = _action_url(EMAIL_CATALOG[key], action_url)
     from pesaguard_backend_pipeline.models import UserAccount
 
@@ -1271,20 +1263,11 @@ def queue_catalog_email_for_platform_admins(
     )
     queued = 0
     for account in accounts:
-        roles = (
-            {role for role in account.roles if isinstance(role, str)}
-            if isinstance(account.roles, list)
-            else set()
-        )
-        permissions = (
-            {permission for permission in account.permissions if isinstance(permission, str)}
-            if isinstance(account.permissions, list)
-            else set()
-        )
+        roles = AuthRBAC.normalize_roles(account.roles)
         attributes = account.attributes if isinstance(account.attributes, dict) else {}
         if (
-            "platform-admin" not in roles
-            or "manage:all_tenants" not in permissions
+            not AuthRBAC.has_role(account, "super-admin")
+            or not AuthRBAC.has_permission_for_roles(roles, "manage:all_tenants")
             or attributes.get("email_verified") is not True
             or not isinstance(account.email, str)
             or not account.email.strip()
@@ -1310,6 +1293,38 @@ def queue_catalog_email_for_platform_admins(
             event_timestamp=event_timestamp,
             idempotency_key=f"{idempotency_key_prefix}:{recipient_digest}",
         )
+        if in_app_title is not None and in_app_message is not None:
+            from pesaguard_backend_pipeline.models import OnboardingInAppNotification
+
+            notice_digest = hashlib.sha256(
+                f"{key}:{event_id}:{account.tenant_id}:{account.id}".encode("utf-8")
+            ).hexdigest()
+            notice_key = f"platform-admin-event:{notice_digest}"
+            if not session.query(OnboardingInAppNotification.id).filter_by(
+                tenant_id=account.tenant_id,
+                idempotency_key=notice_key,
+            ).first():
+                try:
+                    with session.begin_nested():
+                        session.add(OnboardingInAppNotification(
+                            id=f"platform_admin_notice_{notice_digest[:32]}",
+                            tenant_id=account.tenant_id,
+                            user_id=account.id,
+                            organization_id=None,
+                            notification_type="access_request",
+                            title=in_app_title.strip(),
+                            message=in_app_message.strip(),
+                            href=trusted_action_url,
+                            idempotency_key=notice_key,
+                            created_at=datetime.now(UTC),
+                        ))
+                        session.flush()
+                except IntegrityError:
+                    if not session.query(OnboardingInAppNotification.id).filter_by(
+                        tenant_id=account.tenant_id,
+                        idempotency_key=notice_key,
+                    ).first():
+                        raise
         if notification is not None:
             queued += 1
     return queued

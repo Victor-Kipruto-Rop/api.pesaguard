@@ -843,6 +843,7 @@ def test_workspace_activation_outbox_uses_the_centralized_email_template(monkeyp
 def test_workspace_activation_email_explains_dashboard_setup_progress(monkeypatch):
     import importlib
 
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "production")
     mailer = importlib.import_module("communications.mailer")
     sent = {}
 
@@ -1164,6 +1165,113 @@ def test_catalog_email_is_delivered_only_by_the_outbox_worker(monkeypatch):
     assert 'data-pesaguard-email-design="PG-E61"' in sent_requests[0].variables["html"]
     assert 'data-pesaguard-email-template="report_generation_completed"' in sent_requests[0].variables["html"]
     assert 'data-pesaguard-email-layout="report_ready"' in sent_requests[0].variables["html"]
+    db.close()
+
+
+def test_all_send_enabled_catalog_emails_flow_through_the_central_outbox(monkeypatch):
+    from importlib import import_module
+    from types import SimpleNamespace
+
+    from flask import Flask
+    from communications.product_routes import create_product_blueprint
+    from pesaguard_backend_pipeline.communications.email_catalog import EMAIL_CATALOG
+    from pesaguard_backend_pipeline.communications.models import CommunicationPreference
+    from pesaguard_backend_pipeline.models import UserIdentity
+    from pesaguard.workers.notifications import worker
+
+    engine = create_engine("sqlite://")
+    import pesaguard_backend_pipeline.communications.models  # noqa: F401
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine)
+    db = factory()
+    tenant_id = "tenant-catalog-outbox"
+    user_id = "catalog-outbox-user"
+    recipient = "catalog@example.test"
+    db.add(UserIdentity(
+        user_id=user_id,
+        tenant_id=tenant_id,
+        external_id=user_id,
+        email=recipient,
+        display_name="Catalog Test User",
+        email_verified=True,
+        status="ACTIVE",
+    ))
+    db.add(CommunicationPreference(
+        id="catalog-email-preference",
+        tenant_id=tenant_id,
+        recipient=recipient,
+        channels=["email"],
+    ))
+    db.commit()
+    db.close()
+
+    keys = [
+        key for key, template in EMAIL_CATALOG.items()
+        if not template.secure_existing_flow and template.feature_gate is None
+    ]
+    assert keys
+
+    user = SimpleNamespace(
+        user_id=user_id,
+        username="Catalog Test User",
+        tenant_id=tenant_id,
+        principal_type="user",
+    )
+
+    def require_auth(_permission):
+        return lambda handler: handler
+
+    app = Flask(__name__)
+    app.register_blueprint(
+        create_product_blueprint(factory, require_auth, lambda: user)
+    )
+    client = app.test_client()
+    for key in keys:
+        response = client.post(
+            "/api/v1/communications/email-studio/test-send",
+            json={"key": key},
+            headers={"Idempotency-Key": f"email-studio-test-{key}"},
+        )
+        assert response.status_code == 202, (key, response.get_json())
+
+    email_provider_module = import_module("communications.providers.email")
+    provider_class = email_provider_module.CentralizedTransactionalEmailProvider
+    submitted = []
+
+    def accept_email(**kwargs):
+        submitted.append(kwargs)
+        return SimpleNamespace(
+            ok=True,
+            message_id=f"catalog-message-{len(submitted)}",
+            provider="resend",
+            fallback_used=False,
+        )
+
+    monkeypatch.setattr(
+        email_provider_module,
+        "CentralizedTransactionalEmailProvider",
+        lambda: provider_class(send_email=accept_email),
+    )
+
+    db = factory()
+    assert worker.process_outbox_once(
+        db,
+        limit=len(keys),
+        publish_events=False,
+    ) == len(keys)
+    assert len(submitted) == len(keys)
+    assert {message["to"] for message in submitted} == {recipient}
+    assert all(
+        message["subject"]
+        and message["text"]
+        and message["markup"]
+        and message["idempotency_key"]
+        for message in submitted
+    )
+    assert db.query(CommunicationNotification).filter_by(
+        tenant_id=tenant_id,
+        status="accepted",
+    ).count() == len(keys)
     db.close()
 
 

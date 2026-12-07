@@ -1,6 +1,42 @@
 import importlib
 
 
+def test_terminal_job_failure_redacts_exception_and_arguments(caplog, monkeypatch):
+    failure_handler = importlib.import_module("pesaguard.workers.failure")
+    captured = {}
+
+    class Job:
+        id = "job-safe-id"
+        func_name = "process_sensitive_payload"
+        args = [{"credential": "must-not-persist"}]
+        meta = {"tenant_id": "tenant-a"}
+
+        def save_meta(self):
+            captured["metadata"] = dict(self.meta)
+
+    monkeypatch.setattr(
+        failure_handler,
+        "capture_exception",
+        lambda error, **kwargs: captured.update(error=error, extra=kwargs["extra"]),
+    )
+    failure_handler.handle_job_failure(
+        Job(),
+        None,
+        RuntimeError,
+        RuntimeError("secret-token-123"),
+        None,
+    )
+
+    assert "secret-token-123" not in caplog.text
+    assert "must-not-persist" not in repr(captured)
+    assert captured["metadata"]["terminal_failure"] == {
+        "code": "BACKGROUND_JOB_FAILED",
+        "error_type": "RuntimeError",
+    }
+    assert str(captured["error"]) == "background_job_failed"
+    assert captured["extra"]["error_type"] == "RuntimeError"
+
+
 def test_legacy_background_tasks_imports_are_the_canonical_module():
     canonical_module = importlib.import_module("pesaguard.workers.rq_tasks")
     notification_queue = importlib.import_module(

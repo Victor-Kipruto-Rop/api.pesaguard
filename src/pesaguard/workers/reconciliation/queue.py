@@ -26,8 +26,11 @@ def enqueue_reconciliation_request(
             RQ_QUEUE_NAME,
             handle_job_failure,
         )
-    except ImportError:
-        logger.exception("RQ or Redis dependencies are unavailable for reconciliation")
+    except ImportError as exc:
+        logger.error(
+            "RQ or Redis dependencies are unavailable for reconciliation (error_type=%s).",
+            type(exc).__name__,
+        )
         return {"status": "failed", "error": "queue_unavailable"}
 
     job_identity = hashlib.sha256(
@@ -63,11 +66,12 @@ def enqueue_reconciliation_request(
             **enqueue_kwargs,
         )
         return {"status": "queued", "job_id": job_id, "queue": RQ_QUEUE_NAME}
-    except Exception:
-        logger.exception(
-            "Failed to enqueue reconciliation for tenant_id=%s transaction_id=%s",
+    except Exception as exc:
+        logger.error(
+            "Failed to enqueue reconciliation (tenant_id=%s, transaction_id=%s, error_type=%s).",
             tenant_id,
             transaction_id,
+            type(exc).__name__,
         )
         return {"status": "failed", "error": "queue_unavailable"}
 
@@ -86,8 +90,11 @@ def enqueue_reconciliation_batch_run(
             RQ_QUEUE_NAME,
             handle_job_failure,
         )
-    except ImportError:
-        logger.exception("RQ or Redis dependencies are unavailable for reconciliation runs")
+    except ImportError as exc:
+        logger.error(
+            "RQ or Redis dependencies are unavailable for reconciliation runs (error_type=%s).",
+            type(exc).__name__,
+        )
         return {"status": "failed", "error": "queue_unavailable"}
 
     job_identity = hashlib.sha256(
@@ -120,10 +127,11 @@ def enqueue_reconciliation_batch_run(
             **enqueue_kwargs,
         )
         return {"status": "queued", "job_id": job_id, "queue": RQ_QUEUE_NAME}
-    except Exception:
-        logger.exception(
-            "Failed to enqueue reconciliation run (tenant_id=%s run_id=%s)",
+    except Exception as exc:
+        logger.error(
+            "Failed to enqueue reconciliation run (tenant_id=%s, run_id=%s, error_type=%s).",
             tenant_id,
             run_id,
+            type(exc).__name__,
         )
         return {"status": "failed", "error": "queue_unavailable"}

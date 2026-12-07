@@ -1,10 +1,8 @@
 """Enterprise-grade Authentication and Role-Based Access Control (RBAC) for PesaGuard API.
 
-Role Hierarchy (from most to least privileged):
-  1. admin: Full access to all features (settings, users, escalation rules, webhooks)
-  2. operator: Read/write discrepancies, view analytics, perform bulk operations
-  3. customer-user: Read-only access to discrepancies and analytics (customer portal)
-  4. read-only: Read-only viewer access (minimal permissions)
+Roles are defined once in ``AuthRBAC.ROLE_PERMISSIONS``: ``owner`` administers a tenant,
+``super-admin`` administers the platform, ``analyst`` analyses tenant data, and ``auditor``
+has read-only access. Legacy role names normalize to one of these canonical roles.
 
 Access tokens expire after at most 15 minutes. Refresh tokens use persisted rotation state.
 Auth Required: Default on; controlled via PESAGUARD_API_AUTH_REQUIRED
@@ -233,7 +231,7 @@ def session_policy_for_roles(roles: list[str], trusted_device: bool = False) -> 
             ) * 24 * 60 * 60,
         }
 
-    privileged_roles = {"admin", "org-admin", "owner", "platform-admin"}
+    privileged_roles = {"owner", "super-admin"}
     normalized_roles = set(AuthRBAC._normalize_roles_for_token(roles)) if roles else set()
     if normalized_roles.intersection(privileged_roles):
         return {
@@ -402,6 +400,7 @@ def _account_authorization_context(
     user_id: str,
     tenant_id: str,
     authorization_version: Any,
+    token_organization_id: Any = None,
 ) -> dict[str, Any] | None:
     _ensure_revocation_store_ready()
     session = _RevocationSession()
@@ -431,9 +430,11 @@ def _account_authorization_context(
             return None
         attributes = account.attributes
         context = dict(attributes) if isinstance(attributes, dict) else {}
-        organization_id = context.get("organization_id")
+        organization_id = token_organization_id
+        if not isinstance(organization_id, str) or not organization_id.strip():
+            organization_id = context.get("organization_id")
         if isinstance(organization_id, str) and organization_id.strip():
-            active_membership = session.query(OrganizationMembership.id).join(
+            active_membership = session.query(OrganizationMembership.role).join(
                 Organization,
                 and_(
                     Organization.id == OrganizationMembership.organization_id,
@@ -447,6 +448,14 @@ def _account_authorization_context(
             ).first()
             if active_membership is None:
                 context["organization_id"] = None
+                context.pop("organization_role", None)
+                context["_organization_membership_valid"] = False
+            else:
+                context["organization_id"] = organization_id
+                context["organization_role"] = active_membership.role
+                context["_organization_membership_valid"] = True
+        else:
+            context["_organization_membership_valid"] = None
         return context
     except Exception as exc:
         session.rollback()
@@ -553,6 +562,27 @@ def dev_auth_bypass_active_for_request() -> bool:
         request.headers.get("X-API-Key", "").strip(),
         request.cookies.get("pesaguard_session", "").strip(),
     ))
+
+
+def trusted_cookie_auth_origin(origin: str | None = None) -> bool:
+    """Check a cookie-authenticated request against the configured browser origins."""
+    if not has_request_context():
+        return False
+    candidate = (origin if origin is not None else request.headers.get("Origin", "")).strip()
+    if not candidate:
+        return False
+    allowed_origins = {
+        item.strip()
+        for item in os.getenv(
+            "PESAGUARD_CORS_ALLOWED_ORIGINS",
+            "https://app.pesaguard.co.ke,https://admin.pesaguard.co.ke",
+        ).split(",")
+        if item.strip()
+    }
+    legacy_origin = os.getenv("PESAGUARD_ALLOWED_ORIGIN", "").strip()
+    if legacy_origin:
+        allowed_origins.add(legacy_origin)
+    return candidate in allowed_origins
 
 
 def assert_auth_configuration() -> None:
@@ -769,7 +799,7 @@ def dev_auth_bypass_principal() -> User:
         user_id="dev-admin",
         username="dev-admin",
         tenant_id=tenant_id,
-        roles=["admin", "platform-admin"],
+        roles=["super-admin"],
         permissions=sorted(permissions),
         principal_type="dev_user",
         email_verified=True,
@@ -800,7 +830,7 @@ class IdentityAccessService:
             if normalized not in normalized_roles:
                 normalized_roles.append(normalized)
         if not normalized_roles:
-            normalized_roles = ["read-only"]
+            normalized_roles = ["auditor"]
 
         role_permissions = set(AuthRBAC._get_permissions_for_roles(normalized_roles))
         if permissions is None:
@@ -825,198 +855,95 @@ class AuthRBAC:
 
     ACCESS_TOKEN_TTL_MINUTES = ACCESS_TOKEN_TTL_MINUTES
     ROLE_ALIASES = {
-        "accountant": "finance",
-        "administrator": "admin",
-        "organization-admin": "org-admin",
-        "organization-manager": "org-manager",
-        "readonly": "read-only",
-        "viewer": "read-only",
-        "workspace-admin": "admin",
+        "accountant": "analyst",
+        "admin": "owner",
+        "administrator": "owner",
+        "finance": "analyst",
+        "finance-officer": "analyst",
+        "finance-manager": "analyst",
+        "compliance-officer": "auditor",
+        "risk-investigator": "analyst",
+        "security-admin": "owner",
+        "organization-admin": "owner",
+        "org-admin": "owner",
+        "organization-manager": "analyst",
+        "org-manager": "analyst",
+        "department-admin": "analyst",
+        "readonly": "auditor",
+        "read-only": "auditor",
+        "customer-user": "auditor",
+        "viewer": "auditor",
+        "workspace-admin": "owner",
         "workspace-owner": "owner",
+        "platform-admin": "super-admin",
+        "platform_admin": "super-admin",
+        "superadmin": "super-admin",
+        "operator": "analyst",
+        "operations": "analyst",
     }
 
+    _TENANT_ADMIN_PERMISSIONS = (
+        "read:discrepancies",
+        "read:transactions",
+        "manage:expected_payments",
+        "write:discrepancies",
+        "review:discrepancies",
+        "write:investigation_notes",
+        "execute:reconciliation",
+        "resolve:discrepancies",
+        "delete:discrepancies",
+        "read:analytics",
+        "write:escalation_rules",
+        "read:settings",
+        "write:settings",
+        "manage:webhooks",
+        "manage:users",
+        "manage:on_call",
+        "manage:settings",
+        "manage:organizations",
+        "manage:teams",
+        "manage:departments",
+        "manage:billing",
+        "manage:providers",
+        "read:providers",
+        "read:usage",
+        "bulk:operations",
+        "read:metrics",
+        "send:communications",
+        "read:communications",
+        "read:team_directory",
+        "read:organization_documents",
+        "generate:reports",
+        "read:audit_logs",
+        "export:communications",
+        "manage:api_keys",
+        "manage:mfa",
+        "manage:tenant_isolation",
+        "manage:security",
+    )
+
+    _ANALYSIS_PERMISSIONS = [
+        "read:discrepancies", "read:transactions", "read:analytics",
+        "read:settings", "read:providers", "read:usage", "read:metrics",
+        "read:reports", "read:revenue", "read:communications",
+        "read:team_directory", "generate:reports",
+    ]
+    _AUDIT_PERMISSIONS = [
+        *_ANALYSIS_PERMISSIONS,
+        "read:audit_logs",
+        "read:organization_documents",
+        "read:communications",
+    ]
     ROLE_PERMISSIONS: dict[str, list[str]] = {
-        "owner": [
-            "read:discrepancies",
-            "write:discrepancies",
-            "resolve:discrepancies",
-            "delete:discrepancies",
-            "read:analytics",
-            "write:escalation_rules",
-            "read:settings",
-            "write:settings",
-            "manage:webhooks",
-            "manage:users",
-            "manage:on_call",
-            "manage:settings",
-            "manage:organizations",
-            "manage:teams",
-            "manage:departments",
-            "manage:billing",
-            "manage:providers",
-            "read:providers",
-            "read:usage",
-            "bulk:operations",
-            "read:metrics",
-            "send:communications",
-            "read:communications",
-            "export:communications",
-            "manage:api_keys",
-            "manage:mfa",
-            "manage:tenant_isolation",
-            "manage:security",
-        ],
-        "admin": [
-            "read:discrepancies",
-            "read:transactions",
-            "write:discrepancies",
-            "resolve:discrepancies",
-            "delete:discrepancies",
-            "read:analytics",
-            "write:escalation_rules",
-            "read:settings",
-            "write:settings",
-            "manage:webhooks",
-            "manage:users",
-            "manage:on_call",
-            "manage:settings",
-            "manage:organizations",
-            "manage:teams",
-            "manage:departments",
-            "manage:billing",
-            "manage:providers",
-            "read:providers",
-            "read:usage",
-            "bulk:operations",
-            "read:metrics",
-            "send:communications",
-            "read:communications",
-            "export:communications",
-            "manage:api_keys",
-            "manage:mfa",
-        ],
-        "finance": [
-            "read:discrepancies",
-            "read:analytics",
-            "read:settings",
-            "read:providers",
-            "read:usage",
-            "read:metrics",
-            "export:communications",
-            "read:reports",
-            "read:transactions",
-            "read:revenue",
-        ],
-        "operations": [
-            "read:discrepancies",
-            "write:discrepancies",
-            "resolve:discrepancies",
-            "read:analytics",
-            "read:settings",
-            "read:providers",
-            "read:usage",
-            "bulk:operations",
-            "read:metrics",
-            "read:transactions",
-        ],
+        "super-admin": [*_TENANT_ADMIN_PERMISSIONS, "delete:discrepancies", "manage:all_tenants", "read:audit_logs"],
+        "owner": list(_TENANT_ADMIN_PERMISSIONS),
         "analyst": [
-            "read:discrepancies",
-            "read:analytics",
-            "read:settings",
-            "read:providers",
-            "read:usage",
-            "read:metrics",
-            "read:reports",
-            "read:transactions",
+            *_ANALYSIS_PERMISSIONS,
+            "execute:reconciliation",
+            "review:discrepancies",
+            "write:investigation_notes",
         ],
-        "auditor": [
-            "read:discrepancies",
-            "read:analytics",
-            "read:settings",
-            "read:providers",
-            "read:usage",
-            "read:metrics",
-            "read:reports",
-            "read:transactions",
-            "read:audit_logs",
-            "read:revenue",
-        ],
-        "read-only": [
-            "read:discrepancies",
-            "read:analytics",
-            "read:providers",
-            "read:usage",
-        ],
-        "platform-admin": [
-            "read:discrepancies",
-            "write:discrepancies",
-            "resolve:discrepancies",
-            "delete:discrepancies",
-            "read:analytics",
-            "write:escalation_rules",
-            "read:settings",
-            "write:settings",
-            "manage:webhooks",
-            "manage:users",
-            "manage:on_call",
-            "manage:settings",
-            "manage:organizations",
-            "manage:teams",
-            "manage:departments",
-            "manage:billing",
-            "manage:providers",
-            "read:providers",
-            "read:usage",
-            "bulk:operations",
-            "read:metrics",
-            "send:communications",
-            "read:communications",
-            "export:communications",
-            "manage:api_keys",
-            "manage:mfa",
-            "manage:all_tenants",
-        ],
-        "operator": [
-            "read:discrepancies",
-            "write:discrepancies",
-            "resolve:discrepancies",
-            "read:analytics",
-            "read:providers",
-            "manage:providers",
-            "read:settings",
-            "manage:teams",
-            "manage:departments",
-            "read:usage",
-            "bulk:operations",
-            "read:metrics",
-        ],
-        "customer-user": [
-            "read:discrepancies",
-            "read:analytics",
-            "read:providers",
-            "read:settings",
-            "read:usage",
-        ],
-        "org-admin": [
-            "manage:organizations",
-            "manage:teams",
-            "manage:departments",
-            "manage:billing",
-            "read:usage",
-            "read:settings",
-            "write:settings",
-        ],
-        "org-manager": [
-            "manage:teams",
-            "manage:departments",
-            "read:usage",
-            "read:settings",
-        ],
-        "department-admin": [
-            "manage:departments",
-            "read:usage",
-            "read:settings",
-        ],
+        "auditor": list(_AUDIT_PERMISSIONS),
     }
 
     @classmethod
@@ -1027,21 +954,34 @@ class AuthRBAC:
         normalized = str(role).strip().lower().replace(" ", "-").replace("_", "-")
         normalized = normalized.replace("/", "-")
         normalized = cls.ROLE_ALIASES.get(normalized, normalized)
-        if normalized in {"customer-user", "customer_user"}:
-            return "customer-user"
-        if normalized in {"read-only", "read_only"}:
-            return "read-only"
-        if normalized in {"customeruser"}:
-            return "customer-user"
-        if normalized in {"org-admin", "org_admin"}:
-            return "org-admin"
-        if normalized in {"org-manager", "org_manager"}:
-            return "org-manager"
-        if normalized in {"department-admin", "department_admin"}:
-            return "department-admin"
-        if normalized in {"admin", "platform-admin", "operator", "read-only", "customer-user", "org-admin", "org-manager", "department-admin"}:
-            return normalized
         return normalized if normalized in cls.ROLE_PERMISSIONS else None
+
+    @classmethod
+    def has_role(cls, principal: Any, expected_role: str) -> bool:
+        """Check a principal's role using the canonical role aliases."""
+        expected = cls.normalize_role_name(expected_role)
+        roles = getattr(principal, "roles", ()) or ()
+        if expected is None or not isinstance(roles, (list, tuple, set, frozenset)):
+            return False
+        return any(cls.normalize_role_name(role) == expected for role in roles)
+
+    @classmethod
+    def normalize_roles(cls, roles: Any) -> set[str]:
+        """Normalize recognized role names and discard malformed or unknown values."""
+        if not isinstance(roles, (list, tuple, set, frozenset)):
+            return set()
+        return {
+            normalized
+            for role in roles
+            if isinstance(role, str)
+            if (normalized := cls.normalize_role_name(role)) is not None
+        }
+
+    @classmethod
+    def has_permission_for_roles(cls, roles: Any, required_permission: str) -> bool:
+        """Check a permission against canonical role definitions, ignoring stored snapshots."""
+        normalized_roles = cls.normalize_roles(roles)
+        return required_permission in cls._get_permissions_for_roles(sorted(normalized_roles))
 
     @classmethod
     def _normalize_roles_for_token(cls, roles: list[str]) -> list[str]:
@@ -1169,11 +1109,17 @@ class AuthRBAC:
             try:
                 from pesaguard_backend_pipeline.models import (
                     ApiClientIdentity,
+                    Organization,
                     ServiceIdentity,
                 )
             except ImportError:
-                from pesaguard_backend_pipeline.models import ApiClientIdentity, ServiceIdentity
+                from pesaguard_backend_pipeline.models import (
+                    ApiClientIdentity,
+                    Organization,
+                    ServiceIdentity,
+                )
 
+            organization_id = None
             if principal_type == "service":
                 record = session.query(ServiceIdentity).filter_by(
                     id=principal_id, tenant_id=tenant_id, status="active"
@@ -1181,6 +1127,10 @@ class AuthRBAC:
                 if record is None or record.authorization_version != authorization_version:
                     return None
                 current_scopes = record.scopes or []
+                attributes = record.attributes or {}
+                if not isinstance(attributes, dict):
+                    return None
+                organization_id = attributes.get("organization_id")
             elif principal_type == "api_client":
                 record = session.query(ApiClientIdentity).filter_by(
                     id=principal_id, tenant_id=tenant_id, status="active"
@@ -1188,9 +1138,12 @@ class AuthRBAC:
                 if record is None:
                     return None
                 attributes = record.attributes or {}
+                if not isinstance(attributes, dict):
+                    return None
                 if int(attributes.get("authorization_version", 1)) != authorization_version:
                     return None
                 current_scopes = record.scopes or []
+                organization_id = attributes.get("organization_id")
                 if record.service_identity_id:
                     service = session.query(ServiceIdentity).filter_by(
                         id=record.service_identity_id, tenant_id=tenant_id, status="active"
@@ -1198,8 +1151,30 @@ class AuthRBAC:
                     if service is None:
                         return None
                     current_scopes = sorted(set(current_scopes).intersection(service.scopes or []))
+                    service_attributes = service.attributes or {}
+                    if not isinstance(service_attributes, dict):
+                        return None
+                    service_organization_id = service_attributes.get("organization_id")
+                    if (
+                        organization_id
+                        and service_organization_id
+                        and organization_id != service_organization_id
+                    ):
+                        return None
+                    organization_id = organization_id or service_organization_id
             else:
                 return None
+            if organization_id is not None:
+                if not isinstance(organization_id, str) or not organization_id.strip():
+                    return None
+                organization_id = organization_id.strip()
+                organization = session.query(Organization.id).filter_by(
+                    id=organization_id,
+                    tenant_id=tenant_id,
+                    status="active",
+                ).one_or_none()
+                if organization is None:
+                    return None
             allowed_permissions = set(cls.normalize_machine_scopes(current_scopes))
             permissions = sorted(set(token_permissions).intersection(allowed_permissions))
             if set(token_permissions) != set(permissions):
@@ -1210,6 +1185,8 @@ class AuthRBAC:
                 tenant_id=tenant_id,
                 roles=[],
                 permissions=permissions,
+                organization_id=organization_id,
+                organization_id_explicit=bool(organization_id),
                 principal_type=principal_type,
             )
             principal.permissions = sorted(
@@ -1478,6 +1455,7 @@ class AuthRBAC:
             user_id,
             tenant_id,
             payload.get("auth_version"),
+            payload.get("organization_id"),
         )
         if account_context is None:
             logger.warning("JWT payload references a disabled or stale account")
@@ -1506,11 +1484,20 @@ class AuthRBAC:
             logger.warning("JWT payload has invalid permissions claim")
             return None
 
-        trusted_permissions = cls._get_permissions_for_roles(normalized_roles)
-        if permissions_claim is not None and any(permission not in trusted_permissions for permission in permissions_claim):
+        token_role_permissions = cls._get_permissions_for_roles(normalized_roles)
+        if permissions_claim is not None and any(permission not in token_role_permissions for permission in permissions_claim):
             logger.warning("JWT payload contains permissions not consistent with confirmed roles for user %s", user_id)
             return None
 
+        if "super-admin" not in normalized_roles:
+            if account_context.get("_organization_membership_valid") is True:
+                organization_role = account_context.get("organization_role")
+                normalized_organization_role = cls.normalize_role_name(organization_role)
+                normalized_roles = [normalized_organization_role] if normalized_organization_role else []
+            elif account_context.get("_organization_membership_valid") is False:
+                normalized_roles = []
+
+        trusted_permissions = cls._get_permissions_for_roles(normalized_roles)
         current_organization_id = (
             account_context.get("organization_id")
             if "organization_id" in account_context
@@ -1542,6 +1529,83 @@ class AuthRBAC:
             set(principal.permissions).union(cls._assigned_role_permissions(principal))
         )
         return principal
+
+    @classmethod
+    def generate_mfa_enrollment_token(
+        cls, user_id: str, username: str, tenant_id: str, authorization_version: int,
+    ) -> str:
+        """Mint a short-lived credential that can only start/finish MFA enrollment."""
+        now = datetime.now(UTC)
+        payload = {
+            "type": "mfa_enrollment",
+            "iss": JWT_ISSUER,
+            "aud": f"{JWT_AUDIENCE}:mfa-enrollment",
+            "sub": user_id,
+            "user_id": user_id,
+            "username": username,
+            "tenant_id": tenant_id,
+            "auth_version": int(authorization_version),
+            "jti": str(uuid.uuid4()),
+            "iat": now,
+            "nbf": now,
+            "exp": now + timedelta(minutes=10),
+        }
+        return jwt.encode(payload, _jwt_signing_key(), algorithm=ALGORITHM, headers={"kid": JWT_ACTIVE_KID})
+
+    @classmethod
+    def verify_mfa_enrollment_token(cls, token: str) -> User | None:
+        """Validate enrollment-only credentials against current account state."""
+        try:
+            payload = jwt.decode(
+                token,
+                _jwt_verification_key(token),
+                algorithms=[ALGORITHM],
+                issuer=JWT_ISSUER,
+                audience=f"{JWT_AUDIENCE}:mfa-enrollment",
+                leeway=JWT_LEEWAY_SECONDS,
+                options={"require": ["exp", "iat", "nbf", "iss", "aud", "sub", "user_id", "tenant_id", "username", "auth_version", "jti"]},
+            )
+        except (jwt.ExpiredSignatureError, jwt.InvalidTokenError):
+            return None
+        user_id = payload.get("user_id")
+        tenant_id = payload.get("tenant_id")
+        username = payload.get("username")
+        jti = payload.get("jti")
+        if (
+            payload.get("type") != "mfa_enrollment"
+            or not isinstance(user_id, str) or not user_id.strip()
+            or payload.get("sub") != user_id
+            or not isinstance(username, str) or not username.strip()
+            or not _valid_tenant_id(tenant_id)
+            or not isinstance(jti, str) or not jti.strip()
+        ):
+            return None
+        try:
+            from pesaguard_backend_pipeline.models import UserAccount
+            _ensure_revocation_store_ready()
+            session = _RevocationSession()
+            try:
+                account = session.query(UserAccount).filter_by(id=user_id, tenant_id=tenant_id).first()
+                attributes = account.attributes if account and isinstance(account.attributes, dict) else {}
+                if (
+                    account is None or account.status != "active" or attributes.get("email_verified") is not True or account.mfa_enabled
+                    or int(account.authorization_version or 0) != int(payload["auth_version"])
+                ):
+                    return None
+            finally:
+                session.close()
+        except Exception as exc:
+            raise AuthenticationUnavailable("MFA enrollment state is unavailable") from exc
+        return User(
+            user_id=user_id,
+            username=username,
+            tenant_id=tenant_id,
+            roles=[],
+            permissions=[],
+            principal_type="mfa_enrollment",
+            email_verified=True,
+            onboarding_completed=False,
+        )
 
     @classmethod
     def verify_refresh_token(cls, token: str) -> User | None:
@@ -1850,8 +1914,9 @@ class AuthRBAC:
         permissions = set()
         unknown_roles = []
         for role in roles:
-            if role in cls.ROLE_PERMISSIONS:
-                permissions.update(cls.ROLE_PERMISSIONS[role])
+            normalized = cls.normalize_role_name(role) if isinstance(role, str) else None
+            if normalized in cls.ROLE_PERMISSIONS:
+                permissions.update(cls.ROLE_PERMISSIONS[normalized])
             else:
                 unknown_roles.append(role)
 
@@ -2075,11 +2140,58 @@ class AuthRBAC:
     @classmethod
     def check_permission(cls, user: User, required_permission: str) -> bool:
         """Check token scopes and active database-backed role assignments."""
+        if required_permission == "read:workspace_search":
+            search_permissions = {
+                "read:transactions",
+                "read:discrepancies",
+                "read:analytics",
+                "read:reports",
+                "read:settings",
+                "write:investigation_notes",
+            }
+            granted = set(user.permissions or [])
+            if getattr(user, "principal_type", "") not in {"api_key", "developer_api_key"}:
+                granted.update(cls._assigned_role_permissions(user))
+            return bool(search_permissions.intersection(granted))
         if required_permission in user.permissions:
             return True
         if getattr(user, "principal_type", "") in {"api_key", "developer_api_key"}:
             return False
         return required_permission in cls._assigned_role_permissions(user)
+
+    @classmethod
+    def has_verified_mfa_session(cls, user: User) -> bool:
+        """Return whether this live user session has persisted MFA verification."""
+        session_id = getattr(user, "session_id", None)
+        if (
+            getattr(user, "principal_type", "") != "user"
+            or not isinstance(session_id, str)
+            or not session_id.strip()
+        ):
+            return False
+
+        try:
+            from pesaguard_backend_pipeline.models import UserSession
+
+            _ensure_revocation_store_ready()
+            session = _RevocationSession()
+            try:
+                row = session.query(UserSession).filter_by(
+                    id=session_id,
+                    tenant_id=user.tenant_id,
+                    user_id=user.user_id,
+                    active=True,
+                    state="ACTIVE",
+                ).one_or_none()
+                return bool(row and row.mfa_verified)
+            finally:
+                session.close()
+        except AuthenticationUnavailable:
+            raise
+        except Exception as exc:
+            raise AuthenticationUnavailable(
+                "Administrator authentication state is unavailable"
+            ) from exc
 
     @classmethod
     def check_resource_permission(cls, user: User, required_permission: str, resource_id: str) -> bool:
@@ -2124,16 +2236,25 @@ class AuthRBAC:
                 _ensure_revocation_store_ready()
                 membership_session = _RevocationSession()
                 try:
-                    memberships = membership_session.query(OrganizationMembership).filter_by(
+                    membership_query = membership_session.query(OrganizationMembership).filter_by(
                         tenant_id=user.tenant_id,
                         user_id=user.user_id,
                         active=True,
-                    ).all()
-                    for membership in memberships:
-                        scope_filters.append(and_(
-                            IAMRoleBinding.scope_type == "organization",
-                            IAMRoleBinding.scope_id == membership.organization_id,
-                        ))
+                    )
+                    active_organization_id = str(getattr(user, "organization_id", "") or "").strip()
+                    membership = (
+                        membership_query.filter_by(organization_id=active_organization_id).one_or_none()
+                        if active_organization_id
+                        else None
+                    )
+                    if membership is not None:
+                        canonical_role = cls.normalize_role_name(membership.role)
+                        if canonical_role:
+                            scope_filters.append(and_(
+                                IAMRoleBinding.scope_type == "organization",
+                                IAMRoleBinding.scope_id == membership.organization_id,
+                                IAMRole.name == f"builtin:{canonical_role}",
+                            ))
                         if membership.team_id:
                             scope_filters.append(and_(
                                 IAMRoleBinding.scope_type == "team",
@@ -2150,7 +2271,10 @@ class AuthRBAC:
             _ensure_revocation_store_ready()
             session = _RevocationSession()
             try:
-                rows = session.query(IAMPermission.name).join(
+                allowed_builtin_roles = [
+                    f"builtin:{role}" for role in cls.ROLE_PERMISSIONS if role != "super-admin"
+                ]
+                rows = session.query(IAMRole.name, IAMPermission.name).join(
                     IAMRolePermission, IAMRolePermission.permission_id == IAMPermission.id
                 ).join(
                     IAMRole, IAMRole.id == IAMRolePermission.role_id
@@ -2162,10 +2286,16 @@ class AuthRBAC:
                     IAMRoleBinding.subject_id == user.user_id,
                     IAMRoleBinding.status == "active",
                     IAMRole.status == "active",
+                    IAMRole.managed.is_(True),
+                    IAMRole.name.in_(allowed_builtin_roles),
                     or_(*scope_filters),
                 ).all()
                 permissions = set()
-                for (name,) in rows:
+                for role_name, name in rows:
+                    canonical_role = role_name.removeprefix("builtin:")
+                    if name not in cls.ROLE_PERMISSIONS.get(canonical_role, ()):
+                        logger.warning("Ignoring permission outside canonical role definition")
+                        continue
                     try:
                         permissions.add(cls.normalize_machine_scopes([name])[0])
                     except ValueError:
@@ -2196,9 +2326,9 @@ class AuthRBAC:
 
         _ensure_revocation_store_ready()
         try:
-            from pesaguard_backend_pipeline.models import ApiKeyRecord
+            from pesaguard_backend_pipeline.models import ApiKeyRecord, Organization
         except ImportError:
-            from pesaguard_backend_pipeline.models import ApiKeyRecord
+            from pesaguard_backend_pipeline.models import ApiKeyRecord, Organization
 
         key_hash = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
         session = _RevocationSession()
@@ -2223,12 +2353,35 @@ class AuthRBAC:
             metadata = record.api_metadata or {}
             if not isinstance(metadata, dict):
                 return None
+            organization_id = metadata.get("organization_id")
             is_developer_key = metadata.get("source") == "developer-platform"
+            ip_allowlist = []
             if is_developer_key:
+                # The signed bridge provisions an external project/environment
+                # partition. Its organization UUID is shared across partitions.
+                try:
+                    scoped_tenant = developer_scope_tenant_id(
+                        organization_id, metadata.get("project_id"), metadata.get("environment_id"),
+                    )
+                except ValueError:
+                    return None
+                if record.tenant_id != scoped_tenant or metadata.get("source_status") != "ACTIVE":
+                    return None
                 ip_allowlist = metadata.get("ip_allowlist", [])
                 if not isinstance(ip_allowlist, list) or not all(
                     isinstance(network, str) for network in ip_allowlist
                 ):
+                    return None
+            elif organization_id is not None:
+                if not isinstance(organization_id, str) or not organization_id.strip():
+                    return None
+                organization_id = organization_id.strip()
+                organization = session.query(Organization.id).filter_by(
+                    id=organization_id,
+                    tenant_id=record.tenant_id,
+                    status="active",
+                ).one_or_none()
+                if organization is None:
                     return None
             # The role column is retained for compatibility and display only.
             # Every API key is authorized solely by validated persisted scopes.
@@ -2240,9 +2393,10 @@ class AuthRBAC:
                 tenant_id=record.tenant_id,
                 roles=[],
                 permissions=normalized_scopes,
-                organization_id=metadata.get("organization_id"),
+                organization_id=organization_id,
+                organization_id_explicit=bool(organization_id),
                 principal_type="developer_api_key" if is_developer_key else "api_key",
-                api_key_ip_allowlist=metadata.get("ip_allowlist", []) if is_developer_key else [],
+                api_key_ip_allowlist=ip_allowlist,
             )
         except Exception as exc:
             session.rollback()
@@ -2301,8 +2455,6 @@ def _organization_verification_is_pending(user: User) -> bool:
 
 
 def _organization_lifecycle_restricts_access(user: User) -> bool:
-    if getattr(user, "principal_type", "user") != "user":
-        return False
     try:
         try:
             from pesaguard_backend_pipeline.models import Organization, UserAccount
@@ -2312,37 +2464,37 @@ def _organization_lifecycle_restricts_access(user: User) -> bool:
         _ensure_revocation_store_ready()
         session = _RevocationSession()
         try:
-            account = session.query(UserAccount.attributes).filter_by(
-                id=user.user_id,
-                tenant_id=user.tenant_id,
-            ).first()
-            account_attributes = account[0] if account and isinstance(account[0], dict) else {}
-            account_organization_id = account_attributes.get("organization_id")
             token_organization_id = getattr(user, "organization_id", None)
-            if (
-                isinstance(token_organization_id, str)
-                and token_organization_id
-                and isinstance(account_organization_id, str)
-                and account_organization_id
-                and token_organization_id != account_organization_id
-            ):
-                return True
-            organization_id = (
-                token_organization_id
-                if isinstance(token_organization_id, str) and token_organization_id
-                else account_organization_id
-            )
+            organization_id = token_organization_id
+            principal_type = getattr(user, "principal_type", "user")
+            if principal_type == "user":
+                account = session.query(UserAccount.attributes).filter_by(
+                    id=user.user_id,
+                    tenant_id=user.tenant_id,
+                ).first()
+                if account is None:
+                    raise AuthenticationUnavailable("Account authorization state is unavailable")
+                account_attributes = account[0] if isinstance(account[0], dict) else {}
+                account_organization_id = account_attributes.get("organization_id")
+                if (
+                    isinstance(token_organization_id, str)
+                    and token_organization_id
+                    and isinstance(account_organization_id, str)
+                    and account_organization_id
+                    and token_organization_id != account_organization_id
+                ):
+                    return True
+                if not isinstance(organization_id, str) or not organization_id:
+                    organization_id = account_organization_id
             if not isinstance(organization_id, str) or not organization_id:
                 return False
             status = session.query(Organization.status).filter_by(
                 id=organization_id,
                 tenant_id=user.tenant_id,
             ).scalar()
-            return str(status or "").strip().lower() in {
-                "suspended",
-                "deactivated",
-                "terminated",
-            }
+            if status is None and principal_type == "developer_api_key":
+                return False
+            return str(status or "").strip().lower() != "active"
         finally:
             session.close()
     except AuthenticationUnavailable:
@@ -2396,18 +2548,12 @@ def _organization_workspace_access_allowed(user: User) -> bool:
             organization_id = token_organization_id or account_organization_id
         elif principal_type in {"api_key", "developer_api_key", "service"}:
             organization_id = getattr(user, "organization_id", None)
-            if principal_type in {"developer_api_key", "service"}:
-                if not isinstance(user.tenant_id, str) or not user.tenant_id.strip():
-                    return False
-                return True
-            if principal_type == "api_key" and (
-                not isinstance(organization_id, str) or not organization_id.strip()
-            ):
-                if not isinstance(user.tenant_id, str) or not user.tenant_id.strip():
-                    return False
-                return True
             if not isinstance(organization_id, str) or not organization_id.strip():
-                return False
+                if principal_type in {"api_key", "developer_api_key"}:
+                    return False
+                if not isinstance(user.tenant_id, str) or not user.tenant_id.strip():
+                    return False
+                return True
         else:
             return False
         if not isinstance(organization_id, str) or not organization_id.strip():
@@ -2415,9 +2561,10 @@ def _organization_workspace_access_allowed(user: User) -> bool:
         organization = session.query(Organization).filter_by(
             id=organization_id,
             tenant_id=user.tenant_id,
-            status="active",
         ).first()
         if organization is None:
+            return principal_type == "developer_api_key"
+        if organization.status != "active":
             return False
         submission = session.query(OnboardingSubmission).filter_by(
             tenant_id=user.tenant_id,
@@ -2490,10 +2637,14 @@ def _application_portal_access_allowed(path: str, method: str = "GET", user: Any
         "/auth/verify": {"GET"},
         "/auth/revoke/device": {"POST"},
         "/auth/password/change": {"POST"},
-        "/api/v1/mpesa/configuration": {"GET", "PUT"},
+        "/api/v1/mpesa/configuration": {"GET"},
         "/api/v1/integrations/mpesa/status": {"GET"},
         "/auth/account/email/change/request": {"POST"},
         "/auth/account/email/change/verify": {"POST"},
+        "/auth/account/profile": {"GET", "PATCH"},
+        "/auth/account/preferences": {"GET", "PATCH"},
+        "/auth/account/activity": {"GET"},
+        "/auth/account/lifecycle-requests": {"GET", "POST"},
         "/auth/google/link": {"POST"},
         "/auth/sessions": {"GET"},
         "/auth/revoke/device": {"POST"},
@@ -2513,7 +2664,7 @@ def _application_portal_access_allowed(path: str, method: str = "GET", user: Any
         "/auth/mfa/webauthn/login/verify": {"POST"},
         "/auth/mfa/webauthn/step-up/options": {"POST"},
         "/auth/mfa/webauthn/step-up/verify": {"POST"},
-        "/api/v1/mpesa/configuration": {"GET", "PUT"},
+        "/api/v1/mpesa/configuration": {"GET"},
         "/api/v1/integrations/mpesa/status": {"GET"},
     }
     if method in exact_methods.get(normalized_path, set()):
@@ -2532,6 +2683,7 @@ def _application_portal_access_allowed(path: str, method: str = "GET", user: Any
         (r"/auth/onboarding/applications/[^/]+/withdraw", {"POST"}),
         (r"/auth/onboarding/notifications/[^/]+/read", {"POST"}),
         (r"/auth/sessions/[^/]+/(?:revoke|renew)", {"POST"}),
+        (r"/auth/account/lifecycle-requests/[^/]+/cancel", {"POST"}),
         (r"/auth/devices/[^/]+/push-token", {"POST", "DELETE"}),
         (r"/auth/devices/[^/]+/(?:rename|revoke|trust|logout)", {"POST"}),
         (r"/auth/mfa/factors/[^/]+/revoke", {"POST"}),
@@ -2571,6 +2723,11 @@ def _pre_onboarding_access_allowed(path: str, method: str = "GET") -> bool:
         "/auth/sessions": {"GET"},
         "/auth/devices": {"GET"},
         "/auth/password/change": {"POST"},
+        "/api/v1/mpesa/configuration": {"GET", "PUT"},
+        "/api/v1/mpesa/configuration/test": {"POST"},
+        "/api/v1/integrations/mpesa/status": {"GET"},
+        "/api/v1/integrations/mpesa/connect": {"POST"},
+        "/api/v1/integrations/mpesa/detect": {"POST"},
     }
     if method in exact_methods.get(normalized_path, set()):
         return True
@@ -2587,8 +2744,24 @@ def _pre_onboarding_access_allowed(path: str, method: str = "GET") -> bool:
 
 def require_auth(required_permission: str | None = None):
     """Route decorator enforcing JWT bearer token authentication and permission checks."""
+    def mpesa_setup_access_allowed(path: str, method: str) -> bool:
+        normalized_path = path.rstrip("/") or "/"
+        exact_methods = {
+            "/api/v1/mpesa/configuration": {"GET", "PUT"},
+            "/mpesa/configuration": {"GET", "PUT"},
+            "/api/v1/mpesa/configuration/test": {"POST"},
+            "/mpesa/configuration/test": {"POST"},
+            "/api/v1/integrations/mpesa/status": {"GET"},
+            "/api/v1/integrations/mpesa/connect": {"POST"},
+            "/api/v1/integrations/mpesa/validate": {"POST"},
+        }
+        return method.upper() in exact_methods.get(normalized_path, set())
+
     def is_allowed_during_pending_verification(path: str) -> bool:
-        return _application_portal_access_allowed(path, request.method)
+        return (
+            _application_portal_access_allowed(path, request.method)
+            or mpesa_setup_access_allowed(path, request.method)
+        )
 
     def decorator(f):
         @wraps(f)
@@ -2602,24 +2775,11 @@ def require_auth(required_permission: str | None = None):
             session_cookie = request.cookies.get("pesaguard_session", "").strip()
             cookie_authenticated = bool(session_cookie and not auth_header)
             if cookie_authenticated:
-                if request.method not in {"GET", "HEAD", "OPTIONS"}:
-                    allowed_origins = {
-                        origin.strip()
-                        for origin in os.getenv(
-                            "PESAGUARD_CORS_ALLOWED_ORIGINS",
-                            "https://app.pesaguard.co.ke,https://www.pesaguard.co.ke",
-                        ).split(",")
-                        if origin.strip()
-                    }
-                    legacy_origin = os.getenv("PESAGUARD_ALLOWED_ORIGIN", "").strip()
-                    if legacy_origin:
-                        allowed_origins.add(legacy_origin)
-                    origin = request.headers.get("Origin", "").strip()
-                    if not origin or origin not in allowed_origins:
-                        return jsonify({
-                            "error": "csrf_origin_denied",
-                            "message": "This request could not be verified. Reload the page and try again.",
-                        }), 403
+                if request.method not in {"GET", "HEAD", "OPTIONS"} and not trusted_cookie_auth_origin():
+                    return jsonify({
+                        "error": "csrf_origin_denied",
+                        "message": "This request could not be verified. Reload the page and try again.",
+                    }), 403
                 auth_header = f"Bearer {session_cookie}"
             api_key = request.headers.get("X-API-Key", "").strip()
             bearer_token = parse_bearer_token(auth_header) if auth_header else None
@@ -2660,7 +2820,17 @@ def require_auth(required_permission: str | None = None):
                             "stepUpRequired": True,
                         }), 401
                     try:
-                        user = AuthRBAC.verify_token(token)
+                        is_mfa_enrollment_route = (
+                            request.method == "POST"
+                            and request.path.rstrip("/").removeprefix("/api/v1") in {
+                                "/auth/mfa/enroll",
+                                "/auth/mfa/enroll/verify",
+                            }
+                        )
+                        if is_mfa_enrollment_route:
+                            user = AuthRBAC.verify_mfa_enrollment_token(token)
+                        if user is None:
+                            user = AuthRBAC.verify_token(token)
                     except AuthenticationUnavailable:
                         _record_security_event()
                         return jsonify({
@@ -2670,6 +2840,56 @@ def require_auth(required_permission: str | None = None):
             if not user:
                 _record_security_event()
                 return jsonify({"error": "SESSION_EXPIRED", "message": "Authentication is required again to continue."}), 401
+
+            if getattr(user, "principal_type", "") == "mfa_enrollment" and not (
+                request.method == "POST"
+                and request.path.rstrip("/").removeprefix("/api/v1") in {
+                    "/auth/mfa/enroll",
+                    "/auth/mfa/enroll/verify",
+                }
+            ):
+                _record_security_event()
+                return jsonify({"error": "mfa_enrollment_scope_denied", "message": "This credential can only be used to complete authenticator setup."}), 403
+
+            effective_permission = required_permission
+            route_exemption = None
+            if effective_permission is None:
+                try:
+                    from pesaguard_backend_pipeline.authorization_policy import (
+                        ENDPOINT_EXEMPTIONS,
+                        required_permission_for,
+                    )
+                except ImportError:
+                    from authorization_policy import ENDPOINT_EXEMPTIONS, required_permission_for
+
+                route = getattr(request, "url_rule", None)
+                route_path = str(getattr(route, "rule", "") or request.path or "").strip()
+                if route_path == "/api/v1/auth" or route_path.startswith("/api/v1/auth/"):
+                    route_path = route_path.removeprefix("/api/v1")
+                route_path = re.sub(r"<(?:string|int|float|uuid):([^<>]+)>", r"<\1>", route_path)
+                route_method = "GET" if request.method == "HEAD" else request.method.upper()
+                endpoint = f"{route_method} {route_path}"
+                effective_permission = required_permission_for(route_method, route_path)
+                route_exemption = ENDPOINT_EXEMPTIONS.get(endpoint)
+                if effective_permission is None and route_exemption not in {
+                    "public",
+                    "session",
+                    "internal",
+                    "service",
+                }:
+                    _record_security_event()
+                    logger.error(
+                        "Authenticated route has no authorization policy (method=%s, route=%s).",
+                        route_method,
+                        route_path or "<unmatched>",
+                    )
+                    return jsonify({
+                        "error": "authorization_policy_unavailable",
+                        "message": "Access is temporarily unavailable.",
+                    }), 503
+                if route_exemption in {"internal", "service"} and getattr(user, "principal_type", "") != "service":
+                    _record_security_event()
+                    return jsonify({"error": "access_denied", "message": "Access denied."}), 403
 
             requested_tenant = request.headers.get("X-Tenant-ID", "").strip()
             principal_type_for_scope = getattr(user, "principal_type", "user")
@@ -2716,9 +2936,26 @@ def require_auth(required_permission: str | None = None):
                     "next": "/onboarding",
                 }), 403
 
+            principal_type = getattr(user, "principal_type", "user")
+            application_portal_access = (
+                principal_type == "user"
+                and _application_portal_access_allowed(request.path, request.method, user)
+            )
+            pre_onboarding_access = (
+                principal_type == "user"
+                and getattr(user, "onboarding_completed", None) is False
+                and _pre_onboarding_access_allowed(request.path, request.method)
+            )
+            mpesa_setup_access = (
+                principal_type == "user"
+                and mpesa_setup_access_allowed(request.path, request.method)
+            )
             if (
-                getattr(user, "principal_type", "") != "dev_user"
-                and required_permission != "manage:all_tenants"
+                principal_type != "dev_user"
+                and effective_permission != "manage:all_tenants"
+                and not application_portal_access
+                and not pre_onboarding_access
+                and not mpesa_setup_access
             ):
                 try:
                     lifecycle_restricted = _organization_lifecycle_restricts_access(user)
@@ -2732,11 +2969,7 @@ def require_auth(required_permission: str | None = None):
                     getattr(user, "principal_type", "user") == "user"
                     and (
                         _application_portal_access_allowed(request.path, request.method, user)
-                        or (
-                            request.path.rstrip("/") == "/auth/security/global-revoke"
-                            and request.method == "POST"
-                            and AuthRBAC.check_permission(user, "manage:settings")
-                        )
+                        or mpesa_setup_access
                     )
                 ):
                     _record_security_event()
@@ -2746,30 +2979,21 @@ def require_auth(required_permission: str | None = None):
                         "message": "Workspace access is unavailable. Contact PesaGuard support.",
                     }), 403
 
-            principal_type = getattr(user, "principal_type", "user")
             # Suspended organizations still need the restricted application
             # portal for status, support, and personal account security. Keep
             # this exception limited to user sessions and the explicit route
             # allowlist; API keys must never inherit applicant access.
-            application_portal_access = (
-                principal_type == "user"
-                and _application_portal_access_allowed(request.path, request.method, user)
-            )
             invitation_acceptance_access = (
                 principal_type == "user"
                 and request.path.rstrip("/") == "/auth/invitations/accept"
                 and request.method == "POST"
             )
-            pre_onboarding_access = (
-                principal_type == "user"
-                and getattr(user, "onboarding_completed", None) is False
-                and _pre_onboarding_access_allowed(request.path, request.method)
-            )
             if (
                 principal_type in {"user", "api_key", "developer_api_key"}
-                and required_permission != "manage:all_tenants"
+                and effective_permission != "manage:all_tenants"
                 and not pre_onboarding_access
                 and not application_portal_access
+                and not mpesa_setup_access
                 and not invitation_acceptance_access
             ):
                 try:
@@ -2792,7 +3016,7 @@ def require_auth(required_permission: str | None = None):
             if (
                 getattr(user, "principal_type", "user") == "user"
                 and getattr(user, "onboarding_completed", None) is True
-                and required_permission != "manage:all_tenants"
+                and effective_permission != "manage:all_tenants"
                 and request.method not in {"GET", "HEAD", "OPTIONS"}
                 and not is_allowed_during_pending_verification(request.path)
                 and not application_portal_access
@@ -2828,9 +3052,9 @@ def require_auth(required_permission: str | None = None):
                     _record_security_event()
                     return jsonify({"error": "ip_not_allowed", "message": "This API key is not allowed from this IP address."}), 403
 
-            if required_permission:
+            if effective_permission:
                 try:
-                    permitted = AuthRBAC.check_permission(user, required_permission)
+                    permitted = AuthRBAC.check_permission(user, effective_permission)
                 except AuthenticationUnavailable:
                     _record_security_event()
                     return jsonify({
@@ -2849,16 +3073,34 @@ def require_auth(required_permission: str | None = None):
                         from authorization_policy import safe_public_error
                     internal_reason = (
                         "missing_scope"
-                        if required_permission not in user.permissions
+                        if effective_permission not in user.permissions
                         else "resource_denied"
                     )
                     logger.warning(
                         "authorization.denied reason=%s user=%s permission=%s",
-                        user.user_id, internal_reason, required_permission,
+                        user.user_id, internal_reason, effective_permission,
                     )
                     public_error = safe_public_error(internal_reason)
                     status = 403
                     return jsonify({"error": public_error, "message": "Access denied."}), status
+                if (
+                    effective_permission == "manage:all_tenants"
+                    and getattr(user, "principal_type", "user") == "user"
+                ):
+                    try:
+                        mfa_verified = AuthRBAC.has_verified_mfa_session(user)
+                    except AuthenticationUnavailable:
+                        _record_security_event()
+                        return jsonify({
+                            "error": "authorization_unavailable",
+                            "message": "Administrator authentication state is temporarily unavailable.",
+                        }), 503
+                    if not mfa_verified:
+                        _record_security_event()
+                        return jsonify({
+                            "error": "admin_mfa_required",
+                            "message": "A verified multi-factor administrator session is required.",
+                        }), 403
 
             g.user = user
             try:

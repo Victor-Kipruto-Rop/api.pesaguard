@@ -1,14 +1,20 @@
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+import hashlib
+import json
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from action_audit import Base as AuditBase
+from action_audit import ActionAuditEntry, Base as AuditBase
 from models import (
     Base,
     EmailNotification,
+    ExpectedLedgerEntry,
+    ImportJob,
     MpesaCallbackInboxEvent,
     Organization,
+    OrganizationMembership,
     OrganizationInvitation,
     ProcessedTransaction,
     ReconciliationMatch,
@@ -23,7 +29,8 @@ from pesaguard_backend_pipeline.communications.models import (
     CommunicationOutboxEntry,
     CommunicationPreference,
 )
-from workflow_models import TenantWorkflowRecord
+from workflow_models import ReconciliationBatchRunItem, TenantWorkflowRecord
+from reconciliation_sources import expected_ledger_snapshot_digest
 from workflow_scheduler import (
     process_queued_reconciliation_runs,
     queue_pending_mpesa_callback_drain,
@@ -34,7 +41,7 @@ from workflow_scheduler import (
 import workflow_scheduler
 
 
-def test_due_reconciliation_schedule_queues_request_without_claiming_completion(tmp_path):
+def test_due_reconciliation_schedule_snapshots_sources_and_queues_run(tmp_path):
     engine = create_engine(f"sqlite:///{tmp_path / 'scheduler.db'}")
     Base.metadata.create_all(engine)
     AuditBase.metadata.create_all(engine)
@@ -43,14 +50,91 @@ def test_due_reconciliation_schedule_queues_request_without_claiming_completion(
     due = (now - timedelta(hours=1)).isoformat()
 
     with factory() as session:
+        session.add(Organization(
+            id="organization-a",
+            tenant_id="tenant-a",
+            name="Organization A",
+            slug="organization-a",
+            owner_user_id="user-a",
+            status="active",
+            settings={},
+        ))
+        session.add_all([
+            Transaction(
+                id="scheduled-txn-a",
+                trans_id="MPESA-SCHEDULED-A",
+                tenant_id="tenant-a",
+                organization_id="organization-a",
+                provider_account_id="account-a",
+                provider="mpesa",
+                idempotency_key="transid:MPESA-SCHEDULED-A",
+                provider_transaction_id="MPESA-SCHEDULED-A",
+                trans_amount=Decimal("25.00"),
+                currency="KES",
+                msisdn="254700000001",
+                business_short_code="123456",
+                trans_time="20261017100000",
+                raw_payload={"TransID": "MPESA-SCHEDULED-A"},
+                status="RECEIVED",
+                lifecycle_stage="STORED",
+                version=1,
+                created_at=now - timedelta(hours=2),
+            ),
+            ProcessedTransaction(
+                id="scheduled-pt-a",
+                daraja_trans_id="MPESA-SCHEDULED-A",
+                tenant_id="tenant-a",
+                provider_account_id="account-a",
+                status="stored",
+                reconciliation_status="pending",
+                received_at=now - timedelta(hours=2),
+            ),
+            ImportJob(
+                id="scheduled-ledger-a",
+                tenant_id="tenant-a",
+                organization_id="organization-a",
+                source="expected_ledger",
+                filename="ledger.csv",
+                file_format="csv",
+                object_key="tenant-a/scheduled-ledger.csv",
+                status="completed",
+                records_received=1,
+                records_valid=1,
+                records_failed=0,
+            ),
+            ExpectedLedgerEntry(
+                id="scheduled-ledger-row-a",
+                tenant_id="tenant-a",
+                organization_id="organization-a",
+                import_id="scheduled-ledger-a",
+                row_number=1,
+                expected_reference="LEDGER-SCHEDULED-A",
+                expected_reference_normalized="ledger-scheduled-a",
+                expected_amount=Decimal("25.00"),
+                currency="KES",
+                payer_phone="254700000001",
+                expected_at=now - timedelta(hours=2),
+                due_at=now - timedelta(hours=2),
+            ),
+        ])
         session.add(TenantWorkflowRecord(
             id="schedule-a",
             tenant_id="tenant-a",
+            organization_id="organization-a",
             domain="scheduled_reconciliation",
             status="scheduled",
             title="Daily M-Pesa reconciliation",
             description=None,
-            payload={"cadence": "daily", "timezone": "Africa/Nairobi", "enabled": True, "next_run_at": due},
+            payload={
+                "cadence": "daily",
+                "timezone": "Africa/Nairobi",
+                "enabled": True,
+                "next_run_at": due,
+                "provider_account_id": "account-a",
+                "expected_ledger_import_id": "scheduled-ledger-a",
+                "lookback_days": 1,
+                "matching_configuration": {"date_tolerance_days": 0},
+            },
             created_by="user-a",
             updated_by="user-a",
             created_at=now - timedelta(days=1),
@@ -64,9 +148,21 @@ def test_due_reconciliation_schedule_queues_request_without_claiming_completion(
         schedule = session.get(TenantWorkflowRecord, "schedule-a")
         runs = session.query(TenantWorkflowRecord).filter_by(tenant_id="tenant-a", domain="reconciliation_run").all()
         assert len(runs) == 1
+        assert runs[0].organization_id == "organization-a"
         assert runs[0].status == "queued"
         assert runs[0].payload["execution_status"] == "queued_for_reconciliation_worker"
+        assert runs[0].payload["input_scope"]["scope_status"] == "validated"
+        assert runs[0].payload["input_scope"]["organization_id"] == "organization-a"
+        assert len(runs[0].payload["matching_configuration_sha256"]) == 64
+        assert runs[0].payload["input_scope"]["transaction_count"] == 1
+        assert session.query(ReconciliationBatchRunItem).filter_by(run_id=runs[0].id).count() == 1
         assert schedule.payload["next_run_at"] > now.isoformat()
+        audit_entries = session.query(ActionAuditEntry).filter_by(
+            tenant_id="tenant-a",
+            resource_id="schedule-a",
+        ).all()
+        assert len(audit_entries) == 1
+        assert audit_entries[0].action == "reconciliation_run.queued"
 
     # The advanced next-run timestamp prevents a second dispatcher cycle from duplicating this occurrence.
     second = run_due_workflows(factory, now=now)
@@ -185,6 +281,7 @@ def test_due_report_schedule_persists_tenant_scoped_summary(tmp_path):
                 id="txn-tenant-a",
                 trans_id="MPESA-A",
                 tenant_id="tenant-a",
+                organization_id="organization-a",
                 provider_account_id="account-a",
                 provider="mpesa",
                 idempotency_key="transid:MPESA-A",
@@ -205,6 +302,7 @@ def test_due_report_schedule_persists_tenant_scoped_summary(tmp_path):
                 id="txn-tenant-b",
                 trans_id="MPESA-B",
                 tenant_id="tenant-b",
+                organization_id="organization-b",
                 provider_account_id="account-b",
                 provider="mpesa",
                 idempotency_key="transid:MPESA-B",
@@ -400,6 +498,14 @@ def test_weekly_reconciliation_digest_uses_weekly_results_and_catalog_template(t
                 status="active",
                 settings={},
             ),
+            OrganizationMembership(
+                id="membership-weekly-owner",
+                tenant_id="tenant-weekly",
+                user_id="weekly-report-owner",
+                organization_id="organization-weekly",
+                role="owner",
+                active=True,
+            ),
             CommunicationPreference(
                 id="preference-weekly-digest",
                 tenant_id="tenant-weekly",
@@ -464,6 +570,8 @@ def test_weekly_reconciliation_digest_uses_weekly_results_and_catalog_template(t
             TenantWorkflowRecord(
                 id="weekly-investigation",
                 tenant_id="tenant-weekly",
+                organization_id="organization-weekly",
+                owner_user_id="weekly-report-owner",
                 domain="fraud_investigation",
                 status="in_progress",
                 title="Active investigation",
@@ -474,6 +582,7 @@ def test_weekly_reconciliation_digest_uses_weekly_results_and_catalog_template(t
             TenantWorkflowRecord(
                 id="weekly-failed-run",
                 tenant_id="tenant-weekly",
+                organization_id="organization-weekly",
                 domain="reconciliation_run",
                 status="failed",
                 title="Failed scheduled reconciliation",
@@ -580,6 +689,7 @@ def test_queued_reconciliation_run_executes_and_completes_when_no_transactions_a
             TenantWorkflowRecord(
                 id="run-empty-a",
                 tenant_id="tenant-a",
+                organization_id="organization-run-a",
                 domain="reconciliation_run",
                 status="queued",
                 title="Scheduled sweep",
@@ -595,25 +705,24 @@ def test_queued_reconciliation_run_executes_and_completes_when_no_transactions_a
 
     stats = process_queued_reconciliation_runs(factory, now=now)
     assert stats["claimed"] == 1
-    assert stats["completed"] == 1
+    assert stats["failed"] == 1
     with factory() as session:
         run = session.get(TenantWorkflowRecord, "run-empty-a")
-        assert run.status == "completed"
-        assert run.payload["execution_status"] == "completed"
-        assert run.payload["progress"]["pending_remaining"] == 0
+        assert run.status == "failed"
+        assert run.payload["execution_status"] == "failed"
+        assert run.payload["failure_reason"] == "reconciliation_input_snapshot_missing_or_incomplete"
         notifications = session.query(CommunicationNotification).order_by(
             CommunicationNotification.template_id,
         ).all()
         assert [notification.template_id for notification in notifications] == [
-            "email.catalog.reconciliation_completed",
+            "email.catalog.reconciliation_failed",
             "email.catalog.reconciliation_run_started",
         ]
         started = next(item for item in notifications if item.metadata_json["catalog_key"] == "reconciliation_run_started")
-        completed = next(item for item in notifications if item.metadata_json["catalog_key"] == "reconciliation_completed")
+        completed = next(item for item in notifications if item.metadata_json["catalog_key"] == "reconciliation_failed")
         assert "Run Tenant" in started.metadata_json["subject"]
         assert "Current run status.: running" in started.metadata_json["text"]
-        assert "Total records evaluated.: 0" in completed.metadata_json["text"]
-        assert "Run outcome.: Completed successfully" in completed.metadata_json["text"]
+        assert "failed" in completed.metadata_json["text"].lower()
         assert session.query(CommunicationOutboxEntry).filter(
             CommunicationOutboxEntry.notification_id.in_([item.id for item in notifications]),
             CommunicationOutboxEntry.status == "pending",
@@ -660,6 +769,7 @@ def test_queued_run_processes_only_pending_transactions_for_its_tenant(tmp_path,
             id="txn-run-a",
             trans_id="MPESA-RUN-A",
             tenant_id="tenant-a",
+            organization_id="pending-run-organization",
             provider_account_id="account-a",
             provider="mpesa",
             idempotency_key="transid:MPESA-RUN-A",
@@ -685,18 +795,90 @@ def test_queued_run_processes_only_pending_transactions_for_its_tenant(tmp_path,
             reconciliation_status="pending",
             received_at=now - timedelta(minutes=10),
         ))
+        session.add(ImportJob(
+            id="pending-run-ledger",
+            tenant_id="tenant-a",
+            organization_id="pending-run-organization",
+            source="expected_ledger",
+            filename="ledger.csv",
+            file_format="csv",
+            object_key="tenant-a/pending-run-ledger.csv",
+            status="completed",
+            records_received=1,
+            records_valid=1,
+            records_failed=0,
+        ))
+        session.flush()
+        session.add(ExpectedLedgerEntry(
+            id="pending-run-ledger-row",
+            tenant_id="tenant-a",
+            organization_id="pending-run-organization",
+            import_id="pending-run-ledger",
+            row_number=1,
+            expected_reference="LEDGER-RUN-A",
+            expected_reference_normalized="ledger-run-a",
+            expected_amount=Decimal("10.00"),
+            currency="KES",
+            payer_phone="254700000001",
+            expected_at=now - timedelta(minutes=10),
+            due_at=now - timedelta(minutes=10),
+        ))
+        session.flush()
+        ledger_count, ledger_digest = expected_ledger_snapshot_digest(
+            session, "tenant-a", "pending-run-organization", "pending-run-ledger"
+        )
+        matching_snapshot = {
+            "date_tolerance_days": 0,
+            "amount_tolerance": "exact",
+            "reference_normalization": "trim_case_insensitive",
+            "duplicate_handling": "flag",
+            "partial_matching": "preserve_unresolved",
+        }
+        matching_digest = hashlib.sha256(json.dumps(
+            matching_snapshot, sort_keys=True, separators=(",", ":"),
+        ).encode()).hexdigest()
         session.add(TenantWorkflowRecord(
             id="run-pending-a",
             tenant_id="tenant-a",
+            organization_id="pending-run-organization",
             domain="reconciliation_run",
             status="queued",
             title="Pending transaction sweep",
             description=None,
-            payload={"execution_status": "queued_for_reconciliation_worker", "max_transactions": 100},
+            payload={
+                "execution_status": "queued_for_reconciliation_worker",
+                "max_transactions": 100,
+                "provider_account_id": "account-a",
+                "expected_ledger_import_id": "pending-run-ledger",
+                "matching_rule_snapshot": matching_snapshot,
+                "matching_configuration_sha256": matching_digest,
+                "start_at": (now - timedelta(minutes=15)).isoformat(),
+                "end_at": now.isoformat(),
+                "input_scope": {
+                    "organization_id": "pending-run-organization",
+                    "provider": "mpesa",
+                    "provider_account_id": "account-a",
+                    "expected_ledger_import_id": "pending-run-ledger",
+                    "start_at": (now - timedelta(minutes=15)).isoformat(),
+                    "end_at": now.isoformat(),
+                    "transaction_count": 1,
+                    "expected_ledger_entry_count": ledger_count,
+                    "expected_ledger_sha256": ledger_digest,
+                    "transaction_ids_sha256": hashlib.sha256(b"txn-run-a").hexdigest(),
+                },
+            },
             created_by="pending-run-owner",
             updated_by="pending-run-owner",
             created_at=now - timedelta(minutes=1),
             updated_at=now - timedelta(minutes=1),
+        ))
+        session.add(ReconciliationBatchRunItem(
+            id="run-item-a",
+            tenant_id="tenant-a",
+            run_id="run-pending-a",
+            transaction_id="txn-run-a",
+            status="queued",
+            created_at=now - timedelta(minutes=1),
         ))
         session.commit()
 
@@ -718,6 +900,7 @@ def test_queued_run_processes_only_pending_transactions_for_its_tenant(tmp_path,
         connector_registry,
         reconciliation_run_id=None,
         reconciliation_run_options=None,
+        transaction_record_id=None,
     ):
         captured["event"] = event
         captured["run_id"] = reconciliation_run_id
@@ -725,12 +908,12 @@ def test_queued_run_processes_only_pending_transactions_for_its_tenant(tmp_path,
             record = session.query(ProcessedTransaction).filter_by(
                 tenant_id="tenant-a", daraja_trans_id="MPESA-RUN-A"
             ).one()
-            record.reconciliation_status = "completed"
-            record.reconciliation_completed_at = now
             session.add(ReconciliationMatch(
                 id="match-run-a",
                 tenant_id="tenant-a",
+                reconciliation_run_id="run-pending-a",
                 transaction_id="MPESA-RUN-A",
+                transaction_record_id=transaction_record_id,
                 matched_record={},
                 matching_rules=[],
                 match_score=1,
@@ -815,6 +998,7 @@ def test_failed_reconciliation_run_queues_safe_catalog_email_for_verified_reques
             TenantWorkflowRecord(
                 id="failed-reconciliation-run",
                 tenant_id="tenant-a",
+                organization_id="reconciliation-organization",
                 domain="reconciliation_run",
                 status="queued",
                 title="Scheduled reconciliation run",
@@ -840,11 +1024,11 @@ def test_failed_reconciliation_run_queues_safe_catalog_email_for_verified_reques
             notification_id=notification.id,
         ).one()
         assert run.status == "failed"
-        assert run.payload["failure_reason"] == "pending_transaction_payload_missing"
+        assert run.payload["failure_reason"] == "reconciliation_input_snapshot_missing_or_incomplete"
         assert notification.template_id == "email.catalog.reconciliation_failed"
         assert notification.tenant_id == "tenant-a"
         assert notification.recipient == "owner@example.com"
-        assert "Pending transaction data unavailable" in notification.metadata_json["text"]
+        assert "Validated reconciliation input scope unavailable" in notification.metadata_json["text"]
         assert "pending_transaction_payload_missing" not in notification.metadata_json["text"]
         assert outbox.status == "pending"
     second = process_queued_reconciliation_runs(factory, now=now)
@@ -937,7 +1121,7 @@ def test_scheduled_auth_reminders_enqueue_encrypted_replay_once(tmp_path, monkey
                 tenant_id="tenant-reminders",
                 organization_id="reminder-organization",
                 email="invitee@example.com",
-                role="finance",
+                role="analyst",
                 invitation_type="team",
                 purpose="TEAM_MEMBER",
                 token_digest=hashlib.sha256(old_token.encode()).hexdigest(),
@@ -1179,7 +1363,7 @@ def test_due_invitations_expire_once_and_notify_the_intended_recipient(tmp_path)
                 tenant_id="tenant-expiry",
                 organization_id="expired-organization",
                 email="intended-recipient@example.test",
-                role="finance",
+                role="analyst",
                 invitation_type="team",
                 purpose="TEAM_MEMBER",
                 token_digest=token_digest,
@@ -1195,7 +1379,7 @@ def test_due_invitations_expire_once_and_notify_the_intended_recipient(tmp_path)
                 tenant_id="tenant-expiry",
                 organization_id="expired-organization",
                 email="accepted@example.test",
-                role="finance",
+                role="analyst",
                 invitation_type="team",
                 purpose="TEAM_MEMBER",
                 token_digest=hashlib.sha256(b"accepted-token").hexdigest(),
@@ -1210,7 +1394,7 @@ def test_due_invitations_expire_once_and_notify_the_intended_recipient(tmp_path)
                 tenant_id="tenant-expiry",
                 organization_id="expired-organization",
                 email="revoked@example.test",
-                role="finance",
+                role="analyst",
                 invitation_type="team",
                 purpose="TEAM_MEMBER",
                 token_digest=hashlib.sha256(b"revoked-token").hexdigest(),
@@ -1312,7 +1496,7 @@ def test_scheduled_auth_email_reminders_suppress_recent_verification_and_ineligi
             "tenant_id": "tenant-reminder-suppression",
             "organization_id": "reminder-suppression-organization",
             "email": "invitee@example.com",
-            "role": "finance",
+            "role": "analyst",
             "invitation_type": "team",
             "purpose": "TEAM_MEMBER",
             "provider_status": "accepted",

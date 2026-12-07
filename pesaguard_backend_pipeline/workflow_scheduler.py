@@ -9,4 +9,7 @@ if str(_SRC_ROOT) not in sys.path:
 
 from pesaguard.workers.scheduled import workflow as _workflow
 
-sys.modules[__name__] = _workflow
+if __name__ == "__main__":
+    _workflow.main()
+else:
+    sys.modules[__name__] = _workflow

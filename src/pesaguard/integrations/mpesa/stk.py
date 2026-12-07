@@ -207,7 +207,10 @@ class MpesaStkService:
             })
             try:
                 ingestion = self.ingestion_service.ingest(
-                    "mpesa", ingestion_payload, tenant_id=correlation.tenant_id
+                    "mpesa",
+                    ingestion_payload,
+                    tenant_id=correlation.tenant_id,
+                    organization_id=correlation.organization_id,
                 )
             except IngestionError:
                 return {"ResultCode": 1, "ResultDesc": "Callback could not be processed"}, 500

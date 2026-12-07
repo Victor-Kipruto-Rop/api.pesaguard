@@ -47,17 +47,22 @@ from communications.events import discrepancy_notification_event
 from pesaguard_backend_pipeline.event_store import EventStore, ProcessResult, provider_account_id
 from fraud_risk_engine import assess_transaction, persist_assessment
 from lifecycle import transition_reconciliation
-from pesaguard_backend_pipeline.logging_utils import configure_logging
+from pesaguard_backend_pipeline.logging_utils import bind_observability_context, configure_logging
 from metrics import instrument_engine_query_timing
 from pesaguard_backend_pipeline.models import (
     Base,  # noqa: F401 - registers application metadata
     Discrepancy,
     DiscrepancyEvent,
+    Organization,
+    OrganizationMembership,
     ProcessedTransaction,
     ReconciliationMatch,
     ReconciliationOutbox,
     Transaction,
+    UserAccount,
+    reconciliation_match_source,
 )
+from pesaguard.modules.risk.models import RiskRuleExecution
 from reconciliation_engine import (
     ReconciliationEngine,
     _parse_event_time,
@@ -165,12 +170,15 @@ def dispatch_discrepancy_alert(evaluation: Dict[str, Any], tenant_id: Optional[s
     return enqueue_notification_event(discrepancy_notification_event(evaluation, str(tid)))
 
 
-def _persist_transaction_quality_findings(session, evaluation: Dict[str, Any], tenant_id: str, trans_id: str, provider_id: str) -> int:
+def _persist_transaction_quality_findings(
+    session, evaluation: Dict[str, Any], tenant_id: str, trans_id: str,
+    provider_id: str, source_transaction: Optional[Transaction],
+) -> int:
     """Persist deterministic, tenant-scoped quality review findings in the reconciliation transaction.
 
     Only finding codes and bounded classification metadata are stored here; raw callback
     payloads, phone numbers, and arbitrary validator messages are deliberately excluded.
-    A deterministic ID makes retries idempotent for a tenant/transaction/finding code.
+    A deterministic ID makes retries idempotent for a source transaction and finding code.
     """
     evidence = evaluation.get("evidence") if isinstance(evaluation.get("evidence"), dict) else {}
     findings = evidence.get("transaction_quality_findings") or evaluation.get("transaction_quality_findings") or []
@@ -186,24 +194,45 @@ def _persist_transaction_quality_findings(session, evaluation: Dict[str, Any], t
         code = str(code_value or "").strip()[:100]
         if not code:
             continue
-        digest = hashlib.sha256(f"{tenant_id}:{provider_id}:{trans_id}:{code}".encode("utf-8")).hexdigest()[:32]
+        legacy_digest = hashlib.sha256(f"{tenant_id}:{provider_id}:{trans_id}:{code}".encode("utf-8")).hexdigest()[:32]
+        digest = (
+            hashlib.sha256(f"{tenant_id}:{source_transaction.id}:{code}".encode("utf-8")).hexdigest()[:32]
+            if source_transaction is not None else legacy_digest
+        )
         finding_id = f"dq_{digest}"
         if finding_id in seen_ids or session.get(TenantWorkflowRecord, finding_id) is not None:
             continue
+        organization_id = source_transaction.organization_id if source_transaction is not None else None
+        if source_transaction is not None:
+            legacy = session.get(TenantWorkflowRecord, f"dq_{legacy_digest}")
+            if legacy is not None and legacy.organization_id == organization_id:
+                alternative = session.query(Transaction.id).filter_by(
+                    tenant_id=tenant_id, organization_id=organization_id,
+                    provider_account_id=provider_id, trans_id=trans_id,
+                ).filter(Transaction.id != source_transaction.id).first()
+                if alternative is None:
+                    continue
         seen_ids.add(finding_id)
         severity_value = str(finding.get("severity") or "warning").strip().lower()
         severity = severity_value if severity_value in {"low", "medium", "high", "critical"} else "warning"
+        review_required = severity in {"high", "critical"}
         session.add(TenantWorkflowRecord(
             id=finding_id,
             tenant_id=tenant_id,
+            organization_id=organization_id,
             domain="data_quality_finding",
             status="open",
             title=("Transaction quality: " + code.replace("_", " ").replace("-", " "))[:200],
             description="Persisted automatically by the reconciliation quality gate; review the finding before taking corrective action.",
             payload={
                 "source": "reconciliation_engine",
+                "finding_origin": "system_generated",
+                "review_required": review_required,
+                "review_status": "pending" if review_required else "not_required",
+                "automated_risk_is_proven_fraud": False,
                 "finding_code": code,
                 "transaction_id": str(trans_id)[:255],
+                "transaction_record_id": source_transaction.id if source_transaction is not None else None,
                 "provider_account_id": str(provider_id)[:128],
                 "severity": severity,
                 "engine_version": str(evidence.get("engine_version") or "unknown")[:64],
@@ -215,7 +244,11 @@ def _persist_transaction_quality_findings(session, evaluation: Dict[str, Any], t
     return created
 
 
-def _persist_atomically(event: Dict[str, Any], evaluation: Dict[str, Any], trans_id: str, tenant_id: str) -> ProcessResult:
+def _persist_atomically(
+    event: Dict[str, Any], evaluation: Dict[str, Any], trans_id: str, tenant_id: str,
+    reconciliation_run_id: Optional[str] = None,
+    transaction_record_id: Optional[str] = None,
+) -> ProcessResult:
     """
     Atomically commit the idempotency ledger entry and audit log record
     within a SINGLE database transaction.
@@ -223,7 +256,32 @@ def _persist_atomically(event: Dict[str, Any], evaluation: Dict[str, Any], trans
     session = AuditSession()
     try:
         provider_id = provider_account_id(event)
-        event_key = hashlib.sha256(f"{tenant_id}:{provider_id}:{trans_id}".encode("utf-8")).hexdigest()
+        source_query = session.query(Transaction).filter_by(
+            tenant_id=tenant_id, provider_account_id=provider_id, trans_id=trans_id,
+        )
+        if transaction_record_id:
+            source_query = source_query.filter_by(id=transaction_record_id)
+        elif event.get("organization_id"):
+            source_query = source_query.filter_by(organization_id=event["organization_id"])
+        source_transaction = source_query.with_for_update().one_or_none()
+        if reconciliation_run_id and source_transaction is None:
+            raise RuntimeError("Reconciliation run transaction source is missing")
+        source_id = source_transaction.id if source_transaction is not None else None
+        event_scope = (
+            f"{tenant_id}:{reconciliation_run_id}:{source_id}"
+            if reconciliation_run_id else f"{tenant_id}:stream:{provider_id}:{trans_id}"
+        )
+        event_key = hashlib.sha256(event_scope.encode("utf-8")).hexdigest()
+        if reconciliation_run_id:
+            prior_result = session.query(ReconciliationMatch.id).join(
+                Transaction, reconciliation_match_source(),
+            ).filter(
+                ReconciliationMatch.reconciliation_run_id == reconciliation_run_id,
+                Transaction.id == source_id,
+            ).with_for_update(of=ReconciliationMatch).one_or_none()
+            if prior_result is not None:
+                session.rollback()
+                return ProcessResult.DUPLICATE
         processed = session.query(ProcessedTransaction).filter(
             ProcessedTransaction.daraja_trans_id == trans_id,
             ProcessedTransaction.tenant_id == tenant_id,
@@ -239,20 +297,26 @@ def _persist_atomically(event: Dict[str, Any], evaluation: Dict[str, Any], trans
                 received_at=datetime.now(timezone.utc),
             )
             session.add(processed)
-        elif processed.reconciliation_status == "completed":
+        elif processed.reconciliation_status == "completed" and not reconciliation_run_id:
             session.rollback()
             return ProcessResult.DUPLICATE
 
-        transition_reconciliation(processed.reconciliation_status or "pending", "processing")
-        processed.reconciliation_status = "processing"
-        processed.reconciliation_attempts = (processed.reconciliation_attempts or 0) + 1
-        processed.reconciliation_started_at = datetime.now(timezone.utc)
-        processed.reconciliation_error = None
+        if not reconciliation_run_id:
+            transition_reconciliation(processed.reconciliation_status or "pending", "processing")
+            processed.reconciliation_status = "processing"
+            processed.reconciliation_attempts = (processed.reconciliation_attempts or 0) + 1
+            processed.reconciliation_started_at = datetime.now(timezone.utc)
+            processed.reconciliation_error = None
         result_payload = json.loads(json.dumps(evaluation, ensure_ascii=False, default=str))
-        _persist_transaction_quality_findings(session, evaluation, tenant_id, trans_id, provider_id)
+        result_payload["organization_id"] = source_transaction.organization_id if source_transaction is not None else None
+        _persist_transaction_quality_findings(
+            session, evaluation, tenant_id, trans_id, provider_id, source_transaction,
+        )
 
+        risk_organization = source_transaction.organization_id if source_transaction is not None else None
         recent_transactions = session.query(Transaction).filter(
             Transaction.tenant_id == tenant_id,
+            Transaction.organization_id == risk_organization,
             Transaction.provider_account_id == provider_id,
             Transaction.trans_id != trans_id,
         ).order_by(Transaction.created_at.desc()).limit(100).all()
@@ -263,11 +327,107 @@ def _persist_atomically(event: Dict[str, Any], evaluation: Dict[str, Any], trans
                 "MSISDN": item.msisdn,
                 "BusinessShortCode": item.business_short_code,
                 "TransTime": item.trans_time,
+                "Currency": item.currency,
             }
             for item in recent_transactions
         ]
-        risk_decision = assess_transaction(event, risk_history)
-        persist_assessment(session, tenant_id, trans_id, risk_decision)
+        active_risk_rules = session.query(TenantWorkflowRecord).filter(
+            TenantWorkflowRecord.tenant_id == tenant_id,
+            TenantWorkflowRecord.organization_id == risk_organization,
+            TenantWorkflowRecord.domain == "risk_rule",
+            TenantWorkflowRecord.status == "open",
+        ).all()
+        rule_configs = [{
+            **dict(record.payload or {}),
+            "_rule_id": record.id,
+            "_rule_version": record.version,
+            "_rule_title": record.title,
+        } for record in active_risk_rules if isinstance(record.payload, dict)]
+        rule_started = time.perf_counter()
+        # Passing an empty list is intentional: no active organization rules means
+        # no configured detector should run for this tenant's live transactions.
+        risk_decision = assess_transaction(event, risk_history, rule_configs=rule_configs)
+        rule_duration_ms = max(0, int((time.perf_counter() - rule_started) * 1000))
+        execution_time = datetime.now(timezone.utc)
+        execution_run_id = "rre_live_" + hashlib.sha256(
+            f"{tenant_id}:{risk_organization}:{source_id or trans_id}".encode("utf-8")
+        ).hexdigest()[:40]
+        config_by_id = {str(config.get("_rule_id")): config for config in rule_configs}
+        for evaluated_rule in risk_decision.rule_evaluations:
+            rule_config = config_by_id.get(str(evaluated_rule.rule_id), {})
+            execution_identity = hashlib.sha256(
+                f"{tenant_id}:{risk_organization}:{evaluated_rule.rule_id}:{evaluated_rule.rule_version}:{source_transaction.id if source_transaction else trans_id}".encode("utf-8")
+            ).hexdigest()
+            execution_id = f"rrex_{execution_identity}"
+            if session.get(RiskRuleExecution, execution_id) is not None:
+                continue
+            session.add(RiskRuleExecution(
+                id=execution_id,
+                run_id=execution_run_id,
+                tenant_id=tenant_id,
+                organization_id=risk_organization or "",
+                rule_id=str(evaluated_rule.rule_id or ""),
+                rule_version=int(evaluated_rule.rule_version or 1),
+                rule_code=evaluated_rule.code,
+                priority=int(evaluated_rule.priority),
+                severity=str(rule_config.get("severity", "LOW")),
+                transaction_id=str(source_transaction.id if source_transaction else trans_id),
+                execution_type="live",
+                simulation_run_id=None,
+                result="matched" if evaluated_rule.triggered else "not_matched",
+                duration_ms=rule_duration_ms,
+                evaluated_at=execution_time,
+            ))
+            if not evaluated_rule.triggered or rule_config.get("notifications_enabled") is not True or source_transaction is None:
+                continue
+            try:
+                from pesaguard_backend_pipeline.communications.email_catalog import (
+                    app_url,
+                    queue_catalog_email_for_account,
+                )
+                organization = session.query(Organization).filter_by(
+                    id=source_transaction.organization_id,
+                    tenant_id=tenant_id,
+                ).first()
+                memberships = session.query(OrganizationMembership, UserAccount).join(
+                    UserAccount,
+                    (UserAccount.id == OrganizationMembership.user_id)
+                    & (UserAccount.tenant_id == OrganizationMembership.tenant_id),
+                ).filter(
+                    OrganizationMembership.tenant_id == tenant_id,
+                    OrganizationMembership.organization_id == source_transaction.organization_id,
+                    OrganizationMembership.active.is_(True),
+                    OrganizationMembership.role.in_(("owner", "analyst")),
+                    UserAccount.status == "active",
+                ).all()
+                for _membership, recipient in memberships:
+                    attributes = recipient.attributes if isinstance(recipient.attributes, dict) else {}
+                    if attributes.get("email_verified") is not True or not recipient.email:
+                        continue
+                    event_identity = f"{execution_identity}:{recipient.id}"
+                    queue_catalog_email_for_account(
+                        session,
+                        key="high_priority_risk_alert",
+                        tenant_id=tenant_id,
+                        account=recipient,
+                        event_id=event_identity,
+                        action_url=app_url("/app/risk/alerts"),
+                        event_timestamp=execution_time,
+                        idempotency_key=f"risk-rule:{event_identity}",
+                        organization_id=source_transaction.organization_id,
+                        template_variables={
+                            "organization_name": organization.name if organization else "your organization",
+                            "reference_id": execution_identity[:16],
+                            "event_timestamp": execution_time,
+                            "event_timezone": "UTC",
+                        },
+                    )
+            except Exception as exc:
+                # Notification queueing is part of this transaction. Raising aborts
+                # the financial event so the worker can retry without losing alerts.
+                logger.error("Risk-rule notification queue failed (error_type=%s).", type(exc).__name__)
+                raise
+        persist_assessment(session, tenant_id, source_id or trans_id, risk_decision)
         result_payload["fraud_risk"] = risk_decision.as_dict()
 
         phase3_status = evaluation.get("phase3_status")
@@ -284,10 +444,18 @@ def _persist_atomically(event: Dict[str, Any], evaluation: Dict[str, Any], trans
                 if risk_decision.risk_level == "CRITICAL" or result_payload.get("severity") == "critical"
                 else "warning"
             )
-            created_discrepancy = False
+        created_discrepancy = False
         if is_discrepancy:
-            discrepancy_id = f"{tenant_id}:{trans_id}:reconciliation"
-            discrepancy = session.get(Discrepancy, discrepancy_id)
+            if source_transaction is None:
+                raise RuntimeError(
+                    "A reconciliation discrepancy cannot be saved without its source transaction."
+                )
+            discrepancy_id = f"{tenant_id}:{source_id}:reconciliation"
+            discrepancy = session.query(Discrepancy).filter(
+                Discrepancy.tenant_id == tenant_id,
+                Discrepancy.source_transaction_id == source_id,
+                Discrepancy.id.in_((discrepancy_id, f"{tenant_id}:{trans_id}:reconciliation")),
+            ).first()
             if discrepancy is None:
                 discrepancy_status = evaluation.get("status")
                 if discrepancy_status not in {"needs_review", "reviewed", "resolved", "escalated"}:
@@ -296,6 +464,8 @@ def _persist_atomically(event: Dict[str, Any], evaluation: Dict[str, Any], trans
                     id=discrepancy_id,
                     trans_id=trans_id,
                     tenant_id=tenant_id,
+                    source_type="transaction",
+                    source_transaction_id=source_transaction.id,
                     anomaly_type=(
                         "fraud_risk"
                         if risk_decision.risk_level in {"HIGH", "CRITICAL"}
@@ -372,7 +542,7 @@ def _persist_atomically(event: Dict[str, Any], evaluation: Dict[str, Any], trans
             outcome="success",
             severity=result_payload.get("severity", "info"),
             resource_type="transaction",
-            resource_id=trans_id,
+            resource_id=source_id or trans_id,
             idempotency_key=f"reconciliation:{event_key}",
             details=audit_details,
             trace_id=trace_context.get("trace_id") or None,
@@ -385,7 +555,9 @@ def _persist_atomically(event: Dict[str, Any], evaluation: Dict[str, Any], trans
             session.add(ReconciliationMatch(
                 id=f"recon_match_{event_key[:24]}",
                 tenant_id=tenant_id,
+                reconciliation_run_id=reconciliation_run_id,
                 transaction_id=trans_id,
+                transaction_record_id=source_id,
                 matched_record=evidence.get("matched_record"),
                 matching_rules=evidence.get("matching_rules", []),
                 match_score=evidence.get("match_score", 0),
@@ -406,24 +578,33 @@ def _persist_atomically(event: Dict[str, Any], evaluation: Dict[str, Any], trans
             created_at=datetime.now(timezone.utc),
             available_at=datetime.now(timezone.utc),
         ))
-        transition_reconciliation(processed.reconciliation_status, "completed")
-        processed.reconciliation_status = "completed"
-        processed.reconciliation_completed_at = datetime.now(timezone.utc)
+        if not reconciliation_run_id:
+            transition_reconciliation(processed.reconciliation_status, "completed")
+            processed.reconciliation_status = "completed"
+            processed.reconciliation_completed_at = datetime.now(timezone.utc)
         session.commit()
         return ProcessResult.STORED
 
     except Exception as exc:
-        logger.exception("Atomic persist transaction failed for trans_id=%s — rolling back: %s", trans_id, exc)
+        logger.error(
+            "Atomic reconciliation persist failed (trans_id=%s, error_type=%s).",
+            trans_id,
+            type(exc).__name__,
+        )
         session.rollback()
         return ProcessResult.ERROR
     finally:
         session.close()
 
 
-def _publish_downstream(evaluation: Dict[str, Any], trans_id: str, producer: Any, tenant_id: str) -> None:
+def _publish_downstream(
+    evaluation: Dict[str, Any], trans_id: str, producer: Any, tenant_id: str,
+    reconciliation_run_id: Optional[str] = None,
+) -> None:
     """Best-effort publish of reconciliation results to downstream Kafka topics."""
     provider_id = provider_account_id(evaluation.get("event", {}))
-    event_key = hashlib.sha256(f"{tenant_id}:{provider_id}:{trans_id}".encode("utf-8")).hexdigest()
+    event_scope = f"{tenant_id}:{reconciliation_run_id or 'stream'}:{provider_id}:{trans_id}"
+    event_key = hashlib.sha256(event_scope.encode("utf-8")).hexdigest()
     session = None
     outbox = None
 
@@ -467,16 +648,23 @@ def _publish_downstream(evaluation: Dict[str, Any], trans_id: str, producer: Any
             if outbox is None or session is None:
                 raise RuntimeError("reconciliation outbox state was not initialized")
             outbox.status = "failed"
-            outbox.last_error = str(exc)[:1000]
+            outbox.last_error = "RECONCILIATION_OUTBOX_PUBLISH_FAILED"
             outbox.available_at = datetime.now(timezone.utc)
             outbox.locked_until = None
             session.commit()
             session.close()
-        except Exception:
-            logger.exception("Failed recording reconciliation outbox failure for trans_id=%s", trans_id)
-        logger.exception(
-            "Failed publishing trans_id=%s to downstream topic=%s. DB record remains authoritative.",
-            trans_id, topic
+        except Exception as persistence_error:
+            logger.error(
+                "Failed recording reconciliation outbox failure "
+                "(trans_id=%s, error_type=%s).",
+                trans_id,
+                type(persistence_error).__name__,
+            )
+        logger.error(
+            "Reconciliation outbox publish failed (trans_id=%s, topic=%s, error_type=%s).",
+            trans_id,
+            outbox.topic if outbox is not None else "unknown",
+            type(exc).__name__,
         )
 
 
@@ -498,9 +686,16 @@ def publish_reconciliation_outbox_batch(producer: Any, limit: int = 100) -> Dict
             event_store.mark_reconciliation_outbox_published(row["id"])
             published += 1
         except Exception as exc:
-            event_store.mark_reconciliation_outbox_failed(row["id"], str(exc))
+            event_store.mark_reconciliation_outbox_failed(
+                row["id"],
+                "RECONCILIATION_OUTBOX_PUBLISH_FAILED",
+            )
             failed += 1
-            logger.exception("Failed publishing reconciliation outbox id=%s", row["id"])
+            logger.error(
+                "Reconciliation outbox publish failed (outbox_id=%s, error_type=%s).",
+                row["id"],
+                type(exc).__name__,
+            )
     return {"published": published, "failed": failed}
 
 
@@ -550,14 +745,29 @@ def _load_active_matching_policy(tenant_id: str, event: Dict[str, Any]) -> Optio
         if len(applicable) > 1:
             return {"error": "ambiguous_active_matching_rules", "rule_ids": [item["rule_id"] for item in applicable]}
         return applicable[0] if applicable else None
-    except Exception:
-        logger.exception("Tenant matching-rule configuration could not be loaded; reconciliation will fail closed.")
+    except Exception as exc:
+        logger.error(
+            "Tenant matching-rule configuration unavailable (error_type=%s).",
+            type(exc).__name__,
+        )
         return {"error": "matching_rule_store_unavailable"}
     finally:
         session.close()
 
 
 def _process_message(event: Dict[str, Any], consumer: Any, producer: Any, connector_registry: Any) -> bool:
+    if event.get("event_type") == "transaction.received" and isinstance(event.get("payload"), dict):
+        envelope = event
+        event = dict(envelope["payload"])
+        event["tenant_id"] = envelope.get("tenant_id")
+        event["TransID"] = envelope.get("aggregate_id") or event.get("TransID")
+        metadata = envelope.get("metadata")
+        if isinstance(metadata, dict) and metadata.get("organization_id"):
+            event["organization_id"] = metadata["organization_id"]
+        bind_observability_context(
+            correlation_id=envelope.get("correlation_id"),
+            event_id=envelope.get("event_id"),
+        )
     tenant_id = str(event.get("tenant_id") or event.get("TenantID") or DEFAULT_TENANT_ID)
     with tenant_limiter.acquire(tenant_id):
         return _process_message_unbounded(event, consumer, producer, connector_registry)
@@ -570,6 +780,7 @@ def _process_message_unbounded(
     connector_registry: Any,
     reconciliation_run_id: Optional[str] = None,
     reconciliation_run_options: Optional[Dict[str, Any]] = None,
+    transaction_record_id: Optional[str] = None,
 ) -> bool:
     """Process a single reconciliation event for a transaction payload."""
     trans_id = str(event.get("TransID") or event.get("trans_id") or "unknown").strip()
@@ -608,6 +819,18 @@ def _process_message_unbounded(
             run_window_minutes = (tolerance_days + 1) * 24 * 60
         else:
             connector = connector_registry.get_connector(tenant_id)
+            from expected_ledger import ExpectedLedgerConnector
+
+            if isinstance(connector, ExpectedLedgerConnector):
+                organization_id = event.get("organization_id")
+                if not isinstance(organization_id, str) or not organization_id.strip():
+                    connector = None
+                else:
+                    connector = ExpectedLedgerConnector(
+                        tenant_id,
+                        AuditSession,
+                        organization_id=organization_id.strip(),
+                    )
             matching_policy = _load_active_matching_policy(tenant_id, event)
             run_window_minutes = WINDOW_MINUTES
         if matching_policy and matching_policy.get("error"):
@@ -760,9 +983,12 @@ def _process_message_unbounded(
                     transaction_id=trans_id,
                 )
             except Exception as exc:
-                logger.exception(
-                    "Reversal lifecycle evidence unavailable tenant_id=%s trans_id=%s error_type=%s",
-                    tenant_id, trans_id, type(exc).__name__,
+                logger.error(
+                    "Reversal lifecycle evidence unavailable "
+                    "(tenant_id=%s, trans_id=%s, error_type=%s).",
+                    tenant_id,
+                    trans_id,
+                    type(exc).__name__,
                 )
                 lifecycle_assessment = {
                     "algorithm_version": "transaction-lifecycle-v1",
@@ -834,6 +1060,7 @@ def _process_message_unbounded(
             "DUPLICATE": ("duplicate_ignored", "info"),
             "PENDING": ("pending", "warning"),
             "EXCEPTION": ("needs_review", "critical"),
+            "AMBIGUOUS": ("needs_review", "critical"),
         }
         legacy_status, severity = compatibility[phase3_status]
         evaluation = {
@@ -865,7 +1092,11 @@ def _process_message_unbounded(
             trans_id, tenant_id, evaluation["status"], evaluation["severity"]
         )
 
-        persist_result = _persist_atomically(event, evaluation, trans_id, tenant_id)
+        persist_result = _persist_atomically(
+            event, evaluation, trans_id, tenant_id,
+            reconciliation_run_id=reconciliation_run_id,
+            transaction_record_id=transaction_record_id,
+        )
 
         if persist_result == ProcessResult.DUPLICATE:
             logger.info("Duplicate trans_id=%s caught during flush, advancing offset.", trans_id)
@@ -876,11 +1107,18 @@ def _process_message_unbounded(
             return False
 
         if producer is not None:
-            _publish_downstream(evaluation, trans_id, producer, tenant_id)
+            _publish_downstream(
+                evaluation, trans_id, producer, tenant_id,
+                reconciliation_run_id=reconciliation_run_id,
+            )
         return True
 
     except Exception as exc:
-        logger.exception("Unexpected error processing trans_id=%s in reconciliation loop: %s", trans_id, exc)
+        logger.error(
+            "Unexpected reconciliation failure (trans_id=%s, error_type=%s).",
+            trans_id,
+            type(exc).__name__,
+        )
         return False
 
 
@@ -912,14 +1150,13 @@ def process_polled_batch(message_batch: Dict[Any, Any], consumer: Any, producer:
     """Process a bounded poll while preserving message order within each partition."""
     processed = 0
     failed = 0
-    for _partition, messages in message_batch.items():
+    for partition, messages in message_batch.items():
         for message in list(messages)[:BATCH_SIZE]:
             if not _RUNNING:
                 break
             traceparent = _message_traceparent(message)
             if traceparent:
                 try:
-                    from pesaguard_backend_pipeline.logging_utils import bind_observability_context
                     from pesaguard_backend_pipeline.otel_tracing import extract_trace_context
                     parsed = extract_trace_context({"traceparent": traceparent})
                     if parsed:
@@ -931,6 +1168,9 @@ def process_polled_batch(message_batch: Dict[Any, Any], consumer: Any, producer:
                 processed += 1
             else:
                 failed += 1
+                if hasattr(consumer, "seek"):
+                    consumer.seek(partition, message.offset)
+                break
     return {"processed": processed, "failed": failed}
 
 
@@ -968,14 +1208,19 @@ def run():
         if now - last_outbox_publish >= 5:
             try:
                 publish_reconciliation_outbox_batch(producer, limit=BATCH_SIZE)
-            except Exception:
-                logger.exception("Reconciliation outbox recovery pass failed; continuing Kafka consumption")
+            except Exception as exc:
+                logger.error(
+                    "Reconciliation outbox recovery failed (error_type=%s).",
+                    type(exc).__name__,
+                )
             last_outbox_publish = now
         if hasattr(consumer, "poll"):
             message_batch = consumer.poll(timeout_ms=1000)
             if not message_batch:
                 continue
-            process_polled_batch(message_batch, consumer, producer, connector_registry)
+            batch_result = process_polled_batch(message_batch, consumer, producer, connector_registry)
+            if batch_result["failed"]:
+                time.sleep(0.25)
         else:
             for message in consumer:
                 if not _RUNNING:

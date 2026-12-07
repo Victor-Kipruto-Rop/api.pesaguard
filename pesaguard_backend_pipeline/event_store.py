@@ -27,14 +27,21 @@ from models import (
     AuditEvent,
     Base,
     IdempotencyRecord,
+    MpesaIntegration,
+    Organization,
     ProcessedTransaction,
     ReconciliationOutbox,
     Transaction,
     TransactionEvent,
     TransactionOutbox,
 )
-from normalization import normalize_amount
-from sqlalchemy import and_, or_
+from normalization import (
+    normalize_amount,
+    normalize_currency,
+    normalize_timestamp,
+    normalize_transaction_type,
+)
+from sqlalchemy import and_, func, or_
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 from transformation_store import record_transformation_stage
@@ -102,6 +109,42 @@ def _resolve_currency(payload: Dict[str, Any]) -> str:
     return "KES"
 
 
+def _normalize_transaction_payload(
+    payload: Dict[str, Any],
+    *,
+    amount: Decimal,
+    currency: str,
+) -> Dict[str, Any]:
+    transaction_time = normalize_timestamp(
+        payload.get("TransTime")
+        or payload.get("transaction_time")
+        or payload.get("timestamp")
+    )
+    transaction_type = normalize_transaction_type(
+        payload.get("TransactionType") or payload.get("transaction_type") or "PAYMENT"
+    )
+    normalized = dict(payload)
+    if not isinstance(normalized.get("raw_payload"), dict):
+        normalized["raw_payload"] = dict(payload)
+    normalized["TransAmount"] = f"{amount:.2f}"
+    normalized["Currency"] = normalize_currency(currency)
+    normalized["TransTime"] = transaction_time
+    normalized["TransactionType"] = transaction_type
+    return normalized
+
+
+def _scoped_event_identity(
+    *,
+    tenant_id: str,
+    organization_id: str,
+    provider: str,
+    account_id: str,
+    idempotency_key: str,
+) -> str:
+    identity = "\0".join((tenant_id, organization_id, provider, account_id, idempotency_key))
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()
+
+
 def _provider(value: Any) -> str:
     """Normalise and validate the provider reference on an inbound payload.
 
@@ -129,8 +172,36 @@ def provider_account_id(payload: Dict[str, Any]) -> str:
         payload.get("provider_account_id")
         or payload.get("BusinessShortCode")
         or payload.get("business_short_code")
-        or "legacy-default"
+        or ""
     ).strip()
+
+
+def _organization_source_exists(
+    session: Session,
+    *,
+    tenant_id: str,
+    organization_id: str,
+    provider: str,
+    account_id: str,
+) -> bool:
+    organization = session.query(Organization.id).filter_by(
+        id=organization_id,
+        tenant_id=tenant_id,
+        status="active",
+    ).one_or_none()
+    if organization is None:
+        return False
+    if provider != "mpesa":
+        return True
+    integration = session.query(MpesaIntegration.id).filter(
+        MpesaIntegration.tenant_id == tenant_id,
+        MpesaIntegration.organization_id == organization_id,
+        or_(
+            func.lower(MpesaIntegration.id) == account_id.lower(),
+            MpesaIntegration.shortcode == account_id,
+        ),
+    ).one_or_none()
+    return integration is not None
 
 
 class ProcessResult(str, Enum):
@@ -222,7 +293,7 @@ class EventStore:
                 existing = session.query(ProcessedTransaction).filter(
                     ProcessedTransaction.daraja_trans_id == str(trans_id),
                     ProcessedTransaction.tenant_id == (tenant_id or "default"),
-                    ProcessedTransaction.provider_account_id == (provider_account or "legacy-default"),
+                    ProcessedTransaction.provider_account_id == (provider_account or ""),
                 ).first()
                 return existing is not None
         except SQLAlchemyError:
@@ -240,6 +311,7 @@ class EventStore:
         payload: Dict[str, Any],
         *,
         tenant_id: str,
+        organization_id: str,
         provider: str,
         account_id: str,
         trans_id: str,
@@ -248,6 +320,7 @@ class EventStore:
         """Compare canonical facts for an existing scoped provider transaction."""
         existing = session.query(Transaction).filter(
             Transaction.tenant_id == tenant_id,
+            Transaction.organization_id == organization_id,
             Transaction.provider == provider,
             Transaction.provider_account_id == account_id,
             Transaction.trans_id == trans_id,
@@ -334,6 +407,7 @@ class EventStore:
         payload: Dict[str, Any],
         *,
         tenant_id: str,
+        organization_id: str,
         provider: str,
         account_id: str,
         trans_id: str,
@@ -344,6 +418,7 @@ class EventStore:
             with self.Session() as session:
                 return self._classify_existing_replay(
                     session, payload, tenant_id=tenant_id, provider=provider,
+                    organization_id=organization_id,
                     account_id=account_id, trans_id=trans_id,
                 )
         except SQLAlchemyError:
@@ -358,6 +433,7 @@ class EventStore:
         signature_verified: bool = False,
         idempotency_key_override: Optional[str] = None,
         provenance_required: bool = False,
+        organization_id: Optional[str] = None,
     ) -> ProcessResult:
         """Atomically record that a webhook callback has been processed.
 
@@ -379,8 +455,12 @@ class EventStore:
         """
         trans_id = str(payload.get("TransID", "")).strip()
         tenant_id = str(tenant_id or "").strip()
+        organization_id = str(organization_id or "").strip()
         if not tenant_id:
             logger.error("mark_processed() rejected missing tenant for trans_id=%s", trans_id)
+            return ProcessResult.ERROR
+        if not organization_id:
+            logger.error("mark_processed() rejected missing organization for trans_id=%s", trans_id)
             return ProcessResult.ERROR
         account_id = provider_account_id(payload)
         idempotency_key = (idempotency_key_override or derive_idempotency_key(payload)).strip()
@@ -392,18 +472,26 @@ class EventStore:
             amount = _money(payload.get("TransAmount", 0))
             raw_provider = str(payload.get("provider") or "").strip()
             provider = _provider(raw_provider) if raw_provider else "mpesa"
+            payload = _normalize_transaction_payload(payload, amount=amount, currency=currency)
         except ValueError as exc:
             logger.error("mark_processed() rejected trans_id=%s: %s", trans_id, exc)
             return ProcessResult.ERROR
         if not trans_id or not provider or provider == "unknown" or not account_id:
             logger.error("mark_processed() called with missing TransID in payload")
             return ProcessResult.ERROR
+        event_identity = _scoped_event_identity(
+            tenant_id=tenant_id,
+            organization_id=organization_id,
+            provider=provider,
+            account_id=account_id,
+            idempotency_key=idempotency_key,
+        )
         from logging_utils import get_observability_context
         from observability import extract_trace_context
 
         event_context = get_observability_context()
         candidate_traceparent = str(event_context.get("traceparent") or "").strip()
-        event_metadata = {}
+        event_metadata = {"organization_id": organization_id}
         if extract_trace_context({"traceparent": candidate_traceparent}):
             event_metadata["traceparent"] = candidate_traceparent
         event_correlation_id = str(
@@ -416,7 +504,7 @@ class EventStore:
             tenant_id,
             trans_id,
             payload,
-            event_id=idempotency_key,
+            event_id=event_identity,
             correlation_id=event_correlation_id,
             metadata=event_metadata,
         ).to_dict()
@@ -437,8 +525,25 @@ class EventStore:
 
         try:
             with self.Session() as session:
+                if not _organization_source_exists(
+                    session,
+                    tenant_id=tenant_id,
+                    organization_id=organization_id,
+                    provider=provider,
+                    account_id=account_id,
+                ):
+                    logger.error(
+                        "Transaction ingestion rejected inactive organization or unassociated source "
+                        "for tenant_id=%s organization_id=%s provider=%s",
+                        tenant_id,
+                        organization_id,
+                        provider,
+                    )
+                    return ProcessResult.ERROR
+
                 replay_result = self._classify_existing_replay(
                     session, payload, tenant_id=tenant_id, provider=provider,
+                    organization_id=organization_id,
                     account_id=account_id, trans_id=trans_id,
                 )
                 if replay_result is not None:
@@ -446,7 +551,9 @@ class EventStore:
 
                 existing_identity = session.query(IdempotencyRecord).filter(
                     IdempotencyRecord.tenant_id == tenant_id,
+                    IdempotencyRecord.organization_id == organization_id,
                     IdempotencyRecord.provider == provider,
+                    IdempotencyRecord.provider_account_id == account_id,
                     IdempotencyRecord.idempotency_key == idempotency_key,
                 ).one_or_none()
                 if existing_identity is not None:
@@ -459,6 +566,7 @@ class EventStore:
                         session,
                         payload,
                         tenant_id=tenant_id,
+                        organization_id=organization_id,
                         provider=provider,
                         account_id=account_id,
                         trans_id=trans_id,
@@ -486,12 +594,13 @@ class EventStore:
                         provenance_payload["schema_version"] = str(
                             payload.get("schema_version") or os.getenv("DATA_SCHEMA_VERSION", "1.0")
                         )
-                        provenance_payload["event_id"] = idempotency_key
+                        provenance_payload["event_id"] = event_identity
                         decision = DataProvenance().process(
                             provenance_payload,
                             session,
                             quarantine_on_failure=True,
                             trusted_tenant_id=tenant_id,
+                            trusted_organization_id=organization_id,
                         )
                         if decision.get("decision") != "accepted":
                             session.commit()
@@ -532,9 +641,17 @@ class EventStore:
                 )
                 session.add(pt_record)
 
+                original_payload = payload.get("raw_payload")
+                source_shortcode = (
+                    original_payload.get("BusinessShortCode")
+                    or original_payload.get("business_short_code")
+                    if isinstance(original_payload, dict)
+                    else None
+                )
                 t_record = Transaction(
                     trans_id=trans_id,
                     tenant_id=tenant_id,
+                    organization_id=organization_id,
                     provider_account_id=account_id,
                     provider=provider,
                     idempotency_key=idempotency_key,
@@ -543,7 +660,11 @@ class EventStore:
                     trans_amount=amount,
                     currency=currency,
                     msisdn=tokenize_identifier(payload.get("MSISDN", "")),
-                    business_short_code=str(payload.get("BusinessShortCode", "")),
+                    business_short_code=str(
+                        source_shortcode
+                        or payload.get("BusinessShortCode")
+                        or account_id
+                    ),
                     trans_time=str(payload.get("TransTime", "")),
                     raw_payload=protect_payload(payload),
                     lifecycle_stage="STORED",
@@ -552,11 +673,11 @@ class EventStore:
                 session.add(t_record)
                 session.flush()
                 session.add(TransactionEvent(
-                    id=f"te_{idempotency_key[:24]}",
+                    id=f"te_{event_identity[:24]}",
                     tenant_id=tenant_id,
                     transaction_id=t_record.id,
                     trans_id=trans_id,
-                    event_key=f"{idempotency_key}:received",
+                    event_key=f"{event_identity}:received",
                     event_type="transaction.received",
                     to_state="RECEIVED",
                     actor="event_store",
@@ -565,6 +686,38 @@ class EventStore:
                     details={"provider_account_id": account_id},
                     created_at=datetime.now(timezone.utc),
                 ))
+                # Provider corrections/reversals are recorded as their own
+                # immutable transaction plus an explicit link event. The
+                # original transaction row is never edited in place.
+                original_reference = str(
+                    payload.get("OriginalTransID")
+                    or payload.get("OriginalTransactionID")
+                    or payload.get("original_transaction_id")
+                    or ""
+                ).strip()
+                if original_reference:
+                    correction_key = f"{event_identity}:correction:{original_reference}"
+                    session.add(TransactionEvent(
+                        id=f"te_{hashlib.sha256(correction_key.encode('utf-8')).hexdigest()[:24]}",
+                        tenant_id=tenant_id,
+                        transaction_id=t_record.id,
+                        trans_id=trans_id,
+                        event_key=correction_key,
+                        event_type="transaction.correction_recorded",
+                        from_state=None,
+                        to_state="RECORDED",
+                        actor="event_store",
+                        reason="Provider supplied a correction or reversal reference",
+                        payload_hash=_payload_hash(payload),
+                        correlation_id=str(payload.get("correlation_id") or "") or None,
+                        details={
+                            "original_provider_transaction_id": original_reference,
+                            "correction_provider_transaction_id": trans_id,
+                            "correction_transaction_id": t_record.id,
+                            "original_record_mutated": False,
+                        },
+                        created_at=datetime.now(timezone.utc),
+                    ))
                 record_transformation_stage(
                     session,
                     tenant_id=tenant_id,
@@ -591,7 +744,7 @@ class EventStore:
                 session.add(TransactionOutbox(
                     id=f"outbox_{uuid.uuid4().hex[:12]}",
                     tenant_id=tenant_id,
-                    event_key=idempotency_key,
+                    event_key=event_identity,
                     topic=os.getenv("KAFKA_TOPIC_TRANSACTIONS", "pesaguard.transactions.raw"),
                     payload=protect_payload(event_payload),
                     status="pending",
@@ -601,7 +754,9 @@ class EventStore:
                 session.add(IdempotencyRecord(
                     id=f"idem_{uuid.uuid4().hex[:12]}",
                     tenant_id=tenant_id,
+                    organization_id=organization_id,
                     provider=provider,
+                    provider_account_id=account_id,
                     idempotency_key=idempotency_key,
                     external_reference=str(payload.get("BillRefNumber") or payload.get("external_reference") or "").strip() or None,
                     provider_transaction_id=trans_id,
@@ -610,7 +765,7 @@ class EventStore:
                 session.add(AuditEvent(
                     id=f"audit_{uuid.uuid4().hex[:12]}",
                     tenant_id=tenant_id,
-                    event_key=f"{idempotency_key}:accepted",
+                    event_key=f"{event_identity}:accepted",
                     event_type="transaction.accepted",
                     aggregate_type="transaction",
                     aggregate_id=t_record.id,
@@ -634,6 +789,7 @@ class EventStore:
                 with self.Session() as replay_session:
                     replay_result = self._classify_existing_replay(
                         replay_session, payload, tenant_id=tenant_id, provider=provider,
+                        organization_id=organization_id,
                         account_id=account_id, trans_id=trans_id,
                     )
                     if replay_result is not None:
@@ -671,12 +827,17 @@ class EventStore:
         tenant_id: Optional[str] = None,
         source_ip: Optional[str] = None,
         signature_verified: bool = False,
+        organization_id: Optional[str] = None,
     ) -> ProcessResult:
         
         trans_id = str(payload.get("TransID", "")).strip()
         tenant_id = str(tenant_id or "").strip()
+        organization_id = str(organization_id or "").strip()
         if not tenant_id:
             logger.error("mark_processed_in_session() rejected missing tenant for trans_id=%s", trans_id)
+            return ProcessResult.ERROR
+        if not organization_id:
+            logger.error("mark_processed_in_session() rejected missing organization for trans_id=%s", trans_id)
             return ProcessResult.ERROR
         account_id = provider_account_id(payload)
         idempotency_key = derive_idempotency_key(payload)
@@ -685,18 +846,41 @@ class EventStore:
             amount = _money(payload.get("TransAmount", 0))
             raw_provider = str(payload.get("provider") or "").strip()
             provider = _provider(raw_provider) if raw_provider else "mpesa"
+            payload = _normalize_transaction_payload(payload, amount=amount, currency=currency)
         except ValueError as exc:
             logger.error("mark_processed_in_session() rejected trans_id=%s: %s", trans_id, exc)
             return ProcessResult.ERROR
         if not trans_id or not provider or provider == "unknown" or not account_id:
             logger.error("mark_processed_in_session() called with missing TransID in payload")
             return ProcessResult.ERROR
+        event_identity = _scoped_event_identity(
+            tenant_id=tenant_id,
+            organization_id=organization_id,
+            provider=provider,
+            account_id=account_id,
+            idempotency_key=idempotency_key,
+        )
+        if not _organization_source_exists(
+            session,
+            tenant_id=tenant_id,
+            organization_id=organization_id,
+            provider=provider,
+            account_id=account_id,
+        ):
+            logger.error(
+                "mark_processed_in_session() rejected inactive organization or unassociated source "
+                "for tenant_id=%s organization_id=%s provider=%s",
+                tenant_id,
+                organization_id,
+                provider,
+            )
+            return ProcessResult.ERROR
         from logging_utils import get_observability_context
         from observability import extract_trace_context
 
         event_context = get_observability_context()
         candidate_traceparent = str(event_context.get("traceparent") or "").strip()
-        event_metadata = {}
+        event_metadata = {"organization_id": organization_id}
         if extract_trace_context({"traceparent": candidate_traceparent}):
             event_metadata["traceparent"] = candidate_traceparent
         event_correlation_id = str(
@@ -709,7 +893,7 @@ class EventStore:
             tenant_id,
             trans_id,
             payload,
-            event_id=idempotency_key,
+            event_id=event_identity,
             correlation_id=event_correlation_id,
             metadata=event_metadata,
         ).to_dict()
@@ -717,6 +901,7 @@ class EventStore:
 
         replay_result = self._classify_existing_replay(
             session, payload, tenant_id=tenant_id, provider=provider,
+            organization_id=organization_id,
             account_id=account_id, trans_id=trans_id, commit=False,
         )
         if replay_result is not None:
@@ -756,6 +941,7 @@ class EventStore:
             t_record = Transaction(
                 trans_id=trans_id,
                 tenant_id=tenant_id,
+                organization_id=organization_id,
                 provider_account_id=account_id,
                 provider=provider,
                 idempotency_key=idempotency_key,
@@ -773,11 +959,11 @@ class EventStore:
             session.add(t_record)
             session.flush()
             session.add(TransactionEvent(
-                id=f"te_{idempotency_key[:24]}",
+                id=f"te_{event_identity[:24]}",
                 tenant_id=tenant_id,
                 transaction_id=t_record.id,
                 trans_id=trans_id,
-                event_key=f"{idempotency_key}:received",
+                event_key=f"{event_identity}:received",
                 event_type="transaction.received",
                 to_state="RECEIVED",
                 actor="event_store",
@@ -790,7 +976,7 @@ class EventStore:
             session.add(TransactionOutbox(
                 id=f"outbox_{uuid.uuid4().hex[:12]}",
                 tenant_id=tenant_id,
-                event_key=idempotency_key,
+                event_key=event_identity,
                 topic=os.getenv("KAFKA_TOPIC_TRANSACTIONS", "pesaguard.transactions.raw"),
                 payload=protect_payload(event_payload),
                 status="pending",
@@ -800,7 +986,9 @@ class EventStore:
             session.add(IdempotencyRecord(
                 id=f"idem_{uuid.uuid4().hex[:12]}",
                 tenant_id=tenant_id,
+                organization_id=organization_id,
                 provider=provider,
+                provider_account_id=account_id,
                 idempotency_key=idempotency_key,
                 external_reference=str(payload.get("BillRefNumber") or payload.get("external_reference") or "").strip() or None,
                 provider_transaction_id=trans_id,
@@ -809,7 +997,7 @@ class EventStore:
             session.add(AuditEvent(
                 id=f"audit_{uuid.uuid4().hex[:12]}",
                 tenant_id=tenant_id,
-                event_key=f"{idempotency_key}:accepted",
+                event_key=f"{event_identity}:accepted",
                 event_type="transaction.accepted",
                 aggregate_type="transaction",
                 aggregate_id=t_record.id,

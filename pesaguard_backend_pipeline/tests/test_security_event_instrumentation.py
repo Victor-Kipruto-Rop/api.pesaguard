@@ -264,6 +264,7 @@ def test_rate_limiter_can_fail_closed_when_redis_is_unavailable(monkeypatch) -> 
     assert "unavailable" not in fallback_status
 
 
+@pytest.mark.integration
 @pytest.mark.skipif(
     os.getenv("PESAGUARD_RUN_REDIS_INTEGRATION") != "1" or not os.getenv("REDIS_URL"),
     reason="set PESAGUARD_RUN_REDIS_INTEGRATION=1 and REDIS_URL to test shared limiter state",

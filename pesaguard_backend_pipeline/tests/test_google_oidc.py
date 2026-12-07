@@ -13,6 +13,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 import pytest
 
 import app_4_advanced_features as advanced
+from action_audit import ActionAuditEntry
 from pesaguard.modules.identity.google_oidc import verify_google_id_token
 from app_4_advanced_features import SessionLocal, app
 from models import UserAccount, UserIdentity, UserSession
@@ -62,6 +63,7 @@ def google_configuration(monkeypatch):
     monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "test-google-client-secret")
     monkeypatch.setenv("GOOGLE_REDIRECT_URI", _REDIRECT_URI)
     monkeypatch.setenv("PESAGUARD_APP_URL", "https://app.pesaguard.co.ke")
+    monkeypatch.setenv("PESAGUARD_COOKIE_DOMAIN", ".pesaguard.co.ke")
     monkeypatch.setenv("PESAGUARD_TRUST_GEO_HEADERS", "1")
     monkeypatch.setenv("PESAGUARD_TRUSTED_PROXY_COUNT", "1")
     monkeypatch.setenv("PESAGUARD_TRUSTED_PROXY_CIDRS", "10.0.0.0/8")
@@ -100,10 +102,14 @@ def _id_token(
     )
 
 
-def _start_flow(client, *, next_path="/reports?q=recent", intent="register"):
+def _start_flow(client, *, next_path="/reports?q=recent", intent="register", terms_accepted=True):
     response = client.get(
         "/api/v1/auth/google",
-        query_string={"next": next_path, "intent": intent},
+        query_string={
+            "next": next_path,
+            "intent": intent,
+            "terms_accepted": "true" if terms_accepted else "false",
+        },
         base_url="https://api.pesaguard.co.ke",
     )
     location = urlparse(response.headers["Location"])
@@ -129,6 +135,17 @@ def _mock_token_exchange(monkeypatch, token):
 
     monkeypatch.setattr(advanced.requests, "post", exchange)
     return captured
+
+
+def test_google_registration_requires_terms_acceptance(client, google_configuration):
+    response = client.get(
+        "/api/v1/auth/google",
+        query_string={"next": "/dashboard", "intent": "register", "terms_accepted": "false"},
+        base_url="https://api.pesaguard.co.ke",
+    )
+
+    assert response.status_code == 400
+    assert response.get_json()["error"] == "TERMS_ACCEPTANCE_REQUIRED"
 
 
 def test_google_authorization_start_sets_one_use_state_cookie_and_no_store(
@@ -305,6 +322,12 @@ def test_new_google_user_is_verified_resumes_onboarding_and_sets_shared_session_
     assert "Chrome" in alerts[0]["device"]
     with SessionLocal() as session:
         account = session.query(UserAccount).filter_by(email=email).one()
+        assert len(account.tenant_id) == 8
+        assert account.tenant_id.startswith("TD")
+        assert account.tenant_id[2:].isdigit()
+        assert account.roles == ["owner"]
+        assert "manage:settings" in account.permissions
+        assert "manage:all_tenants" not in account.permissions
         assert account.attributes["email_verified"] is True
         assert account.attributes["onboarding_completed"] is False
         assert account.attributes["welcome_email_sent_at"]
@@ -313,6 +336,11 @@ def test_new_google_user_is_verified_resumes_onboarding_and_sets_shared_session_
         user_session = session.query(UserSession).filter_by(user_id=account.id).one()
         assert user_session.authentication_method == "google_oidc"
         assert user_session.active is True
+        success_event = session.query(ActionAuditEntry).filter_by(
+            action="login.succeeded",
+            resource_id=account.id,
+        ).one()
+        assert success_event.actor_authentication_method == "google_oidc"
 
 
 def test_login_alert_ignores_geo_headers_from_untrusted_peer(client, monkeypatch):
@@ -420,6 +448,104 @@ def test_google_login_never_creates_an_account(client, google_configuration, mon
         assert session.query(UserAccount).filter_by(canonical_email=email).count() == 0
 
 
+@pytest.mark.parametrize(
+    ("account_status", "expected_error"),
+    [
+        ("suspended", "ACCOUNT_SUSPENDED"),
+        ("disabled", "ACCOUNT_DISABLED"),
+        ("locked", "ACCOUNT_LOCKED"),
+    ],
+)
+def test_google_login_denial_for_blocked_accounts_is_audited(
+    client,
+    google_configuration,
+    monkeypatch,
+    account_status,
+    expected_error,
+):
+    email = f"google-blocked-{uuid.uuid4().hex}@example.test"
+    tenant_id = f"google-blocked-{uuid.uuid4().hex[:8]}"
+    user_id = f"user_{uuid.uuid4().hex}"
+    subject = f"google-blocked-{uuid.uuid4().hex}"
+    with SessionLocal() as session:
+        session.add(UserAccount(
+            id=user_id,
+            tenant_id=tenant_id,
+            username="google-blocked-user",
+            email=email,
+            google_issuer="https://accounts.google.com",
+            google_sub=subject,
+            roles=["operator"],
+            permissions=[],
+            attributes={"email_verified": True, "onboarding_completed": True},
+            status=account_status,
+        ))
+        session.commit()
+
+    _, state_parameters, cookie_data = _start_flow(client, intent="login")
+    _mock_token_exchange(
+        monkeypatch,
+        _id_token(nonce=cookie_data["nonce"], email=email, subject=subject),
+    )
+    response = client.get(
+        "/api/v1/auth/google/callback",
+        query_string={"code": "authorization-code", "state": state_parameters["state"][0]},
+        base_url="https://api.pesaguard.co.ke",
+    )
+    assert response.status_code == 302
+    assert f"error={expected_error}" in response.headers["Location"]
+    with SessionLocal() as session:
+        assert session.query(UserSession).filter_by(user_id=user_id, active=True).count() == 0
+        failure_event = session.query(ActionAuditEntry).filter_by(
+            action="login.failed",
+            resource_id=user_id,
+        ).one()
+        assert failure_event.actor_authentication_method == "google_oidc"
+        assert failure_event.outcome == "denied"
+
+
+def test_google_login_for_existing_unlinked_password_account_explains_account_linking(
+    client,
+    google_configuration,
+    monkeypatch,
+):
+    email = f"unlinked-{uuid.uuid4().hex}@example.test"
+    user_id = f"user_{uuid.uuid4().hex}"
+    subject = f"unlinked-{uuid.uuid4().hex}"
+    with SessionLocal() as session:
+        session.add(UserAccount(
+            id=user_id,
+            tenant_id="default",
+            username="existing-password-user",
+            email=email,
+            password_hash="existing-password-hash",
+            roles=["operator"],
+            permissions=[],
+            attributes={"email_verified": True, "onboarding_completed": False},
+            status="active",
+        ))
+        session.commit()
+
+    _, state_parameters, cookie_data = _start_flow(client, intent="login")
+    _mock_token_exchange(
+        monkeypatch,
+        _id_token(nonce=cookie_data["nonce"], email=email, subject=subject),
+    )
+    response = client.get(
+        "/api/v1/auth/google/callback",
+        query_string={"code": "authorization-code", "state": state_parameters["state"][0]},
+        base_url="https://api.pesaguard.co.ke",
+    )
+
+    assert response.status_code == 302
+    assert response.headers["Location"] == "https://app.pesaguard.co.ke/login?error=ACCOUNT_ALREADY_EXISTS"
+    with SessionLocal() as session:
+        account = session.get(UserAccount, user_id)
+        assert account.google_sub is None
+        assert account.password_hash == "existing-password-hash"
+        assert session.query(UserSession).filter_by(user_id=user_id).count() == 0
+
+
 def test_concurrent_google_registration_creates_one_canonical_account_and_identity():
     from pesaguard.modules.identity.google_oauth_accounts import link_google_account
     from pesaguard.modules.identity.google_oidc import GoogleOIDCError
@@ -445,6 +571,7 @@ def test_concurrent_google_registration_creates_one_canonical_account_and_identi
                 ip_address="127.0.0.1",
                 location_info={},
                 intent="register",
+                terms_accepted=True,
             )
             return result.account.id
         except GoogleOIDCError as error:
@@ -468,7 +595,7 @@ def test_concurrent_google_registration_creates_one_canonical_account_and_identi
         (False, True),
     ],
 )
-def test_google_sign_in_completes_email_mfa_step_up_without_issuing_an_early_session(
+def test_google_sign_in_allows_optional_enrollment_and_challenges_enrolled_accounts(
     client,
     google_configuration,
     monkeypatch,
@@ -535,7 +662,6 @@ def test_google_sign_in_completes_email_mfa_step_up_without_issuing_an_early_ses
     )
 
     assert response.status_code == 302
-    assert login_alerts == []
     with SessionLocal() as session:
         account = session.get(UserAccount, user_id)
         assert account is not None
@@ -545,13 +671,27 @@ def test_google_sign_in_completes_email_mfa_step_up_without_issuing_an_early_ses
             purpose="login_mfa",
         ).all()
 
-    if policy_enforced:
-        assert response.headers["Location"] == "https://app.pesaguard.co.ke/login?error=mfa_enrollment_required"
+    if not mfa_enabled:
+        assert response.headers["Location"] == "https://app.pesaguard.co.ke/reports?q=recent"
+        assert len(login_alerts) == 1
+        assert login_alerts[0]["to"] == email
         assert account.google_sub == subject
-        assert sessions == []
+        assert len(sessions) == 1
         assert challenges == []
+        assert delivered_codes == []
+        assert any(
+            value.startswith("pesaguard_session=")
+            for value in response.headers.getlist("Set-Cookie")
+        )
+        with SessionLocal() as session:
+            success_event = session.query(ActionAuditEntry).filter_by(
+                action="login.succeeded",
+                resource_id=user_id,
+            ).one()
+            assert success_event.actor_authentication_method == "google_oidc"
         return
 
+    assert login_alerts == []
     assert response.headers["Location"].startswith("https://app.pesaguard.co.ke/mfa-challenge?")
     assert account.google_sub == subject
     assert sessions == []
@@ -561,7 +701,6 @@ def test_google_sign_in_completes_email_mfa_step_up_without_issuing_an_early_ses
         value.startswith("pesaguard_session=") or value.startswith("pesaguard_refresh_token=")
         for value in response.headers.getlist("Set-Cookie")
     )
-
     callback_params = parse_qs(urlparse(response.headers["Location"]).query)
     challenge_id = callback_params["challenge_id"][0]
     cross_tenant_resend = client.post(
@@ -603,6 +742,74 @@ def test_google_sign_in_completes_email_mfa_step_up_without_issuing_an_early_ses
         created_session = session.query(UserSession).filter_by(user_id=user_id, active=True).one()
         assert created_session.authentication_method == "google_oidc+email_otp"
         assert created_session.mfa_verified is True
+        success_event = session.query(ActionAuditEntry).filter_by(
+            action="login.succeeded",
+            resource_id=user_id,
+        ).one()
+        assert success_event.actor_authentication_method == "google_oidc+email_otp"
+
+
+def test_google_mfa_completion_rechecks_account_status(client, google_configuration, monkeypatch):
+    email = f"google-status-{uuid.uuid4().hex}@example.test"
+    tenant_id = f"google-status-{uuid.uuid4().hex[:8]}"
+    user_id = f"user_{uuid.uuid4().hex}"
+    subject = f"google-status-{uuid.uuid4().hex}"
+    delivered_codes = []
+    monkeypatch.setattr(
+        advanced,
+        "send_login_security_otp_email",
+        lambda **kwargs: (
+            delivered_codes.append(kwargs["code"])
+            or SimpleNamespace(ok=True, message_id="login-otp", error_code=None)
+        ),
+    )
+    with SessionLocal() as session:
+        session.add(UserAccount(
+            id=user_id,
+            tenant_id=tenant_id,
+            username="google-status-user",
+            email=email,
+            google_issuer="https://accounts.google.com",
+            google_sub=subject,
+            roles=["operator"],
+            permissions=[],
+            attributes={"email_verified": True, "onboarding_completed": True},
+            mfa_enabled=True,
+            status="active",
+        ))
+        session.commit()
+
+    _, state_parameters, cookie_data = _start_flow(client, intent="login")
+    _mock_token_exchange(
+        monkeypatch,
+        _id_token(nonce=cookie_data["nonce"], email=email, subject=subject),
+    )
+    callback = client.get(
+        "/api/v1/auth/google/callback",
+        query_string={"code": "authorization-code", "state": state_parameters["state"][0]},
+        base_url="https://api.pesaguard.co.ke",
+    )
+    assert callback.status_code == 302
+    assert delivered_codes
+    challenge_id = parse_qs(urlparse(callback.headers["Location"]).query)["challenge_id"][0]
+    with SessionLocal() as session:
+        account = session.get(UserAccount, user_id)
+        account.status = "suspended"
+        session.commit()
+
+    verified = client.post(
+        "/auth/login/email-otp/verify",
+        json={
+            "challenge_id": challenge_id,
+            "tenant_id": tenant_id,
+            "code": delivered_codes[0],
+        },
+        base_url="https://api.pesaguard.co.ke",
+    )
+    assert verified.status_code == 403
+    assert verified.get_json()["error"] == "account_suspended"
+    with SessionLocal() as session:
+        assert session.query(UserSession).filter_by(user_id=user_id, active=True).count() == 0
 
 
 def test_unverified_google_email_is_rejected(client, google_configuration, monkeypatch):

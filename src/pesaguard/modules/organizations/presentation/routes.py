@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import datetime, timezone
 import re
 from typing import Any, Dict, Optional
+import uuid
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from flask import Blueprint, Flask, current_app, g, has_app_context, jsonify, request
-from auth_rbac import AuthRBAC, get_current_user, require_auth
+from flask import Blueprint, Flask, current_app, has_app_context, jsonify, request
+from auth_rbac import get_current_user, require_auth
+from pesaguard.modules.audit.action_audit import ActionAuditRecord, persist_audit_event
 from pesaguard.modules.organizations.application.service import (
+    DuplicateOrganization,
     OrganizationOwnerNotFound,
     TenantOrganizationService,
 )
@@ -16,14 +20,23 @@ from pesaguard_backend_pipeline.models import (
     Organization,
     OrganizationApproval,
     OrganizationMembership,
-    OnboardingSubmission,
+    TenantLifecycleEvent,
     Team,
     UserAccount,
 )
 
 bp = Blueprint("tenant_org_routes", __name__, url_prefix="/api/v1")
 _SESSION_FACTORY_EXTENSION = "pesaguard.organizations.session_factory"
-service = None
+_EDITABLE_ORGANIZATION_SETTINGS = {
+    "organization_logo",
+    "logo_url",
+    "time_zone",
+    "currency",
+    "date_format",
+    "contact_email",
+    "daily_digest",
+    "exception_alerts",
+}
 
 
 def configure_organization_session_factory(
@@ -43,10 +56,7 @@ def _resolve_session_factory() -> Callable[[], Any]:
 
 
 def _get_service() -> TenantOrganizationService:
-    global service
-    if service is None:
-        service = TenantOrganizationService(session_factory=_resolve_session_factory())
-    return service
+    return TenantOrganizationService(session_factory=_resolve_session_factory())
 
 
 def _tenant_scope() -> Optional[str]:
@@ -54,6 +64,33 @@ def _tenant_scope() -> Optional[str]:
     if user and getattr(user, "tenant_id", None):
         return str(user.tenant_id)
     raise PermissionError("authenticated tenant context is required")
+
+
+def _record_organization_audit(
+    session: Any,
+    *,
+    tenant_id: str,
+    actor_id: str,
+    action: str,
+    resource_type: str,
+    resource_id: str,
+    details: Dict[str, Any],
+) -> None:
+    persist_audit_event(
+        session,
+        ActionAuditRecord(
+            tenant_id=tenant_id,
+            actor=actor_id,
+            actor_id=actor_id,
+            actor_type="user",
+            action=action,
+            category="compliance" if resource_type == "organization_approval" else "configuration",
+            resource_type=resource_type,
+            resource_id=resource_id,
+            request_id=request.headers.get("X-Request-ID", "").strip()[:128] or None,
+            details=details,
+        ),
+    )
 
 
 @bp.route("/organizations", methods=["GET"])
@@ -87,23 +124,62 @@ def list_organizations():
 @bp.route("/organizations", methods=["POST"])
 @require_auth("manage:organizations")
 def create_organization():
-    payload = request.get_json(silent=True) or {}
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or set(payload) - {"name", "owner_user_id", "settings"}:
+        return jsonify({"error": "invalid_organization_request"}), 400
     tenant_id = _tenant_scope()
+    name = payload.get("name")
+    if not isinstance(name, str) or not name.strip() or len(name.strip()) > 160:
+        return jsonify({"error": "invalid_organization_name"}), 400
     owner_user_id = payload.get("owner_user_id")
     if owner_user_id is None:
         owner_user_id = str(get_current_user().user_id)
     elif not isinstance(owner_user_id, str) or not owner_user_id.strip():
         return jsonify({"error": "invalid_owner"}), 400
+    settings = payload.get("settings", {})
+    if not isinstance(settings, dict) or set(settings) - _EDITABLE_ORGANIZATION_SETTINGS:
+        return jsonify({"error": "invalid_organization_settings"}), 400
+    session = _resolve_session_factory()()
     try:
-        org = _get_service().create_organization(
-            name=payload.get("name"),
+        owner = session.query(UserAccount.id).filter_by(
+            id=owner_user_id.strip(),
+            tenant_id=tenant_id,
+            status="active",
+        ).first()
+        if owner is None:
+            return jsonify({"error": "owner_not_found"}), 404
+    finally:
+        session.close()
+    try:
+        organization = _get_service().create_organization(
+            name=name.strip(),
             tenant_id=tenant_id,
             owner_user_id=owner_user_id.strip(),
-            settings=payload.get("settings") or {},
+            requested_by_user_id=str(get_current_user().user_id),
+            settings=settings,
         )
     except OrganizationOwnerNotFound:
-        return jsonify({"error": "owner_not_found"}), 404
-    return jsonify({"status": "created", "organization": org}), 201
+        return jsonify({"error": "owner_not_found_or_not_ready"}), 409
+    except DuplicateOrganization:
+        return jsonify({"error": "organization_already_exists"}), 409
+    session = _resolve_session_factory()()
+    try:
+        approval = session.query(OrganizationApproval).filter_by(
+            tenant_id=tenant_id,
+            organization_id=organization["id"],
+            request_type="create",
+            requested_by=str(get_current_user().user_id),
+        ).order_by(OrganizationApproval.created_at.desc()).first()
+        if approval is None:
+            return jsonify({"error": "organization_approval_unavailable"}), 503
+        organization["approval_id"] = approval.id
+    finally:
+        session.close()
+    return jsonify({
+        "status": "pending_approval",
+        "organization": organization,
+        "message": "The organization is a draft and cannot access production workspaces until independently approved.",
+    }), 202
 
 
 @bp.get("/organizations/<organization_id>")
@@ -142,18 +218,8 @@ def update_organization_detail(organization_id: str):
         or len(payload["name"].strip()) > 160
     ):
         return jsonify({"error": "invalid_organization_name"}), 400
-    editable_settings = {
-        "organization_logo",
-        "logo_url",
-        "time_zone",
-        "currency",
-        "date_format",
-        "contact_email",
-        "daily_digest",
-        "exception_alerts",
-    }
     settings_update = payload.get("settings", {})
-    if not isinstance(settings_update, dict) or set(settings_update) - editable_settings:
+    if not isinstance(settings_update, dict) or set(settings_update) - _EDITABLE_ORGANIZATION_SETTINGS:
         return jsonify({"error": "invalid_organization_settings"}), 400
     settings_update = dict(settings_update)
     if "time_zone" in settings_update:
@@ -212,6 +278,19 @@ def update_organization_detail(organization_id: str):
                 **(organization.settings if isinstance(organization.settings, dict) else {}),
                 **settings_update,
             }
+        actor_id = str(get_current_user().user_id)
+        _record_organization_audit(
+            session,
+            tenant_id=organization.tenant_id,
+            actor_id=actor_id,
+            action="organization.updated",
+            resource_type="organization",
+            resource_id=organization.id,
+            details={
+                "changed_fields": sorted(payload.keys()),
+                "reason": "Organization profile updated by an authorized administrator.",
+            },
+        )
         session.commit()
         settings = organization.settings if isinstance(organization.settings, dict) else {}
         return jsonify({"status": "updated", "organization": {
@@ -232,7 +311,12 @@ def update_organization_detail(organization_id: str):
 def organization_teams(organization_id: str):
     if request.method == "POST":
         payload = request.get_json(silent=True) or {}
-        team = _get_service().create_team(organization_id, payload.get("name"), tenant_id=_tenant_scope())
+        team = _get_service().create_team(
+            organization_id,
+            payload.get("name"),
+            tenant_id=_tenant_scope(),
+            actor_user_id=str(get_current_user().user_id),
+        )
         return jsonify({"status": "created", "team": team}), 201
 
     session = _resolve_session_factory()()
@@ -259,6 +343,7 @@ def organization_departments(organization_id: str):
             payload.get("name"),
             team_id=payload.get("team_id"),
             tenant_id=_tenant_scope(),
+            actor_user_id=str(get_current_user().user_id),
         )
         return jsonify({"status": "created", "department": department}), 201
 
@@ -293,9 +378,28 @@ def usage_summary(organization_id: str):
     return jsonify(_get_service().get_usage_summary(tenant_id, organization_id)), 200
 
 
-@bp.route("/organizations/<organization_id>/approvals", methods=["POST"])
+@bp.route("/organizations/<organization_id>/approvals", methods=["GET", "POST"])
 @require_auth("manage:organizations")
 def create_approval(organization_id: str):
+    if request.method == "GET":
+        session = _resolve_session_factory()()
+        try:
+            rows = session.query(OrganizationApproval).filter_by(
+                organization_id=organization_id,
+                tenant_id=_tenant_scope(),
+            ).order_by(OrganizationApproval.created_at.desc()).all()
+            return jsonify({"items": [{
+                "id": row.id,
+                "request_type": row.request_type,
+                "requested_by": row.requested_by,
+                "approver_id": row.approver_id,
+                "status": row.status,
+                "reason": row.reason,
+                "created_at": row.created_at.isoformat() if row.created_at else None,
+                "reviewed_at": row.reviewed_at.isoformat() if row.reviewed_at else None,
+            } for row in rows]}), 200
+        finally:
+            session.close()
     payload = request.get_json(silent=True) or {}
     session = _resolve_session_factory()()
     try:
@@ -318,6 +422,19 @@ def create_approval(organization_id: str):
             status="pending",
         )
         session.add(approval)
+        _record_organization_audit(
+            session,
+            tenant_id=tenant_id,
+            actor_id=str(get_current_user().user_id),
+            action="organization.approval.requested",
+            resource_type="organization_approval",
+            resource_id=approval.id,
+            details={
+                "organization_id": organization_id,
+                "request_type": approval.request_type,
+                "reason": approval.reason or "Organization approval requested.",
+            },
+        )
         session.commit()
         session.refresh(approval)
         return jsonify({"status": "pending", "approval": {
@@ -334,66 +451,96 @@ def create_approval(organization_id: str):
 @require_auth("manage:organizations")
 def review_approval(organization_id: str, approval_id: str):
     payload = request.get_json(silent=True) or {}
+    if not isinstance(payload, dict):
+        return jsonify({"error": "invalid_approval_review"}), 400
     session = _resolve_session_factory()()
     try:
         approval = session.query(OrganizationApproval).filter_by(
             id=approval_id, organization_id=organization_id, tenant_id=_tenant_scope()
-        ).first()
+        ).with_for_update().first()
         if approval is None:
             return jsonify({"error": "not_found"}), 404
+        if approval.status != "pending":
+            return jsonify({"error": "approval_not_reviewable"}), 409
+        reviewer_id = str(get_current_user().user_id)
+        if approval.requested_by == reviewer_id:
+            return jsonify({"error": "approval_separation_of_duties"}), 409
         requested_status = payload.get("status", "approved")
-        submission = None
-        organization = None
         if approval.request_type == "onboarding_submission":
-            if requested_status not in {"approved", "rejected", "needs_information"}:
+            return jsonify({
+                "error": "use_onboarding_application_review",
+                "message": "Review onboarding applications through the application review workflow.",
+            }), 409
+        if approval.request_type == "create":
+            if requested_status not in {"approved", "rejected"}:
                 return jsonify({"error": "invalid_review_status"}), 400
-            if approval.status == "cancelled":
-                return jsonify({"error": "approval_not_reviewable"}), 409
-            submission = session.query(OnboardingSubmission).filter_by(
-                activation_workflow_id=approval.id,
-                tenant_id=approval.tenant_id,
-                organization_id=approval.organization_id,
-            ).with_for_update().first()
-            if submission is None:
-                return jsonify({"error": "not_found"}), 404
             organization = session.query(Organization).filter_by(
                 id=organization_id,
                 tenant_id=approval.tenant_id,
             ).with_for_update().first()
-            if organization is None:
-                return jsonify({"error": "not_found"}), 404
-            submission.status = requested_status
-            submission.updated_at = __import__("datetime").datetime.now(__import__("datetime").timezone.utc)
-        approval.status = requested_status
-        approval.approver_id = str(get_current_user().user_id)
-        approval.reason = payload.get("reason") or approval.reason
-        approval.reviewed_at = __import__("datetime").datetime.now(__import__("datetime").timezone.utc)
-        if submission is not None and requested_status == "approved" and organization is not None:
-            owner = session.query(UserAccount).filter_by(
-                id=organization.owner_user_id,
-                tenant_id=organization.tenant_id,
-            ).with_for_update().first()
-            verification = (owner.attributes or {}).get("organization_verification", {}) if owner else {}
-            if isinstance(verification, dict) and verification.get("status") in {"verified", "not_required"}:
+            if organization is None or organization.status != "draft":
+                return jsonify({"error": "organization_not_reviewable"}), 409
+            reason = payload.get("reason")
+            if reason is not None and (
+                not isinstance(reason, str) or len(reason.strip()) > 1000
+            ):
+                return jsonify({"error": "invalid_review_reason"}), 400
+            if requested_status == "approved":
+                owner = session.query(UserAccount).filter_by(
+                    id=organization.owner_user_id,
+                    tenant_id=organization.tenant_id,
+                    status="active",
+                ).with_for_update().one_or_none() if organization.owner_user_id else None
+                membership = session.query(OrganizationMembership).filter_by(
+                    tenant_id=organization.tenant_id,
+                    organization_id=organization.id,
+                    user_id=organization.owner_user_id,
+                    role="owner",
+                    active=True,
+                ).with_for_update().one_or_none() if organization.owner_user_id else None
+                attributes = owner.attributes if owner and isinstance(owner.attributes, dict) else {}
+                if (
+                    owner is None
+                    or membership is None
+                    or attributes.get("email_verified") is not True
+                    or attributes.get("onboarding_completed") is not True
+                ):
+                    return jsonify({"error": "organization_owner_not_ready"}), 409
                 organization.status = "active"
-                settings = dict(organization.settings or {})
-                activation = dict(settings.get("activation") or {})
-                activation.update({
-                    "status": "ACTIVE",
-                    "activated_at": __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat(),
-                    "activated_by_user_id": str(get_current_user().user_id),
-                })
-                settings["activation"] = activation
-                organization.settings = settings
-                if owner is not None:
-                    attributes = dict(owner.attributes or {})
-                    onboarding_activation = dict(attributes.get("onboarding_activation") or {})
-                    onboarding_activation.update({
-                        "status": "ACTIVE",
-                        "activated_at": activation["activated_at"],
-                    })
-                    attributes["onboarding_activation"] = onboarding_activation
-                    owner.attributes = attributes
+                event_type = "activated"
+            else:
+                organization.status = "rejected"
+                event_type = "rejected"
+            session.add(TenantLifecycleEvent(
+                id=f"tenant_lifecycle_{uuid.uuid4().hex[:20]}",
+                tenant_id=organization.tenant_id,
+                organization_id=organization.id,
+                event_type=event_type,
+                reason=(reason.strip() if isinstance(reason, str) and reason.strip() else
+                        "Organization creation approved." if requested_status == "approved" else
+                        "Organization creation rejected."),
+                actor_user_id=reviewer_id,
+                created_at=datetime.now(timezone.utc),
+            ))
+        approval.status = requested_status
+        approval.approver_id = reviewer_id
+        approval.reason = payload.get("reason") or approval.reason
+        approval.reviewed_at = datetime.now(timezone.utc)
+        _record_organization_audit(
+            session,
+            tenant_id=approval.tenant_id,
+            actor_id=reviewer_id,
+            action="organization.approval.reviewed",
+            resource_type="organization_approval",
+            resource_id=approval.id,
+            details={
+                "organization_id": organization_id,
+                "request_type": approval.request_type,
+                "from_status": "pending",
+                "to_status": approval.status,
+                "reason": approval.reason or "Organization approval reviewed.",
+            },
+        )
         session.commit()
         return jsonify({"status": approval.status, "approval": {"id": approval.id, "status": approval.status}}), 200
     finally:

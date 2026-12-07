@@ -53,6 +53,65 @@ PesaGuard currently runs a Flask and SQLAlchemy backend with PostgreSQL as the p
 - A successful response must not claim durable processing when the required persistence step failed.
 - Audit entries are append-only and must not contain secret material.
 
+### Global enforcement contracts
+
+These controls apply at the shared identity, persistence, audit, and worker
+seams, with domain-specific checks at each operation. A generic request
+middleware cannot replace state-transition rules such as approval, transaction
+evidence, or organization eligibility.
+
+- **Deny by default and least privilege:** unknown routes and scopes are denied;
+  customer-facing API keys cannot receive internal or platform-wide permissions.
+  Route mappings are checked against the runtime permission registry.
+- **Tenant isolation and backend authority:** tenant and organization scope come
+  from authenticated identity or verified provider context, never solely from
+  caller-supplied IDs. Detail reads and writes constrain both resource and scope.
+  Frontend visibility is not an authorization check.
+- **Integrity, approval, and evidence:** financial facts are represented
+  immutably or through separate correction/allocation records. Approval-required
+  transitions validate the persisted current state and preserve the original
+  evidence and actor history.
+- **Idempotency and concurrency:** externally retried operations use persisted
+  idempotency identities and database uniqueness; state transitions that can
+  race lock the owning record or claim it atomically.
+- **Traceability and consistent state:** sensitive mutations stage an immutable
+  action record in the same transaction as the state change. External work is
+  dispatched through durable outboxes/queues only after the required state is
+  committed; workers retain retries and failed/dead-letter states.
+- **Fail safely:** unavailable authentication, authorization, audit-signing,
+  tenant state, or required persistence fails closed; no success response is
+  emitted before the durable operation succeeds.
+
+Focused executable contracts live in
+[`test_least_privilege_authorization.py`](../../pesaguard_backend_pipeline/tests/test_least_privilege_authorization.py),
+[`test_phase1_full_integrity.py`](../../pesaguard_backend_pipeline/tests/test_phase1_full_integrity.py),
+[`test_action_audit.py`](../../pesaguard_backend_pipeline/tests/test_action_audit.py),
+[`test_api_idempotency_contract.py`](../../pesaguard_backend_pipeline/tests/test_api_idempotency_contract.py),
+and [`test_workflow_scheduler.py`](../../pesaguard_backend_pipeline/tests/test_workflow_scheduler.py).
+These suites do not replace PostgreSQL/Redis/Kafka integration checks or
+route-by-route object authorization and production verification.
+
+### Versioning and compatibility
+
+- `/api/v1` is the canonical public API prefix. Any unversioned or legacy route is a compatibility alias and must be documented and covered by contract tests.
+- Changes within a version must remain backward compatible. Breaking request, response, or authorization changes require a new major API version.
+- Before removing an alias or version, publish migration guidance and a sunset date; return deprecation metadata during the transition.
+- Keep the implementation-derived OpenAPI contract and compatibility tests aligned with the routes actually registered by the application.
+
+### Repository implementation status
+
+The shared request boundary now enforces a bounded read for bodies without a declared
+`Content-Length`; production and staging rate limiters fail closed when distributed
+Redis limiting is unavailable; the transaction-create contract rejects undeclared
+fields; machine API keys and service/API-client identities bind to an active
+organization stored in trusted credentials; and webhook/on-call processing failures
+return or retain sanitized errors. Focused regression tests cover these controls.
+
+This is not a security certification. The full route-to-permission and object-level
+authorization inventory, PostgreSQL/Redis concurrency checks, provider-specific
+integration tests, and production/staging verification remain release gates. See
+the [security implementation tracker](./IMPLEMENTATION_TRACKER.md).
+
 ## Security and privacy
 
 Use least privilege, short-lived credentials, hashed API keys, explicit scopes, expiry, revocation, rotation, and last-used metadata. Redact sensitive fields at logging boundaries. Apply retention and archival policies by tenant, legal hold, and residency requirements.

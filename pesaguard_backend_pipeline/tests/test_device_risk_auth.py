@@ -72,13 +72,14 @@ def _clean(email: str, tenant_id: str):
         session.commit()
 
 
-def _create_user(client, username: str, email: str, tenant_id: str):
+def _create_user(client, username: str, email: str) -> str:
     registration = client.post(
         "/auth/register",
-        json={"username": username, "email": email, "password": "StrongPass123!", "tenant_id": tenant_id, "terms_accepted": True},
+        json={"username": username, "email": email, "password": "StrongPass123!", "terms_accepted": True},
     )
     assert registration.status_code == 201
     payload = registration.get_json()
+    tenant_id = payload["user"]["tenant_id"]
     verification = client.post(
         "/auth/verify-email",
         json={"email": email, "token": payload["verification_token"], "tenant_id": tenant_id},
@@ -88,6 +89,7 @@ def _create_user(client, username: str, email: str, tenant_id: str):
         account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
         account.attributes = {**(account.attributes or {}), "onboarding_completed": True}
         session.commit()
+    return tenant_id
 
 
 def _login(
@@ -119,7 +121,7 @@ def test_new_device_login_queues_catalog_alert_and_familiar_device_keeps_existin
     tenant_id = "new-device-email-tenant"
     email = "new-device-email@example.com"
     _clean(email, tenant_id)
-    _create_user(client, "new-device-email", email, tenant_id)
+    tenant_id = _create_user(client, "new-device-email", email)
     legacy_alerts = []
     monkeypatch.setattr(
         advanced_features,
@@ -169,11 +171,11 @@ def test_device_registry_lifecycle_and_owner_scoping(client):
     other_email = "device-other@example.com"
     _clean(email, tenant_id)
     _clean(other_email, tenant_id)
-    _create_user(client, "device-owner", email, tenant_id)
-    _create_user(client, "device-other", other_email, tenant_id)
+    tenant_id = _create_user(client, "device-owner", email)
+    other_tenant_id = _create_user(client, "device-other", other_email)
 
     first = _login(client, email, tenant_id, "shared-browser-id")
-    other = _login(client, other_email, tenant_id, "shared-browser-id")
+    other = _login(client, other_email, other_tenant_id, "shared-browser-id")
     assert first.status_code == other.status_code == 200
     first_payload = first.get_json()
     first_headers = {"Authorization": f"Bearer {first_payload['access_token']}"}
@@ -263,7 +265,7 @@ def test_device_registry_lifecycle_and_owner_scoping(client):
     assert _login(client, email, tenant_id, "shared-browser-id").status_code == 403
 
     _clean(email, tenant_id)
-    _clean(other_email, tenant_id)
+    _clean(other_email, other_tenant_id)
 
 
 def test_login_risk_policy_uses_email_step_up_or_blocks(client, monkeypatch):
@@ -272,8 +274,8 @@ def test_login_risk_policy_uses_email_step_up_or_blocks(client, monkeypatch):
     compromised_email = "risk-compromised@example.com"
     _clean(stepup_email, tenant_id)
     _clean(compromised_email, tenant_id)
-    _create_user(client, "risk-stepup", stepup_email, tenant_id)
-    _create_user(client, "risk-compromised", compromised_email, tenant_id)
+    tenant_id = _create_user(client, "risk-stepup", stepup_email)
+    compromised_tenant_id = _create_user(client, "risk-compromised", compromised_email)
     delivered_codes = {}
 
     def capture_login_otp(**kwargs):
@@ -285,7 +287,7 @@ def test_login_risk_policy_uses_email_step_up_or_blocks(client, monkeypatch):
     with SessionLocal() as session:
         stepup = session.query(UserAccount).filter_by(email=stepup_email, tenant_id=tenant_id).one()
         stepup.attributes = {**(stepup.attributes or {}), "failed_login_count": 3}
-        compromised = session.query(UserAccount).filter_by(email=compromised_email, tenant_id=tenant_id).one()
+        compromised = session.query(UserAccount).filter_by(email=compromised_email, tenant_id=compromised_tenant_id).one()
         compromised.attributes = {**(compromised.attributes or {}), "credential_compromised": True}
         session.commit()
 
@@ -310,20 +312,20 @@ def test_login_risk_policy_uses_email_step_up_or_blocks(client, monkeypatch):
     assert verified.status_code == 200
     assert verified.get_json()["access_token"]
 
-    blocked = _login(client, compromised_email, tenant_id, "new-compromised-device", "192.0.2.101")
+    blocked = _login(client, compromised_email, compromised_tenant_id, "new-compromised-device", "192.0.2.101")
     assert blocked.status_code == 403
     assert blocked.get_json()["error"] == "login_blocked_for_review"
     repeated = _login(
         client,
         compromised_email,
-        tenant_id,
+        compromised_tenant_id,
         "new-compromised-device",
         "192.0.2.101",
     )
     assert repeated.status_code == 403
     with SessionLocal() as session:
         alert = session.query(CommunicationNotification).filter_by(
-            tenant_id=tenant_id,
+            tenant_id=compromised_tenant_id,
             recipient=compromised_email,
             template_id="email.catalog.suspicious_sign_in",
         ).one()
@@ -331,19 +333,19 @@ def test_login_risk_policy_uses_email_step_up_or_blocks(client, monkeypatch):
         assert "possible credential compromise" in alert.metadata_json["text"]
         assert "not proof" in alert.metadata_json["text"]
         assert session.query(CommunicationOutboxEntry).filter_by(
-            tenant_id=tenant_id,
+            tenant_id=compromised_tenant_id,
             notification_id=alert.id,
         ).count() == 1
 
     _clean(stepup_email, tenant_id)
-    _clean(compromised_email, tenant_id)
+    _clean(compromised_email, compromised_tenant_id)
 
 
 def test_login_email_otp_delivery_failure_is_reported_and_can_be_retried(client, monkeypatch):
     tenant_id = "device-risk-delivery-tenant"
     email = "risk-delivery@example.com"
     _clean(email, tenant_id)
-    _create_user(client, "risk-delivery", email, tenant_id)
+    tenant_id = _create_user(client, "risk-delivery", email)
     with SessionLocal() as session:
         account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
         account.attributes = {**(account.attributes or {}), "failed_login_count": 3}
@@ -447,7 +449,7 @@ def test_risk_assessment_derives_location_travel_time_compromise_and_ip_signals(
     tenant_id = "derived-risk-signals-tenant"
     email = "derived-risk-signals@example.com"
     _clean(email, tenant_id)
-    _create_user(client, "derived-risk-signals", email, tenant_id)
+    tenant_id = _create_user(client, "derived-risk-signals", email)
     now = datetime(2026, 10, 2, 16, 0, tzinfo=timezone.utc)
     monkeypatch.setattr("app_4_advanced_features._now_utc", lambda: now)
     monkeypatch.setenv(
@@ -548,7 +550,7 @@ def test_device_trust_requires_mfa_and_logout_all_ends_all_sessions(client, monk
     email = f"device-lifecycle-{suffix}@example.com"
     organization_id = f"device-lifecycle-organization-{suffix}"
     _clean(email, tenant_id)
-    _create_user(client, "device-lifecycle", email, tenant_id)
+    tenant_id = _create_user(client, "device-lifecycle", email)
 
     with SessionLocal() as session:
         account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
@@ -672,7 +674,7 @@ def test_revoking_last_mfa_factor_queues_disabled_email(client, monkeypatch):
     tenant_id = f"mfa-disable-{suffix}"
     email = f"mfa-disable-{suffix}@example.com"
     _clean(email, tenant_id)
-    _create_user(client, "mfa-disable-user", email, tenant_id)
+    tenant_id = _create_user(client, "mfa-disable-user", email)
 
     initial_login = _login(client, email, tenant_id, "mfa-disable-device")
     assert initial_login.status_code == 200

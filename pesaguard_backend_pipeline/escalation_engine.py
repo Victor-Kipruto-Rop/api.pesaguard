@@ -302,9 +302,13 @@ class EscalationEngine:
                 "rule": rule["name"],
                 "response_status": response.status_code,
             }
-        except Exception as exc:
-            logger.error("Webhook delivery failed for rule '%s' at %s: %s", rule["name"], webhook_url, exc)
-            return {"status": "webhook_error", "reason": str(exc)}
+        except requests.RequestException as exc:
+            logger.error(
+                "Webhook delivery failed for rule '%s' (error_type=%s)",
+                rule["name"],
+                type(exc).__name__,
+            )
+            return {"status": "webhook_error", "reason": "delivery_failed"}
 
     def _get_on_call_operator(
         self,
@@ -393,6 +397,7 @@ class EscalationEngine:
             incident = Discrepancy(
                 id=f"webhook_health_{webhook_id or 'all'}_{int(now.timestamp())}",
                 tenant_id=tenant_id,
+                source_type="operational",
                 severity="critical" if failure_rate > 0.5 else "warning",
                 anomaly_type="webhook_delivery_failure",
                 status="needs_review",
@@ -446,6 +451,7 @@ class EscalationEngine:
             incident = Discrepancy(
                 id=f"queue_backlog_{int(now.timestamp())}",
                 tenant_id=tenant_id,
+                source_type="operational",
                 severity="critical" if dead_letter_count > backlog_threshold * 2 else "warning",
                 anomaly_type="queue_backlog",
                 status="needs_review",

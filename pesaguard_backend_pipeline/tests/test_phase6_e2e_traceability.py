@@ -1,4 +1,4 @@
-"""Hermetic end-to-end traceability: gateway -> PostgreSQL -> Kafka -> consumer
+"""Hermetic end-to-end traceability: gateway -> database -> Kafka -> consumer
 -> reconciliation -> notification.
 
 Verifies that one trace identity (trace_id + correlation_id + transaction_id)
@@ -6,9 +6,8 @@ survives every boundary: it appears in emitted structured logs, in Kafka message
 headers (W3C traceparent), in the observability context after the consumer hop,
 and in the persisted reconciliation audit record.
 
-The test uses the real Flask gateway, real SQLAlchemy persistence, real producer/
-consumer/reconciliation modules, and a captured fake Kafka transport so it runs
-without live infrastructure.
+The test uses the Flask gateway, SQLAlchemy with SQLite, and the production
+producer, consumer, and reconciliation modules with a captured Kafka transport.
 """
 
 from __future__ import annotations
@@ -44,7 +43,7 @@ def gateway(monkeypatch):
         webhook_app.event_store._ensure_ready()
         session = webhook_app.event_store.Session()
         try:
-            from models import Organization, PaymentProvider
+            from models import MpesaIntegration, MpesaServiceConfiguration, Organization, PaymentProvider
 
             session.add(Organization(
                 id="org-tenant-a",
@@ -59,9 +58,19 @@ def gateway(monkeypatch):
                 name="Safaricom M-Pesa",
                 provider_type="mpesa",
                 status="active",
+                connection_status="connected",
                 account_configuration={"business_short_code": "123456"},
             )
             session.merge(provider)
+            session.add(MpesaIntegration(
+                id="trace-c2b", tenant_id="tenant-a", organization_id="org-tenant-a",
+                provider_id=provider.id, account_type="PAYBILL", environment="sandbox", shortcode="123456",
+            ))
+            session.add(MpesaServiceConfiguration(
+                id="trace-c2b-service", tenant_id="tenant-a", organization_id="org-tenant-a",
+                integration_id="trace-c2b", service_code="C2B", enabled=True,
+                operational_status="ENABLED", authorization_status="VERIFIED", verification_status="VERIFIED",
+            ))
             session.commit()
         finally:
             session.close()
@@ -91,7 +100,7 @@ def test_gateway_to_notification_trace_survives_every_boundary(monkeypatch, capl
     caplog.set_level(logging.INFO)
     # normalize_identifier() (ingestion.py) upper-cases every provider transaction
     # id on the way in, so the id used throughout this test must already be
-    # upper-case or the "PostgreSQL boundary" query below won't find the row
+    # upper-case or the database boundary query below won't find the row
     # the gateway actually wrote.
     transaction_id = f"E2E-TRACE-{uuid.uuid4().hex[:10].upper()}"
     trace_id = uuid.uuid4().hex
@@ -145,7 +154,7 @@ def test_gateway_to_notification_trace_survives_every_boundary(monkeypatch, capl
     drain_result = api_core_jobs.drain_mpesa_callback_inbox(limit=10)
     assert drain_result["processed"] == 1
 
-    # 2. PostgreSQL boundary: transaction and audit rows persisted.
+    # 2. Database boundary: transaction and audit rows persisted.
     store = gateway.event_store
     session = store.Session()
     try:
@@ -157,6 +166,7 @@ def test_gateway_to_notification_trace_survives_every_boundary(monkeypatch, capl
             .one_or_none()
         )
         assert transaction is not None, "gateway did not persist the transaction"
+        transaction_record_id = transaction.id
         audit_event = (
             session.query(AuditEvent)
             .filter(AuditEvent.details.like(f"%{transaction_id}%"))
@@ -168,6 +178,7 @@ def test_gateway_to_notification_trace_survives_every_boundary(monkeypatch, capl
 
     # 3. Kafka boundary: drain the durable outbox through the producer and
     #    capture the message exactly as a broker would receive it.
+    from data_protection import unprotect_payload
     from producer import publish_transaction_event
 
     claimed = store.claim_outbox_batch(limit=10)
@@ -190,7 +201,7 @@ def test_gateway_to_notification_trace_survives_every_boundary(monkeypatch, capl
         SimpleNamespace(get_producer=lambda: CapturingProducer(), reset_producer=lambda: None),
     )
     for row in claimed:
-        publish_transaction_event(row["topic"], row["payload"])
+        publish_transaction_event(row["topic"], unprotect_payload(row["payload"]))
         store.mark_outbox_published(row["id"])
 
     assert captured, "nothing was published to Kafka"
@@ -229,33 +240,23 @@ def test_gateway_to_notification_trace_survives_every_boundary(monkeypatch, capl
     assert get_observability_context()["trace_id"] == trace_id
 
     # 5. Reconciliation boundary: persist the outcome with the real
-    #    _persist_atomically, then require the persisted audit record to carry
+    #    broker message handler, then require the persisted audit record to carry
     #    the gateway trace identity.
-    import reconciliation_job
     from action_audit import ActionAuditEntry
-    from action_audit import Base as AuditBase
-    from models import Base as ModelsBase
-    from sqlalchemy import create_engine
-    from sqlalchemy.orm import sessionmaker
-
-    engine = create_engine(f"sqlite:///{os.path.join(tempfile.gettempdir(), f'pesaguard-e2e-{uuid.uuid4().hex}.db')}")
-    ModelsBase.metadata.create_all(engine)
-    AuditBase.metadata.create_all(engine)
-    monkeypatch.setattr(reconciliation_job, "AuditSession", sessionmaker(bind=engine, expire_on_commit=False))
-
-    persist_result = reconciliation_job._persist_atomically(
-        payload,
-        {"status": "missing_payment", "anomalies": ["missing_payment"]},
-        transaction_id,
-        "tenant-a",
+    broker_message = SimpleNamespace(
+        value=captured[0]["value"],
+        headers=captured[0]["headers"],
     )
-    assert persist_result is not None
+    registry = SimpleNamespace(get_connector=lambda _tenant_id: None)
+    assert reconciliation_job.process_polled_batch(
+        {"transactions": [broker_message]}, None, None, registry,
+    ) == {"processed": 1, "failed": 0}
 
-    audit_session = sessionmaker(bind=engine, expire_on_commit=False)()
+    audit_session = store.Session()
     try:
         audit_row = (
             audit_session.query(ActionAuditEntry)
-            .filter(ActionAuditEntry.resource_id == transaction_id)
+            .filter_by(resource_id=transaction_record_id, actor="reconciliation_job")
             .one_or_none()
         )
         assert audit_row is not None, "reconciliation did not persist an audit record"
@@ -263,7 +264,6 @@ def test_gateway_to_notification_trace_survives_every_boundary(monkeypatch, capl
         assert audit_row.correlation_id == correlation_id
     finally:
         audit_session.close()
-        engine.dispose()
 
     # 6. Notification boundary: route the discrepancy through the real
     #    AlertingConsumer/AlertingService with a captured channel.

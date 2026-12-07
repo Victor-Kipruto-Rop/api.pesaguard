@@ -509,6 +509,7 @@ def telemetry_snapshot() -> Dict[str, Any]:
             "db_locks": 0,
             "db_deadlocks": 0,
             "cpu_percent": 0.0,
+            "disk_percent": 0.0,
             "ram_percent": 0.0,
             "iops": 0.0,
             "event_retries": local["event_retries"],
@@ -847,6 +848,7 @@ def _query_live_metrics() -> Dict[str, Any]:
                 psutil = importlib.import_module("psutil")
                 metrics_data["cpu_percent"] = psutil.cpu_percent(interval=None)
                 metrics_data["ram_percent"] = psutil.virtual_memory().percent
+                metrics_data["disk_percent"] = psutil.disk_usage("/").percent
                 metrics_data["iops"] = float(sum(psutil.disk_io_counters()[:2])) if psutil.disk_io_counters() else 0.0
             except (ImportError, AttributeError, TypeError):
                 # psutil is optional. CPU, RAM, and IOPS remain zero when it is
@@ -977,6 +979,7 @@ def build_metrics_payload() -> str:
         Gauge("pesaguard_db_deadlocks_total", "Database deadlocks", registry=registry).set(live_data.get("db_deadlocks", 0))
         Gauge("pesaguard_cpu_percent", "Host CPU utilization", registry=registry).set(live_data.get("cpu_percent", 0.0))
         Gauge("pesaguard_ram_percent", "Host RAM utilization", registry=registry).set(live_data.get("ram_percent", 0.0))
+        Gauge("pesaguard_disk_percent", "Host disk utilization", registry=registry).set(live_data.get("disk_percent", 0.0))
         Gauge("pesaguard_iops", "Host disk IO operations", registry=registry).set(live_data.get("iops", 0.0))
         event_retries = Counter("pesaguard_event_retries_total", "Event retry count", registry=registry)
         event_retries.inc(live_data["event_retries"])
@@ -1171,6 +1174,12 @@ def build_metrics_payload() -> str:
         f"pesaguard_kafka_consumer_lag {live_data['kafka_consumer_lag']}",
         "# TYPE pesaguard_kafka_consumer_lag_max gauge",
         f"pesaguard_kafka_consumer_lag_max {live_data['kafka_consumer_lag_max']}",
+        "# HELP pesaguard_ram_percent Host RAM utilization",
+        "# TYPE pesaguard_ram_percent gauge",
+        f"pesaguard_ram_percent {live_data.get('ram_percent', 0.0)}",
+        "# HELP pesaguard_disk_percent Host disk utilization",
+        "# TYPE pesaguard_disk_percent gauge",
+        f"pesaguard_disk_percent {live_data.get('disk_percent', 0.0)}",
         "# HELP pesaguard_transaction_outbox_pending Transaction outbox rows awaiting publication",
         "# TYPE pesaguard_transaction_outbox_pending gauge",
         f"pesaguard_transaction_outbox_pending {live_data['transaction_outbox_pending']}",

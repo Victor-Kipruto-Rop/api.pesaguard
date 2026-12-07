@@ -429,9 +429,9 @@ class RateLimiter:
     def __init__(self, default_max_per_minute: int = 30, *, fail_closed: Optional[bool] = None):
         self.max_requests_per_minute = default_max_per_minute
         # Authentication and webhook protection must never silently downgrade to
-        # per-process limits in production. Tests/development can explicitly opt in
+        # per-process limits in deployed environments. Tests/development can opt in
         # to the in-memory fallback with fail_closed=False.
-        self.fail_closed = runtime_environment() == "production" if fail_closed is None else fail_closed
+        self.fail_closed = runtime_environment() in {"production", "staging"} if fail_closed is None else fail_closed
         self._memory = TokenBucketRateLimiter(default_max_per_minute=default_max_per_minute)
         self._redis = RedisRateLimiter() if ENABLE_REDIS_RATE_LIMITING else None
 

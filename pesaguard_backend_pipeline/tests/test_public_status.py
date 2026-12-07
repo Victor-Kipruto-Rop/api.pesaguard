@@ -38,6 +38,12 @@ import public_status
 import public_status_operations
 
 
+@pytest.fixture(autouse=True)
+def _production_email_urls(monkeypatch):
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "production")
+    monkeypatch.setenv("PESAGUARD_PUBLIC_API_BASE_URL", "https://api.pesaguard.co.ke")
+
+
 @pytest.fixture()
 def public_status_client(monkeypatch):
     monkeypatch.setenv("JWT_SECRET_KEY", "test-status-signing-secret-with-32-bytes")

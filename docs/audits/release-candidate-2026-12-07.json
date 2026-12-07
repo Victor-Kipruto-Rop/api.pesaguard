@@ -1,0 +1,1457 @@
+{
+  "base_commit": "312740255c139ebae825afb86be2e797ce1a63c5",
+  "branch": "chore/pre-restructure-snapshot",
+  "description": "Working-tree candidate inventory before release planning documents; includes pre-existing changes. Not a reviewed or committed release.",
+  "files": [
+    {
+      "path": ".dockerignore",
+      "state": "modified",
+      "sha256": "32896dba42ec013aea5b0bc23c4b13e52f55e8c5ede8ed7266f666bb89f2c7d6"
+    },
+    {
+      "path": ".env.example",
+      "state": "modified",
+      "sha256": "54f73098af9a86cfb7de32b81c2fd573378401337d9d1e7d7ad1bc3cdf0e6dd7"
+    },
+    {
+      "path": ".env.production.example",
+      "state": "modified",
+      "sha256": "2de3241f192837574a1d91a6ca2c5bb810e1404ee3d27f4699c28df4fd1d277a"
+    },
+    {
+      "path": ".env.staging.example",
+      "state": "modified",
+      "sha256": "67507c6f2a42fc4e998333925c5a09fa946f33a06d0a612493b3311c4c771180"
+    },
+    {
+      "path": ".github/workflows/ci.yml",
+      "state": "modified",
+      "sha256": "cb169ce8690e1a55d38703f28174af6746963ea33438dfe8e49c160ddca07511"
+    },
+    {
+      "path": ".github/workflows/integration-services.yml",
+      "state": "modified",
+      "sha256": "b84aa192a4018e95b9b690325a443318a83b1f2a32fda902a18d82565e9ecacc"
+    },
+    {
+      "path": ".github/workflows/python-publish.yml",
+      "state": "modified",
+      "sha256": "e71fe76dc9302ddd8b97bee4b005ba79b5df27fae3a58eac6e13800ea62bc777"
+    },
+    {
+      "path": ".gitlab-ci.yml",
+      "state": "modified",
+      "sha256": "ca6cd29f75074cee59b27c404df7bd6f5305f5cabe336e23e40cc63dff05e34f"
+    },
+    {
+      "path": "GLOSSARY.md",
+      "state": "modified",
+      "sha256": "186104feef6f80d8d84f5fc0ad82be1b494a710281e9395cfef6e0cdd61a565d"
+    },
+    {
+      "path": "conftest.py",
+      "state": "modified",
+      "sha256": "d97a6f549b1c926e217b78f92bd5bd3430651f3352cc2ba89381ab382f8acc3b"
+    },
+    {
+      "path": "docs/adr/0004-tenant-and-platform-administrator-boundary.md",
+      "state": "untracked",
+      "sha256": "22510b6ddc07e308af94dc4ac6fe14c36f11d53ad5ac1ac3d62b3151d00aac34"
+    },
+    {
+      "path": "docs/adr/0005-expected-payment-evidence-allocations.md",
+      "state": "untracked",
+      "sha256": "946bb8ca725a5c566a37a3e87ccbc326e2d528699349279b5d42bf5beb66c102"
+    },
+    {
+      "path": "docs/api/AUTHENTICATION.md",
+      "state": "modified",
+      "sha256": "b92edab840d23d59d096f28a5b94477bbd68a667baa9b6d12388e0cd409d2e70"
+    },
+    {
+      "path": "docs/api/openapi.implemented.json",
+      "state": "modified",
+      "sha256": "89bd2fa7d147d4f19b5e5fb8fd374f58a6a71a319dc996a0ff78964c11213552"
+    },
+    {
+      "path": "docs/api/openapi.json",
+      "state": "modified",
+      "sha256": "fdffab0a93b04782331e6cd02b52cf21fc151d92fe4fde3104004c080d6b6742"
+    },
+    {
+      "path": "docs/audits/api-current-state-audit-2026-12-07.md",
+      "state": "untracked",
+      "sha256": "893fb007ead2ae61752ef867f02f6a0686aad1183abbda6f7f8a168abbbf394e"
+    },
+    {
+      "path": "docs/audits/email-cta-url-audit.md",
+      "state": "untracked",
+      "sha256": "c0990ceb54718de36b3b7cffaa9a0fcffd1a9a8dfc971acece7a51754ebfd616"
+    },
+    {
+      "path": "docs/dashboard/WORKFLOW_API_CONTRACT.md",
+      "state": "modified",
+      "sha256": "ac9d2aaa96900563b0eeb0b90a470206655c7432aa216a2a1ddd9d1013643ba8"
+    },
+    {
+      "path": "docs/domains/audit/AUDIT_EVENTS.md",
+      "state": "modified",
+      "sha256": "f769329929c36c09c75facfbdc11d15fc1b015a5729ef3e4b2589dfbdd31285a"
+    },
+    {
+      "path": "docs/email/organization-onboarding-email-catalog.md",
+      "state": "modified",
+      "sha256": "da9a6278f108fe06e0caea16d37f124f5de25ff7374d1f4fc38297d11871f47f"
+    },
+    {
+      "path": "docs/email/organization-onboarding-email-testing.md",
+      "state": "modified",
+      "sha256": "529acec91189dbbe5e193456190030f6509269396962b3978e5942a77c856f1a"
+    },
+    {
+      "path": "docs/integrations/communications/EMAIL_CATALOG_IMPLEMENTATION_AUDIT.md",
+      "state": "modified",
+      "sha256": "f61e06c111ba771de2b057eb4d654b7fcdbcd0a96e8df08fde65bdfc7bda8dec"
+    },
+    {
+      "path": "docs/integrations/communications/RESEND_EMAIL_NOTIFICATIONS.md",
+      "state": "modified",
+      "sha256": "49571a4dbea86310293d118f42b3429f3bd04539e06b36d63961a81b4f17b96f"
+    },
+    {
+      "path": "docs/integrations/mpesa/CALLBACKS.md",
+      "state": "modified",
+      "sha256": "689a1566e5001a867f4c877a7615f78df320e08152ebfae117bfdd7d3ddfdde1"
+    },
+    {
+      "path": "docs/integrations/mpesa/IMPLEMENTATION_STATUS.md",
+      "state": "modified",
+      "sha256": "b97567ded4e4eb5885c6d3231e2afb56c23ca8f186e189becf6330870749575d"
+    },
+    {
+      "path": "docs/onboarding/PENDING_APPLICATION_PORTAL.md",
+      "state": "modified",
+      "sha256": "65217baed5cc89e7d6e77ae2e49700e08ca74ea605d7990a4a4fbfbd41f18640"
+    },
+    {
+      "path": "docs/onboarding/REQUEST_ACCESS_MANAGEMENT_AUDIT.md",
+      "state": "untracked",
+      "sha256": "ad81058ce8c58b1d234b4ed30427e3c6de08634697f973ee8015d5034db59d16"
+    },
+    {
+      "path": "docs/operations/DISASTER_RECOVERY.md",
+      "state": "modified",
+      "sha256": "e8f434745b07832a3b692905b31714f779e080a8106c42ea024a41d5c8e63e4c"
+    },
+    {
+      "path": "docs/operations/MONITORING.md",
+      "state": "modified",
+      "sha256": "776755185aea2fc4b9f506c42bd5d1bd5b589d2e00f7b9c530dd5ce3667473a4"
+    },
+    {
+      "path": "docs/product/RECONCILIATION_WORKFLOW.md",
+      "state": "modified",
+      "sha256": "38a3483438a6db0f7043e1fe5929591fafa1f2e89a29a29dee84145d1bcd9406"
+    },
+    {
+      "path": "docs/security/API_SECURITY.md",
+      "state": "modified",
+      "sha256": "e72a747f03948125da922e3fd363bf62895775c29485d201f75823a2c4751773"
+    },
+    {
+      "path": "docs/security/AUDIT_LOGGING.md",
+      "state": "modified",
+      "sha256": "e8980eb279bfea309decb521b470d2d5132988fc9e573d4a6ddb17069cb5300a"
+    },
+    {
+      "path": "docs/security/IMPLEMENTATION_TRACKER.md",
+      "state": "modified",
+      "sha256": "daae88a7c70906efa1eb82a91357ecb6539c70497bc89117024e1f44fe4ed0a5"
+    },
+    {
+      "path": "infra/configure.py",
+      "state": "modified",
+      "sha256": "87a7d63e90320daa62ba7cb68a079eae9f15e3f28bb1ed93d792d925a8c5799b"
+    },
+    {
+      "path": "infra/docker/Dockerfile",
+      "state": "modified",
+      "sha256": "304ce58c83e34c3e043bc9a5ec654dd528f7aaa449e4efb972084715fa2eb73e"
+    },
+    {
+      "path": "infra/docker/Dockerfile.worker",
+      "state": "modified",
+      "sha256": "a5b59a9da4beadc76de8a005968c716effc81d132c51927bc812ee5362916bc2"
+    },
+    {
+      "path": "infra/docker/docker-compose.production.yml",
+      "state": "modified",
+      "sha256": "3d1782658366034843536ae169a0a9f7df5bdb30194234855250eee7df0c3260"
+    },
+    {
+      "path": "infra/docker/docker-compose.yml",
+      "state": "modified",
+      "sha256": "e030321ba21d231d196614b873916bb124d3f8ed9a0d4611f3708f4176a59e39"
+    },
+    {
+      "path": "infra/docker/nginx.conf",
+      "state": "modified",
+      "sha256": "80418ee9ee2a4cab715bafce925f381294f30f627e75d4edc584b5bd56b89956"
+    },
+    {
+      "path": "infra/nginx/pesaguard-api.conf",
+      "state": "modified",
+      "sha256": "2d3db43e2d16399926e31a2e3d8b044c3fbf56d8eefab00114851b15b4b409b1"
+    },
+    {
+      "path": "infra/service_env.py",
+      "state": "modified",
+      "sha256": "61d52eac8e06cf0786ee5d02e312e80ee46d3dd013d7d966c7b10c672aaca7b9"
+    },
+    {
+      "path": "monitoring/alerts.yml",
+      "state": "modified",
+      "sha256": "e24a9f7c60d7ef2658f700d84d5bd21ef935c8671b34d7f7e6dd35e5e0c32703"
+    },
+    {
+      "path": "performance/benchmarks/reconciliation.py",
+      "state": "modified",
+      "sha256": "133c0e7e6d648b7c8616d339e8a3c249510b620b4b1aadcbea8dfc7975dbd6ef"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/alembic/versions/20261257_expand_org_invitation_roles.py",
+      "state": "untracked",
+      "sha256": "a1728b3e9d10677a137e4a45f6cff319e89795a9cc94ad1d66b9c63a83118fbb"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/alembic/versions/20261258_org_invitation_recipient_name.py",
+      "state": "untracked",
+      "sha256": "4d8283ebe4663e19126f029441fc69084094384d447f781faf4f2b879eccbb52"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/alembic/versions/20261259_google_invitation_signup.py",
+      "state": "untracked",
+      "sha256": "25b022370cb4b10a03bf3f1e967c263b8439318289e0abc1c88aa9f634cc3e6f"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/alembic/versions/20261260_canonical_four_roles.py",
+      "state": "untracked",
+      "sha256": "8e60eac7f6e5d770890130573ed944460af5da92c046c18feb80585cb94f925e"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/alembic/versions/20261261_scope_workflows_and_imports_to_organizations.py",
+      "state": "untracked",
+      "sha256": "96f8d1afd1e6e9324cd683597a0593e2e0acf14209a23d894b52e51d05a47dca"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/alembic/versions/20261262_application_withdrawal_cancellation.py",
+      "state": "untracked",
+      "sha256": "871e580093102f5da5ca77588db17dda7a127638ce9fdd5d7ed8750b107280ed"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/alembic/versions/20261263_access_request_role.py",
+      "state": "untracked",
+      "sha256": "53ac3f30fd89df8863a07a21ef628927498791f6a197d44b87878870ac0d4568"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/alembic/versions/20261264_access_request_fulfillment.py",
+      "state": "untracked",
+      "sha256": "d92fef0daaebdc280019b67d3984e010c451ac2445a26d50fdf20a8bd7d86deb"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/alembic/versions/20261265_access_request_lifecycle.py",
+      "state": "untracked",
+      "sha256": "287db3ea59379ba9671a0a19afd0fc02eda03716f70c764fe2de058101d23b74"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/alembic/versions/20261265_membership_access_requests.py",
+      "state": "untracked",
+      "sha256": "5e657210ca990d25b9e3e82b7aebc0945dfb0486473dcf135ae1e7bcacf26fc3"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/alembic/versions/20261266_account_lifecycle_and_membership_unique.py",
+      "state": "untracked",
+      "sha256": "2580064d484e8def8db9b337ef94f9aaf80230439ec35e5e36205f7b38c3e417"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/alembic/versions/20261267_merge_access_request_lifecycle.py",
+      "state": "untracked",
+      "sha256": "cc712cfa704cadd5688f309248db9768580375b609b6fa7d9f152c0c65e6579f"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/alembic/versions/20261267_organization_lifecycle_integrity.py",
+      "state": "untracked",
+      "sha256": "12795ede083c0e29c88322805182eaff1125bed867f4ac7794864991223995f4"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/alembic/versions/20261268_merge_lifecycle_heads.py",
+      "state": "untracked",
+      "sha256": "685a4370308e36529aa93dcb4722cc57a99f2cda5f30e0acd33c1b4eea9079d8"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/alembic/versions/20261269_transaction_organization_integrity.py",
+      "state": "untracked",
+      "sha256": "c15e488dd5ab04750d98363cd51e0bbbdd05c8d2f2a4f39e48e4a6d5354a14cc"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/alembic/versions/20261270_auditable_reconciliation_runs.py",
+      "state": "untracked",
+      "sha256": "2fd41edefd49b711305ba408fc629e4ceea04db25b2ae1912cfb855b9cd6c42f"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/alembic/versions/20261270_import_deduplication_and_retry.py",
+      "state": "untracked",
+      "sha256": "d44cb7abf6183faf7205c5e148ead530251475d76b19ae70b630071413c78a2a"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/alembic/versions/20261271_merge_import_and_reconciliation_heads.py",
+      "state": "untracked",
+      "sha256": "f5833605c5c848f7b90c3e9d27d431c0adfd07e4beca6e07366617cea7740698"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/alembic/versions/20261272_data_quality_review_and_rule_versions.py",
+      "state": "untracked",
+      "sha256": "bd2204706edfd84dde9c9c59aca138460a87cdd7c4b7293296d40c2ae6e59f49"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/alembic/versions/20261272_expected_payment_controls.py",
+      "state": "untracked",
+      "sha256": "bab77e43f37d28d88ce17797fba1ae297473253e7394b441c625ba04bc7ec3da"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/alembic/versions/20261273_investigation_exception_integrity.py",
+      "state": "untracked",
+      "sha256": "a2066ac72a7e7befae8c1ee04ffa539f89b33a3d7aa8f57a6aa34a362d7f3144"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/alembic/versions/20261274_expired_report_runs.py",
+      "state": "untracked",
+      "sha256": "f07bbadd5d6f867cba5a8121185d39ff2779022b65a326aa09808c3ebf81c999"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/alembic/versions/20261275_import_worker_leases.py",
+      "state": "untracked",
+      "sha256": "b00ba5e489f9ca6a5b10c0f1bd3174d57a1abba343be9b1c5ac15e086226490b"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/alembic/versions/20261276_account_lifecycle_requests.py",
+      "state": "untracked",
+      "sha256": "f3eef69b169c024b95536d5500913e88de03c339288d6f294c823edc04fa6ab6"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/alembic/versions/20261277_account_identity_lifecycle_states.py",
+      "state": "untracked",
+      "sha256": "7013fd7102502c76d6b8439319e706f5145880c5cbad5f1cd88c02be78c9437a"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/alembic/versions/20261278_add_risk_rules.py",
+      "state": "untracked",
+      "sha256": "0b4015c6eec5e72791b856375d1ab89a18cf2fe09506990ca95ebc8c088409b5"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/alembic/versions/20261279_risk_rule_execution_and_simulations.py",
+      "state": "untracked",
+      "sha256": "2ea4d95948e0a8092205ebad51b772b8162566cb1fa9dab545a2ebee25120da1"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/alembic/versions/20261280_reconciliation_transaction_records.py",
+      "state": "untracked",
+      "sha256": "0a85cfca5bf26284e702814ed9372ab82dc14f529592f1a5f2def74694be1463"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/alerting_service.py",
+      "state": "modified",
+      "sha256": "c68e6e9e3c9fa99e84ba8ce37d79f72561e14a39c662aadd7761bac65bf8b816"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/api/dashboard_app.py",
+      "state": "modified",
+      "sha256": "d0a8b97cd63c7711ffcac22743310a52e32c06762eca8209fc5d796ba938da40"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/api_core_jobs.py",
+      "state": "modified",
+      "sha256": "0f1a419867e03a2b014d274e2ba11c7aa51342a52515ba552c56aa2ba8f28585"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/api_validation.py",
+      "state": "modified",
+      "sha256": "9a8686fb3031c6a220b6251d7438416c418ae6b7248b51e0afcd3367a02553c5"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/app.py",
+      "state": "modified",
+      "sha256": "bb89a5279f7ca26a61bf6a1efee0faa15ac787e7cd8c5d79617a14b8a3b3fac4"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/app_3_features.py",
+      "state": "modified",
+      "sha256": "d01dab50bfcff0b2359b712c23d0d1c2cbb976465eb4dab6293dff34e6737c19"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/app_4_advanced_features.py",
+      "state": "modified",
+      "sha256": "259ff0b143a521521eaba6431d8030e3c65a196ffcd802d50e4e09250052ccff"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/authorization_policy.py",
+      "state": "modified",
+      "sha256": "4a4d4d5453e5d708ff0beb9d4514dfa782333c9ee4ca744bca6013f592eaee29"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/communications/application/notification_service.py",
+      "state": "modified",
+      "sha256": "594f0c4bbf1906a13b90b2d6b32956b5815b1a406ff7d8064c22668b628682d1"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/communications/email_catalog.py",
+      "state": "modified",
+      "sha256": "514710bd17886bf51cb03f7c6493205f7480bca89bc73d4b192b0fbe857c0602"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/communications/email_catalog_design.py",
+      "state": "modified",
+      "sha256": "272182d8311001ed1476693150380987d467e554db6a53eb1a0a4a4cac4b35c8"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/communications/email_catalog_spec.py",
+      "state": "modified",
+      "sha256": "6253cb205cbf6e199e24702b0962c74ff38215a0e9d0bbf7cfc314826cdc16bf"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/communications/email_preview.py",
+      "state": "modified",
+      "sha256": "1404554d608f4a1d83c4bedc572c149524b8c813db264cecff335b32a8a247ab"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/communications/email_studio.py",
+      "state": "modified",
+      "sha256": "1944d8559c6965a0c39c0beb8ebba1134380a265f9d56d029ef1e8f5d4f60f06"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/communications/mailer.py",
+      "state": "modified",
+      "sha256": "f3f014e8074fe212dd968714ea2fba772384f51bb855537f12fcc7388d0f3e69"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/communications/operations_routes.py",
+      "state": "modified",
+      "sha256": "668a54f84fe17f8956e7b0e1e306645f9e9f8d6b0e42ddf6424f9bc6d4438ee4"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/communications/product_routes.py",
+      "state": "modified",
+      "sha256": "c0dd6e725ed3b7007d4c20026a3429dc16ad80c5f042061a464dcb5a1563bd50"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/communications/providers/base.py",
+      "state": "modified",
+      "sha256": "46cb4a4f19934e7b0c5a46412929b5a0f0e8edd6470f033b323229bce748f264"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/communications/urls.py",
+      "state": "untracked",
+      "sha256": "ad72db2966684e77ddd722e4ac28b11c37979fab0673e88cf5e278333f65d392"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/communications/webhooks.py",
+      "state": "modified",
+      "sha256": "24fe2e45de8994d36fd8b3e02fdfc2c75ceaa1fcc91a4880e4c864e6b9cc65ad"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/connectors/base.py",
+      "state": "modified",
+      "sha256": "50020b1aad38c19641f2edbd92593ab34342579a244dbae9176dc1499be422ba"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/daraja_tenant_routing.py",
+      "state": "modified",
+      "sha256": "cbfaa6e789d659cda7c6b5c994afa97daab1419ae8c1ea1b61686e2f5df34b0a"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/dashboard/api/models/roles.py",
+      "state": "modified",
+      "sha256": "1bdb9629af8a3b069acaf3a5345d5ca00e2e9445f11c760b3e1eee8ccbb9dd03"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/dashboard/api/models/test_roles.py",
+      "state": "modified",
+      "sha256": "39fdbd138b5369f877726c079065ec32ad74830b5fb1866973cd23757ed92200"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/dashboard/api/routes/export.py",
+      "state": "modified",
+      "sha256": "9cdf402aaab1694cca292592117ccc6ffeb238a535bc9aada15f3481fc8af056"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/data_quality.py",
+      "state": "modified",
+      "sha256": "c07fd9f0ebea26791f60ab574791841f6572fa5d231bf68a9261203b39abb5c9"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/deletion_workflow.py",
+      "state": "modified",
+      "sha256": "f1eaa83ef4b3f0a817ffcbc11892f9bb40535621d024f3cf0aaad8ae3ad712e5"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/discrepancy_dao.py",
+      "state": "modified",
+      "sha256": "e8e45cf121bed6b746dd340ff202d999b9fd364bb520496b30132066d368d89e"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/dq_rules.py",
+      "state": "modified",
+      "sha256": "63bef08dd8967bf251703ed8396fd1925277116d3416ef10235c1143455779a2"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/email_branding.py",
+      "state": "modified",
+      "sha256": "70c0475d11e7fb24bf5d736d4436960000a99b37dd141e7280205f726d5464d3"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/escalation_engine.py",
+      "state": "modified",
+      "sha256": "58d0e8495520327210457f1b6a75cbc508c1198733982ff4962e2d31c06662ad"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/etl_pipeline.py",
+      "state": "modified",
+      "sha256": "cb95d7cf27b6157c765cbcf59a77991026b6d53e1d371857f1862c7d33a6f249"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/event_bus.py",
+      "state": "modified",
+      "sha256": "db02099e7de5692bdd061894fceab732f59498dea112564f5cc99ee1efc358bd"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/event_store.py",
+      "state": "modified",
+      "sha256": "0dd884e2dd6fe7b7d2046f2d015fd1b1c1036cc7da938a185f405b1e2f0f4114"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/expected_ledger.py",
+      "state": "modified",
+      "sha256": "a8832ab7119ada8a4dd53bc138c38799e4f76f127a743b3ddfb2e4c91a0fbafd"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/expected_payment_routes.py",
+      "state": "untracked",
+      "sha256": "ae481a62cba8bc9c3eb72f57e791be594ab4ebaed28f3bd5a573c509cc1f2c34"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/export_routes.py",
+      "state": "modified",
+      "sha256": "5f2c59517c1087e3f2bd6bd6bef1966ed7992a0aea6d3c908704656af046567f"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/infra/docker/nginx.conf",
+      "state": "modified",
+      "sha256": "15535bdf43ed8e3fde0bc4a27111c6aea6339a631ed0749e328db34436f7a8dc"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/infra/nginx/pesaguard-api.conf",
+      "state": "modified",
+      "sha256": "3d59791a5e44f98db054ed0ef6e52841b6f96520fc6f665d2b2c8d2ede32d93e"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/models.py",
+      "state": "modified",
+      "sha256": "463586458cc09caf2731e7c78f4ff4b1bdea3f946a4718fc92f1a93b513e7d19"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/monitoring/alerts.yml",
+      "state": "modified",
+      "sha256": "5de9eef646a438c68a859b5edb05696468c067f07518d349eb80a5d680c49235"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/normalization.py",
+      "state": "modified",
+      "sha256": "661f14d50774057f381fe1e18703513887dec8d08cbf68c1b511a47f6f9848f0"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/on_call_service.py",
+      "state": "modified",
+      "sha256": "f3183843880ab126d8674d61238e47a016e45e4bf5594b4cf2138db05e2a6e68"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/onboarding_roles.py",
+      "state": "modified",
+      "sha256": "df3e1b1d52cbea35f7df9543bd931fa94348f865ffbe08b6f05f812becec4c18"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/operations/generate_synthetic_dataset.py",
+      "state": "modified",
+      "sha256": "05f768246b59a01937cdaba2f8427b6461b12d4954ae3a01ac7da96fc4c14808"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/operations/seed_staging_data.py",
+      "state": "modified",
+      "sha256": "756f121c8c8a5e17e028b0acdc7050a10ae6425377a87c22a1ea3d37832f2886"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/operations/seed_test_customer.py",
+      "state": "untracked",
+      "sha256": "95269f18ffa78521a60e9c6d2c5bd8faa63e65d6be4e995c8a0ede9b8b04d20b"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/provenance.py",
+      "state": "modified",
+      "sha256": "f3514301be5a538e652544a76d600aba025d571356c5001f823748df3c30abe8"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/public_status.py",
+      "state": "modified",
+      "sha256": "a548b6e6ad9381bf174f9d5e73ca3cad437b61335042b526ea8b95e7555f4cfa"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/realtime_pipeline.py",
+      "state": "modified",
+      "sha256": "87ce1bc9a20f99ef6c828fe882d7867b8ce7c8fb81d5e4baf78890b855d18cd7"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/reconciliation_sources.py",
+      "state": "modified",
+      "sha256": "1197462a501fd97b57f44c7da13811311af6ca0379836c8d027e8b92c95e4e97"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/report_exports.py",
+      "state": "untracked",
+      "sha256": "d537e8ef45c9d11df80689e69ff4133df14dc681f4db190e2cb07b5e3ce807c9"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/retention_cleanup.py",
+      "state": "modified",
+      "sha256": "5294d52be6d435b78889f9c16b3e5044c89409592e2b40a504d3992bfaaccb0e"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/role_models.py",
+      "state": "modified",
+      "sha256": "b4c209f23862fd4e72fe584ccb2ae591a3e0b45e72bf72996e6746dfbbd9952a"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/status_email_templates.py",
+      "state": "modified",
+      "sha256": "fefd71d225cba71fcebb04c3b46f14abe31678e958dd856db294c1d10234f43c"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tenant_settings.py",
+      "state": "modified",
+      "sha256": "c504f3492f1d9f20df7202ffae8d317de4a8418fecbcd5df3a37963cba7ec23c"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/auth_seed.py",
+      "state": "modified",
+      "sha256": "82b539e4b4d601fd92ffc4af1e01ca0a2c08936e5a1b31974a7f79ecd18861a9"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/conftest.py",
+      "state": "modified",
+      "sha256": "4dc4d4b69f958fa8e69c9d27142e4c8a3597b28cd5153be7238a4abe6f0e25e8"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_account_identity_lifecycle_migration.py",
+      "state": "untracked",
+      "sha256": "4222094bfb9a4c57bd40706a3ec05a5f6eb3c2cc0e3603eb58431695731a784f"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_account_lifecycle_states.py",
+      "state": "untracked",
+      "sha256": "def9395aba41bc6d1c4173fc7790fb11c57669c40c77c7a141b1660a4196c19e"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_account_profile_lifecycle.py",
+      "state": "untracked",
+      "sha256": "7458840b00ce63b256b695cd04de9e5b16d35a0e37531cf93a8c49eeef18029a"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_action_audit.py",
+      "state": "modified",
+      "sha256": "95c090e4fbb1290079f6fa71cdf0e6bbb38a7e9d0fb53ab67298e3f8b7249297"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_admin_control_plane.py",
+      "state": "modified",
+      "sha256": "4ffeedeb3147c1eac1d27389be442e58fe65908dc04fcf52dd5b783e7d2b130a"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_advanced_features.py",
+      "state": "modified",
+      "sha256": "0b20629689271ee1a575219e2e628a7a2db92345391ad21d0480c47a73993174"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_alerting_monitoring.py",
+      "state": "modified",
+      "sha256": "3558618b916d7a6a4da1c68763cb32ca0321ae109020f0c564c534112ee4ec41"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_api_core_jobs.py",
+      "state": "untracked",
+      "sha256": "e4566945f0f586caf0940fb4ef55a4c5741bd5f90a166aa09c3a762f6ae155b5"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_api_idempotency_contract.py",
+      "state": "modified",
+      "sha256": "6a2d37b4b8abdb2ecf0e172a62d9e0ca4db90f17aa179cfffef5b64b5e71b054"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_api_schema_validation.py",
+      "state": "modified",
+      "sha256": "e752f381c471ce932e60ebe9d1a2d1504d1810dc49f6d3165ba9f50c5bcee93d"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_api_security_log_config.py",
+      "state": "untracked",
+      "sha256": "9435b03bfed2ca021fe7af5b72af139728e8295fe3965f69839f1f9de8bde989"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_application_portal_access.py",
+      "state": "modified",
+      "sha256": "357e9299bd78dbc14c1cc3c7ba4a5d8856841f59d8cffe67a26081fdc35722c1"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_auth_lifecycle.py",
+      "state": "modified",
+      "sha256": "0c0ad7c77a88d192330ea86a376ebac5dcd4c15e4a8b6305da3c7ea572345850"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_backend_features.py",
+      "state": "modified",
+      "sha256": "3ad3bbda6e823279401acd8853a4d043677f9bea332f4ebfabd7f8a08e02bb4b"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_background_tasks_module_identity.py",
+      "state": "modified",
+      "sha256": "b2f47c96f505188d058c800d2547c67a816f3a223244ad77f6210b2be888fd75"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_base_schema_migrations.py",
+      "state": "modified",
+      "sha256": "3d0317cd6276a8f9cd0624052238385c080d302d256d7c5de5f3f6bb5feaea47"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_batch_ingestion.py",
+      "state": "modified",
+      "sha256": "cde9c94adb95bb8873af73d571efae7e4eaa4dd7a7e167424f03137647e3b508"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_canonical_database.py",
+      "state": "modified",
+      "sha256": "85273328bae9bc6f5de4ac7ac27052c8ab8d7f0aed6c1ac2bdd6035fbb8ec450"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_communications.py",
+      "state": "modified",
+      "sha256": "b7b02d7d94705cac39a2c4dd593669261f8a673fca83f95234e8b3e2ec2a2473"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_communications_intelligence.py",
+      "state": "modified",
+      "sha256": "dd7a31c2acc3296e365afdd7e47169367e723a8221ce3ac01a2b45d2ae549aef"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_communications_product.py",
+      "state": "modified",
+      "sha256": "dd7b9f03e41239bcdd0b8cee24cc7a01c511a939d787ff9f19f09c0fcc21fc54"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_connectors.py",
+      "state": "modified",
+      "sha256": "14be51429d1d6f0798e88d2657e90c148bf0faf1323ba33206717562c0c38540"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_contract_testing.py",
+      "state": "modified",
+      "sha256": "3a779cd5744f923194ea58dfa9b2c467d6ddb05874696808a72004a2661ad602"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_daraja_tenant_routing.py",
+      "state": "modified",
+      "sha256": "2c38860087cd08f3cc2656f12c4fbc03b987632daf92ae6c17b6d3230e7c0e41"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_dashboard_api.py",
+      "state": "modified",
+      "sha256": "43b256822e024f6c9b6330251a46639f940d6ce4e2d36ea7f5c23c8f65fa010f"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_dashboard_features.py",
+      "state": "modified",
+      "sha256": "b42f5dad4d55b32a6605482b54ee62b5888484a5da7f0a71caeeae0bec43f7cb"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_data_quality_layer.py",
+      "state": "modified",
+      "sha256": "c79489116a5c08dec73db0563cda0b793e43da731954cdb5fc5744883302168b"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_deletion_workflow.py",
+      "state": "modified",
+      "sha256": "1656531ba4e593b2fc36674fe2b150ae9662e895d7eff2485f0dbd5a0513ce19"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_dev_auth_bypass.py",
+      "state": "modified",
+      "sha256": "00e8170ccb1bcc18eff036ef0ee2fb8bbec49bdbf403b85a900caf6986aa9108"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_developer_api_key_sync.py",
+      "state": "modified",
+      "sha256": "78d7714ff580b9a948368b1da8dd7abfa6df91da0966100e3233f2048c2f7cac"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_device_risk_auth.py",
+      "state": "modified",
+      "sha256": "b8ca3098a99aeb5d704888fb631ebbe038b5cd7290f3f66717248efc97eb6169"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_email_catalog.py",
+      "state": "modified",
+      "sha256": "9cf10239efc36c39365be4b60c4903cff79f02b0689f703688d611dd039bf79a"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_email_resend.py",
+      "state": "modified",
+      "sha256": "ef814a75b48708a104f5d0fe27b6382ded401cdd942e696d2c5a85ad81d59d34"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_email_service_resend.py",
+      "state": "modified",
+      "sha256": "452a5f67cbecda94edd4a654e77fe275046c0784b9f2460574dc1b7cb0a8e4cf"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_email_smtp.py",
+      "state": "modified",
+      "sha256": "0e4a8d2ca014c9e3e158b16ac45aef510c6c6a8d4065b525f1c103971abfbb4d"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_email_templates.py",
+      "state": "modified",
+      "sha256": "c3fc87ba19d8b211fdee9eff729fe16176a2716397b714ce20ca163e3490bfd3"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_email_urls.py",
+      "state": "untracked",
+      "sha256": "4709ff5d1d278132cb9add3458b127b358758714ab398919445711701a83fe77"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_enrichment_service.py",
+      "state": "modified",
+      "sha256": "4618146504074039e83118f1b6b54b0142142708d89d9b80818597150437fe50"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_environment.py",
+      "state": "modified",
+      "sha256": "857c337f28996ac5d315a05a7a055dcf1aa50873050b20e63871e5ad12322140"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_escalation_actions.py",
+      "state": "modified",
+      "sha256": "72563c960668c92b6538559a974e04cc5e08e2d391b7260d4f4d26bc31f99db5"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_etl_pipeline.py",
+      "state": "modified",
+      "sha256": "5caaf2936687766f196f930735e143720d891dd83f234ae015af4bcb3c3d4922"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_expected_ledger.py",
+      "state": "modified",
+      "sha256": "002f1680aeb59b008234dd8ca62fd3b4c5114545ecba906d18e7988006b73f2d"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_expected_payment_migration.py",
+      "state": "untracked",
+      "sha256": "379eaa88fe24d65b762c1afba5faf8d19fa18becac8caa396d6a7624a15e7d1b"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_expected_payment_routes.py",
+      "state": "untracked",
+      "sha256": "74422294e1018e4481ec094e5b375dd66c6d617158bf50f2c30bea298bd5d41e"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_features.py",
+      "state": "modified",
+      "sha256": "94a346221229675a64a36dff3463f3373296891b325c1b87b7751a4fc34883ef"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_fraud_risk_engine.py",
+      "state": "modified",
+      "sha256": "648d3a201fb04dad4563e76ad412e0d64851d320233cb343bbcb3a8e1c16cd94"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_google_oidc.py",
+      "state": "modified",
+      "sha256": "d83795cd4b1354d820841c1f305c40c2fb8751949a9e6956ac4257fbb6ae4445"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_iam_foundation.py",
+      "state": "modified",
+      "sha256": "737010160fe77aaabb8b343345e89395f74390480c52ea76fce4b642ad862d2a"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_ingestion.py",
+      "state": "modified",
+      "sha256": "9a62624c561fa1eb1fc6e42fabd9082403ed89de9ece4c08d2332d7e92dd3e93"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_ingestion_queue.py",
+      "state": "modified",
+      "sha256": "e62fccf95d16979fdd2d4bfa46a8483438ef189b7b0d0f35258a9bd7f836fdb7"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_least_privilege_authorization.py",
+      "state": "modified",
+      "sha256": "38a9c1ea7822b25067b80b3c79ec867224688aeaa40c9dd1dbd892752c70801a"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_lifecycle_integrity.py",
+      "state": "modified",
+      "sha256": "52a6f893a9a9082a5589044a84157ad88c1ddd649c455bca4c8970733ccdbee5"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_login_attempt_protection.py",
+      "state": "modified",
+      "sha256": "a9c9e04fe22dffb34c22567bfbfa985a6e49478e07023b1b143afabe4ee78ec1"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_login_hardening.py",
+      "state": "modified",
+      "sha256": "f556267896dc59b988981977748d6ce89843b32a5eeb5fea5ec88cfc099dbd37"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_mpesa_configuration.py",
+      "state": "modified",
+      "sha256": "814a12ae901c41e3c6b3e370350e69f61c690db3e08612f0ace68efaacaee38e"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_mpesa_operations.py",
+      "state": "modified",
+      "sha256": "b52daec3c05471d96b7b74f5318283fd9cbc420ad0ac70be0dfdd7f95dad1895"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_mpesa_stk.py",
+      "state": "modified",
+      "sha256": "ae44e152f0ed40540a71b99d722bdcb611813685d50ecd0f898f459b22a56a56"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_normalization.py",
+      "state": "modified",
+      "sha256": "08d59db40b890b6bd1505875eb830951381739f598a8e643afb4614fd8c0f853"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_openapi_contract.py",
+      "state": "modified",
+      "sha256": "7824738ac3db5cd1ac77153a820d6fd938f5e9519a5a2c426ea5ec67a838695e"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_password_credentials.py",
+      "state": "modified",
+      "sha256": "9b8312e93cf66dce83e5563366d96d741d9569f61f1e875b9e16a6b1de716305"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_password_policy.py",
+      "state": "modified",
+      "sha256": "5a56ad8548dbce412b735c96f46af17bcb4b958c8cf06119f0aaa9e970c0fab7"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_password_reset_links.py",
+      "state": "modified",
+      "sha256": "ba6de05af4e588f84c24a421a74eb53ee32648c12dc6c6ee5b496a83c4483ec5"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_phase1_full_integrity.py",
+      "state": "modified",
+      "sha256": "7703875dd1df10559a73950e8a48432a1991ae868342beedb88880246dfc094b"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_phase1_integrity.py",
+      "state": "modified",
+      "sha256": "51a857776fc3dbbd8a678d8961653d9dbca846fd6f46c6f170e4d5fba2528c44"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_phase5_observability.py",
+      "state": "modified",
+      "sha256": "4b502b9711c4cd382c368fa32cad5346230d551e00c6a48b2fe3b779da6edc50"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_phase6_e2e_traceability.py",
+      "state": "modified",
+      "sha256": "6b0fe06b43c80132b78ad73dca9c6d5909e9f9907506182bed50cfe595a2fe24"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_postgres_concurrency.py",
+      "state": "modified",
+      "sha256": "469d88d484d64b2945f58683b921bbe8bb0d05e449bdd54c5b953662c429d722"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_provenance_ingestion_atomic.py",
+      "state": "modified",
+      "sha256": "3203b8af9eca6a0effa58007ec82b0a1df39a9e758b82c2dd0374bee2b71018c"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_public_contact.py",
+      "state": "modified",
+      "sha256": "2ff9d5b0756c30aae2e1e3433cbf86261300b8c35fb8eaad832f8ef140fd402c"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_public_status.py",
+      "state": "modified",
+      "sha256": "6fb9c7802df82e811832bc5d2856566c010c3061d1afd2195ebee98e3aba005d"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_rate_limiter_production_fail_closed.py",
+      "state": "modified",
+      "sha256": "f8aba95cb081efa36a9ae3c3d3cac57487e288dcdf2caf4f8e21ff61f0ab84dc"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_readiness_hardening.py",
+      "state": "modified",
+      "sha256": "3b84f32b6754b99d40d260f003430693208a76fdd2d401092c26590c67ef4dcb"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_realtime_pipeline.py",
+      "state": "modified",
+      "sha256": "309a552ca37eca3a22f7ff7b5e86fa93ace37695304b7702f4f0449d32a2cd97"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_reconciliation_ambiguity.py",
+      "state": "modified",
+      "sha256": "c10abbcfdd6dc25d8d56d4394ff82f22c8a382f0c6e6922c4101968b81d082ff"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_reconciliation_batch.py",
+      "state": "modified",
+      "sha256": "9ebf016b6bac1b4e38a079541db4c1ff08a1500239e35c9a012f1c1222ac34d2"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_reconciliation_state.py",
+      "state": "modified",
+      "sha256": "be34f71f97e247c1d046f3c1a6055d5b823ef52a48920c2ed17581147bd823ea"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_redis_cache.py",
+      "state": "modified",
+      "sha256": "7c98f0d9b4ffc1fe77dacb7fdc7daf9172f636f9ac91b24b623745c34e6628d5"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_registration_hardening.py",
+      "state": "modified",
+      "sha256": "0513cc9055915dd2609552b1aed4462e7f28680a024b9f52f5c055cecc4bf4cd"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_release_workflow_security.py",
+      "state": "modified",
+      "sha256": "76a0115b9a6ee46601ad415d30e540cd63fdcf6624489d2eed15d1046d77613f"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_reporting_worker.py",
+      "state": "untracked",
+      "sha256": "0c401a5d9493a10a22f394af4e25186c0562a252cff971047eeb15e7fe700ab0"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_request_security.py",
+      "state": "untracked",
+      "sha256": "aa0f03b2c5fdebc475de02a35261c9a8e11efa2b490de9e35e57cb7d2929dc61"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_resend_live_cli.py",
+      "state": "modified",
+      "sha256": "c2f27d321fa2122af8c235a0be45df491f90df8e7b9c4c44e2d65279ceff5dd0"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_retention_cleanup.py",
+      "state": "modified",
+      "sha256": "51bc29aab59675637cdd5d7d1e018b93bb474532a40648a310467ac09ec94dee"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_reversal_lifecycle_integration.py",
+      "state": "modified",
+      "sha256": "facbf9f9c34149ec4e9710a7e7137101de367dd9e97cd71e5660d010444ea3bb"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_scheduled_recurrence.py",
+      "state": "untracked",
+      "sha256": "a9aa84e5b84a50e52cda92103588de28ce034d714e5d95a7cebe350e8aad1ee0"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_scheduled_reports.py",
+      "state": "modified",
+      "sha256": "8abe371a62d06a18b2b03b019f3561884cc5562a0a964b94943859732dc73bfc"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_security_event_instrumentation.py",
+      "state": "modified",
+      "sha256": "e64ca9aa457601c7599d0327e6d7e5c34007b30a1d376792472bb105019ea96a"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_session_management.py",
+      "state": "modified",
+      "sha256": "37c39973c7be3bb892503658401dd5c1c2ed5adebd6bcbc6479f82c3cd8e2a66"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_source_contracts.py",
+      "state": "modified",
+      "sha256": "bb0b99b3b7405795fb5d4b7788541355ca6d712260927c94ac426b7bd290d8cd"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_status_email_templates.py",
+      "state": "modified",
+      "sha256": "8dc68d049c98104065581f8370cfcf37b87269adfd24b6589d14fec67b691899"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_tenant_bootstrap.py",
+      "state": "untracked",
+      "sha256": "d6f3752e867dfe01f347ee525aa0a2ea7660963d94d8b7422b1d6dcd739bc36f"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_tenant_organization_service.py",
+      "state": "modified",
+      "sha256": "b2701fb977e48bb34f31723760c4cdf9cf14432621dfd6ca5c2ab91711ae8523"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_test_customer_seeder.py",
+      "state": "untracked",
+      "sha256": "7a3e44929a1e60175bd99a8d419f5d89b075c108c83140653f6ee88bc2c8d710"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_token_revocation.py",
+      "state": "modified",
+      "sha256": "445fc9b168e493800e092244b863f298d49c2f5f17acb07f2b40d36d8753d060"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_transaction_integrity_migration.py",
+      "state": "untracked",
+      "sha256": "a5f8a4e67ef50dda6a55fdf185e947ae34852cc9eac485f6cdd6a95bc6f40f75"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_transaction_outbox.py",
+      "state": "modified",
+      "sha256": "89e11ac642f55f5c0cd102cfedb0d49c07393af951d283329dc9a17937fe31d2"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_transaction_routes.py",
+      "state": "modified",
+      "sha256": "3144310ceca34189af5bda40dcea3814b961b0bfa529703ced70c3830f514485"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_workflow_api.py",
+      "state": "modified",
+      "sha256": "dce64dd6283111343f408ed48ecbda20e0b13302752ee19232345de591a1c1a1"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/tests/test_workflow_scheduler.py",
+      "state": "modified",
+      "sha256": "f290e651dcc8f4305a88f1fdf8f5c126b2dc19318f93fe4433f2c59676e22245"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/webhook_manager.py",
+      "state": "modified",
+      "sha256": "559d01d5d4d146755adbd1a67fb611410eb48ff5438dc41065f32282fa8d0796"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/workflow_api.py",
+      "state": "modified",
+      "sha256": "ee68e240cef802dd0d00a90053a2a7337b3f46017c56456e7e60ed55be99a8e8"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/workflow_models.py",
+      "state": "modified",
+      "sha256": "1718e58c9141eadf78efaddf4b0093498e16fd00b49c33de04e4f8f108b605d9"
+    },
+    {
+      "path": "pesaguard_backend_pipeline/workflow_scheduler.py",
+      "state": "modified",
+      "sha256": "e70a8ae77c3886ac450e31ca08cab39c69938a4413ec3e17992201619787a646"
+    },
+    {
+      "path": "pyproject.toml",
+      "state": "modified",
+      "sha256": "52d529d13ac29a8d97de3ed3a44e478f720edf9b6164ba4542332444eba25bb6"
+    },
+    {
+      "path": "pytest.ini",
+      "state": "modified",
+      "sha256": "b8442802245a926f584e669c19c08e676cc8a76accfbccbb07f2da048db08449"
+    },
+    {
+      "path": "render.yaml",
+      "state": "modified",
+      "sha256": "44b43b0e39fb5945e59fb242d02baf38d63754c410fb9d6746b83549131ba9d9"
+    },
+    {
+      "path": "routes_audit.txt",
+      "state": "modified",
+      "sha256": "9f0a3d2a3aa874d1cad4a23c352d94ad1f8902f6564bc5da236c2500f6209678"
+    },
+    {
+      "path": "scripts/verify_resend_live.py",
+      "state": "modified",
+      "sha256": "2089ec8150af7ff969b30d381b73a3ea0189c161c2f8c9cc0b49b527f79f891d"
+    },
+    {
+      "path": "src/pesaguard/core/config/environment.py",
+      "state": "modified",
+      "sha256": "b1a5da16f3991c524682910e2adf9d78156cbba6ae92da5c80e048b02d29a280"
+    },
+    {
+      "path": "src/pesaguard/core/security/request_security.py",
+      "state": "modified",
+      "sha256": "1ae15e25dc445d76047405e424e12bbea0e190b859f9f5930b30388cf5b2309c"
+    },
+    {
+      "path": "src/pesaguard/infrastructure/cache/rate_limiter.py",
+      "state": "modified",
+      "sha256": "85d1adb9a5226cff43c30d8adcd620514d6d8d7197c909b735a3607bad8a2d5a"
+    },
+    {
+      "path": "src/pesaguard/infrastructure/observability/metrics.py",
+      "state": "modified",
+      "sha256": "0f44421845c46efd1c6f69c99a7a572c167e20ffdee2516d083c1902a5985050"
+    },
+    {
+      "path": "src/pesaguard/infrastructure/storage/r2.py",
+      "state": "modified",
+      "sha256": "6f581446706a8d8b816f8e3d776a2260726b6ae3fe9f9aaffb61f504d0a3c121"
+    },
+    {
+      "path": "src/pesaguard/integrations/mpesa/configuration.py",
+      "state": "modified",
+      "sha256": "65e4f93fa406f9feac4e7256c572f1fcd6c2b1e27db2e1f81bf51a2ecb6f55f1"
+    },
+    {
+      "path": "src/pesaguard/integrations/mpesa/integrations.py",
+      "state": "modified",
+      "sha256": "3d661079066aa1630c775d82077577ed496effdb9ffca563e88bb3a76820e3d1"
+    },
+    {
+      "path": "src/pesaguard/integrations/mpesa/stk.py",
+      "state": "modified",
+      "sha256": "ebdf7a7b151a17122d9b52cd12c863a73d024d7cebd6e97722a0bd19a4ea1022"
+    },
+    {
+      "path": "src/pesaguard/modules/audit/action_audit.py",
+      "state": "modified",
+      "sha256": "740ca377b09c378c82581d86c414cb3e33065da3374b7bd3ce73c03acdb7700f"
+    },
+    {
+      "path": "src/pesaguard/modules/exceptions/routes.py",
+      "state": "modified",
+      "sha256": "4c4b5f5d57f90e988fb9f68b7519b87aaff1589e181dc5010762993a45df820c"
+    },
+    {
+      "path": "src/pesaguard/modules/identity/account_projection.py",
+      "state": "modified",
+      "sha256": "f3c58efb4f1a41214e144210976c232ea73a437ebcb01e64ce301178cdb7f9c5"
+    },
+    {
+      "path": "src/pesaguard/modules/identity/auth_rbac.py",
+      "state": "modified",
+      "sha256": "26436a258a7b970032b8a255224ebf26b5a82f54019d868446a334c5e79d78fe"
+    },
+    {
+      "path": "src/pesaguard/modules/identity/google_oauth_accounts.py",
+      "state": "modified",
+      "sha256": "cbbd987cd6f9ff6c2791d1368916cfd9244d80c04fcda8b68797d275bdcae495"
+    },
+    {
+      "path": "src/pesaguard/modules/identity/google_oauth_state.py",
+      "state": "modified",
+      "sha256": "c18adc79e64a920975cf3a6f22eab9c33979608c0ef8d49362934ef110962fd9"
+    },
+    {
+      "path": "src/pesaguard/modules/identity/otp.py",
+      "state": "modified",
+      "sha256": "bcd8011f659968bb6d0ab451ea8008f65ed5cd51531c9c2ee4c7da2543cf03ac"
+    },
+    {
+      "path": "src/pesaguard/modules/identity/role_bindings.py",
+      "state": "untracked",
+      "sha256": "aa9e34caf0a3145a8a1665f12edbde72acb99bbf1e6cd8b3d665f51fe2dfbe20"
+    },
+    {
+      "path": "src/pesaguard/modules/identity/session_records.py",
+      "state": "modified",
+      "sha256": "bed88e478d4f35ad5f727aa79d8effe1fd731939d7b5ddc448e98e0e2f554be5"
+    },
+    {
+      "path": "src/pesaguard/modules/identity/tenant_bootstrap.py",
+      "state": "untracked",
+      "sha256": "03e699b4fed8b587cf653706e9a2fc485198c8cde75eab986efd0d34117721e7"
+    },
+    {
+      "path": "src/pesaguard/modules/notifications/reminder_lifecycle.py",
+      "state": "untracked",
+      "sha256": "16fb9442a596804f8e903f044159ff3d2e1598a1eaada02d1eb7fe60006e2570"
+    },
+    {
+      "path": "src/pesaguard/modules/onboarding/assisted_intake.py",
+      "state": "modified",
+      "sha256": "91884bb530ac82d8fcc3da1d7ecd691dacb707f404f5d54a03f5da844c0d7fa3"
+    },
+    {
+      "path": "src/pesaguard/modules/onboarding/workflow_routes.py",
+      "state": "modified",
+      "sha256": "afc664463cfc3cd54422b02d03245b43715f8d21f04dab3460db925f8396790a"
+    },
+    {
+      "path": "src/pesaguard/modules/organizations/application/service.py",
+      "state": "modified",
+      "sha256": "a49fdce88b5a77d0557c8ac53f34c144c8cef4ca34830167512ea4f46bd5989f"
+    },
+    {
+      "path": "src/pesaguard/modules/organizations/presentation/routes.py",
+      "state": "modified",
+      "sha256": "b516118a185b6b6150860e204b996ee72d90ff446be87f1212423f13a393c872"
+    },
+    {
+      "path": "src/pesaguard/modules/platform_admin/api.py",
+      "state": "modified",
+      "sha256": "c6e909e138aeb52c148ec829409b393db059af9eecc149cf65ad43844eb4ad7c"
+    },
+    {
+      "path": "src/pesaguard/modules/reconciliation/application/engine.py",
+      "state": "modified",
+      "sha256": "77885958716b9425236bd52e7000101d1993c0e0bc251887fdde9ff975a0e970"
+    },
+    {
+      "path": "src/pesaguard/modules/reporting/routes.py",
+      "state": "modified",
+      "sha256": "30906721c7909605c191b26afff0c829774df45fbba59b5eafa8b9aa7655e47b"
+    },
+    {
+      "path": "src/pesaguard/modules/risk/engine.py",
+      "state": "modified",
+      "sha256": "93f53ab3f3ccdaeabe13e8839d96b3e094346c4cb42245d17cc72acdd8a34001"
+    },
+    {
+      "path": "src/pesaguard/modules/risk/models.py",
+      "state": "modified",
+      "sha256": "007e6eeab0b1061112cc5e65ed636469fe67140532b5b175da9d26eb8877db86"
+    },
+    {
+      "path": "src/pesaguard/modules/support/public_contact.py",
+      "state": "modified",
+      "sha256": "eaee9713c2ed32bb6d071239ca7e951b36e17d87d047239cb83c13e101786a84"
+    },
+    {
+      "path": "src/pesaguard/modules/support/public_contact_admin.py",
+      "state": "modified",
+      "sha256": "9067dfdfa23c54973484f9f250c6e7deee8cb041bc42fc8bb85a98a5c3cf92ce"
+    },
+    {
+      "path": "src/pesaguard/modules/support/public_contact_webhooks.py",
+      "state": "modified",
+      "sha256": "cf56b5f183b08677c7bb81d2878f26d3f21e9dd08b6de676ad0afbc46bec1f14"
+    },
+    {
+      "path": "src/pesaguard/modules/support/public_sales_support.py",
+      "state": "modified",
+      "sha256": "8898cb1b48916024b25759d6593e6a4328f942985f0271d24e2e7e8184d9abbc"
+    },
+    {
+      "path": "src/pesaguard/modules/support/request_management.py",
+      "state": "modified",
+      "sha256": "7f0ee64562e25bb53f355b7957f343cc6fb7f54a3f9d815b81a0648187fb0c1d"
+    },
+    {
+      "path": "src/pesaguard/modules/transactions/application/batch_ingestion.py",
+      "state": "modified",
+      "sha256": "64a6c363fe201c7efca07edab35b474634d7f843574515cfa249a69ff0569a7c"
+    },
+    {
+      "path": "src/pesaguard/modules/transactions/application/ingestion.py",
+      "state": "modified",
+      "sha256": "f93a2704541bc079a09d7c1855815a0943637f6dd65e1562b38be2aa4f1be72e"
+    },
+    {
+      "path": "src/pesaguard/modules/transactions/application/mpesa_callback_inbox.py",
+      "state": "modified",
+      "sha256": "dd15c6b5c17ccf0aa542d751dfbebea7bf515b09eaa38d1309738a98a1986d88"
+    },
+    {
+      "path": "src/pesaguard/modules/transactions/application/mpesa_operations.py",
+      "state": "modified",
+      "sha256": "e294e97e2a964afbb51523882bff24507208835b588a1e25790af200933db4e3"
+    },
+    {
+      "path": "src/pesaguard/modules/transactions/presentation/routes.py",
+      "state": "modified",
+      "sha256": "7a19c86409c9708a92a270cd082e7c8f6c08509d917d7732705682732c1e4ef1"
+    },
+    {
+      "path": "src/pesaguard/workers/failure.py",
+      "state": "modified",
+      "sha256": "726db58f4c1d40bf6b0498bbd942ac155d12050f6206fa39c26e61e4964666bf"
+    },
+    {
+      "path": "src/pesaguard/workers/ingestion/queue.py",
+      "state": "modified",
+      "sha256": "551ea424f91251aefb46a1e7afe62a51dc969de2b7c80c61c534b27ab616d9e6"
+    },
+    {
+      "path": "src/pesaguard/workers/mpesa/queue.py",
+      "state": "modified",
+      "sha256": "f42eed841b1ebdee102f5619e829c1772658d6544e43a6b808560e7b6f280649"
+    },
+    {
+      "path": "src/pesaguard/workers/notifications/event_queue.py",
+      "state": "modified",
+      "sha256": "ad76d976213df829e245353fc4bd6f7627c6d452e9ccb6a51fd5b8c7afae261a"
+    },
+    {
+      "path": "src/pesaguard/workers/notifications/secure_reminders.py",
+      "state": "modified",
+      "sha256": "9bf35f701b7968c9c76a1117f19c6577936c8d00366a2498e2495c07ac783624"
+    },
+    {
+      "path": "src/pesaguard/workers/onboarding/queue.py",
+      "state": "modified",
+      "sha256": "01c582715350422838f283710cf6e5b200343ca4988ef7acbe1e454fd0949fc1"
+    },
+    {
+      "path": "src/pesaguard/workers/reconciliation/job.py",
+      "state": "modified",
+      "sha256": "72bce4699e97b22c2da609a0fc4e81e3bb16c7fa794f6fa6e507d8f79da99820"
+    },
+    {
+      "path": "src/pesaguard/workers/reconciliation/queue.py",
+      "state": "modified",
+      "sha256": "a67b4e5cef85e9030d8482ab70d3bed016af86208735b85203b4d4f9b1e16723"
+    },
+    {
+      "path": "src/pesaguard/workers/reporting/reports.py",
+      "state": "modified",
+      "sha256": "d2bd179472505dc280b451b4b6723b3214d653237bee11fc96c29152585ec755"
+    },
+    {
+      "path": "src/pesaguard/workers/scheduled/recurrence.py",
+      "state": "untracked",
+      "sha256": "fa1b00999fa8932bf1abf06465be443a0c35511dfd4dc54116b616e72cf9183c"
+    },
+    {
+      "path": "src/pesaguard/workers/scheduled/workflow.py",
+      "state": "modified",
+      "sha256": "77527fca0f15a2ff4fe9ebf45564d959a4d8ba9962660449060ac4e6a45127f1"
+    },
+    {
+      "path": "src/pesaguard/workers/scheduled/workflow_worker.py",
+      "state": "modified",
+      "sha256": "c2f6bc1fdddbeb0814a266ac975129261fb8c2afe6367161b1b8612bf0350a24"
+    },
+    {
+      "path": "src/pesaguard/workers/transactions/event_queue.py",
+      "state": "modified",
+      "sha256": "518e86cc9806e79b5edd115d17e0a03ca80dd6bcd45842fdd48365af93c8876c"
+    },
+    {
+      "path": "src/pesaguard/workers/transactions/outbox.py",
+      "state": "modified",
+      "sha256": "2d55be4f36b80f8aa0ea9a124f7895c55f79b588b0f73e0970d14cdac8dd664a"
+    },
+    {
+      "path": "uv.lock",
+      "state": "modified",
+      "sha256": "e4c6bf82f4b913ffc9530192d1fa2ecaaa5dffcf748ce3acdeb57e99c181cb9b"
+    }
+  ]
+}

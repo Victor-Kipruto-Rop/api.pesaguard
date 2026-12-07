@@ -17,7 +17,7 @@ from typing import Any, Callable, Iterable, Mapping, Optional
 
 from sqlalchemy import Boolean, CheckConstraint, Column, DateTime, DDL, ForeignKeyConstraint, Index, Integer, JSON, String, Text, UniqueConstraint, event, func, text
 from sqlalchemy import inspect
-from sqlalchemy.orm import validates
+from sqlalchemy.orm import Session as SQLAlchemySession, validates
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
@@ -97,6 +97,7 @@ ACTION_SETTINGS_UPDATED = "settings.updated"
 ACTION_EXPORT_CREATED = "export.created"
 ACTION_AUDIT_LOG_ACCESSED = "audit.log.accessed"
 ACTION_AUDIT_LOG_SEARCHED = "audit.log.searched"
+ACTION_AUDIT_LOG_EXPORT_REQUESTED = "audit.log.export_requested"
 ACTION_AUDIT_LOG_EXPORTED = "audit.log.exported"
 ACTION_AUDIT_INTEGRITY_VERIFIED = "audit.integrity.verified"
 ACTION_AUDIT_LOG_REPLAYED = "audit.log.replayed"
@@ -124,6 +125,7 @@ CANONICAL_ACTIONS = frozenset({
     ACTION_SETTINGS_UPDATED,
     ACTION_AUDIT_LOG_ACCESSED,
     ACTION_AUDIT_LOG_SEARCHED,
+    ACTION_AUDIT_LOG_EXPORT_REQUESTED,
     ACTION_AUDIT_LOG_EXPORTED,
     ACTION_AUDIT_INTEGRITY_VERIFIED,
     ACTION_AUDIT_LOG_REPLAYED,
@@ -305,6 +307,14 @@ def sanitize_details(details: Optional[Mapping[str, Any]]) -> dict[str, Any]:
         raise ValueError("details must contain JSON-serializable values") from exc
     if len(serialized.encode("utf-8")) > MAX_DETAILS_BYTES:
         raise ValueError(f"details must be at most {MAX_DETAILS_BYTES} bytes")
+    return sanitized
+
+
+def _reasoned_details(details: Any, action: str) -> dict[str, Any]:
+    sanitized = sanitize_details({} if details is None else details)
+    reason = sanitized.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        sanitized["reason"] = f"Action recorded: {action}."
     return sanitized
 
 
@@ -734,6 +744,19 @@ class AuditSigner:
             return False
 
 
+def _signer_for_audit_write(signer: Optional[AuditSigner] = None) -> Optional[AuditSigner]:
+    if signer is not None:
+        return signer
+    from pesaguard.core.config.environment import runtime_environment
+
+    environment = runtime_environment()
+    if os.getenv("PESAGUARD_AUDIT_SIGNING_KEY"):
+        return AuditSigner.from_environment()
+    if environment in {"production", "staging"}:
+        return AuditSigner.from_environment()
+    return None
+
+
 def verify_audit_signature(entry: ActionAuditEntry, public_key: Ed25519PublicKey) -> bool:
     if not entry.event_hash or not entry.signature or entry.signature_algorithm != AUDIT_SIGNATURE_ALGORITHM:
         return False
@@ -918,6 +941,32 @@ def export_audit_to_immutable_storage(
         for entry in entries
     ).encode("utf-8")
     content_hash = hashlib.sha256(content).hexdigest()
+    export_id = f"audit_export_{uuid.uuid4().hex}"
+    user_actor_id = getattr(principal, "user_id", None) or getattr(principal, "id", None)
+    service_actor_id = getattr(principal, "client_id", None)
+    actor_id = str(user_actor_id or service_actor_id or "system:audit_export")
+    actor_type = "user" if user_actor_id else "service" if service_actor_id else "system"
+    persist_audit_event(
+        session,
+        ActionAuditRecord(
+            tenant_id=report.tenant_id,
+            actor=actor_id,
+            actor_id=actor_id,
+            actor_type=actor_type,
+            action=ACTION_AUDIT_LOG_EXPORT_REQUESTED,
+            category="compliance",
+            outcome="success",
+            resource_type="audit_export",
+            resource_id=export_id,
+            idempotency_key=f"{export_id}:requested",
+            details={
+                "reason": "Authorized immutable audit-log export requested.",
+                "object_name": object_name,
+            },
+        ),
+        event_type=ACTION_AUDIT_LOG_EXPORT_REQUESTED,
+    )
+    session.commit()
     location = store.put_immutable(
         object_name,
         content,
@@ -929,6 +978,29 @@ def export_audit_to_immutable_storage(
             "integrity_checked": "true",
         },
     )
+    persist_audit_event(
+        session,
+        ActionAuditRecord(
+            tenant_id=report.tenant_id,
+            actor=actor_id,
+            actor_id=actor_id,
+            actor_type=actor_type,
+            action=ACTION_AUDIT_LOG_EXPORTED,
+            category="compliance",
+            outcome="success",
+            resource_type="audit_export",
+            resource_id=export_id,
+            idempotency_key=f"{export_id}:completed",
+            details={
+                "reason": "Verified audit log exported to immutable storage.",
+                "object_name": object_name,
+                "record_count": len(entries),
+                "content_hash": content_hash,
+            },
+        ),
+        event_type=ACTION_AUDIT_LOG_EXPORTED,
+    )
+    session.commit()
     return {
         "tenant_id": report.tenant_id,
         "object_name": object_name,
@@ -943,20 +1015,34 @@ def can_access_audit_tenant(principal: Any, tenant_id: str) -> bool:
     """Return whether a trusted authenticated principal may read a tenant audit trail."""
     if principal is None:
         return False
-    permissions = set(getattr(principal, "permissions", ()) or ())
+    from pesaguard.modules.identity.auth_rbac import AuthRBAC, AuthenticationUnavailable
+
+    try:
+        platform_access = (
+            AuthRBAC.has_role(principal, "super-admin")
+            and AuthRBAC.check_permission(principal, "manage:all_tenants")
+        )
+    except AuthenticationUnavailable:
+        return False
     return (
         tenant_id == getattr(principal, "tenant_id", None)
-        or "manage:all_tenants" in permissions
+        or platform_access
     )
 
 
 def _can_manage_audit_policy(principal: Any, tenant_id: str) -> bool:
-    permissions = set(getattr(principal, "permissions", ()) or ()) if principal else set()
-    return can_access_audit_tenant(principal, tenant_id) and (
-        "manage:settings" in permissions
-        or "manage:all_tenants" in permissions
-        or "admin" in set(getattr(principal, "roles", ()) or ())
-    )
+    if principal is None or not can_access_audit_tenant(principal, tenant_id):
+        return False
+    from pesaguard.modules.identity.auth_rbac import AuthRBAC, AuthenticationUnavailable
+
+    try:
+        return (
+            AuthRBAC.check_permission(principal, "manage:settings")
+            or AuthRBAC.has_role(principal, "owner")
+            or AuthRBAC.has_role(principal, "super-admin")
+        )
+    except AuthenticationUnavailable:
+        return False
 
 
 def _validated_days(days: int) -> int:
@@ -1133,6 +1219,7 @@ def record_audit_log_access(
             resource_id=requested_tenant_id,
             details=details,
             request_id=(filters or {}).get("request_id") if filters else None,
+            idempotency_key=f"audit-access:{uuid.uuid4().hex}",
         ),
     )
 
@@ -1245,6 +1332,7 @@ def query_audit_entries(
     tenant_id: str,
     *,
     action: Optional[str] = None,
+    reason: Optional[str] = None,
     category: Optional[str] = None,
     outcome: Optional[str] = None,
     severity: Optional[str] = None,
@@ -1278,6 +1366,9 @@ def query_audit_entries(
             if mapped_action == canonical_action
         )
         query = query.filter(ActionAuditEntry.action.in_(action_values))
+    if reason is not None:
+        reason = _validate_text(reason, "reason", MAX_STRING_LENGTH)
+        query = query.filter(ActionAuditEntry.details["reason"].as_string() == reason)
     filters = {
         ActionAuditEntry.category: _validate_choice(category, "category", AUDIT_CATEGORIES) if category is not None else None,
         ActionAuditEntry.outcome: _validate_choice(outcome, "outcome", AUDIT_OUTCOMES) if outcome is not None else None,
@@ -1331,6 +1422,7 @@ def persist_audit_event(
     event_type = _validate_text(event_type, "event_type", 128)
     values = build_audit_entry(record)
     values["created_at"] = utc_now()
+    signer = _signer_for_audit_write(signer)
     if session.bind is not None and session.bind.dialect.name == "postgresql":
         session.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:tenant_id, 1))"), {"tenant_id": values["tenant_id"]})
     idempotency_key = values["idempotency_key"]
@@ -1340,6 +1432,16 @@ def persist_audit_event(
     ).one_or_none()
     if existing is not None:
         outbox = session.query(AuditOutboxEntry).filter(AuditOutboxEntry.audit_id == existing.id).one_or_none()
+        identity_fields = (
+            "actor", "action", "category", "outcome", "severity", "resource_type",
+            "resource_id", "request_id", "trace_id", "correlation_id", "actor_id",
+            "actor_type", "actor_display_name", "actor_authentication_method", "details",
+            "schema_version", "hash_version",
+        )
+        if any(getattr(existing, name) != values[name] for name in identity_fields):
+            raise ValueError("audit idempotency key conflicts with a different event")
+        if outbox is not None and outbox.event_type != event_type:
+            raise ValueError("audit idempotency key conflicts with a different event type")
         if outbox is None:
             outbox = AuditOutboxEntry(
                 audit_id=existing.id,
@@ -1370,7 +1472,12 @@ def persist_audit_event(
     if signer:
         audit.signature = signer.sign_hash(audit.event_hash)
     session.add(audit)
-    session.flush()
+    prepared_ids = session.info.setdefault("_prepared_action_audit_ids", set())
+    prepared_ids.add(audit.id)
+    try:
+        session.flush()
+    finally:
+        prepared_ids.discard(audit.id)
     outbox = AuditOutboxEntry(
         audit_id=audit.id,
         tenant_id=audit.tenant_id,
@@ -1382,6 +1489,78 @@ def persist_audit_event(
     session.add(outbox)
     session.flush()
     return audit, outbox, True
+
+
+@event.listens_for(SQLAlchemySession, "before_flush")
+def _protect_direct_audit_inserts(session: Any, flush_context: Any, instances: Any) -> None:
+    """Hash and publish legacy direct inserts in the same transaction."""
+    prepared_ids = session.info.get("_prepared_action_audit_ids", set())
+    pending = [
+        entry
+        for entry in session.new
+        if isinstance(entry, ActionAuditEntry) and entry.id not in prepared_ids
+    ]
+    if not pending:
+        return
+
+    now = utc_now()
+    signer = _signer_for_audit_write()
+    entries_by_tenant: dict[str, list[ActionAuditEntry]] = {}
+    for entry in pending:
+        tenant_id = _validate_text(entry.tenant_id, "tenant_id", MAX_TENANT_ID_LENGTH)
+        entries_by_tenant.setdefault(tenant_id, []).append(entry)
+
+    for tenant_id, tenant_entries in entries_by_tenant.items():
+        if session.bind is not None and session.bind.dialect.name == "postgresql":
+            session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:tenant_id, 1))"),
+                {"tenant_id": tenant_id},
+            )
+        previous = session.query(ActionAuditEntry).filter(
+            ActionAuditEntry.tenant_id == tenant_id,
+        ).order_by(
+            ActionAuditEntry.tenant_sequence.desc(),
+            ActionAuditEntry.created_at.desc(),
+            ActionAuditEntry.id.desc(),
+        ).first()
+        sequence = session.query(func.max(ActionAuditEntry.tenant_sequence)).filter(
+            ActionAuditEntry.tenant_id == tenant_id,
+        ).scalar() or 0
+
+        tenant_entries.sort(
+            key=lambda entry: (
+                entry.created_at or now,
+                entry.id or "",
+            )
+        )
+        for entry in tenant_entries:
+            entry.id = entry.id or generate_audit_id()
+            entry.action = canonicalize_action(entry.action)
+            entry.details = _reasoned_details(entry.details, entry.action)
+            entry.created_at = entry.created_at or now
+            entry.idempotency_key = entry.idempotency_key or (
+                "audit-key:"
+                + hashlib.sha256(
+                    entry.id.encode("utf-8")
+                ).hexdigest()
+            )
+            sequence += 1
+            entry.tenant_sequence = sequence
+            entry.schema_version = AUDIT_SCHEMA_VERSION
+            entry.hash_version = AUDIT_HASH_VERSION
+            entry.previous_hash = previous.event_hash if previous and previous.event_hash else None
+            entry.signature_key_id = signer.key_id if signer else None
+            entry.signature_algorithm = AUDIT_SIGNATURE_ALGORITHM if signer else None
+            entry.event_hash = compute_audit_event_hash(entry)
+            entry.signature = signer.sign_hash(entry.event_hash) if signer else None
+            session.add(AuditOutboxEntry(
+                audit_id=entry.id,
+                tenant_id=tenant_id,
+                idempotency_key=entry.idempotency_key,
+                event_type="audit.created",
+                payload=entry.to_dict(),
+            ))
+            previous = entry
 
 
 def _retry_delay_seconds(attempt_count: int, base_seconds: int = DEFAULT_DELIVERY_BACKOFF_SECONDS) -> int:
@@ -1599,11 +1778,11 @@ def build_audit_entry(record: ActionAuditRecord) -> dict[str, Any]:
     actor = _validate_text(record.actor, "actor", MAX_ACTOR_LENGTH)
     action = canonicalize_action(record.action)
     audit_id = validate_audit_id(record.id) if record.id is not None else generate_audit_id()
-    details = sanitize_details(record.details)
-    idempotency_key = (
-        _validate_idempotency_key(record.idempotency_key)
-        if record.idempotency_key is not None
-        else derive_audit_idempotency_key(
+    details = _reasoned_details(record.details, action)
+    if record.idempotency_key is not None:
+        idempotency_key = _validate_idempotency_key(record.idempotency_key)
+    elif record.request_id or record.correlation_id:
+        idempotency_key = derive_audit_idempotency_key(
             tenant_id,
             action,
             request_id=record.request_id,
@@ -1611,7 +1790,10 @@ def build_audit_entry(record: ActionAuditRecord) -> dict[str, Any]:
             resource_type=record.resource_type,
             resource_id=record.resource_id,
         )
-    )
+    else:
+        idempotency_key = "audit-key:" + hashlib.sha256(
+            audit_id.encode("utf-8")
+        ).hexdigest()
 
     return {
         "id": audit_id,

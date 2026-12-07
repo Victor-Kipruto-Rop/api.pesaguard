@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib
 import sys
 import types
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -10,17 +11,20 @@ pytest.importorskip("fastapi")
 pytest.importorskip("sqlalchemy")
 
 from fastapi.testclient import TestClient
+from fastapi import HTTPException, Response
 from flask import Flask
 from sqlalchemy import create_engine
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from pesaguard_backend_pipeline.auth_rbac import User
+from pesaguard_backend_pipeline.auth_rbac import AuthRBAC, User, require_auth
 from pesaguard_backend_pipeline.models import (
+    AuditEvent,
     Base,
     Discrepancy,
     Organization,
     Transaction,
+    UserIdentity,
 )
 
 MODULE = "pesaguard_backend_pipeline.fastapi_app"
@@ -41,14 +45,21 @@ def control_plane(monkeypatch):
     sys.modules.pop(MODULE, None)
 
 
-def _principal(roles: list[str], permissions: list[str] | None = None) -> User:
-    return User(
+def _principal(
+    roles: list[str],
+    permissions: list[str] | None = None,
+    *,
+    mfa_verified: bool = True,
+) -> User:
+    principal = User(
         user_id="admin-user",
         username="admin",
         tenant_id="admin-tenant",
         roles=roles,
         permissions=permissions or [],
     )
+    principal.mfa_verified = mfa_verified
+    return principal
 
 
 def _authorize_as(monkeypatch, control_plane, principal):
@@ -63,6 +74,11 @@ def _authorize_as(monkeypatch, control_plane, principal):
         "check_permission",
         lambda _user, permission: permission == "manage:all_tenants"
         and "manage:all_tenants" in principal.permissions,
+    )
+    monkeypatch.setattr(
+        admin_api.AuthRBAC,
+        "has_verified_mfa_session",
+        classmethod(lambda _cls, user: bool(getattr(user, "mfa_verified", False))),
     )
 
 
@@ -93,6 +109,7 @@ def test_admin_routes_reject_missing_and_invalid_sessions(control_plane, monkeyp
     [
         (["admin"], ["manage:all_tenants"]),
         (["platform-admin"], []),
+        (["support"], ["manage:all_tenants"]),
     ],
 )
 def test_admin_routes_reject_tenant_or_incomplete_roles(
@@ -123,7 +140,7 @@ def test_admin_session_requires_global_platform_permission(control_plane, monkey
     assert response.json() == {
         "id": "admin-user",
         "username": "admin",
-        "role": "platform-admin",
+        "role": "super-admin",
     }
 
     admin_api = importlib.import_module("pesaguard_backend_pipeline.admin_api")
@@ -141,6 +158,107 @@ def test_admin_session_requires_global_platform_permission(control_plane, monkey
     )
     assert health.status_code == 200
     assert health.json()["checks"]["database"] == {"status": "ok"}
+
+
+def test_admin_routes_require_mfa_verified_session(control_plane, monkeypatch):
+    _authorize_as(
+        monkeypatch,
+        control_plane,
+        _principal(["super-admin"], ["manage:all_tenants"], mfa_verified=False),
+    )
+    response = TestClient(control_plane.app).get(
+        "/api/v1/admin/session",
+        headers={"Authorization": "Bearer valid"},
+    )
+    assert response.status_code == 403
+    assert response.json()["detail"]["error"] == "admin_mfa_required"
+
+
+def test_mfa_verification_uses_the_live_persisted_user_session(monkeypatch):
+    auth_rbac = importlib.import_module("pesaguard.modules.identity.auth_rbac")
+    from pesaguard_backend_pipeline.models import UserSession
+
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine, tables=[UserSession.__table__])
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    monkeypatch.setattr(auth_rbac, "_RevocationSession", factory)
+    monkeypatch.setattr(auth_rbac, "_revocation_store_checked", True)
+
+    with factory() as session:
+        session.add_all(
+            [
+                UserSession(
+                    id="verified-admin-session",
+                    tenant_id="admin-tenant",
+                    user_id="admin-user",
+                    state="ACTIVE",
+                    active=True,
+                    mfa_verified=True,
+                ),
+                UserSession(
+                    id="unverified-admin-session",
+                    tenant_id="admin-tenant",
+                    user_id="admin-user",
+                    state="ACTIVE",
+                    active=True,
+                    mfa_verified=False,
+                ),
+                UserSession(
+                    id="revoked-admin-session",
+                    tenant_id="admin-tenant",
+                    user_id="admin-user",
+                    state="REVOKED",
+                    active=False,
+                    mfa_verified=True,
+                ),
+            ]
+        )
+        session.commit()
+
+    principal = _principal(["super-admin"], ["manage:all_tenants"])
+    principal.session_id = "verified-admin-session"
+    assert auth_rbac.AuthRBAC.has_verified_mfa_session(principal) is True
+    principal.session_id = "unverified-admin-session"
+    assert auth_rbac.AuthRBAC.has_verified_mfa_session(principal) is False
+    principal.session_id = "revoked-admin-session"
+    assert auth_rbac.AuthRBAC.has_verified_mfa_session(principal) is False
+    engine.dispose()
+
+
+def test_flask_platform_admin_mutations_also_require_verified_mfa(monkeypatch):
+    principal = _principal(["super-admin"], ["manage:all_tenants"])
+    monkeypatch.setattr(AuthRBAC, "verify_token", lambda _token: principal)
+    monkeypatch.setattr(
+        AuthRBAC,
+        "check_permission",
+        lambda _user, permission: permission == "manage:all_tenants",
+    )
+    mfa_state = {"verified": False}
+    monkeypatch.setattr(
+        AuthRBAC,
+        "has_verified_mfa_session",
+        classmethod(lambda _cls, _user: mfa_state["verified"]),
+    )
+    app = Flask("platform-admin-mfa-test")
+
+    @app.post("/admin/sensitive-change")
+    @require_auth("manage:all_tenants")
+    def sensitive_change():
+        return {"status": "accepted"}, 200
+
+    client = app.test_client()
+    headers = {"Authorization": "Bearer platform-admin-session"}
+    denied = client.post("/admin/sensitive-change", headers=headers)
+    assert denied.status_code == 403
+    assert denied.get_json()["error"] == "admin_mfa_required"
+
+    mfa_state["verified"] = True
+    accepted = client.post("/admin/sensitive-change", headers=headers)
+    assert accepted.status_code == 200
 
 
 def test_email_studio_preview_is_limited_to_platform_admins(control_plane, monkeypatch):
@@ -176,6 +294,155 @@ def test_email_studio_preview_is_limited_to_platform_admins(control_plane, monke
         json={"key": "password_reset"},
     )
     assert secure.status_code == 400
+
+
+def test_platform_admin_email_test_send_is_audited_atomically(control_plane, monkeypatch):
+    admin_api = importlib.import_module("pesaguard.modules.platform_admin.api")
+    from pesaguard.modules.audit.action_audit import ActionAuditEntry, AuditOutboxEntry
+
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine, expire_on_commit=False)()
+    session.add(UserIdentity(
+        user_id="admin-user",
+        tenant_id="admin-tenant",
+        external_id="admin-external",
+        email="admin@example.com",
+        email_verified=True,
+        status="ACTIVE",
+    ))
+    session.commit()
+    monkeypatch.setattr(
+        admin_api,
+        "queue_catalog_email",
+        lambda *_args, **_kwargs: object(),
+    )
+
+    with pytest.raises(HTTPException) as invalid_reason:
+        admin_api.admin_email_studio_test_send(
+            {"key": "report_generation_completed", "reason": "short"},
+            _principal(["super-admin"], ["manage:all_tenants"]),
+            session,
+            Response(),
+            idempotency_key="audit-send-invalid",
+        )
+    assert invalid_reason.value.status_code == 400
+
+    response = Response()
+    result = admin_api.admin_email_studio_test_send(
+        {
+            "key": "report_generation_completed",
+            "reason": "Validated delivery template before release.",
+        },
+        _principal(["super-admin"], ["manage:all_tenants"]),
+        session,
+        response,
+        idempotency_key="audit-send-001",
+    )
+
+    assert result["status"] == "queued"
+    assert response.headers["Cache-Control"] == "no-store"
+    audit = session.query(ActionAuditEntry).filter_by(
+        tenant_id="admin-tenant",
+        action="platform_admin.email_test_send_queued",
+        resource_id="report_generation_completed",
+    ).one()
+    assert audit.actor_id == "admin-user"
+    assert audit.details["reason"] == "Validated delivery template before release."
+    assert session.query(AuditOutboxEntry).filter_by(
+        audit_id=audit.id,
+        tenant_id="admin-tenant",
+    ).count() == 1
+    session.close()
+    engine.dispose()
+
+
+def test_admin_activity_merges_action_and_business_audit_ledgers(
+    control_plane,
+    monkeypatch,
+):
+    _authorize_as(
+        monkeypatch,
+        control_plane,
+        _principal(["super-admin"], ["manage:all_tenants"]),
+    )
+    admin_api = importlib.import_module("pesaguard.modules.platform_admin.api")
+    from pesaguard.modules.audit.action_audit import ActionAuditRecord, persist_audit_event
+
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    with Session(engine) as session:
+        persist_audit_event(
+            session,
+            ActionAuditRecord(
+                tenant_id="tenant-admin-activity",
+                actor="admin-user",
+                actor_id="admin-user",
+                actor_type="user",
+                action="platform_admin.organization_lifecycle_changed",
+                category="security",
+                resource_type="organization",
+                resource_id="org-admin-activity",
+                details={"reason": "Validated administrative activity."},
+            ),
+        )
+        session.add(
+            AuditEvent(
+                id="business-audit-admin-activity",
+                tenant_id="tenant-admin-activity",
+                event_key="business-audit-admin-activity",
+                event_type="onboarding.application_reviewed",
+                aggregate_type="application",
+                aggregate_id="app-admin-activity",
+                actor="admin-user",
+                payload_hash="a" * 64,
+                created_at=datetime.now(UTC) - timedelta(days=1),
+            )
+        )
+        session.commit()
+
+    def test_session():
+        with Session(engine) as session:
+            yield session
+
+    control_plane.app.dependency_overrides[admin_api.get_admin_session] = test_session
+    client = TestClient(control_plane.app)
+    headers = {"Authorization": "Bearer valid"}
+    first_page = client.get(
+        "/api/v1/admin/activity",
+        params={"limit": 1, "offset": 0},
+        headers=headers,
+    )
+    second_page = client.get(
+        "/api/v1/admin/activity",
+        params={"limit": 1, "offset": 1},
+        headers=headers,
+    )
+
+    assert first_page.status_code == 200
+    assert second_page.status_code == 200
+    assert first_page.json()["total"] == 2
+    assert first_page.json()["items"][0]["event_type"] == (
+        "platform_admin.organization_lifecycle_changed"
+    )
+    assert first_page.json()["items"][0]["details"]["reason"] == (
+        "Validated administrative activity."
+    )
+    assert second_page.json()["items"][0]["event_type"] == (
+        "onboarding.application_reviewed"
+    )
+    assert second_page.json()["items"][0]["details"] == {}
+
+    control_plane.app.dependency_overrides.clear()
+    engine.dispose()
 
 
 def test_email_template_preview_routes_are_admin_only_safe_and_read_only(
@@ -284,6 +551,8 @@ def test_admin_registers_are_paginated_and_do_not_return_payment_personal_data(
                 Transaction(
                     id="txn-a",
                     tenant_id="tenant-a",
+                    organization_id="org-a",
+                    provider_account_id="provider-a",
                     trans_id="receipt-a",
                     trans_amount="10.25",
                     currency="KES",
@@ -296,6 +565,8 @@ def test_admin_registers_are_paginated_and_do_not_return_payment_personal_data(
                     id="receipt-a-duplicate",
                     trans_id="receipt-a",
                     tenant_id="tenant-a",
+                    source_type="transaction",
+                    source_transaction_id="txn-a",
                     anomaly_type="duplicate",
                 ),
             ]

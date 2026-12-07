@@ -173,6 +173,18 @@ def test_workflow_worker_uses_shared_database_lifecycle_and_worker_pool_limits(
             assert engine.pool.size() == 2
 
 
+def test_workflow_cycle_runs_assisted_request_expiration(monkeypatch):
+    monkeypatch.setattr(workflow_worker, "run_due_workflows", lambda _factory, now=None: {"dispatched": 0})
+    monkeypatch.setattr(workflow_worker, "process_queued_reconciliation_runs", lambda _factory, now=None: {"processed": 0})
+    monkeypatch.setattr(workflow_worker, "wake_report_artifact_worker", lambda _factory, now=None: {"status": "idle"})
+    monkeypatch.setattr(workflow_worker, "process_queued_onboarding_provisioning", lambda _factory, now=None: {"processed": 0})
+    monkeypatch.setattr(workflow_worker, "expire_stale_assisted_requests", lambda _factory, now=None: 3)
+
+    result = workflow_worker.run_worker_cycle(object())
+
+    assert result["expired_assisted_requests"] == 3
+
+
 def test_notification_worker_database_factory_uses_shared_lifecycle(tmp_path):
     with notifications_worker._database_session_factory(
         f"sqlite:///{tmp_path / 'notification-worker.sqlite'}"

@@ -22,6 +22,7 @@ from pesaguard_backend_pipeline.models import UserIdentity
 from pesaguard.modules.identity.otp import issue_otp, verify_otp
 
 from .domain import approve_template, create_template, set_consent
+from pesaguard_backend_pipeline.action_audit import ActionAuditRecord, persist_audit_event
 
 # Mirrors CommunicationNotification.ck_communication_notification_status so the
 # API rejects unknown filter/export values instead of leaking query behavior.
@@ -31,6 +32,7 @@ NOTIFICATION_STATUSES = frozenset({
     "rejected", "expired", "cancelled", "retrying", "dead_letter",
 })
 _EMAIL_STUDIO_IDEMPOTENCY_KEY = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
+MAX_COMMUNICATION_EXPORT_ROWS = 5000
 
 
 def create_product_blueprint(session_factory, require_auth_fn, current_user_fn):
@@ -313,15 +315,89 @@ def create_product_blueprint(session_factory, require_auth_fn, current_user_fn):
     @blueprint.get("/export")
     @require_auth_fn("export:communications")
     def export_route():
+        organization_tenant_id = tenant_id()
+        if not organization_tenant_id:
+            return jsonify({"error": "tenant_context_required"}), 400
         session = session_factory()
         try:
-            rows = session.query(CommunicationNotification).filter_by(tenant_id=tenant_id()).order_by(CommunicationNotification.created_at.desc()).limit(5000).all()
+            rows = session.query(CommunicationNotification).filter_by(
+                tenant_id=organization_tenant_id
+            ).order_by(
+                CommunicationNotification.created_at.desc(),
+                CommunicationNotification.id.desc(),
+            ).limit(MAX_COMMUNICATION_EXPORT_ROWS + 1).all()
+            if len(rows) > MAX_COMMUNICATION_EXPORT_ROWS:
+                return jsonify({
+                    "error": "export_row_limit_exceeded",
+                    "message": f"Narrow the export to at most {MAX_COMMUNICATION_EXPORT_ROWS} communications.",
+                }), 413
             stream = io.StringIO()
             writer = csv.writer(stream)
             writer.writerow(["id", "channel", "recipient", "status", "created_at"])
             for row in rows:
                 writer.writerow([_csv_cell(row.id), _csv_cell(row.channel), _csv_cell(row.recipient), _csv_cell(row.status), _csv_cell(row.created_at.isoformat())])
-            return Response(stream.getvalue(), mimetype="text/csv", headers={"Content-Disposition": "attachment; filename=communications.csv"})
+            csv_content = stream.getvalue()
+            if len(csv_content.encode("utf-8")) > 20 * 1024 * 1024:
+                return jsonify({
+                    "error": "export_size_limit_exceeded",
+                    "message": "The generated CSV exceeds the maximum permitted size.",
+                }), 413
+            generated_at = datetime.now(timezone.utc)
+            data_period = [
+                row.created_at for row in rows if row.created_at is not None
+            ]
+            user = current_user_fn()
+            user_id = str(
+                getattr(user, "user_id", None)
+                or getattr(user, "id", None)
+                or getattr(user, "client_id", None)
+                or ""
+            ).strip()
+            if not user_id:
+                return jsonify({
+                    "error": "authenticated_actor_required",
+                    "message": "A verified export requester could not be identified.",
+                }), 403
+            persist_audit_event(
+                session,
+                ActionAuditRecord(
+                    tenant_id=organization_tenant_id,
+                    actor=user_id,
+                    actor_id=user_id,
+                    actor_type="user",
+                    action="report.export_generated",
+                    category="operations",
+                    outcome="success",
+                    resource_type="communications_export",
+                    resource_id=f"export_{uuid.uuid4().hex}",
+                    idempotency_key=f"communications-export:{uuid.uuid4().hex}",
+                    details={
+                        "filters": {},
+                        "period_start": (
+                            min(data_period).isoformat() if data_period else None
+                        ),
+                        "period_end": (
+                            max(data_period).isoformat() if data_period else None
+                        ),
+                        "generated_at": generated_at.isoformat(),
+                        "row_count": len(rows),
+                        "format": "csv",
+                    },
+                ),
+                event_type="report.export_generated",
+            )
+            session.commit()
+            return Response(
+                csv_content,
+                mimetype="text/csv",
+                headers={
+                    "Content-Disposition": (
+                        f"attachment; filename=communications-{generated_at:%Y%m%dT%H%M%SZ}.csv"
+                    ),
+                    "Cache-Control": "private, no-store",
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
         finally:
             session.close()
 

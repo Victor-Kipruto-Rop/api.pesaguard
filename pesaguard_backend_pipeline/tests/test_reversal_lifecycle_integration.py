@@ -1,6 +1,6 @@
 from decimal import Decimal
 
-from pesaguard_backend_pipeline.models import Transaction
+from pesaguard_backend_pipeline.models import Organization, Transaction
 from pesaguard_backend_pipeline.reversal_lifecycle_integration import (
     _row_record,
     is_reversal_event,
@@ -11,6 +11,7 @@ def _row(payload, *, status="RECONCILED"):
     return Transaction(
         trans_id="REV-1",
         tenant_id="tenant-a",
+        organization_id="org-a",
         provider_account_id="paybill-1",
         provider="mpesa",
         trans_amount=Decimal("25.00"),
@@ -66,6 +67,7 @@ def _stored_row(trans_id, amount, payload, timestamp):
     return Transaction(
         trans_id=trans_id,
         tenant_id="tenant-a",
+        organization_id="org-a",
         provider_account_id="paybill-1",
         provider="mpesa",
         trans_amount=Decimal(amount),
@@ -80,9 +82,12 @@ def _stored_row(trans_id, amount, payload, timestamp):
 
 def _session_with_rows(*rows):
     engine = create_engine("sqlite:///:memory:")
+    Organization.__table__.create(engine)
     Transaction.__table__.create(engine)
     factory = sessionmaker(bind=engine)
     session = factory()
+    session.add(Organization(id="org-a", tenant_id="tenant-a", name="Fixture", slug="fixture"))
+    session.flush()
     session.add_all(rows)
     session.commit()
     return session, engine
@@ -95,6 +100,7 @@ def _reversal_event(amount="25.00"):
         "TransAmount": amount,
         "TransTime": "2026-10-14T10:10:00+00:00",
         "tenant_id": "tenant-a",
+        "organization_id": "org-a",
         "provider": "mpesa",
         "provider_account_id": "paybill-1",
         "currency": "KES",

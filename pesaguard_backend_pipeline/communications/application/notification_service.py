@@ -23,19 +23,43 @@ class NotificationService:
         self.session = session
         self.provider = provider
 
+    def _validated_recipient(self, request: NotificationRequest) -> str:
+        tenant_id = str(request.tenant_id or "").strip()
+        if not tenant_id:
+            raise ValueError("tenant_id is required for notification delivery")
+        recipient = self.provider.validate_recipient(request.channel, request.recipient)
+        if not isinstance(recipient, str) or not recipient.strip():
+            raise ValueError("authorized notification recipient is required")
+        return recipient.strip()
+
+    @staticmethod
+    def _assert_idempotent_replay(
+        existing: CommunicationNotification,
+        request: NotificationRequest,
+        recipient: str,
+    ) -> None:
+        if (
+            existing.recipient.strip().casefold() != recipient.strip().casefold()
+            or existing.channel != request.channel.value
+            or existing.template_id != request.template_id
+            or existing.message != request.message
+        ):
+            raise ValueError("idempotency_key_conflict: key already belongs to a different notification")
+
     def enqueue(self, request: NotificationRequest, *, cost: dict[str, Any] | None = None, latency_ms: int | None = None) -> CommunicationNotification:
         """Persist a notification and outbox entry without contacting a provider."""
         if not request.idempotency_key:
             raise ValueError("idempotency_key is required for notification delivery")
+        recipient = self._validated_recipient(request)
         purpose = str(request.variables.get("purpose", "transactional"))
         if purpose == "marketing":
             consent = self.session.query(CommunicationConsent).filter_by(
-                tenant_id=request.tenant_id, recipient=request.recipient, channel=request.channel.value, granted=1,
+                tenant_id=request.tenant_id, recipient=recipient, channel=request.channel.value, granted=1,
             ).one_or_none()
             if consent is None:
                 raise ValueError("marketing consent is required for this recipient")
             preference = self.session.query(CommunicationPreference).filter_by(
-                tenant_id=request.tenant_id, recipient=request.recipient,
+                tenant_id=request.tenant_id, recipient=recipient,
             ).one_or_none()
             if not is_allowed_now(preference):
                 raise ValueError("recipient is currently in quiet hours")
@@ -44,6 +68,7 @@ class NotificationService:
             idempotency_key=request.idempotency_key,
         ).one_or_none()
         if existing is not None:
+            self._assert_idempotent_replay(existing, request, recipient)
             enqueue_notification(self.session, existing)
             return existing
         metadata = dict(request.variables)
@@ -55,7 +80,7 @@ class NotificationService:
             id=request.notification_id or f"notification_{uuid.uuid4().hex}",
             tenant_id=request.tenant_id,
             channel=request.channel.value,
-            recipient=self.provider.validate_recipient(request.channel, request.recipient),
+            recipient=recipient,
             message=request.message,
             template_id=request.template_id,
             priority=request.priority.value,
@@ -75,11 +100,13 @@ class NotificationService:
     def send(self, request: NotificationRequest, *, cost: dict[str, Any] | None = None, latency_ms: int | None = None) -> CommunicationNotification:
         if not request.idempotency_key:
             raise ValueError("idempotency_key is required for notification delivery")
+        recipient = self._validated_recipient(request)
         existing = self.session.query(CommunicationNotification).filter_by(
             tenant_id=request.tenant_id,
             idempotency_key=request.idempotency_key,
         ).one_or_none()
         if existing is not None:
+            self._assert_idempotent_replay(existing, request, recipient)
             return existing
 
         started_at = datetime.now(timezone.utc)
@@ -93,7 +120,7 @@ class NotificationService:
             id=request.notification_id or f"notification_{uuid.uuid4().hex}",
             tenant_id=request.tenant_id,
             channel=request.channel.value,
-            recipient=request.recipient,
+            recipient=recipient,
             message=request.message,
             template_id=request.template_id,
             priority=request.priority.value,

@@ -19,9 +19,10 @@ try:
 except ImportError:  # pragma: no cover - Windows
     resource = None
 
-BACKEND_ROOT = Path(__file__).resolve().parents[2] / "pesaguard_backend_pipeline"
-if str(BACKEND_ROOT) not in sys.path:
-    sys.path.insert(0, str(BACKEND_ROOT))
+ROOT = Path(__file__).resolve().parents[2]
+for import_root in (ROOT, ROOT / "src", ROOT / "pesaguard_backend_pipeline"):
+    if str(import_root) not in sys.path:
+        sys.path.insert(0, str(import_root))
 
 from reconciliation_engine import evaluate_transaction
 

@@ -12,6 +12,7 @@ def _received():
             "TransAmount": "10",
             "Currency": "kes",
             "provider": "mpesa",
+            "organization_id": "org-a",
             "provider_account_id": "123456",
         },
         source="mpesa",

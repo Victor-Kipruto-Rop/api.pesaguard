@@ -232,7 +232,7 @@ def verify_otp(
         if result.rowcount == 1:
             session.refresh(challenge)
             if valid and challenge.purpose == "email_verification":
-                from pesaguard.workers.notifications.secure_reminders import (
+                from pesaguard.modules.notifications.reminder_lifecycle import (
                     cancel_secure_reminders_for_otp,
                 )
 

@@ -36,9 +36,10 @@ def drain_transaction_outbox(limit: int = 100) -> Dict[str, Any]:
                 [payload for _, payload in topic_rows],
             )
         except Exception as exc:
-            logger.exception(
-                "Transaction outbox batch publish failed for topic=%s",
+            logger.error(
+                "Transaction outbox batch publish failed (topic=%s, error_type=%s).",
                 topic,
+                type(exc).__name__,
             )
             outcomes = [False] * len(topic_rows)
             failure_reason = exc
@@ -74,9 +75,16 @@ def _record_outbox_failure(store: Any, row: dict, error: Any) -> None:
     from metrics import record_event_retry, record_pipeline_event
     from pesaguard.workers.rq_tasks import OUTBOX_MAX_ATTEMPTS
 
+    safe_error_code = (
+        f"outbox_{type(error).__name__.lower()}_failed"
+        if isinstance(error, BaseException)
+        else "outbox_delivery_failed"
+    )
+    tenant_id = row.get("tenant_id")
     if row["attempts"] >= OUTBOX_MAX_ATTEMPTS:
-        store.mark_outbox_dead_lettered(row["id"], str(error))
-        record_pipeline_event("dead_lettered", tenant_id=row.get("tenant_id", "default"))
+        store.mark_outbox_dead_lettered(row["id"], safe_error_code)
+        if tenant_id:
+            record_pipeline_event("dead_lettered", tenant_id=tenant_id)
         logger.error(
             "Transaction outbox row moved to dead letter after %s attempts: row=%s",
             row["attempts"],
@@ -86,13 +94,14 @@ def _record_outbox_failure(store: Any, row: dict, error: Any) -> None:
         retry_seconds = min(30 * (2 ** max(row["attempts"] - 1, 0)), 3600)
         store.mark_outbox_failed(
             row["id"],
-            str(error),
+            safe_error_code,
             retry_seconds=retry_seconds,
         )
         record_event_retry()
-        record_pipeline_event("retried", tenant_id=row.get("tenant_id", "default"))
+        if tenant_id:
+            record_pipeline_event("retried", tenant_id=tenant_id)
     logger.error(
-        "Transaction outbox publish failed for row=%s: %s",
+        "Transaction outbox publish failed (row_id=%s, error_code=%s).",
         row["id"],
-        error,
+        safe_error_code,
     )

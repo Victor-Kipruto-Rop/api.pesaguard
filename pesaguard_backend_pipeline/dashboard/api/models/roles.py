@@ -1,9 +1,4 @@
-"""
-Role-Based Access Control (RBAC) Module for PesaGuard.
-
-Defines role permissions, permission check guards, and authorization constants
-for multi-tenant administrative and financial operations.
-"""
+"""Compatibility interface backed by the API's canonical RBAC registry."""
 
 from __future__ import annotations
 
@@ -11,122 +6,62 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Mapping
 
-# Canonical Permission Constants
-PERM_MANAGE_SETTINGS = "manage:settings"
-PERM_VIEW_SETTINGS = "view:settings"
-PERM_MANAGE_CONNECTORS = "manage:connectors"
-PERM_VIEW_AUDIT_LOG = "view:audit_log"
-PERM_RESOLVE_DISCREPANCIES = "resolve:discrepancies"
-PERM_VIEW_DISCREPANCIES = "view:discrepancies"
-PERM_MANAGE_WEBHOOKS = "manage:webhooks"
+from pesaguard.modules.identity.auth_rbac import AuthRBAC
 
-ALL_PERMISSIONS: frozenset[str] = frozenset({
-    PERM_MANAGE_SETTINGS,
-    PERM_VIEW_SETTINGS,
-    PERM_MANAGE_CONNECTORS,
-    PERM_VIEW_AUDIT_LOG,
-    PERM_RESOLVE_DISCREPANCIES,
-    PERM_VIEW_DISCREPANCIES,
-    PERM_MANAGE_WEBHOOKS,
-})
+
+# Preserve imports used by older dashboard modules while translating their
+# vocabulary to the current API permission names.
+PERM_MANAGE_SETTINGS = "manage:settings"
+PERM_VIEW_SETTINGS = "read:settings"
+PERM_MANAGE_CONNECTORS = "manage:providers"
+PERM_VIEW_AUDIT_LOG = "read:audit_logs"
+PERM_RESOLVE_DISCREPANCIES = "resolve:discrepancies"
+PERM_VIEW_DISCREPANCIES = "read:discrepancies"
+PERM_MANAGE_WEBHOOKS = "manage:webhooks"
 
 
 @dataclass(frozen=True)
 class RoleDefinition:
-    """Immutable role definition mapping a role name to its granted permissions."""
     name: str
     permissions: frozenset[str]
 
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "permissions", frozenset(self.permissions))
 
+_ROLE_DEFINITIONS = {
+    name: RoleDefinition(name, frozenset(permissions))
+    for name, permissions in AuthRBAC.ROLE_PERMISSIONS.items()
+}
+ROLES: Mapping[str, RoleDefinition] = MappingProxyType(_ROLE_DEFINITIONS)
+ALL_PERMISSIONS = frozenset(
+    permission
+    for role in ROLES.values()
+    for permission in role.permissions
+)
 
-_ROLES: dict[str, RoleDefinition] = {
-    "admin": RoleDefinition(
-        "admin",
-        frozenset({
-            PERM_MANAGE_SETTINGS,
-            PERM_VIEW_SETTINGS,
-            PERM_MANAGE_CONNECTORS,
-            PERM_VIEW_AUDIT_LOG,
-            PERM_RESOLVE_DISCREPANCIES,
-            PERM_VIEW_DISCREPANCIES,
-            PERM_MANAGE_WEBHOOKS,
-        }),
-    ),
-    "finance_officer": RoleDefinition(
-        "finance_officer",
-        frozenset({
-            PERM_VIEW_SETTINGS,
-            PERM_RESOLVE_DISCREPANCIES,
-            PERM_VIEW_DISCREPANCIES,
-            PERM_VIEW_AUDIT_LOG,
-        }),
-    ),
-    "viewer": RoleDefinition(
-        "viewer",
-        frozenset({
-            PERM_VIEW_DISCREPANCIES,
-            PERM_VIEW_SETTINGS,
-        }),
-    ),
-    "system": RoleDefinition(
-        "system",
-        ALL_PERMISSIONS,
-    ),
+_PERMISSION_ALIASES = {
+    "view:settings": PERM_VIEW_SETTINGS,
+    "view:discrepancies": PERM_VIEW_DISCREPANCIES,
+    "view:connectors": "read:providers",
+    "manage:connectors": PERM_MANAGE_CONNECTORS,
+    "view:audit_log": PERM_VIEW_AUDIT_LOG,
 }
 
 
-def _validate_role_definitions(roles: Mapping[str, RoleDefinition]) -> None:
-    for role_name, role_definition in roles.items():
-        if role_name != role_definition.name:
-            raise ValueError(f"Role key {role_name!r} does not match its definition name")
-        if not role_definition.permissions <= ALL_PERMISSIONS:
-            raise ValueError(f"Role {role_name!r} contains an unknown permission")
-
-
-_validate_role_definitions(_ROLES)
-ROLES: Mapping[str, RoleDefinition] = MappingProxyType(_ROLES)
-
-
 def is_valid_role(role: str | None) -> bool:
-    """Return whether a role name maps to a configured role."""
-    return isinstance(role, str) and role.strip().lower() in ROLES
+    return AuthRBAC.normalize_role_name(role) is not None
 
 
 def has_permission(role: str | None, permission: str) -> bool:
-    """Check if a given role possesses a specific permission string.
-
-    Args:
-        role: Role name string (e.g. 'admin', 'viewer')
-        permission: Permission key to verify
-
-    Returns:
-        True if permitted, False otherwise.
-    """
-    if not isinstance(permission, str):
+    normalized_role = AuthRBAC.normalize_role_name(role)
+    if normalized_role is None or not isinstance(permission, str):
         return False
-    normalized_role = (role or "").strip().lower()
-    role_def = ROLES.get(normalized_role)
-    return bool(role_def and permission in role_def.permissions)
+    required = _PERMISSION_ALIASES.get(permission.strip().lower(), permission.strip().lower())
+    return required in AuthRBAC.ROLE_PERMISSIONS[normalized_role]
 
 
 def enforce_permission(role: str, permission: str, tenant_id: str = "default") -> None:
-    """Enforce a role permission check, raising PermissionError if unauthorized.
-
-    This function does not verify that the caller belongs to ``tenant_id``;
-    tenant membership and cross-tenant access must be checked by the caller or
-    a higher-level authorization service.
-
-    Args:
-        role: Active user role
-        permission: Required permission
-        tenant_id: Target tenant for audit/error context
-
-    Raises:
-        PermissionError: If the role lacks the required permission
-    """
     if not has_permission(role, permission):
+        normalized_role = AuthRBAC.normalize_role_name(role) or "unknown"
         raise PermissionError(
-            f"Access denied for role '{role}' on tenant '{tenant_id}': missing required permission '{permission}'."
+            f"Access denied for role '{normalized_role}' on tenant '{tenant_id}': "
+            f"missing required permission '{permission}'."
         )

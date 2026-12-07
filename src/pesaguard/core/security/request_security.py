@@ -13,6 +13,7 @@ import logging
 import os
 
 from flask import Request
+from werkzeug.exceptions import RequestEntityTooLarge
 
 from pesaguard.core.config.proxy_config import (
     ProxyConfigurationError,
@@ -131,28 +132,25 @@ def is_payload_within_limit(request: Request, max_body_bytes: int | None = None)
     """
     if max_body_bytes is None:
         max_body_bytes = int(os.getenv("PESAGUARD_API_MAX_BODY_BYTES", "1048576"))
+    configured_limit = request.max_content_length
+    effective_limit = (
+        max_body_bytes
+        if configured_limit is None
+        else min(configured_limit, max_body_bytes)
+    )
+    request.max_content_length = effective_limit
     content_length = request.content_length
     if content_length is not None:
-        return content_length <= max_body_bytes
+        return content_length <= effective_limit
 
-    # Cache the body so downstream webhook handlers can still verify its
-    # signature against the exact raw bytes when Content-Length is absent.
-    body = request.get_data(cache=True, as_text=False)
-    if not body:
-        try:
-            input_stream = request.environ.get("wsgi.input")
-            if input_stream is not None and hasattr(input_stream, "seek"):
-                input_stream.seek(0)
-                body = input_stream.read()
-        except (AttributeError, OSError, ValueError):
-            body = b""
-    request._cached_data = body
+    request.max_content_length = effective_limit + 1
     try:
-        from io import BytesIO
-        request._cached_input_stream = BytesIO(body)
-    except (AttributeError, OSError, TypeError, ValueError) as exc:
-        logger.debug("Could not reset cached webhook input stream: %s", exc)
-    return len(body or b"") <= max_body_bytes
+        body = request.get_data(cache=True, as_text=False)
+    except RequestEntityTooLarge:
+        return False
+    finally:
+        request.max_content_length = effective_limit
+    return len(body or b"") <= effective_limit
 
 
 def is_allowed_source(

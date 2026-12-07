@@ -67,3 +67,31 @@ Run each drill in an isolated environment and record start/end timestamps, backu
 7. Simulate region loss by restoring the off-site backup and WAL archive in the recovery region.
 
 The exit gate is met only when backup succeeds, restore succeeds, integrity validation passes, the measured RPO is within target, and the measured RTO is below 15 minutes.
+
+## Environment separation
+
+Production and staging must use separate credentials, databases, Redis
+instances, Kafka/Redpanda clusters, object storage, provider credentials, and
+signing keys. Staging must use synthetic or explicitly anonymized data. Sandbox
+M-Pesa credentials must never be used to write production financial state.
+
+## Deployment rollback
+
+1. Drain traffic and freeze writes to the affected production service.
+2. Record the deployed image/digest and migration revision.
+3. Redeploy the previous immutable image and worker configuration.
+4. Use forward-compatible migrations or an isolated restore/PITR only when
+   application rollback would corrupt or omit financial evidence.
+5. Verify database health, audit continuity, queues, Redis, Redpanda, and the
+   public health endpoint before reopening traffic.
+6. If the database is restored, revoke stale sessions and rotate compromised
+   database credentials according to incident procedure.
+
+## Monitoring and incident records
+
+Prometheus alerts must cover API error/latency, database health and pool
+saturation, Redis and Redpanda health and lag, worker processing/dead letters,
+disk and memory pressure, backup success/staleness, and restore-drill failures.
+Alert delivery must be authenticated and tested. Every drill or incident record
+must include incident start/end, affected services, actor, release, backup or
+WAL position, measured RPO/RTO, validation evidence, remediation, and owner.

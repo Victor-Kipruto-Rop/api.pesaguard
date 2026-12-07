@@ -41,7 +41,7 @@ def test_local_anonymous_request_receives_full_dev_principal(local_dev_bypass):
     assert response.json == {
         "user_id": "dev-admin",
         "tenant_id": "default",
-        "role": "admin",
+        "role": "super-admin",
     }
     principal = auth_rbac.dev_auth_bypass_principal()
     assert "manage:all_tenants" in principal.permissions

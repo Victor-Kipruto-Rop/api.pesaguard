@@ -7,7 +7,7 @@ import os
 import re
 from email.utils import parseaddr
 from pathlib import Path
-from urllib.parse import SplitResult, urlsplit
+from urllib.parse import SplitResult, parse_qs, urlsplit
 
 from dotenv import load_dotenv
 
@@ -421,6 +421,9 @@ def validate_production_url_environment() -> None:
     database_url = _parse_environment_url("DATABASE_URL", required_env("DATABASE_URL").strip())
     if not database_url.scheme.startswith("postgresql") or not database_url.hostname:
         raise RuntimeError("DATABASE_URL must be a PostgreSQL connection URL in production")
+    sslmode = parse_qs(database_url.query).get("sslmode", [""])[0].strip().lower()
+    if sslmode not in {"require", "verify-ca", "verify-full"}:
+        raise RuntimeError("DATABASE_URL must include sslmode=require, verify-ca, or verify-full")
 
     redis_url = _parse_environment_url("REDIS_URL", required_env("REDIS_URL").strip())
     if redis_url.scheme not in {"redis", "rediss"} or not redis_url.hostname:

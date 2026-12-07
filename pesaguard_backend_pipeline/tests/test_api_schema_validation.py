@@ -1,3 +1,5 @@
+import pytest
+
 from api_validation import ApiContractError, validate_transaction_create, validate_transaction_response
 
 
@@ -15,6 +17,14 @@ def _request():
 
 def test_transaction_request_schema_accepts_valid_payload():
     validate_transaction_create(_request())
+
+
+def test_transaction_request_rejects_unexpected_sensitive_fields():
+    payload = _request()
+    payload["tenant_id"] = "attacker-selected-tenant"
+
+    with pytest.raises(ApiContractError):
+        validate_transaction_create(payload)
 
 
 def test_transaction_request_schema_rejects_bad_currency_and_body():

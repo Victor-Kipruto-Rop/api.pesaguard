@@ -135,7 +135,7 @@ def test_email_studio_catalog_and_preview_use_the_shared_safe_renderer():
     catalog = client.get("/api/v1/communications/email-studio/catalog")
     assert catalog.status_code == 200
     assert catalog.headers["Cache-Control"] == "no-store"
-    assert len(catalog.get_json()["templates"]) == 92
+    assert len(catalog.get_json()["templates"]) == 94
     assert catalog.get_json()["recipient_verified"] is False
 
     preview = client.post(
@@ -359,6 +359,61 @@ def test_unknown_provider_outcome_is_visible_but_cannot_be_blindly_replayed():
     assert replay.get_json()["error"]["code"] == "OUTCOME_UNKNOWN"
 
 
+def test_internal_catalog_messages_are_hidden_from_tenant_analysts():
+    from flask import Flask
+
+    engine = create_engine("sqlite://")
+    import pesaguard_backend_pipeline.communications.models  # noqa: F401
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine)
+    with factory() as db:
+        db.add(CommunicationNotification(
+            id="internal-admin-message",
+            tenant_id="tenant-a",
+            channel="email",
+            recipient="security@example.test",
+            message="Private platform security event details",
+            template_id="email.catalog.platform_security_alert",
+            priority="high",
+            status="queued",
+            idempotency_key="internal-admin-event",
+        ))
+        db.add(CommunicationNotification(
+            id="customer-message",
+            tenant_id="tenant-a",
+            channel="email",
+            recipient="customer@example.test",
+            message="Your request was received",
+            template_id="email.catalog.assisted_onboarding_confirmation",
+            priority="normal",
+            status="queued",
+            idempotency_key="customer-event",
+        ))
+        db.commit()
+
+    def require_auth(_permission):
+        return lambda handler: handler
+
+    user = SimpleNamespace(tenant_id="tenant-a", user_id="analyst-a", roles=["analyst"])
+    app = Flask(__name__)
+    app.register_blueprint(create_operations_blueprint(factory, require_auth, lambda: user))
+    client = app.test_client()
+
+    listing = client.get("/api/v1/communications/messages")
+    assert listing.status_code == 200
+    assert [item["id"] for item in listing.get_json()["messages"]] == ["customer-message"]
+    assert client.get("/api/v1/communications/messages/internal-admin-message").status_code == 404
+
+    user.roles = ["super-admin"]
+    admin_listing = client.get("/api/v1/communications/messages")
+    assert {item["id"] for item in admin_listing.get_json()["messages"]} == {
+        "internal-admin-message", "customer-message",
+    }
+    admin_detail = client.get("/api/v1/communications/messages/internal-admin-message")
+    assert admin_detail.status_code == 200
+    assert admin_detail.get_json()["message"] == "Private platform security event details"
+
+
 def test_manual_provider_resolution_requires_evidence_and_is_idempotent():
     from flask import Flask
 
@@ -445,3 +500,81 @@ def test_manual_provider_resolution_requires_evidence_and_is_idempotent():
     )
     assert history.status_code == 200
     assert history.get_json()["items"][0]["evidence_reference"].startswith("svix:")
+
+
+def test_communications_export_is_tenant_scoped_bounded_and_audited(monkeypatch):
+    from flask import Flask
+    from pesaguard_backend_pipeline.action_audit import ActionAuditEntry
+
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine)
+    user = SimpleNamespace(
+        user_id="communications-admin",
+        tenant_id="tenant-communications",
+    )
+    permissions = []
+
+    def require_auth(permission):
+        permissions.append(permission)
+        return lambda handler: handler
+
+    app = Flask(__name__)
+    app.register_blueprint(
+        create_product_blueprint(factory, require_auth, lambda: user)
+    )
+    with factory() as db:
+        db.add_all([
+            CommunicationNotification(
+                id="communication-own",
+                tenant_id="tenant-communications",
+                channel="email",
+                recipient="=SUM(1,1)@example.test",
+                message="private message",
+                idempotency_key="communication-own-key",
+                status="sent",
+            ),
+            CommunicationNotification(
+                id="communication-other",
+                tenant_id="tenant-other",
+                channel="email",
+                recipient="other@example.test",
+                message="other tenant message",
+                idempotency_key="communication-other-key",
+                status="sent",
+            ),
+        ])
+        db.commit()
+
+    client = app.test_client()
+    response = client.get("/api/v1/communications/export")
+    assert response.status_code == 200
+    assert response.headers["Cache-Control"] == "private, no-store"
+    assert "communication-own" in response.get_data(as_text=True)
+    assert "'=SUM(1,1)@example.test" in response.get_data(as_text=True)
+    assert "communication-other" not in response.get_data(as_text=True)
+    assert "export:communications" in permissions
+
+    with factory() as db:
+        audit = db.query(ActionAuditEntry).filter_by(
+            tenant_id="tenant-communications",
+            resource_type="communications_export",
+            action="report.export_generated",
+        ).one()
+        assert audit.actor_id == "communications-admin"
+        assert audit.details["row_count"] == 1
+
+    with factory() as db:
+        db.add(CommunicationNotification(
+            id="communication-own-2",
+            tenant_id="tenant-communications",
+            channel="email",
+            recipient="second@example.test",
+            message="second private message",
+            idempotency_key="communication-own-2-key",
+            status="sent",
+        ))
+        db.commit()
+    monkeypatch.setattr(product_routes, "MAX_COMMUNICATION_EXPORT_ROWS", 1)
+    limited = client.get("/api/v1/communications/export")
+    assert limited.status_code == 413

@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import html
-import os
 import uuid
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote
 
 from pesaguard_backend_pipeline.action_audit import ActionAuditRecord, persist_audit_event
 from pesaguard_backend_pipeline.communications.application.email_service import EmailService
+from pesaguard_backend_pipeline.communications.urls import public_url
 from pesaguard_backend_pipeline.communications.core.enums import (
     CommunicationChannel,
     CommunicationPriority,
@@ -23,6 +23,7 @@ from pesaguard.modules.notifications.models import (
 from pesaguard_backend_pipeline.communications.outbox import replay_dead_letter
 from flask import Blueprint, current_app, jsonify, request, send_file
 from pesaguard_backend_pipeline.models import UserAccount
+from pesaguard.modules.identity.auth_rbac import AuthRBAC
 from pesaguard.modules.support.models import (
     PublicContactActivity,
     PublicContactEmailEvent,
@@ -34,9 +35,9 @@ from pesaguard.modules.support.models import (
     RequestDocumentRequirement,
 )
 from pesaguard.modules.support.public_contact import (
-    CONTACT_ADMIN_URL,
     EMAIL_PATTERN,
     configured_contact_recipient,
+    contact_admin_url,
     contact_reply_address,
 )
 from pesaguard.modules.support.lifecycle import (
@@ -132,17 +133,9 @@ def _admin_attachment_payload(attachment: RequestAttachment) -> dict[str, Any]:
     }
 
 
-def _customer_tracking_link(reference: str, page: str) -> str | None:
-    base_url = (
-        os.getenv("PESAGUARD_PUBLIC_SITE_URL", "").strip()
-        or os.getenv("NEXT_PUBLIC_SITE_URL", "").strip()
-    ).rstrip("/")
-    parsed = urlsplit(base_url)
-    if parsed.scheme != "https" or not parsed.netloc:
-        return None
-    return (
-        f"{base_url}/track-request/{quote(reference, safe='')}"
-        f"/{quote(page, safe='')}"
+def _customer_tracking_link(reference: str, page: str) -> str:
+    return public_url(
+        f"/track-request/{quote(reference, safe='')}/{quote(page, safe='')}"
     )
 
 
@@ -224,8 +217,8 @@ def create_public_contact_admin_blueprint(
         if (
             user is None
             or getattr(user, "principal_type", "user") != "user"
-            or "platform-admin" not in set(getattr(user, "roles", []) or [])
-            or "manage:all_tenants" not in set(getattr(user, "permissions", []) or [])
+            or not AuthRBAC.has_role(user, "super-admin")
+            or not AuthRBAC.check_permission(user, "manage:all_tenants")
         ):
             return None
         return user
@@ -273,8 +266,8 @@ def create_public_contact_admin_blueprint(
                 "items": [
                     {"id": administrator.id, "username": administrator.username}
                     for administrator in administrators
-                    if "platform-admin" in set(administrator.roles or [])
-                    and "manage:all_tenants" in set(administrator.permissions or [])
+                    if AuthRBAC.has_role(administrator, "super-admin")
+                    and AuthRBAC.has_permission_for_roles(administrator.roles, "manage:all_tenants")
                 ],
             })
         finally:
@@ -312,15 +305,88 @@ def create_public_contact_admin_blueprint(
                 .filter_by(tenant_id=CONTACT_TENANT_ID, status="dead_letter")
                 .count()
             )
+            awaiting_assignment = (
+                session.query(PublicContactEnquiry)
+                .filter(
+                    PublicContactEnquiry.assigned_to.is_(None),
+                    PublicContactEnquiry.status.notin_((
+                        "resolved", "closed", "rejected", "cancelled",
+                    )),
+                )
+                .count()
+            )
+            by_priority = {
+                priority: session.query(PublicContactEnquiry)
+                .filter_by(priority=priority)
+                .count()
+                for priority in sorted(ENQUIRY_PRIORITIES)
+            }
+            workload_rows = (
+                session.query(
+                    PublicContactEnquiry.assigned_to,
+                    func.count(PublicContactEnquiry.id),
+                )
+                .filter(
+                    PublicContactEnquiry.assigned_to.is_not(None),
+                    PublicContactEnquiry.status.notin_((
+                        "resolved", "closed", "rejected", "cancelled",
+                    )),
+                )
+                .group_by(PublicContactEnquiry.assigned_to)
+                .all()
+            )
+            workload = {
+                administrator_id: count
+                for administrator_id, count in workload_rows
+                if administrator_id
+            }
+            responded = (
+                session.query(PublicContactEnquiry.created_at, PublicContactEnquiry.first_response_at)
+                .filter(PublicContactEnquiry.first_response_at.is_not(None))
+                .all()
+            )
+            response_durations = [
+                (responded_at - created_at).total_seconds()
+                for created_at, responded_at in responded
+                if created_at and responded_at
+                and (responded_at - created_at).total_seconds() >= 0
+            ]
+            resolved = (
+                session.query(PublicContactEnquiry.created_at, PublicContactEnquiry.resolved_at)
+                .filter(PublicContactEnquiry.resolved_at.is_not(None))
+                .all()
+            )
+            resolution_durations = [
+                (resolved_at - created_at).total_seconds()
+                for created_at, resolved_at in resolved
+                if created_at and resolved_at
+                and (resolved_at - created_at).total_seconds() >= 0
+            ]
+            average_response_seconds = (
+                round(sum(response_durations) / len(response_durations), 2)
+                if response_durations
+                else None
+            )
+            average_resolution_seconds = (
+                round(sum(resolution_durations) / len(resolution_durations), 2)
+                if resolution_durations
+                else None
+            )
             return jsonify({
                 "total": total,
                 "new": status_counts["new"],
                 "unread": unread,
+                "awaiting_assignment": awaiting_assignment,
+                "assigned": sum(workload.values()),
                 "in_progress": status_counts["in_progress"],
                 "waiting_for_customer": status_counts["waiting_for_customer"],
                 "resolved": status_counts["resolved"],
                 "closed": status_counts["closed"],
                 "failed_notifications": failed_notifications,
+                "by_priority": by_priority,
+                "workload_by_assignee": workload,
+                "average_response_seconds": average_response_seconds,
+                "average_resolution_seconds": average_resolution_seconds,
                 "contact_overdue": overdue_counts.get("contact", 0),
                 "sales_overdue": overdue_counts.get("sales", 0),
                 "support_overdue": overdue_counts.get("support", 0),
@@ -843,8 +909,8 @@ def create_public_contact_admin_blueprint(
                 ).one_or_none()
                 if (
                     candidate is not None
-                    and "platform-admin" in set(candidate.roles or [])
-                    and "manage:all_tenants" in set(candidate.permissions or [])
+                    and AuthRBAC.has_role(candidate, "super-admin")
+                    and AuthRBAC.has_permission_for_roles(candidate.roles, "manage:all_tenants")
                     and isinstance(candidate.email, str)
                     and EMAIL_PATTERN.fullmatch(candidate.email)
                 ):
@@ -881,7 +947,7 @@ def create_public_contact_admin_blueprint(
                 f"Customer: {enquiry.full_name} <{enquiry.work_email}>\n"
                 f"Organization: {enquiry.organization or 'Not provided'}\n"
                 f"Scheduled for: {when} (UTC)\n"
-                f"Open the contact inbox: {CONTACT_ADMIN_URL}"
+                f"Open the contact inbox: {contact_admin_url()}"
             )
             sales_html = (
                 f"<p>PesaGuard demo {action}</p>"
@@ -890,7 +956,7 @@ def create_public_contact_admin_blueprint(
                 f"&lt;{html.escape(enquiry.work_email)}&gt;</p>"
                 f"<p><strong>Organization:</strong> {html.escape(enquiry.organization or 'Not provided')}</p>"
                 f"<p><strong>Scheduled for:</strong> {escaped_when} (UTC)</p>"
-                f'<p><a href="{html.escape(CONTACT_ADMIN_URL, quote=True)}">Open the contact inbox</a></p>'
+                f'<p><a href="{html.escape(contact_admin_url(), quote=True)}">Open the contact inbox</a></p>'
             )
             service = EmailService(session)
             service.enqueue(NotificationRequest(
@@ -1112,7 +1178,8 @@ def create_public_contact_admin_blueprint(
             ))
             escaped_reason = html.escape(summary).replace("\n", "<br>")
             escaped_reference = html.escape(enquiry.reference_number)
-            escaped_url = html.escape(CONTACT_ADMIN_URL, quote=True)
+            contact_url = contact_admin_url()
+            escaped_url = html.escape(contact_url, quote=True)
             notification_request = NotificationRequest(
                 tenant_id=CONTACT_TENANT_ID,
                 recipient=recipient,
@@ -1120,7 +1187,7 @@ def create_public_contact_admin_blueprint(
                     f"{'Security report' if enquiry.enquiry_type == 'security' else 'Support ticket'} "
                     f"{enquiry.reference_number} was escalated to "
                     f"level {enquiry.escalation_level}.\n\nReason: {summary}\n\n"
-                    f"Open the contact inbox: {CONTACT_ADMIN_URL}"
+                    f"Open the contact inbox: {contact_url}"
                 ),
                 channel=CommunicationChannel.EMAIL,
                 priority=(
@@ -1288,8 +1355,8 @@ def create_public_contact_admin_blueprint(
                 ).one_or_none()
                 if (
                     account is None
-                    or "platform-admin" not in set(account.roles or [])
-                    or "manage:all_tenants" not in set(account.permissions or [])
+                    or not AuthRBAC.has_role(account, "super-admin")
+                    or not AuthRBAC.has_permission_for_roles(account.roles, "manage:all_tenants")
                 ):
                     return _error("invalid_assignee", "Choose an active platform administrator.", 400)
             target_status = (
@@ -1339,7 +1406,7 @@ def create_public_contact_admin_blueprint(
                     tenant_id=account.tenant_id,
                     account=account,
                     event_id=assignment_event_id,
-                    action_url=CONTACT_ADMIN_URL,
+                    action_url=contact_admin_url(),
                     event_timestamp=assignment_timestamp,
                     details={
                         "ticket_id": enquiry.reference_number,
@@ -1689,8 +1756,6 @@ def create_public_contact_admin_blueprint(
             link = _customer_tracking_link(enquiry.reference_number, "documents")
             link_html = (
                 f'<p><a href="{html.escape(link, quote=True)}">Review document requests</a></p>'
-                if link
-                else "<p>Open PesaGuard request tracking and enter the reference shown below.</p>"
             )
             EmailService(session).enqueue(NotificationRequest(
                 tenant_id=CONTACT_TENANT_ID,
@@ -1824,11 +1889,7 @@ def create_public_contact_admin_blueprint(
             )
             session.add(message)
             link = _customer_tracking_link(enquiry.reference_number, "documents")
-            link_html = (
-                f'<p><a href="{html.escape(link, quote=True)}">View your documents</a></p>'
-                if link
-                else "<p>Open PesaGuard request tracking and enter the reference shown below.</p>"
-            )
+            link_html = f'<p><a href="{html.escape(link, quote=True)}">View your documents</a></p>'
             EmailService(session).enqueue(NotificationRequest(
                 tenant_id=CONTACT_TENANT_ID,
                 recipient=enquiry.work_email,

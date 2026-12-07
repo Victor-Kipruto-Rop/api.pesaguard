@@ -1,6 +1,7 @@
 import csv
 import importlib
 import io
+from datetime import datetime, timedelta, timezone
 
 import batch_ingestion
 import pytest
@@ -15,6 +16,7 @@ from batch_ingestion import (
 from event_store import ProcessResult
 from logging_utils import get_correlation_id
 from models import Base, Organization, UserAccount
+from pesaguard.modules.audit.action_audit import ActionAuditEntry
 from pesaguard_backend_pipeline.communications.models import (
     CommunicationNotification,
     CommunicationOutboxEntry,
@@ -38,11 +40,38 @@ class FakeIngestionService:
     def __init__(self):
         self.calls = []
 
-    def ingest(self, provider, payload, *, tenant_id):
-        self.calls.append((provider, payload, tenant_id))
+    def ingest(self, provider, payload, *, tenant_id, organization_id, source_job_id=None):
+        self.calls.append((provider, payload, tenant_id, organization_id, source_job_id))
         if payload.get("transaction_id") == "bad":
             raise ValueError("invalid transaction")
         return type("Result", (), {"result": ProcessResult.STORED})()
+
+
+def _submit(service, session, **kwargs):
+    tenant_id = kwargs["tenant_id"]
+    organization_id = kwargs.get("organization_id")
+    if organization_id is None:
+        existing = session.query(Organization.id).filter_by(
+            tenant_id=tenant_id,
+            status="active",
+        ).all()
+        if len(existing) == 1:
+            organization_id = existing[0][0]
+        elif not existing:
+            organization_id = f"test-org-{tenant_id}"
+            session.add(Organization(
+                id=organization_id,
+                tenant_id=tenant_id,
+                name=f"Test organization {tenant_id}",
+                slug=f"test-org-{tenant_id}",
+                status="active",
+                settings={},
+            ))
+            session.flush()
+        else:
+            raise AssertionError("test import must select an explicit organization")
+    kwargs["organization_id"] = organization_id
+    return BatchImportService.submit(service, session, **kwargs)
 
 
 def _csv_content():
@@ -68,8 +97,7 @@ def test_submit_and_process_tracks_batch_counters(tmp_path, monkeypatch):
     )
 
     with Session() as session:
-        job = service.submit(
-            session,
+        job = _submit(service, session,
             tenant_id="tenant-a",
             source="bank",
             filename="statement.csv",
@@ -103,6 +131,162 @@ def test_submit_and_process_tracks_batch_counters(tmp_path, monkeypatch):
         assert findings[0].payload["finding_code"] == "IMPORT_RECORD_INVALID"
         assert findings[0].payload["failed_record_count"] == 1
         assert "record" not in findings[0].payload
+        import_audit = session.query(ActionAuditEntry).filter_by(
+            tenant_id="tenant-a",
+            resource_type="transaction_import",
+            resource_id=job.id,
+        ).all()
+        assert {
+            "import.created",
+            "import.processing_started",
+            "import.processing_completed",
+        } <= {entry.action for entry in import_audit}
+        completed_event = next(
+            entry for entry in import_audit
+            if entry.action == "import.processing_completed"
+        )
+        assert completed_event.outcome == "failure"
+        assert completed_event.details["records_received"] == 2
+
+
+def test_stale_import_lease_is_recovered_without_interrupting_a_live_worker(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'import-leases.db'}")
+    Base.metadata.create_all(engine)
+    AuditBase.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine, expire_on_commit=False)
+    service = BatchImportService(
+        FakeIngestionService(),
+        ObjectStorage(str(tmp_path / "objects")),
+    )
+    now = datetime.now(timezone.utc)
+    with Session() as session:
+        stale = _submit(
+            service,
+            session,
+            tenant_id="tenant-a",
+            source="bank",
+            filename="stale.csv",
+            content=b"transaction_id,amount,account_id\nstale,1.00,acct-1\n",
+        )
+        live = _submit(
+            service,
+            session,
+            tenant_id="tenant-a",
+            source="bank",
+            filename="live.csv",
+            content=b"transaction_id,amount,account_id\nlive,2.00,acct-1\n",
+        )
+        stale.status = "running"
+        stale.started_at = now - timedelta(seconds=batch_ingestion.IMPORT_WORKER_LEASE_SECONDS + 1)
+        stale.last_heartbeat_at = stale.started_at
+        stale.pipeline_stage_history = [{
+            "stage": "processing_records",
+            "started_at": stale.started_at.isoformat(),
+            "completed_at": None,
+        }]
+        live.status = "running"
+        live.started_at = now
+        live.last_heartbeat_at = now
+        session.commit()
+
+        assert service.recover_stale_jobs(session, now=now) == 1
+        assert stale.status == "failed"
+        assert stale.retryable is True
+        assert stale.error_summary[-1]["code"] == "IMPORT_WORKER_LEASE_EXPIRED"
+        assert stale.pipeline_stage_history[-1]["stage"] == "failed"
+        assert live.status == "running"
+    engine.dispose()
+
+
+def test_import_does_not_run_after_uploader_account_is_disabled(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'inactive-import-owner.db'}")
+    Base.metadata.create_all(engine)
+    AuditBase.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine, expire_on_commit=False)
+    ingestion = FakeIngestionService()
+    service = BatchImportService(ingestion, ObjectStorage(str(tmp_path / "objects")))
+    with Session() as session:
+        session.add(UserAccount(
+            id="disabled-importer",
+            tenant_id="tenant-a",
+            username="Disabled importer",
+            email="disabled@example.com",
+            status="disabled",
+            attributes={"email_verified": True},
+        ))
+        session.commit()
+        job = _submit(
+            service,
+            session,
+            tenant_id="tenant-a",
+            source="bank",
+            filename="disabled-owner.csv",
+            content=_csv_content(),
+            uploader_user_id="disabled-importer",
+            file_size=len(_csv_content()),
+        )
+
+        processed = service.process(session, job.id, tenant_id="tenant-a")
+        assert processed.status == "failed"
+        assert processed.error_summary[-1]["code"] == "IMPORT_NOT_ELIGIBLE"
+        assert ingestion.calls == []
+    engine.dispose()
+
+
+def test_submit_deduplicates_same_file_without_client_idempotency_key(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'deduplicated-imports.db'}")
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine, expire_on_commit=False)
+    service = BatchImportService(
+        FakeIngestionService(),
+        ObjectStorage(str(tmp_path / "objects")),
+    )
+
+    with Session() as session:
+        first = _submit(
+            service,
+            session,
+            tenant_id="tenant-a",
+            source="bank",
+            filename="statement.csv",
+            content=_csv_content(),
+        )
+        replay = _submit(
+            service,
+            session,
+            tenant_id="tenant-a",
+            source="bank",
+            filename="statement.csv",
+            content=_csv_content(),
+        )
+
+        assert replay.id == first.id
+        assert replay.idempotent_replay is True
+        assert session.query(batch_ingestion.ImportJob).count() == 1
+    engine.dispose()
+
+
+def test_submit_rejects_corrupted_utf8_csv_before_queueing(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'corrupted-import.db'}")
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine)
+    service = BatchImportService(
+        FakeIngestionService(),
+        ObjectStorage(str(tmp_path / "objects")),
+    )
+
+    with Session() as session:
+        with pytest.raises(BatchImportError, match="UTF-8"):
+            _submit(
+                service,
+                session,
+                tenant_id="tenant-a",
+                source="bank",
+                filename="statement.csv",
+                content=b"\xff\xfe\x00\x01",
+            )
+        assert session.query(batch_ingestion.ImportJob).count() == 0
+    engine.dispose()
 
 
 def test_import_submission_queues_received_email_to_verified_uploader(tmp_path):
@@ -139,8 +323,7 @@ def test_import_submission_queues_received_email_to_verified_uploader(tmp_path):
             ),
         ])
         session.commit()
-        job = service.submit(
-            session,
+        job = _submit(service, session,
             tenant_id="tenant-a",
             source="bank",
             filename="statement.csv",
@@ -179,6 +362,64 @@ def test_import_submission_queues_received_email_to_verified_uploader(tmp_path):
     engine.dispose()
 
 
+def test_technical_import_failure_can_be_retried_without_erasing_history(tmp_path):
+    class FailOnceStorage(ObjectStorage):
+        fail_next_open = False
+
+        def open(self, object_key):
+            if self.fail_next_open:
+                self.fail_next_open = False
+                raise OSError("temporary object-store outage")
+            return super().open(object_key)
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'retry-import.db'}")
+    Base.metadata.create_all(engine)
+    AuditBase.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine, expire_on_commit=False)
+    storage = FailOnceStorage(str(tmp_path / "objects"))
+    service = BatchImportService(FakeIngestionService(), storage)
+
+    with Session() as session:
+        session.add(UserAccount(
+            id="test-user",
+            username="test-user",
+            tenant_id="tenant-a",
+            roles=["analyst"],
+            permissions=[],
+            status="active",
+        ))
+        session.flush()
+        original = _submit(
+            service,
+            session,
+            tenant_id="tenant-a",
+            source="bank",
+            filename="statement.csv",
+            content=b"transaction_id,amount,account_id\nbank-1,10.00,acct-1\n",
+        )
+        storage.fail_next_open = True
+        failed = service.process(session, original.id, tenant_id="tenant-a")
+        assert failed.status == "failed"
+        assert failed.retryable is True
+
+        retry = service.retry(
+            session,
+            original.id,
+            tenant_id="tenant-a",
+            organization_id="test-org-tenant-a",
+            actor_id="test-user",
+        )
+        assert retry.status == "queued"
+        assert retry.retry_of_import_id == original.id
+        assert failed.error_summary
+
+        completed = service.process(session, retry.id, tenant_id="tenant-a")
+        assert completed.status == "completed"
+        assert completed.records_valid == 1
+        assert session.query(batch_ingestion.ImportJob).count() == 2
+    engine.dispose()
+
+
 def test_terminal_import_outcomes_queue_catalog_emails_for_verified_owner(tmp_path):
     engine = create_engine(f"sqlite:///{tmp_path / 'import-email-outcomes.db'}")
     Base.metadata.create_all(engine)
@@ -210,16 +451,14 @@ def test_terminal_import_outcomes_queue_catalog_emails_for_verified_owner(tmp_pa
             ),
         ])
         session.commit()
-        completed = service.submit(
-            session,
+        completed = _submit(service, session,
             tenant_id="tenant-a",
             source="bank",
             filename="complete.csv",
             content=successful_csv,
         )
         service.process(session, completed.id, tenant_id="tenant-a")
-        failed = service.submit(
-            session,
+        failed = _submit(service, session,
             tenant_id="tenant-a",
             source="bank",
             filename="failed.csv",
@@ -255,6 +494,7 @@ def test_column_mapping_is_tenant_validated_and_pinned_to_import_job(tmp_path):
     mapping = TenantWorkflowRecord(
         id="mapping-a",
         tenant_id="tenant-a",
+        organization_id="test-org-tenant-a",
         domain="column_mapping",
         status="draft",
         title="Bank CSV mapping",
@@ -286,8 +526,7 @@ def test_column_mapping_is_tenant_validated_and_pinned_to_import_job(tmp_path):
         session.add(mapping)
         session.commit()
         with pytest.raises(BatchImportError, match="correlation ID is invalid"):
-            service.submit(
-                session,
+            _submit(service, session,
                 tenant_id="tenant-a",
                 source="bank",
                 filename="statement.csv",
@@ -295,16 +534,14 @@ def test_column_mapping_is_tenant_validated_and_pinned_to_import_job(tmp_path):
                 correlation_id="request correlation contains spaces",
             )
         with pytest.raises(BatchImportError, match="not found"):
-            service.submit(
-                session,
+            _submit(service, session,
                 tenant_id="tenant-b",
                 source="bank",
                 filename="statement.csv",
                 content=csv_content,
                 column_mapping_id="mapping-a",
             )
-        job = service.submit(
-            session,
+        job = _submit(service, session,
             tenant_id="tenant-a",
             source="bank",
             filename="statement.csv",
@@ -317,8 +554,7 @@ def test_column_mapping_is_tenant_validated_and_pinned_to_import_job(tmp_path):
         assert job.column_mapping_id == "mapping-a"
         assert job.column_mapping_version == 1
         assert job.submission_correlation_id == "request-correlation-1"
-        replay = service.submit(
-            session,
+        replay = _submit(service, session,
             tenant_id="tenant-a",
             source="bank",
             filename="statement.csv",
@@ -332,8 +568,7 @@ def test_column_mapping_is_tenant_validated_and_pinned_to_import_job(tmp_path):
         assert replay.idempotent_replay is True
         assert replay.submission_correlation_id == "request-correlation-1"
         with pytest.raises(BatchImportIdempotencyConflictError):
-            service.submit(
-                session,
+            _submit(service, session,
                 tenant_id="tenant-a",
                 source="bank",
                 filename="statement.csv",
@@ -353,8 +588,7 @@ def test_column_mapping_is_tenant_validated_and_pinned_to_import_job(tmp_path):
         mapping.version = 2
         session.commit()
         with pytest.raises(BatchImportDraftConflictError, match="changed"):
-            service.submit(
-                session,
+            _submit(service, session,
                 tenant_id="tenant-a",
                 source="bank",
                 filename="statement.csv",
@@ -364,8 +598,7 @@ def test_column_mapping_is_tenant_validated_and_pinned_to_import_job(tmp_path):
                 idempotency_key="new-mapped-import-key",
             )
         with pytest.raises(BatchImportIdempotencyConflictError):
-            service.submit(
-                session,
+            _submit(service, session,
                 tenant_id="tenant-a",
                 source="bank",
                 filename="statement.csv",
@@ -377,9 +610,11 @@ def test_column_mapping_is_tenant_validated_and_pinned_to_import_job(tmp_path):
         result = service.process(session, job.id, tenant_id="tenant-a")
         assert result.status == "completed"
         assert result.column_mapping_version == 1
-        provider, normalized, tenant = service.ingestion_service.calls[0]
+        provider, normalized, tenant, organization_id, source_job_id = service.ingestion_service.calls[0]
         assert provider == "bank"
         assert tenant == "tenant-a"
+        assert organization_id == "test-org-tenant-a"
+        assert source_job_id == job.id
         assert normalized == {
             "provider_transaction_id": "TX-001",
             "amount": "1234.50",
@@ -401,6 +636,7 @@ def test_selected_blocking_validation_rule_is_snapshotted_and_blocks_rows(tmp_pa
     rule = TenantWorkflowRecord(
         id="rule-blocking",
         tenant_id="tenant-a",
+        organization_id="test-org-tenant-a",
         domain="validation_rule",
         status="draft",
         title="Positive amount",
@@ -424,16 +660,14 @@ def test_selected_blocking_validation_rule_is_snapshotted_and_blocks_rows(tmp_pa
         session.add(rule)
         session.commit()
         with pytest.raises(BatchImportError, match="Idempotency-Key"):
-            service.submit(
-                session,
+            _submit(service, session,
                 tenant_id="tenant-a",
                 source="bank",
                 filename="statement.csv",
                 content=csv_content,
                 validation_rule_ids=["rule-blocking"],
             )
-        job = service.submit(
-            session,
+        job = _submit(service, session,
             tenant_id="tenant-a",
             source="bank",
             filename="statement.csv",
@@ -447,8 +681,7 @@ def test_selected_blocking_validation_rule_is_snapshotted_and_blocks_rows(tmp_pa
             "version": 1,
             "payload": rule.payload,
         }]
-        replay = service.submit(
-            session,
+        replay = _submit(service, session,
             tenant_id="tenant-a",
             source="bank",
             filename="statement.csv",
@@ -463,8 +696,7 @@ def test_selected_blocking_validation_rule_is_snapshotted_and_blocks_rows(tmp_pa
         rule.version = 2
         session.commit()
         with pytest.raises(BatchImportDraftConflictError, match="changed"):
-            service.submit(
-                session,
+            _submit(service, session,
                 tenant_id="tenant-a",
                 source="bank",
                 filename="statement.csv",
@@ -474,8 +706,7 @@ def test_selected_blocking_validation_rule_is_snapshotted_and_blocks_rows(tmp_pa
                 idempotency_key="new-rule-import-key",
             )
         with pytest.raises(BatchImportIdempotencyConflictError):
-            service.submit(
-                session,
+            _submit(service, session,
                 tenant_id="tenant-a",
                 source="bank",
                 filename="statement.csv",
@@ -502,7 +733,7 @@ def test_selected_blocking_validation_rule_is_snapshotted_and_blocks_rows(tmp_pa
     engine.dispose()
 
 
-def test_selected_review_and_warning_rules_ingest_rows_and_create_findings(tmp_path):
+def test_selected_review_rules_quarantine_rows_while_warnings_ingest(tmp_path):
     engine = create_engine(f"sqlite:///{tmp_path / 'review-rule-imports.db'}")
     Base.metadata.create_all(engine)
     AuditBase.metadata.create_all(engine)
@@ -512,6 +743,7 @@ def test_selected_review_and_warning_rules_ingest_rows_and_create_findings(tmp_p
         TenantWorkflowRecord(
             id=f"rule-{severity}",
             tenant_id="tenant-a",
+            organization_id="test-org-tenant-a",
             domain="validation_rule",
             status="draft",
             title=f"{severity.title()} amount",
@@ -531,8 +763,7 @@ def test_selected_review_and_warning_rules_ingest_rows_and_create_findings(tmp_p
     with Session() as session:
         session.add_all(rules)
         session.commit()
-        job = service.submit(
-            session,
+        job = _submit(service, session,
             tenant_id="tenant-a",
             source="bank",
             filename="statement.csv",
@@ -540,8 +771,7 @@ def test_selected_review_and_warning_rules_ingest_rows_and_create_findings(tmp_p
             validation_rule_ids=["rule-review", "rule-warning"],
             idempotency_key="review-rule-key",
         )
-        replay = service.submit(
-            session,
+        replay = _submit(service, session,
             tenant_id="tenant-a",
             source="bank",
             filename="statement.csv",
@@ -553,9 +783,17 @@ def test_selected_review_and_warning_rules_ingest_rows_and_create_findings(tmp_p
         assert replay.idempotent_replay is True
         processed = service.process(session, job.id, tenant_id="tenant-a")
         assert processed.status == "completed"
-        assert processed.records_valid == 1
+        assert processed.records_valid == 0
+        assert processed.records_review_required == 1
         assert processed.records_failed == 0
-        assert len(service.ingestion_service.calls) == 1
+        assert len(service.ingestion_service.calls) == 0
+        quarantined = session.query(batch_ingestion.QuarantineRecord).one()
+        assert quarantined.source_import_id == job.id
+        assert quarantined.source_record_number == 1
+        assert quarantined.status == "quarantined"
+        assert quarantined.quality_rule_version == "batch-import-v1"
+        assert quarantined.payload == {"transaction_id": "needs-review", "amount": "0"}
+        assert quarantined.normalized_payload == quarantined.payload
         findings = session.query(TenantWorkflowRecord).filter_by(
             tenant_id="tenant-a",
             domain="data_quality_finding",
@@ -569,6 +807,72 @@ def test_selected_review_and_warning_rules_ingest_rows_and_create_findings(tmp_p
         }
         assert all(finding.payload["affected_record_count"] == 1 for finding in findings)
         assert all("failed_record_count" not in finding.payload for finding in findings)
+    engine.dispose()
+
+
+def test_review_and_duplicate_outcomes_have_separate_counters(tmp_path):
+    from types import SimpleNamespace
+
+    class DuplicateAwareIngestionService(FakeIngestionService):
+        def ingest(self, provider, payload, **kwargs):
+            self.calls.append((provider, payload, kwargs["tenant_id"], kwargs["organization_id"], kwargs.get("source_job_id")))
+            result = (
+                ProcessResult.DUPLICATE
+                if payload.get("transaction_id") == "already-seen"
+                else ProcessResult.STORED
+            )
+            return SimpleNamespace(result=result)
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'import-outcome-counters.db'}")
+    Base.metadata.create_all(engine)
+    AuditBase.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine, expire_on_commit=False)
+    service = BatchImportService(
+        DuplicateAwareIngestionService(),
+        ObjectStorage(str(tmp_path / "objects")),
+    )
+    with Session() as session:
+        session.add(TenantWorkflowRecord(
+            id="review-rule",
+            tenant_id="tenant-a",
+            organization_id="test-org-tenant-a",
+            domain="validation_rule",
+            status="draft",
+            title="Review non-positive amounts",
+            payload={
+                "source": "bank",
+                "field": "amount",
+                "condition": "positive_decimal",
+                "severity": "review",
+            },
+            version=1,
+            created_by="user-a",
+            updated_by="user-a",
+        ))
+        session.commit()
+        job = _submit(
+            service,
+            session,
+            tenant_id="tenant-a",
+            source="bank",
+            filename="statement.csv",
+            content=(
+                b"transaction_id,amount,account_id\n"
+                b"already-seen,10.00,acct-1\n"
+                b"needs-review,0.00,acct-1\n"
+            ),
+            validation_rule_ids=["review-rule"],
+            idempotency_key="separate-import-outcomes",
+        )
+
+        processed = service.process(session, job.id, tenant_id="tenant-a")
+
+        assert processed.status == "completed"
+        assert processed.records_received == 2
+        assert processed.records_valid == 0
+        assert processed.records_failed == 0
+        assert processed.records_duplicates == 1
+        assert processed.records_review_required == 1
     engine.dispose()
 
 
@@ -592,6 +896,7 @@ def test_selected_validation_rules_must_belong_to_tenant_and_import_source(tmp_p
         TenantWorkflowRecord(
             id="rule-other-source",
             tenant_id="tenant-a",
+            organization_id="test-org-tenant-a",
             domain="validation_rule",
             status="draft",
             title="Other source",
@@ -606,8 +911,7 @@ def test_selected_validation_rules_must_belong_to_tenant_and_import_source(tmp_p
         session.add_all(rules)
         session.commit()
         with pytest.raises(BatchImportError, match="not found"):
-            service.submit(
-                session,
+            _submit(service, session,
                 tenant_id="tenant-a",
                 source="bank",
                 filename="statement.csv",
@@ -615,8 +919,7 @@ def test_selected_validation_rules_must_belong_to_tenant_and_import_source(tmp_p
                 validation_rule_ids=["rule-other-tenant"],
             )
         with pytest.raises(BatchImportError, match="source does not match"):
-            service.submit(
-                session,
+            _submit(service, session,
                 tenant_id="tenant-a",
                 source="bank",
                 filename="statement.csv",
@@ -633,13 +936,13 @@ def test_submit_rejects_unsupported_formats_and_sources(tmp_path):
     service = BatchImportService(FakeIngestionService(), ObjectStorage(str(tmp_path / "objects")))
     with Session() as session:
         try:
-            service.submit(session, tenant_id="tenant-a", source="bank", filename="statement.exe", content=b"x")
+            _submit(service, session, tenant_id="tenant-a", source="bank", filename="statement.exe", content=b"x")
         except BatchImportError as exc:
             assert "format" in str(exc)
         else:
             raise AssertionError("unsupported formats must be rejected")
         try:
-            service.submit(session, tenant_id="tenant-a", source="unknown", filename="statement.csv", content=b"a\n")
+            _submit(service, session, tenant_id="tenant-a", source="unknown", filename="statement.csv", content=b"a\n")
         except BatchImportError as exc:
             assert "source" in str(exc)
         else:
@@ -655,8 +958,7 @@ def test_v1_batch_imports_reject_unbounded_resource_formats(tmp_path, filename):
 
     with Session() as session:
         with pytest.raises(BatchImportError, match="format"):
-            service.submit(
-                session,
+            _submit(service, session,
                 tenant_id="tenant-a",
                 source="bank",
                 filename=filename,
@@ -683,8 +985,7 @@ def test_submit_streams_file_in_bounded_chunks_and_rejects_pdf(tmp_path):
     service = BatchImportService(FakeIngestionService(), ObjectStorage(str(tmp_path / "objects")))
 
     with Session() as session:
-        job = service.submit(
-            session,
+        job = _submit(service, session,
             tenant_id="tenant-a",
             source="bank",
             filename="statement.csv",
@@ -695,8 +996,7 @@ def test_submit_streams_file_in_bounded_chunks_and_rejects_pdf(tmp_path):
         assert all(size == 64 * 1024 for size in stream.read_sizes)
 
         try:
-            service.submit(
-                session,
+            _submit(service, session,
                 tenant_id="tenant-a",
                 source="bank",
                 filename="statement.pdf",
@@ -717,8 +1017,7 @@ def test_submit_rejects_files_over_configured_byte_limit(tmp_path, monkeypatch):
 
     with Session() as session:
         with pytest.raises(BatchImportError, match="size limit"):
-            service.submit(
-                session,
+            _submit(service, session,
                 tenant_id="tenant-a",
                 source="bank",
                 filename="statement.csv",
@@ -727,7 +1026,7 @@ def test_submit_rejects_files_over_configured_byte_limit(tmp_path, monkeypatch):
     engine.dispose()
 
 
-def test_process_stops_at_configured_record_limit(tmp_path, monkeypatch):
+def test_submit_rejects_files_over_configured_record_limit(tmp_path, monkeypatch):
     monkeypatch.setattr(batch_ingestion, "MAX_IMPORT_RECORDS", 1)
     engine = create_engine(f"sqlite:///{tmp_path / 'record-limit-import.db'}")
     Base.metadata.create_all(engine)
@@ -737,19 +1036,14 @@ def test_process_stops_at_configured_record_limit(tmp_path, monkeypatch):
     content = b"transaction_id,amount,account_id\none,1.00,acct\ntwo,2.00,acct\n"
 
     with Session() as session:
-        job = service.submit(
-            session,
-            tenant_id="tenant-a",
-            source="bank",
-            filename="statement.csv",
-            content=content,
-        )
-        result = service.process(session, job.id, tenant_id="tenant-a")
-
-        assert result.status == "failed"
-        assert result.records_received == 1
-        assert result.records_valid == 1
-        assert result.error_summary[-1]["error"] == "import exceeds the maximum record limit"
+        with pytest.raises(BatchImportError, match="maximum record limit"):
+            _submit(service, session,
+                tenant_id="tenant-a",
+                source="bank",
+                filename="statement.csv",
+                content=content,
+            )
+        assert session.query(batch_ingestion.ImportJob).count() == 0
     engine.dispose()
 
 
@@ -761,8 +1055,7 @@ def test_running_import_cannot_be_claimed_by_another_worker(tmp_path):
     service = BatchImportService(ingestion, ObjectStorage(str(tmp_path / "objects")))
 
     with Session() as session:
-        job = service.submit(
-            session,
+        job = _submit(service, session,
             tenant_id="tenant-a",
             source="bank",
             filename="statement.csv",

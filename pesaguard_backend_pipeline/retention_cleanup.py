@@ -180,8 +180,10 @@ def cleanup_retention(tenant_id: Optional[str] = None, dry_run: bool = False) ->
     session = SessionLocal()
 
     try:
-        deleted_transactions = _delete_in_batches(
-            session, Transaction, Transaction.created_at, oldest_transaction, tenant_id, dry_run,
+        # Archived transaction facts still anchor reconciliation and audit
+        # evidence. The database enforces their non-destructible lifecycle.
+        eligible_archived_transactions = _delete_in_batches(
+            session, Transaction, Transaction.created_at, oldest_transaction, tenant_id, True,
             Transaction.archived_at.is_not(None),
         )
         deleted_processed = _delete_in_batches(
@@ -218,7 +220,8 @@ def cleanup_retention(tenant_id: Optional[str] = None, dry_run: bool = False) ->
             "status": "success",
             "dry_run": dry_run,
             "tenant_id": tenant_id or "all",
-            "deleted_transactions": deleted_transactions,
+            "deleted_transactions": 0,
+            "eligible_archived_transactions": eligible_archived_transactions,
             "deleted_processed_transactions": deleted_processed,
             "deleted_discrepancies": deleted_discrepancies,
             "deleted_dead_letters": deleted_dead_letters,

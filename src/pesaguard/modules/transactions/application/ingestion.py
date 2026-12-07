@@ -37,6 +37,7 @@ class CanonicalTransaction:
     """Provider-neutral transaction contract used by the application."""
 
     tenant_id: str
+    organization_id: str
     provider: str
     provider_account_id: str
     transaction_id: str
@@ -59,6 +60,7 @@ class CanonicalTransaction:
         """Map once to the legacy event-store contract at the boundary."""
         return {
             "tenant_id": self.tenant_id,
+            "organization_id": self.organization_id,
             "provider": self.provider,
             "provider_account_id": self.provider_account_id,
             "transaction_id": self.transaction_id,
@@ -86,6 +88,7 @@ class IngestionEnvelope:
     """The only payload shape accepted by the downstream event handoff."""
 
     tenant_id: str
+    organization_id: str
     provider: str
     provider_account_id: str
     external_reference: str
@@ -103,14 +106,26 @@ class ProviderAdapter(ABC):
     provider: str
 
     @abstractmethod
-    def normalize(self, payload: Mapping[str, Any], *, tenant_id: str) -> IngestionEnvelope:
+    def normalize(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        tenant_id: str,
+        organization_id: str,
+    ) -> IngestionEnvelope:
         raise NotImplementedError
 
 
 class MpesaAdapter(ProviderAdapter):
     provider = "mpesa"
 
-    def normalize(self, payload: Mapping[str, Any], *, tenant_id: str) -> IngestionEnvelope:
+    def normalize(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        tenant_id: str,
+        organization_id: str,
+    ) -> IngestionEnvelope:
         source = dict(payload)
         if "Result" in source:
             raise IngestionError("B2C result callbacks require an explicit provider account mapping")
@@ -134,6 +149,7 @@ class MpesaAdapter(ProviderAdapter):
         account_id = normalize_identifier(provider_account_id(source))
         canonical_model = CanonicalTransaction(
             tenant_id=tenant_id,
+            organization_id=organization_id,
             provider=self.provider,
             provider_account_id=account_id,
             transaction_id=_canonical_transaction_id(tenant_id, self.provider, provider_transaction_id),
@@ -163,7 +179,13 @@ class SafaricomApiAdapter(ProviderAdapter):
 
     provider = "safaricom"
 
-    def normalize(self, payload: Mapping[str, Any], *, tenant_id: str) -> IngestionEnvelope:
+    def normalize(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        tenant_id: str,
+        organization_id: str,
+    ) -> IngestionEnvelope:
         source = dict(payload)
         body = source.get("data") or source.get("transaction") or source
         if not isinstance(body, Mapping):
@@ -191,6 +213,7 @@ class SafaricomApiAdapter(ProviderAdapter):
         lifecycle_time = datetime.now(timezone.utc).isoformat()
         canonical = CanonicalTransaction(
             tenant_id=tenant_id,
+            organization_id=organization_id,
             provider=self.provider,
             provider_account_id=account,
             transaction_id=_canonical_transaction_id(tenant_id, self.provider, transaction_id),
@@ -200,7 +223,7 @@ class SafaricomApiAdapter(ProviderAdapter):
             currency=normalize_currency(body.get("currency") or body.get("Currency") or "KES"),
             transaction_type=normalize_transaction_type(body.get("transactionType") or body.get("TransactionType") or "PAYMENT"),
             status=normalize_status(body.get("status") or "RECEIVED"),
-            transaction_time=normalize_timestamp(body.get("transactionTime") or body.get("TransTime") or datetime.now(timezone.utc).isoformat()),
+            transaction_time=normalize_timestamp(body.get("transactionTime") or body.get("TransTime")),
             phone_number=normalize_phone(body.get("phoneNumber") or body.get("MSISDN") or "unknown"),
             source="safaricom-api",
             metadata={"location": normalize_location(body.get("location"))},
@@ -217,7 +240,13 @@ class GenericProviderAdapter(ProviderAdapter):
     def __init__(self, provider: str):
         self.provider = provider
 
-    def normalize(self, payload: Mapping[str, Any], *, tenant_id: str) -> IngestionEnvelope:
+    def normalize(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        tenant_id: str,
+        organization_id: str,
+    ) -> IngestionEnvelope:
         source = dict(payload)
         try:
             reference = normalize_identifier(str(
@@ -236,12 +265,13 @@ class GenericProviderAdapter(ProviderAdapter):
             normalized_amount = normalize_amount(amount)
         except (InvalidOperation, TypeError, ValueError, NormalizationError):
             raise IngestionError("transaction amount must be a valid decimal")
-        account = normalize_identifier(str(source.get("provider_account_id") or source.get("account_id") or "default"))
+        account = normalize_identifier(str(source.get("provider_account_id") or source.get("account_id") or ""))
         if not account:
             raise IngestionError("provider account is required")
         lifecycle_time = datetime.now(timezone.utc).isoformat()
         canonical = CanonicalTransaction(
             tenant_id=tenant_id,
+            organization_id=organization_id,
             provider=self.provider,
             provider_account_id=account,
             transaction_id=_canonical_transaction_id(tenant_id, self.provider, reference),
@@ -255,7 +285,6 @@ class GenericProviderAdapter(ProviderAdapter):
                 source.get("timestamp")
                 or source.get("TransTime")
                 or source.get("transaction_time")
-                or datetime.now(timezone.utc).isoformat()
             ),
             phone_number=normalize_phone(source.get("phone_number") or source.get("msisdn") or "unknown"),
             source=normalize_provider(self.provider),
@@ -299,8 +328,11 @@ class WebhookAdapter(GenericProviderAdapter):
 
 def _build_envelope(canonical: CanonicalTransaction, raw_payload: Dict[str, Any]) -> IngestionEnvelope:
     tenant = str(canonical.tenant_id).strip()
+    organization_id = str(canonical.organization_id).strip()
     if not tenant:
         raise IngestionError("tenant context is required")
+    if not organization_id:
+        raise IngestionError("organization context is required")
     reference = canonical.provider_transaction_id.strip()
     account = canonical.provider_account_id.strip()
     if not reference or not account:
@@ -315,6 +347,7 @@ def _build_envelope(canonical: CanonicalTransaction, raw_payload: Dict[str, Any]
     observed_at = canonical.transaction_time or datetime.now(timezone.utc).isoformat()
     return IngestionEnvelope(
         tenant_id=tenant,
+        organization_id=organization_id,
         provider=canonical.provider,
         provider_account_id=account,
         external_reference=reference,
@@ -357,7 +390,15 @@ class IngestionService:
         self.event_store = event_store
         self.adapters = dict(adapters or ADAPTERS)
 
-    def ingest(self, provider: str, payload: Mapping[str, Any], *, tenant_id: str) -> IngestionResult:
+    def ingest(
+        self,
+        provider: str,
+        payload: Mapping[str, Any],
+        *,
+        tenant_id: str,
+        organization_id: str,
+        source_job_id: str | None = None,
+    ) -> IngestionResult:
         adapter = self.adapters.get(str(provider).strip().lower())
         if adapter is None:
             raise IngestionError(f"unsupported ingestion provider: {provider}")
@@ -365,10 +406,21 @@ class IngestionService:
             validate_source_payload(provider, payload)
         except SourceContractError as exc:
             raise IngestionError(str(exc)) from exc
-        envelope = adapter.normalize(payload, tenant_id=tenant_id)
+        try:
+            envelope = adapter.normalize(
+                payload,
+                tenant_id=tenant_id,
+                organization_id=organization_id,
+            )
+        except NormalizationError as exc:
+            raise IngestionError(str(exc)) from exc
+        persisted_payload = dict(envelope.payload)
+        if source_job_id:
+            persisted_payload["job_id"] = source_job_id
         result = self.event_store.mark_processed(
-            envelope.payload,
+            persisted_payload,
             tenant_id=envelope.tenant_id,
+            organization_id=envelope.organization_id,
             idempotency_key_override=envelope.idempotency_key,
             provenance_required=envelope.provider == "mpesa",
         )
@@ -379,13 +431,16 @@ class IngestionService:
         payload: Mapping[str, Any],
         *,
         tenant_id: str,
+        organization_id: str,
     ) -> IngestionResult:
         """Persist a verified outbound-operation result as a canonical M-Pesa event."""
-        if not tenant_id.strip():
+        if not tenant_id.strip() or not organization_id.strip():
             raise IngestionError("tenant context is required")
         try:
             envelope = GenericProviderAdapter("mpesa").normalize(
-                payload, tenant_id=tenant_id
+                payload,
+                tenant_id=tenant_id,
+                organization_id=organization_id,
             )
         except (NormalizationError, SourceContractError, ValueError) as exc:
             raise IngestionError("M-Pesa operation result could not be normalized") from exc
@@ -397,6 +452,7 @@ class IngestionService:
         result = self.event_store.mark_processed(
             persisted_payload,
             tenant_id=envelope.tenant_id,
+            organization_id=envelope.organization_id,
             idempotency_key_override=envelope.idempotency_key,
             provenance_required=True,
         )
@@ -406,6 +462,8 @@ class IngestionService:
         """Persist an already-transformed envelope at the connector boundary."""
         if not isinstance(envelope, IngestionEnvelope):
             raise IngestionError("connector output must be an ingestion envelope")
+        if not envelope.organization_id.strip():
+            raise IngestionError("connector output requires an organization scope")
         if not isinstance(envelope.canonical, CanonicalTransaction):
             raise IngestionError("ingestion envelope must contain a canonical transaction")
         if not isinstance(envelope.raw_payload, Mapping) or not isinstance(envelope.payload, Mapping):
@@ -423,7 +481,11 @@ class IngestionService:
         source, adapter = matching_adapters[0]
         try:
             validate_source_payload(source, envelope.raw_payload)
-            expected = adapter.normalize(envelope.raw_payload, tenant_id=envelope.tenant_id)
+            expected = adapter.normalize(
+                envelope.raw_payload,
+                tenant_id=envelope.tenant_id,
+                organization_id=envelope.organization_id,
+            )
         except SourceContractError as exc:
             raise IngestionError(str(exc)) from exc
 
@@ -460,6 +522,7 @@ class IngestionService:
             actual_canonical != expected_canonical
             or actual_payload != expected_payload
             or envelope.tenant_id != expected.tenant_id
+            or envelope.organization_id != expected.organization_id
             or envelope.provider != expected.provider
             or envelope.provider_account_id != expected.provider_account_id
             or envelope.external_reference != expected.external_reference
@@ -476,6 +539,7 @@ class IngestionService:
         result = self.event_store.mark_processed(
             envelope.payload,
             tenant_id=envelope.tenant_id,
+            organization_id=envelope.organization_id,
             idempotency_key_override=envelope.idempotency_key,
             provenance_required=envelope.provider == "mpesa",
         )

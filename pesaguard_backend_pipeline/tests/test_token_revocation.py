@@ -1,115 +1,81 @@
-import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
 
-from test_config import configure_test_database
-
-configure_test_database()
-
-from app_4_advanced_features import SessionLocal, app
-from models import UserAccount, UserIdentity, UserSession
-
-
-@pytest.fixture
-def client():
-    app.config["TESTING"] = True
-    with app.test_client() as test_client:
-        yield test_client
+import app_4_advanced_features as auth_app
+import auth_rbac
+from action_audit import Base as AuditBase
+from auth_seed import seed_account
+from models import Base, DeviceIdentity, UserSession
 
 
-def _clean(email: str, tenant_id: str = "revoke-tenant"):
-    with SessionLocal() as session:
-        account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).first()
-        if account is not None:
-            session.query(UserSession).filter_by(user_id=account.id, tenant_id=tenant_id).delete(synchronize_session=False)
-            session.query(UserIdentity).filter_by(user_id=account.id, tenant_id=tenant_id).delete(synchronize_session=False)
-            session.query(UserAccount).filter_by(id=account.id).delete(synchronize_session=False)
-        session.commit()
-
-
-def test_revocation_levels_and_emergency_global_revoke(client, monkeypatch):
-    email = "revocation-user@example.com"
-    admin_email = "revocation-admin@example.com"
-    tenant_id = "revoke-tenant"
-    _clean(email, tenant_id)
-    _clean(admin_email, tenant_id)
-    monkeypatch.setenv("PESAGUARD_MFA_ADMIN_ENFORCED", "0")
+def test_revocation_levels_and_emergency_global_revoke(monkeypatch, tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'revocation.sqlite3'}")
+    Base.metadata.create_all(engine)
+    AuditBase.metadata.create_all(engine)
+    auth_rbac._RevocationBase.metadata.create_all(engine)
+    sessions = sessionmaker(bind=engine)
+    monkeypatch.setattr(auth_app, "SessionLocal", sessions)
+    monkeypatch.setattr(auth_rbac, "_revocation_engine", engine)
+    monkeypatch.setattr(auth_rbac, "_RevocationSession", sessions)
+    monkeypatch.setattr(auth_rbac, "_revocation_store_checked", False)
+    monkeypatch.setitem(auth_app.app.config, "TESTING", True)
     monkeypatch.setenv("PESAGUARD_AUTH_RISK_POLICY", '{"privileged_operation_requires_mfa": false}')
-    registration = client.post(
-        "/auth/register",
-        json={"username": "revoke-user", "email": email, "password": "StrongPass123!", "tenant_id": tenant_id, "terms_accepted": True},
-    )
-    assert registration.status_code == 201
-    admin_registration = client.post(
-        "/auth/register",
-        json={"username": "revoke-admin", "email": admin_email, "password": "StrongPass123!", "tenant_id": tenant_id, "terms_accepted": True},
-    )
-    assert admin_registration.status_code == 201
-    admin_verification = client.post(
-        "/auth/verify-email",
-        json={"email": admin_email, "token": admin_registration.get_json()["verification_token"], "tenant_id": tenant_id},
-    )
-    assert admin_verification.status_code == 200
-    with SessionLocal() as session:
-        admin = session.query(UserAccount).filter_by(email=admin_email, tenant_id=tenant_id).one()
-        admin.roles = ["admin"]
-        session.commit()
 
-    admin_login = client.post(
-        "/auth/login",
-        json={"username": admin_email, "password": "StrongPass123!", "tenant_id": tenant_id, "device_id": "admin-device"},
-    )
-    assert admin_login.status_code == 200
-    admin_token = admin_login.get_json()["access_token"]
+    tenants = {"owner": "revoke-tenant", "admin": "revoke-platform", "outside": "revoke-other"}
+    roles = {"owner": "owner", "admin": "super-admin", "outside": "owner"}
+    for user_id, tenant_id in tenants.items():
+        seed_account(sessions, user_id=user_id, tenant_id=tenant_id, roles=[roles[user_id]])
+    with sessions.begin() as session:
+        for user_id, tenant_id in tenants.items():
+            session.add(UserSession(
+                id=f"session-{user_id}", tenant_id=tenant_id, user_id=user_id,
+                organization_id=f"org-{tenant_id}", mfa_verified=user_id == "admin",
+            ))
+        session.add(UserSession(
+            id="session-beta", tenant_id=tenants["owner"], user_id="owner",
+            organization_id=f"org-{tenants['owner']}", device_id="device-beta",
+        ))
+        session.add(DeviceIdentity(tenant_id=tenants["owner"], user_id="owner", device_id="device-beta"))
 
-    verification = client.post(
-        "/auth/verify-email",
-        json={"email": email, "token": registration.get_json()["verification_token"], "tenant_id": tenant_id, "device_id": "device-alpha"},
-    )
-    assert verification.status_code == 200
-    user_access = verification.get_json()
-    user_headers = {"Authorization": f"Bearer {user_access['access_token']}"}
+    def headers_for(user_id, session_id=None):
+        token = auth_rbac.AuthRBAC.generate_token(
+            user_id, user_id, tenants[user_id], [roles[user_id]],
+            session_id=session_id or f"session-{user_id}",
+        )
+        return {"Authorization": f"Bearer {token}"}
 
-    login = client.post(
-        "/auth/login",
-        json={"username": email, "password": "StrongPass123!", "tenant_id": tenant_id, "device_id": "device-beta"},
+    owner = headers_for("owner")
+    beta = headers_for("owner", "session-beta")
+    admin = headers_for("admin")
+    outside = headers_for("outside")
+    refresh = auth_rbac.AuthRBAC.generate_refresh_token(
+        "owner", "owner", tenants["owner"], ["owner"], session_id="session-owner",
     )
-    assert login.status_code == 200
-    login_data = login.get_json()
-    login_headers = {"Authorization": f"Bearer {login_data['access_token']}"}
 
-    device_revoked = client.post(
-        "/auth/revoke/device",
-        json={"device_id": "device-beta", "tenant_id": tenant_id, "reason": "lost device"},
-        headers={"Authorization": f"Bearer {login_data['access_token']}"},
-    )
-    assert device_revoked.status_code == 200
-    assert client.get("/auth/verify", headers=login_headers).status_code == 401
+    with auth_app.app.test_client() as client:
+        cross_tenant = client.post(
+            "/auth/revoke/user", json={"user_id": "outside", "tenant_id": tenants["outside"]}, headers=owner,
+        )
+        assert cross_tenant.status_code == 403
+        unauthorized_global = client.post("/auth/security/global-revoke", json={}, headers=owner)
+        assert unauthorized_global.status_code == 403
+        assert client.get("/auth/verify", headers=outside).status_code == 200
 
-    refresh_revoked = client.post(
-        "/auth/revoke/refresh",
-        json={
-            "refresh_token": client.get_cookie("pesaguard_refresh_token").value,
-            "reason": "compromise suspected",
-        },
-        headers=user_headers,
-    )
-    assert refresh_revoked.status_code == 200
+        revoked = client.post("/auth/revoke/device", json={"device_id": "device-beta"}, headers=beta)
+        assert revoked.status_code == 200, revoked.get_json()
+        assert client.get("/auth/verify", headers=beta).status_code == 401
+        revoked = client.post("/auth/revoke/refresh", json={"refresh_token": refresh}, headers=owner)
+        assert revoked.status_code == 200, revoked.get_json()
+        assert auth_rbac.AuthRBAC.verify_refresh_token(refresh) is None
 
-    with SessionLocal() as session:
-        user = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
-    user_revoked = client.post(
-        "/auth/revoke/user",
-        json={"user_id": user.id, "tenant_id": tenant_id, "reason": "employee terminated"},
-        headers={"Authorization": f"Bearer {admin_token}"},
-    )
-    assert user_revoked.status_code == 200
-    assert client.get("/auth/verify", headers=user_headers).status_code == 401
+        revoked = client.post(
+            "/auth/revoke/user", json={"user_id": "owner", "tenant_id": tenants["owner"]}, headers=admin,
+        )
+        assert revoked.status_code == 200, revoked.get_json()
+        assert client.get("/auth/verify", headers=owner).status_code == 401
 
-    emergency = client.post(
-        "/auth/security/global-revoke",
-        json={"reason": "critical platform incident"},
-        headers={"Authorization": f"Bearer {admin_token}"},
-    )
-    assert emergency.status_code == 200, emergency.get_json()
-
-    _clean(email, tenant_id)
-    _clean(admin_email, tenant_id)
+        emergency = client.post("/auth/security/global-revoke", json={}, headers=admin)
+        assert emergency.status_code == 200, emergency.get_json()
+        assert client.get("/auth/verify", headers=outside).status_code == 401
+        assert client.get("/auth/verify", headers=admin).status_code == 401
+    engine.dispose()

@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from .email_catalog import EMAIL_CATALOG, render_catalog_email
+from .urls import app_url
 from .email_catalog_design import email_visual_design
 from .email_catalog_spec import EMAIL_CONTENT_SPECS, SPEC_VERSION
 from pesaguard_backend_pipeline.models import UserIdentity
@@ -122,7 +123,7 @@ def _sample_value(field_key: str, label: str, *, action_path: str, template_key:
     if "reference" in normalized or normalized.endswith("_id"):
         return f"PREVIEW-{field_key.upper()[:24]}"
     if "url" in normalized or "link" in normalized:
-        return f"https://app.pesaguard.co.ke{action_path}?preview=1"
+        return app_url(action_path, query={"preview": "1"})
     if "date" in normalized:
         return "3 December 2026"
     if "name" in normalized or "organization" in normalized or "company" in normalized:

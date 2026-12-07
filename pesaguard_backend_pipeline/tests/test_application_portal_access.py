@@ -11,6 +11,7 @@ from pesaguard.modules.identity.auth_rbac import (
     [
         ("/auth/onboarding", "GET"),
         ("/api/v1/auth/onboarding/access-resolution", "GET"),
+        ("/auth/onboarding/mpesa-status", "GET"),
         ("/auth/onboarding/progress", "POST"),
         ("/auth/onboarding/complete", "POST"),
         ("/auth/onboarding/submissions", "POST"),
@@ -41,7 +42,13 @@ def test_pending_application_portal_allows_only_supported_applicant_routes(path,
         ("/auth/onboarding/assisted-case", "GET"),
         ("/auth/mfa/policy", "GET"),
         ("/api/v1/dashboard/overview", "GET"),
+        ("/api/v1/dashboard/setup-status", "GET"),
         ("/api/v1/transactions", "GET"),
+        ("/api/v1/mpesa/configuration", "PUT"),
+        ("/api/v1/mpesa/configuration/test", "POST"),
+        ("/api/v1/integrations/mpesa/validate", "POST"),
+        ("/api/v1/integrations/mpesa/connect", "POST"),
+        ("/api/v1/integrations/mpesa/detect", "POST"),
         ("/auth/onboarding/access-resolution", "POST"),
         ("/auth/onboarding/notifications/read-all", "GET"),
         ("/auth/mfa/policy", "GET"),
@@ -70,6 +77,10 @@ def test_unfinished_onboarding_can_only_use_required_setup_routes(path, method):
     assert _pre_onboarding_access_allowed(path, method) is True
 
 
+def test_unfinished_onboarding_allows_owner_scoped_mpesa_configuration():
+    assert _pre_onboarding_access_allowed("/api/v1/integrations/mpesa/connect", "POST") is True
+
+
 @pytest.mark.parametrize(
     ("path", "method"),
     [
@@ -77,9 +88,8 @@ def test_unfinished_onboarding_can_only_use_required_setup_routes(path, method):
         ("/auth/users", "GET"),
         ("/auth/onboarding/team", "GET"),
         ("/auth/onboarding/admin/applications", "GET"),
-        ("/api/v1/integrations/mpesa/connect", "POST"),
         ("/api/v1/mpesa/operations", "POST"),
     ],
 )
-def test_unfinished_onboarding_does_not_bypass_tenant_security(path, method):
+def test_unfinished_onboarding_rejects_unrelated_tenant_routes(path, method):
     assert _pre_onboarding_access_allowed(path, method) is False

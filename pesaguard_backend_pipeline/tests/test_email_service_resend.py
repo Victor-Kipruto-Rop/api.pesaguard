@@ -8,6 +8,7 @@ from communications.providers import resend
 
 def test_resend_transport_uses_api_key_idempotency_and_list_unsubscribe(monkeypatch):
     monkeypatch.setenv("PESAGUARD_EMAIL_PROVIDER", "resend")
+    monkeypatch.setenv("PESAGUARD_EMAIL_RECIPIENT_OVERRIDE", "")
     monkeypatch.setenv("RESEND_API_KEY", "re_test_api_key")
     monkeypatch.setenv("RESEND_FROM_EMAIL", "status@pesaguard.co.ke")
     monkeypatch.setenv("RESEND_REPLY_TO", "support@pesaguard.co.ke")
@@ -48,6 +49,16 @@ def test_resend_transport_uses_api_key_idempotency_and_list_unsubscribe(monkeypa
     assert kwargs["json"]["to"] == ["subscriber@example.com"]
     assert kwargs["json"]["headers"]["List-Unsubscribe-Post"] == "List-Unsubscribe=One-Click"
     assert kwargs["json"]["tags"][0]["value"] == "status"
+
+
+def test_email_recipient_override_is_opt_in(monkeypatch):
+    from communications.mailer import delivery_recipient
+
+    monkeypatch.setenv("PESAGUARD_EMAIL_RECIPIENT_OVERRIDE", "")
+    assert delivery_recipient(" Subscriber@Example.com ") == "subscriber@example.com"
+
+    monkeypatch.setenv("PESAGUARD_EMAIL_RECIPIENT_OVERRIDE", " Test@Example.com ")
+    assert delivery_recipient("subscriber@example.com") == "test@example.com"
 
 
 def test_resend_transport_does_not_expose_provider_error_body(monkeypatch):

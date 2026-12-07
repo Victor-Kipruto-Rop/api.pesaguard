@@ -50,6 +50,7 @@ class DiscrepancyDAO:
         session: Session,
         id: str,
         trans_id: str,
+        source_transaction_id: str,
         tenant_id: Optional[str],
         anomaly_type: str,
         severity: str,
@@ -65,8 +66,10 @@ class DiscrepancyDAO:
 
         Does not commit or roll back. The caller owns transaction boundaries.
         """
-        if not id or not trans_id:
-            raise ValueError("Both 'id' and 'trans_id' must be provided to save_discrepancy.")
+        if not id or not trans_id or not source_transaction_id:
+            raise ValueError(
+                "A discrepancy requires an id, transaction reference, and source transaction id."
+            )
 
         scoped_id = f"{tenant_id or 'default'}:{id}"
         existing = (
@@ -75,8 +78,19 @@ class DiscrepancyDAO:
             .first()
         )
         serialized_details = _serialize_details(details)
+        from models import Transaction
+
+        source_transaction = session.query(Transaction.id).filter_by(
+            id=source_transaction_id,
+            tenant_id=tenant_id or "default",
+            trans_id=trans_id,
+        ).one_or_none()
+        if source_transaction is None:
+            raise ValueError("The discrepancy source transaction does not match its tenant and reference.")
 
         if existing is not None:
+            if existing.source_type != "transaction" or existing.source_transaction_id != source_transaction_id:
+                raise ValueError("A discrepancy's source transaction is immutable.")
             existing.anomaly_type = anomaly_type
             existing.severity = severity
             existing.details = serialized_details
@@ -95,6 +109,8 @@ class DiscrepancyDAO:
             id=scoped_id,
             trans_id=trans_id,
             tenant_id=tenant_id or "default",
+            source_type="transaction",
+            source_transaction_id=source_transaction_id,
             anomaly_type=anomaly_type,
             status=status or anomaly_type or "needs_review",
             severity=severity,

@@ -28,19 +28,18 @@ def _register_verified_user(client, monkeypatch):
     monkeypatch.setattr(advanced_features, "send_verification_otp_email", _accepted_email)
     monkeypatch.setattr(advanced_features, "send_welcome_onboarding_email", _accepted_email)
     email = f"password-reset-{uuid.uuid4().hex}@example.com"
-    tenant_id = f"password-reset-{uuid.uuid4().hex[:12]}"
     response = client.post(
         "/auth/register",
         json={
             "username": email,
             "email": email,
             "password": "Cedar-River-135!Orchid",
-            "tenant_id": tenant_id,
             "terms_accepted": True,
         },
     )
     assert response.status_code == 201, response.get_data(as_text=True)
     registration = response.get_json()
+    tenant_id = registration["user"]["tenant_id"]
     verified = client.post(
         "/auth/verify-email",
         json={
@@ -85,6 +84,15 @@ def test_forgot_password_is_generic_normalizes_email_and_throttles_per_email(cli
     allowed_retry = client.post("/auth/forgot-password", json={"email": email})
     assert allowed_retry.status_code == 202
     assert len(delivered) == 2
+    revoked_link = client.post(
+        "/auth/reset-password",
+        json={
+            "token": _reset_token(delivered[0]["reset_url"]),
+            "new_password": "Jade-Harbor-820!Mango",
+        },
+    )
+    assert revoked_link.status_code == 400
+    assert revoked_link.get_json()["error"] == "invalid_reset_token"
     with SessionLocal() as session:
         reset_states = session.query(PasswordResetState).filter_by(user_id=delivered[0]["user_id"]).all()
         assert sorted(state.status for state in reset_states) == ["PENDING", "REVOKED"]
@@ -350,7 +358,7 @@ def test_reset_link_is_hashed_short_lived_single_use_and_revokes_sessions(client
         assert reset_state.consumed_at is not None
         assert user_session.active is False
         assert user_session.revoked_at is not None
-        assert audit.details == {"method": "email_reset_link"}
+        assert audit.details["method"] == "email_reset_link"
         assert notification.status == "queued"
         assert notification.metadata_json["catalog_key"] == "password_changed"
         assert outbox.status == "pending"
@@ -361,6 +369,99 @@ def test_reset_link_is_hashed_short_lived_single_use_and_revokes_sessions(client
             synchronize_session=False,
         )
         session.commit()
+
+
+def test_reset_link_cannot_restore_an_account_suspended_after_issue(client, monkeypatch):
+    email, tenant_id = _register_verified_user(client, monkeypatch)
+    delivered = []
+    monkeypatch.setattr(
+        advanced_features,
+        "send_password_reset_email",
+        lambda **kwargs: delivered.append(kwargs) or _accepted_email(),
+    )
+    assert client.post("/auth/forgot-password", json={"email": email}).status_code == 202
+    token = _reset_token(delivered[0]["reset_url"])
+
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
+        account.status = "suspended"
+        advanced_features._upsert_user_identity(session, account)
+        session.commit()
+
+    response = client.post(
+        "/auth/reset-password",
+        json={"token": token, "new_password": "Jade-Harbor-820!Mango"},
+    )
+
+    assert response.status_code == 400
+    assert response.get_json()["error"] == "invalid_reset_token"
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
+        credential = session.query(PasswordCredential).filter_by(
+            user_id=account.id,
+            tenant_id=tenant_id,
+            status="ACTIVE",
+        ).one()
+        reset_state = session.query(PasswordResetState).filter_by(
+            reset_id=delivered[0]["reset_id"],
+        ).one()
+        assert account.status == "suspended"
+        assert advanced_features._argon2_verify_password(credential.password_hash, "Cedar-River-135!Orchid")
+        assert reset_state.status == "REVOKED"
+
+
+def test_forgot_password_does_not_issue_links_for_disabled_accounts(client, monkeypatch):
+    email, tenant_id = _register_verified_user(client, monkeypatch)
+    delivered = []
+    monkeypatch.setattr(
+        advanced_features,
+        "send_password_reset_email",
+        lambda **kwargs: delivered.append(kwargs) or _accepted_email(),
+    )
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
+        account_id = account.id
+        account.status = "disabled"
+        advanced_features._upsert_user_identity(session, account)
+        session.commit()
+
+    response = client.post("/auth/forgot-password", json={"email": email})
+
+    assert response.status_code == 202
+    assert response.get_json() == {"status": "accepted"}
+    assert delivered == []
+    with SessionLocal() as session:
+        assert session.query(PasswordResetState).filter_by(
+            user_id=account_id,
+            tenant_id=tenant_id,
+        ).count() == 0
+
+
+def test_step_up_does_not_issue_challenges_for_disabled_accounts(client, monkeypatch):
+    email, tenant_id = _register_verified_user(client, monkeypatch)
+    delivered = []
+    monkeypatch.setattr(
+        advanced_features,
+        "_deliver_session_step_up",
+        lambda *args, **kwargs: delivered.append(args) or True,
+    )
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
+        account.status = "disabled"
+        advanced_features._upsert_user_identity(session, account)
+        session.commit()
+
+    step_up = client.post(
+        "/auth/session-step-up",
+        json={"identifier": email, "tenant_id": tenant_id},
+    )
+    resend = client.post(
+        "/auth/session-step-up/resend",
+        json={"identifier": email, "tenant_id": tenant_id},
+    )
+
+    assert step_up.status_code == resend.status_code == 202
+    assert delivered == []
 
 
 def test_expired_reset_link_is_rejected(client, monkeypatch):
@@ -375,6 +476,7 @@ def test_expired_reset_link_is_rejected(client, monkeypatch):
     monkeypatch.setattr(advanced_features, "_now_utc", lambda: clock[0])
 
     assert client.post("/auth/forgot-password", json={"email": email}).status_code == 202
+    reset_id = delivered[0]["reset_id"]
     clock[0] += timedelta(minutes=16)
     response = client.post(
         "/auth/reset-password",
@@ -383,9 +485,13 @@ def test_expired_reset_link_is_rejected(client, monkeypatch):
 
     assert response.status_code == 400
     assert response.get_json()["error"] == "invalid_reset_token"
+    with SessionLocal() as session:
+        reset_state = session.query(PasswordResetState).filter_by(reset_id=reset_id).one()
+        assert reset_state.status == "EXPIRED"
 
 
 def test_reset_email_payload_uses_security_sender_and_sequential_resend_smtp_fallback(monkeypatch):
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "production")
     monkeypatch.setenv("RESEND_API_KEY", "test-resend-key")
     monkeypatch.delenv("PESAGUARD_EMAIL_DIAGNOSTIC_PROVIDER", raising=False)
     monkeypatch.setenv("SMTP_HOST", "smtp.gmail.com")

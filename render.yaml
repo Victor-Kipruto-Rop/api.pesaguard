@@ -211,6 +211,10 @@ projects:
             maxShutdownDelaySeconds: 120
             envVars:
               - fromGroup: pesaguard-staging-runtime
+              - key: PESAGUARD_AUDIT_SIGNING_KEY
+                sync: false
+              - key: PESAGUARD_AUDIT_SIGNING_KEY_ID
+                value: audit-staging
               - key: PESAGUARD_IMPORT_STORAGE_BACKEND
                 value: r2
               - key: PESAGUARD_IMPORT_MAX_BYTES
@@ -304,6 +308,13 @@ projects:
             dockerCommand: python scripts/run_status_monitored_worker.py --service-id reconciliation -- python pesaguard_backend_pipeline/reconciliation_job.py
             envVars:
               - fromGroup: pesaguard-staging-runtime
+              - key: PESAGUARD_AUDIT_SIGNING_KEY
+                fromService:
+                  type: web
+                  name: pesaguard-staging-api
+                  envVarKey: PESAGUARD_AUDIT_SIGNING_KEY
+              - key: PESAGUARD_AUDIT_SIGNING_KEY_ID
+                value: audit-staging
               - key: DATABASE_URL
                 fromDatabase:
                   name: pesaguard-staging-postgres
@@ -345,6 +356,13 @@ projects:
             dockerCommand: python scripts/run_status_monitored_worker.py --service-id transaction-processing --service-id background-processing --service-id webhook-ingestion -- /bin/sh pesaguard_backend_pipeline/worker_entrypoint.sh
             envVars:
               - fromGroup: pesaguard-staging-runtime
+              - key: PESAGUARD_AUDIT_SIGNING_KEY
+                fromService:
+                  type: web
+                  name: pesaguard-staging-api
+                  envVarKey: PESAGUARD_AUDIT_SIGNING_KEY
+              - key: PESAGUARD_AUDIT_SIGNING_KEY_ID
+                value: audit-staging
               - key: PESAGUARD_IMPORT_STORAGE_BACKEND
                 value: r2
               - key: PESAGUARD_IMPORT_MAX_BYTES
@@ -441,6 +459,13 @@ projects:
             dockerCommand: python scripts/run_status_monitored_worker.py --service-id workflow-scheduler -- python pesaguard_backend_pipeline/workflow_scheduler.py
             envVars:
               - fromGroup: pesaguard-staging-runtime
+              - key: PESAGUARD_AUDIT_SIGNING_KEY
+                fromService:
+                  type: web
+                  name: pesaguard-staging-api
+                  envVarKey: PESAGUARD_AUDIT_SIGNING_KEY
+              - key: PESAGUARD_AUDIT_SIGNING_KEY_ID
+                value: audit-staging
               - key: DATABASE_URL
                 fromDatabase:
                   name: pesaguard-staging-postgres

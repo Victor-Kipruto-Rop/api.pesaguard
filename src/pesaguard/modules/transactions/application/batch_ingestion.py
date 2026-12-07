@@ -12,20 +12,23 @@ import os
 import re
 import tempfile
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, BinaryIO, Dict, Iterator, Mapping, Optional
 
+from communications.urls import app_url
 from pesaguard_backend_pipeline.action_audit import ActionAuditRecord, persist_audit_event
 from pesaguard_backend_pipeline.logging_utils import correlation_context
-from pesaguard_backend_pipeline.models import ImportJob, Organization, UserAccount
+from pesaguard_backend_pipeline.models import ImportJob, Organization, QuarantineRecord, UserAccount
 from pesaguard_backend_pipeline.partitioning import raw_object_partition
+from sqlalchemy import and_, or_
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from pesaguard_backend_pipeline.workflow_models import TenantWorkflowRecord
 
 from pesaguard.core.config.environment import runtime_environment
 from pesaguard.infrastructure.database import create_database_engine, create_session_factory
+from pesaguard.infrastructure.storage.r2 import R2StorageError
 from pesaguard.modules.transactions.application.ingestion import (
     IngestionError,
     IngestionService,
@@ -39,11 +42,17 @@ V1_SUPPORTED_FORMATS = {"csv"}
 SUPPORTED_FORMATS = V1_SUPPORTED_FORMATS | {"json"}
 MAX_IMPORT_BYTES = int(os.getenv("PESAGUARD_IMPORT_MAX_BYTES", str(50 * 1024 * 1024)))
 MAX_IMPORT_RECORDS = int(os.getenv("PESAGUARD_IMPORT_MAX_RECORDS", "250000"))
+MAX_IMPORT_RETRIES = max(0, min(int(os.getenv("PESAGUARD_IMPORT_MAX_RETRIES", "3")), 5))
+IMPORT_WORKER_LEASE_SECONDS = 900
 logger = logging.getLogger("pesaguard.batch_import")
 
 
 class BatchImportError(ValueError):
     """Raised when an import cannot be safely submitted or parsed."""
+
+
+class ImportJobIneligibleError(BatchImportError):
+    """Raised when a queued import's owner or organization is no longer eligible."""
 
 
 class UnsupportedImportFormatError(BatchImportError):
@@ -62,12 +71,86 @@ class BatchImportDraftConflictError(BatchImportError):
     """Raised when a selected draft no longer matches its expected version."""
 
 
+class BatchImportRetryNotAllowedError(BatchImportError):
+    """Raised when an import is not eligible for a technical retry."""
+
+
+class BatchImportRetryUnavailableError(BatchImportError):
+    """Raised when retry content or its history cannot be safely recovered."""
+
+
+class ImportStorageUnavailableError(OSError):
+    """Raised when a previously stored import object cannot be read."""
+
+
 class ColumnMappingRowError(ValueError):
     """Raised when a source row cannot be converted by its pinned mapping."""
 
     def __init__(self, code: str):
         super().__init__(code)
         self.code = code
+
+
+def _quarantine_import_row(
+    session,
+    *,
+    job: ImportJob,
+    record_number: int,
+    raw_record: Mapping[str, Any],
+    normalized_record: Mapping[str, Any] | None,
+    failure_codes: list[str],
+    severity: str,
+) -> QuarantineRecord:
+    raw_snapshot = json.loads(json.dumps(dict(raw_record), ensure_ascii=False, default=str))
+    normalized_snapshot = (
+        json.loads(json.dumps(dict(normalized_record), ensure_ascii=False, default=str))
+        if normalized_record is not None else None
+    )
+    raw_digest = hashlib.sha256(json.dumps(
+        raw_snapshot, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode("utf-8")).hexdigest()
+    codes = sorted(set(failure_codes)) or ["IMPORT_RECORD_INVALID"]
+    stable_identity = hashlib.sha256(
+        f"{job.tenant_id}:{job.id}:{record_number}:{raw_digest}:{','.join(codes)}".encode("utf-8")
+    ).hexdigest()
+    quarantine_id = "q_" + stable_identity[:24]
+    existing = session.query(QuarantineRecord).filter_by(id=quarantine_id).one_or_none()
+    if existing is not None:
+        return existing
+    transaction_id = next((
+        str(normalized_snapshot[key]).strip()
+        for key in ("provider_transaction_id", "transaction_id", "TransID", "trans_id")
+        if normalized_snapshot and normalized_snapshot.get(key) not in (None, "")
+    ), None)
+    issue = QuarantineRecord(
+        id=quarantine_id,
+        tenant_id=job.tenant_id,
+        organization_id=job.organization_id,
+        source_type=job.source,
+        source_import_id=job.id,
+        source_record_number=record_number,
+        quality_rule_version="batch-import-v1",
+        transaction_id=transaction_id,
+        provider_id=job.source,
+        lineage_id=None,
+        reason=", ".join(codes),
+        failure_rule=", ".join(codes),
+        payload=raw_snapshot,
+        payload_sha256=raw_digest,
+        normalized_payload=normalized_snapshot,
+        rejection_context={
+            "severity": severity,
+            "failure_codes": codes,
+            "quality_rule_version": "batch-import-v1",
+            "column_mapping_id": job.column_mapping_id,
+            "column_mapping_version": job.column_mapping_version,
+            "validation_rule_snapshots": job.validation_rule_snapshots or [],
+        },
+        status="quarantined",
+    )
+    session.add(issue)
+    session.flush()
+    return issue
 
 
 def _validated_column_mapping(value: Any) -> Dict[str, Any]:
@@ -319,7 +402,7 @@ class ObjectStorage:
             return self._r2.open_stream(self._validate_key(object_key))
         path = self._local_path(object_key)
         if not path.is_file():
-            raise BatchImportError("import object is not available")
+            raise ImportStorageUnavailableError("import object is not available")
         return path.open("rb")
 
     def get(self, object_key: str) -> bytes:
@@ -432,6 +515,42 @@ def _records_from_stream(filename: str, content: BinaryIO) -> Iterator[Mapping[s
     yield from table.to_pylist()
 
 
+def _validate_csv_stream(content: BinaryIO) -> None:
+    content.seek(0)
+    text_stream = io.TextIOWrapper(content, encoding="utf-8-sig", newline="")
+    try:
+        reader = csv.reader(text_stream, strict=True)
+        headers = next(reader, None)
+        if (
+            not headers
+            or len(headers) > 200
+            or any(not header.strip() or "\x00" in header for header in headers)
+            or len({header.strip().casefold() for header in headers}) != len(headers)
+        ):
+            raise BatchImportError("CSV must have unique, non-empty UTF-8 column headers.")
+        record_count = 0
+        for row in reader:
+            if not row:
+                continue
+            if len(row) != len(headers) or any("\x00" in value for value in row):
+                raise BatchImportError("CSV contains a malformed row.")
+            if not any(value.strip() for value in row):
+                continue
+            record_count += 1
+            if record_count > MAX_IMPORT_RECORDS:
+                raise BatchImportError("Import exceeds the maximum record limit.")
+        if record_count == 0:
+            raise BatchImportError("CSV must contain at least one transaction record.")
+    except (csv.Error, UnicodeDecodeError) as exc:
+        raise BatchImportError("CSV is malformed or must be valid UTF-8.") from exc
+    finally:
+        try:
+            text_stream.detach()
+        except ValueError:
+            pass
+        content.seek(0)
+
+
 def _records_from_bytes(filename: str, content: bytes) -> Iterator[Mapping[str, Any]]:
     yield from _records_from_stream(filename, io.BytesIO(content))
 
@@ -460,9 +579,19 @@ def _persist_import_quality_findings(
         )
         payload = {
             "source": "batch_import",
+            "finding_origin": "system_generated",
+            "review_required": code == "IMPORT_FILE_PROCESSING_FAILED",
+            "review_status": "pending" if code == "IMPORT_FILE_PROCESSING_FAILED" else "not_required",
+            "automated_risk_is_proven_fraud": False,
             "finding_code": code,
             "import_id": job.id,
             "source_name": job.source,
+            "quality_rule_versions": [
+                {"id": item["id"], "version": item["version"]}
+                for item in (job.validation_rule_snapshots or [])
+                if isinstance(item, dict) and isinstance(item.get("id"), str)
+                and isinstance(item.get("version"), int)
+            ],
             count_field: max(int(previous_payload.get(count_field, 0)), int(count)),
             "sample_record_numbers": sorted(set(
                 [int(value) for value in previous_samples if isinstance(value, int)]
@@ -479,6 +608,7 @@ def _persist_import_quality_findings(
             record = TenantWorkflowRecord(
                 id=finding_id,
                 tenant_id=job.tenant_id,
+                organization_id=job.organization_id,
                 domain="data_quality_finding",
                 status="open",
                 title=("Import quality: " + code.replace("_", " ").lower())[:200],
@@ -532,7 +662,7 @@ def _queue_import_validation_email(
         account is None
         or attributes.get("email_verified") is not True
         or not isinstance(account.email, str)
-        or account.status in {"suspended", "deactivated", "deleted"}
+        or account.status != "active"
     ):
         return
 
@@ -585,7 +715,7 @@ def _queue_import_validation_email(
                         "Review required" if job.records_failed else "Passed"
                     ),
                     "secure_detailed_validation_link": (
-                        "https://app.pesaguard.co.ke/workspace"
+                        app_url("/dashboard")
                     ),
                 },
             )
@@ -617,7 +747,7 @@ def _queue_import_outcome_email(
         account is None
         or attributes.get("email_verified") is not True
         or not isinstance(account.email, str)
-        or account.status in {"suspended", "deactivated", "deleted"}
+        or account.status != "active"
     ):
         return
 
@@ -717,7 +847,7 @@ def _queue_import_received_email(
         or account is None
         or attributes.get("email_verified") is not True
         or not isinstance(account.email, str)
-        or account.status in {"suspended", "deactivated", "deleted"}
+        or account.status != "active"
     ):
         return
 
@@ -771,12 +901,20 @@ class BatchImportService:
         validation_rule_ids: Optional[list[str]] = None,
         validation_rule_versions: Optional[list[int]] = None,
         idempotency_key: Optional[str] = None,
+        organization_id: Optional[str] = None,
         uploader_user_id: Optional[str] = None,
         file_size: Optional[int] = None,
     ) -> ImportJob:
         tenant = str(tenant_id or "").strip()
         if not tenant:
             raise BatchImportError("tenant context is required")
+        if organization_id is not None and (
+            not isinstance(organization_id, str)
+            or not organization_id.strip()
+            or len(organization_id.strip()) > 128
+        ):
+            raise BatchImportError("organization context is invalid")
+        normalized_organization_id = organization_id.strip() if organization_id else None
         if uploader_user_id is None:
             if file_size is not None:
                 raise BatchImportError("file size requires an authenticated uploader")
@@ -820,6 +958,7 @@ class BatchImportService:
             mapping_record = session.query(TenantWorkflowRecord).filter_by(
                 id=mapping_id,
                 tenant_id=tenant,
+                organization_id=normalized_organization_id,
                 domain="column_mapping",
                 status="draft",
             ).with_for_update().first()
@@ -867,6 +1006,7 @@ class BatchImportService:
             rule_record = session.query(TenantWorkflowRecord).filter_by(
                 id=rule_id.strip(),
                 tenant_id=tenant,
+                organization_id=normalized_organization_id,
                 domain="validation_rule",
                 status="draft",
             ).with_for_update().first()
@@ -909,45 +1049,93 @@ class BatchImportService:
             ):
                 raise BatchImportError("a valid Idempotency-Key header is required")
             key_digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+            if normalized_organization_id:
+                key_digest = hashlib.sha256(
+                    f"{normalized_organization_id}:{key_digest}".encode("utf-8")
+                ).hexdigest()
+        if normalized_organization_id is None:
+            raise BatchImportError("organization context is invalid")
+        organization = session.query(Organization.id).filter_by(
+            id=normalized_organization_id,
+            tenant_id=tenant,
+            status="active",
+        ).one_or_none()
+        if organization is None:
+            raise BatchImportError("organization context is inactive or unavailable")
         job_id = f"imp_{uuid.uuid4().hex}"
         object_key = self.storage.put(tenant, job_id, safe_name, content, source=provider)
-        content_digest = None
-        if key_digest is not None:
+        try:
             digest = hashlib.sha256()
             with self.storage.open(object_key) as stored_content:
+                _validate_csv_stream(stored_content)
+                stored_content.seek(0)
                 while chunk := stored_content.read(64 * 1024):
                     digest.update(chunk)
             content_digest = digest.hexdigest()
-            existing = session.query(ImportJob).filter_by(
-                tenant_id=tenant,
-                source=provider,
-                idempotency_key=key_digest,
-            ).first()
-            if existing is not None:
-                self._delete_unclaimed_object(object_key)
-                if (
-                    existing.content_sha256 != content_digest
-                    or existing.column_mapping_id != (mapping_id or None)
-                    or existing.column_mapping_version != mapping_version
-                    or _validated_validation_rule_snapshots(
-                        existing.validation_rule_snapshots,
-                        provider,
-                    ) != rule_snapshots
-                ):
-                    raise BatchImportIdempotencyConflictError(
-                        "Idempotency-Key was already used for a different import request"
-                    )
-                existing.idempotent_replay = True
-                return existing
+        except Exception:
+            self._delete_unclaimed_object(object_key)
+            raise
+
+        dedupe_payload = json.dumps(
+            {
+                "organization_id": normalized_organization_id,
+                "source": provider,
+                "content_sha256": content_digest,
+                "column_mapping_id": mapping_id or None,
+                "column_mapping_version": mapping_version,
+                "column_mapping": mapping_snapshot,
+                "validation_rules": rule_snapshots,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        dedupe_key = hashlib.sha256(dedupe_payload.encode("utf-8")).hexdigest()
+        if key_digest is None:
+            key_digest = dedupe_key
+
+        existing = session.query(ImportJob).filter_by(
+            tenant_id=tenant,
+            source=provider,
+            idempotency_key=key_digest,
+        ).first()
+        if existing is not None:
+            self._delete_unclaimed_object(object_key)
+            if (
+                existing.content_sha256 != content_digest
+                or existing.column_mapping_id != (mapping_id or None)
+                or existing.column_mapping_version != mapping_version
+                or _validated_validation_rule_snapshots(
+                    existing.validation_rule_snapshots,
+                    provider,
+                ) != rule_snapshots
+            ):
+                raise BatchImportIdempotencyConflictError(
+                    "Idempotency-Key was already used for a different import request"
+                )
+            existing.idempotent_replay = True
+            return existing
+
+        existing = session.query(ImportJob).filter_by(
+            tenant_id=tenant,
+            source=provider,
+            dedupe_key=dedupe_key,
+        ).first()
+        if existing is not None:
+            self._delete_unclaimed_object(object_key)
+            existing.idempotent_replay = True
+            return existing
+
         job = ImportJob(
             id=job_id,
             tenant_id=tenant,
+            organization_id=normalized_organization_id,
             source=provider,
             filename=safe_name,
             file_format=file_format,
             object_key=object_key,
             idempotency_key=key_digest,
             content_sha256=content_digest,
+            dedupe_key=dedupe_key,
             submission_correlation_id=submission_correlation_id,
             column_mapping_id=mapping_id or None,
             column_mapping_version=mapping_version,
@@ -960,6 +1148,28 @@ class BatchImportService:
         session.add(job)
         try:
             session.flush()
+            persist_audit_event(
+                session,
+                ActionAuditRecord(
+                    tenant_id=tenant,
+                    actor=normalized_uploader_id or "batch_import_worker",
+                    actor_id=normalized_uploader_id or "batch_import_worker",
+                    actor_type="user" if normalized_uploader_id else "system",
+                    action="import.created",
+                    category="operations",
+                    resource_type="transaction_import",
+                    resource_id=job.id,
+                    idempotency_key=f"import-created:{job.id}",
+                    details={
+                        "reason": "Transaction import submitted for processing.",
+                        "source": provider,
+                        "file_format": file_format,
+                        "file_size_bytes": file_size,
+                        "organization_id": normalized_organization_id,
+                    },
+                ),
+                event_type="import.created",
+            )
             if normalized_uploader_id is not None and file_size is not None:
                 try:
                     _queue_import_received_email(
@@ -981,27 +1191,33 @@ class BatchImportService:
         except IntegrityError:
             session.rollback()
             self._delete_unclaimed_object(object_key)
-            if key_digest is None:
-                raise
             existing = session.query(ImportJob).filter_by(
                 tenant_id=tenant,
                 source=provider,
                 idempotency_key=key_digest,
             ).first()
+            if existing is not None:
+                if (
+                    existing.content_sha256 != content_digest
+                    or existing.column_mapping_id != (mapping_id or None)
+                    or existing.column_mapping_version != mapping_version
+                    or _validated_validation_rule_snapshots(
+                        existing.validation_rule_snapshots,
+                        provider,
+                    ) != rule_snapshots
+                ):
+                    raise BatchImportIdempotencyConflictError(
+                        "Idempotency-Key was already used for a different import request"
+                    )
+                existing.idempotent_replay = True
+                return existing
+            existing = session.query(ImportJob).filter_by(
+                tenant_id=tenant,
+                source=provider,
+                dedupe_key=dedupe_key,
+            ).first()
             if existing is None:
                 raise
-            if (
-                existing.content_sha256 != content_digest
-                or existing.column_mapping_id != (mapping_id or None)
-                or existing.column_mapping_version != mapping_version
-                or _validated_validation_rule_snapshots(
-                    existing.validation_rule_snapshots,
-                    provider,
-                ) != rule_snapshots
-            ):
-                raise BatchImportIdempotencyConflictError(
-                    "Idempotency-Key was already used for a different import request"
-                )
             existing.idempotent_replay = True
             return existing
         except SQLAlchemyError:
@@ -1019,11 +1235,148 @@ class BatchImportService:
                 type(cleanup_error).__name__,
             )
 
+    def retry(
+        self,
+        session: Any,
+        import_id: str,
+        *,
+        tenant_id: str,
+        organization_id: str,
+        actor_id: str,
+    ) -> ImportJob:
+        original = (
+            session.query(ImportJob)
+            .filter(
+                ImportJob.id == import_id,
+                ImportJob.tenant_id == tenant_id,
+                ImportJob.organization_id == organization_id,
+            )
+            .with_for_update()
+            .one_or_none()
+        )
+        if original is None:
+            raise BatchImportError("import job not found")
+        if original.status != "failed" or not original.retryable:
+            raise BatchImportRetryNotAllowedError(
+                "Only failed imports with a retryable technical error can be retried."
+            )
+
+        root_id = original.retry_of_import_id or original.id
+        root = session.query(ImportJob).filter_by(
+            id=root_id,
+            tenant_id=tenant_id,
+            organization_id=organization_id,
+        ).one_or_none()
+        if root is None:
+            raise BatchImportRetryUnavailableError(
+                "import retry history is unavailable"
+            )
+        previous_attempts = (
+            session.query(ImportJob)
+            .filter(
+                ImportJob.tenant_id == tenant_id,
+                ImportJob.retry_of_import_id == root_id,
+            )
+            .order_by(ImportJob.retry_count.desc(), ImportJob.id.asc())
+            .all()
+        )
+        for attempt in previous_attempts:
+            if attempt.status in {"queued", "running", "completed"} or not attempt.retryable:
+                attempt.idempotent_replay = True
+                return attempt
+        if len(previous_attempts) >= MAX_IMPORT_RETRIES:
+            raise BatchImportRetryNotAllowedError(
+                "The maximum number of technical retries has been reached."
+            )
+
+        retry_id = f"imp_{uuid.uuid4().hex}"
+        with self.storage.open(original.object_key) as original_content:
+            object_key = self.storage.put(
+                tenant_id,
+                retry_id,
+                original.filename,
+                original_content,
+                source=original.source,
+            )
+        copied_digest = hashlib.sha256()
+        try:
+            with self.storage.open(object_key) as copied_content:
+                while chunk := copied_content.read(64 * 1024):
+                    copied_digest.update(chunk)
+            if (
+                original.content_sha256
+                and copied_digest.hexdigest() != original.content_sha256
+            ):
+                raise BatchImportRetryUnavailableError(
+                    "stored import content failed its integrity check"
+                )
+        except Exception:
+            self._delete_unclaimed_object(object_key)
+            raise
+        attempt_number = len(previous_attempts) + 1
+        retry_key = hashlib.sha256(
+            f"import-retry:{root_id}:{attempt_number}".encode("utf-8")
+        ).hexdigest()
+        retry_dedupe_key = hashlib.sha256(
+            f"{original.dedupe_key or original.content_sha256}:retry:{attempt_number}".encode("utf-8")
+        ).hexdigest()
+        retry_job = ImportJob(
+            id=retry_id,
+            tenant_id=tenant_id,
+            organization_id=organization_id,
+            source=original.source,
+            filename=original.filename,
+            file_format=original.file_format,
+            object_key=object_key,
+            idempotency_key=retry_key,
+            content_sha256=original.content_sha256,
+            dedupe_key=retry_dedupe_key,
+            uploader_user_id=actor_id,
+            submission_correlation_id=original.submission_correlation_id,
+            column_mapping_id=original.column_mapping_id,
+            column_mapping_version=original.column_mapping_version,
+            column_mapping_snapshot=original.column_mapping_snapshot,
+            validation_rule_snapshots=original.validation_rule_snapshots,
+            retry_of_import_id=root_id,
+            retry_count=attempt_number,
+            status="queued",
+        )
+        session.add(retry_job)
+        try:
+            persist_audit_event(
+                session,
+                ActionAuditRecord(
+                    tenant_id=tenant_id,
+                    actor=actor_id,
+                    actor_id=actor_id,
+                    actor_type="user",
+                    action="import.retry_requested",
+                    category="operations",
+                    outcome="success",
+                    resource_type="transaction_import",
+                    resource_id=retry_id,
+                    idempotency_key=f"import-retry-requested:{retry_id}",
+                    details={
+                        "retry_of_import_id": root_id,
+                        "retry_count": attempt_number,
+                        "source": original.source,
+                    },
+                ),
+                event_type="import.retry_requested",
+            )
+            session.commit()
+        except SQLAlchemyError:
+            session.rollback()
+            self._delete_unclaimed_object(object_key)
+            raise
+        retry_job.idempotent_replay = False
+        return retry_job
+
     def process(self, session: Any, import_id: str, *, tenant_id: Optional[str] = None) -> ImportJob:
         query = session.query(ImportJob).filter(ImportJob.id == import_id)
         if tenant_id is not None:
             query = query.filter(ImportJob.tenant_id == tenant_id)
-        job = query.with_for_update().first()
+        job = query.first()
         if job is None:
             raise BatchImportError("import job not found")
         if job.source == "expected_ledger":
@@ -1031,10 +1384,157 @@ class BatchImportService:
         if job.status != "queued":
             return job
 
-        with correlation_context(job.submission_correlation_id):
-            return self._process_queued_job(session, job)
+        now = datetime.now(timezone.utc)
+        worker_id = uuid.uuid4().hex
+        claim_query = session.query(ImportJob).filter(
+            ImportJob.id == import_id,
+            ImportJob.status == "queued",
+        )
+        if tenant_id is not None:
+            claim_query = claim_query.filter(ImportJob.tenant_id == tenant_id)
+        claimed = claim_query.update(
+            {
+                ImportJob.status: "running",
+                ImportJob.current_stage: "opening_file",
+                ImportJob.started_at: now,
+                ImportJob.last_heartbeat_at: now,
+                ImportJob.worker_id: worker_id,
+            },
+            synchronize_session=False,
+        )
+        if claimed != 1:
+            session.rollback()
+            existing = query.populate_existing().first()
+            if existing is None:
+                raise BatchImportError("import job not found")
+            return existing
+        persist_audit_event(
+            session,
+            ActionAuditRecord(
+                tenant_id=job.tenant_id,
+                actor="batch_import_worker",
+                actor_id=worker_id,
+                actor_type="worker",
+                action="import.processing_started",
+                category="operations",
+                resource_type="transaction_import",
+                resource_id=job.id,
+                idempotency_key=f"import-processing-started:{job.id}:{worker_id}",
+                details={
+                    "reason": "Import worker claimed the queued job.",
+                    "previous_status": "queued",
+                    "new_status": "running",
+                },
+            ),
+            event_type="import.processing_started",
+        )
+        session.commit()
+        job = session.query(ImportJob).filter(
+            ImportJob.id == import_id,
+            ImportJob.worker_id == worker_id,
+            ImportJob.status == "running",
+        ).populate_existing().one_or_none()
+        if job is None:
+            raise BatchImportError("import claim could not be loaded")
 
-    def _process_queued_job(self, session: Any, job: ImportJob) -> ImportJob:
+        with correlation_context(job.submission_correlation_id):
+            return self._process_queued_job(session, job, worker_id=worker_id)
+
+    def recover_stale_jobs(
+        self,
+        session: Any,
+        *,
+        now: Optional[datetime] = None,
+        limit: int = 100,
+    ) -> int:
+        """Mark expired worker leases failed so they can be explicitly retried."""
+        now = now or datetime.now(timezone.utc)
+        stale_before = now - timedelta(seconds=IMPORT_WORKER_LEASE_SECONDS)
+        stale_jobs = (
+            session.query(ImportJob)
+            .filter(
+                ImportJob.status == "running",
+                or_(
+                    ImportJob.last_heartbeat_at <= stale_before,
+                    and_(
+                        ImportJob.last_heartbeat_at.is_(None),
+                        ImportJob.started_at <= stale_before,
+                    ),
+                    and_(
+                        ImportJob.last_heartbeat_at.is_(None),
+                        ImportJob.started_at.is_(None),
+                        ImportJob.created_at <= stale_before,
+                    ),
+                ),
+            )
+            .order_by(ImportJob.created_at)
+            .with_for_update(skip_locked=True)
+            .limit(max(1, min(int(limit), 500)))
+            .all()
+        )
+        for job in stale_jobs:
+            job.status = "failed"
+            job.current_stage = "failed"
+            job.completed_at = now
+            job.retryable = job.retry_count < MAX_IMPORT_RETRIES
+            errors = (
+                list(job.error_summary)
+                if isinstance(job.error_summary, list)
+                else []
+            )
+            if len(errors) < 20:
+                errors.append({
+                    "record": max(0, int(job.records_received or 0)),
+                    "code": "IMPORT_WORKER_LEASE_EXPIRED",
+                })
+            job.error_summary = errors
+            history = (
+                list(job.pipeline_stage_history)
+                if isinstance(job.pipeline_stage_history, list)
+                else []
+            )
+            if history and isinstance(history[-1], dict) and history[-1].get("completed_at") is None:
+                history[-1] = {**history[-1], "completed_at": now.isoformat()}
+            history.append({
+                "stage": "failed",
+                "started_at": now.isoformat(),
+                "completed_at": now.isoformat(),
+            })
+            job.pipeline_stage_history = history[-8:]
+            persist_audit_event(
+                session,
+                ActionAuditRecord(
+                    tenant_id=job.tenant_id,
+                    actor="batch_import_worker",
+                    actor_id="batch_import_worker",
+                    actor_type="worker",
+                    action="import.worker_lease_expired",
+                    category="operations",
+                    outcome="failure",
+                    severity="warning",
+                    resource_type="transaction_import",
+                    resource_id=job.id,
+                    idempotency_key=f"import-worker-lease-expired:{job.id}",
+                    details={
+                        "reason": "Import worker lease expired before completion.",
+                        "previous_status": "running",
+                        "new_status": "failed",
+                        "retryable": job.retryable,
+                    },
+                ),
+                event_type="import.worker_lease_expired",
+            )
+        if stale_jobs:
+            session.commit()
+        return len(stale_jobs)
+
+    def _process_queued_job(
+        self,
+        session: Any,
+        job: ImportJob,
+        *,
+        worker_id: str,
+    ) -> ImportJob:
         stored_history = job.pipeline_stage_history
         allowed_stages = {
             "opening_file",
@@ -1072,8 +1572,6 @@ class BatchImportService:
             job.current_stage = stage
             job.pipeline_stage_history = stage_history[-8:]
 
-        job.status = "running"
-        job.started_at = datetime.now(timezone.utc)
         enter_stage("opening_file")
         session.commit()
         logger.info("Import worker started import_id=%s", job.id)
@@ -1081,6 +1579,7 @@ class BatchImportService:
         failure_counts: Dict[str, int] = {}
         sample_records: Dict[str, list[int]] = {}
         processing_failed = False
+        retryable_failure = False
 
         def record_failure(code: str) -> None:
             failure_counts[code] = failure_counts.get(code, 0) + 1
@@ -1089,6 +1588,24 @@ class BatchImportService:
                 samples.append(max(1, int(job.records_received)))
 
         try:
+            if not isinstance(job.organization_id, str) or not job.organization_id.strip():
+                raise BatchImportError("import job organization scope is required")
+            organization_id = job.organization_id.strip()
+            organization = session.query(Organization.id).filter_by(
+                id=organization_id,
+                tenant_id=job.tenant_id,
+                status="active",
+            ).one_or_none()
+            if organization is None:
+                raise ImportJobIneligibleError("import job organization is inactive or unavailable")
+            if job.uploader_user_id and not job.uploader_user_id.startswith("system:"):
+                uploader = session.query(UserAccount.id).filter_by(
+                    id=job.uploader_user_id,
+                    tenant_id=job.tenant_id,
+                    status="active",
+                ).one_or_none()
+                if uploader is None:
+                    raise ImportJobIneligibleError("import owner account is inactive or unavailable")
             with self.storage.open(job.object_key) as content:
                 enter_stage("processing_records")
                 session.commit()
@@ -1111,6 +1628,7 @@ class BatchImportService:
                     if job.records_received >= MAX_IMPORT_RECORDS:
                         raise BatchImportError("import exceeds the maximum record limit")
                     job.records_received += 1
+                    ingest_record = None
                     try:
                         ingest_record = (
                             _apply_column_mapping(record, mapping_snapshot)
@@ -1136,41 +1654,201 @@ class BatchImportService:
                             record_failure(code)
                         if blocking_failure:
                             job.records_failed += 1
+                            _quarantine_import_row(
+                                session,
+                                job=job,
+                                record_number=job.records_received,
+                                raw_record=record,
+                                normalized_record=ingest_record,
+                                failure_codes=sorted(rule_failure_codes),
+                                severity="blocking",
+                            )
                             if len(errors) < 20:
                                 errors.append({
                                     "record": job.records_received,
                                     "code": "VALIDATION_RULE_BLOCKED",
                                 })
                             continue
-                        result = self.ingestion_service.ingest(job.source, ingest_record, tenant_id=job.tenant_id)
-                        if result.result.value in {"stored", "duplicate"}:
+                        needs_review = "VALIDATION_RULE_REVIEW" in rule_failure_codes
+                        if needs_review:
+                            job.records_review_required += 1
+                            _quarantine_import_row(
+                                session,
+                                job=job,
+                                record_number=job.records_received,
+                                raw_record=record,
+                                normalized_record=ingest_record,
+                                failure_codes=sorted(rule_failure_codes),
+                                severity="review",
+                            )
+                            if len(errors) < 20:
+                                errors.append({
+                                    "record": job.records_received,
+                                    "code": "VALIDATION_RULE_REVIEW",
+                                })
+                            continue
+                        result = self.ingestion_service.ingest(
+                            job.source,
+                            ingest_record,
+                            tenant_id=job.tenant_id,
+                            organization_id=organization_id,
+                            source_job_id=job.id,
+                        )
+                        if result.result.value == "duplicate":
+                            job.records_duplicates += 1
+                            record_failure("IMPORT_DUPLICATE")
+                            _quarantine_import_row(
+                                session,
+                                job=job,
+                                record_number=job.records_received,
+                                raw_record=record,
+                                normalized_record=ingest_record,
+                                failure_codes=["IMPORT_DUPLICATE"],
+                                severity="duplicate",
+                            )
+                            if len(errors) < 20:
+                                errors.append({
+                                    "record": job.records_received,
+                                    "code": "IMPORT_DUPLICATE",
+                                })
+                        elif result.result.value == "stored":
                             job.records_valid += 1
+                        elif result.result.value == "quarantined":
+                            job.records_failed += 1
+                            record_failure("DATA_QUALITY_REJECTED")
+                            _quarantine_import_row(
+                                session,
+                                job=job,
+                                record_number=job.records_received,
+                                raw_record=record,
+                                normalized_record=ingest_record,
+                                failure_codes=["DATA_QUALITY_REJECTED"],
+                                severity="blocking",
+                            )
                         else:
                             job.records_failed += 1
                             record_failure("IMPORT_PERSISTENCE_FAILED")
                             if len(errors) < 20:
-                                errors.append({"record": job.records_received, "error": "transaction persistence failed"})
+                                errors.append({
+                                    "record": job.records_received,
+                                    "code": "IMPORT_PERSISTENCE_FAILED",
+                                })
                     except (IngestionError, ValueError, TypeError) as exc:
                         job.records_failed += 1
                         record_failure("IMPORT_RECORD_INVALID")
+                        failure_code = (
+                            exc.code
+                            if isinstance(exc, ColumnMappingRowError)
+                            else "IMPORT_RECORD_INVALID"
+                        )
+                        _quarantine_import_row(
+                            session,
+                            job=job,
+                            record_number=job.records_received,
+                            raw_record=record,
+                            normalized_record=ingest_record,
+                            failure_codes=[failure_code.upper()],
+                            severity="blocking",
+                        )
                         if len(errors) < 20:
-                            error_code = exc.code if isinstance(exc, ColumnMappingRowError) else str(exc)[:500]
-                            errors.append({"record": job.records_received, "error": error_code})
+                            errors.append({
+                                "record": job.records_received,
+                                "code": failure_code.upper(),
+                            })
                     if job.records_received % 100 == 0:
+                        job.last_heartbeat_at = datetime.now(timezone.utc)
+                        job.worker_id = worker_id
                         session.commit()
-        except Exception as exc:
+        except ImportJobIneligibleError:
+            processing_failed = True
+            record_failure("IMPORT_NOT_ELIGIBLE")
+            if len(errors) < 20:
+                errors.append({
+                    "record": job.records_received,
+                    "code": "IMPORT_NOT_ELIGIBLE",
+                })
+        except BatchImportError:
             processing_failed = True
             record_failure("IMPORT_FILE_PROCESSING_FAILED")
             if len(errors) < 20:
-                errors.append({"record": job.records_received, "error": str(exc)[:500]})
+                errors.append({
+                    "record": job.records_received,
+                    "code": "IMPORT_FILE_INVALID",
+                })
+        except (OSError, R2StorageError, SQLAlchemyError) as exc:
+            processing_failed = True
+            retryable_failure = True
+            record_failure("IMPORT_TECHNICAL_FAILURE")
+            logger.error(
+                "Import processing failed import_id=%s error_type=%s",
+                job.id,
+                type(exc).__name__,
+            )
+            if isinstance(exc, SQLAlchemyError):
+                session.rollback()
+                job = (
+                    session.query(ImportJob)
+                    .filter_by(id=job.id, tenant_id=job.tenant_id)
+                    .with_for_update()
+                    .one_or_none()
+                )
+                if job is None:
+                    raise BatchImportError("import job not found after processing failure") from exc
+                errors = list(job.error_summary or [])
+            if len(errors) < 20:
+                errors.append({
+                    "record": job.records_received,
+                    "code": "IMPORT_TECHNICAL_FAILURE",
+                })
+        except Exception as exc:
+            processing_failed = True
+            retryable_failure = True
+            record_failure("IMPORT_TECHNICAL_FAILURE")
+            logger.error(
+                "Unexpected import processing failure import_id=%s error_type=%s",
+                job.id,
+                type(exc).__name__,
+            )
+            if len(errors) < 20:
+                errors.append({
+                    "record": job.records_received,
+                    "code": "IMPORT_TECHNICAL_FAILURE",
+                })
         job.error_summary = errors
         enter_stage("persisting_results")
         session.commit()
         _persist_import_quality_findings(session, job, failure_counts, sample_records)
         job.status = "failed" if processing_failed or job.records_failed > 0 else "completed"
+        job.retryable = retryable_failure and job.retry_count < MAX_IMPORT_RETRIES
         job.completed_at = datetime.now(timezone.utc)
         enter_stage("failed" if job.status == "failed" else "completed", terminal=True)
         _queue_import_outcome_email(session, job, failure_counts)
+        persist_audit_event(
+            session,
+            ActionAuditRecord(
+                tenant_id=job.tenant_id,
+                actor="batch_import_worker",
+                actor_id="batch_import_worker",
+                actor_type="worker",
+                action="import.processing_completed",
+                category="operations",
+                outcome="failure" if job.status == "failed" else "success",
+                severity="warning" if job.status == "failed" else "info",
+                resource_type="transaction_import",
+                resource_id=job.id,
+                idempotency_key=f"import-processing-completed:{job.id}",
+                details={
+                    "reason": "Import processing reached a terminal state.",
+                    "status": job.status,
+                    "records_received": int(job.records_received or 0),
+                    "records_valid": int(job.records_valid or 0),
+                    "records_failed": int(job.records_failed or 0),
+                    "records_duplicates": int(job.records_duplicates or 0),
+                    "records_review_required": int(job.records_review_required or 0),
+                },
+            ),
+            event_type="import.processing_completed",
+        )
         session.commit()
         logger.info(
             "Import worker completed import_id=%s status=%s records_received=%d records_failed=%d",
@@ -1201,14 +1879,15 @@ def process_batch_import_job(import_id: str, database_url: Optional[str] = None)
     event_store = None
     try:
         with session_factory() as session:
+            event_store = EventStore(database_url=url)
+            service = BatchImportService(IngestionService(event_store))
+            service.recover_stale_jobs(session)
             queued = session.query(ImportJob).filter(ImportJob.id == import_id).first()
             if queued is not None and queued.source == "expected_ledger":
                 from expected_ledger import ExpectedLedgerImportService
 
                 job = ExpectedLedgerImportService().process(session, import_id)
             else:
-                event_store = EventStore(database_url=url)
-                service = BatchImportService(IngestionService(event_store))
                 job = service.process(session, import_id)
             return {
                 "import_id": job.id,
@@ -1242,6 +1921,7 @@ def process_queued_imports(database_url: Optional[str] = None, limit: int = 10) 
     try:
         with session_factory() as session:
             service = BatchImportService(IngestionService(event_store))
+            service.recover_stale_jobs(session)
             jobs = (
                 session.query(ImportJob)
                 .filter(ImportJob.status == "queued")

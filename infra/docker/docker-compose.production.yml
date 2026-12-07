@@ -98,7 +98,7 @@ services:
 
   postgres_exporter:
     environment:
-      DATA_SOURCE_URI: postgres:5432/${PESAGUARD_API_DB}?sslmode=disable
+      DATA_SOURCE_URI: postgres:5432/${PESAGUARD_API_DB}?sslmode=require
       DATA_SOURCE_USER: ${PESAGUARD_METRICS_DB_USER:?PESAGUARD_METRICS_DB_USER must be set}
       DATA_SOURCE_PASS: ${PESAGUARD_METRICS_DB_PASSWORD:?PESAGUARD_METRICS_DB_PASSWORD must be set}
 

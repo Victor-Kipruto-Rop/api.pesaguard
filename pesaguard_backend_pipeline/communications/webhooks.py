@@ -157,7 +157,7 @@ def process_delivery_webhook(
         result = _apply_delivery_payload(session, notification, payload, provider, provider_event_id, now)
     except Exception as exc:
         event.processing_status = "unprocessed"
-        event.last_error = str(exc)[:4000]
+        event.last_error = "delivery_event_processing_failed"
         session.flush()
         raise
     event.processing_status = "processed"

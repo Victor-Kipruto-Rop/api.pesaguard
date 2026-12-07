@@ -11,7 +11,9 @@ import csv
 import io
 import logging
 import os
+import re
 import sys
+import uuid
 from datetime import datetime, timezone
 from typing import Any
 
@@ -19,8 +21,8 @@ from flask import Blueprint, Response, jsonify, request
 
 sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
 
-from action_audit import ActionAuditEntry
-from auth_rbac import require_auth, require_tenant_access
+from action_audit import ActionAuditEntry, ActionAuditRecord, persist_audit_event
+from auth_rbac import get_current_user, require_auth, require_tenant_access
 from models import DeadLetter, Discrepancy, InternalRecord, Report, Transaction
 
 logger = logging.getLogger("pesaguard.export_routes")
@@ -47,7 +49,7 @@ def _get_db_session():
 
 
 @bp.route("/export/csv", methods=["GET"])
-@require_auth(required_permission="read:discrepancies")
+@require_auth(required_permission="generate:reports")
 @require_tenant_access()
 def export_csv():
     """Export tenant discrepancy records as a downloadable CSV stream."""
@@ -57,6 +59,8 @@ def export_csv():
 
     from_str = request.args.get("from", "").strip()
     to_str = request.args.get("to", "").strip()
+    from_dt = None
+    to_dt = None
 
     session = _get_db_session()
     try:
@@ -65,6 +69,9 @@ def export_csv():
         if from_str:
             try:
                 from_dt = datetime.fromisoformat(from_str.replace("Z", "+00:00"))
+                if from_dt.tzinfo is None:
+                    return jsonify({"error": "invalid_date_format", "message": "'from' must include a timezone."}), 400
+                from_dt = from_dt.astimezone(timezone.utc)
                 query = query.filter(Discrepancy.detected_at >= from_dt)
             except ValueError:
                 return jsonify({"error": "invalid_date_format", "message": "Invalid 'from' ISO date format."}), 400
@@ -72,11 +79,22 @@ def export_csv():
         if to_str:
             try:
                 to_dt = datetime.fromisoformat(to_str.replace("Z", "+00:00"))
+                if to_dt.tzinfo is None:
+                    return jsonify({"error": "invalid_date_format", "message": "'to' must include a timezone."}), 400
+                to_dt = to_dt.astimezone(timezone.utc)
                 query = query.filter(Discrepancy.detected_at <= to_dt)
             except ValueError:
                 return jsonify({"error": "invalid_date_format", "message": "Invalid 'to' ISO date format."}), 400
 
-        items = query.order_by(Discrepancy.detected_at.desc()).limit(5000).all()
+        if from_dt and to_dt and from_dt > to_dt:
+            return jsonify({"error": "invalid_date_range", "message": "'from' must be earlier than or equal to 'to'."}), 400
+        total_rows = query.count()
+        if total_rows > 5000:
+            return jsonify({
+                "error": "export_row_limit_exceeded",
+                "message": "Narrow the date range to export at most 5,000 discrepancy records.",
+            }), 413
+        items = query.order_by(Discrepancy.detected_at.desc(), Discrepancy.id.desc()).all()
 
         output = io.StringIO()
         fieldnames = ["id", "trans_id", "anomaly_type", "status", "severity", "resolved", "tenant_id", "detected_at"]
@@ -95,15 +113,60 @@ def export_csv():
                 "detected_at": sanitize_csv_cell(item.detected_at.isoformat() if item.detected_at else ""),
             })
 
+        generated_at = datetime.now(timezone.utc)
+        principal = get_current_user()
+        user_id = str(
+            getattr(principal, "user_id", None)
+            or getattr(principal, "id", None)
+            or "unknown"
+        )
+        if len(output.getvalue().encode("utf-8")) > 20 * 1024 * 1024:
+            return jsonify({
+                "error": "export_size_limit_exceeded",
+                "message": "The generated CSV exceeds the maximum permitted size.",
+            }), 413
+        persist_audit_event(
+            session,
+            ActionAuditRecord(
+                tenant_id=tenant_id,
+                actor=user_id,
+                actor_id=user_id,
+                actor_type="user",
+                action="report.export_generated",
+                category="operations",
+                outcome="success",
+                resource_type="discrepancy_export",
+                resource_id=f"export_{uuid.uuid4().hex}",
+                idempotency_key=f"discrepancy-export:{uuid.uuid4().hex}",
+                details={
+                    "filters": {
+                        "from": from_dt.isoformat() if from_dt else None,
+                        "to": to_dt.isoformat() if to_dt else None,
+                    },
+                    "period_start": from_dt.isoformat() if from_dt else None,
+                    "period_end": to_dt.isoformat() if to_dt else None,
+                    "generated_at": generated_at.isoformat(),
+                    "row_count": total_rows,
+                    "format": "csv",
+                },
+            ),
+            event_type="report.export_generated",
+        )
+        session.commit()
         output.seek(0)
-        filename = f"pesaguard-export-{tenant_id}-{datetime.now(timezone.utc).strftime('%Y%m%d')}.csv"
+        safe_tenant_id = re.sub(r"[^A-Za-z0-9_.-]", "_", tenant_id)[:64] or "tenant"
+        filename = f"pesaguard-export-{safe_tenant_id}-{generated_at.strftime('%Y%m%d')}.csv"
         return Response(
             output.getvalue(),
             mimetype="text/csv",
-            headers={"Content-Disposition": f"attachment; filename={filename}"},
+            headers={
+                "Content-Disposition": f"attachment; filename={filename}",
+                "Cache-Control": "private, no-store",
+                "Pragma": "no-cache",
+            },
         )
     except Exception as exc:
-        logger.exception("Failed to generate CSV export for tenant_id=%s: %s", tenant_id, exc)
+        logger.exception("Failed to generate CSV export (error_type=%s).", type(exc).__name__)
         return jsonify({"error": "export_failed", "message": "Failed to generate CSV export."}), 500
     finally:
         session.close()

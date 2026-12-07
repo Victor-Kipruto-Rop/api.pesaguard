@@ -31,26 +31,24 @@ def enqueue_transaction_event(topic: str, payload: dict) -> Dict[str, Any]:
         import rq
     except ImportError as exc:
         logger.error(
-            "RQ or Redis dependencies missing in runtime environment: %s",
-            exc,
+            "RQ or Redis dependencies are unavailable (error_type=%s).",
+            type(exc).__name__,
         )
         return {
             "status": "failed",
-            "error": "rq or redis package not installed",
-            "details": str(exc),
+            "error": "queue_unavailable",
         }
 
     try:
         queue_type = rq.Queue
     except (AttributeError, ImportError) as exc:
         logger.error(
-            "RQ dependency missing or incompatible in runtime environment: %s",
-            exc,
+            "RQ dependency is unavailable or incompatible (error_type=%s).",
+            type(exc).__name__,
         )
         return {
             "status": "failed",
-            "error": "rq or redis package not installed",
-            "details": str(exc),
+            "error": "queue_unavailable",
         }
 
     try:
@@ -96,5 +94,8 @@ def enqueue_transaction_event(topic: str, payload: dict) -> Dict[str, Any]:
             "queue": RQ_QUEUE_NAME,
         }
     except Exception as exc:
-        logger.exception("Failed to enqueue transaction event to Redis: %s", exc)
-        return {"status": "failed", "error": str(exc)}
+        logger.error(
+            "Failed to enqueue transaction event (error_type=%s).",
+            type(exc).__name__,
+        )
+        return {"status": "failed", "error": "queue_unavailable"}

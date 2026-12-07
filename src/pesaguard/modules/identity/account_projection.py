@@ -16,7 +16,13 @@ def identity_status(account_status: str, email_verified: bool) -> str:
         return "PENDING_VERIFICATION"
     if account_status == "locked":
         return "LOCKED"
-    if account_status in {"suspended", "deactivated", "deleted"}:
+    if account_status in {
+        "suspended",
+        "disabled",
+        "deactivated",
+        "deletion_pending",
+        "deleted",
+    }:
         return account_status.upper()
     return "ACTIVE"
 

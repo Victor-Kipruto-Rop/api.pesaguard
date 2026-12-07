@@ -52,7 +52,7 @@ def client(monkeypatch):
             tenant_id="tenant-a",
             organization_id="org-tenant-a",
             user_id="dashboard-feature-user",
-            role="member",
+            role="analyst",
             active=True,
         ))
         session.commit()
@@ -93,6 +93,7 @@ def seed_discrepancy(session, **overrides):
         id=overrides.pop("id", "disc-1"),
         trans_id=overrides.pop("trans_id", "TX1"),
         tenant_id=overrides.pop("tenant_id", "tenant-a"),
+        source_type=overrides.pop("source_type", "operational"),
         anomaly_type=overrides.pop("anomaly_type", "missing_payment"),
         status=overrides.pop("status", "needs_review"),
         severity=overrides.pop("severity", "critical"),

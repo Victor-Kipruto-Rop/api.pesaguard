@@ -10,11 +10,11 @@ The tenant setup page supports Paybill or Buy Goods Till, Sandbox or Production,
 
 The save-and-check path persists the configuration, creates or refreshes the tenant-scoped integration, and queues verification. The worker performs Daraja OAuth and registers the C2B Confirmation and Validation URLs. It does not send a payment. A successful registration means Daraja accepted the callback registration request; it does not prove that a callback has been delivered.
 
-Credential material, including the generated callback token, is encrypted at rest. Secret values are not returned by the configuration API. Callback tokens are bound to an integration and organization and compared in constant time. Environment-specific callbacks fail closed when token authentication is absent or invalid. The no-environment compatibility callback path uses `DARAJA_SHARED_SECRET`; new setup uses environment-specific tokenized URLs.
+Credential material, including the generated callback token, is encrypted at rest. Secret values are not returned by the configuration API. Callback tokens are bound to an integration and organization and compared in constant time. Environment-specific callbacks fail closed when token authentication is absent or invalid. New setup uses environment-specific tokenized URLs. The no-environment compatibility callback path is limited to local development and tests: it requires `DARAJA_SHARED_SECRET` and exactly one enabled organization/environment source for the shortcode. Missing or ambiguous sources are rejected, and staging/production return `410` for this path. The path does not use or imply a Daraja callback-signature contract.
 
 ## Transaction flow
 
-1. Daraja posts a callback to `/webhook/mpesa/{environment}/confirmation` or `/webhook/mpesa/{environment}/validation` with the registered token.
+1. Daraja posts a callback to `/webhook/mpesa/{environment}/confirmation` or `/webhook/mpesa/{environment}/validation` with the registered token. Local compatibility callbacks may omit the environment only when the server can resolve exactly one active source and authenticates the configured shared secret.
 2. The API resolves the shortcode, environment, active provider, tenant, organization, and integration from stored records. Payload tenant fields are not used as authority.
 3. Validation callbacks are schema-checked and acknowledged. Authenticated confirmation callbacks are encrypted and committed to the tenant- and account-scoped callback inbox before the API acknowledges them.
 4. The API queues only a bounded inbox-drain job; no callback payload is copied into Redis. A periodic scheduler re-enqueues pending, due, and expired-lease callback work if a queue wake-up is lost.
@@ -47,6 +47,7 @@ Verified locally in this change:
 - C2B-only configuration and credential rotation contracts; legacy execution credential fields are rejected.
 - Legacy execution services remain disabled and callback handlers cannot enable them.
 - Callback token authentication fails closed, including when stored authentication mode is missing.
+- No-environment compatibility callbacks resolve a single enabled source and persist its actual organization and environment; ambiguous sources fail closed.
 - Callback acceptance is durable before transaction ingestion; the worker enforces the resolved tenant/account scope, ignores exact replays, quarantines conflicting or malformed events, retries transient errors, and reclaims expired leases.
 - Callback and transaction-outbox queue wake-ups recover through the scheduler after queue failures; expired transaction-outbox processing leases are reclaimable.
 - Tenant/organization scoping, data-ingestion behavior, and configuration encryption have focused automated coverage.
@@ -76,6 +77,7 @@ Run the callback-authentication regressions separately:
 ```bash
 .venv312/bin/pytest -q pesaguard_backend_pipeline/tests/test_readiness_hardening.py \
   -k 'sandbox_c2b_callback_routes_by_organization_and_replay_is_idempotent or legacy_mpesa_confirmation_requires_configured_shared_secret or webhook_persists_before_processing_and_ignores_replays or callback_queue_failure_is_recovered_by_scheduler or callback_worker_quarantines_malformed_transaction or callback_worker_retries_transient_ingestion_failure or callback_worker_reclaims_expired_processing_lease'
+```
 
 Run downstream transaction-outbox recovery checks:
 

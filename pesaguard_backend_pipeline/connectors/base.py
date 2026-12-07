@@ -6,6 +6,7 @@ from abc import ABC, abstractmethod
 from typing import Any, Iterable, Mapping
 
 from ingestion import IngestionEnvelope, IngestionError, IngestionResult, ProviderAdapter
+from normalization import NormalizationError
 
 
 class Connector(ABC):
@@ -26,20 +27,36 @@ class Connector(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def transform(self, payload: Mapping[str, Any], *, tenant_id: str) -> IngestionEnvelope:
+    def transform(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        tenant_id: str,
+        organization_id: str,
+    ) -> IngestionEnvelope:
         raise NotImplementedError
 
     @abstractmethod
     def emit(self, envelope: IngestionEnvelope) -> IngestionResult:
         raise NotImplementedError
 
-    def ingest(self, payload: Mapping[str, Any], *, tenant_id: str) -> list[IngestionResult]:
+    def ingest(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        tenant_id: str,
+        organization_id: str,
+    ) -> list[IngestionResult]:
         if not self.authenticate():
             raise IngestionError(f"connector authentication failed: {self.source}")
         results = []
         for record in self.fetch(payload):
             validated = self.validate(record)
-            envelope = self.transform(validated, tenant_id=tenant_id)
+            envelope = self.transform(
+                validated,
+                tenant_id=tenant_id,
+                organization_id=organization_id,
+            )
             results.append(self.emit(envelope))
         return results
 
@@ -64,8 +81,21 @@ class AdapterConnector(Connector):
             raise IngestionError(f"{self.source} connector payload must be an object")
         return payload
 
-    def transform(self, payload: Mapping[str, Any], *, tenant_id: str) -> IngestionEnvelope:
-        return self.adapter.normalize(payload, tenant_id=tenant_id)
+    def transform(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        tenant_id: str,
+        organization_id: str,
+    ) -> IngestionEnvelope:
+        try:
+            return self.adapter.normalize(
+                payload,
+                tenant_id=tenant_id,
+                organization_id=organization_id,
+            )
+        except NormalizationError as exc:
+            raise IngestionError(str(exc)) from exc
 
     def emit(self, envelope: IngestionEnvelope) -> IngestionResult:
         return self.ingestion_service.emit(envelope)

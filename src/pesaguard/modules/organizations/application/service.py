@@ -6,10 +6,13 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
 from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.exc import IntegrityError
 
+from pesaguard.modules.audit.action_audit import ActionAuditRecord, persist_audit_event
 from pesaguard_backend_pipeline.models import (
     Department,
     Organization,
+    OrganizationApproval,
     OrganizationMembership,
     Team,
     TenantConfiguration,
@@ -21,6 +24,40 @@ from pesaguard_backend_pipeline.models import (
 
 class OrganizationOwnerNotFound(ValueError):
     """Raised when an organization owner is not active in its tenant."""
+
+
+class DuplicateOrganization(ValueError):
+    """Raised when an organization registration already exists in the tenant."""
+
+
+def _record_audit(
+    session: Session,
+    *,
+    tenant_id: str,
+    actor_id: Optional[str],
+    action: str,
+    resource_type: str,
+    resource_id: str,
+    details: Dict[str, Any],
+) -> None:
+    actor = str(actor_id or "system:organization_service")
+    persist_audit_event(
+        session,
+        ActionAuditRecord(
+            tenant_id=tenant_id,
+            actor=actor,
+            actor_id=actor_id,
+            actor_type="user" if actor_id else "system",
+            action=action,
+            category={
+                "organization_membership": "access",
+                "organization_approval": "compliance",
+            }.get(resource_type, "configuration"),
+            resource_type=resource_type,
+            resource_id=resource_id,
+            details=details,
+        ),
+    )
 
 
 class TenantOrganizationService:
@@ -55,31 +92,33 @@ class TenantOrganizationService:
         name: str,
         tenant_id: str,
         owner_user_id: Optional[str] = None,
+        requested_by_user_id: Optional[str] = None,
         settings: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         tenant_id = str(tenant_id or "default")
         slug = self._slugify(name)
         session = self._session()
         try:
-            if owner_user_id is not None:
-                owner = session.query(UserAccount).filter_by(
-                    id=str(owner_user_id),
-                    tenant_id=tenant_id,
-                    status="active",
-                ).first()
-                if owner is None:
-                    raise OrganizationOwnerNotFound(
-                        "Organization owner not found for tenant"
-                    )
+            if not owner_user_id:
+                raise OrganizationOwnerNotFound("An active organization owner is required")
+            owner = session.query(UserAccount).filter_by(
+                id=str(owner_user_id),
+                tenant_id=tenant_id,
+                status="active",
+            ).first()
+            if owner is None:
+                raise OrganizationOwnerNotFound("Organization owner not found for tenant")
+            owner_attributes = owner.attributes if isinstance(owner.attributes, dict) else {}
+            if (
+                owner_attributes.get("email_verified") is not True
+                or owner_attributes.get("onboarding_completed") is not True
+            ):
+                raise OrganizationOwnerNotFound(
+                    "Organization owner is not ready for tenant"
+                )
 
-            base_slug = slug
-            suffix = 1
-            while True:
-                existing = session.query(Organization).filter_by(tenant_id=tenant_id, slug=slug).first()
-                if existing is None:
-                    break
-                slug = f"{base_slug}-{suffix}"
-                suffix += 1
+            if session.query(Organization.id).filter_by(tenant_id=tenant_id, slug=slug).first():
+                raise DuplicateOrganization("Organization already exists for tenant")
 
             org = Organization(
                 id=f"org_{uuid.uuid4().hex[:12]}",
@@ -88,12 +127,86 @@ class TenantOrganizationService:
                 slug=slug,
                 owner_user_id=owner_user_id,
                 settings=settings or {},
-                status="active",
+                status="draft",
                 created_at=datetime.now(timezone.utc),
                 updated_at=datetime.now(timezone.utc),
             )
-            session.add(org)
-            session.commit()
+            now = datetime.now(timezone.utc)
+            owner_membership = OrganizationMembership(
+                id=f"member_{uuid.uuid4().hex[:12]}",
+                tenant_id=tenant_id,
+                user_id=str(owner_user_id),
+                organization_id=org.id,
+                role="owner",
+                active=True,
+                created_at=now,
+            )
+            approval = OrganizationApproval(
+                id=f"approval_{uuid.uuid4().hex[:12]}",
+                tenant_id=tenant_id,
+                organization_id=org.id,
+                request_type="create",
+                requested_by=str(requested_by_user_id or owner_user_id),
+                status="pending",
+                reason="Organization creation awaiting independent approval.",
+                approval_metadata={},
+                created_at=now,
+            )
+            session.add_all([
+                org,
+                owner_membership,
+                approval,
+            ])
+            _record_audit(
+                session,
+                tenant_id=tenant_id,
+                actor_id=requested_by_user_id or owner_user_id,
+                action="organization.created",
+                resource_type="organization",
+                resource_id=org.id,
+                details={
+                    "reason": "Organization registration requested.",
+                    "status": "draft",
+                    "owner_user_id": str(owner_user_id),
+                    "settings_keys": sorted((settings or {}).keys()),
+                },
+            )
+            _record_audit(
+                session,
+                tenant_id=tenant_id,
+                actor_id=requested_by_user_id or owner_user_id,
+                action="organization.membership.created",
+                resource_type="organization_membership",
+                resource_id=owner_membership.id,
+                details={
+                    "organization_id": org.id,
+                    "user_id": str(owner_user_id),
+                    "role": "owner",
+                    "reason": "Initial organization owner membership granted.",
+                },
+            )
+            _record_audit(
+                session,
+                tenant_id=tenant_id,
+                actor_id=requested_by_user_id or owner_user_id,
+                action="organization.approval.requested",
+                resource_type="organization_approval",
+                resource_id=approval.id,
+                details={
+                    "organization_id": org.id,
+                    "request_type": "create",
+                    "reason": approval.reason,
+                },
+            )
+            try:
+                session.commit()
+            except IntegrityError as error:
+                session.rollback()
+                if session.query(Organization.id).filter_by(tenant_id=tenant_id, slug=slug).first():
+                    raise DuplicateOrganization(
+                        "Organization already exists for tenant"
+                    ) from error
+                raise
             session.refresh(org)
             return self._serialize(org)
         finally:
@@ -107,7 +220,13 @@ class TenantOrganizationService:
         finally:
             session.close()
 
-    def create_team(self, organization_id: str, name: str, tenant_id: Optional[str] = None) -> Dict[str, Any]:
+    def create_team(
+        self,
+        organization_id: str,
+        name: str,
+        tenant_id: Optional[str] = None,
+        actor_user_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         session = self._session()
         try:
             requested_tenant_id = str(tenant_id or "")
@@ -128,6 +247,19 @@ class TenantOrganizationService:
                 created_at=datetime.now(timezone.utc),
             )
             session.add(team)
+            _record_audit(
+                session,
+                tenant_id=resolved_tenant_id,
+                actor_id=actor_user_id,
+                action="organization.team.created",
+                resource_type="team",
+                resource_id=team.id,
+                details={
+                    "organization_id": organization_id,
+                    "name": team.name,
+                    "reason": "Organization team created.",
+                },
+            )
             session.commit()
             session.refresh(team)
             return self._serialize(team)
@@ -140,6 +272,7 @@ class TenantOrganizationService:
         name: str,
         team_id: Optional[str] = None,
         tenant_id: Optional[str] = None,
+        actor_user_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         session = self._session()
         try:
@@ -165,6 +298,20 @@ class TenantOrganizationService:
                 created_at=datetime.now(timezone.utc),
             )
             session.add(dep)
+            _record_audit(
+                session,
+                tenant_id=resolved_tenant_id,
+                actor_id=actor_user_id,
+                action="organization.department.created",
+                resource_type="department",
+                resource_id=dep.id,
+                details={
+                    "organization_id": organization_id,
+                    "team_id": team_id,
+                    "name": dep.name,
+                    "reason": "Organization department created.",
+                },
+            )
             session.commit()
             session.refresh(dep)
             return self._serialize(dep)
@@ -178,7 +325,8 @@ class TenantOrganizationService:
         organization_id: str,
         team_id: Optional[str] = None,
         department_id: Optional[str] = None,
-        role: str = "member",
+        role: str = "auditor",
+        actor_user_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         session = self._session()
         try:
@@ -209,13 +357,32 @@ class TenantOrganizationService:
                 created_at=datetime.now(timezone.utc),
             )
             session.add(membership)
+            _record_audit(
+                session,
+                tenant_id=str(tenant_id or "default"),
+                actor_id=actor_user_id,
+                action="organization.membership.created",
+                resource_type="organization_membership",
+                resource_id=membership.id,
+                details={
+                    "organization_id": organization_id,
+                    "user_id": str(user_id),
+                    "role": str(role),
+                    "reason": "Organization membership granted.",
+                },
+            )
             session.commit()
             session.refresh(membership)
             return self._serialize(membership)
         finally:
             session.close()
 
-    def upsert_tenant_configuration(self, tenant_id: str, config_patch: Dict[str, Any]) -> Dict[str, Any]:
+    def upsert_tenant_configuration(
+        self,
+        tenant_id: str,
+        config_patch: Dict[str, Any],
+        actor_user_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         tenant_id = str(tenant_id or "default")
         session = self._session()
         try:
@@ -235,13 +402,33 @@ class TenantOrganizationService:
             merged.update(config_patch or {})
             config_row.config = merged
             config_row.updated_at = datetime.now(timezone.utc)
+            _record_audit(
+                session,
+                tenant_id=tenant_id,
+                actor_id=actor_user_id,
+                action="tenant.configuration.updated",
+                resource_type="tenant_configuration",
+                resource_id=config_row.id,
+                details={
+                    "changed_keys": sorted((config_patch or {}).keys()),
+                    "reason": "Tenant configuration updated.",
+                },
+            )
             session.commit()
             session.refresh(config_row)
             return self._serialize(config_row)
         finally:
             session.close()
 
-    def set_limit(self, tenant_id: str, organization_id: str, metric_name: str, limit_value: float, period: str = "monthly") -> Dict[str, Any]:
+    def set_limit(
+        self,
+        tenant_id: str,
+        organization_id: str,
+        metric_name: str,
+        limit_value: float,
+        period: str = "monthly",
+        actor_user_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         session = self._session()
         try:
             row = session.query(TenantLimit).filter_by(
@@ -263,6 +450,20 @@ class TenantOrganizationService:
                 session.add(row)
             else:
                 row.limit_value = float(limit_value)
+            _record_audit(
+                session,
+                tenant_id=str(tenant_id or "default"),
+                actor_id=actor_user_id,
+                action="tenant.limit.updated",
+                resource_type="tenant_limit",
+                resource_id=row.id,
+                details={
+                    "organization_id": str(organization_id),
+                    "metric_name": str(metric_name),
+                    "period": str(period),
+                    "reason": "Tenant usage limit updated.",
+                },
+            )
             session.commit()
             session.refresh(row)
             return self._serialize(row)

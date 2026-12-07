@@ -5,6 +5,11 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
+def _production_email_urls(monkeypatch):
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "production")
+
+
+@pytest.fixture(autouse=True)
 def reset_email_diagnostic_mode(monkeypatch):
     monkeypatch.delenv("PESAGUARD_EMAIL_DIAGNOSTIC_PROVIDER", raising=False)
 
@@ -127,7 +132,7 @@ def test_new_verification_code_email_has_high_contrast_html_and_plain_text_safet
     assert "http://" not in markup + text
     assert icon_reference in markup
     assert 'href="https://www.pesaguard.co.ke/support"' in markup
-    assert 'href="https://www.pesaguard.co.ke"' in markup
+    assert 'href="https://www.pesaguard.co.ke/"' in markup
     assert "https://attacker.example" not in markup + text
     assert request.variables["reply_to"] == "support@pesaguard.co.ke"
     assert "739204" not in caplog.text
@@ -229,9 +234,8 @@ def test_welcome_email_renders_safe_actionable_html_and_plain_text(monkeypatch, 
     assert request.variables["reply_to"] == "support@pesaguard.co.ke"
     assert "welcome-private-token" not in caplog.text
     assert "private-app-password" not in caplog.text
-    assert mailer._safe_workspace_url("https://evil.example/onboarding") == (
-        "https://app.pesaguard.co.ke/onboarding"
-    )
+    with pytest.raises(ValueError, match="configured PesaGuard application route"):
+        mailer._safe_workspace_url("https://evil.example/onboarding")
 
 
 def test_sender_accounts_are_configurable_by_event(monkeypatch):

@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 from .email_catalog import EMAIL_CATALOG, render_catalog_email
 from .email_catalog_design import email_visual_design
 from .email_catalog_spec import EMAIL_CONTENT_SPECS, SPEC_VERSION
+from .urls import is_trusted_email_url
 
 
 _PREVIEW_TIME = datetime(2026, 12, 4, 9, 0, tzinfo=UTC)
@@ -172,11 +173,14 @@ def _safe_link(url: str) -> bool:
     if parsed.scheme == "mailto":
         return bool(parsed.path) and not parsed.netloc and not parsed.query and not parsed.fragment
     return (
-        parsed.scheme == "https"
-        and parsed.hostname in _ALLOWED_LINK_HOSTS
-        and parsed.username is None
-        and parsed.password is None
-        and port in (None, 443)
+        (
+            parsed.scheme == "https"
+            and parsed.hostname in _ALLOWED_LINK_HOSTS
+            and parsed.username is None
+            and parsed.password is None
+            and port in (None, 443)
+        )
+        or is_trusted_email_url(url)
     )
 
 

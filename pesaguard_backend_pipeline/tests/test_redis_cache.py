@@ -25,7 +25,7 @@ def webhook_client(monkeypatch):
         import app_2
         app_2 = importlib.reload(app_2)
         Base.metadata.create_all(app_2.primary_engine)
-        from models import Organization, PaymentProvider
+        from models import MpesaIntegration, MpesaServiceConfiguration, Organization, PaymentProvider
 
         app.event_store._ensure_ready()
         with app.event_store.Session() as session:
@@ -42,6 +42,7 @@ def webhook_client(monkeypatch):
                 name="M-Pesa",
                 provider_type="mpesa",
                 status="active",
+                connection_status="connected",
                 account_configuration={"shortcode": "123456"},
                 credentials={},
                 api_configuration={},
@@ -50,6 +51,16 @@ def webhook_client(monkeypatch):
                 capabilities=["c2b"],
                 webhook_configuration={},
                 health_details={},
+            ))
+            session.add(MpesaIntegration(
+                id="redis-c2b", tenant_id="tenant-test", organization_id="org-tenant-test",
+                provider_id="provider-tenant-test-123456", account_type="PAYBILL",
+                environment="sandbox", shortcode="123456",
+            ))
+            session.add(MpesaServiceConfiguration(
+                id="redis-c2b-service", tenant_id="tenant-test", organization_id="org-tenant-test",
+                integration_id="redis-c2b", service_code="C2B", enabled=True,
+                operational_status="ENABLED", authorization_status="VERIFIED", verification_status="VERIFIED",
             ))
             session.commit()
         

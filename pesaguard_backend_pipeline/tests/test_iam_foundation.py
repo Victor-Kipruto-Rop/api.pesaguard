@@ -19,6 +19,15 @@ from models import (
 )
 
 
+@pytest.fixture(autouse=True)
+def platform_admin_sessions_are_mfa_verified(monkeypatch):
+    monkeypatch.setattr(
+        AuthRBAC,
+        "has_verified_mfa_session",
+        classmethod(lambda _cls, _user: True),
+    )
+
+
 @pytest.fixture
 def client():
     app.config["TESTING"] = True
@@ -257,7 +266,7 @@ def test_payload_encryption_key_is_required_outside_development(
     with pytest.raises(RuntimeError, match="must be configured in staging and production"):
         _configured_secrets()
 
-def test_external_identity_and_role_binding_are_tenant_scoped(client, iam_token):
+def test_external_identity_is_tenant_scoped_and_custom_roles_are_disabled(client, iam_token):
     headers = {"Authorization": f"Bearer {iam_token}"}
     external = client.post(
         "/api/v1/iam/external-identities",
@@ -278,70 +287,18 @@ def test_external_identity_and_role_binding_are_tenant_scoped(client, iam_token)
         headers=headers,
         json={"name": "reconciliation-reader", "permissions": ["read:discrepancies"]},
     )
-    assert role_response.status_code == 201, role_response.get_data(as_text=True)
-    role_id = role_response.get_json()["id"]
-
-    with SessionLocal() as session:
-        session.add(UserAccount(
-            id="iam_resource_reader",
-            username="iam-resource-reader",
-            tenant_id="iam-tenant",
-            roles=["org-manager"],
-            permissions=[],
-            status="active",
-            authorization_version=1,
-        ))
-        session.commit()
+    assert role_response.status_code == 410
+    assert role_response.get_json()["error"]["code"] == "custom_roles_disabled"
 
     binding = client.post(
         "/api/v1/iam/role-bindings",
         headers=headers,
-        json={"subject_type": "user", "subject_id": "iam_admin", "role_id": role_id},
+        json={"subject_type": "user", "subject_id": "iam_admin", "role_id": "legacy-role"},
     )
-    assert binding.status_code == 201, binding.get_data(as_text=True)
-
-    cross_tenant_binding = client.post(
-        "/api/v1/iam/role-bindings",
-        headers=headers,
-        json={"subject_type": "user", "subject_id": "iam_other", "role_id": role_id},
-    )
-    assert cross_tenant_binding.status_code == 404
-
-    scoped_role = client.post(
-        "/api/v1/iam/roles",
-        headers=headers,
-        json={"name": "report-scoped-reader", "permissions": ["read:analytics"]},
-    )
-    assert scoped_role.status_code == 201
-    resource_binding = client.post(
-        "/api/v1/iam/role-bindings",
-        headers=headers,
-        json={
-            "subject_type": "user",
-            "subject_id": "iam_resource_reader",
-            "role_id": scoped_role.get_json()["id"],
-            "scope_type": "resource",
-            "scope_id": "report-1",
-        },
-    )
-    assert resource_binding.status_code == 201
-    principal = AuthRBAC.verify_token(iam_token)
-    assert principal is not None
-    assert AuthRBAC.check_permission(principal, "read:discrepancies")
-    resource_principal = AuthRBAC.verify_token(
-        AuthRBAC.generate_token(
-            "iam_resource_reader",
-            "iam-resource-reader",
-            "iam-tenant",
-            ["org-manager"],
-        )
-    )
-    assert resource_principal is not None
-    assert AuthRBAC.check_resource_permission(resource_principal, "read:analytics", "report-1")
-    assert not AuthRBAC.check_resource_permission(resource_principal, "read:analytics", "report-2")
+    assert binding.status_code == 404
 
 
-def test_resource_scoped_role_is_enforced_on_service_identity_route(client, iam_token):
+def test_analyst_cannot_manage_service_identities(client, iam_token):
     admin_headers = {"Authorization": f"Bearer {iam_token}"}
     service_ids = []
     for name in ("resource-bound-service", "unbound-service"):
@@ -373,29 +330,11 @@ def test_resource_scoped_role_is_enforced_on_service_identity_route(client, iam_
             tenant_id="iam-tenant",
             organization_id="org-iam-tenant",
             user_id="iam_limited",
-            role="member",
+            role="analyst",
             active=True,
         ))
         session.commit()
 
-    role_response = client.post(
-        "/api/v1/iam/roles",
-        headers=admin_headers,
-        json={"name": "service-resource-manager", "permissions": ["manage:users"]},
-    )
-    assert role_response.status_code == 201
-    binding_response = client.post(
-        "/api/v1/iam/role-bindings",
-        headers=admin_headers,
-        json={
-            "subject_type": "user",
-            "subject_id": "iam_limited",
-            "role_id": role_response.get_json()["id"],
-            "scope_type": "resource",
-            "scope_id": service_ids[0],
-        },
-    )
-    assert binding_response.status_code == 201
     limited_token = AuthRBAC.generate_token(
         "iam_limited",
         "iam-limited",
@@ -404,15 +343,10 @@ def test_resource_scoped_role_is_enforced_on_service_identity_route(client, iam_
     )
     limited_headers = {"Authorization": f"Bearer {limited_token}"}
 
-    allowed = client.patch(
-        f"/api/v1/iam/service-identities/{service_ids[0]}",
-        headers=limited_headers,
-        json={"status": "suspended"},
-    )
-    assert allowed.status_code == 200, allowed.get_data(as_text=True)
-    denied = client.patch(
-        f"/api/v1/iam/service-identities/{service_ids[1]}",
-        headers=limited_headers,
-        json={"status": "suspended"},
-    )
-    assert denied.status_code == 403
+    for service_id in service_ids:
+        denied = client.patch(
+            f"/api/v1/iam/service-identities/{service_id}",
+            headers=limited_headers,
+            json={"status": "suspended"},
+        )
+        assert denied.status_code == 403

@@ -32,10 +32,17 @@ def seed_account(
     ``user_id``/``tenant_id`` (e.g. a fixture seeds it and an individual test
     also wants to seed a second, related account).
     """
+    from auth_rbac import AuthRBAC
     from models import Organization, OrganizationMembership, UserAccount
 
     session = session_factory()
     try:
+        role_list = list(roles)
+        canonical_roles = AuthRBAC.normalize_roles(role_list)
+        organization_role = next(
+            (role for role in ("owner", "analyst", "auditor") if role in canonical_roles),
+            "auditor",
+        )
         resolved_organization_id = organization_id or f"org-{tenant_id}"
         session.merge(
             Organization(
@@ -43,7 +50,7 @@ def seed_account(
                 tenant_id=tenant_id,
                 name=f"Test organization {tenant_id}",
                 slug=f"test-{tenant_id}",
-                owner_user_id=user_id if "owner" in roles or "admin" in roles else None,
+                owner_user_id=user_id if "owner" in canonical_roles else None,
                 status="active",
             )
         )
@@ -52,7 +59,7 @@ def seed_account(
                 id=user_id,
                 tenant_id=tenant_id,
                 username=username or user_id,
-                roles=list(roles),
+                roles=sorted(canonical_roles) or role_list,
                 permissions=list(permissions or []),
                 status=status,
                 authorization_version=authorization_version,
@@ -69,7 +76,7 @@ def seed_account(
                 tenant_id=tenant_id,
                 organization_id=resolved_organization_id,
                 user_id=user_id,
-                role="owner" if "owner" in roles else "admin" if "admin" in roles else "member",
+                role=organization_role,
                 active=True,
             )
         )

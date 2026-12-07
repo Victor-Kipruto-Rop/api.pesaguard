@@ -63,7 +63,7 @@ def build_dataset(session_factory):
                 tenant_id=TENANT_ID,
                 username="synthetic-admin",
                 email="synthetic-admin@example.test",
-                roles=["admin"],
+                roles=["owner"],
                 permissions=[],
                 attributes={"synthetic": True},
                 status="active",
@@ -84,6 +84,7 @@ def build_dataset(session_factory):
                 id=f"txn_synthetic_{index:04d}",
                 trans_id=transaction_id,
                 tenant_id=TENANT_ID,
+                organization_id=ORGANIZATION_ID,
                 provider_account_id=SHORTCODE,
                 provider="mpesa",
                 idempotency_key=f"synthetic:transid:{transaction_id}",
@@ -152,6 +153,8 @@ def build_dataset(session_factory):
                     id=f"synthetic-discrepancy-{index:04d}",
                     trans_id=transaction_id,
                     tenant_id=TENANT_ID,
+                    source_type="transaction",
+                    source_transaction_id=transaction.id,
                     anomaly_type=anomaly[0],
                     status=anomaly[2],
                     severity=anomaly[1],
@@ -178,6 +181,7 @@ def build_dataset(session_factory):
             ImportJob(
                 id="imp-synthetic-001",
                 tenant_id=TENANT_ID,
+                organization_id=ORGANIZATION_ID,
                 source="expected_ledger",
                 filename="synthetic-ledger.csv",
                 file_format="csv",
@@ -208,13 +212,16 @@ def build_dataset(session_factory):
                 ExpectedLedgerEntry(
                     id=f"expected_synthetic_{index:04d}",
                     tenant_id=TENANT_ID,
+                    organization_id=ORGANIZATION_ID,
                     import_id="imp-synthetic-001",
                     row_number=index,
                     expected_reference=f"ledger-synthetic-{index:04d}",
+                    expected_reference_normalized=f"LEDGER-SYNTHETIC-{index:04d}",
                     expected_amount=amount,
                     currency="KES",
                     payer_phone=f"254700{index:06d}",
                     expected_at=now - timedelta(minutes=index * 3),
+                    due_at=(now - timedelta(minutes=index * 3)).date(),
                 )
             )
 

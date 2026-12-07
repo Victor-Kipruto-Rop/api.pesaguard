@@ -8,7 +8,7 @@ This document defines the role of **Callbacks** within PesaGuard. It provides a 
 
 ## Current position
 
-The supported callback flow is C2B Confirmation and Validation. Environment-specific endpoints are authenticated with a tenant/organization-bound callback token; they fail closed if token authentication is absent or invalid. New setup registers HTTPS environment-specific URLs. The no-environment compatibility path uses `DARAJA_SHARED_SECRET`. Confirmation callbacks are durably encrypted before acknowledgement and processed asynchronously; see [IMPLEMENTATION_STATUS.md](./IMPLEMENTATION_STATUS.md) for the observed flow and limitations.
+The supported callback flow is C2B Confirmation and Validation. Environment-specific endpoints are authenticated with a tenant/organization-bound callback token; they fail closed if token authentication is absent or invalid. New setup registers HTTPS environment-specific URLs. In local development and tests only, the no-environment compatibility path requires `DARAJA_SHARED_SECRET` and resolves the shortcode to exactly one active organization/environment integration. It fails closed when the source is missing or ambiguous; staging and production return `410` for this path. Confirmation callbacks are durably encrypted before acknowledgement and processed asynchronously; see [IMPLEMENTATION_STATUS.md](./IMPLEMENTATION_STATUS.md) for the observed flow and limitations.
 
 ## Design principles
 
@@ -37,7 +37,7 @@ The supported callback flow is C2B Confirmation and Validation. Environment-spec
 
 ## Reference workflow
 
-1. Authenticate the provider callback and resolve tenant, organization, environment, and provider-account identity from stored configuration.
+1. Authenticate the provider callback and resolve tenant, organization, environment, and provider-account identity from stored configuration. Environment-specific routes use their bound callback token; the local compatibility route uses the configured shared secret and requires one unambiguous active source.
 2. Validate the callback envelope and encrypt the raw confirmation payload into the durable callback inbox. Acknowledge only after this transaction commits.
 3. Enqueue a payload-free inbox-drain job. The periodic scheduler re-wakes pending or retryable callbacks and callbacks with expired processing leases if the initial queue operation is unavailable or lost.
 4. The worker applies the account identity from the resolved route context, validates and normalizes provider data, and enforces transaction idempotency.
@@ -55,7 +55,7 @@ The supported callback flow is C2B Confirmation and Validation. Environment-spec
 
 ## Security and privacy
 
-Use least privilege, short-lived credentials, hashed API keys, explicit scopes, expiry, revocation, rotation, and last-used metadata. Redact sensitive fields at logging boundaries. Apply retention and archival policies by tenant, legal hold, and residency requirements.
+Use least privilege, short-lived credentials, hashed API keys, explicit scopes, expiry, revocation, rotation, and last-used metadata. Callback IP allowlisting is an additional boundary; do not treat an undocumented Daraja signature as an authentication contract. Redact sensitive fields, callback tokens, and query parameters at logging boundaries. Apply retention and archival policies by tenant, legal hold, and residency requirements.
 
 ## Operations
 

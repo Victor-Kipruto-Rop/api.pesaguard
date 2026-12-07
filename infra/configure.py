@@ -149,6 +149,8 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("Runtime environment directory must be an absolute path.")
             if output_directory.is_symlink():
                 raise ValueError("Runtime environment directory must not be a symbolic link.")
+            if output_directory.resolve().is_relative_to(ROOT):
+                raise ValueError("Runtime environment directory must be outside the repository.")
             output_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             os.chmod(output_directory, 0o700)
             if output_directory.stat().st_uid not in {0, os.geteuid()}:
@@ -170,10 +172,10 @@ def main(argv: list[str] | None = None) -> int:
                 original_env_file,
                 service_user=args.service_user,
             )
-            runtime_root = ROOT / "infra/docker/runtime-env"
-            runtime_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-            os.chmod(runtime_root, 0o700)
-            scoped_directory = Path(tempfile.mkdtemp(prefix="run-", dir=runtime_root))
+            runtime_root = Path(tempfile.gettempdir()).resolve()
+            if runtime_root.is_relative_to(ROOT):
+                runtime_root = Path("/tmp")
+            scoped_directory = Path(tempfile.mkdtemp(prefix="pesaguard-runtime-", dir=runtime_root))
             try:
                 scoped_files = create_scoped_environment_files(
                     env_file,
@@ -196,10 +198,6 @@ def main(argv: list[str] | None = None) -> int:
             if scoped_directory is not None:
                 try:
                     scoped_directory.rmdir()
-                except OSError:
-                    pass
-                try:
-                    scoped_directory.parent.rmdir()
                 except OSError:
                     pass
     except ValueError as exc:

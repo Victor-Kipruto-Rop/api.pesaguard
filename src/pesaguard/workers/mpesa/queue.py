@@ -25,8 +25,11 @@ def enqueue_mpesa_verification(
             RQ_QUEUE_NAME,
             handle_job_failure,
         )
-    except ImportError:
-        logger.exception("RQ or Redis is unavailable for M-Pesa verification")
+    except ImportError as exc:
+        logger.error(
+            "RQ or Redis is unavailable for M-Pesa verification (error_type=%s).",
+            type(exc).__name__,
+        )
         return {"status": "failed", "error": "queue_unavailable"}
 
     job_id = f"mpesa-verification-{verification_id}"
@@ -59,10 +62,11 @@ def enqueue_mpesa_verification(
             **enqueue_kwargs,
         )
         return {"status": "queued", "job_id": job_id, "queue": RQ_QUEUE_NAME}
-    except Exception:
-        logger.exception(
-            "Failed to queue M-Pesa verification (tenant_id=%s, integration_id=%s)",
+    except Exception as exc:
+        logger.error(
+            "Failed to queue M-Pesa verification (tenant_id=%s, integration_id=%s, error_type=%s).",
             tenant_id,
             integration_id,
+            type(exc).__name__,
         )
         return {"status": "failed", "error": "queue_unavailable"}

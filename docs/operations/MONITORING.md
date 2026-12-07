@@ -65,6 +65,16 @@ Monitor request success and latency, reconciliation health, database pool health
 
 At minimum, validate syntax and imports, focused unit behavior, cross-tenant isolation, migration compatibility, API contract behavior, and failure/retry paths. For integration changes, run the PostgreSQL, Redis, and Kafka checks when those services are available and record unavailable dependencies explicitly.
 
+## Background job health
+
+The tenant-scoped `GET /api/v1/operations/jobs` endpoint reports status counts and oldest pending age for imports, onboarding provisioning, reconciliation/report runs, M-Pesa callbacks, transaction outbox delivery, and communications. It requires `read:analytics` and returns aggregate metadata only; job payloads and applicant or transaction details are not exposed.
+
+Import workers claim jobs with a database status transition, persist a worker heartbeat, and refresh the lease while processing. A running import with no heartbeat for 15 minutes is marked failed with `IMPORT_WORKER_LEASE_EXPIRED`; it is eligible for the existing explicit retry flow when its retry budget remains. Import processing also rechecks organization and uploader eligibility before reading records.
+
+Onboarding provisioning attempts are recorded in `OnboardingProvisioningStep`. Unexpected transaction failures are retried on later worker cycles up to five times, then the job is failed and an approved submission is marked `PROVISIONING_FAILED` without losing its approval. Explicit administrative retries begin a new cycle.
+
+Domain workers persist retry and terminal states in their durable records. Generic terminal RQ failures are retained in the RQ failed-job registry and sanitized job metadata; raw arguments and exception messages are not copied into the transaction dead-letter table. The tenant job-health endpoint does not expose global RQ registry counts.
+
 ## Open work
 
 - Replace this design baseline with implementation-specific diagrams, schemas, examples, and measured SLOs as the capability matures.

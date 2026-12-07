@@ -44,7 +44,7 @@ logger = logging.getLogger("pesaguard.reconciliation_engine")
 
 
 RECONCILIATION_STATUSES = frozenset({
-    "MATCHED", "UNMATCHED", "PARTIAL", "MISMATCH", "DUPLICATE", "PENDING", "EXCEPTION",
+    "MATCHED", "UNMATCHED", "PARTIAL", "MISMATCH", "DUPLICATE", "PENDING", "EXCEPTION", "AMBIGUOUS",
 })
 ENGINE_VERSION = "phase3.2"
 
@@ -192,7 +192,7 @@ class ReconciliationEngine:
                 reverse=True,
             )
             if len(ranked) > 1 and abs(ranked[0][0] - ranked[1][0]) < 0.05:
-                return self._result("EXCEPTION", None, ["ambiguous_candidate_match"], 0.0, started, now)
+                return self._result("AMBIGUOUS", None, ["ambiguous_candidate_match", "manual_review_required"], 0.0, started, now)
             score, candidate = ranked[0]
             return self._result("PARTIAL", candidate, ["amount_within_tolerance", "timestamp_within_window"], score, started, now)
 
@@ -209,7 +209,7 @@ class ReconciliationEngine:
                 reverse=True,
             )
             if len(ranked) > 1 and abs(ranked[0][0] - ranked[1][0]) < 0.05:
-                return self._result("EXCEPTION", None, ["ambiguous_candidate_match"], 0.0, started, now)
+                return self._result("AMBIGUOUS", None, ["ambiguous_candidate_match", "manual_review_required"], 0.0, started, now)
             score, candidate = ranked[0]
             return self._result("MISMATCH", candidate, ["amount_match", "timestamp_mismatch_or_reference_mismatch"], score, started, now)
 
@@ -958,6 +958,7 @@ def reconcile_with_idempotency(
     window_minutes: int = 15,
     source_ip: Optional[str] = None,
     signature_verified: bool = False,
+    organization_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Atomically evaluate and record reconciliation outcomes inside a single database transaction.
 
@@ -965,7 +966,10 @@ def reconcile_with_idempotency(
     together or roll back entirely.
     """
     trans_id = str(event.get("TransID") or event.get("trans_id") or "unknown").strip()
-    account_id = str(event.get("provider_account_id") or event.get("BusinessShortCode") or event.get("business_short_code") or "legacy-default")
+    account_id = str(event.get("provider_account_id") or event.get("BusinessShortCode") or event.get("business_short_code") or "").strip()
+    scoped_organization_id = str(organization_id or "").strip()
+    if event_store and not scoped_organization_id:
+        raise RuntimeError("organization scope is required for transaction persistence")
 
     # Compare canonical facts before taking the duplicate fast path. A repeated
     # transaction ID with changed facts is quarantined, not silently accepted.
@@ -974,6 +978,7 @@ def reconcile_with_idempotency(
         replay_result = event_store.classify_existing_replay(
             event,
             tenant_id=str(tenant_id or "default"),
+            organization_id=scoped_organization_id,
             provider=str(event.get("provider") or event.get("provider_name") or "mpesa").strip().lower(),
             account_id=account_id,
             trans_id=trans_id,
@@ -1021,6 +1026,7 @@ def reconcile_with_idempotency(
                 session,
                 event,
                 tenant_id=tenant_id,
+                organization_id=scoped_organization_id,
                 source_ip=source_ip,
                 signature_verified=signature_verified,
             )
@@ -1055,11 +1061,23 @@ def reconcile_with_idempotency(
         # Record discrepancy for non-matched or anomalous transactions
         if evaluation.get("status") in {"needs_review", "missing_payment"} or evaluation.get("anomalies"):
             if discrepancy_dao:
+                from pesaguard_backend_pipeline.models import Transaction
+
+                source_transaction = session.query(Transaction.id).filter_by(
+                    tenant_id=tenant_id or "default",
+                    provider_account_id=account_id,
+                    trans_id=trans_id,
+                ).one_or_none()
+                if source_transaction is None:
+                    raise RuntimeError(
+                        "A reconciliation discrepancy cannot be saved without its source transaction."
+                    )
                 disc_id = f"{trans_id}-{evaluation.get('status', 'unknown')}"
                 discrepancy_dao.save_discrepancy(
                     session=session,
                     id=disc_id,
                     trans_id=trans_id,
+                    source_transaction_id=source_transaction[0],
                     tenant_id=tenant_id,
                     anomaly_type=evaluation.get("status", "unknown"),
                     severity=evaluation.get("severity", "warning"),

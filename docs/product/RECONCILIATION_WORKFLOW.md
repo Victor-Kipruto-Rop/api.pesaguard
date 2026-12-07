@@ -79,20 +79,26 @@ persisting rows. `POST /api/v1/expected-ledger/imports` requires an
 same file returns the existing job; reuse with different content returns HTTP
 409. `GET /api/v1/expected-ledger/imports` and
 `GET /api/v1/expected-ledger/imports/{import_id}` expose only the authenticated
-tenant's jobs. Row rejection details contain row numbers and stable error codes,
-not source row contents. A completed job can include rejected rows; inspect its
-accepted/rejected counters and bounded error list before relying on its data.
+tenant's jobs and, for organization-scoped principals, only jobs assigned to
+their active organization membership. Idempotency keys are independently
+scoped to each organization. Row rejection details contain row numbers and
+stable error codes, not source row contents. A completed job can include
+rejected rows; inspect its accepted/rejected counters and bounded error list
+before relying on its data.
 
 The queued worker uses the same durable object storage as the API and writes
 accepted rows in bounded batches. Database uniqueness scopes rows and references
-to the tenant and import. Reconciliation uses a tenant-scoped expected-ledger
+to the tenant and import. Reconciliation source discovery and selection
+validation apply organization ownership to expected-ledger imports and linked
+M-Pesa accounts. Reconciliation uses a tenant-scoped expected-ledger
 connector only when no explicit tenant connector is configured. Candidate
 queries are bounded by amount, payer phone and the event-time window; final
 matching remains subject to the configured reconciliation policy.
 
 This schema is a conservative engineering contract pending product and finance
 approval of reference, currency, phone and correction semantics. Apply migration
-`20261225_expected_ledger_imports` before enabling these routes. Production and
+`20261225_expected_ledger_imports` and the organization ownership migration
+`20261261_scope_workflows_and_imports` before enabling these routes. Production and
 staging must set `PESAGUARD_IMPORT_STORAGE_BACKEND=r2` and provide private R2
 credentials to both API and RQ worker. Before switching an existing deployment,
 drain or explicitly migrate any queued objects held in the legacy local volume;
@@ -132,6 +138,42 @@ and cumulative amount limits atomically.
 Event history is not backfilled for discrepancies created before this change;
 existing `timeline` content remains legacy mutable display data and is not
 proof of a complete immutable state history.
+
+## Unmatched transaction review
+
+The tenant application’s Unmatched Transactions page reads the authenticated
+`GET /api/v1/reconciliation/matches` contract. The endpoint returns the latest
+persisted reconciliation outcome for each unambiguous transaction, scoped to
+the tenant and active organization. It supports comma-separated outcome
+statuses, provider, recorded rule, reconciliation run, source shortcode,
+transaction type, date and amount ranges, minimum outcome age, sorting, and
+bounded pagination. Provider filter options are derived from the same
+tenant/organization-scoped transaction records. The response includes the
+active organization's configured `time_zone` when an organization is selected;
+the client uses it only to render exact timestamps, while elapsed transaction
+age remains timezone-independent. Age sorting orders by the inverse of the
+persisted detection timestamp. CSV export uses the same filters and existing
+row/size limits.
+
+The page shows persisted status, rule, run, transaction details, comparison
+fields, and recorded outcome history. Summary values are derived from the
+filtered server-side records; unmatched KES value includes only KES rows and
+does not convert other currencies. The page does not infer a match category,
+fabricate investigation state, or expose discrepancy-resolution actions. The
+existing discrepancy workflow is not linked to these organization-scoped
+outcomes.
+
+Expected-ledger candidates are retrieved through
+`GET /api/v1/manual-matching/candidates` for completed imports within the
+supported 24-hour window. The endpoint scopes results to the active
+organization, excludes already-associated entries, and returns no confidence
+score or payer phone. A user with `write:discrepancies` may submit an
+idempotent `POST /api/v1/manual-match-proposals` request with a reason.
+Submission creates a `pending_review` proposal only; duplicate pending
+transaction/candidate pairs are rejected, and an independent reviewer must
+approve a valid proposal before a manual association is recorded. Neither
+proposal submission nor approval rewrites the automated reconciliation
+outcome, posts funds, or settles a payment.
 
 ## Security and privacy
 

@@ -1,6 +1,6 @@
 # Organization onboarding email catalog
 
-IDs 16-28 use the existing catalog/outbox system.
+IDs 16-29 use the existing catalog/outbox system.
 
 | ID | Key | Recipient | Trigger |
 |---|---|---|---|
@@ -17,6 +17,7 @@ IDs 16-28 use the existing catalog/outbox system.
 |26|`organization_provisioned_successfully`|Authorized organization owner|Mandatory steps complete|
 |27|`organization_provisioning_failed`|Verified platform operations admins|Terminal provisioning failure|
 |28|`organization_status_changed`|Authorized organization owner|Material status transition|
+|29|`organization_application_withdrawn`|Verified organization owner|Application withdrawn and restart draft created|
 
 Template locations:
 

@@ -33,7 +33,7 @@ def test_reconciliation_refuses_tied_non_reference_candidates():
 
     result = engine.reconcile(incoming, records)
 
-    assert result["status"] == "EXCEPTION"
+    assert result["status"] == "AMBIGUOUS"
     assert result["evidence"]["matched_record"] is None
     assert "ambiguous_candidate_match" in result["evidence"]["matching_rules"]
 

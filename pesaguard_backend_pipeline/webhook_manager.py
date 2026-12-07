@@ -110,6 +110,8 @@ class WebhookManager:
         event_types: List[str],
         retry_attempts: int = 3,
         timeout_seconds: int = 10,
+        *,
+        commit: bool = True,
     ) -> Dict[str, Any]:
         """Register a new webhook endpoint for a tenant."""
         rejection_reason = _validate_webhook_url(url)
@@ -134,7 +136,8 @@ class WebhookManager:
             signing_secret=encrypt_value(signing_secret),
         )
         self.session.add(webhook)
-        self.session.commit()
+        if commit:
+            self.session.commit()
         logger.info("Registered webhook_id=%s for tenant_id=%s", webhook_id, tenant_id)
 
         return {
@@ -313,7 +316,14 @@ class WebhookManager:
         digest = hmac.new(secret.encode("utf-8"), signed_payload, hashlib.sha256).hexdigest()
         return f"t={timestamp},v1={digest}"
 
-    def update_webhook(self, webhook_id: str, tenant_id: str, **kwargs: Any) -> Dict[str, Any]:
+    def update_webhook(
+        self,
+        webhook_id: str,
+        tenant_id: str,
+        *,
+        commit: bool = True,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
         """Update active configuration parameters for a tenant's webhook."""
         webhook = (
             self.session.query(WebhookConfig)
@@ -332,7 +342,8 @@ class WebhookManager:
             if hasattr(webhook, key) and key not in {"id", "tenant_id", "signing_secret"}:
                 setattr(webhook, key, value)
 
-        self.session.commit()
+        if commit:
+            self.session.commit()
         return {
             "id": webhook_id,
             "url": webhook.url,

@@ -161,6 +161,26 @@ groups:
           summary: Database connection pool is near saturation
           description: More than 80 percent of the configured database pool is in use.
 
+      - alert: PesaGuardMemoryPressure
+        expr: pesaguard_ram_percent > 90
+        for: 10m
+        labels:
+          severity: critical
+          service: infrastructure
+        annotations:
+          summary: Host memory utilization is critical
+          description: More than 90 percent of host memory is in use for 10 minutes.
+
+      - alert: PesaGuardDiskPressure
+        expr: pesaguard_disk_percent > 85
+        for: 15m
+        labels:
+          severity: critical
+          service: infrastructure
+        annotations:
+          summary: Host disk utilization is critical
+          description: More than 85 percent of host disk capacity is in use for 15 minutes.
+
       - alert: PesaGuardKafkaConsumerLagHigh
         expr: pesaguard_kafka_consumer_lag_max > 10000
         for: 10m

@@ -16,9 +16,12 @@ from flask import Blueprint, jsonify, request
 from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
 
+from pesaguard.modules.identity.auth_rbac import AuthRBAC
+
 from .cost import cost_by_channel, cost_summary, wallet_health
 from .core.state_machine import InvalidNotificationTransition
 from .flags import snapshot as flags_snapshot
+from .email_catalog_spec import EMAIL_CONTENT_SPECS
 from .incidents import InvalidIncidentTransition, incident_payload, transition_incident
 from .models import (
     CommunicationAttempt,
@@ -54,6 +57,11 @@ _SENSITIVE_REASON_VALUE = re.compile(
     r"(?i)\b(password|passcode|otp|token|secret|authorization|bearer)\b"
     r"(\s*[:=]\s*|\s+)[^\s,;]+"
 )
+_INTERNAL_EMAIL_TEMPLATE_IDS = frozenset(
+    f"email.catalog.{key}"
+    for key, spec in EMAIL_CONTENT_SPECS.items()
+    if spec.audience == "internal"
+)
 
 
 def _mask_recipient(value: str) -> str:
@@ -68,8 +76,7 @@ def _safe_reason(value: str) -> str:
 
 
 def _operator_is_platform_admin(user) -> bool:
-    roles = getattr(user, "roles", []) or []
-    return any(str(role).strip().lower() == "platform-admin" for role in roles)
+    return AuthRBAC.has_role(user, "super-admin")
 
 
 def _provider_message_id_from_event(event: CommunicationWebhookEvent) -> str | None:
@@ -88,12 +95,24 @@ def create_operations_blueprint(session_factory, require_auth_fn, current_user_f
     def _error(message: str, status: int = 400, code: str = "INVALID_REQUEST"):
         return jsonify({"error": {"code": code, "message": message}}), status
 
+    def _hide_internal_catalog_messages(query, user):
+        if _operator_is_platform_admin(user) or not _INTERNAL_EMAIL_TEMPLATE_IDS:
+            return query
+        return query.filter(or_(
+            CommunicationNotification.template_id.is_(None),
+            CommunicationNotification.template_id.notin_(_INTERNAL_EMAIL_TEMPLATE_IDS),
+        ))
+
     @blueprint.get("/messages")
     @require_auth_fn("read:communications")
     def messages_route():
+        user = current_user_fn()
         session = session_factory()
         try:
-            query = session.query(CommunicationNotification).filter_by(tenant_id=tenant_id())
+            query = _hide_internal_catalog_messages(
+                session.query(CommunicationNotification).filter_by(tenant_id=tenant_id()),
+                user,
+            )
             filters = request.args
             for field in ("status", "channel", "provider", "template_id", "recipient", "correlation_id", "trace_id", "provider_message_id", "idempotency_key"):
                 value = filters.get(field)
@@ -121,10 +140,14 @@ def create_operations_blueprint(session_factory, require_auth_fn, current_user_f
     @blueprint.get("/messages/<message_id>")
     @require_auth_fn("read:communications")
     def message_detail_route(message_id: str):
+        user = current_user_fn()
         session = session_factory()
         try:
             notification = session.query(CommunicationNotification).filter_by(id=message_id, tenant_id=tenant_id()).one_or_none()
-            if notification is None:
+            if notification is None or (
+                notification.template_id in _INTERNAL_EMAIL_TEMPLATE_IDS
+                and not _operator_is_platform_admin(user)
+            ):
                 return _error("message not found", 404, "NOT_FOUND")
             attempts = session.query(CommunicationAttempt).filter_by(notification_id=notification.id).order_by(CommunicationAttempt.attempt_number.asc()).all()
             reports = session.query(CommunicationDeliveryReport).filter_by(notification_id=notification.id).order_by(CommunicationDeliveryReport.received_at.asc()).all()
@@ -406,14 +429,21 @@ def create_operations_blueprint(session_factory, require_auth_fn, current_user_f
     @blueprint.get("/dead-letters")
     @require_auth_fn("read:communications")
     def dead_letters_route():
+        user = current_user_fn()
         session = session_factory()
         try:
-            rows = session.query(CommunicationOutboxEntry, CommunicationNotification).join(
+            query = session.query(CommunicationOutboxEntry, CommunicationNotification).join(
                 CommunicationNotification, CommunicationNotification.id == CommunicationOutboxEntry.notification_id
             ).filter(
                 CommunicationOutboxEntry.status == "dead_letter",
                 CommunicationOutboxEntry.tenant_id == tenant_id(),
-            ).order_by(CommunicationOutboxEntry.created_at.desc()).limit(200).all()
+            )
+            if not _operator_is_platform_admin(user):
+                query = query.filter(or_(
+                    CommunicationNotification.template_id.is_(None),
+                    CommunicationNotification.template_id.notin_(_INTERNAL_EMAIL_TEMPLATE_IDS),
+                ))
+            rows = query.order_by(CommunicationOutboxEntry.created_at.desc()).limit(200).all()
             return jsonify([{
                 "entry_id": entry.id,
                 "notification_id": notification.id,
@@ -482,6 +512,11 @@ def create_operations_blueprint(session_factory, require_auth_fn, current_user_f
                     query = query.filter(CommunicationNotification.tenant_id == tenant_filter)
             else:
                 query = query.filter(CommunicationNotification.tenant_id == tenant_id())
+                if _INTERNAL_EMAIL_TEMPLATE_IDS:
+                    query = query.filter(or_(
+                        CommunicationNotification.template_id.is_(None),
+                        CommunicationNotification.template_id.notin_(_INTERNAL_EMAIL_TEMPLATE_IDS),
+                    ))
             notification_type = request.args.get("notification_type", "").strip()
             if notification_type:
                 query = query.filter(CommunicationNotification.template_id == notification_type)

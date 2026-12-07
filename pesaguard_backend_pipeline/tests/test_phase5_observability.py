@@ -82,6 +82,7 @@ def test_data_quality_metrics_accept_dimension_scores():
         "TransAmount": "10.00",
         "Currency": "KES",
         "BillRefNumber": "ref-1",
+        "TransTime": "20261102123000",
         "schema_version": "1.0",
     })
     record_data_quality(result)

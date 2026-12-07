@@ -26,8 +26,28 @@ def enqueue_batch_import_drain() -> Dict[str, Any]:
             name=os.getenv("IMPORT_QUEUE_NAME", "batch_imports"),
             connection=create_redis_client(REDIS_URL),
         )
-        job = queue.enqueue(process_queued_imports, job_timeout=300)
+        job_id = "batch-import-drain"
+        existing = queue.fetch_job(job_id)
+        if existing is not None:
+            status = existing.get_status(refresh=True)
+            if status in {"queued", "started", "deferred", "scheduled"}:
+                return {"status": "queued", "job_id": job_id}
+            existing.delete()
+
+        enqueue_kwargs = {"job_id": job_id, "job_timeout": 300}
+        retry = getattr(rq, "Retry", None)
+        if retry is not None:
+            enqueue_kwargs["retry"] = retry(max=3, interval=[10, 30, 60])
+            callback = getattr(rq, "Callback", None)
+            if callback is not None:
+                from pesaguard.workers.rq_tasks import handle_job_failure
+
+                enqueue_kwargs["on_failure"] = callback(handle_job_failure)
+        job = queue.enqueue(process_queued_imports, **enqueue_kwargs)
         return {"status": "queued", "job_id": job.id}
     except Exception as exc:
-        logger.exception("Failed to enqueue batch import drain: %s", exc)
-        return {"status": "failed", "error": str(exc)}
+        logger.error(
+            "Failed to enqueue batch import drain (error_type=%s).",
+            type(exc).__name__,
+        )
+        return {"status": "failed", "error": "queue_unavailable"}

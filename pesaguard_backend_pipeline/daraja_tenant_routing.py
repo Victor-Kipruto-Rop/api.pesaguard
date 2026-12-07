@@ -10,7 +10,7 @@ import re
 
 from sqlalchemy.orm import sessionmaker
 
-from models import MpesaIntegration, PaymentProvider
+from models import MpesaIntegration, MpesaServiceConfiguration, PaymentProvider
 
 
 class DarajaTenantResolutionError(Exception):
@@ -89,38 +89,48 @@ def resolve_daraja_tenant(
 def resolve_daraja_integration(
     session_factory: sessionmaker,
     shortcode: object,
-    environment: str,
-) -> tuple[str, str, str]:
-    """Resolve an environment-specific callback to exactly one active integration."""
+    environment: str | None,
+) -> tuple[str, str, str, str]:
+    """Resolve a callback to one active integration and its stored environment."""
     normalized = str(shortcode or "").strip()
     if (
         not normalized
         or not normalized.isascii()
         or not normalized.isdigit()
-        or environment not in {"sandbox", "production"}
+        or (environment is not None and environment not in {"sandbox", "production"})
     ):
-        raise UnknownDarajaShortcode("A valid M-Pesa shortcode and environment are required")
+        raise UnknownDarajaShortcode("A valid M-Pesa shortcode is required")
 
     session = session_factory()
     try:
-        integrations = (
+        query = (
             session.query(MpesaIntegration)
             .join(PaymentProvider, PaymentProvider.id == MpesaIntegration.provider_id)
+            .join(
+                MpesaServiceConfiguration,
+                (MpesaServiceConfiguration.integration_id == MpesaIntegration.id)
+                & (MpesaServiceConfiguration.tenant_id == MpesaIntegration.tenant_id)
+                & (MpesaServiceConfiguration.organization_id == MpesaIntegration.organization_id),
+            )
             .filter(
                 MpesaIntegration.shortcode == normalized,
-                MpesaIntegration.environment == environment,
                 MpesaIntegration.organization_id.isnot(None),
                 MpesaIntegration.organization_id == PaymentProvider.organization_id,
                 PaymentProvider.provider_type == "mpesa",
                 PaymentProvider.status == "active",
                 PaymentProvider.connection_status == "connected",
+                MpesaServiceConfiguration.service_code == "C2B",
+                MpesaServiceConfiguration.enabled.is_(True),
+                MpesaServiceConfiguration.operational_status == "ENABLED",
+                MpesaServiceConfiguration.authorization_status == "VERIFIED",
+                MpesaServiceConfiguration.verification_status == "VERIFIED",
             )
-            .all()
         )
         scopes = {
-            (item.tenant_id, item.organization_id, item.id)
-            for item in integrations
+            (item.tenant_id, item.organization_id, item.id, item.environment)
+            for item in query.all()
             if item.organization_id
+            and (environment is None or item.environment == environment)
         }
     finally:
         session.close()
@@ -128,5 +138,7 @@ def resolve_daraja_integration(
     if not scopes:
         raise UnknownDarajaShortcode("No active M-Pesa integration matches this callback")
     if len(scopes) != 1:
-        raise AmbiguousDarajaShortcode("More than one M-Pesa integration matches this callback")
+        raise AmbiguousDarajaShortcode(
+            "More than one active M-Pesa integration matches this callback"
+        )
     return next(iter(scopes))

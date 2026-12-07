@@ -53,6 +53,45 @@ PesaGuard currently runs a Flask and SQLAlchemy backend with PostgreSQL as the p
 - A successful response must not claim durable processing when the required persistence step failed.
 - Audit entries are append-only and must not contain secret material.
 
+## Action event lifecycle
+
+`ActionAuditEntry` is the canonical record for security-relevant human, service,
+and worker actions. Each entry belongs to one tenant and records its actor,
+action, resource, timestamp, outcome, reason, and available request/correlation
+IDs. Entry details are sanitized and bounded; raw credentials and provider
+payloads do not belong in audit details.
+
+The writer appends a per-tenant sequence and hash-chain link, then inserts the
+matching `AuditOutboxEntry` in the same database transaction. A business
+mutation must roll back or return an error if its audit write fails. ORM direct
+inserts are protected by a flush listener so they cannot create unchained
+entries or omit outbox delivery records. Production and staging writes also
+require an Ed25519 signature; see
+[`AUDIT_LOGGING.md`](../../security/AUDIT_LOGGING.md) for key configuration and
+operational verification requirements.
+
+Current event families include:
+
+- Organization creation, profile updates, approval requests/reviews, team and
+  department creation, and membership grants.
+- Onboarding invitations, membership/role changes, IAM credential lifecycle,
+  and role-binding changes.
+- Webhook/provider configuration, transaction-review decisions, and
+  reconciliation requests.
+- Import creation, retries, worker claims, terminal outcomes, and stale-worker
+  recovery; report and transaction exports.
+- Investigation/evidence access, changes, and exports; Super Admin test-send
+  requests and support-request management decisions. Support rationale text is
+  represented by a digest in audit metadata and remains on the linked request.
+- Audit-ledger searches and legacy business-audit feed reads, which create
+  their own access events; immutable audit-ledger exports record request and
+  completion events with the content hash.
+
+`GET /api/v1/action-audit` is the searchable action-ledger API and enforces
+authenticated tenant scope. `GET /api/v1/audit-events` remains a separate
+legacy business-event feed. Do not treat the latter as a complete action
+history.
+
 ## Security and privacy
 
 Use least privilege, short-lived credentials, hashed API keys, explicit scopes, expiry, revocation, rotation, and last-used metadata. Redact sensitive fields at logging boundaries. Apply retention and archival policies by tenant, legal hold, and residency requirements.
@@ -67,6 +106,10 @@ At minimum, validate syntax and imports, focused unit behavior, cross-tenant iso
 
 ## Open work
 
-- Replace this design baseline with implementation-specific diagrams, schemas, examples, and measured SLOs as the capability matures.
-- Link the final implementation, migration revision, tests, dashboards, and runbook from this document.
-- Review this document whenever the public contract, ownership boundary, or recovery behavior changes.
+- Complete the administrative-write inventory and close any remaining paths
+  that mutate sensitive state without an action-ledger event.
+- Verify database append-only triggers, signing-key rotation, concurrent
+  sequencing, and external immutable archive delivery against PostgreSQL and
+  the deployed environment before making production-readiness claims.
+- Review this document whenever the public contract, ownership boundary, or
+  recovery behavior changes.

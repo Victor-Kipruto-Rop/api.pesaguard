@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import hashlib
 import logging
+import re
 import secrets
 import uuid
 from collections.abc import Callable, Mapping
@@ -20,7 +21,11 @@ from pesaguard.modules.identity.account_projection import upsert_user_identity
 from pesaguard.modules.identity.auth_rbac import AuthRBAC
 from pesaguard.modules.identity.google_oidc import GoogleOIDCError
 from pesaguard.modules.identity.session_records import add_user_session
-from pesaguard_backend_pipeline.models import UserAccount, UserIdentity
+from pesaguard.modules.identity.tenant_bootstrap import (
+    lock_registration_email,
+    new_account_tenant_id,
+)
+from pesaguard_backend_pipeline.models import Organization, OrganizationInvitation, UserAccount, UserIdentity
 
 logger = logging.getLogger("pesaguard.identity.google_oauth_accounts")
 _GOOGLE_IDENTITY_LOCKS = tuple(RLock() for _ in range(64))
@@ -47,10 +52,11 @@ def _link_google_account_transaction(
     user_agent: str | None,
     ip_address: str | None,
     location_info: Mapping[str, Any],
-    mfa_required_for_account: Callable[[UserAccount, Session], bool] | None = None,
     intent: str = "login",
+    terms_accepted: bool = False,
     link_user_id: str | None = None,
     link_tenant_id: str | None = None,
+    invitation_token_digest: str | None = None,
     correlation_id: str = "unavailable",
 ) -> GoogleSignIn:
     if claims.get("email_verified") is not True:
@@ -64,6 +70,7 @@ def _link_google_account_transaction(
     subject = str(claims["sub"]).strip()
     session = session_factory()
     try:
+        lock_registration_email(session, email)
         subject_match = (
             session.query(UserAccount)
             .filter_by(google_issuer=issuer, google_sub=subject)
@@ -87,6 +94,30 @@ def _link_google_account_transaction(
             raise GoogleOIDCError("IDENTITY_ALREADY_LINKED", 409)
         if intent not in {"login", "register", "link"}:
             raise GoogleOIDCError("OAUTH_STATE_INVALID", 400)
+        if intent == "register" and not terms_accepted:
+            raise GoogleOIDCError("TERMS_ACCEPTANCE_REQUIRED", 400)
+        registration_invitation = None
+        if invitation_token_digest is not None:
+            if intent != "register" or not re.fullmatch(r"[a-f0-9]{64}", invitation_token_digest):
+                raise GoogleOIDCError("OAUTH_STATE_INVALID", 400)
+            registration_invitation = session.query(OrganizationInvitation).filter_by(
+                token_digest=invitation_token_digest,
+            ).with_for_update().first()
+            invitation_expires_at = registration_invitation.expires_at if registration_invitation else None
+            if invitation_expires_at is not None and invitation_expires_at.tzinfo is None:
+                invitation_expires_at = invitation_expires_at.replace(tzinfo=now.tzinfo)
+            if (
+                registration_invitation is None
+                or registration_invitation.status != "pending"
+                or invitation_expires_at is None
+                or invitation_expires_at <= now
+                or not hmac.compare_digest(registration_invitation.email, email)
+                or session.query(Organization.id).filter_by(
+                    id=registration_invitation.organization_id,
+                    tenant_id=registration_invitation.tenant_id,
+                ).first() is None
+            ):
+                raise GoogleOIDCError("INVITATION_INVALID", 400)
         if intent == "link":
             if not link_user_id or not link_tenant_id:
                 raise GoogleOIDCError("OAUTH_STATE_INVALID", 400)
@@ -110,14 +141,27 @@ def _link_google_account_transaction(
             if account is None and email_match is not None:
                 if email_match.google_sub and email_match.google_sub != subject:
                     raise GoogleOIDCError("IDENTITY_ALREADY_LINKED", 409)
-                if intent == "register":
-                    raise GoogleOIDCError("ACCOUNT_ALREADY_EXISTS", 409)
-                raise GoogleOIDCError("ACCOUNT_NOT_FOUND", 404)
+                # The email identifies an existing PesaGuard account, but email
+                # equality alone is not enough to attach a Google identity. Return
+                # the existing-account path so the UI directs the user to sign in
+                # with their current method and link Google from Security.
+                raise GoogleOIDCError("ACCOUNT_ALREADY_EXISTS", 409)
             if account is None and intent == "login":
                 raise GoogleOIDCError("ACCOUNT_NOT_FOUND", 404)
         if account is None:
-            tenant_id = "default"
+            tenant_id = (
+                registration_invitation.tenant_id
+                if registration_invitation is not None
+                else new_account_tenant_id(session)
+            )
             username = email.split("@", 1)[0][:64] or f"google-{uuid.uuid4().hex[:12]}"
+            initial_role = "owner" if registration_invitation is None else "auditor"
+            if registration_invitation is not None:
+                invited_role = AuthRBAC.normalize_role_name(registration_invitation.role)
+                if invited_role is None or invited_role == "super-admin":
+                    raise GoogleOIDCError("INVITATION_INVALID", 400)
+                if registration_invitation.tenant_id != "default":
+                    initial_role = invited_role
             account = UserAccount(
                 id=f"user_{uuid.uuid4().hex}",
                 tenant_id=tenant_id,
@@ -125,13 +169,21 @@ def _link_google_account_transaction(
                 email=email,
                 google_issuer=issuer,
                 google_sub=subject,
-                roles=["read-only"],
-                permissions=AuthRBAC._get_permissions_for_roles(["read-only"]),
+                roles=[initial_role],
+                permissions=AuthRBAC._get_permissions_for_roles([initial_role]),
                 attributes={
                     "email_verified": True,
                     "email_verified_at": now.isoformat(),
                     "onboarding_completed": False,
                     "failed_login_count": 0,
+                    **(
+                        {
+                            "registration_terms_accepted": True,
+                            "registration_terms_accepted_at": now.isoformat(),
+                        }
+                        if terms_accepted
+                        else {}
+                    ),
                 },
                 mfa_enabled=False,
                 status="active",
@@ -170,7 +222,7 @@ def _link_google_account_transaction(
                 raise GoogleOIDCError("ACCOUNT_SUSPENDED", 403)
             if status == "locked":
                 raise GoogleOIDCError("ACCOUNT_LOCKED", 423)
-            if status in {"disabled", "deleted", "inactive"}:
+            if status in {"disabled", "deletion_pending", "deleted", "inactive"}:
                 raise GoogleOIDCError("ACCOUNT_DISABLED", 403)
             if status != "active":
                 raise GoogleOIDCError("ACCOUNT_ALREADY_EXISTS", 409)
@@ -186,10 +238,6 @@ def _link_google_account_transaction(
                 email_verified_at=now,
             )
             welcome_required = was_unverified
-
-        if mfa_required_for_account is not None and mfa_required_for_account(account, session):
-            if not account.mfa_enabled:
-                raise GoogleOIDCError("mfa_enrollment_required", 403)
 
         device_id = uuid.uuid4().hex
         mfa_required = bool(account.mfa_enabled)
@@ -264,8 +312,8 @@ def _link_google_account_transaction(
             user_agent=user_agent,
             ip_address=ip_address,
             location_info=location_info,
-            mfa_required_for_account=mfa_required_for_account,
             intent=retry_intent,
+            terms_accepted=terms_accepted,
             link_user_id=retry_user_id,
             link_tenant_id=retry_tenant_id,
             correlation_id=correlation_id,
@@ -294,8 +342,8 @@ def _link_google_account_transaction(
                 user_agent=user_agent,
                 ip_address=ip_address,
                 location_info=location_info,
-                mfa_required_for_account=mfa_required_for_account,
                 intent="login",
+                terms_accepted=terms_accepted,
                 correlation_id=correlation_id,
             )
         if email_owner is not None and intent == "register":
@@ -320,10 +368,11 @@ def link_google_account(
     user_agent: str | None,
     ip_address: str | None,
     location_info: Mapping[str, Any],
-    mfa_required_for_account: Callable[[UserAccount, Session], bool] | None = None,
     intent: str = "login",
+    terms_accepted: bool = False,
     link_user_id: str | None = None,
     link_tenant_id: str | None = None,
+    invitation_token_digest: str | None = None,
     correlation_id: str = "unavailable",
 ) -> GoogleSignIn:
     """Serialize same-process resolution; database constraints protect other workers."""
@@ -339,9 +388,10 @@ def link_google_account(
             user_agent=user_agent,
             ip_address=ip_address,
             location_info=location_info,
-            mfa_required_for_account=mfa_required_for_account,
             intent=intent,
+            terms_accepted=terms_accepted,
             link_user_id=link_user_id,
             link_tenant_id=link_tenant_id,
+            invitation_token_digest=invitation_token_digest,
             correlation_id=correlation_id,
         )

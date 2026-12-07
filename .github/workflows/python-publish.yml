@@ -23,11 +23,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          if [ -f requirements.txt ]; then
-            pip install -r requirements.txt
-          else
-            pip install pytest==8.3.4 Flask==3.1.0 SQLAlchemy==2.0.38 requests==2.32.3
-          fi
+          pip install -r pesaguard_backend_pipeline/requirements-dev.txt
 
       - name: Run test suite
         env:
@@ -56,6 +52,24 @@ jobs:
           pip install build
           python -m build
 
+      - name: Smoke-test the installed wheel
+        env:
+          PESAGUARD_ENVIRONMENT: test
+          PYTHON_DOTENV_DISABLED: "1"
+          JWT_SECRET_KEY: wheel-smoke-test-key-with-at-least-32-bytes
+          DATABASE_URL: "sqlite:///:memory:"
+          PESAGUARD_API_URL: http://localhost:5001
+        run: |
+          python -m venv /tmp/pesaguard-wheel
+          /tmp/pesaguard-wheel/bin/pip install dist/*.whl
+          cd /tmp
+          /tmp/pesaguard-wheel/bin/python -c '
+          from pesaguard.main import app
+          from pesaguard_backend_pipeline.api.dashboard_app import _API_SPEC_DIR
+          assert app is not None
+          assert (_API_SPEC_DIR / "openapi.implemented.json").is_file()
+          '
+
       - name: Upload distribution artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -71,7 +85,7 @@ jobs:
 
     environment:
       name: pypi
-      url: https://pypi.org/p/pesaguard-backend-pipeline
+      url: https://pypi.org/project/pesaguard/
 
     steps:
       - name: Retrieve release distributions

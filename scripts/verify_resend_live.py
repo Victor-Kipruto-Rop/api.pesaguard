@@ -17,10 +17,38 @@ sys.path.insert(0, str(BACKEND_ROOT))
 from communications import mailer
 from environment import load_backend_env
 
-RECIPIENT = "kiprutovictor39@gmail.com"
+RECIPIENT = "linuxkipruto@gmail.com"
+EMAIL_TEST_EVENTS = (
+    "EMAIL_VERIFY",
+    "RESEND_OTP",
+    "SESSION_STEP_UP_OTP",
+    "PASSWORD_RESET_OTP",
+    "LOGIN_2FA_OTP",
+    "FIRST_TIME_EMAIL_VERIFIED",
+    "ONBOARDING_COMPLETED",
+    "NEW_LOGIN_DETECTED",
+    "PASSWORD_CHANGED",
+    "CREDENTIALS_CHANGED",
+    "EXCESS_OTP_ATTEMPTS",
+    "ORG_VERIFICATION_STATUS",
+    "TEAM_INVITE_SENT",
+    "RECONCILIATION_MISMATCH",
+    "RECONCILIATION_REPORT",
+    "WEBHOOK_FAILURE",
+    "BILLING_EVENT",
+    "SYSTEM_ALERT",
+    "ACCOUNT_NOTICE",
+    "PASSWORD_EXPIRATION",
+    "DISCREPANCY_ALERT",
+)
 
 
-def _send_test_messages(run_id: str) -> list[tuple[str, str, mailer.MailResult]]:
+def _send_test_messages(
+    run_id: str,
+    *,
+    start_at: str | None = None,
+    end_at: str | None = None,
+) -> list[tuple[str, str, mailer.MailResult]]:
     code = f"{secrets.randbelow(900_000) + 100_000:06d}"
     user_id = f"live-test-{run_id}"
     test_text = "TEST ONLY: this message verifies PesaGuard email delivery. No action is required."
@@ -139,7 +167,7 @@ def _send_test_messages(run_id: str) -> list[tuple[str, str, mailer.MailResult]]
                 organization_id=f"live-test-{run_id}",
                 event_id=run_id,
                 organization_name="PesaGuard Test Organization",
-                status="submitted",
+                status="REVIEW_REQUIRED",
                 details=test_text,
             ),
         ),
@@ -150,7 +178,10 @@ def _send_test_messages(run_id: str) -> list[tuple[str, str, mailer.MailResult]]
                 invitation_id=run_id,
                 workspace_name="PesaGuard Test Workspace",
                 invited_by="PesaGuard test runner",
-                invite_url="https://example.invalid/pesaguard-test-invitation",
+                invite_url=(
+                    "https://app.pesaguard.co.ke/accept-invite"
+                    "?token=TEST_ONLY_00000000000000000000000000000000"
+                ),
             ),
         ),
         (
@@ -239,6 +270,20 @@ def _send_test_messages(run_id: str) -> list[tuple[str, str, mailer.MailResult]]
         ),
     ]
 
+    if tuple(event for event, _send in tests) != EMAIL_TEST_EVENTS:
+        raise RuntimeError("Email test event order does not match the resume choices.")
+    if start_at is not None:
+        start_index = EMAIL_TEST_EVENTS.index(start_at)
+    else:
+        start_index = 0
+    if end_at is not None:
+        end_index = EMAIL_TEST_EVENTS.index(end_at)
+    else:
+        end_index = len(EMAIL_TEST_EVENTS) - 1
+    if start_index > end_index:
+        raise ValueError("--start-at must not come after --end-at.")
+    tests = tests[start_index : end_index + 1]
+
     results = []
     for event, send in tests:
         sender_type = event
@@ -263,9 +308,25 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Authorize sending all email-event tests to the fixed PesaGuard test inbox.",
     )
+    parser.add_argument(
+        "--start-at",
+        choices=EMAIL_TEST_EVENTS,
+        help="Resume at this event without replaying earlier test messages.",
+    )
+    parser.add_argument(
+        "--end-at",
+        choices=EMAIL_TEST_EVENTS,
+        help="Stop after this event, inclusive.",
+    )
     args = parser.parse_args(argv)
     if not args.send_live:
         parser.error("Live sends are disabled by default; pass --send-live to authorize.")
+    if (
+        args.start_at is not None
+        and args.end_at is not None
+        and EMAIL_TEST_EVENTS.index(args.start_at) > EMAIL_TEST_EVENTS.index(args.end_at)
+    ):
+        parser.error("--start-at must not come after --end-at.")
 
     load_backend_env()
     os.environ["PESAGUARD_EMAIL_PROVIDER"] = args.provider
@@ -280,20 +341,19 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("RESEND_API_KEY is not configured; no messages were sent.")
 
     run_id = uuid.uuid4().hex
-    results = _send_test_messages(run_id)
+    results = _send_test_messages(run_id, start_at=args.start_at, end_at=args.end_at)
     print(f"{args.provider.upper()} live delivery report for {RECIPIENT}")
     print(f"{'EVENT':32} {'SENDER':54} RESULT")
     failures = 0
     for event, sender, result in results:
         sender_email = parseaddr(sender)[1] or sender
         if result.ok:
-            outcome = f"PASS messageId={result.message_id}"
+            outcome = f"PASS providerAccepted messageId={result.message_id}"
         else:
             failures += 1
-            details = result.error_reason or result.error_code or "Unknown email delivery error"
-            outcome = f"FAIL {result.error_code or 'DELIVERY_FAILED'}: {details}"
+            outcome = f"FAIL {result.error_code or 'DELIVERY_FAILED'}"
         print(f"{event:32} {sender_email:54} {outcome}")
-    print(f"Summary: {len(results) - failures}/{len(results)} delivered.")
+    print(f"Summary: {len(results) - failures}/{len(results)} accepted by provider.")
     return 1 if failures else 0
 
 

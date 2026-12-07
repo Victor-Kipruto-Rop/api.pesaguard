@@ -42,6 +42,9 @@
     },
     {
       "name": "Operations"
+    },
+    {
+      "name": "Audit"
     }
   ],
   "paths": {
@@ -485,7 +488,7 @@
         ],
         "summary": "Update tenant-scoped transaction review state",
         "description": "Records a review action without changing the provider transaction lifecycle status. Repeated requests with the same idempotency key and body return the original result; reusing the key with a different body returns 409.",
-        "x-required-permission": "write:discrepancies",
+        "x-required-permission": "review:discrepancies",
         "security": [
           {
             "bearerAuth": []
@@ -1060,6 +1063,279 @@
           },
           "403": {
             "description": "The caller lacks read:analytics permission"
+          }
+        }
+      }
+    },
+    "/action-audit": {
+      "get": {
+        "tags": [
+          "Audit"
+        ],
+        "summary": "Search the authenticated tenant's action audit ledger",
+        "description": "Returns privacy-filtered action audit entries scoped to the authenticated tenant. Every successful search is itself recorded in the append-only audit ledger.",
+        "operationId": "searchTenantActionAudit",
+        "x-required-permission": "read:audit_logs",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "apiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantHeader"
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 1
+            }
+          },
+          {
+            "name": "per_page",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 50
+            }
+          },
+          {
+            "name": "action",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "reason",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "maxLength": 4096
+            }
+          },
+          {
+            "name": "category",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "maxLength": 64
+            }
+          },
+          {
+            "name": "outcome",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "maxLength": 32
+            }
+          },
+          {
+            "name": "severity",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "maxLength": 32
+            }
+          },
+          {
+            "name": "actor",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "maxLength": 255
+            }
+          },
+          {
+            "name": "resource_type",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "resource_id",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "maxLength": 255
+            }
+          },
+          {
+            "name": "request_id",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "trace_id",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "correlation_id",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "created_after",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "created_before",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Tenant-scoped audit entries and pagination state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "items",
+                    "page",
+                    "per_page",
+                    "has_more"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "id",
+                          "actor",
+                          "action",
+                          "category",
+                          "outcome",
+                          "severity",
+                          "resource_type",
+                          "resource_id",
+                          "event_hash",
+                          "created_at"
+                        ],
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "actor": {
+                            "type": "string"
+                          },
+                          "action": {
+                            "type": "string"
+                          },
+                          "category": {
+                            "type": "string"
+                          },
+                          "outcome": {
+                            "type": "string"
+                          },
+                          "severity": {
+                            "type": "string"
+                          },
+                          "resource_type": {
+                            "type": "string"
+                          },
+                          "resource_id": {
+                            "type": "string"
+                          },
+                          "reason": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "request_id": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "trace_id": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "correlation_id": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "event_hash": {
+                            "type": "string"
+                          },
+                          "signature_key_id": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "created_at": {
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          "details": {
+                            "type": "object",
+                            "additionalProperties": true
+                          }
+                        }
+                      }
+                    },
+                    "page": {
+                      "type": "integer"
+                    },
+                    "per_page": {
+                      "type": "integer"
+                    },
+                    "has_more": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "The caller lacks read:audit_logs permission"
+          },
+          "503": {
+            "description": "The audit ledger is unavailable; the query is not treated as successful"
           }
         }
       }
@@ -1788,7 +2064,7 @@
         ],
         "summary": "Preview an expected-ledger CSV",
         "operationId": "previewExpectedLedgerCsv",
-        "x-required-permission": "write:transactions",
+        "x-required-permission": "manage:expected_payments",
         "x-idempotency-required": false,
         "security": [
           {
@@ -1843,7 +2119,7 @@
         "tags": [
           "Imports"
         ],
-        "summary": "List expected-ledger imports for the authenticated tenant",
+        "summary": "List expected-ledger imports in the authenticated tenant and organization scope",
         "operationId": "listExpectedLedgerImports",
         "x-required-permission": "read:transactions",
         "security": [
@@ -1881,7 +2157,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Paginated tenant-scoped import jobs"
+            "description": "Paginated import jobs filtered by authenticated tenant and, when present, organization"
           },
           "400": {
             "description": "Invalid status or pagination"
@@ -1890,7 +2166,7 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "403": {
-            "description": "Tenant or permission context unavailable"
+            "description": "Tenant, active organization membership, or permission context unavailable"
           },
           "503": {
             "description": "Import history temporarily unavailable"
@@ -1902,6 +2178,7 @@
           "Imports"
         ],
         "summary": "Queue an idempotent expected-ledger CSV import",
+        "description": "Assigns an organization-scoped import from the authenticated active organization membership when the caller is organization-scoped.",
         "operationId": "createExpectedLedgerImport",
         "x-required-permission": "write:transactions",
         "security": [
@@ -1953,7 +2230,7 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "403": {
-            "description": "Tenant or user identity unavailable"
+            "description": "Tenant, user identity, or active organization membership unavailable"
           },
           "409": {
             "$ref": "#/components/responses/Conflict"
@@ -1969,7 +2246,7 @@
         "tags": [
           "Imports"
         ],
-        "summary": "Get expected-ledger import status",
+        "summary": "Get expected-ledger import status in the authenticated organization scope",
         "operationId": "getExpectedLedgerImport",
         "x-required-permission": "read:transactions",
         "security": [
@@ -2006,6 +2283,472 @@
           },
           "404": {
             "description": "Import not found for the authenticated tenant"
+          }
+        }
+      }
+    },
+    "/reconciliation-runs": {
+      "get": {
+        "tags": [
+          "Reconciliation"
+        ],
+        "summary": "List tenant reconciliation runs and summary metrics",
+        "description": "Returns organization-scoped reconciliation runs. Summary metrics use the same date, status, source, type, match-rate, exception and search filters as the run list. Unavailable aggregates are returned as null rather than estimated.",
+        "x-required-permission": "read:transactions",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "apiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "page",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 1
+            }
+          },
+          {
+            "name": "per_page",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 25
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "description": "Comma-separated reconciliation run statuses.",
+            "schema": {
+              "type": "string",
+              "example": "running,completed"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Search run ID, title, status, or description.",
+            "schema": {
+              "type": "string",
+              "maxLength": 200
+            }
+          },
+          {
+            "name": "date_from",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "date_to",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "run_type",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "batch"
+              ]
+            }
+          },
+          {
+            "name": "source",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "min_match_rate",
+            "in": "query",
+            "schema": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 100
+            }
+          },
+          {
+            "name": "max_match_rate",
+            "in": "query",
+            "schema": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 100
+            }
+          },
+          {
+            "name": "with_exceptions",
+            "in": "query",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "sort_by",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "started_at",
+                "created_at",
+                "duration",
+                "status",
+                "match_rate"
+              ],
+              "default": "created_at"
+            }
+          },
+          {
+            "name": "sort_order",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "asc",
+                "desc"
+              ],
+              "default": "desc"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/TenantHeader"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Paginated organization-scoped reconciliation runs and filtered summary metrics",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReconciliationRunList"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid pagination, date range, or filter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "Reconciliation"
+        ],
+        "summary": "Create an authorized reconciliation run",
+        "description": "Creates a tenant- and organization-scoped batch reconciliation request after backend validation. Execution and terminal status transitions remain worker-managed.",
+        "x-required-permission": "execute:reconciliation",
+        "x-idempotency-required": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "apiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          },
+          {
+            "$ref": "#/components/parameters/TenantHeader"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReconciliationRunCreate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Validated reconciliation run request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "item",
+                    "validation"
+                  ],
+                  "properties": {
+                    "item": {
+                      "$ref": "#/components/schemas/ReconciliationRun"
+                    },
+                    "validation": {
+                      "type": "object",
+                      "properties": {
+                        "summary": {
+                          "type": [
+                            "object",
+                            "null"
+                          ],
+                          "additionalProperties": true
+                        },
+                        "warnings": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "additionalProperties": true
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission or organization scope is not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Idempotency conflict or active run conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Backend reconciliation preflight rejected the requested inputs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/reconciliation-runs/{record_id}": {
+      "get": {
+        "tags": [
+          "Reconciliation"
+        ],
+        "summary": "Get a tenant reconciliation run",
+        "description": "Returns one reconciliation run scoped to the authenticated tenant and organization.",
+        "x-required-permission": "read:transactions",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "apiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "record_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          {
+            "$ref": "#/components/parameters/TenantHeader"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Tenant reconciliation run",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "item"
+                  ],
+                  "properties": {
+                    "item": {
+                      "$ref": "#/components/schemas/ReconciliationRun"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Run not found for the authenticated tenant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/reconciliation-runs/{record_id}/results": {
+      "get": {
+        "tags": [
+          "Reconciliation"
+        ],
+        "summary": "List persisted results for one tenant reconciliation run",
+        "description": "Returns safe, paginated match results and their persisted status counts. Raw transaction payloads and phone numbers are not returned.",
+        "x-required-permission": "read:transactions",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "apiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "record_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 1
+            }
+          },
+          {
+            "name": "per_page",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 25
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "MATCHED",
+                "UNMATCHED",
+                "PARTIAL",
+                "MISMATCH",
+                "DUPLICATE",
+                "PENDING",
+                "EXCEPTION",
+                "AMBIGUOUS"
+              ]
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Search persisted transaction references and IDs.",
+            "schema": {
+              "type": "string",
+              "maxLength": 200
+            }
+          },
+          {
+            "$ref": "#/components/parameters/TenantHeader"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Paginated run results and full-run classification summary",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReconciliationRunResults"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid pagination or result filter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Run not found for the authenticated tenant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
           }
         }
       }
@@ -2098,13 +2841,123 @@
         }
       }
     },
+    "/reconciliation/matches": {
+      "get": {
+        "tags": ["Reconciliation"],
+        "summary": "List organization-scoped reconciliation matches",
+        "description": "Returns the latest persisted automated outcome per transaction, or the latest outcome within a selected run. Ambiguous receipt identifiers without exactly one tenant transaction are excluded. Amounts are returned as exact decimal strings; raw candidate payloads are never returned.",
+        "x-required-permission": "read:transactions",
+        "security": [
+          {"bearerAuth": []},
+          {"apiKeyAuth": []}
+        ],
+        "parameters": [
+          {"name": "page", "in": "query", "schema": {"type": "integer", "minimum": 1, "default": 1}},
+          {"name": "per_page", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 25}},
+          {"name": "q", "in": "query", "schema": {"type": "string", "maxLength": 200}},
+          {"name": "date_from", "in": "query", "schema": {"type": "string", "format": "date"}},
+          {"name": "date_to", "in": "query", "schema": {"type": "string", "format": "date"}},
+          {"name": "status", "in": "query", "description": "One or more reconciliation outcomes, comma-separated.", "style": "form", "explode": false, "schema": {"type": "string", "maxLength": 200, "example": "UNMATCHED,PARTIAL"}},
+          {"name": "match_type", "in": "query", "schema": {"type": "string", "enum": ["EXACT", "PARTIAL", "OTHER"]}},
+          {"name": "rule", "in": "query", "schema": {"type": "string", "maxLength": 128}},
+          {"name": "run_id", "in": "query", "schema": {"type": "string", "maxLength": 256}},
+          {"name": "source", "in": "query", "description": "M-Pesa business shortcode.", "schema": {"type": "string", "maxLength": 128}},
+          {"name": "provider", "in": "query", "description": "Provider identifier as persisted on the transaction, such as mpesa.", "schema": {"type": "string", "maxLength": 64}},
+          {"name": "transaction_type", "in": "query", "schema": {"type": "string", "maxLength": 64}},
+          {"name": "min_amount", "in": "query", "schema": {"type": "string", "pattern": "^\\d{1,16}(?:\\.\\d{1,2})?$"}},
+          {"name": "max_amount", "in": "query", "schema": {"type": "string", "pattern": "^\\d{1,16}(?:\\.\\d{1,2})?$"}},
+          {"name": "age_min_days", "in": "query", "description": "Minimum age in days, calculated from the persisted reconciliation outcome timestamp.", "schema": {"type": "integer", "minimum": 0, "maximum": 3650}},
+          {"name": "sort", "in": "query", "schema": {"type": "string", "enum": ["match_timestamp", "age", "amount", "status", "id"], "default": "match_timestamp"}},
+          {"name": "order", "in": "query", "schema": {"type": "string", "enum": ["asc", "desc"], "default": "desc"}},
+          {"$ref": "#/components/parameters/TenantHeader"}
+        ],
+        "responses": {
+          "200": {
+            "description": "Filtered reconciliation match records and aggregates",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ReconciliationMatchesResponse"}}}
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "default": {"$ref": "#/components/responses/Problem"}
+        }
+      }
+    },
+    "/reconciliation/matches/export": {
+      "get": {
+        "tags": ["Reconciliation"],
+        "summary": "Export filtered reconciliation matches",
+        "description": "Exports the same organization-scoped, deduplicated and filtered records as the list endpoint. The export is limited to 50,000 rows and 20 MiB.",
+        "x-required-permission": "read:transactions",
+        "security": [
+          {"bearerAuth": []},
+          {"apiKeyAuth": []}
+        ],
+        "parameters": [
+          {"name": "q", "in": "query", "schema": {"type": "string", "maxLength": 200}},
+          {"name": "date_from", "in": "query", "schema": {"type": "string", "format": "date"}},
+          {"name": "date_to", "in": "query", "schema": {"type": "string", "format": "date"}},
+          {"name": "status", "in": "query", "description": "One or more reconciliation outcomes, comma-separated.", "style": "form", "explode": false, "schema": {"type": "string", "maxLength": 200, "example": "UNMATCHED,PARTIAL"}},
+          {"name": "match_type", "in": "query", "schema": {"type": "string", "enum": ["EXACT", "PARTIAL", "OTHER"]}},
+          {"name": "rule", "in": "query", "schema": {"type": "string", "maxLength": 128}},
+          {"name": "run_id", "in": "query", "schema": {"type": "string", "maxLength": 256}},
+          {"name": "source", "in": "query", "schema": {"type": "string", "maxLength": 128}},
+          {"name": "provider", "in": "query", "description": "Provider identifier as persisted on the transaction, such as mpesa.", "schema": {"type": "string", "maxLength": 64}},
+          {"name": "transaction_type", "in": "query", "schema": {"type": "string", "maxLength": 64}},
+          {"name": "min_amount", "in": "query", "schema": {"type": "string", "pattern": "^\\d{1,16}(?:\\.\\d{1,2})?$"}},
+          {"name": "max_amount", "in": "query", "schema": {"type": "string", "pattern": "^\\d{1,16}(?:\\.\\d{1,2})?$"}},
+          {"name": "age_min_days", "in": "query", "description": "Minimum age in days, calculated from the persisted reconciliation outcome timestamp.", "schema": {"type": "integer", "minimum": 0, "maximum": 3650}},
+          {"name": "sort", "in": "query", "schema": {"type": "string", "enum": ["match_timestamp", "age", "amount", "status", "id"], "default": "match_timestamp"}},
+          {"name": "order", "in": "query", "schema": {"type": "string", "enum": ["asc", "desc"], "default": "desc"}},
+          {"$ref": "#/components/parameters/TenantHeader"}
+        ],
+        "responses": {
+          "200": {
+            "description": "Filtered reconciliation matches as CSV",
+            "content": {"text/csv": {"schema": {"type": "string", "format": "binary"}}}
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "413": {"$ref": "#/components/responses/Problem"},
+          "default": {"$ref": "#/components/responses/Problem"}
+        }
+      }
+    },
+    "/reconciliation/matches/{match_id}": {
+      "get": {
+        "tags": ["Reconciliation"],
+        "summary": "Retrieve a tenant-scoped reconciliation match",
+        "description": "Returns allowlisted transaction and candidate comparison fields, persisted decision metadata and bounded outcome history. Ambiguous transaction receipts are not exposed.",
+        "x-required-permission": "read:transactions",
+        "security": [
+          {"bearerAuth": []},
+          {"apiKeyAuth": []}
+        ],
+        "parameters": [
+          {"name": "match_id", "in": "path", "required": true, "schema": {"type": "string", "maxLength": 256}},
+          {"$ref": "#/components/parameters/TenantHeader"}
+        ],
+        "responses": {
+          "200": {
+            "description": "Reconciliation match with sanitized comparison data",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ReconciliationMatchDetailsResponse"}}}
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "default": {"$ref": "#/components/responses/Problem"}
+        }
+      }
+    },
     "/manual-matching/candidates": {
       "get": {
         "tags": [
           "Reconciliation"
         ],
         "summary": "List expected-ledger comparison candidates for one tenant transaction",
-        "description": "Returns completed expected-ledger entries within the requested time window for an authenticated tenant transaction. The results are for review only; no match is inferred, approved, or persisted. Payer phone numbers are never returned. Organization-scoped principals are rejected because expected-ledger imports do not currently carry organization ownership.",
+        "description": "Returns completed expected-ledger entries within the requested time window for an authenticated tenant transaction. The organization is derived from the authenticated scope and results are limited to imports assigned to that organization. The results are for review only; no match is inferred, approved, or persisted. Payer phone numbers are never returned.",
         "x-required-permission": "read:transactions",
         "security": [
           {
@@ -2253,7 +3106,7 @@
             }
           },
           "404": {
-            "description": "Transaction not found for the authenticated tenant",
+            "description": "Transaction is outside the authenticated tenant or organization account scope",
             "content": {
               "application/json": {
                 "schema": {
@@ -2263,7 +3116,7 @@
             }
           },
           "409": {
-            "description": "The caller's organization scope cannot be applied to tenant-wide expected-ledger imports",
+            "description": "An active organization scope cannot be resolved for the authenticated principal",
             "content": {
               "application/json": {
                 "schema": {
@@ -2356,7 +3209,7 @@
           "Workflows"
         ],
         "summary": "Create an independently reviewed manual-match proposal",
-        "description": "Validates same-tenant transaction and completed expected-ledger evidence within the 24-hour candidate window; organization-scoped principals are rejected because proposal records lack organization ownership. An exact durable Idempotency-Key replay returns the original proposal. Creation does not associate records or execute financial effects.",
+        "description": "Validates same-tenant transaction and completed expected-ledger evidence within the 24-hour candidate window and enforces the authenticated organization scope. An exact durable Idempotency-Key replay returns the original proposal. Creation does not associate records or execute financial effects.",
         "x-required-permission": "write:discrepancies",
         "x-idempotency-required": true,
         "security": [
@@ -4209,6 +5062,372 @@
           }
         }
       },
+      "ReconciliationRun": {
+        "type": "object",
+        "required": [
+          "id",
+          "status",
+          "title",
+          "description",
+          "payload",
+          "version",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "draft",
+              "requested",
+              "queued",
+              "running",
+              "completed",
+              "failed",
+              "cancelled"
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "payload": {
+            "type": "object",
+            "description": "Reconciliation configuration and worker-managed execution data.",
+            "additionalProperties": true
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "created_by": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        }
+      },
+      "ReconciliationRunCreate": {
+        "type": "object",
+        "required": [
+          "payload"
+        ],
+        "properties": {
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 120
+          },
+          "description": {
+            "type": "string",
+            "maxLength": 1000
+          },
+          "payload": {
+            "type": "object",
+            "description": "Supported batch reconciliation source and date window configuration validated by the backend.",
+            "additionalProperties": true
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "requested"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "ReconciliationRunSummary": {
+        "type": "object",
+        "required": [
+          "total_runs",
+          "completed_runs",
+          "running_runs",
+          "failed_runs",
+          "runs_with_exceptions",
+          "transactions_processed",
+          "match_rate",
+          "unmatched_value_kes"
+        ],
+        "properties": {
+          "total_runs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "completed_runs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "running_runs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "failed_runs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "runs_with_exceptions": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "transactions_processed": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Null when one or more run results are incomplete or unavailable."
+          },
+          "match_rate": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 100,
+            "description": "Aggregated from persisted completed run counts; null when unavailable."
+          },
+          "unmatched_value_kes": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Exact decimal KES value when persisted unmatched results reconcile to the run summary."
+          }
+        }
+      },
+      "ReconciliationRunList": {
+        "type": "object",
+        "required": [
+          "items",
+          "page",
+          "per_page",
+          "total",
+          "summary",
+          "filters"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReconciliationRun"
+            }
+          },
+          "page": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "per_page": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "summary": {
+            "$ref": "#/components/schemas/ReconciliationRunSummary"
+          },
+          "filters": {
+            "type": "object",
+            "required": [
+              "available_sources"
+            ],
+            "properties": {
+              "available_sources": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "additionalProperties": true
+          }
+        }
+      },
+      "ReconciliationRunResult": {
+        "type": "object",
+        "required": [
+          "id",
+          "transaction_id",
+          "transaction_reference",
+          "amount",
+          "currency",
+          "status",
+          "match_score",
+          "match_timestamp",
+          "processing_latency_ms",
+          "matching_rules"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "transaction_id": {
+            "type": "string"
+          },
+          "transaction_reference": {
+            "type": "string"
+          },
+          "amount": {
+            "type": "string",
+            "pattern": "^-?\\d+(?:\\.\\d+)?$"
+          },
+          "currency": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "MATCHED",
+              "UNMATCHED",
+              "PARTIAL",
+              "MISMATCH",
+              "DUPLICATE",
+              "PENDING",
+              "EXCEPTION",
+              "AMBIGUOUS"
+            ]
+          },
+          "match_score": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "description": "Normalized match confidence from 0 to 1."
+          },
+          "match_timestamp": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "processing_latency_ms": {
+            "type": "number",
+            "minimum": 0
+          },
+          "matching_rules": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "ReconciliationRunResultsSummary": {
+        "type": "object",
+        "required": [
+          "total",
+          "matched",
+          "partial",
+          "unmatched",
+          "exceptions",
+          "match_rate",
+          "matched_value_kes",
+          "unmatched_value_kes",
+          "counts_by_status"
+        ],
+        "properties": {
+          "total": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "matched": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "partial": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "unmatched": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "exceptions": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "match_rate": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 100
+          },
+          "matched_value_kes": {
+            "type": "string",
+            "pattern": "^-?\\d+(?:\\.\\d+)?$"
+          },
+          "unmatched_value_kes": {
+            "type": "string",
+            "pattern": "^-?\\d+(?:\\.\\d+)?$"
+          },
+          "counts_by_status": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      },
+      "ReconciliationRunResults": {
+        "type": "object",
+        "required": [
+          "run_id",
+          "items",
+          "page",
+          "per_page",
+          "total",
+          "summary"
+        ],
+        "properties": {
+          "run_id": {
+            "type": "string"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReconciliationRunResult"
+            }
+          },
+          "page": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "per_page": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "summary": {
+            "$ref": "#/components/schemas/ReconciliationRunResultsSummary"
+          }
+        }
+      },
       "PaginatedRiskAssessments": {
         "type": "object",
         "required": [
@@ -4284,6 +5503,210 @@
           },
           "total_pages": {
             "type": "integer"
+          }
+        }
+      },
+      "ReconciliationMatchRecord": {
+        "type": "object",
+        "required": [
+          "id",
+          "transaction_id",
+          "transaction_record_id",
+          "transaction_reference",
+          "transaction_date",
+          "transaction_type",
+          "amount",
+          "currency",
+          "status",
+          "classification",
+          "matching_rules",
+          "match_timestamp",
+          "engine_version",
+          "match_score",
+          "processing_latency_ms",
+          "reconciliation_run_id",
+          "provider",
+          "provider_account_id",
+          "transaction_status",
+          "created_at",
+          "investigations"
+        ],
+        "properties": {
+          "id": {"type": "string"},
+          "transaction_id": {"type": "string"},
+          "transaction_record_id": {"type": ["string", "null"]},
+          "transaction_reference": {"type": ["string", "null"]},
+          "transaction_date": {"type": ["string", "null"], "format": "date-time"},
+          "transaction_type": {"type": ["string", "null"]},
+          "amount": {"type": ["string", "null"], "pattern": "^-?\\d{1,16}(?:\\.\\d{1,2})?$"},
+          "currency": {"type": ["string", "null"], "minLength": 3, "maxLength": 3},
+          "status": {"type": "string", "enum": ["MATCHED", "UNMATCHED", "PARTIAL", "MISMATCH", "DUPLICATE", "PENDING", "EXCEPTION", "AMBIGUOUS"]},
+          "classification": {"type": ["string", "null"], "enum": ["EXACT", "PARTIAL", "OTHER", null]},
+          "matching_rules": {"type": "array", "items": {"type": "string"}},
+          "match_timestamp": {"type": ["string", "null"], "format": "date-time"},
+          "engine_version": {"type": "string"},
+          "match_score": {"type": ["number", "null"], "minimum": 0, "maximum": 1, "description": "Persisted ranking score; not a probability."},
+          "processing_latency_ms": {"type": "number", "minimum": 0},
+          "reconciliation_run_id": {"type": ["string", "null"]},
+          "provider": {"type": ["string", "null"]},
+          "provider_account_id": {"type": ["string", "null"]},
+          "transaction_status": {"type": ["string", "null"]},
+          "created_at": {"type": ["string", "null"], "format": "date-time"},
+          "investigations": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["id", "title"],
+              "properties": {
+                "id": {"type": "string"},
+                "title": {"type": "string"}
+              }
+            }
+          }
+        }
+      },
+      "ReconciliationMatchSummary": {
+        "type": "object",
+        "required": ["matched_count", "matched_value_kes", "average_matched_value_kes", "exact_count", "partial_count", "pending_count", "match_rate", "run_count", "unmatched_count", "unmatched_value_kes", "oldest_unmatched_at", "unmatched_rate"],
+        "properties": {
+          "matched_count": {"type": ["integer", "null"], "minimum": 0},
+          "matched_value_kes": {"type": ["string", "null"], "pattern": "^-?\\d{1,16}(?:\\.\\d{1,2})?$"},
+          "average_matched_value_kes": {"type": ["string", "null"], "pattern": "^-?\\d{1,16}(?:\\.\\d{1,2})?$"},
+          "exact_count": {"type": ["integer", "null"], "minimum": 0},
+          "partial_count": {"type": ["integer", "null"], "minimum": 0},
+          "pending_count": {"type": ["integer", "null"], "minimum": 0},
+          "match_rate": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
+          "run_count": {"type": ["integer", "null"], "minimum": 0},
+          "unmatched_count": {"type": ["integer", "null"], "minimum": 0},
+          "unmatched_value_kes": {"type": ["string", "null"], "pattern": "^-?\\d{1,16}(?:\\.\\d{1,2})?$"},
+          "oldest_unmatched_at": {"type": ["string", "null"], "format": "date-time"},
+          "unmatched_rate": {"type": ["number", "null"], "minimum": 0, "maximum": 100}
+        }
+      },
+      "ReconciliationMatchesResponse": {
+        "type": "object",
+        "required": ["items", "page", "per_page", "total", "total_pages", "summary", "analytics", "filters", "organization_time_zone"],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/ReconciliationMatchRecord"}
+          },
+          "page": {"type": "integer", "minimum": 1},
+          "per_page": {"type": "integer", "minimum": 1, "maximum": 100},
+          "total": {"type": "integer", "minimum": 0},
+          "total_pages": {"type": "integer", "minimum": 0},
+          "summary": {"$ref": "#/components/schemas/ReconciliationMatchSummary"},
+          "analytics": {
+            "type": "object",
+            "required": ["trends", "rule_usage", "status_counts"],
+            "properties": {
+              "trends": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["date", "matched_count", "partial_count", "eligible_count", "match_rate", "matched_value_kes"],
+                  "properties": {
+                    "date": {"type": "string", "format": "date"},
+                    "matched_count": {"type": "integer", "minimum": 0},
+                    "partial_count": {"type": "integer", "minimum": 0},
+                    "eligible_count": {"type": "integer", "minimum": 0},
+                    "match_rate": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
+                    "matched_value_kes": {"type": ["string", "null"], "pattern": "^-?\\d{1,16}(?:\\.\\d{1,2})?$"}
+                  }
+                }
+              },
+              "rule_usage": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["name", "outcome_count", "matched_count"],
+                  "properties": {
+                    "name": {"type": "string"},
+                    "outcome_count": {"type": "integer", "minimum": 0},
+                    "matched_count": {"type": "integer", "minimum": 0}
+                  }
+                }
+              },
+              "status_counts": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}}
+            }
+          },
+          "filters": {
+            "type": "object",
+            "required": ["sources", "runs", "rules", "transaction_types", "providers"],
+            "properties": {
+              "sources": {"type": "array", "items": {"type": "string"}},
+              "runs": {"type": "array", "items": {"type": "string"}},
+              "rules": {"type": "array", "items": {"type": "string"}},
+              "transaction_types": {"type": "array", "items": {"type": "string"}},
+              "providers": {"type": "array", "items": {"type": "string"}}
+            }
+          },
+          "organization_time_zone": {"type": ["string", "null"], "maxLength": 64}
+        }
+      },
+      "ReconciliationMatchSide": {
+        "type": "object",
+        "required": ["receipt", "reference", "amount", "currency", "timestamp", "type", "status", "source", "source_account", "phone_masked"],
+        "properties": {
+          "receipt": {"type": ["string", "null"]},
+          "reference": {"type": ["string", "null"]},
+          "amount": {"type": ["string", "null"], "pattern": "^-?\\d{1,16}(?:\\.\\d{1,2})?$"},
+          "currency": {"type": ["string", "null"]},
+          "timestamp": {"type": ["string", "null"], "format": "date-time"},
+          "type": {"type": ["string", "null"]},
+          "status": {"type": ["string", "null"]},
+          "source": {"type": ["string", "null"]},
+          "source_account": {"type": ["string", "null"]},
+          "phone_masked": {"type": ["string", "null"]}
+        }
+      },
+      "ReconciliationMatchComparison": {
+        "type": "object",
+        "required": ["field", "evaluated", "result", "provider_value", "internal_value", "difference"],
+        "properties": {
+          "field": {"type": "string"},
+          "evaluated": {"type": "boolean"},
+          "result": {"type": "string", "enum": ["equal", "different", "unavailable", "not_evaluated"]},
+          "provider_value": {"type": ["string", "null"]},
+          "internal_value": {"type": ["string", "null"]},
+          "difference": {"type": ["string", "null"]}
+        }
+      },
+      "ReconciliationMatchHistoryEntry": {
+        "type": "object",
+        "required": ["id", "status", "match_timestamp", "matching_rules", "engine_version", "reconciliation_run_id"],
+        "properties": {
+          "id": {"type": "string"},
+          "status": {"type": "string", "enum": ["MATCHED", "UNMATCHED", "PARTIAL", "MISMATCH", "DUPLICATE", "PENDING", "EXCEPTION", "AMBIGUOUS"]},
+          "match_timestamp": {"type": ["string", "null"], "format": "date-time"},
+          "matching_rules": {"type": "array", "items": {"type": "string"}},
+          "engine_version": {"type": "string"},
+          "reconciliation_run_id": {"type": ["string", "null"]}
+        }
+      },
+      "ReconciliationMatchDetailsResponse": {
+        "type": "object",
+        "required": ["item"],
+        "properties": {
+          "item": {
+            "allOf": [
+              {"$ref": "#/components/schemas/ReconciliationMatchRecord"},
+              {
+                "type": "object",
+                "required": ["transaction", "candidate", "comparison", "history"],
+                "properties": {
+                  "transaction": {"$ref": "#/components/schemas/ReconciliationMatchSide"},
+                  "candidate": {
+                    "oneOf": [
+                      {"$ref": "#/components/schemas/ReconciliationMatchSide"},
+                      {"type": "null"}
+                    ]
+                  },
+                  "comparison": {"type": "array", "items": {"$ref": "#/components/schemas/ReconciliationMatchComparison"}},
+                  "history": {"type": "array", "maxItems": 100, "items": {"$ref": "#/components/schemas/ReconciliationMatchHistoryEntry"}}
+                }
+              }
+            ]
           }
         }
       }

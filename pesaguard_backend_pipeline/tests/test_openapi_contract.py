@@ -25,6 +25,12 @@ def test_authoritative_openapi_contract_covers_required_domains():
         "/imports",
         "/reconciliation/requests",
         "/reconciliation/{transaction_id}",
+        "/reconciliation/matches",
+        "/reconciliation/matches/export",
+        "/reconciliation/matches/{match_id}",
+        "/reconciliation-runs",
+        "/reconciliation-runs/{record_id}",
+        "/reconciliation-runs/{record_id}/results",
         "/manual-matching/candidates",
         "/manual-match-proposals",
         "/manual-match-proposals/{record_id}",
@@ -46,6 +52,7 @@ def test_authoritative_openapi_contract_covers_required_domains():
         assert path in spec["paths"]
     transaction_export = spec["paths"]["/transactions/export"]["get"]
     assert transaction_export["x-required-permission"] == "read:transactions"
+    assert spec["paths"]["/expected-ledger/preview"]["post"]["x-required-permission"] == "manage:expected_payments"
     assert "text/csv" in transaction_export["responses"]["200"]["content"]
     assert "IdempotencyKey" in spec["components"]["parameters"]
     assert "Retry-After" in spec["components"]["responses"]["RateLimited"]["headers"]
@@ -54,6 +61,32 @@ def test_authoritative_openapi_contract_covers_required_domains():
     assert source_activity_get["x-required-permission"] == "read:transactions"
     assert "does not evaluate source freshness" in source_activity_get["description"]
     assert source_activity_get["responses"]["200"]["content"]["application/json"]["schema"]["$ref"] == "#/components/schemas/ImportSourceActivity"
+    reconciliation_matches_get = spec["paths"]["/reconciliation/matches"]["get"]
+    reconciliation_match_parameters = {
+        parameter["name"]: parameter
+        for parameter in reconciliation_matches_get["parameters"]
+        if "name" in parameter
+    }
+    assert reconciliation_match_parameters["status"]["explode"] is False
+    assert reconciliation_match_parameters["provider"]["schema"]["maxLength"] == 64
+    assert reconciliation_match_parameters["age_min_days"]["schema"]["maximum"] == 3650
+    assert "age" in reconciliation_match_parameters["sort"]["schema"]["enum"]
+    reconciliation_match_response = spec["components"]["schemas"]["ReconciliationMatchesResponse"]
+    assert "organization_time_zone" in reconciliation_match_response["required"]
+    assert "providers" in reconciliation_match_response["properties"]["filters"]["required"]
+    match_summary = spec["components"]["schemas"]["ReconciliationMatchSummary"]
+    assert {
+        "unmatched_count",
+        "unmatched_value_kes",
+        "oldest_unmatched_at",
+        "unmatched_rate",
+    }.issubset(match_summary["required"])
+    match_record = spec["components"]["schemas"]["ReconciliationMatchRecord"]
+    assert "investigations" in match_record["required"]
+    assert match_record["properties"]["investigations"]["items"]["required"] == ["id", "title"]
+    candidate_description = spec["paths"]["/manual-matching/candidates"]["get"]["description"]
+    assert "limited to imports assigned to that organization" in candidate_description
+    assert "Organization-scoped principals are rejected" not in candidate_description
     manual_match_patch = spec["paths"]["/manual-match-proposals/{record_id}"]["patch"]
     assert "one-to-one tenant association" in manual_match_patch["description"]
     assert "rewrite the automated reconciliation outcome" in manual_match_patch["description"]
@@ -90,6 +123,15 @@ def test_authoritative_openapi_contract_covers_required_domains():
     outcome_item = spec["paths"]["/reconciliation/results"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"]
     outcome_schema = spec["components"]["schemas"][outcome_item.rsplit("/", 1)[-1]]["properties"]["items"]["items"]["properties"]
     assert outcome_schema["transaction_record_id"]["type"] == ["string", "null"]
+    reconciliation_runs = spec["paths"]["/reconciliation-runs"]
+    assert reconciliation_runs["get"]["x-required-permission"] == "read:transactions"
+    assert reconciliation_runs["post"]["x-required-permission"] == "execute:reconciliation"
+    assert reconciliation_runs["post"]["x-idempotency-required"] is True
+    assert reconciliation_runs["get"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"] == "#/components/schemas/ReconciliationRunList"
+    assert spec["paths"]["/reconciliation-runs/{record_id}/results"]["get"]["x-required-permission"] == "read:transactions"
+    assert spec["paths"]["/reconciliation/matches"]["get"]["x-required-permission"] == "read:transactions"
+    assert spec["paths"]["/reconciliation/matches/{match_id}"]["get"]["x-required-permission"] == "read:transactions"
+    assert "text/csv" in spec["paths"]["/reconciliation/matches/export"]["get"]["responses"]["200"]["content"]
     login_request = spec["components"]["schemas"]["LoginRequest"]
     assert login_request["required"] == ["email", "password"]
     assert login_request["properties"]["email"]["format"] == "email"

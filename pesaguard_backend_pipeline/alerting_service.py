@@ -154,6 +154,7 @@ class AlertingService:
                 id=f"alert-{alert_id}",
                 trans_id=trans_id,
                 tenant_id=tenant_id,
+                source_type="operational",
                 anomaly_type=anomaly_type,
                 status="alerted",
                 severity=severity,

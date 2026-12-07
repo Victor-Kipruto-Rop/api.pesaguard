@@ -28,16 +28,43 @@ class TenantWorkflowRecord(Base):
     __tablename__ = "tenant_workflow_records"
     __table_args__ = (
         UniqueConstraint("tenant_id", "id", name="uq_workflow_tenant_id"),
+        ForeignKeyConstraint(
+            ["organization_id", "tenant_id"],
+            ["organizations.id", "organizations.tenant_id"],
+            name="fk_workflow_records_organization_tenant",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "organization_id", "owner_user_id"],
+            [
+                "organization_memberships.tenant_id",
+                "organization_memberships.organization_id",
+                "organization_memberships.user_id",
+            ],
+            name="fk_workflow_investigation_owner_membership",
+        ),
         Index("ix_workflow_tenant_domain_status_created", "tenant_id", "domain", "status", "created_at"),
         Index("ix_workflow_tenant_domain_updated", "tenant_id", "domain", "updated_at"),
+        Index("ix_workflow_org_domain_created", "organization_id", "tenant_id", "domain", "created_at"),
         CheckConstraint("tenant_id IS NOT NULL AND tenant_id <> ''", name="ck_workflow_tenant_nonempty"),
-        CheckConstraint("domain IN ('reconciliation_run','matching_rule','data_quality_finding','scheduled_reconciliation','settlement_review','refund_reversal_request','report_definition','report_run','fraud_investigation','privacy_request','support_case','manual_match_proposal','column_mapping','validation_rule')", name="ck_workflow_domain"),
-        CheckConstraint("status IN ('draft','requested','queued','running','completed','failed','open','triage','in_progress','pending_review','approved','rejected','resolved','closed','disabled','scheduled','cancelled','needs_information')", name="ck_workflow_status"),
+        CheckConstraint("domain IN ('reconciliation_run','matching_rule','risk_rule','data_quality_finding','scheduled_reconciliation','settlement_review','refund_reversal_request','report_definition','report_run','fraud_investigation','privacy_request','support_case','manual_match_proposal','column_mapping','validation_rule')", name="ck_workflow_domain"),
+        CheckConstraint(
+            "domain <> 'reconciliation_run' OR (organization_id IS NOT NULL AND organization_id <> '')",
+            name="ck_reconciliation_run_organization_required",
+        ),
+        CheckConstraint(
+            "domain <> 'fraud_investigation' OR "
+            "(organization_id IS NOT NULL AND organization_id <> '' "
+            "AND owner_user_id IS NOT NULL AND owner_user_id <> '')",
+            name="ck_investigation_organization_owner_required",
+        ),
+        CheckConstraint("status IN ('draft','requested','queued','running','completed','failed','open','triage','in_progress','pending_review','approved','rejected','resolved','closed','disabled','archived','scheduled','cancelled','needs_information','expired')", name="ck_workflow_status"),
         CheckConstraint("version >= 1", name="ck_workflow_version_positive"),
     )
 
     id = Column(String(64), primary_key=True, default=lambda: "wf_" + uuid.uuid4().hex)
     tenant_id = Column(String(128), nullable=False)
+    organization_id = Column(String(128), nullable=True)
+    owner_user_id = Column(String(128), nullable=True)
     domain = Column(String(40), nullable=False)
     status = Column(String(32), nullable=False, default="open", server_default="open")
     title = Column(String(200), nullable=False)
@@ -136,10 +163,6 @@ class ReconciliationBatchRunItem(Base):
             ["transactions.tenant_id", "transactions.id"],
             ondelete="RESTRICT",
             name="fk_reconciliation_run_item_transaction_tenant",
-        ),
-        UniqueConstraint(
-            "tenant_id", "transaction_id",
-            name="uq_reconciliation_run_item_transaction",
         ),
         UniqueConstraint(
             "tenant_id", "run_id", "transaction_id",

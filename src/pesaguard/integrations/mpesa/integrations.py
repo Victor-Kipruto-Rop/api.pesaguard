@@ -7,6 +7,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
+from communications.urls import app_url
 from pesaguard_backend_pipeline.action_audit import ActionAuditRecord, persist_audit_event
 from pesaguard_backend_pipeline.models import (
     MpesaCallbackEndpoint,
@@ -303,8 +304,12 @@ class MpesaIntegrationService:
                     service.configuration_status = "CONFIGURED" if configured else "CONFIGURATION_REQUIRED"
                     if service_code == "C2B":
                         registered = (
-                            provider.connection_status == "connected"
+                            configured
+                            and provider.connection_status == "connected"
                             and provider_callback_status in {"registered", "received"}
+                        )
+                        service.configuration_status = (
+                            "CONFIGURED" if registered else "CONFIGURATION_REQUIRED"
                         )
                         service.authorization_status = "VERIFIED" if registered else "ACTION_REQUIRED"
                         service.verification_status = "VERIFIED" if registered else "ACTION_REQUIRED"
@@ -779,7 +784,7 @@ class MpesaIntegrationService:
                                     "Review the connection health and verify the saved credentials "
                                     "and callback configuration."
                                 ),
-                                "status_page_link": "https://app.pesaguard.co.ke/workspace",
+                                "status_page_link": app_url("/dashboard"),
                             },
                         )
             session.commit()

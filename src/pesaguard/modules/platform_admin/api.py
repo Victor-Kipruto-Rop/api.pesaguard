@@ -9,7 +9,7 @@ from datetime import UTC, datetime, time
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Response
-from sqlalchemy import and_, func, or_
+from sqlalchemy import and_, func, literal, or_, union_all
 from sqlalchemy.orm import Session
 
 from pesaguard_backend_pipeline.auth_rbac import (
@@ -48,6 +48,11 @@ from pesaguard_backend_pipeline.communications.email_preview import (
     email_template_preview_catalog,
     render_email_template_preview,
 )
+from pesaguard.modules.audit.action_audit import (
+    ActionAuditEntry,
+    ActionAuditRecord,
+    persist_audit_event,
+)
 
 logger = logging.getLogger("pesaguard.admin_api")
 router = APIRouter(prefix="/api/v1/admin", tags=["Platform administration"])
@@ -79,7 +84,7 @@ def require_platform_admin(
     }
     if (
         principal.principal_type != "user"
-        or "platform-admin" not in roles
+        or "super-admin" not in roles
     ):
         logger.warning("Platform admin access denied")
         raise HTTPException(status_code=403, detail={"error": "platform_admin_required"})
@@ -94,6 +99,16 @@ def require_platform_admin(
     if not permitted:
         logger.warning("Platform admin permission denied")
         raise HTTPException(status_code=403, detail={"error": "platform_admin_required"})
+    try:
+        mfa_verified = AuthRBAC.has_verified_mfa_session(principal)
+    except AuthenticationUnavailable as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"error": "authentication_unavailable"},
+        ) from exc
+    if not mfa_verified:
+        logger.warning("Platform admin request denied because session MFA is not verified")
+        raise HTTPException(status_code=403, detail={"error": "admin_mfa_required"})
     return principal
 
 
@@ -208,9 +223,12 @@ def admin_email_studio_test_send(
 ) -> dict:
     response.headers["Cache-Control"] = "no-store"
     normalized_key = (idempotency_key or "").strip()
+    reason_value = payload.get("reason")
+    reason = reason_value.strip() if isinstance(reason_value, str) else ""
     if (
-        set(payload) != {"key"}
+        set(payload) != {"key", "reason"}
         or not isinstance(payload.get("key"), str)
+        or not 8 <= len(reason) <= 512
         or not _EMAIL_STUDIO_IDEMPOTENCY_KEY.fullmatch(normalized_key)
     ):
         raise HTTPException(status_code=400, detail={"error": "invalid_email_studio_request"})
@@ -259,6 +277,24 @@ def admin_email_studio_test_send(
     if queued is None:
         session.rollback()
         raise HTTPException(status_code=409, detail={"error": "email_preference_blocks_test_send"})
+    persist_audit_event(
+        session,
+        ActionAuditRecord(
+            tenant_id=principal.tenant_id,
+            actor=principal.user_id,
+            actor_id=principal.user_id,
+            actor_type="user",
+            action="platform_admin.email_test_send_queued",
+            category="operations",
+            resource_type="email_template",
+            resource_id=payload["key"],
+            idempotency_key=f"platform-admin-email-test:{event_id}",
+            details={
+                "reason": reason,
+                "test_event_id": event_id,
+            },
+        ),
+    )
     session.commit()
     return {
         "status": "queued",
@@ -277,12 +313,34 @@ def _iso(value: datetime | None) -> str | None:
     return value.isoformat() if value is not None else None
 
 
+def _admin_activity_detail_summary(value: object) -> dict[str, str | int | bool]:
+    if not isinstance(value, dict):
+        return {}
+    summary: dict[str, str | int | bool] = {}
+    for key in (
+        "action",
+        "reason",
+        "previous_status",
+        "new_status",
+        "decision",
+        "lifecycle_event_id",
+        "application_reference",
+        "request_reference",
+    ):
+        item = value.get(key)
+        if isinstance(item, str) and item.strip():
+            summary[key] = item.strip()[:512]
+        elif isinstance(item, (int, bool)):
+            summary[key] = item
+    return summary
+
+
 @router.get("/session")
 def admin_session(principal: AdminPrincipal) -> dict:
     return {
         "id": principal.user_id,
         "username": principal.username,
-        "role": "platform-admin",
+        "role": "super-admin",
     }
 
 
@@ -846,10 +904,35 @@ def admin_activity(
     offset: int = Query(default=0, ge=0),
 ) -> dict:
     del principal
-    total = int(session.query(func.count(AuditEvent.id)).scalar() or 0)
+    action_audits = session.query(
+        ActionAuditEntry.id.label("id"),
+        ActionAuditEntry.tenant_id.label("tenant_id"),
+        ActionAuditEntry.action.label("event_type"),
+        ActionAuditEntry.resource_type.label("resource_type"),
+        ActionAuditEntry.resource_id.label("resource_id"),
+        ActionAuditEntry.actor.label("actor"),
+        ActionAuditEntry.created_at.label("created_at"),
+        ActionAuditEntry.outcome.label("outcome"),
+        ActionAuditEntry.severity.label("severity"),
+        ActionAuditEntry.details.label("details"),
+    )
+    business_audits = session.query(
+        AuditEvent.id.label("id"),
+        AuditEvent.tenant_id.label("tenant_id"),
+        AuditEvent.event_type.label("event_type"),
+        AuditEvent.aggregate_type.label("resource_type"),
+        AuditEvent.aggregate_id.label("resource_id"),
+        AuditEvent.actor.label("actor"),
+        AuditEvent.created_at.label("created_at"),
+        literal("success").label("outcome"),
+        literal("info").label("severity"),
+        literal(None).label("details"),
+    )
+    activity = union_all(action_audits, business_audits).subquery()
+    total = int(session.query(func.count()).select_from(activity).scalar() or 0)
     rows = (
-        session.query(AuditEvent)
-        .order_by(AuditEvent.created_at.desc(), AuditEvent.id.asc())
+        session.query(activity)
+        .order_by(activity.c.created_at.desc(), activity.c.id.asc())
         .offset(offset)
         .limit(limit)
         .all()
@@ -860,10 +943,13 @@ def admin_activity(
                 "id": row.id,
                 "tenant_id": row.tenant_id,
                 "event_type": row.event_type,
-                "resource_type": row.aggregate_type,
-                "resource_id": row.aggregate_id,
+                "resource_type": row.resource_type,
+                "resource_id": row.resource_id,
                 "actor": row.actor,
                 "created_at": _iso(row.created_at),
+                "outcome": row.outcome,
+                "severity": row.severity,
+                "details": _admin_activity_detail_summary(row.details),
             }
             for row in rows
         ],

@@ -436,7 +436,7 @@ def _set_valid_production_url_environment(monkeypatch):
             "https://developers.pesaguard.co.ke,https://status.pesaguard.co.ke"
         ),
         "PESAGUARD_COOKIE_DOMAIN": ".pesaguard.co.ke",
-        "DATABASE_URL": "postgresql+psycopg://api:password@postgres:5432/pesaguard",
+        "DATABASE_URL": "postgresql+psycopg://api:password@postgres:5432/pesaguard?sslmode=verify-full",
         "REDIS_URL": "rediss://redis:6379/0",
         "KAFKA_BOOTSTRAP_SERVERS": "redpanda:9092",
         "OTP_HMAC_SECRET": "otp-hmac-secret-for-isolated-test-only",
@@ -476,6 +476,31 @@ def test_production_url_environment_requires_explicit_secure_origins(monkeypatch
         with pytest.raises(RuntimeError, match=name):
             environment.validate_production_url_environment()
         _set_valid_production_url_environment(monkeypatch)
+
+
+@pytest.mark.parametrize(
+    ("database_url", "message"),
+    [
+        ("postgresql+psycopg://api:password@postgres:5432/pesaguard", "sslmode=require"),
+        ("postgresql+psycopg://api:password@postgres:5432/pesaguard?sslmode=disable", "sslmode=require"),
+    ],
+)
+def test_production_database_connections_require_tls(monkeypatch, database_url, message):
+    _set_valid_production_url_environment(monkeypatch)
+    monkeypatch.setenv("DATABASE_URL", database_url)
+
+    with pytest.raises(RuntimeError, match=message):
+        environment.validate_production_url_environment()
+
+
+def test_production_database_connections_accept_explicit_tls(monkeypatch):
+    _set_valid_production_url_environment(monkeypatch)
+    monkeypatch.setenv(
+        "DATABASE_URL",
+        "postgresql+psycopg://api:password@postgres:5432/pesaguard?sslmode=verify-full",
+    )
+
+    environment.validate_production_url_environment()
 
 
 @pytest.mark.parametrize(

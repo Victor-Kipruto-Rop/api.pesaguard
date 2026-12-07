@@ -34,7 +34,10 @@ def enqueue_notification_event(event: dict) -> Dict[str, Any]:
         )
         return {"status": "queued", "job_id": job.id, "queue": queue.name}
     except Exception as exc:
-        logger.exception("Failed to enqueue notification event: %s", exc)
+        logger.error(
+            "Failed to enqueue notification event (error_type=%s).",
+            type(exc).__name__,
+        )
         return {"status": "failed", "error": "notification_queue_unavailable"}
 
 

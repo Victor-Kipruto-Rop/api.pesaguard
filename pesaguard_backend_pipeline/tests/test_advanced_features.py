@@ -52,7 +52,7 @@ def token_accounts():
         session.merge(
             OrganizationMembership(
                 id="membership-test-tenant-operator", tenant_id="test-tenant", organization_id="org-test-tenant",
-                user_id="user_operator", role="member", active=True,
+                user_id="user_operator", role="analyst", active=True,
             )
         )
         session.commit()
@@ -190,7 +190,7 @@ def test_api_key_listing_returns_safe_metadata_for_current_tenant(client):
                 tenant_id=tenant_id,
                 key_hash="a" * 64,
                 key_prefix="pgk_safe",
-                role="read-only",
+                role="auditor",
                 scopes=["read:transactions"],
                 active=True,
             ),
@@ -199,7 +199,7 @@ def test_api_key_listing_returns_safe_metadata_for_current_tenant(client):
                 tenant_id="other-tenant",
                 key_hash="b" * 64,
                 key_prefix="pgk_other",
-                role="read-only",
+                role="auditor",
                 scopes=["read:transactions"],
                 active=True,
             ),
@@ -231,8 +231,13 @@ def test_api_key_listing_returns_safe_metadata_for_current_tenant(client):
 class TestWebhooks:
     """Test webhook functionality."""
 
-    def test_create_webhook(self, client, admin_token):
+    def test_create_webhook(self, client, admin_token, monkeypatch):
         """Test webhook creation."""
+        import webhook_manager
+
+        monkeypatch.setattr(webhook_manager.socket, "getaddrinfo", lambda *_: [
+            (None, None, None, "", ("93.184.216.34", 443)),
+        ])
         response = client.post(
             "/webhooks",
             headers={"Authorization": f"Bearer {admin_token}"},
@@ -419,11 +424,11 @@ class TestOnCallRotations:
 class TestEmailNotifications:
     """Test email notification endpoints."""
 
-    def test_send_reconciliation_email(self, client, operator_token):
+    def test_send_reconciliation_email(self, client, admin_token):
         """Test sending reconciliation report email."""
         response = client.post(
             "/emails/reconciliation",
-            headers={"Authorization": f"Bearer {operator_token}"},
+            headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "tenant_id": "test-tenant",
                 "recipient_email": "manager@example.com",
@@ -440,11 +445,11 @@ class TestEmailNotifications:
         data = response.get_json()
         assert data["status"] in ["sent", "pending", "failed"]
 
-    def test_send_escalation_email(self, client, operator_token):
+    def test_send_escalation_email(self, client, admin_token):
         """Test sending escalation notification."""
         response = client.post(
             "/emails/escalation",
-            headers={"Authorization": f"Bearer {operator_token}"},
+            headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "tenant_id": "test-tenant",
                 "recipient_email": "senior@example.com",

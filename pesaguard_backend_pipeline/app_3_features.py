@@ -17,7 +17,7 @@ from flask import Flask, Response, jsonify, request, g
 from werkzeug.exceptions import HTTPException
 
 from pesaguard.infrastructure.database import create_database_engine, create_session_factory
-from action_audit import ActionAuditEntry
+from action_audit import ActionAuditRecord, persist_audit_event
 from auth_rbac import AuthRBAC, get_current_user, require_auth, require_tenant_access
 from email_service import EmailService
 from escalation_engine import EscalationEngine
@@ -72,21 +72,34 @@ def resolve_email_locale(tenant_id: Optional[str], user_id: Optional[str] = None
 
 def _record_action_audit(session, tenant_id: str, actor: str, action: str, details: Optional[Dict[str, Any]] = None) -> None:
     """Record an immutable audit trail entry for privileged operations."""
-    try:
-        entry = ActionAuditEntry(
-            id=f"audit_{int(datetime.now(timezone.utc).timestamp() * 1000)}_{uuid.uuid4().hex[:8]}",
+    details = dict(details or {})
+    details.setdefault("reason", f"Privileged action completed: {action}.")
+    resource_type = details.pop("resource_type", None)
+    if not resource_type:
+        resource_type = next(
+            (kind for kind in ("webhook", "discrepancy", "provider", "user", "report") if kind in action),
+            "administrative_operation",
+        )
+    resource_id = details.pop("resource_id", None) or next(
+        (value for key, value in details.items() if key.endswith("_id")),
+        None,
+    )
+    persist_audit_event(
+        session,
+        ActionAuditRecord(
             tenant_id=tenant_id,
             actor=actor,
+            actor_id=actor if actor != "system" else None,
+            actor_type="system" if actor == "system" else "user",
             action=action,
-            details=details or {},
-            created_at=datetime.now(timezone.utc),
-        )
-        session.add(entry)
-        session.commit()
-    except Exception as exc:
-        logger.exception("Failed to persist action audit entry: %s", exc)
-        if session:
-            session.rollback()
+            category="configuration" if resource_type in {"webhook", "provider"} else "operations",
+            resource_type=resource_type,
+            resource_id=str(resource_id) if resource_id is not None else None,
+            request_id=request.headers.get("X-Request-ID", "").strip()[:128] or None,
+            details=details,
+        ),
+    )
+    session.commit()
 
 
 def _incident_belongs_to_tenant(session, incident_id: str, tenant_id: str) -> Optional[Discrepancy]:
@@ -211,7 +224,7 @@ if "login" not in app.view_functions and runtime_environment() not in {"staging"
             user_id=f"user_{username}",
             username=username,
             tenant_id=user["tenant_id"],
-            roles=user.get("roles", ["operator"]),
+            roles=user.get("roles", ["auditor"]),
         )
 
         logger.info("Successful login for username=%s tenant_id=%s", username, user["tenant_id"])
@@ -220,7 +233,7 @@ if "login" not in app.view_functions and runtime_environment() not in {"staging"
             "user_id": f"user_{username}",
             "username": username,
             "tenant_id": user["tenant_id"],
-            "roles": user.get("roles", ["operator"]),
+            "roles": user.get("roles", ["auditor"]),
             "expires_in": AuthRBAC.ACCESS_TOKEN_TTL_MINUTES * 60,
         }), 200
 
@@ -277,6 +290,7 @@ def create_webhook():
             event_types=data.get("event_types", ["escalation"]),
             retry_attempts=data.get("retry_attempts", 3),
             timeout_seconds=data.get("timeout_seconds", 10),
+            commit=False,
         )
         if "error" in result:
             return jsonify(result), 400
@@ -287,7 +301,11 @@ def create_webhook():
             tenant_id=tenant_id,
             actor=getattr(current_user, "user_id", "system"),
             action="create_webhook",
-            details={"webhook_id": result.get("id"), "url": data.get("url"), "event_types": result.get("event_types")},
+            details={
+                "webhook_id": result.get("id"),
+                "endpoint_configured": bool(data.get("url")),
+                "event_types": result.get("event_types"),
+            },
         )
         account = session.query(UserAccount).filter_by(
             id=getattr(current_user, "user_id", None),
@@ -350,7 +368,12 @@ def update_webhook(webhook_id: str):
 
     try:
         webhook_mgr = WebhookManager(session)
-        result = webhook_mgr.update_webhook(webhook_id, tenant_id=tenant_id, **data)
+        result = webhook_mgr.update_webhook(
+            webhook_id,
+            tenant_id=tenant_id,
+            commit=False,
+            **data,
+        )
         if result.get("error") == "webhook_not_found":
             return jsonify(result), 404
 
@@ -360,7 +383,7 @@ def update_webhook(webhook_id: str):
             tenant_id=tenant_id or getattr(current_user, "tenant_id", "default"),
             actor=getattr(current_user, "user_id", "system"),
             action="update_webhook",
-            details={"webhook_id": webhook_id, **data},
+            details={"webhook_id": webhook_id, "changed_fields": sorted(data)},
         )
         return jsonify(result), 200
     finally:
@@ -599,7 +622,7 @@ def send_reconciliation_email():
             tenant_id=tenant_id,
             actor=getattr(current_user, "user_id", "system"),
             action="send_reconciliation_email",
-            details={"recipient": recipient, "report_data": report_data},
+            details={"recipient_present": bool(recipient)},
         )
         return jsonify(result), 200
     finally:
@@ -631,7 +654,10 @@ def send_escalation_email():
             tenant_id=tenant_id,
             actor=getattr(current_user, "user_id", "system"),
             action="send_escalation_email",
-            details={"recipient": recipient, "incident": incident},
+            details={
+                "recipient_present": bool(recipient),
+                "incident_id": incident.get("id") if isinstance(incident, dict) else None,
+            },
         )
         return jsonify(result), 200
     finally:
@@ -835,7 +861,6 @@ def bulk_assign_incidents():
             else:
                 skipped_ids.append(incident_id)
 
-        session.commit()
         current_user = get_current_user()
         _record_action_audit(
             session,

@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import hmac
+import io
 import json
 import time
 import uuid
@@ -25,11 +26,16 @@ from pesaguard_backend_pipeline.data_protection import decrypt_value
 from flask import Flask
 from models import (
     AssistedOnboardingCase,
+    AssistedOnboardingContactActivity,
+    AssistedOnboardingSession,
     AssistedOnboardingRequest,
     AssistedOnboardingRequestEvent,
     Base,
     OnboardingSubmission,
+    OnboardingInAppNotification,
     Organization,
+    OrganizationInvitation,
+    OrganizationMembership,
     PublicContactEmailEvent,
     PublicContactEnquiry,
     PublicContactInternalNote,
@@ -40,7 +46,11 @@ from models import (
     UserAccount,
 )
 from public_contact import create_public_contact_blueprint
-from public_contact_admin import create_public_contact_admin_blueprint
+from public_contact import contact_admin_url
+from public_contact_admin import (
+    _customer_tracking_link,
+    create_public_contact_admin_blueprint,
+)
 from public_contact_webhooks import create_public_contact_webhook_blueprint
 from public_sales_support import create_public_sales_support_blueprint
 from rate_limiter import RateLimiter
@@ -51,6 +61,15 @@ from sqlalchemy.pool import StaticPool
 from workflow_scheduler import queue_contact_sla_breach_notifications
 
 
+@pytest.fixture(autouse=True)
+def platform_admin_sessions_are_mfa_verified(monkeypatch):
+    monkeypatch.setattr(
+        AuthRBAC,
+        "has_verified_mfa_session",
+        classmethod(lambda _cls, _user: True),
+    )
+
+
 def test_legacy_public_contact_import_is_canonical_module_alias():
     import public_contact as legacy
     from pesaguard.modules.support import public_contact as canonical
@@ -58,18 +77,48 @@ def test_legacy_public_contact_import_is_canonical_module_alias():
     assert legacy is canonical
 
 
+def test_customer_document_tracking_links_follow_public_site_environment(monkeypatch):
+    monkeypatch.delenv("PESAGUARD_PUBLIC_SITE_URL", raising=False)
+    monkeypatch.delenv("NEXT_PUBLIC_SITE_URL", raising=False)
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "development")
+    assert _customer_tracking_link("PG-2026-ABC123DEF456", "documents") == (
+        "http://127.0.0.1:3000/track-request/PG-2026-ABC123DEF456/documents"
+    )
+
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "production")
+    assert _customer_tracking_link("PG-2026-ABC123DEF456", "documents") == (
+        "https://www.pesaguard.co.ke/track-request/PG-2026-ABC123DEF456/documents"
+    )
+
+
+def test_contact_inbox_links_follow_admin_url_environment(monkeypatch):
+    monkeypatch.delenv("PESAGUARD_ADMIN_APP_URL", raising=False)
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "development")
+    assert contact_admin_url() == "http://127.0.0.1:5174/contact-inbox"
+
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "production")
+    assert contact_admin_url() == "https://admin.pesaguard.co.ke/contact-inbox"
+
+
 def test_operations_request_link_requires_a_configured_safe_origin(monkeypatch):
+    reference = "PG-ASSIST-2026-ABCDEF1234"
     monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "production")
     monkeypatch.delenv("PESAGUARD_ADMIN_APP_URL", raising=False)
-    assert _operations_request_url("PG-ASSIST-123") is None
+    assert _operations_request_url(reference) == (
+        "https://admin.pesaguard.co.ke/onboarding/access-requests"
+        f"?reference={reference}"
+    )
 
     monkeypatch.setenv("PESAGUARD_ADMIN_APP_URL", "http://operations.example.test")
-    assert _operations_request_url("PG-ASSIST-123") is None
+    assert _operations_request_url(reference) is None
 
     monkeypatch.setenv("PESAGUARD_ADMIN_APP_URL", "https://operations.example.test/ops/")
-    assert _operations_request_url("PG-ASSIST-123") == (
-        "https://operations.example.test/ops/onboarding/access-requests"
-        "?reference=PG-ASSIST-123"
+    assert _operations_request_url(reference) is None
+
+    monkeypatch.setenv("PESAGUARD_ADMIN_APP_URL", "https://operations.example.test")
+    assert _operations_request_url(reference) == (
+        "https://operations.example.test/onboarding/access-requests"
+        f"?reference={reference}"
     )
 
 
@@ -229,7 +278,9 @@ def test_contact_is_available_at_canonical_and_legacy_paths(public_contact_clien
     assert legacy.get_json()["reference"] == canonical.get_json()["reference"]
 
 
-def test_contact_submission_is_persisted_and_idempotent(public_contact_client):
+def test_contact_submission_is_persisted_and_idempotent(public_contact_client, monkeypatch):
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "development")
+    monkeypatch.delenv("PESAGUARD_ADMIN_APP_URL", raising=False)
     client, session_factory, _provider = public_contact_client
     key = str(uuid.uuid4())
     response = post_contact(client, key, valid_payload())
@@ -268,7 +319,7 @@ def test_contact_submission_is_persisted_and_idempotent(public_contact_client):
         assert team_notification.idempotency_key == f"{key}:team"
         assert team_notification.metadata_json["reply_to"] == "contact@example.com"
         assert team_notification.metadata_json["purpose"] == "public_contact_team"
-        assert "https://admin.pesaguard.co.ke/contact-inbox" in team_notification.metadata_json["html"]
+        assert "http://127.0.0.1:5174/contact-inbox" in team_notification.metadata_json["html"]
         assert "Submitted:" in team_notification.message
         assert "Message preview: I would like to learn more about PesaGuard." in team_notification.message
         assert acknowledgement.idempotency_key == f"{key}:ack"
@@ -615,7 +666,7 @@ def test_security_report_persists_consent_and_queues_restricted_notifications(
 
     principal = SimpleNamespace(
         principal_type="user",
-        roles=["platform-admin"],
+        roles=["super-admin"],
         permissions=["manage:all_tenants"],
         user_id="security-admin",
     )
@@ -1083,7 +1134,12 @@ def test_admin_contact_workflow_is_platform_admin_only(public_contact_client):
         assert denied_client.get("/api/v1/admin/contact/enquiries").status_code == 403
 
 
-def test_assigning_verified_support_admin_queues_catalog_notice_once(public_contact_client):
+def test_assigning_verified_support_admin_queues_catalog_notice_once(
+    public_contact_client,
+    monkeypatch,
+):
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "development")
+    monkeypatch.delenv("PESAGUARD_ADMIN_APP_URL", raising=False)
     client, session_factory, _provider = public_contact_client
     response = client.post(
         "/support/tickets",
@@ -1150,7 +1206,7 @@ def test_assigning_verified_support_admin_queues_catalog_notice_once(public_cont
         assert "Webhook delivery delay" in notice.message
         assert "support-contact@example.com" not in notice.message
         assert "webhook attempts are delayed" not in notice.message.lower()
-        assert "https://admin.pesaguard.co.ke/contact-inbox" in notice.message
+        assert "http://127.0.0.1:5174/contact-inbox" in notice.message
         assert session.query(CommunicationOutboxEntry).filter_by(
             notification_id=notice.id,
         ).count() == 1
@@ -1219,10 +1275,15 @@ def test_admin_document_requests_and_reviews_are_customer_visible_and_idempotent
     monkeypatch,
 ):
     client, session_factory, _provider = public_contact_client
-    monkeypatch.setenv("PESAGUARD_PUBLIC_SITE_URL", "https://public.pesaguard.co.ke")
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "production")
+    monkeypatch.setenv("PESAGUARD_AUDIT_SIGNING_KEY", base64.b64encode(bytes(32)).decode())
+    monkeypatch.delenv("PESAGUARD_PUBLIC_SITE_URL", raising=False)
+    monkeypatch.delenv("NEXT_PUBLIC_SITE_URL", raising=False)
     assert post_contact(client, str(uuid.uuid4()), valid_payload()).status_code == 201
     with session_factory() as session:
-        enquiry_id = session.query(PublicContactEnquiry).one().id
+        enquiry = session.query(PublicContactEnquiry).one()
+        enquiry_id = enquiry.id
+        reference_number = enquiry.reference_number
         session.add(UserAccount(
             id="document-review-admin",
             tenant_id="system",
@@ -1345,6 +1406,25 @@ def test_admin_document_requests_and_reviews_are_customer_visible_and_idempotent
             tenant_id="pesaguard-public-contact",
         ).count()
         assert queued_emails >= 3
+        document_emails = {
+            notification.metadata_json["purpose"]: notification.metadata_json["html"]
+            for notification in session.query(CommunicationNotification).filter_by(
+                tenant_id="pesaguard-public-contact",
+            )
+            if notification.metadata_json.get("purpose") in {
+                "public_request_document_requested",
+                "public_request_document_review",
+            }
+        }
+        expected_link = (
+            f"https://www.pesaguard.co.ke/track-request/{reference_number}/documents"
+        )
+        assert f'href="{expected_link}"' in document_emails[
+            "public_request_document_requested"
+        ]
+        assert f'href="{expected_link}"' in document_emails[
+            "public_request_document_review"
+        ]
 
 
 def test_admin_can_filter_typed_enquiries_and_manage_sales_stage(public_contact_client):
@@ -1536,7 +1616,7 @@ def test_admin_sales_and_support_workflows_are_persisted_and_audited(public_cont
                 "scheduled_at": follow_up_time.isoformat(),
             },
         )
-        assert activity.status_code == 201
+        assert activity.status_code == 201, (activity.status_code, activity.get_json(), activity.data)
         sales_detail = admin_client.get(sales_url).get_json()
         assert len(sales_detail["activities"]) == 3
         assert sales_detail["enquiry"]["next_follow_up_at"] is not None
@@ -2221,6 +2301,366 @@ def valid_assisted_onboarding_payload(**overrides):
     }
 
 
+def membership_access_payload(**overrides):
+    payload = valid_assisted_onboarding_payload(
+        request_type="membership_access",
+        work_email="Amina.Wanjiku@Example.com",
+        organization_name="Existing SACCO",
+        registration_number="REG-12345",
+        organization_type="",
+        country="",
+        county="",
+        website="",
+        organization_size="",
+        estimated_transaction_volume="",
+        assistance=[],
+        has_used_reconciliation_system=False,
+        description="I need access to reconcile organization transactions.",
+        requested_role="analyst",
+        terms_acknowledgement=True,
+        authorized_submission=False,
+    )
+    payload.update(overrides)
+    return payload
+
+
+def seed_membership_access_workspace(
+    session_factory,
+    *,
+    account=None,
+    organization_name="Existing SACCO",
+    registration_number="REG-12345",
+):
+    organization_id = f"org-access-{uuid.uuid4().hex[:12]}"
+    tenant_id = f"tenant-access-{uuid.uuid4().hex[:12]}"
+    owner_id = f"owner-access-{uuid.uuid4().hex[:12]}"
+    with session_factory() as session:
+        owner = UserAccount(
+            id=owner_id,
+            tenant_id=tenant_id,
+            username="Workspace Owner",
+            email=f"{owner_id}@example.com",
+            roles=["owner"],
+            permissions=["manage:organization"],
+            attributes={"email_verified": True, "organization_id": organization_id},
+            status="active",
+        )
+        session.add_all([
+            owner,
+            Organization(
+                id=organization_id,
+                tenant_id=tenant_id,
+                name=organization_name,
+                slug=f"existing-sacco-{uuid.uuid4().hex[:8]}",
+                owner_user_id=owner_id,
+                status="active",
+                onboarding_method="SELF_SERVICE",
+                registration_number_digest=onboarding_workflow_routes._registration_digest(
+                    registration_number,
+                ),
+            ),
+        ])
+        if account is not None:
+            session.add(account)
+        session.commit()
+    return {
+        "organization_id": organization_id,
+        "tenant_id": tenant_id,
+        "owner_id": owner_id,
+        "registration_number": registration_number,
+    }
+
+
+def test_membership_access_request_links_existing_account_without_creating_a_second_account(
+    public_contact_client,
+):
+    client, session_factory, _provider = public_contact_client
+    workspace = seed_membership_access_workspace(session_factory)
+    applicant = UserAccount(
+        id="existing-access-applicant",
+        tenant_id=workspace["tenant_id"],
+        username="Amina Wanjiku",
+        email="AMINA.WANJIKU@EXAMPLE.COM",
+        roles=["analyst"],
+        permissions=[],
+        attributes={"email_verified": True},
+        status="active",
+    )
+    with session_factory() as session:
+        session.add(applicant)
+        session.commit()
+
+    response = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        json=membership_access_payload(registration_number=workspace["registration_number"]),
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+
+    assert response.status_code == 202
+    body = response.get_json()
+    assert body["status"] == "received"
+    assert body["reference"].startswith("PG-ASSIST-")
+    assert body["tracking_token"]
+    with session_factory() as session:
+        record = session.query(AssistedOnboardingRequest).filter_by(
+            reference_number=body["reference"],
+        ).one()
+        assert record.request_type == "membership_access"
+        assert record.requested_organization_id == workspace["organization_id"]
+        assert record.requester_user_id == applicant.id
+        assert record.requested_role == "analyst"
+        assert session.query(UserAccount).filter(
+            UserAccount.tenant_id == workspace["tenant_id"],
+            UserAccount.canonical_email == "amina.wanjiku@example.com",
+        ).count() == 1
+        assert session.query(OrganizationMembership).filter_by(
+            tenant_id=workspace["tenant_id"],
+            organization_id=workspace["organization_id"],
+            user_id=applicant.id,
+            active=True,
+        ).count() == 0
+        assert session.query(OnboardingInAppNotification).filter_by(
+            user_id=workspace["owner_id"],
+            notification_type="organization_access_request",
+        ).count() == 1
+        assert session.query(CommunicationOutboxEntry).count() >= 2
+
+
+def test_membership_access_rejects_ambiguous_organization_matches(public_contact_client):
+    client, session_factory, _provider = public_contact_client
+    workspace = seed_membership_access_workspace(session_factory)
+    with session_factory() as session:
+        session.add(Organization(
+            id="ambiguous-organization",
+            tenant_id="other-tenant",
+            name="Existing SACCO",
+            slug="ambiguous-existing-sacco",
+            owner_user_id="other-owner",
+            status="active",
+            onboarding_method="SELF_SERVICE",
+            registration_number_digest=onboarding_workflow_routes._registration_digest(
+                workspace["registration_number"],
+            ),
+        ))
+        session.commit()
+
+    response = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        json=membership_access_payload(registration_number=workspace["registration_number"]),
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+
+    assert response.status_code == 404
+    assert response.get_json()["error"] == "organization_unavailable"
+    with session_factory() as session:
+        assert session.query(AssistedOnboardingRequest).filter_by(
+            request_type="membership_access",
+        ).count() == 0
+
+
+def test_existing_membership_and_pending_invitation_are_not_duplicated(
+    public_contact_client,
+):
+    client, session_factory, _provider = public_contact_client
+    workspace = seed_membership_access_workspace(session_factory)
+    member = UserAccount(
+        id="already-member",
+        tenant_id=workspace["tenant_id"],
+        username="Existing Member",
+        email="Amina.Wanjiku@Example.com",
+        roles=["analyst"],
+        permissions=[],
+        attributes={"email_verified": True, "organization_id": workspace["organization_id"]},
+        status="active",
+    )
+    with session_factory() as session:
+        session.add(member)
+        session.flush()
+        session.add(OrganizationMembership(
+            id="existing-access-membership",
+            tenant_id=workspace["tenant_id"],
+            organization_id=workspace["organization_id"],
+            user_id=member.id,
+            role="analyst",
+            active=True,
+        ))
+        session.commit()
+
+    response = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        json=membership_access_payload(registration_number=workspace["registration_number"]),
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert response.status_code == 202
+    assert "reference" not in response.get_json()
+    assert "tracking_token" not in response.get_json()
+    with session_factory() as session:
+        assert session.query(AssistedOnboardingRequest).filter_by(
+            request_type="membership_access",
+        ).count() == 0
+        assert session.query(OrganizationMembership).filter_by(
+            user_id=member.id,
+            organization_id=workspace["organization_id"],
+            active=True,
+        ).count() == 1
+        assert session.query(CommunicationOutboxEntry).count() == 1
+
+    # A pending invitation is reused; no access request or second invitation is created.
+    workspace = seed_membership_access_workspace(
+        session_factory,
+        organization_name="Invited SACCO",
+        registration_number="REG-12346",
+    )
+    with session_factory() as session:
+        session.add(OrganizationInvitation(
+            id="access-already-invited",
+            tenant_id=workspace["tenant_id"],
+            organization_id=workspace["organization_id"],
+            email="amina.wanjiku@example.com",
+            role="analyst",
+            invitation_type="team",
+            purpose="TEAM_MEMBER",
+            token_digest="a" * 64,
+            status="pending",
+            provider_status="accepted",
+            invited_by_user_id=workspace["owner_id"],
+            expires_at=datetime.now(UTC) + timedelta(days=7),
+        ))
+        session.commit()
+    response = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        json=membership_access_payload(
+            organization_name="Invited SACCO",
+            registration_number=workspace["registration_number"],
+        ),
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert response.status_code == 202
+    assert "reference" not in response.get_json()
+    with session_factory() as session:
+        assert session.query(AssistedOnboardingRequest).filter_by(
+            request_type="membership_access",
+        ).count() == 0
+        assert session.query(OrganizationInvitation).filter_by(
+            id="access-already-invited",
+        ).count() == 1
+
+
+def test_pending_membership_request_is_securely_reused_and_disabled_accounts_are_blocked(
+    public_contact_client,
+):
+    client, session_factory, _provider = public_contact_client
+    workspace = seed_membership_access_workspace(session_factory)
+    payload = membership_access_payload(registration_number=workspace["registration_number"])
+    first = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        json=payload,
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert first.status_code == 202
+
+    duplicate = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        json=payload,
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert duplicate.status_code == 202
+    assert "reference" not in duplicate.get_json()
+    assert "tracking_token" not in duplicate.get_json()
+    with session_factory() as session:
+        assert session.query(AssistedOnboardingRequest).filter_by(
+            request_type="membership_access",
+        ).count() == 1
+
+    blocked_workspace = seed_membership_access_workspace(
+        session_factory,
+        organization_name="Disabled SACCO",
+        registration_number="REG-12347",
+        account=UserAccount(
+            id="disabled-access-applicant",
+            tenant_id="tenant-temporary",
+            username="Disabled User",
+            email="Amina.Wanjiku@Example.com",
+            roles=["analyst"],
+            permissions=[],
+            attributes={"email_verified": True},
+            status="suspended",
+        ),
+    )
+    with session_factory() as session:
+        account = session.query(UserAccount).filter_by(id="disabled-access-applicant").one()
+        account.tenant_id = blocked_workspace["tenant_id"]
+        session.commit()
+    blocked = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        json=membership_access_payload(
+            organization_name="Disabled SACCO",
+            registration_number=blocked_workspace["registration_number"],
+        ),
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert blocked.status_code == 202
+    assert "reference" not in blocked.get_json()
+    with session_factory() as session:
+        assert session.query(AssistedOnboardingRequest).filter_by(
+            requested_organization_id=blocked_workspace["organization_id"],
+            request_type="membership_access",
+        ).count() == 0
+
+
+def test_rejected_membership_request_obeys_resubmission_policy(public_contact_client):
+    client, session_factory, _provider = public_contact_client
+    workspace = seed_membership_access_workspace(session_factory)
+    with session_factory() as session:
+        session.add(AssistedOnboardingRequest(
+            id="previous-rejected-membership-request",
+            reference_number="PG-ASSIST-2026-REJECTED01",
+            idempotency_key=str(uuid.uuid4()),
+            payload_fingerprint="a" * 64,
+            idempotency_client_fingerprint="b" * 64,
+            full_name="Amina Wanjiku",
+            work_email="amina.wanjiku@example.com",
+            organization_name="Existing SACCO",
+            request_type="membership_access",
+            requested_role="analyst",
+            requested_organization_id=workspace["organization_id"],
+            status="REJECTED",
+            encrypted_details="encrypted",
+            tracking_token_hash="c" * 64,
+            tracking_expires_at=datetime.now(UTC) + timedelta(days=30),
+            consent_at=datetime.now(UTC),
+        ))
+        session.commit()
+    blocked = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        json=membership_access_payload(registration_number=workspace["registration_number"]),
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert blocked.status_code == 202
+    assert "reference" not in blocked.get_json()
+    with session_factory() as session:
+        assert session.query(AssistedOnboardingRequest).filter_by(
+            requested_organization_id=workspace["organization_id"],
+            request_type="membership_access",
+        ).count() == 1
+        previous = session.query(AssistedOnboardingRequest).filter_by(
+            id="previous-rejected-membership-request",
+        ).one()
+        previous.resubmission_allowed = True
+        session.commit()
+    allowed = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        json=membership_access_payload(registration_number=workspace["registration_number"]),
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert allowed.status_code == 202
+    with session_factory() as session:
+        assert session.query(AssistedOnboardingRequest).filter_by(
+            requested_organization_id=workspace["organization_id"],
+            request_type="membership_access",
+        ).count() == 2
+
+
 def _seed_catalog_platform_admins(session_factory):
     with session_factory() as session:
         session.add_all([
@@ -2258,6 +2698,287 @@ def _seed_catalog_platform_admins(session_factory):
         session.commit()
 
 
+def test_public_contact_category_persists_and_routes_to_support(
+    public_contact_client,
+):
+    client, session_factory, _provider = public_contact_client
+    payload = {
+        "full_name": "Amina Wanjiku",
+        "work_email": "Amina.Wanjiku@Example.com",
+        "phone": "+254712345678",
+        "organization": "Example SACCO",
+        "existing_customer": "yes",
+        "category": "M-Pesa Integration Assistance",
+        "preferred_contact_method": "whatsapp",
+        "external_reference": "TXN-123",
+        "subject": "M-Pesa integration",
+        "message": "We need help configuring the PesaGuard M-Pesa integration.",
+        "website": "",
+        "privacy_consent": True,
+    }
+    response = client.post(
+        "/contact",
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+        json=payload,
+    )
+    assert response.status_code == 201
+    with session_factory() as session:
+        enquiry = session.query(PublicContactEnquiry).one()
+        assert enquiry.enquiry_type == "support"
+        assert enquiry.status == "open"
+        assert enquiry.details_json["contact_category"] == "M-Pesa Integration Assistance"
+        assert enquiry.details_json["phone"] == "+254712345678"
+        assert enquiry.details_json["preferred_contact_method"] == "whatsapp"
+        assert enquiry.details_json["external_reference"] == "TXN-123"
+
+
+def test_public_contact_initial_attachment_is_persisted_privately(
+    public_contact_client,
+    monkeypatch,
+):
+    client, session_factory, _provider = public_contact_client
+    import public_contact
+
+    monkeypatch.setattr(public_contact, "scan_request_attachment", lambda stream: None)
+    class FakeR2ObjectStore:
+        def put_stream(self, object_key, stream, content_type):
+            return None
+    monkeypatch.setattr(public_contact, "R2ObjectStore", FakeR2ObjectStore)
+    response = client.post(
+        "/contact",
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+        data={
+            "full_name": "Amina Wanjiku",
+            "work_email": "Amina.Wanjiku@Example.com",
+            "phone": "+254712345678",
+            "organization": "Example SACCO",
+            "existing_customer": "yes",
+            "category": "General Inquiry",
+            "preferred_contact_method": "email",
+            "external_reference": "GEN-123",
+            "subject": "General enquiry",
+            "message": "Please help us understand PesaGuard product capabilities.",
+            "website": "",
+            "privacy_consent": "true",
+            "attachments": (io.BytesIO(b"%PDF-1.4\nattachment"), "evidence.pdf"),
+        },
+        content_type="multipart/form-data",
+    )
+    assert response.status_code == 201, response.get_json()
+    with session_factory() as session:
+        enquiry = session.query(PublicContactEnquiry).one()
+        attachment = session.query(RequestAttachment).filter_by(request_id=enquiry.id).one()
+        assert attachment.visibility == "customer"
+        assert attachment.storage_status == "stored"
+        assert attachment.file_name == "evidence.pdf"
+        assert attachment.object_key.startswith("public-requests/pesaguard-public-contact/")
+
+
+def test_legacy_owner_application_duplicate_remains_operations_flagged(
+    public_contact_client,
+):
+    client, session_factory, _provider = public_contact_client
+    payload = valid_assisted_onboarding_payload(
+        request_type="access_application",
+        work_email="pending@example.com",
+        organization_name="Pending SACCO",
+        terms_acknowledgement=True,
+        authorized_submission=True,
+    )
+    first = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+        json=payload,
+    )
+    assert first.status_code == 201
+    second = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+        json=payload,
+    )
+    assert second.status_code == 201
+    assert "possible_duplicate" not in second.get_json()
+    assert "duplicate_reference" not in second.get_json()
+    with session_factory() as session:
+        requests = session.query(AssistedOnboardingRequest).order_by(
+            AssistedOnboardingRequest.created_at.asc(),
+        ).all()
+        assert len(requests) == 2
+        assert requests[1].possible_duplicate is True
+        assert requests[1].duplicate_reference == requests[0].reference_number
+
+
+def test_registered_access_account_routes_to_sign_in_before_application_creation(
+    public_contact_client,
+):
+    client, session_factory, _provider = public_contact_client
+    with session_factory() as session:
+        account = UserAccount(
+            id="existing-owner",
+            tenant_id="tenant-existing",
+            username="Existing Owner",
+            email="owner@example.com",
+            roles=["owner"],
+            permissions=["manage:organizations"],
+            attributes={"email_verified": True, "onboarding_completed": True},
+            status="active",
+        )
+        session.add(account)
+        session.flush()
+        session.add(Organization(
+            id="org_existing",
+            tenant_id="tenant-existing",
+            name="Existing SACCO",
+            slug="existing-sacco",
+            status="active",
+            onboarding_method="ASSISTED",
+        ))
+        session.add(OrganizationMembership(
+            id="membership-existing-owner",
+            tenant_id="tenant-existing",
+            user_id=account.id,
+            organization_id="org_existing",
+            role="owner",
+            active=True,
+        ))
+        session.commit()
+
+    response = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+        json=valid_assisted_onboarding_payload(
+            request_type="access_application",
+            work_email="OWNER@EXAMPLE.COM",
+            organization_name="Existing SACCO",
+            terms_acknowledgement=True,
+            authorized_submission=True,
+        ),
+    )
+    assert response.status_code == 409
+    payload = response.get_json()
+    assert payload["existing_account"] is True
+    assert payload["action"] == "sign_in"
+    with session_factory() as session:
+        assert session.query(AssistedOnboardingRequest).count() == 0
+
+
+def test_pending_invitation_routes_to_accept_invitation(
+    public_contact_client,
+):
+    client, session_factory, _provider = public_contact_client
+    with session_factory() as session:
+        session.add(Organization(
+            id="org_pending_invitation",
+            tenant_id="tenant-pending",
+            name="Invited SACCO",
+            slug="invited-sacco",
+            status="active",
+            onboarding_method="ASSISTED",
+        ))
+        session.add(OrganizationInvitation(
+            id="invitation_pending",
+            tenant_id="tenant-pending",
+            organization_id="org_pending_invitation",
+            email="invited@example.com",
+            role="analyst",
+            invitation_type="team",
+            purpose="TEAM_MEMBER",
+            token_digest="a" * 64,
+            status="pending",
+            invited_by_user_id="inviter",
+            expires_at=datetime.now(UTC) + timedelta(days=7),
+        ))
+        session.commit()
+
+    response = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+        json=valid_assisted_onboarding_payload(
+            request_type="access_application",
+            work_email="INVITED@EXAMPLE.COM",
+            organization_name="Invited SACCO",
+            terms_acknowledgement=True,
+            authorized_submission=True,
+        ),
+    )
+    assert response.status_code == 409
+    payload = response.get_json()
+    assert payload["action"] == "accept_invitation"
+    assert payload["next"] == "/accept-invite"
+    with session_factory() as session:
+        assert session.query(AssistedOnboardingRequest).count() == 0
+
+
+def test_unverified_registered_account_routes_to_verification(
+    public_contact_client,
+):
+    client, session_factory, _provider = public_contact_client
+    with session_factory() as session:
+        session.add(UserAccount(
+            id="existing-unverified",
+            tenant_id="tenant-unverified",
+            username="Unverified Owner",
+            email="unverified@example.com",
+            roles=["owner"],
+            permissions=["manage:organizations"],
+            attributes={"email_verified": False, "onboarding_completed": False},
+            status="pending_verification",
+        ))
+        session.commit()
+
+    response = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+        json=valid_assisted_onboarding_payload(
+            request_type="access_application",
+            work_email="UNVERIFIED@EXAMPLE.COM",
+            terms_acknowledgement=True,
+            authorized_submission=True,
+        ),
+    )
+    assert response.status_code == 409
+    payload = response.get_json()
+    assert payload["action"] == "resume_verification"
+    assert payload["next"] == "/verify-email"
+    with session_factory() as session:
+        assert session.query(AssistedOnboardingRequest).count() == 0
+
+
+def test_registered_incomplete_account_routes_to_onboarding(
+    public_contact_client,
+):
+    client, session_factory, _provider = public_contact_client
+    with session_factory() as session:
+        session.add(UserAccount(
+            id="existing-incomplete",
+            tenant_id="tenant-incomplete",
+            username="Incomplete Owner",
+            email="incomplete@example.com",
+            roles=["owner"],
+            permissions=["manage:organizations"],
+            attributes={"email_verified": True, "onboarding_completed": False},
+            status="active",
+        ))
+        session.commit()
+
+    response = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+        json=valid_assisted_onboarding_payload(
+            request_type="access_application",
+            work_email="INCOMPLETE@EXAMPLE.COM",
+            terms_acknowledgement=True,
+            authorized_submission=True,
+        ),
+    )
+    assert response.status_code == 409
+    payload = response.get_json()
+    assert payload["action"] == "resume_onboarding"
+    assert payload["next"] == "/onboarding"
+    with session_factory() as session:
+        assert session.query(AssistedOnboardingRequest).count() == 0
+
+
 def test_assisted_request_is_idempotent_and_tracking_is_authorized(
     public_contact_client,
     monkeypatch,
@@ -2265,6 +2986,7 @@ def test_assisted_request_is_idempotent_and_tracking_is_authorized(
     client, session_factory, _provider = public_contact_client
     monkeypatch.delenv("NEXT_PUBLIC_SITE_URL", raising=False)
     monkeypatch.delenv("PESAGUARD_PUBLIC_SITE_URL", raising=False)
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "development")
     key = str(uuid.uuid4())
     response = client.post(
         "/auth/onboarding/public/assisted-requests",
@@ -2322,7 +3044,7 @@ def test_assisted_request_is_idempotent_and_tracking_is_authorized(
         email_markup = acknowledgement.metadata_json["html"]
         assert "View request status" in email_markup
         assert (
-            f"https://www.pesaguard.co.ke/assisted-onboarding/track"
+            f"http://127.0.0.1:3000/assisted-onboarding/track"
             f"?reference={result['reference']}#token={result['tracking_token']}"
             in email_markup
         )
@@ -2330,10 +3052,64 @@ def test_assisted_request_is_idempotent_and_tracking_is_authorized(
         session.close()
 
 
-def test_assisted_request_catalog_email_targets_verified_platform_admins_once(
+def test_stale_assisted_requests_expire_once_and_notify_applicant(
     public_contact_client,
 ):
+    import assisted_onboarding_intake
+
+    client, session_factory, provider = public_contact_client
+    submitted = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        json=valid_assisted_onboarding_payload(),
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert submitted.status_code == 201
+    now = datetime(2026, 12, 5, tzinfo=UTC)
+    last_activity = now - timedelta(days=31)
+    with session_factory() as session:
+        item = session.query(AssistedOnboardingRequest).filter_by(
+            work_email="amina.wanjiku@example.com",
+        ).one()
+        request_id = item.id
+        item.updated_at = last_activity
+        session.commit()
+
+    assert assisted_onboarding_intake.expire_stale_assisted_requests(
+        session_factory,
+        now=now,
+        provider=provider,
+    ) == 1
+    assert assisted_onboarding_intake.expire_stale_assisted_requests(
+        session_factory,
+        now=now,
+        provider=provider,
+    ) == 0
+
+    with session_factory() as session:
+        item = session.query(AssistedOnboardingRequest).filter_by(id=request_id).one()
+        assert item.status == "EXPIRED"
+        assert item.expired_at.replace(tzinfo=UTC) == now
+        expiration_event = session.query(AssistedOnboardingRequestEvent).filter_by(
+            request_id=request_id,
+            event_type="request_expired",
+        ).one()
+        assert expiration_event.from_status == "RECEIVED"
+        assert expiration_event.to_status == "EXPIRED"
+        assert expiration_event.details["reason"] == "inactive_for_30_days"
+        notice = session.query(CommunicationNotification).filter_by(
+            idempotency_key=f"assisted-request:{request_id}:review:expired:2026-12-05",
+        ).one()
+        assert notice.recipient == "amina.wanjiku@example.com"
+        assert "expired after 30 days" in notice.message
+
+
+def test_assisted_request_catalog_email_targets_verified_platform_admins_once(
+    public_contact_client,
+    monkeypatch,
+):
     client, session_factory, _provider = public_contact_client
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "development")
+    monkeypatch.delenv("PESAGUARD_ADMIN_APP_URL", raising=False)
     _seed_catalog_platform_admins(session_factory)
     key = str(uuid.uuid4())
     payload = valid_assisted_onboarding_payload()
@@ -2367,7 +3143,7 @@ def test_assisted_request_catalog_email_targets_verified_platform_admins_once(
         assert "Configuring M-Pesa integration" in notification.message
         assert response.get_json()["tracking_token"] not in notification.message
         assert (
-            f"https://admin.pesaguard.co.ke/onboarding/access-requests?reference={reference}"
+            f"http://127.0.0.1:5174/onboarding/access-requests?reference={reference}"
             in notification.message
         )
         assert session.query(CommunicationNotification).filter_by(
@@ -2391,15 +3167,28 @@ def test_assisted_request_catalog_email_targets_verified_platform_admins_once(
 
 def test_access_application_catalog_email_uses_operations_review_route(
     public_contact_client,
+    monkeypatch,
 ):
     client, session_factory, _provider = public_contact_client
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "development")
+    monkeypatch.delenv("PESAGUARD_ADMIN_APP_URL", raising=False)
+    monkeypatch.delenv("PESAGUARD_PUBLIC_SITE_URL", raising=False)
+    monkeypatch.delenv("NEXT_PUBLIC_SITE_URL", raising=False)
     _seed_catalog_platform_admins(session_factory)
     key = str(uuid.uuid4())
     payload = valid_assisted_onboarding_payload(
         request_type="access_application",
+        requested_role="owner",
         terms_acknowledgement=True,
         authorized_submission=True,
     )
+    invalid_role = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        json={**payload, "requested_role": "analyst"},
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert invalid_role.status_code == 400
+    assert invalid_role.get_json()["fields"]["requested_role"]
     response = client.post(
         "/auth/onboarding/public/assisted-requests",
         json=payload,
@@ -2419,8 +3208,8 @@ def test_access_application_catalog_email_uses_operations_review_route(
             template_id="email.catalog.new_organization_submission",
         ).one()
         assert notification.recipient == "ops.admin@example.com"
-        assert "New organization application - Example SACCO" in notification.metadata_json["subject"]
-        assert f"https://admin.pesaguard.co.ke/onboarding/access-requests?reference={reference}" in notification.message
+        assert "New organization access request - Example SACCO" in notification.metadata_json["subject"]
+        assert f"http://127.0.0.1:5174/onboarding/access-requests?reference={reference}" in notification.message
         assert "Not submitted at access-application intake." in notification.message
         assert "Not configured" in notification.message
         assert session.query(CommunicationNotification).filter_by(
@@ -2435,14 +3224,35 @@ def test_access_application_catalog_email_uses_operations_review_route(
         customer_acknowledgement = session.query(CommunicationNotification).filter_by(
             template_id="email.catalog.organization_application_submitted",
         ).one()
+        assert "requested role: owner" in customer_acknowledgement.message.lower()
+        assert "does not activate a workspace" in customer_acknowledgement.message.lower()
+        assert "under review by pesaguard" in customer_acknowledgement.message.lower()
+        assert "Requested role: owner" in notification.message
+        assert "Job title: Finance manager" in notification.message
+        assert "Applicant's reason for requesting access" in notification.message
+        assert "request additional information, approve, or reject" in notification.message
+        in_app_notice = session.query(OnboardingInAppNotification).filter_by(
+            notification_type="access_request",
+        ).one()
+        assert in_app_notice.title == "New organization access request"
+        assert reference in in_app_notice.message
+        assert in_app_notice.href.endswith(
+            f"/onboarding/access-requests?reference={reference}",
+        )
         tracking_url = (
-            "https://www.pesaguard.co.ke/assisted-onboarding/track"
+            "http://127.0.0.1:3000/assisted-onboarding/track"
             f"?reference={reference}#token={response.get_json()['tracking_token']}"
         )
         assert tracking_url in customer_acknowledgement.metadata_json["html"]
         assert session.query(CommunicationNotification).filter_by(
             template_id="email.catalog.assisted_onboarding_request_received",
         ).count() == 0
+        in_app = session.query(OnboardingInAppNotification).filter_by(
+            notification_type="organization_access_request_submitted",
+        ).all()
+        assert len(in_app) == 1
+        assert in_app[0].user_id == "catalog-ops-admin"
+        assert reference in in_app[0].href
 
 
 def test_assisted_request_retry_requeues_failed_confirmation_email(
@@ -2450,9 +3260,13 @@ def test_assisted_request_retry_requeues_failed_confirmation_email(
     monkeypatch,
 ):
     import assisted_onboarding_intake
-    import communications.email_catalog as communications_catalog
+    import importlib
 
     client, session_factory, _provider = public_contact_client
+    communications_catalog = importlib.import_module("communications.email_catalog")
+    qualified_catalog = importlib.import_module(
+        "pesaguard_backend_pipeline.communications.email_catalog"
+    )
     queue_catalog_email = communications_catalog._queue_catalog_email
     failed_first_enqueue = True
 
@@ -2464,6 +3278,7 @@ def test_assisted_request_retry_requeues_failed_confirmation_email(
         return queue_catalog_email(*args, **kwargs)
 
     monkeypatch.setattr(communications_catalog, "_queue_catalog_email", fail_first_enqueue)
+    monkeypatch.setattr(qualified_catalog, "_queue_catalog_email", fail_first_enqueue)
     key = str(uuid.uuid4())
     payload = valid_assisted_onboarding_payload()
     headers = {"Idempotency-Key": key}
@@ -2474,6 +3289,7 @@ def test_assisted_request_retry_requeues_failed_confirmation_email(
         headers=headers,
     )
     assert first_response.status_code == 201
+    assert failed_first_enqueue is False
     assert first_response.get_json()["notifications_queued"] is False
     with session_factory() as session:
         assert session.query(CommunicationOutboxEntry).count() == 0
@@ -2491,8 +3307,13 @@ def test_assisted_request_retry_requeues_failed_confirmation_email(
 
 def test_access_application_requires_acknowledgements_and_persists_organization_details(
     public_contact_client,
+    monkeypatch,
 ):
     client, session_factory, _provider = public_contact_client
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "development")
+    monkeypatch.delenv("PESAGUARD_ADMIN_APP_URL", raising=False)
+    monkeypatch.delenv("PESAGUARD_PUBLIC_SITE_URL", raising=False)
+    monkeypatch.delenv("NEXT_PUBLIC_SITE_URL", raising=False)
     missing_acknowledgements = client.post(
         "/auth/onboarding/public/assisted-requests",
         json=valid_assisted_onboarding_payload(
@@ -2547,9 +3368,14 @@ def test_access_application_requires_acknowledgements_and_persists_organization_
             template_id="email.catalog.organization_application_submitted",
             correlation_id=record.id,
         ).one()
-        assert "Request type: Access application" in acknowledgement.message
-        assert "Trading name: Example" in acknowledgement.message
-        assert "Business operating address: 1 Finance Road, Nairobi" in acknowledgement.message
+        assert "Hi Amina," in acknowledgement.message
+        assert "application to set up Example SACCO on PesaGuard" in acknowledgement.message
+        assert f"Request reference: {record.reference_number}" in acknowledgement.message
+        assert "requested role: owner" in acknowledgement.message.lower()
+        assert "Status: Under review" in acknowledgement.message
+        assert "What happens next?" in acknowledgement.message
+        assert "does not activate a workspace" in acknowledgement.message
+        assert "https://www.pesaguard.co.ke" in acknowledgement.message
 
 
 def test_access_application_duplicate_is_flagged_for_operations_only(
@@ -2601,7 +3427,7 @@ def test_access_application_duplicate_is_flagged_for_operations_only(
         "operations-admin",
         "operations-admin",
         "ops-tenant",
-        ["platform-admin"],
+        ["super-admin"],
         ["manage:all_tenants"],
     )
     monkeypatch.setattr(
@@ -2656,7 +3482,7 @@ def test_access_application_duplicate_is_flagged_for_operations_only(
         assert "Possible duplicate flagged for Operations review" in operations_email.message
         assert first.get_json()["reference"] in operations_email.message
         assert (
-            f"https://admin.pesaguard.co.ke/onboarding/access-requests"
+            f"http://127.0.0.1:5174/onboarding/access-requests"
             f"?reference={second_result['reference']}"
             in operations_email.message
         )
@@ -2667,6 +3493,113 @@ def test_access_application_duplicate_is_flagged_for_operations_only(
             CommunicationNotification.idempotency_key.contains(record.id),
         ).one()
         assert "Possible duplicate" not in requester_email.message
+
+
+def test_access_request_overview_filters_reviewer_assignment_and_private_notes(
+    public_contact_client,
+    monkeypatch,
+):
+    client, session_factory, _provider = public_contact_client
+    created = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        json=valid_assisted_onboarding_payload(
+            request_type="access_application",
+            organization_name="Overview Example SACCO",
+            terms_acknowledgement=True,
+            authorized_submission=True,
+        ),
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert created.status_code == 201
+    reference = created.get_json()["reference"]
+    with session_factory() as session:
+        record = session.query(AssistedOnboardingRequest).filter_by(
+            reference_number=reference,
+        ).one()
+        request_id = record.id
+        reviewer = UserAccount(
+            id="access-reviewer",
+            tenant_id="system",
+            username="Access Reviewer",
+            email="reviewer@example.test",
+            roles=["super-admin"],
+            permissions=["manage:all_tenants"],
+            attributes={"email_verified": True},
+            status="active",
+        )
+        session.add(reviewer)
+        session.commit()
+
+    principal = User(
+        "operations-admin",
+        "operations-admin",
+        "ops-tenant",
+        ["super-admin"],
+        ["manage:all_tenants"],
+    )
+    monkeypatch.setattr(
+        AuthRBAC,
+        "verify_token",
+        classmethod(lambda _cls, _token: principal),
+    )
+    monkeypatch.setattr(
+        AuthRBAC,
+        "check_permission",
+        classmethod(lambda _cls, user, permission: permission in user.permissions),
+    )
+    headers = {"Authorization": "Bearer assisted-test-token"}
+
+    overview = client.get(
+        "/auth/onboarding/admin/assisted-requests/overview",
+        headers=headers,
+    )
+    assert overview.status_code == 200
+    assert overview.get_json()["total"] == 1
+    assert overview.get_json()["status_counts"]["RECEIVED"] == 1
+    assert overview.get_json()["recent_requests"][0]["reference"] == reference
+    assert overview.get_json()["review_workload"]["unassigned"] == 1
+
+    filtered = client.get(
+        "/auth/onboarding/admin/assisted-requests"
+        "?organization=Overview%20Example&requested_role=owner",
+        headers=headers,
+    )
+    assert filtered.status_code == 200
+    assert filtered.get_json()["total"] == 1
+
+    assignment = client.post(
+        f"/auth/onboarding/admin/assisted-requests/{request_id}/reviewer",
+        json={"reviewer_id": "access-reviewer"},
+        headers={**headers, "Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert assignment.status_code == 200
+    note = client.post(
+        f"/auth/onboarding/admin/assisted-requests/{request_id}/notes",
+        json={"note": "Internal review only"},
+        headers={**headers, "Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert note.status_code == 201
+
+    detail = client.get(
+        f"/auth/onboarding/admin/assisted-requests/{request_id}",
+        headers=headers,
+    )
+    assert detail.status_code == 200
+    assert detail.get_json()["request"]["assigned_reviewer"] == "reviewer@example.test"
+    assert any(
+        event["event_type"] == "internal_note_added"
+        and event["details"]["note"] == "Internal review only"
+        for event in detail.get_json()["events"]
+    )
+    tracker = client.post(
+        "/auth/onboarding/public/assisted-requests/status",
+        json={
+            "reference": reference,
+            "tracking_token": created.get_json()["tracking_token"],
+        },
+    )
+    assert tracker.status_code == 200
+    assert "Internal review only" not in json.dumps(tracker.get_json())
 
 
 def test_assisted_tracking_link_resend_does_not_disclose_request_existence(public_contact_client):
@@ -2716,10 +3649,19 @@ def test_assisted_decisions_are_audited_and_approved_requests_can_create_cases(
         "check_permission",
         classmethod(lambda _cls, user, permission: permission in user.permissions),
     )
+    with session_factory() as session:
+        session.add(UserAccount(
+            id="operations-admin", tenant_id="ops-tenant", username="Operations Admin",
+            email="ops.admin@example.com", canonical_email="ops.admin@example.com",
+            roles=["super-admin"], permissions=["manage:all_tenants"], status="active",
+            attributes={"email_verified": True},
+        ))
+        session.commit()
     created = client.post(
         "/auth/onboarding/public/assisted-requests",
         json=valid_assisted_onboarding_payload(
             request_type="access_application",
+            requested_role="owner",
             trading_name="Example SACCO",
             operating_address="1 Finance Road, Nairobi",
             terms_acknowledgement=True,
@@ -2731,6 +3673,33 @@ def test_assisted_decisions_are_audited_and_approved_requests_can_create_cases(
     with session_factory() as session:
         request_id = session.query(AssistedOnboardingRequest).one().id
     headers = {"Authorization": "Bearer assisted-test-token"}
+
+    assigned = client.post(
+        f"/auth/onboarding/admin/assisted-requests/{request_id}/reviewer",
+        json={"reviewer_id": "operations-admin"},
+        headers={**headers, "Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert assigned.status_code == 200
+    note = client.post(
+        f"/auth/onboarding/admin/assisted-requests/{request_id}/notes",
+        json={"note": "Verify the applicant's authority before inviting."},
+        headers={**headers, "Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert note.status_code == 201
+    filtered = client.get(
+        "/auth/onboarding/admin/assisted-requests?requested_role=owner&search=Example%20SACCO",
+        headers=headers,
+    )
+    assert filtered.status_code == 200
+    assert filtered.get_json()["items"][0]["requested_role"] == "owner"
+    assert filtered.get_json()["items"][0]["assigned_reviewer"] == "ops.admin@example.com"
+    details = client.get(
+        f"/auth/onboarding/admin/assisted-requests/{request_id}",
+        headers=headers,
+    )
+    assert details.status_code == 200
+    assert details.get_json()["request"]["requested_role"] == "owner"
+    assert any(event["event_type"] == "internal_note_added" for event in details.get_json()["events"])
 
     missing_reason = client.patch(
         f"/auth/onboarding/admin/assisted-requests/{request_id}",
@@ -2787,6 +3756,52 @@ def test_assisted_decisions_are_audited_and_approved_requests_can_create_cases(
         "APPROVED",
         "CONVERTED_TO_CASE",
     ]
+
+
+def test_assisted_cancellation_requires_reason_and_authorized_reopen_is_audited(
+    public_contact_client,
+    monkeypatch,
+):
+    client, session_factory, _provider = public_contact_client
+    principal = User("operations-admin", "operations-admin", "ops-tenant", ["platform-admin"], ["manage:all_tenants"])
+    monkeypatch.setattr(AuthRBAC, "verify_token", classmethod(lambda _cls, _token: principal))
+    monkeypatch.setattr(AuthRBAC, "check_permission", classmethod(lambda _cls, user, permission: permission in user.permissions))
+    created = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        json=valid_assisted_onboarding_payload(),
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert created.status_code == 201
+    with session_factory() as session:
+        request_id = session.query(AssistedOnboardingRequest).one().id
+    headers = {"Authorization": "Bearer assisted-test-token"}
+    no_cancel_reason = client.patch(
+        f"/auth/onboarding/admin/assisted-requests/{request_id}",
+        json={"status": "CLOSED"},
+        headers={**headers, "Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert no_cancel_reason.status_code == 400
+    closed = client.patch(
+        f"/auth/onboarding/admin/assisted-requests/{request_id}",
+        json={"status": "CLOSED", "customer_visible_update": "This request was cancelled at the applicant's request."},
+        headers={**headers, "Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert closed.status_code == 200
+    reopen = client.post(
+        f"/auth/onboarding/admin/assisted-requests/{request_id}/reopen",
+        json={"reason": "The applicant provided the missing authorization details."},
+        headers={**headers, "Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert reopen.status_code == 200
+    assert reopen.get_json()["status"] == "IN_PROGRESS"
+    with session_factory() as session:
+        event = session.query(AssistedOnboardingRequestEvent).filter_by(
+            request_id=request_id, event_type="request_reopened",
+        ).one()
+        assert event.from_status == "CLOSED"
+        assert event.to_status == "IN_PROGRESS"
+        assert event.actor_user_id == "operations-admin"
+        assert event.details["reason"].startswith("The applicant provided")
 
 
 def test_assisted_request_reconciliation_history_is_validated_and_persisted(
@@ -3125,6 +4140,7 @@ def test_assisted_request_review_notifies_customer_idempotently_and_gates_conver
         "IN_PROGRESS",
         "ON_HOLD",
         "CLOSED",
+        "CANCELLED",
         "DUPLICATE",
         "SPAM",
     }
@@ -3158,6 +4174,7 @@ def test_assisted_request_review_notifies_customer_idempotently_and_gates_conver
         "APPROVED",
         "REJECTED",
         "CLOSED",
+        "CANCELLED",
     }
 
     replay = client.patch(
@@ -3266,6 +4283,110 @@ def test_assisted_request_review_notifies_customer_idempotently_and_gates_conver
             headers=headers,
         )
     assert inaccessible.status_code == 404
+
+
+def test_assisted_case_contact_activity_and_session_are_tenant_scoped(
+    public_contact_client,
+    monkeypatch,
+):
+    _client, session_factory, _provider = public_contact_client
+    monkeypatch.setenv("PESAGUARD_API_AUTH_REQUIRED", "0")
+    with session_factory() as session:
+        organization = Organization(
+            id="org_assisted_engagement",
+            tenant_id="system",
+            name="Engagement SACCO",
+            slug="engagement-sacco",
+            status="draft",
+            onboarding_method="ASSISTED",
+        )
+        session.add(organization)
+        case = AssistedOnboardingCase(
+            id="assist_engagement",
+            tenant_id="system",
+            organization_id=organization.id,
+            created_by_user_id="operator-1",
+            assigned_to_user_id="operator-1",
+            status="open",
+            encrypted_details='{"organization_name":"Engagement SACCO"}',
+        )
+        session.add(case)
+        operator = UserAccount(
+            id="operator-1",
+            tenant_id="system",
+            username="Assisted Operations",
+            email="operator@example.com",
+            roles=["platform-admin"],
+            permissions=["manage:all_tenants"],
+            status="active",
+        )
+        session.add(operator)
+        session.commit()
+
+    app = Flask("assisted-engagement-test")
+    app.config["PROPAGATE_EXCEPTIONS"] = True
+    app.register_blueprint(onboarding_workflow_routes.bp)
+    monkeypatch.setattr(onboarding_workflow_routes, "_session_factory", lambda: session_factory)
+    principal = User(
+        "operator-1",
+        "operator@example.com",
+        "system",
+        ["platform-admin"],
+        ["manage:all_tenants"],
+        email_verified=True,
+        onboarding_completed=True,
+        principal_type="dev_user",
+    )
+    monkeypatch.setattr(
+        AuthRBAC,
+        "verify_token",
+        classmethod(lambda _cls, _token: principal),
+    )
+    monkeypatch.setattr(
+        AuthRBAC,
+        "check_permission",
+        classmethod(lambda _cls, user, permission: permission in user.permissions),
+    )
+    headers = {"Authorization": "Bearer assisted-engagement-token"}
+    with app.test_client() as client:
+        activity = client.post(
+            "/auth/onboarding/admin/assisted-cases/assist_engagement/activities",
+            headers=headers,
+            json={
+                "activity_type": "video_consultation",
+                "contact_method": "video",
+                "outcome": "needs_information",
+                "occurred_at": "2026-12-05T12:00:00Z",
+                "summary": "Requested the registration certificate.",
+            },
+        )
+        session_response = client.post(
+            "/auth/onboarding/admin/assisted-cases/assist_engagement/sessions",
+            headers=headers,
+            json={
+                "starts_at": "2026-12-08T09:00:00Z",
+                "ends_at": "2026-12-08T10:00:00Z",
+                "time_zone": "Africa/Nairobi",
+                "session_type": "video_meeting",
+                "location_or_link": "https://meet.example.test/assisted",
+                "agenda": "Prepare organization details.",
+                "internal_notes": "",
+            },
+        )
+        activities = client.get(
+            "/auth/onboarding/admin/assisted-cases/assist_engagement/activities",
+            headers=headers,
+        )
+        sessions = client.get(
+            "/auth/onboarding/admin/assisted-cases/assist_engagement/sessions",
+            headers=headers,
+        )
+    assert activity.status_code == 201, (activity.status_code, activity.get_json(), activity.data)
+    assert session_response.status_code == 201, (session_response.status_code, session_response.get_json(), session_response.data)
+    assert activities.status_code == 200
+    assert activities.get_json()["items"][0]["summary"] == "Requested the registration certificate."
+    assert sessions.status_code == 200
+    assert sessions.get_json()["items"][0]["status"] == "scheduled"
 
 
 def test_operations_can_view_and_retry_dead_lettered_assisted_request_notifications(
@@ -3490,9 +4611,13 @@ def test_operations_can_retry_initial_assisted_request_notifications_after_queue
     public_contact_client,
     monkeypatch,
 ):
-    import communications.email_catalog as communications_catalog
+    import importlib
 
     client, session_factory, _provider = public_contact_client
+    communications_catalog = importlib.import_module("communications.email_catalog")
+    qualified_catalog = importlib.import_module(
+        "pesaguard_backend_pipeline.communications.email_catalog"
+    )
     principal = User(
         "operations-admin",
         "operations-admin",
@@ -3511,6 +4636,7 @@ def test_operations_can_retry_initial_assisted_request_notifications_after_queue
         classmethod(lambda _cls, user, permission: permission in user.permissions),
     )
     original_queue = communications_catalog._queue_catalog_email
+    original_qualified_queue = qualified_catalog._queue_catalog_email
     monkeypatch.setenv("NEXT_PUBLIC_SITE_URL", "https://public-before.example")
     monkeypatch.setenv("PESAGUARD_ADMIN_APP_URL", "https://admin-before.example")
 
@@ -3518,12 +4644,14 @@ def test_operations_can_retry_initial_assisted_request_notifications_after_queue
         raise ValueError("queue unavailable")
 
     monkeypatch.setattr(communications_catalog, "_queue_catalog_email", fail_initial_enqueue)
+    monkeypatch.setattr(qualified_catalog, "_queue_catalog_email", fail_initial_enqueue)
     created = client.post(
         "/auth/onboarding/public/assisted-requests",
         json=valid_assisted_onboarding_payload(),
         headers={"Idempotency-Key": str(uuid.uuid4())},
     )
     assert created.status_code == 201
+    assert created.get_json()["notifications_queued"] is False
     assert created.get_json()["notifications_queued"] is False
     with session_factory() as session:
         request_id = session.query(AssistedOnboardingRequest).one().id
@@ -3549,6 +4677,7 @@ def test_operations_can_retry_initial_assisted_request_notifications_after_queue
         assert saved_messages[1]["recipient"] == "amina.wanjiku@example.com"
 
     monkeypatch.setattr(communications_catalog, "_queue_catalog_email", original_queue)
+    monkeypatch.setattr(qualified_catalog, "_queue_catalog_email", original_qualified_queue)
     monkeypatch.setenv("NEXT_PUBLIC_SITE_URL", "https://public-after.example")
     monkeypatch.setenv("PESAGUARD_ADMIN_APP_URL", "https://admin-after.example")
     retried = client.post(
@@ -3759,7 +4888,7 @@ def test_assisted_request_journey_reaches_operations_invitation_without_real_ema
 ):
     client, session_factory, _provider = public_contact_client
     _seed_catalog_platform_admins(session_factory)
-    monkeypatch.setenv("PESAGUARD_ADMIN_APP_URL", "https://operations.example.test/base/")
+    monkeypatch.setenv("PESAGUARD_ADMIN_APP_URL", "https://operations.example.test")
     principal = User(
         "operations-admin",
         "operations-admin",
@@ -3803,7 +4932,7 @@ def test_assisted_request_journey_reaches_operations_invitation_without_real_ema
             correlation_id=request_id,
         ).one_or_none()
         assert (
-            "https://operations.example.test/base/onboarding/access-requests"
+            "https://operations.example.test/onboarding/access-requests"
             f"?reference={request_data['reference']}"
         ) in operations_notice.message
     headers = {"Authorization": "Bearer assisted-test-token"}
@@ -4168,11 +5297,11 @@ def test_assisted_duplicate_conversion_requires_audited_review_reason(
             headers=headers,
         )
         assert detail.status_code == 200
-        assert detail.get_json()["request"]["case"] == {
-            "id": case_id,
-            "status": "open",
-            "invitation_status": None,
-        }
+        case_details = detail.get_json()["request"]["case"]
+        assert case_details["id"] == case_id
+        assert case_details["status"] == "open"
+        assert case_details["invitation_status"] is None
+        assert case_details["organization_id"]
 
 
 def test_assisted_request_queue_supports_pagination(public_contact_client, monkeypatch):

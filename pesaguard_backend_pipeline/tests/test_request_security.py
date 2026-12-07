@@ -1,0 +1,23 @@
+from io import BytesIO
+
+from flask import Flask, request
+
+from security_helpers import is_payload_within_limit
+
+
+def test_chunked_request_body_is_bounded_and_oversize_is_rejected():
+    app = Flask(__name__)
+    body = BytesIO(b"12345")
+
+    with app.test_request_context(
+        "/",
+        method="POST",
+        input_stream=body,
+        content_length=None,
+    ):
+        request.environ.pop("CONTENT_LENGTH", None)
+        request.environ["wsgi.input_terminated"] = True
+        request.max_content_length = 4
+
+        assert request.content_length is None
+        assert is_payload_within_limit(request, max_body_bytes=4) is False

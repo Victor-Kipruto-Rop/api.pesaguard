@@ -44,6 +44,8 @@ LEDGER_CONNECTOR_NAMES = {
     "INTERNAL_LEDGER_POSTGRES_MAPPING",
 }
 
+AUDIT_SIGNING_NAMES = {"PESAGUARD_AUDIT_SIGNING_KEY", "PESAGUARD_AUDIT_SIGNING_KEY_ID"}
+
 EXCLUDED_NAMES = {
     "DATABASE_URL",
     "DATABASE_URL_DOCKER",
@@ -221,6 +223,9 @@ def service_values(service: str, values: dict[str, str | None]) -> dict[str, str
         allowed = set(selected) - LEDGER_CONNECTOR_NAMES
     else:
         allowed = set(selected)
+
+    if service in {"dashboard_api", "webhook_receiver", "reconciliation_job", "workflow_scheduler", "rq_worker"}:
+        allowed |= AUDIT_SIGNING_NAMES
 
     return {name: value for name, value in selected.items() if name in allowed}
 

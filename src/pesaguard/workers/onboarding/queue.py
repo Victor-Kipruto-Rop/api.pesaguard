@@ -24,7 +24,7 @@ def enqueue_onboarding_submission(
 
         from pesaguard.workers.rq_tasks import REDIS_URL, RQ_QUEUE_NAME
     except ImportError:
-        logger.exception("RQ or Redis is unavailable for onboarding submission")
+        logger.error("RQ or Redis is unavailable for onboarding submission.")
         return {"status": "failed", "error": "queue_unavailable"}
 
     identity = hashlib.sha256(
@@ -65,11 +65,12 @@ def enqueue_onboarding_submission(
             **enqueue_kwargs,
         )
         return {"status": "queued", "job_id": job_id, "queue": RQ_QUEUE_NAME}
-    except Exception:
-        logger.exception(
-            "Failed to queue onboarding submission (tenant_id=%s, organization_id=%s).",
+    except Exception as exc:
+        logger.error(
+            "Failed to queue onboarding submission (tenant_id=%s, organization_id=%s, error_type=%s).",
             tenant_id,
             organization_id,
+            type(exc).__name__,
         )
         return {"status": "failed", "error": "queue_unavailable"}
 
@@ -107,9 +108,10 @@ def handle_onboarding_submission_failure(
                     if workflow is not None and workflow.status == "pending":
                         workflow.status = "cancelled"
                     session.commit()
-        except Exception:
-            logger.exception(
-                "Could not persist onboarding submission job failure (submission_id=%s).",
+        except Exception as exc:
+            logger.error(
+                "Could not persist onboarding submission job failure (submission_id=%s, error_type=%s).",
                 submission_id,
+                type(exc).__name__,
             )
     handle_job_failure(job, connection, error_type, error_value, traceback)

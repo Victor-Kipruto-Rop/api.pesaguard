@@ -1,5 +1,7 @@
 from datetime import datetime, timezone
 
+import pytest
+
 from email_service import EmailService
 
 
@@ -91,6 +93,55 @@ def test_account_notice_and_generic_email_use_branded_shell(monkeypatch):
     assert "&lt;123456&gt;" in service.build_notice_html("Verify account", message)
 
 
+def test_team_invitation_email_includes_role_specific_access_and_acceptance_steps(monkeypatch):
+    from types import SimpleNamespace
+
+    from communications import mailer
+
+    sent = []
+
+    def capture_email(**kwargs):
+        sent.append(kwargs)
+        return SimpleNamespace(ok=True)
+
+    monkeypatch.setattr(mailer, "send_event_email", capture_email)
+    role_details = {
+        "analyst": "Analyze transactions and reconciliation, investigate discrepancies, and access permitted reporting.",
+        "auditor": "Read-only access to transaction records, reconciliation history, reports, and audit trails.",
+    }
+
+    for role, description in role_details.items():
+        result = mailer.send_team_invite_email(
+            to=f"{role}@example.com",
+            invitation_id=f"invite-{role}",
+            organization_id="org-123",
+            workspace_name="Example & Sons",
+            invited_by="Workspace Owner",
+            role=role,
+            invite_url=f"https://app.pesaguard.co.ke/accept-invite?token={'A' * 43}",
+            expires_in_days=7,
+            invitee_name="Ada & Alex" if role == "analyst" else None,
+        )
+        message = sent[-1]
+
+        assert result.ok is True
+        assert message["subject"] == "You're invited to join Example & Sons on PesaGuard"
+        assert role.title() in message["text"]
+        assert f"Role access: {description}" in message["text"]
+        assert f"Invited email: {role}@example.com" in message["text"]
+        assert "Sign in or create a PesaGuard account" in message["text"]
+        assert "select Accept Invitation" in message["text"]
+        assert "do not use the link" in message["text"]
+        assert f"Role access:</strong> {description}" in message["markup"]
+        assert f"Invited email:</strong> {role}@example.com" in message["markup"]
+        assert "Accept invitation" in message["markup"]
+        assert "&amp; Sons" in message["markup"]
+        assert message["idempotency_key"] == f"team-invite/org-123/invite-{role}"
+        if role == "analyst":
+            assert "Hi Ada & Alex," in message["text"]
+            assert "Hi <strong>Ada &amp; Alex</strong>" in message["markup"]
+
+
 def test_discrepancy_alert_email_is_branded_and_escapes_provider_values():
     from notifier import _format_alert_html
 
@@ -111,6 +162,11 @@ def test_discrepancy_alert_email_is_branded_and_escapes_provider_values():
     assert "<script>" not in html
 
 
+@pytest.fixture(autouse=True)
+def _production_email_urls(monkeypatch):
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "production")
+
+
 def _application_confirmation(**overrides):
     from communications.mailer import render_application_submission_confirmation
 
@@ -122,8 +178,8 @@ def _application_confirmation(**overrides):
         "application_status": "submitted",
         "mpesa_accounts": [],
         "tracking_url": "https://app.pesaguard.co.ke/onboarding/status",
-        "privacy_url": "https://www.pesaguard.co.ke/legal/privacy",
-        "terms_url": "https://www.pesaguard.co.ke/legal/terms",
+        "privacy_url": "https://www.pesaguard.co.ke/privacy",
+        "terms_url": "https://www.pesaguard.co.ke/terms",
     }
     values.update(overrides)
     return render_application_submission_confirmation(**values)
@@ -149,8 +205,8 @@ def test_application_submission_email_renders_responsive_secure_tracking_and_esc
     assert "Workspace preparation" in email.text
     assert "privacy_policy" not in email.html
     assert "support@pesaguard.co.ke" in email.html
-    assert "https://www.pesaguard.co.ke/legal/privacy" in email.html
-    assert "https://www.pesaguard.co.ke/legal/terms" in email.html
+    assert "https://www.pesaguard.co.ke/privacy" in email.html
+    assert "https://www.pesaguard.co.ke/terms" in email.html
 
 
 def test_application_submission_email_conditional_mpesa_status_and_resubmission_copy():
@@ -174,15 +230,19 @@ def test_application_submission_email_conditional_mpesa_status_and_resubmission_
 
 def test_application_submission_email_allows_local_tracking_only_outside_production(monkeypatch):
     monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "development")
+    monkeypatch.setenv("PESAGUARD_APP_URL", "http://127.0.0.1:5173")
+    monkeypatch.setenv("PESAGUARD_PUBLIC_SITE_URL", "http://127.0.0.1:3000")
     email = _application_confirmation(
-        tracking_url="http://localhost:3200/onboarding/status",
+        tracking_url="http://127.0.0.1:5173/onboarding/status",
+        privacy_url="http://127.0.0.1:3000/privacy",
+        terms_url="http://127.0.0.1:3000/terms",
     )
-    assert 'href="http://localhost:3200/onboarding/status"' in email.html
+    assert 'href="http://127.0.0.1:5173/onboarding/status"' in email.html
 
     monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "production")
     try:
-        _application_confirmation(tracking_url="http://localhost:3200/onboarding/status")
+        _application_confirmation(tracking_url="http://127.0.0.1:5173/onboarding/status")
     except ValueError as error:
-        assert str(error) == "Application tracking route is invalid."
+        assert str(error) == "Workspace email URL must be a configured PesaGuard application route."
     else:
         raise AssertionError("production must reject local tracking URLs")

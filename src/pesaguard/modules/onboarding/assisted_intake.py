@@ -11,7 +11,6 @@ import unicodedata
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
-from urllib.parse import quote, urlparse
 
 from auth_rbac import require_auth
 from communications.application.email_service import EmailService
@@ -21,15 +20,18 @@ from communications.models import CommunicationNotification, CommunicationOutbox
 from communications.outbox import replay_dead_letter
 from communications.providers.factory import build_default_provider_for_channel
 from flask import Blueprint, current_app, jsonify, request
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from pesaguard_backend_pipeline.models import (
     AssistedOnboardingCase,
     AssistedOnboardingRequest,
     AssistedOnboardingRequestEvent,
     OnboardingSubmission,
     Organization,
+    OrganizationMembership,
     OrganizationInvitation,
+    UserAccount,
 )
+from pesaguard.modules.identity.auth_rbac import AuthRBAC
 from pesaguard.modules.onboarding.workflow_routes import (
     _email,
     _event,
@@ -42,6 +44,7 @@ from pesaguard.modules.onboarding.workflow_routes import (
     _tenant_id,
     _utc_isoformat,
     _user_id,
+    _notify,
 )
 from public_contact import (
     _release_hourly_reservations,
@@ -50,10 +53,10 @@ from public_contact import (
 )
 from rate_limiter import RateLimiter, rate_limit
 from pesaguard.core.security.request_security import get_client_ip
-from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from pesaguard_backend_pipeline.data_protection import decrypt_value, encrypt_value
+from communications.urls import app_url, public_url
 
 logger = logging.getLogger("pesaguard.assisted_onboarding")
 MAX_BODY_BYTES = 32_768
@@ -66,29 +69,34 @@ REQUEST_STATUSES = {
     "APPROVED",
     "REJECTED",
     "CONVERTED_TO_CASE",
+    "FULFILLED",
     "CLOSED",
+    "CANCELLED",
+    "EXPIRED",
     "DUPLICATE",
     "SPAM",
 }
 REQUEST_TRANSITIONS = {
     "RECEIVED": {
         "CONTACT_PENDING", "CONTACTED", "IN_PROGRESS", "ON_HOLD",
-        "CLOSED", "DUPLICATE", "SPAM",
+        "CLOSED", "CANCELLED", "DUPLICATE", "SPAM",
     },
     "CONTACT_PENDING": {
-        "CONTACTED", "IN_PROGRESS", "ON_HOLD", "CLOSED", "DUPLICATE", "SPAM",
+        "CONTACTED", "IN_PROGRESS", "ON_HOLD", "CLOSED", "CANCELLED", "DUPLICATE", "SPAM",
     },
     "CONTACTED": {
-        "CONTACT_PENDING", "IN_PROGRESS", "ON_HOLD", "CLOSED", "DUPLICATE", "SPAM",
+        "CONTACT_PENDING", "IN_PROGRESS", "ON_HOLD", "CLOSED", "CANCELLED", "DUPLICATE", "SPAM",
     },
     "IN_PROGRESS": {
-        "CONTACT_PENDING", "CONTACTED", "ON_HOLD", "APPROVED", "REJECTED", "CLOSED",
+        "CONTACT_PENDING", "CONTACTED", "ON_HOLD", "APPROVED", "REJECTED", "CLOSED", "CANCELLED",
     },
-    "ON_HOLD": {"CONTACT_PENDING", "CONTACTED", "IN_PROGRESS", "CLOSED"},
-    "APPROVED": {"CONVERTED_TO_CASE", "CLOSED"},
+    "ON_HOLD": {"CONTACT_PENDING", "CONTACTED", "IN_PROGRESS", "CLOSED", "CANCELLED"},
+    "APPROVED": {"CONVERTED_TO_CASE", "CLOSED", "CANCELLED"},
     "REJECTED": set(),
     "CONVERTED_TO_CASE": set(),
     "CLOSED": set(),
+    "CANCELLED": set(),
+    "EXPIRED": set(),
     "DUPLICATE": set(),
     "SPAM": set(),
 }
@@ -145,6 +153,7 @@ def _validate_payload(payload: dict[str, Any]) -> tuple[dict[str, Any] | None, d
     if not isinstance(request_type, str) or request_type not in {
         "assisted_onboarding",
         "access_application",
+        "membership_access",
     }:
         errors["request_type"] = "Choose a valid request type."
         request_type = "assisted_onboarding"
@@ -158,6 +167,17 @@ def _validate_payload(payload: dict[str, Any]) -> tuple[dict[str, Any] | None, d
     )
     job_title = _clean(payload.get("job_title"), limit=120, required=True)
     department = _clean(payload.get("department"), limit=120)
+    requested_role = payload.get(
+        "requested_role",
+        "analyst" if request_type == "membership_access" else "owner",
+    )
+    if not isinstance(requested_role, str) or requested_role not in {"owner", "analyst", "auditor"}:
+        errors["requested_role"] = "Choose owner, analyst, or auditor."
+        requested_role = "owner"
+    if request_type == "access_application" and requested_role != "owner":
+        errors["requested_role"] = "A new organization access request must start with an owner administrator."
+    if request_type == "membership_access" and requested_role not in {"analyst", "auditor"}:
+        errors["requested_role"] = "Choose Analyst or Auditor access."
     organization_name = _clean(payload.get("organization_name"), limit=200, required=True)
     trading_name = _clean(payload.get("trading_name"), limit=200)
     organization_type = _clean(payload.get("organization_type"), limit=80, required=True)
@@ -198,17 +218,15 @@ def _validate_payload(payload: dict[str, Any]) -> tuple[dict[str, Any] | None, d
         errors["department"] = "Enter a department or team of 120 characters or fewer."
     if not organization_name:
         errors["organization_name"] = "Enter your organization name."
-    if not registration_number and (
-        request_type != "access_application" or organization_type != "Other"
-    ):
+    if not registration_number and request_type in {"assisted_onboarding", "membership_access"}:
         errors["registration_number"] = "Enter your registration number."
-    if not organization_type:
+    if not organization_type and request_type != "membership_access":
         errors["organization_type"] = "Choose your organization type."
-    if not country:
+    if not country and request_type != "membership_access":
         errors["country"] = "Enter your country."
-    if not county:
+    if not county and request_type != "membership_access":
         errors["county"] = "Enter your county or region."
-    if has_used_reconciliation_system and not reconciliation_system_details:
+    if request_type != "membership_access" and has_used_reconciliation_system and not reconciliation_system_details:
         errors["reconciliation_system_details"] = "Tell us which reconciliation system you used."
     if not description or len(description) < 10:
         errors["description"] = "Describe the help you need in at least 10 characters."
@@ -221,15 +239,18 @@ def _validate_payload(payload: dict[str, Any]) -> tuple[dict[str, Any] | None, d
             errors["preferred_meeting_date"] = "Choose a valid preferred meeting date."
     if preferred_meeting_time and not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", preferred_meeting_time):
         errors["preferred_meeting_time"] = "Choose a valid preferred meeting time."
-    if not isinstance(assistance, list) or not assistance:
+    if request_type != "membership_access" and (not isinstance(assistance, list) or not assistance):
         errors["assistance"] = "Choose at least one type of assistance."
-    elif any(not isinstance(item, str) or item not in ASSISTANCE_OPTIONS for item in assistance):
+    elif isinstance(assistance, list) and any(
+        not isinstance(item, str) or item not in ASSISTANCE_OPTIONS for item in assistance
+    ):
         errors["assistance"] = "Choose valid assistance options."
     if payload.get("consent") is not True:
         errors["consent"] = "Confirm the privacy notice and contact consent to continue."
-    if request_type == "access_application":
+    if request_type in {"access_application", "membership_access"}:
         if payload.get("terms_acknowledgement") is not True:
             errors["terms_acknowledgement"] = "Confirm that you agree to the Terms of Service."
+    if request_type == "access_application":
         if payload.get("authorized_submission") is not True:
             errors["authorized_submission"] = "Confirm that you are authorized to submit this request."
     if errors:
@@ -243,6 +264,7 @@ def _validate_payload(payload: dict[str, Any]) -> tuple[dict[str, Any] | None, d
         "preferred_contact_method": preferred_contact_method,
         "job_title": job_title,
         "department": department or "",
+        "requested_role": requested_role,
         "organization_name": organization_name,
         "trading_name": trading_name,
         "organization_type": organization_type,
@@ -283,6 +305,79 @@ def _duplicate_fingerprint(secret: bytes, field: str, value: str) -> str | None:
         f"assisted-access-duplicate:{field}:{normalized}".encode(),
         hashlib.sha256,
     ).hexdigest()
+
+
+def _existing_access_account_state(session, email: str) -> dict[str, str] | None:
+    """Resolve an existing account to a safe public routing action."""
+    account = session.query(UserAccount).filter(
+        or_(
+            UserAccount.canonical_email == email,
+            UserAccount.email == email,
+        ),
+    ).order_by(UserAccount.created_at.asc()).first()
+
+    if account is not None:
+        if account.status == "pending_verification":
+            return {
+                "code": "email_verification_required",
+                "action": "resume_verification",
+                "next": "/verify-email",
+            }
+        if account.status != "active":
+            return {
+                "code": "account_unavailable",
+                "action": "sign_in",
+                "next": "/",
+            }
+        membership = session.query(OrganizationMembership).filter(
+            OrganizationMembership.user_id == account.id,
+            OrganizationMembership.tenant_id == account.tenant_id,
+            OrganizationMembership.active.is_(True),
+        ).first()
+        if membership is not None:
+            return {
+                "code": "existing_account",
+                "action": "sign_in",
+                "next": "/",
+            }
+
+        pending_invitation = session.query(OrganizationInvitation).filter(
+            func.lower(func.trim(OrganizationInvitation.email)) == email,
+            OrganizationInvitation.status == "pending",
+            OrganizationInvitation.expires_at > _now(),
+        ).first()
+        if pending_invitation is not None:
+            return {
+                "code": "pending_invitation",
+                "action": "accept_invitation",
+                "next": "/accept-invite",
+            }
+
+        attributes = account.attributes if isinstance(account.attributes, dict) else {}
+        if attributes.get("onboarding_completed") is not True:
+            return {
+                "code": "onboarding_incomplete",
+                "action": "resume_onboarding",
+                "next": "/onboarding",
+            }
+        return {
+            "code": "existing_account",
+            "action": "sign_in",
+            "next": "/",
+        }
+
+    pending_invitation = session.query(OrganizationInvitation).filter(
+        func.lower(func.trim(OrganizationInvitation.email)) == email,
+        OrganizationInvitation.status == "pending",
+        OrganizationInvitation.expires_at > _now(),
+    ).first()
+    if pending_invitation is not None:
+        return {
+            "code": "pending_invitation",
+            "action": "accept_invitation",
+            "next": "/accept-invite",
+        }
+    return None
 
 
 def _find_possible_access_duplicate(session, values: dict[str, Any], secret: bytes):
@@ -348,6 +443,7 @@ def _find_possible_access_duplicate(session, values: dict[str, Any], secret: byt
             return {
                 "reference": candidate.reference_number,
                 "reasons": reasons,
+                "status": candidate.status,
             }, organization_fingerprint, registration_fingerprint
     return None, organization_fingerprint, registration_fingerprint
 
@@ -385,6 +481,15 @@ def _encrypted_notification_retry_payload(messages: list[dict[str, Any]]) -> str
     return encrypt_value(json.dumps(messages, ensure_ascii=False))
 
 
+def _request_phone_for_admin_list(item: AssistedOnboardingRequest) -> str | None:
+    try:
+        details = json.loads(decrypt_value(item.encrypted_details))
+    except (ValueError, TypeError, json.JSONDecodeError):
+        return None
+    phone = details.get("phone") if isinstance(details, dict) else None
+    return phone.strip() if isinstance(phone, str) and phone.strip() else None
+
+
 def _status_notification_fingerprint(status: str, customer_update: str | None) -> str:
     return hashlib.sha256(
         f"{status}\0{customer_update or ''}".encode("utf-8")
@@ -402,9 +507,29 @@ def _status_next_action(status: str) -> str:
         "REJECTED": "PesaGuard Operations has completed its review. Read the update for next steps.",
         "CONVERTED_TO_CASE": "Your administrator will receive a separate secure invitation when the case is ready.",
         "CLOSED": "Contact PesaGuard support if you need help with this request.",
+        "CANCELLED": "This request was cancelled. Contact PesaGuard support if you need help.",
+        "EXPIRED": "This request expired after 30 days without activity. Submit a new request or contact PesaGuard support.",
         "DUPLICATE": "This request was marked as a duplicate. Contact PesaGuard support if that is incorrect.",
         "SPAM": "Contact PesaGuard support if you believe this status is incorrect.",
     }.get(status, "PesaGuard Operations will contact you about the next steps.")
+
+
+def _request_next_action(item: AssistedOnboardingRequest) -> str:
+    if item.request_type == "membership_access":
+        return {
+            "RECEIVED": "The organization administrator will review your request. You will receive an email with the decision.",
+            "CONTACT_PENDING": "The organization administrator needs more information. Read the latest email and provide the requested details.",
+            "CONTACTED": "Follow the instructions sent by the organization administrator.",
+            "IN_PROGRESS": "The organization administrator is reviewing your request.",
+            "ON_HOLD": "The organization administrator requested more information. Read the latest update and respond securely.",
+            "APPROVED": "Your request was approved. Accept the invitation sent to your email to activate workspace access.",
+            "FULFILLED": "You accepted the invitation and your workspace membership is active. Sign in to continue.",
+            "REJECTED": "The organization administrator declined your request. Read the latest email for the reason.",
+            "CLOSED": "This request is closed. Contact the organization administrator if you need help.",
+            "CANCELLED": "This request was cancelled. Contact the organization administrator if you need help.",
+            "EXPIRED": "This request expired. Contact the organization administrator to ask about submitting a new request.",
+        }.get(item.status, "Check your email for the latest update from the organization administrator.")
+    return _status_next_action(item.status)
 
 
 def _is_tracking_expired(record: AssistedOnboardingRequest) -> bool:
@@ -515,14 +640,10 @@ def _queue_request_emails(
     *,
     include_operations: bool = True,
 ) -> bool:
-    base_url = (
-        os.getenv("NEXT_PUBLIC_SITE_URL")
-        or os.getenv("PESAGUARD_PUBLIC_SITE_URL")
-        or "https://www.pesaguard.co.ke"
-    ).rstrip("/")
-    track_url = (
-        f"{base_url}/assisted-onboarding/track"
-        f"?reference={quote(record.reference_number, safe='')}#token={quote(tracking_token, safe='')}"
+    track_url = public_url(
+        "/assisted-onboarding/track",
+        query={"reference": record.reference_number},
+        fragment={"token": tracking_token},
     )
     admin_url = _operations_request_url(record.reference_number)
     operations_action = (
@@ -631,6 +752,11 @@ def _queue_request_emails(
                     details = {
                         "organization_name": record.organization_name,
                         "application_id": record.reference_number,
+                        "request_reference": record.reference_number,
+                        "requested_role": str(
+                            request_values.get("requested_role", "owner"),
+                        ).replace("_", " ").title(),
+                        "access_request_reason": request_values.get("description", ""),
                         "application_owner": record.full_name,
                         "request_type": "Access application",
                         **{
@@ -639,14 +765,18 @@ def _queue_request_emails(
                             if isinstance((value := request_values.get(field)), str) and value.strip()
                         },
                         "submission_timestamp": _utc_isoformat(record.created_at),
+                        "submission_date": _utc_isoformat(record.created_at)[:10],
                         "organization_profile_summary": (
                             f"{request_values['organization_type']} in "
                             f"{request_values['county']}, {request_values['country']}."
                         ),
                         "document_submission_status": "Not submitted at access-application intake.",
                         "m_pesa_configuration_status": "Not configured; optional during onboarding.",
-                        "current_application_status": "Submitted",
-                        "next_steps": "An operations reviewer will assess the application.",
+                        "current_application_status": "Under review",
+                        "next_steps": (
+                            "PesaGuard's onboarding team will review your organization details. You will receive an email when a decision is made or if additional information is required. "
+                            "Submitting an application does not activate a workspace. Access is available after approval and completion of the owner invitation process."
+                        ),
                     }
                     template_variables = {"organization_name": record.organization_name}
                     recipient_digest = hashlib.sha256(
@@ -703,10 +833,9 @@ def _queue_request_emails(
             queued = False
             session.rollback()
             logger.error(
-                "Assisted onboarding notification could not be queued (request_id=%s error_type=%s error=%s).",
+                "Assisted onboarding notification could not be queued (request_id=%s error_type=%s).",
                 record.id,
                 type(error).__name__,
-                str(error),
             )
             try:
                 with session_factory() as failure_session:
@@ -737,10 +866,19 @@ def _queue_assisted_request_catalog_email(session, record, values: dict[str, Any
         action_url = _catalog_admin_action_url(key, record.reference_number)
         details = {
             "application_id": record.reference_number,
+            "request_reference": record.reference_number,
             "organization_name": record.organization_name,
             "organization_type": values["organization_type"],
             "owner_name": record.full_name,
             "owner_email": record.work_email,
+            "applicant_full_name": record.full_name,
+            "applicant_email": record.work_email,
+            "phone_number": values["phone"],
+            "requested_role": values.get("requested_role", "owner"),
+            "job_title": values.get("job_title", ""),
+            "department": values.get("department") or "Not provided",
+            "preferred_contact_method": values.get("preferred_contact_method", ""),
+            "access_request_reason": values.get("description", ""),
             "contact_information": (
                 f"{values['phone']} via {values['preferred_contact_method']}; "
                 f"{values['county']}, {values['country']}"
@@ -748,7 +886,9 @@ def _queue_assisted_request_catalog_email(session, record, values: dict[str, Any
             "submission_timestamp": _utc_isoformat(record.created_at),
             "document_verification_status": "Not submitted at access-application intake.",
             "m_pesa_configuration_status": "Not configured; optional during onboarding.",
-            "current_review_status": "Submitted; awaiting operations review.",
+            "current_review_status": "SUBMITTED",
+            "submission_status": "SUBMITTED",
+            "available_actions": "Review request; request additional information; approve request; reject request.",
         }
         if record.possible_duplicate and record.duplicate_reference:
             details.update({
@@ -793,6 +933,12 @@ def _queue_assisted_request_catalog_email(session, record, values: dict[str, Any
         event_timestamp=_utc_isoformat(record.created_at),
         idempotency_key_prefix=f"email-catalog:{key}:{record.id}",
         template_variables=template_variables,
+        **({
+            "in_app_title": "New organization access request",
+            "in_app_message": (
+                f"{record.reference_number} · {record.organization_name} is awaiting review."
+            ),
+        } if request_type == "access_application" else {}),
     )
     if queued == 0:
         logger.warning(
@@ -801,6 +947,36 @@ def _queue_assisted_request_catalog_email(session, record, values: dict[str, Any
             record.id,
             key,
         )
+    return queued
+
+
+def _queue_access_request_in_app_notifications(session, record) -> int:
+    """Notify verified platform administrators through the existing in-app inbox."""
+    if record.request_type != "access_application":
+        return 0
+    accounts = session.query(UserAccount).filter_by(status="active").all()
+    queued = 0
+    for account in accounts:
+        roles = AuthRBAC.normalize_roles(account.roles)
+        attributes = account.attributes if isinstance(account.attributes, dict) else {}
+        if (
+            not AuthRBAC.has_role(account, "super-admin")
+            or not AuthRBAC.has_permission_for_roles(roles, "manage:all_tenants")
+            or attributes.get("email_verified") is not True
+        ):
+            continue
+        _notify(
+            session,
+            tenant_id=account.tenant_id,
+            user_id=account.id,
+            organization_id=None,
+            notification_type="organization_access_request_submitted",
+            title="New organization access request",
+            message=f"{record.organization_name} submitted request {record.reference_number} for Super Admin review.",
+            href=f"/onboarding/access-requests?reference={record.reference_number}",
+            idempotency_key=f"access-request-submitted:{record.id}:{account.id}",
+        )
+        queued += 1
     return queued
 
 
@@ -814,29 +990,13 @@ def _catalog_admin_action_url(key: str, reference: str) -> str:
 
 
 def _operations_request_url(reference: str) -> str | None:
-    admin_base_url = os.getenv("PESAGUARD_ADMIN_APP_URL", "").strip().rstrip("/")
-    if not admin_base_url:
-        return None
-    parsed = urlparse(admin_base_url)
-    environment = os.getenv("PESAGUARD_ENVIRONMENT", "production").strip().lower()
-    local_http_allowed = (
-        environment in {"development", "dev", "local", "test"}
-        and parsed.hostname in {"localhost", "127.0.0.1", "::1"}
-    )
-    if (
-        (parsed.scheme != "https" and not (parsed.scheme == "http" and local_http_allowed))
-        or not parsed.netloc
-        or parsed.username is not None
-        or parsed.password is not None
-        or parsed.query
-        or parsed.fragment
-    ):
+    from communications.email_catalog import catalog_admin_action_url
+
+    try:
+        return catalog_admin_action_url("assisted_onboarding_request_received", reference=reference)
+    except ValueError:
         logger.error("Operations app origin is invalid; request email will omit its link.")
         return None
-    return (
-        f"{admin_base_url}/onboarding/access-requests"
-        f"?reference={quote(reference, safe='')}"
-    )
 
 
 def _queue_customer_update_email(
@@ -970,16 +1130,12 @@ def _customer_status_email_payload(
             type(error).__name__,
         )
         return None
-    base_url = (
-        os.getenv("NEXT_PUBLIC_SITE_URL")
-        or os.getenv("PESAGUARD_PUBLIC_SITE_URL")
-        or "https://www.pesaguard.co.ke"
-    ).rstrip("/")
-    track_url = (
-        f"{base_url}/assisted-onboarding/track"
-        f"?reference={quote(item.reference_number, safe='')}#token={quote(token, safe='')}"
+    track_url = public_url(
+        "/assisted-onboarding/track",
+        query={"reference": item.reference_number},
+        fragment={"token": token},
     )
-    update = item.customer_visible_update or _status_next_action(item.status)
+    update = item.customer_visible_update or _request_next_action(item)
     status_label = item.status.replace("_", " ")
     return {
         "recipient": item.work_email,
@@ -1030,20 +1186,86 @@ def _enqueue_customer_status_email(
     return True
 
 
+ACCESS_REQUEST_EXPIRY_DAYS = 30
+_EXPIRABLE_REQUEST_STATUSES = (
+    "RECEIVED", "CONTACT_PENDING", "CONTACTED", "IN_PROGRESS", "ON_HOLD",
+)
+
+
+def expire_stale_assisted_requests(
+    session_factory,
+    *,
+    now: datetime | None = None,
+    provider: CommunicationProvider | None = None,
+) -> int:
+    """Expire inactive requests awaiting review or applicant information.
+
+    Approved requests are excluded because their invitation has its own expiry,
+    resend, and revocation lifecycle. Row locks make repeated scheduler cycles safe.
+    """
+    current_time = now or _now()
+    if current_time.tzinfo is None or current_time.utcoffset() is None:
+        current_time = current_time.replace(tzinfo=timezone.utc)
+    else:
+        current_time = current_time.astimezone(timezone.utc)
+    cutoff = current_time - timedelta(days=ACCESS_REQUEST_EXPIRY_DAYS)
+    provider = provider or build_default_provider_for_channel(CommunicationChannel.EMAIL)
+    expired_count = 0
+    with session_factory() as session:
+        query = session.query(AssistedOnboardingRequest).filter(
+            AssistedOnboardingRequest.status.in_(_EXPIRABLE_REQUEST_STATUSES),
+            AssistedOnboardingRequest.updated_at <= cutoff,
+        ).order_by(AssistedOnboardingRequest.updated_at.asc()).limit(100)
+        try:
+            rows = query.with_for_update(skip_locked=True).all()
+        except TypeError:
+            rows = query.with_for_update().all()
+        for item in rows:
+            previous_status = item.status
+            last_activity_at = item.updated_at
+            item.status = "EXPIRED"
+            item.expired_at = current_time
+            item.updated_at = current_time
+            item.customer_visible_update = (
+                "This request expired after 30 days without activity. "
+                "You may submit a new request or contact support@pesaguard.co.ke for help."
+            )
+            update_id = f"expired:{current_time.date().isoformat()}"
+            _record_request_event(
+                session,
+                request_id=item.id,
+                event_type="request_expired",
+                idempotency_key=f"assisted-request:{item.id}:{update_id}",
+                from_status=previous_status,
+                to_status="EXPIRED",
+                details={
+                    "reason": "inactive_for_30_days",
+                    "last_activity_at": last_activity_at.isoformat(),
+                    "expired_at": current_time.isoformat(),
+                },
+            )
+            _enqueue_customer_status_email(
+                session,
+                provider,
+                item,
+                update_id=update_id,
+            )
+            expired_count += 1
+        if expired_count:
+            session.commit()
+    return expired_count
+
+
 def _queue_tracking_link_email(
     session_factory: Callable[[], Any],
     provider: CommunicationProvider,
     item: AssistedOnboardingRequest,
     tracking_token: str,
 ) -> bool:
-    base_url = (
-        os.getenv("NEXT_PUBLIC_SITE_URL")
-        or os.getenv("PESAGUARD_PUBLIC_SITE_URL")
-        or "https://www.pesaguard.co.ke"
-    ).rstrip("/")
-    track_url = (
-        f"{base_url}/assisted-onboarding/track"
-        f"?reference={quote(item.reference_number, safe='')}#token={quote(tracking_token, safe='')}"
+    track_url = public_url(
+        "/assisted-onboarding/track",
+        query={"reference": item.reference_number},
+        fragment={"token": tracking_token},
     )
     minute_key = _now().strftime("%Y%m%d%H%M")
     try:
@@ -1084,6 +1306,466 @@ def _queue_tracking_link_email(
         return False
 
 
+_OPEN_MEMBERSHIP_REQUEST_STATUSES = {
+    "RECEIVED",
+    "CONTACT_PENDING",
+    "CONTACTED",
+    "IN_PROGRESS",
+    "ON_HOLD",
+    "APPROVED",
+}
+
+
+def _resolve_membership_access_context(session, values: dict[str, Any]) -> dict[str, Any]:
+    registration_digest = _registration_digest(values.get("registration_number"))
+    normalized_name = " ".join(
+        unicodedata.normalize("NFKC", values["organization_name"]).casefold().split()
+    )
+    matching_organizations = session.query(Organization).filter(
+        Organization.registration_number_digest == registration_digest,
+        func.lower(func.trim(Organization.name)) == normalized_name,
+    ).with_for_update().all() if registration_digest else []
+    organization = matching_organizations[0] if len(matching_organizations) == 1 else None
+    if organization is None:
+        return {"outcome": "organization_unavailable"}
+    if str(organization.status or "").strip().lower() != "active":
+        return {
+            "outcome": "organization_unavailable",
+            "organization_name": organization.name,
+        }
+
+    tenant_id = organization.tenant_id
+    email = values["work_email"]
+    account = session.query(UserAccount).filter(
+        UserAccount.tenant_id == tenant_id,
+        or_(
+            func.lower(func.trim(UserAccount.email)) == email,
+            func.lower(func.trim(UserAccount.canonical_email)) == email,
+        ),
+    ).with_for_update().one_or_none()
+    any_account = session.query(UserAccount.id).filter(
+        or_(
+            func.lower(func.trim(UserAccount.email)) == email,
+            func.lower(func.trim(UserAccount.canonical_email)) == email,
+        ),
+    ).first()
+    if account is None and any_account is not None:
+        return {
+            "outcome": "account_recovery",
+            "organization_id": organization.id,
+            "organization_name": organization.name,
+        }
+    if account is not None and account.status != "active":
+        return {
+            "outcome": "account_recovery",
+            "organization_id": organization.id,
+            "organization_name": organization.name,
+        }
+
+    owner_ids = {organization.owner_user_id} if organization.owner_user_id else set()
+    owner_ids.update(
+        user_id for (user_id,) in session.query(OrganizationMembership.user_id).filter_by(
+            tenant_id=tenant_id,
+            organization_id=organization.id,
+            role="owner",
+            active=True,
+        ).all()
+    )
+    owners = session.query(UserAccount).filter(
+        UserAccount.tenant_id == tenant_id,
+        UserAccount.id.in_(owner_ids or {"__no_owner__"}),
+        UserAccount.status == "active",
+    ).all()
+    if not any(
+        isinstance(owner.attributes, dict)
+        and owner.attributes.get("email_verified") is True
+        and _email(owner.email)
+        for owner in owners
+    ):
+        return {
+            "outcome": "admin_unavailable",
+            "organization_id": organization.id,
+            "organization_name": organization.name,
+        }
+
+    if account is not None:
+        attributes = account.attributes if isinstance(account.attributes, dict) else {}
+        if attributes.get("email_verified") is not True:
+            return {
+                "outcome": "email_verification_required",
+                "organization_id": organization.id,
+                "organization_name": organization.name,
+            }
+        membership = session.query(OrganizationMembership.id).filter_by(
+            tenant_id=tenant_id,
+            organization_id=organization.id,
+            user_id=account.id,
+            active=True,
+        ).first()
+        if membership is not None:
+            return {
+                "outcome": "already_member",
+                "organization_id": organization.id,
+                "organization_name": organization.name,
+            }
+        linked_organization_id = str(attributes.get("organization_id") or "").strip()
+        if linked_organization_id and linked_organization_id != organization.id:
+            return {
+                "outcome": "account_recovery",
+                "organization_id": organization.id,
+                "organization_name": organization.name,
+            }
+
+    now = _now()
+    pending_invitation = session.query(OrganizationInvitation).filter(
+        OrganizationInvitation.tenant_id == tenant_id,
+        OrganizationInvitation.organization_id == organization.id,
+        func.lower(func.trim(OrganizationInvitation.email)) == email,
+        OrganizationInvitation.invitation_type == "team",
+        OrganizationInvitation.status == "pending",
+        OrganizationInvitation.expires_at > now,
+    ).with_for_update().first()
+    if pending_invitation is not None:
+        return {
+            "outcome": "pending_invitation",
+            "organization_id": organization.id,
+            "organization_name": organization.name,
+            "invitation_id": pending_invitation.id,
+        }
+
+    pending_request = session.query(AssistedOnboardingRequest).filter(
+        AssistedOnboardingRequest.requested_organization_id == organization.id,
+        func.lower(func.trim(AssistedOnboardingRequest.work_email)) == email,
+        AssistedOnboardingRequest.request_type == "membership_access",
+        AssistedOnboardingRequest.status.in_(_OPEN_MEMBERSHIP_REQUEST_STATUSES),
+    ).with_for_update().first()
+    if pending_request is not None:
+        return {
+            "outcome": "pending_request",
+            "organization_id": organization.id,
+            "organization_name": organization.name,
+            "request_id": pending_request.id,
+            "request_reference": pending_request.reference_number,
+            "request_idempotency_key": pending_request.idempotency_key,
+        }
+
+    rejected_request = session.query(AssistedOnboardingRequest).filter(
+        AssistedOnboardingRequest.requested_organization_id == organization.id,
+        func.lower(func.trim(AssistedOnboardingRequest.work_email)) == email,
+        AssistedOnboardingRequest.request_type == "membership_access",
+        AssistedOnboardingRequest.status == "REJECTED",
+    ).order_by(AssistedOnboardingRequest.updated_at.desc()).with_for_update().first()
+    if rejected_request is not None and not rejected_request.resubmission_allowed:
+        return {
+            "outcome": "resubmission_not_allowed",
+            "organization_id": organization.id,
+            "organization_name": organization.name,
+            "request_id": rejected_request.id,
+            "request_reference": rejected_request.reference_number,
+        }
+
+    return {
+        "outcome": None,
+        "organization": organization,
+        "organization_id": organization.id,
+        "tenant_id": tenant_id,
+        "account": account,
+        "owners": owners,
+    }
+
+
+def _queue_membership_access_outcome_email(
+    session_factory: Callable[[], Any],
+    provider: CommunicationProvider,
+    values: dict[str, Any],
+    context: dict[str, Any],
+    secret: bytes,
+) -> bool:
+    outcome = context["outcome"]
+    organization_name = context.get("organization_name") or "the organization"
+    sign_in_url = app_url("/login")
+    if outcome == "already_member":
+        subject = "You already have access to this PesaGuard workspace"
+        message = (
+            f"Your account already has access to {organization_name}. "
+            "Sign in to continue to your workspace."
+        )
+        action_url = sign_in_url
+        action_label = "Sign in to PesaGuard"
+    elif outcome == "pending_invitation":
+        subject = "Your PesaGuard workspace invitation is still pending"
+        message = (
+            f"An invitation to {organization_name} is already pending for this email. "
+            "Use the secure acceptance link in the original invitation email. "
+            "If you cannot find it, contact your organization administrator."
+        )
+        action_url = sign_in_url
+        action_label = "Sign in to PesaGuard"
+    elif outcome == "pending_request":
+        token = _tracking_token(
+            secret,
+            context["request_id"],
+            context["request_idempotency_key"],
+        )
+        action_url = public_url(
+            "/assisted-onboarding/track",
+            query={"reference": context["request_reference"]},
+            fragment={"token": token},
+        )
+        subject = f"Your access request to {organization_name} is already under review"
+        message = (
+            f"An access request for {organization_name} is already awaiting review. "
+            f"Reference: {context['request_reference']}. View its current status using the secure link."
+        )
+        action_label = "View request status securely"
+    elif outcome == "email_verification_required":
+        subject = "Verify your PesaGuard email before requesting workspace access"
+        message = (
+            "This PesaGuard account must have a verified email address before it can request "
+            "or accept workspace access. Sign in and complete email verification."
+        )
+        action_url = app_url("/verify-email")
+        action_label = "Verify your email"
+    elif outcome == "resubmission_not_allowed":
+        subject = f"Your access request to {organization_name} was previously declined"
+        message = (
+            f"A previous request to join {organization_name} was declined "
+            f"(reference {context['request_reference']}). Contact the organization administrator "
+            "if you believe a new request should be considered."
+        )
+        action_url = app_url("/login")
+        action_label = "Sign in to PesaGuard"
+    else:
+        subject = "Action needed for your PesaGuard access request"
+        message = (
+            "We could not submit this access request because the account or organization "
+            "needs administrator assistance. Contact PesaGuard support for help."
+        )
+        action_url = public_url("/contact")
+        action_label = "Contact PesaGuard support"
+
+    safe_name = html.escape(values["full_name"])
+    safe_message = html.escape(message)
+    safe_url = html.escape(action_url, quote=True)
+    outcome_resource_id = (
+        context.get("request_id")
+        or context.get("invitation_id")
+        or context.get("organization_id")
+        or "unavailable"
+    )
+    outcome_key = hashlib.sha256(
+        f"{outcome}:{outcome_resource_id}:{values['work_email']}".encode("utf-8")
+    ).hexdigest()
+    try:
+        with session_factory() as session:
+            _enqueue_email(
+                session,
+                provider,
+                recipient=values["work_email"],
+                subject=subject,
+                text=f"Hello {values['full_name']},\n\n{message}\n\n{action_url}\n\nPesaGuard",
+                markup=(
+                    f"<p>Hello {safe_name},</p><p>{safe_message}</p>"
+                    f'<p><a href="{safe_url}">{html.escape(action_label)}</a></p><p>PesaGuard</p>'
+                ),
+                purpose="membership_access_request_outcome",
+                idempotency_key=f"membership-access-outcome:{outcome_key}",
+                reply_to="support@pesaguard.co.ke",
+            )
+            session.commit()
+        return True
+    except (SQLAlchemyError, ValueError) as error:
+        logger.error(
+            "Membership access outcome email could not be queued (error_type=%s).",
+            type(error).__name__,
+        )
+        return False
+
+
+def _queue_membership_access_request_notifications(
+    session_factory: Callable[[], Any],
+    provider: CommunicationProvider,
+    item: AssistedOnboardingRequest,
+    token: str,
+    values: dict[str, Any],
+    organization_id: str,
+) -> bool:
+    track_url = public_url(
+        "/assisted-onboarding/track",
+        query={"reference": item.reference_number},
+        fragment={"token": token},
+    )
+    admin_url = app_url("/team-members")
+    queued = True
+    try:
+        with session_factory() as session:
+            organization = session.query(Organization).filter_by(
+                id=organization_id,
+            ).one()
+            tenant_id = organization.tenant_id
+            owner_ids = {organization.owner_user_id} if organization.owner_user_id else set()
+            owner_ids.update(
+                user_id for (user_id,) in session.query(OrganizationMembership.user_id).filter_by(
+                    tenant_id=tenant_id,
+                    organization_id=organization_id,
+                    role="owner",
+                    active=True,
+                ).all()
+            )
+            owners = session.query(UserAccount).filter(
+                UserAccount.tenant_id == tenant_id,
+                UserAccount.id.in_(owner_ids or {"__no_owner__"}),
+                UserAccount.status == "active",
+            ).all()
+            for owner in owners:
+                _notify(
+                    session,
+                    tenant_id=tenant_id,
+                    user_id=owner.id,
+                    organization_id=organization_id,
+                    notification_type="organization_access_request",
+                    title="New workspace access request",
+                    message=f"{item.full_name} requested {item.requested_role} access to {organization.name}.",
+                    href="/team-members",
+                    idempotency_key=f"membership-access-request:{item.id}:owner:{owner.id}",
+                )
+                attributes = owner.attributes if isinstance(owner.attributes, dict) else {}
+                if attributes.get("email_verified") is not True or not _email(owner.email):
+                    continue
+                _enqueue_email(
+                    session,
+                    provider,
+                    recipient=_email(owner.email),
+                    subject=f"Review a PesaGuard workspace access request · {item.reference_number}",
+                    text=(
+                        f"Hello {owner.username or 'Workspace administrator'},\n\n"
+                        f"{item.full_name} ({item.work_email}) requested {item.requested_role} access "
+                        f"to {organization.name}.\nReference: {item.reference_number}\n"
+                        f"Reason: {values['description']}\n\nReview the request: {admin_url}\n\n"
+                        "No workspace access has been granted. The applicant must accept an invitation "
+                        "after approval.\n\nPesaGuard"
+                    ),
+                    markup=(
+                        f"<p>Hello {html.escape(owner.username or 'Workspace administrator')},</p>"
+                        f"<p><strong>{html.escape(item.full_name)}</strong> "
+                        f"({html.escape(item.work_email)}) requested "
+                        f"<strong>{html.escape(item.requested_role.title())}</strong> access to "
+                        f"{html.escape(organization.name)}.</p>"
+                        f"<p>Reference: <strong>{html.escape(item.reference_number)}</strong></p>"
+                        f"<p>{html.escape(values['description'])}</p>"
+                        f'<p><a href="{html.escape(admin_url, quote=True)}">Review request</a></p>'
+                        "<p>No workspace access has been granted. The applicant must accept an invitation "
+                        "after approval.</p><p>PesaGuard</p>"
+                    ),
+                    purpose="organization_membership_access_request",
+                    idempotency_key=f"membership-access-request:{item.id}:owner-email:{owner.id}",
+                    reply_to="support@pesaguard.co.ke",
+                )
+            _enqueue_email(
+                session,
+                provider,
+                recipient=item.work_email,
+                subject=f"We received your PesaGuard workspace access request · {item.reference_number}",
+                text=(
+                    f"Hello {item.full_name},\n\n"
+                    f"We received your request to join {organization.name} as a "
+                    f"{item.requested_role.title()}. The organization's administrator will review it. "
+                    "Submitting a request does not grant workspace access.\n\n"
+                    f"Request reference: {item.reference_number}\n"
+                    f"View request status securely: {track_url}\n\n"
+                    "If approved, you will receive an invitation to accept using your existing account "
+                    "or create an account with this email address.\n\nPesaGuard"
+                ),
+                markup=(
+                    f"<p>Hello {html.escape(item.full_name)},</p>"
+                    f"<p>We received your request to join <strong>{html.escape(organization.name)}</strong> "
+                    f"as a {html.escape(item.requested_role.title())}. The organization's administrator "
+                    "will review it. Submitting a request does not grant workspace access.</p>"
+                    f"<p>Request reference: <strong>{html.escape(item.reference_number)}</strong></p>"
+                    f'<p><a href="{html.escape(track_url, quote=True)}">View request status securely</a></p>'
+                    "<p>If approved, you will receive an invitation to accept using your existing account "
+                    "or create an account with this email address.</p><p>PesaGuard</p>"
+                ),
+                purpose="membership_access_request_confirmation",
+                idempotency_key=f"membership-access-request:{item.id}:applicant",
+                reply_to="support@pesaguard.co.ke",
+            )
+            session.commit()
+    except (SQLAlchemyError, ValueError) as error:
+        queued = False
+        logger.error(
+            "Membership access request notifications could not be queued (request_id=%s error_type=%s).",
+            item.id,
+            type(error).__name__,
+        )
+        try:
+            with session_factory() as session:
+                _record_request_event(
+                    session,
+                    request_id=item.id,
+                    event_type="notification_enqueue_failed",
+                    idempotency_key="membership-access-notifications-failed",
+                    details={"reason": "outbox_unavailable"},
+                )
+                session.commit()
+        except SQLAlchemyError as audit_error:
+            logger.error(
+                "Membership access notification failure could not be audited (request_id=%s error_type=%s).",
+                item.id,
+                type(audit_error).__name__,
+            )
+    return queued
+
+
+def queue_membership_access_status_email(session, item, *, update_id: str) -> bool:
+    if item.status == "SPAM":
+        return False
+    try:
+        token = _tracking_token(_tracking_secret(), item.id, item.idempotency_key)
+        track_url = public_url(
+            "/assisted-onboarding/track",
+            query={"reference": item.reference_number},
+            fragment={"token": token},
+        )
+        update = item.customer_visible_update or _status_next_action(item.status)
+        status_label = item.status.replace("_", " ")
+        message = (
+            f"Hello {item.full_name},\n\n"
+            f"The organization administrator updated your access request for "
+            f"{item.organization_name}.\nStatus: {status_label}\n\n{update}\n\n"
+            f"View your request securely: {track_url}\n\nPesaGuard"
+        )
+        markup = (
+            f"<p>Hello {html.escape(item.full_name)},</p>"
+            f"<p>The organization administrator updated your access request for "
+            f"{html.escape(item.organization_name)}.</p>"
+            f"<p><strong>Status:</strong> {html.escape(status_label)}</p>"
+            f"<p>{html.escape(update)}</p>"
+            f'<p><a href="{html.escape(track_url, quote=True)}">View your request securely</a></p>'
+            "<p>PesaGuard</p>"
+        )
+        provider = build_default_provider_for_channel(CommunicationChannel.EMAIL)
+        _enqueue_email(
+            session,
+            provider,
+            recipient=item.work_email,
+            subject=f"Update on your PesaGuard access request · {item.reference_number}",
+            text=message,
+            markup=markup,
+            purpose="membership_access_request_status",
+            idempotency_key=f"membership-access-status:{item.id}:{update_id}",
+            reply_to="support@pesaguard.co.ke",
+        )
+        return True
+    except (SQLAlchemyError, ValueError) as error:
+        logger.error(
+            "Membership access status email could not be queued (request_id=%s error_type=%s).",
+            item.id,
+            type(error).__name__,
+        )
+        raise
+
+
 def create_assisted_onboarding_blueprint(
     session_factory: Callable[[], Any] | None = None,
     email_provider: CommunicationProvider | None = None,
@@ -1114,6 +1796,31 @@ def create_assisted_onboarding_blueprint(
         if validation_errors:
             return _error("validation_failed", "Check the highlighted fields and try again.", 400, validation_errors)
 
+        if values["request_type"] == "access_application":
+            with session_factory() as account_session:
+                existing_state = _existing_access_account_state(
+                    account_session,
+                    values["work_email"],
+                )
+            if existing_state is not None:
+                response = jsonify({
+                    "existing_account": True,
+                    "code": existing_state["code"],
+                    "action": existing_state["action"],
+                    "next": existing_state["next"],
+                    "message": (
+                        "You already have PesaGuard access for this account. Sign in to continue."
+                        if existing_state["action"] == "sign_in"
+                        else "This email has a pending PesaGuard invitation. Accept the invitation to continue."
+                        if existing_state["action"] == "accept_invitation"
+                        else "Verify your email address before continuing."
+                        if existing_state["action"] == "resume_verification"
+                        else "Your PesaGuard onboarding is incomplete. Resume onboarding to continue."
+                    ),
+                })
+                response.headers["Cache-Control"] = "private, no-store"
+                return response, 409
+
         raw_key = request.headers.get("Idempotency-Key", "")
         try:
             idempotency_key = str(uuid.UUID(raw_key))
@@ -1139,6 +1846,7 @@ def create_assisted_onboarding_blueprint(
         record = None
         token = ""
         notifications_queued = True
+        membership_context = None
         try:
             record = session.query(AssistedOnboardingRequest).filter_by(
                 idempotency_key=idempotency_key,
@@ -1175,66 +1883,98 @@ def create_assisted_onboarding_blueprint(
                     })
                     response.headers["Retry-After"] = str(retry_after)
                     return response, 429
-                now = _now()
-                record_id = f"assisted_request_{uuid.uuid4().hex[:20]}"
-                reference = f"PG-ASSIST-{now:%Y}-{uuid.uuid4().hex[:10].upper()}"
-                token = _tracking_token(secret, record_id, idempotency_key)
-                try:
-                    encrypted_details = encrypt_value(json.dumps(values, ensure_ascii=False))
-                except (ValueError, TypeError):
-                    if reservations:
-                        _release_hourly_reservations(hourly_limiter, reservations)
-                    current_app.logger.error("Assisted onboarding encryption configuration is unavailable.")
-                    return _error(
-                        "submission_unavailable",
-                        "We couldn't send your request. Please try again.",
-                        503,
+                if values["request_type"] == "membership_access":
+                    membership_context = _resolve_membership_access_context(session, values)
+                    if membership_context["outcome"] == "organization_unavailable":
+                        if reservations:
+                            _release_hourly_reservations(hourly_limiter, reservations)
+                        return _error(
+                            "organization_unavailable",
+                            "We couldn't verify the organization details. Check the name and registration number.",
+                            404,
+                        )
+                    if membership_context["outcome"] is not None:
+                        continue_submission = False
+                    else:
+                        continue_submission = True
+                else:
+                    continue_submission = True
+                if not continue_submission:
+                    session.rollback()
+                else:
+                    now = _now()
+                    record_id = f"assisted_request_{uuid.uuid4().hex[:20]}"
+                    reference = f"PG-ASSIST-{now:%Y}-{uuid.uuid4().hex[:10].upper()}"
+                    token = _tracking_token(secret, record_id, idempotency_key)
+                    try:
+                        encrypted_details = encrypt_value(json.dumps(values, ensure_ascii=False))
+                    except (ValueError, TypeError):
+                        if reservations:
+                            _release_hourly_reservations(hourly_limiter, reservations)
+                        current_app.logger.error("Assisted onboarding encryption configuration is unavailable.")
+                        return _error(
+                            "submission_unavailable",
+                            "We couldn't send your request. Please try again.",
+                            503,
+                        )
+                    duplicate_result = _find_possible_access_duplicate(session, values, secret)
+                    duplicate_match, organization_fingerprint, registration_fingerprint = duplicate_result
+                    record = AssistedOnboardingRequest(
+                        id=record_id,
+                        reference_number=reference,
+                        idempotency_key=idempotency_key,
+                        payload_fingerprint=fingerprint,
+                        idempotency_client_fingerprint=client_fingerprint,
+                        full_name=values["full_name"],
+                        work_email=values["work_email"],
+                        organization_name=values["organization_name"],
+                        request_type=values["request_type"],
+                        requested_role=values.get("requested_role", "owner"),
+                        requested_organization_id=(
+                            membership_context["organization"].id
+                            if membership_context and values["request_type"] == "membership_access"
+                            else None
+                        ),
+                        requester_user_id=(
+                            membership_context["account"].id
+                            if membership_context
+                            and values["request_type"] == "membership_access"
+                            and membership_context.get("account") is not None
+                            else None
+                        ),
+                        possible_duplicate=duplicate_match is not None,
+                        duplicate_reference=duplicate_match["reference"] if duplicate_match else None,
+                        duplicate_match_reasons=duplicate_match["reasons"] if duplicate_match else [],
+                        organization_name_fingerprint=organization_fingerprint,
+                        registration_number_fingerprint=registration_fingerprint,
+                        status="RECEIVED",
+                        encrypted_details=encrypted_details,
+                        tracking_token_hash=hashlib.sha256(token.encode("utf-8")).hexdigest(),
+                        tracking_expires_at=now + timedelta(days=90),
+                        consent_at=now,
+                        created_at=now,
+                        updated_at=now,
                     )
-                duplicate_result = _find_possible_access_duplicate(session, values, secret)
-                duplicate_match, organization_fingerprint, registration_fingerprint = duplicate_result
-                record = AssistedOnboardingRequest(
-                    id=record_id,
-                    reference_number=reference,
-                    idempotency_key=idempotency_key,
-                    payload_fingerprint=fingerprint,
-                    idempotency_client_fingerprint=client_fingerprint,
-                    full_name=values["full_name"],
-                    work_email=values["work_email"],
-                    organization_name=values["organization_name"],
-                    request_type=values["request_type"],
-                    possible_duplicate=duplicate_match is not None,
-                    duplicate_reference=duplicate_match["reference"] if duplicate_match else None,
-                    duplicate_match_reasons=duplicate_match["reasons"] if duplicate_match else [],
-                    organization_name_fingerprint=organization_fingerprint,
-                    registration_number_fingerprint=registration_fingerprint,
-                    status="RECEIVED",
-                    encrypted_details=encrypted_details,
-                    tracking_token_hash=hashlib.sha256(token.encode("utf-8")).hexdigest(),
-                    tracking_expires_at=now + timedelta(days=90),
-                    consent_at=now,
-                    created_at=now,
-                    updated_at=now,
-                )
-                session.add(record)
-                _record_request_event(
-                    session,
-                    request_id=record_id,
-                    event_type="request_received",
-                    idempotency_key="request-received",
-                    to_status="RECEIVED",
-                    details={"request_type": values["request_type"]},
-                )
-                if duplicate_match:
+                    session.add(record)
                     _record_request_event(
                         session,
                         request_id=record_id,
-                        event_type="possible_duplicate_flagged",
-                        idempotency_key="possible-duplicate-flagged",
-                        details={
-                            "matched_reference": duplicate_match["reference"],
-                            "match_reasons": duplicate_match["reasons"],
-                        },
+                        event_type="request_received",
+                        idempotency_key="request-received",
+                        to_status="RECEIVED",
+                        details={"request_type": values["request_type"]},
                     )
+                    if duplicate_match:
+                        _record_request_event(
+                            session,
+                            request_id=record_id,
+                            event_type="possible_duplicate_flagged",
+                            idempotency_key="possible-duplicate-flagged",
+                            details={
+                                "matched_reference": duplicate_match["reference"],
+                                "match_reasons": duplicate_match["reasons"],
+                            },
+                        )
             else:
                 token = _tracking_token(secret, record.id, idempotency_key)
             if record is not None:
@@ -1246,6 +1986,40 @@ def create_assisted_onboarding_blueprint(
                 idempotency_key=idempotency_key,
             ).one_or_none()
             if existing is None:
+                if values["request_type"] == "membership_access" and membership_context:
+                    organization_id = membership_context["organization_id"]
+                    with session_factory() as duplicate_session:
+                        concurrent_request = duplicate_session.query(
+                            AssistedOnboardingRequest,
+                        ).filter(
+                            AssistedOnboardingRequest.requested_organization_id == organization_id,
+                            func.lower(func.trim(AssistedOnboardingRequest.work_email)) == values["work_email"],
+                            AssistedOnboardingRequest.request_type == "membership_access",
+                            AssistedOnboardingRequest.status.in_(_OPEN_MEMBERSHIP_REQUEST_STATUSES),
+                        ).order_by(AssistedOnboardingRequest.created_at.asc()).first()
+                        concurrent_context = ({
+                            "outcome": "pending_request",
+                            "organization_id": organization_id,
+                            "organization_name": concurrent_request.organization_name,
+                            "request_id": concurrent_request.id,
+                            "request_reference": concurrent_request.reference_number,
+                            "request_idempotency_key": concurrent_request.idempotency_key,
+                        } if concurrent_request else None)
+                    if concurrent_context is not None:
+                        sent = _queue_membership_access_outcome_email(
+                            session_factory,
+                            provider,
+                            values,
+                            concurrent_context,
+                            secret,
+                        )
+                        response = jsonify({
+                            "status": "received",
+                            "confirmation_sent": sent,
+                            "message": "Check your email for secure next steps.",
+                        })
+                        response.headers["Cache-Control"] = "private, no-store"
+                        return response, 202
                 if reservations:
                     _release_hourly_reservations(hourly_limiter, reservations)
                 current_app.logger.error("Assisted onboarding request persistence failed (integrity error).")
@@ -1271,7 +2045,41 @@ def create_assisted_onboarding_blueprint(
         finally:
             session.close()
 
+        if membership_context is not None and membership_context["outcome"] is not None:
+            notifications_queued = _queue_membership_access_outcome_email(
+                session_factory,
+                provider,
+                values,
+                membership_context,
+                secret,
+            )
+            response = jsonify({
+                "status": "received",
+                "confirmation_sent": notifications_queued,
+                "message": "Check your email for secure next steps.",
+            })
+            response.headers["Cache-Control"] = "private, no-store"
+            return response, 202
+
         if record is not None:
+            if record.request_type == "membership_access":
+                notifications_queued = _queue_membership_access_request_notifications(
+                    session_factory,
+                    provider,
+                    record,
+                    token,
+                    values,
+                    record.requested_organization_id,
+                )
+                response = jsonify({
+                    "status": "received",
+                    "reference": record.reference_number,
+                    "tracking_token": token,
+                    "notifications_queued": notifications_queued,
+                })
+                response.headers["Cache-Control"] = "private, no-store"
+                return response, 202
+
             catalog_key = (
                 "new_organization_submission"
                 if record.request_type == "access_application"
@@ -1284,6 +2092,8 @@ def create_assisted_onboarding_blueprint(
                     template_id=f"email.catalog.{catalog_key}",
                     correlation_id=record.id,
                 ).first() is not None
+                _queue_access_request_in_app_notifications(catalog_session, record)
+                catalog_session.commit()
             notifications_queued = _queue_request_emails(
                 session_factory,
                 provider,
@@ -1335,17 +2145,23 @@ def create_assisted_onboarding_blueprint(
                     "request_received",
                     "request_updated",
                     "customer_information_added",
+                    "request_expired",
                     "case_created",
+                    "organization_request_approved",
+                    "organization_request_rejected",
+                    "organization_request_information_requested",
+                    "request_fulfilled",
                 }),
             ).order_by(AssistedOnboardingRequestEvent.created_at.asc()).all()
             return jsonify({
                 "reference": record.reference_number,
                 "organization_name": record.organization_name,
+                "request_type": record.request_type,
                 "status": record.status,
                 "submitted_at": record.created_at.isoformat(),
                 "updated_at": record.updated_at.isoformat(),
                 "customer_visible_update": record.customer_visible_update,
-                "next_action": _status_next_action(record.status),
+                "next_action": _request_next_action(record),
                 "timeline": [{
                     "event_type": event.event_type,
                     "from_status": event.from_status,
@@ -1466,7 +2282,7 @@ def create_assisted_onboarding_blueprint(
                 status = record.status
                 updated_at = event.created_at.isoformat()
             else:
-                if record.status in {"CLOSED", "DUPLICATE", "SPAM"}:
+                if record.status in {"CLOSED", "CANCELLED", "EXPIRED", "DUPLICATE", "SPAM"}:
                     return _error("request_closed", "This request is closed. Contact PesaGuard support for help.", 409)
                 try:
                     details = json.loads(decrypt_value(record.encrypted_details))
@@ -1552,6 +2368,26 @@ def create_assisted_onboarding_blueprint(
         duplicate_filter = str(request.args.get("possible_duplicate") or "").strip().lower()
         if duplicate_filter and duplicate_filter not in {"true", "false"}:
             return _error("invalid_duplicate_filter", "Choose a valid duplicate filter.", 400)
+        search = str(request.args.get("search") or "").strip()
+        organization = str(request.args.get("organization") or "").strip()
+        organization = str(request.args.get("organization") or "").strip()
+        requested_role = str(request.args.get("requested_role") or "").strip().lower()
+        if len(search) > 120 or len(organization) > 200:
+            return _error("invalid_search", "Use 120 characters or fewer.", 400)
+        if len(organization) > 200:
+            return _error("invalid_organization_filter", "Use 200 characters or fewer.", 400)
+        if requested_role and requested_role not in {"owner", "analyst", "auditor"}:
+            return _error("invalid_requested_role", "Choose a valid requested role.", 400)
+        submitted_after = str(request.args.get("submitted_after") or "").strip()
+        submitted_before = str(request.args.get("submitted_before") or "").strip()
+        try:
+            after_date = datetime.strptime(submitted_after, "%Y-%m-%d").replace(tzinfo=timezone.utc) if submitted_after else None
+            before_date = datetime.strptime(submitted_before, "%Y-%m-%d").replace(tzinfo=timezone.utc) + timedelta(days=1) if submitted_before else None
+        except ValueError:
+            return _error("invalid_date_filter", "Choose valid submission dates.", 400)
+        sort = str(request.args.get("sort") or "newest").strip()
+        if sort not in {"newest", "oldest", "organization"}:
+            return _error("invalid_sort", "Choose a valid sort order.", 400)
         try:
             limit = min(100, max(1, int(request.args.get("limit", "50"))))
             offset = max(0, int(request.args.get("offset", "0")))
@@ -1571,8 +2407,52 @@ def create_assisted_onboarding_blueprint(
                 query = query.filter_by(reference_number=reference)
             if duplicate_filter:
                 query = query.filter_by(possible_duplicate=duplicate_filter == "true")
+            if requested_role:
+                query = query.filter_by(requested_role=requested_role)
+            if organization:
+                escaped_organization = organization.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                query = query.filter(
+                    AssistedOnboardingRequest.organization_name.ilike(
+                        f"%{escaped_organization}%",
+                        escape="\\",
+                    ),
+                )
+            if after_date:
+                query = query.filter(AssistedOnboardingRequest.created_at >= after_date)
+            if before_date:
+                query = query.filter(AssistedOnboardingRequest.created_at < before_date)
+            if search:
+                escaped = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                pattern = f"%{escaped}%"
+                query = query.filter(or_(
+                    AssistedOnboardingRequest.full_name.ilike(pattern, escape="\\"),
+                    AssistedOnboardingRequest.work_email.ilike(pattern, escape="\\"),
+                    AssistedOnboardingRequest.organization_name.ilike(pattern, escape="\\"),
+                    AssistedOnboardingRequest.reference_number.ilike(pattern, escape="\\"),
+                ))
+            if organization:
+                escaped_organization = organization.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                query = query.filter(AssistedOnboardingRequest.organization_name.ilike(
+                    f"%{escaped_organization}%", escape="\\",
+                ))
             total = query.count()
-            rows = query.order_by(AssistedOnboardingRequest.created_at.desc()).offset(offset).limit(limit).all()
+            ordering = (
+                AssistedOnboardingRequest.organization_name.asc()
+                if sort == "organization"
+                else AssistedOnboardingRequest.created_at.asc()
+                if sort == "oldest"
+                else AssistedOnboardingRequest.created_at.desc()
+            )
+            rows = query.order_by(ordering, AssistedOnboardingRequest.id.asc()).offset(offset).limit(limit).all()
+            reviewer_by_request = {}
+            if rows:
+                events = session.query(AssistedOnboardingRequestEvent).filter(
+                    AssistedOnboardingRequestEvent.request_id.in_([row.id for row in rows]),
+                    AssistedOnboardingRequestEvent.event_type == "reviewer_assigned",
+                ).order_by(AssistedOnboardingRequestEvent.created_at.desc()).all()
+                for event in events:
+                    if event.request_id not in reviewer_by_request:
+                        reviewer_by_request[event.request_id] = (event.details or {}).get("reviewer_email")
             status_counts = {
                 row_status: count
                 for row_status, count in session.query(
@@ -1586,20 +2466,161 @@ def create_assisted_onboarding_blueprint(
                     "reference": item.reference_number,
                     "full_name": item.full_name,
                     "email": item.work_email,
+                    "phone": _request_phone_for_admin_list(item),
                     "organization_name": item.organization_name,
                     "request_type": item.request_type or "legacy",
                     "possible_duplicate": bool(item.possible_duplicate),
                     "duplicate_reference": item.duplicate_reference,
                     "duplicate_match_reasons": item.duplicate_match_reasons or [],
                     "status": item.status,
+                    "expires_at": (
+                        (item.updated_at + timedelta(days=ACCESS_REQUEST_EXPIRY_DAYS)).isoformat()
+                        if item.status in _EXPIRABLE_REQUEST_STATUSES else None
+                    ),
+                    "expired_at": item.expired_at.isoformat() if item.expired_at else None,
                     "created_at": item.created_at.isoformat(),
                     "updated_at": item.updated_at.isoformat(),
                     "converted": bool(item.converted_at),
+                    "requested_role": item.requested_role,
+                    "assigned_reviewer": reviewer_by_request.get(item.id),
                 } for item in rows],
                 "total": total,
                 "limit": limit,
                 "offset": offset,
                 "status_counts": status_counts,
+                "reviewers": [{
+                    "id": account.id,
+                    "name": account.username,
+                    "email": account.email,
+                } for account in session.query(UserAccount).filter_by(status="active").all()
+                    if AuthRBAC.has_role(account, "super-admin")
+                    and AuthRBAC.has_permission_for_roles(AuthRBAC.normalize_roles(account.roles), "manage:all_tenants")
+                    and isinstance(account.email, str) and account.email.strip()],
+            }), 200
+
+    @blueprint.get("/admin/assisted-requests/overview")
+    @rate_limit(max_requests_per_minute=60, endpoint_name="admin_assisted_onboarding_overview")
+    @require_auth("manage:all_tenants")
+    def assisted_requests_overview():
+        actionable_statuses = {
+            "RECEIVED",
+            "CONTACT_PENDING",
+            "CONTACTED",
+            "IN_PROGRESS",
+            "ON_HOLD",
+            "APPROVED",
+            "CONVERTED_TO_CASE",
+        }
+        with session_factory() as session:
+            status_counts = {
+                row_status: count
+                for row_status, count in session.query(
+                    AssistedOnboardingRequest.status,
+                    func.count(AssistedOnboardingRequest.id),
+                ).group_by(AssistedOnboardingRequest.status).all()
+            }
+            recent_requests = session.query(AssistedOnboardingRequest).order_by(
+                AssistedOnboardingRequest.created_at.desc(),
+                AssistedOnboardingRequest.id.asc(),
+            ).limit(8).all()
+            recent_events = session.query(
+                AssistedOnboardingRequestEvent,
+                AssistedOnboardingRequest.reference_number,
+            ).join(
+                AssistedOnboardingRequest,
+                AssistedOnboardingRequest.id == AssistedOnboardingRequestEvent.request_id,
+            ).order_by(
+                AssistedOnboardingRequestEvent.created_at.desc(),
+                AssistedOnboardingRequestEvent.id.desc(),
+            ).limit(10).all()
+            latest_assignments = session.query(
+                AssistedOnboardingRequestEvent.request_id,
+                func.max(AssistedOnboardingRequestEvent.created_at).label("assigned_at"),
+            ).filter(
+                AssistedOnboardingRequestEvent.event_type == "reviewer_assigned",
+            ).group_by(AssistedOnboardingRequestEvent.request_id).subquery()
+            assignment_events = session.query(
+                AssistedOnboardingRequestEvent.request_id,
+                AssistedOnboardingRequestEvent.details,
+                AssistedOnboardingRequestEvent.created_at,
+                AssistedOnboardingRequestEvent.id,
+            ).join(
+                latest_assignments,
+                (AssistedOnboardingRequestEvent.request_id == latest_assignments.c.request_id)
+                & (AssistedOnboardingRequestEvent.created_at == latest_assignments.c.assigned_at),
+            ).join(
+                AssistedOnboardingRequest,
+                AssistedOnboardingRequest.id == AssistedOnboardingRequestEvent.request_id,
+            ).filter(
+                AssistedOnboardingRequest.status.in_(actionable_statuses),
+                AssistedOnboardingRequestEvent.event_type == "reviewer_assigned",
+            ).order_by(
+                AssistedOnboardingRequestEvent.created_at.desc(),
+                AssistedOnboardingRequestEvent.id.desc(),
+            ).all()
+            reviewer_counts: dict[str, int] = {}
+            assigned_request_ids: set[str] = set()
+            for request_id, event_details, _created_at, _event_id in assignment_events:
+                if request_id in assigned_request_ids:
+                    continue
+                assigned_request_ids.add(request_id)
+                reviewer_id = (event_details or {}).get("reviewer_id")
+                if isinstance(reviewer_id, str) and reviewer_id:
+                    reviewer_counts[reviewer_id] = reviewer_counts.get(reviewer_id, 0) + 1
+            reviewer_accounts = {
+                account.id: account
+                for account in session.query(UserAccount).filter(
+                    UserAccount.id.in_(reviewer_counts.keys()),
+                    UserAccount.status == "active",
+                ).all()
+            } if reviewer_counts else {}
+            actor_ids = {
+                event.actor_user_id
+                for event, _reference in recent_events
+                if isinstance(event.actor_user_id, str) and event.actor_user_id
+            }
+            actors = {
+                account.id: account.username
+                for account in session.query(UserAccount).filter(
+                    UserAccount.id.in_(actor_ids),
+                ).all()
+            } if actor_ids else {}
+            unassigned_count = sum(
+                status_counts.get(status, 0) for status in actionable_statuses
+            ) - sum(reviewer_counts.values())
+            return jsonify({
+                "total": sum(status_counts.values()),
+                "actionable": sum(status_counts.get(status, 0) for status in actionable_statuses),
+                "status_counts": status_counts,
+                "recent_requests": [{
+                    "id": item.id,
+                    "reference": item.reference_number,
+                    "full_name": item.full_name,
+                    "email": item.work_email,
+                    "organization_name": item.organization_name,
+                    "request_type": item.request_type or "legacy",
+                    "status": item.status,
+                    "created_at": item.created_at.isoformat(),
+                    "requested_role": item.requested_role,
+                } for item in recent_requests],
+                "review_workload": {
+                    "unassigned": max(0, unassigned_count),
+                    "reviewers": [{
+                        "id": reviewer_id,
+                        "name": reviewer_accounts[reviewer_id].username,
+                        "email": reviewer_accounts[reviewer_id].email,
+                        "open_requests": count,
+                    } for reviewer_id, count in sorted(reviewer_counts.items())
+                        if reviewer_id in reviewer_accounts],
+                },
+                "recent_activity": [{
+                    "id": event.id,
+                    "reference": reference,
+                    "event_type": event.event_type,
+                    "actor_user_id": event.actor_user_id,
+                    "actor_name": actors.get(event.actor_user_id, "System"),
+                    "created_at": event.created_at.isoformat(),
+                } for event, reference in recent_events],
             }), 200
 
     @blueprint.get("/admin/assisted-requests/<request_id>")
@@ -1617,6 +2638,15 @@ def create_assisted_onboarding_blueprint(
             events = session.query(AssistedOnboardingRequestEvent).filter_by(
                 request_id=item.id,
             ).order_by(AssistedOnboardingRequestEvent.created_at.asc()).all()
+            actor_ids = {
+                event.actor_user_id
+                for event in events
+                if isinstance(event.actor_user_id, str) and event.actor_user_id
+            }
+            event_actors = {
+                account.id: account.username
+                for account in session.query(UserAccount).filter(UserAccount.id.in_(actor_ids)).all()
+            } if actor_ids else {}
             notification_warnings = []
             retried_warning_ids = {
                 event.details.get("warning_id")
@@ -1674,13 +2704,53 @@ def create_assisted_onboarding_blueprint(
             case = session.query(AssistedOnboardingCase).filter_by(
                 source_request_id=item.id,
             ).one_or_none()
+            organization_payload = None
+            if case is not None and case.organization_id:
+                organization = session.query(Organization).filter_by(
+                    id=case.organization_id,
+                    tenant_id=case.tenant_id,
+                ).one_or_none()
+                memberships = session.query(OrganizationMembership, UserAccount).join(
+                    UserAccount,
+                    (UserAccount.id == OrganizationMembership.user_id)
+                    & (UserAccount.tenant_id == OrganizationMembership.tenant_id),
+                ).filter(
+                    OrganizationMembership.organization_id == case.organization_id,
+                    OrganizationMembership.tenant_id == case.tenant_id,
+                    OrganizationMembership.active.is_(True),
+                ).order_by(OrganizationMembership.created_at.asc()).all()
+                organization_payload = None if organization is None else {
+                    "id": organization.id,
+                    "name": organization.name,
+                    "status": organization.status,
+                    "tenant_id": organization.tenant_id,
+                    "administrators": [{
+                        "user_id": account.id,
+                        "name": account.username,
+                        "email": account.email,
+                        "role": membership.role,
+                    } for membership, account in memberships],
+                }
             invitation_status = None
+            invitation_payload = None
             if case is not None and case.invitation_id:
                 invitation = session.query(OrganizationInvitation).filter_by(
                     id=case.invitation_id,
                     tenant_id=case.tenant_id,
                 ).one_or_none()
                 invitation_status = invitation.status if invitation is not None else None
+                if invitation is not None:
+                    invitation_payload = {
+                        "id": invitation.id,
+                        "email": invitation.email,
+                        "role": invitation.role,
+                        "status": invitation.status,
+                        "provider_status": invitation.provider_status,
+                        "created_at": invitation.created_at.isoformat(),
+                        "expires_at": invitation.expires_at.isoformat(),
+                        "accepted_at": invitation.accepted_at.isoformat() if invitation.accepted_at else None,
+                        "revoked_at": invitation.revoked_at.isoformat() if invitation.revoked_at else None,
+                    }
             notifications = (
                 session.query(CommunicationNotification, CommunicationOutboxEntry)
                 .outerjoin(
@@ -1714,21 +2784,34 @@ def create_assisted_onboarding_blueprint(
                     "email": item.work_email,
                     "organization_name": item.organization_name,
                     "request_type": item.request_type or "legacy",
+                    "requested_role": item.requested_role,
+                    "assigned_reviewer": next((
+                        (event.details or {}).get("reviewer_email") for event in reversed(events)
+                        if event.event_type == "reviewer_assigned"
+                    ), None),
                     "possible_duplicate": bool(item.possible_duplicate),
                     "duplicate_reference": item.duplicate_reference,
                     "duplicate_match_reasons": item.duplicate_match_reasons or [],
                     "status": item.status,
+                    "expires_at": (
+                        (item.updated_at + timedelta(days=ACCESS_REQUEST_EXPIRY_DAYS)).isoformat()
+                        if item.status in _EXPIRABLE_REQUEST_STATUSES else None
+                    ),
+                    "expired_at": item.expired_at.isoformat() if item.expired_at else None,
                     "allowed_transitions": sorted(REQUEST_TRANSITIONS.get(item.status, set())),
                     "customer_visible_update": item.customer_visible_update,
                     "details": details,
                     "created_at": item.created_at.isoformat(),
                     "updated_at": item.updated_at.isoformat(),
                     "converted": bool(item.converted_at),
+                    "organization": organization_payload,
                     "notification_warnings": notification_warnings,
                     "case": None if case is None else {
                         "id": case.id,
+                        "organization_id": case.organization_id,
                         "status": case.status,
                         "invitation_status": invitation_status,
+                        **({"invitation": invitation_payload} if invitation_payload is not None else {}),
                     },
                     "notifications": [{
                         "id": notification.id,
@@ -1746,13 +2829,125 @@ def create_assisted_onboarding_blueprint(
                     } for notification, outbox in notifications],
                 },
                 "events": [{
+                    "id": event.id,
                     "event_type": event.event_type,
                     "from_status": event.from_status,
                     "to_status": event.to_status,
                     "actor_user_id": event.actor_user_id,
+                    "actor_name": event_actors.get(event.actor_user_id, "System"),
                     "created_at": event.created_at.isoformat(),
+                    "details": event.details if isinstance(event.details, dict) else {},
                 } for event in events],
             }), 200
+
+    @blueprint.post("/admin/assisted-requests/<request_id>/reviewer")
+    @rate_limit(max_requests_per_minute=30, endpoint_name="admin_assisted_request_reviewer")
+    @require_auth("manage:all_tenants")
+    def assign_assisted_request_reviewer(request_id: str):
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict) or set(payload) != {"reviewer_id"}:
+            return _error("invalid_reviewer_assignment", "Choose an active Super Admin reviewer.", 400)
+        reviewer_id = payload.get("reviewer_id")
+        if not isinstance(reviewer_id, str) or not reviewer_id.strip() or len(reviewer_id) > 128:
+            return _error("invalid_reviewer_assignment", "Choose an active Super Admin reviewer.", 400)
+        try:
+            idempotency_key = str(uuid.UUID(request.headers.get("Idempotency-Key", "").strip()))
+        except (ValueError, AttributeError):
+            return _error("invalid_idempotency_key", "Refresh the page and try again.", 400)
+        actor = _principal()
+        with session_factory() as session:
+            item = session.query(AssistedOnboardingRequest).filter_by(id=request_id).with_for_update().one_or_none()
+            if item is None:
+                return _error("request_not_found", "This request could not be found.", 404)
+            reviewer = session.query(UserAccount).filter_by(id=reviewer_id.strip(), status="active").one_or_none()
+            if reviewer is None or not AuthRBAC.has_role(reviewer, "super-admin") or not AuthRBAC.has_permission_for_roles(AuthRBAC.normalize_roles(reviewer.roles), "manage:all_tenants"):
+                return _error("reviewer_not_authorized", "Choose an active Super Admin reviewer.", 400)
+            event_key = f"reviewer-assignment:{idempotency_key}"
+            replay = session.query(AssistedOnboardingRequestEvent).filter_by(request_id=item.id, idempotency_key=event_key).one_or_none()
+            if replay is None:
+                _record_request_event(
+                    session, request_id=item.id, event_type="reviewer_assigned",
+                    idempotency_key=event_key, actor_user_id=_user_id(actor),
+                    from_status=item.status, to_status=item.status,
+                    details={"reviewer_id": reviewer.id, "reviewer_email": reviewer.email, "reviewer_name": reviewer.username},
+                )
+                session.commit()
+            return jsonify({"request_id": item.id, "reviewer_id": reviewer.id, "reviewer_email": reviewer.email, "idempotent_replay": replay is not None}), 200
+
+    @blueprint.post("/admin/assisted-requests/<request_id>/notes")
+    @rate_limit(max_requests_per_minute=30, endpoint_name="admin_assisted_request_internal_note")
+    @require_auth("manage:all_tenants")
+    def add_assisted_request_internal_note(request_id: str):
+        payload = request.get_json(silent=True)
+        note = payload.get("note") if isinstance(payload, dict) and set(payload) == {"note"} else None
+        if not isinstance(note, str) or not note.strip() or len(note.strip()) > 4000:
+            return _error("invalid_internal_note", "Enter an internal note of 1 to 4,000 characters.", 400)
+        try:
+            idempotency_key = str(uuid.UUID(request.headers.get("Idempotency-Key", "").strip()))
+        except (ValueError, AttributeError):
+            return _error("invalid_idempotency_key", "Refresh the page and try again.", 400)
+        actor = _principal()
+        with session_factory() as session:
+            item = session.query(AssistedOnboardingRequest).filter_by(id=request_id).with_for_update().one_or_none()
+            if item is None:
+                return _error("request_not_found", "This request could not be found.", 404)
+            event_key = f"internal-note:{idempotency_key}"
+            replay = session.query(AssistedOnboardingRequestEvent).filter_by(request_id=item.id, idempotency_key=event_key).one_or_none()
+            if replay is None:
+                _record_request_event(
+                    session, request_id=item.id, event_type="internal_note_added",
+                    idempotency_key=event_key, actor_user_id=_user_id(actor),
+                    from_status=item.status, to_status=item.status,
+                    details={"note": note.strip()},
+                )
+                session.commit()
+            return jsonify({"request_id": item.id, "event_id": replay.id if replay else None, "idempotent_replay": replay is not None}), 201
+
+    @blueprint.post("/admin/assisted-requests/<request_id>/reopen")
+    @rate_limit(max_requests_per_minute=30, endpoint_name="admin_assisted_request_reopen")
+    @require_auth("manage:all_tenants")
+    def reopen_assisted_request(request_id: str):
+        payload = request.get_json(silent=True)
+        reason = payload.get("reason") if isinstance(payload, dict) and set(payload) == {"reason"} else None
+        if not isinstance(reason, str) or not reason.strip() or len(reason.strip()) > 1000:
+            return _error("reopen_reason_required", "Enter a reason of 1 to 1,000 characters.", 400)
+        try:
+            idempotency_key = str(uuid.UUID(request.headers.get("Idempotency-Key", "").strip()))
+        except (ValueError, AttributeError):
+            return _error("invalid_idempotency_key", "Refresh the page and try again.", 400)
+        actor = _principal()
+        with session_factory() as session:
+            item = session.query(AssistedOnboardingRequest).filter_by(id=request_id).with_for_update().one_or_none()
+            if item is None:
+                return _error("request_not_found", "This request could not be found.", 404)
+            event_key = f"request-reopened:{idempotency_key}"
+            replay = session.query(AssistedOnboardingRequestEvent).filter_by(request_id=item.id, idempotency_key=event_key).one_or_none()
+            if replay is not None:
+                return jsonify({"request_id": item.id, "status": item.status, "idempotent_replay": True}), 200
+            if item.status not in {"CLOSED", "CANCELLED", "EXPIRED", "REJECTED"}:
+                return _error("request_not_reopenable", "This request status cannot be reopened.", 409)
+            before = item.status
+            item.status = "IN_PROGRESS"
+            item.expired_at = None
+            item.customer_visible_update = reason.strip()
+            item.updated_at = _now()
+            notification_queued = False
+            try:
+                with session.begin_nested():
+                    notification_queued = _enqueue_customer_status_email(
+                        session, provider, item, update_id=idempotency_key,
+                        message=_customer_status_email_payload(item, update_id=idempotency_key),
+                    )
+            except (SQLAlchemyError, ValueError) as error:
+                logger.error("Assisted request reopen notification could not be queued (request_id=%s error_type=%s).", item.id, type(error).__name__)
+            _record_request_event(
+                session, request_id=item.id, event_type="request_reopened",
+                idempotency_key=event_key, actor_user_id=_user_id(actor),
+                from_status=before, to_status=item.status,
+                details={"reason": reason.strip(), "notification_queued": notification_queued},
+            )
+            session.commit()
+            return jsonify({"request_id": item.id, "status": item.status, "notification_queued": notification_queued, "idempotent_replay": False}), 200
 
     @blueprint.post("/admin/assisted-requests/<request_id>/notifications/<notification_id>/retry")
     @require_auth("manage:all_tenants")
@@ -2075,12 +3270,12 @@ def create_assisted_onboarding_blueprint(
             return _error("invalid_customer_update", "Use 1,000 characters or fewer.", 400)
         if (
             isinstance(requested_status, str)
-            and requested_status.upper() in {"APPROVED", "REJECTED", "ON_HOLD"}
+            and requested_status.upper() in {"APPROVED", "REJECTED", "ON_HOLD", "CLOSED", "CANCELLED"}
             and (not isinstance(update, str) or not update.strip())
         ):
             return _error(
                 "decision_update_required",
-                "Add a customer-visible explanation for this decision.",
+                "Add a customer-visible explanation for this decision or cancellation.",
                 400,
                 {"customer_visible_update": "Add the update that will be shared with the applicant."},
             )
@@ -2163,7 +3358,7 @@ def create_assisted_onboarding_blueprint(
                     } if not notification_queued and status_email_payload else {}),
                     "decision_reason": (
                         item.customer_visible_update
-                        if before != item.status and item.status in {"APPROVED", "REJECTED", "ON_HOLD"}
+                        if before != item.status and item.status in {"APPROVED", "REJECTED", "ON_HOLD", "CLOSED", "CANCELLED"}
                         else None
                     ),
                 },

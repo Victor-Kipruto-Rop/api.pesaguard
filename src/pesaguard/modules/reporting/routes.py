@@ -4,21 +4,30 @@ from __future__ import annotations
 
 import csv
 import io
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from flask import Flask, jsonify, request, send_file
+from sqlalchemy import and_, or_
 
-from pesaguard.modules.identity.auth_rbac import require_auth
-from pesaguard_backend_pipeline.models import Discrepancy
+from pesaguard.modules.identity.auth_rbac import get_current_user, require_auth
+from pesaguard_backend_pipeline.action_audit import ActionAuditRecord, persist_audit_event
+from pesaguard_backend_pipeline.models import Discrepancy, ReconciliationMatch, Transaction
+from pesaguard_backend_pipeline.workflow_models import TenantWorkflowRecord
+from pesaguard.modules.exceptions.routes import (
+    iso_day_boundary,
+    organization_scoped_discrepancy_query,
+)
 
 
 @dataclass(frozen=True)
 class ReportingRouteDependencies:
     session_factory: Callable[[], Any]
     current_tenant_id: Callable[[], str | None]
+    organization_scope: Callable[[Any, str], tuple[str | None, Any]]
     build_sla_context: Callable[[Discrepancy], dict[str, Any]]
     normalize_datetime: Callable[[Any], datetime | None]
     query_int: Callable[[str, int, int, int], tuple[Any, Any]]
@@ -169,13 +178,17 @@ def register_reporting_routes(
             session.close()
 
     @app.route("/discrepancies/export/csv", methods=["GET"])
-    @require_auth("read:discrepancies")
+    @require_auth("generate:reports")
     def export_discrepancies_csv():
         status = request.args.get("status", "").strip()
         severity = request.args.get("severity", "").strip()
         resolved = request.args.get("resolved", "").strip()
         anomaly_type = request.args.get("anomaly_type", "").strip()
         query_text = request.args.get("q", "").strip()
+        assignee = request.args.get("assignee", "").strip()
+        run_id = request.args.get("run_id", "").strip()
+        start_text = request.args.get("start_date", "").strip()
+        end_text = request.args.get("end_date", "").strip()
         tenant_id = dependencies.current_tenant_id()
         if not tenant_id:
             return jsonify({
@@ -188,7 +201,7 @@ def register_reporting_routes(
             {
                 "needs_review", "assigned", "resolved", "open", "closed", "pending",
                 "reviewed", "escalated", "missing_payment", "missing_transaction",
-                "amount_mismatch", "duplicate",
+                "amount_mismatch", "duplicate", "unassigned",
             },
         )
         if error:
@@ -208,22 +221,67 @@ def register_reporting_routes(
                 "error": "invalid_parameter",
                 "message": "anomaly_type must be 100 characters or fewer.",
             }), 400
-        if len(query_text) > 200:
+        if (
+            len(query_text) > 200
+            or len(assignee) > 128
+            or len(run_id) > 128
+        ):
             return jsonify({
                 "error": "invalid_parameter",
-                "message": "q must be 200 characters or fewer.",
+                "message": "Exception filters exceed their permitted length.",
+            }), 400
+        start_at = iso_day_boundary(start_text, end=False)
+        end_before = iso_day_boundary(end_text, end=True)
+        if (start_text and start_at is None) or (end_text and end_before is None):
+            return jsonify({
+                "error": "invalid_parameter",
+                "message": "Dates must use the YYYY-MM-DD format.",
+            }), 400
+        if start_at and end_before and start_at >= end_before:
+            return jsonify({
+                "error": "invalid_parameter",
+                "message": "start_date must be on or before end_date.",
             }), 400
 
         session = dependencies.session_factory()
         try:
-            rows = session.query(Discrepancy).filter(
-                Discrepancy.tenant_id == tenant_id
-            )
-            if status:
-                rows = rows.filter(
-                    (Discrepancy.anomaly_type == status)
-                    | (Discrepancy.status == status)
+            organization_id = None
+            if request.args.get("scope", "").strip() == "organization":
+                organization_id, scope_error = dependencies.organization_scope(session, tenant_id)
+                if scope_error:
+                    return scope_error
+                if not organization_id:
+                    return jsonify({
+                        "error": "organization_scope_required",
+                        "message": "An active organization scope is required.",
+                    }), 403
+                rows = organization_scoped_discrepancy_query(
+                    session, tenant_id, organization_id
                 )
+            else:
+                rows = session.query(Discrepancy).outerjoin(
+                    Transaction,
+                    and_(
+                        Transaction.id == Discrepancy.source_transaction_id,
+                        Transaction.tenant_id == Discrepancy.tenant_id,
+                    ),
+                ).filter(Discrepancy.tenant_id == tenant_id)
+            if status:
+                if organization_id and status == "assigned":
+                    rows = rows.filter(Discrepancy.assignee.isnot(None), Discrepancy.assignee != "")
+                elif organization_id and status == "unassigned":
+                    rows = rows.filter(or_(Discrepancy.assignee.is_(None), Discrepancy.assignee == ""))
+                elif organization_id and status == "open":
+                    rows = rows.filter(Discrepancy.resolved.is_(False))
+                elif organization_id and status == "resolved":
+                    rows = rows.filter(Discrepancy.resolved.is_(True))
+                elif organization_id:
+                    rows = rows.filter(Discrepancy.status == status)
+                else:
+                    rows = rows.filter(
+                        (Discrepancy.anomaly_type == status)
+                        | (Discrepancy.status == status)
+                    )
             if severity:
                 rows = rows.filter(Discrepancy.severity == severity)
             if anomaly_type:
@@ -232,6 +290,42 @@ def register_reporting_routes(
                 rows = rows.filter(Discrepancy.resolved.is_(False))
             elif resolved == "resolved":
                 rows = rows.filter(Discrepancy.resolved.is_(True))
+            if assignee:
+                rows = rows.filter(Discrepancy.assignee == assignee)
+            if run_id:
+                valid_run_ids = session.query(TenantWorkflowRecord.id).filter(
+                    TenantWorkflowRecord.tenant_id == tenant_id,
+                    TenantWorkflowRecord.domain == "reconciliation_run",
+                    TenantWorkflowRecord.id == run_id,
+                )
+                matched_transaction_ids = session.query(ReconciliationMatch.transaction_id).join(
+                    Transaction,
+                    and_(
+                        Transaction.id == ReconciliationMatch.transaction_id,
+                        Transaction.tenant_id == ReconciliationMatch.tenant_id,
+                    ),
+                ).filter(
+                    ReconciliationMatch.tenant_id == tenant_id,
+                    ReconciliationMatch.reconciliation_run_id == run_id,
+                )
+                if organization_id:
+                    valid_run_ids = valid_run_ids.filter(
+                        TenantWorkflowRecord.organization_id == organization_id
+                    )
+                    matched_transaction_ids = matched_transaction_ids.filter(
+                        Transaction.organization_id == organization_id
+                    )
+                rows = rows.filter(or_(
+                    Discrepancy.source_reconciliation_run_id.in_(valid_run_ids),
+                    and_(
+                        Discrepancy.source_type == "transaction",
+                        Discrepancy.source_transaction_id.in_(matched_transaction_ids),
+                    ),
+                ))
+            if start_at:
+                rows = rows.filter(Discrepancy.detected_at >= start_at)
+            if end_before:
+                rows = rows.filter(Discrepancy.detected_at < end_before)
             if query_text:
                 escaped_query = (
                     query_text.replace("\\", "\\\\")
@@ -242,10 +336,20 @@ def register_reporting_routes(
                 rows = rows.filter(
                     (Discrepancy.id.ilike(like_term, escape="\\"))
                     | (Discrepancy.trans_id.ilike(like_term, escape="\\"))
-                    | (Discrepancy.anomaly_type.ilike(like_term, escape="\\"))
+                    | (Transaction.provider_transaction_id.ilike(like_term, escape="\\"))
+                    | (Transaction.external_reference.ilike(like_term, escape="\\"))
+                    | (Transaction.trans_id.ilike(like_term, escape="\\"))
                 )
 
-            items = rows.order_by(Discrepancy.detected_at.desc()).all()
+            items = rows.order_by(
+                Discrepancy.detected_at.desc(),
+                Discrepancy.id.desc(),
+            ).limit(5001).all()
+            if len(items) > 5000:
+                return jsonify({
+                    "error": "export_row_limit_exceeded",
+                    "message": "Narrow the filters to export at most 5,000 discrepancy records.",
+                }), 413
 
             text_buffer = io.StringIO()
             writer = csv.DictWriter(text_buffer, fieldnames=[
@@ -272,17 +376,85 @@ def register_reporting_routes(
                     "notes": dependencies.sanitize_csv_cell(item.notes or ""),
                 })
 
-            buffer = io.BytesIO(text_buffer.getvalue().encode("utf-8"))
+            csv_content = text_buffer.getvalue()
+            if len(csv_content.encode("utf-8")) > 20 * 1024 * 1024:
+                return jsonify({
+                    "error": "export_size_limit_exceeded",
+                    "message": "The generated CSV exceeds the maximum permitted size.",
+                }), 413
+            generated_at = datetime.now(UTC)
+            data_period = [
+                item.detected_at
+                for item in items
+                if item.detected_at is not None
+            ]
+            principal = get_current_user()
+            user_id = str(
+                getattr(principal, "user_id", None)
+                or getattr(principal, "id", None)
+                or getattr(principal, "client_id", None)
+                or ""
+            ).strip()
+            if not user_id:
+                return jsonify({
+                    "error": "authenticated_actor_required",
+                    "message": "A verified export requester could not be identified.",
+                }), 403
+            filters = {
+                "status": status or None,
+                "severity": severity or None,
+                "resolved": resolved or None,
+                "anomaly_type": anomaly_type or None,
+                "assignee": assignee or None,
+                "run_id": run_id or None,
+                "start_date": start_text or None,
+                "end_date": end_text or None,
+                "query_present": bool(query_text),
+            }
+            persist_audit_event(
+                session,
+                ActionAuditRecord(
+                    tenant_id=tenant_id,
+                    actor=user_id,
+                    actor_id=user_id,
+                    actor_type="user",
+                    action="report.export_generated",
+                    category="operations",
+                    outcome="success",
+                    resource_type="discrepancy_export",
+                    resource_id=f"export_{uuid.uuid4().hex}",
+                    idempotency_key=f"discrepancy-export:{uuid.uuid4().hex}",
+                    details={
+                        "reason": "Authorized discrepancy report export generated.",
+                        "filters": filters,
+                        "period_start": (
+                            min(data_period).isoformat() if data_period else None
+                        ),
+                        "period_end": (
+                            max(data_period).isoformat() if data_period else None
+                        ),
+                        "generated_at": generated_at.isoformat(),
+                        "row_count": len(items),
+                        "format": "csv",
+                    },
+                ),
+                event_type="report.export_generated",
+            )
+            session.commit()
+            buffer = io.BytesIO(csv_content.encode("utf-8"))
             buffer.seek(0)
-            return send_file(
+            response = send_file(
                 buffer,
                 mimetype="text/csv",
                 as_attachment=True,
                 download_name=(
                     "pesaguard_incidents_"
-                    f"{datetime.now(UTC).strftime('%Y%m%d_%H%M%S')}.csv"
+                    f"{generated_at.strftime('%Y%m%d_%H%M%S')}.csv"
                 ),
             )
+            response.headers["Cache-Control"] = "private, no-store"
+            response.headers["X-Content-Type-Options"] = "nosniff"
+            return response
         finally:
             session.close()
 

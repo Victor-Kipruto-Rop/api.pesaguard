@@ -7,8 +7,7 @@ from __future__ import annotations
 
 from typing import Any
 from email_branding import escape_email_value, render_branded_email
-
-STATUS_URL = "https://status.pesaguard.co.ke/"
+from communications.urls import is_url_for, status_url
 
 
 def render_status_email(event_type: str, payload: dict[str, Any]) -> tuple[str, str, str]:
@@ -40,7 +39,9 @@ def render_status_email(event_type: str, payload: dict[str, Any]) -> tuple[str, 
                 + escape_email_value(value)
                 + "</td></tr>"
             )
-    action_url = payload.get("action_url") or STATUS_URL
+    action_url = payload.get("action_url") or status_url("/")
+    if not is_url_for("status", action_url):
+        raise ValueError("Status email action URL must use the configured status origin.")
     action_label = payload.get("action_label") or "View PesaGuard status"
     button = (
         '<table role="presentation" cellspacing="0" cellpadding="0" border="0" style="margin-top:22px;"><tr><td bgcolor="#176b45" style="border-radius:9px;">'

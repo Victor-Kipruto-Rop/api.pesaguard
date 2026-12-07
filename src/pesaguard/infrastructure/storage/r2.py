@@ -102,6 +102,18 @@ class R2ObjectStore:
         except Exception as exc:
             raise R2StorageError("Cloudflare R2 stream read failed") from exc
 
+    def presign_get(self, object_key: str, *, expires_in: int = 300) -> str:
+        if not 1 <= expires_in <= 900:
+            raise ValueError("presigned download lifetime must be between 1 and 900 seconds")
+        try:
+            return self._client().generate_presigned_url(
+                "get_object",
+                Params={"Bucket": self.bucket, "Key": object_key},
+                ExpiresIn=expires_in,
+            )
+        except Exception as exc:
+            raise R2StorageError("Cloudflare R2 download URL generation failed") from exc
+
     def delete(self, object_key: str) -> None:
         try:
             self._client().delete_object(Bucket=self.bucket, Key=object_key)

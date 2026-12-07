@@ -89,8 +89,8 @@ def operation_context(monkeypatch):
     ingestion_calls = []
 
     class FakeIngestion:
-        def ingest_mpesa_operation(self, payload, *, tenant_id):
-            ingestion_calls.append((payload, tenant_id))
+        def ingest_mpesa_operation(self, payload, *, tenant_id, organization_id):
+            ingestion_calls.append((payload, tenant_id, organization_id))
             return SimpleNamespace(
                 result=ProcessResult.STORED,
                 envelope=SimpleNamespace(idempotency_key="operation-receipt-RCPT123"),
@@ -189,6 +189,7 @@ def test_operation_callbacks_authenticate_environment_match_and_replay_safely(op
     assert ingestion_calls[0][0]["transaction_type"] == "B2C"
     assert ingestion_calls[0][0]["currency"] == "KES"
     assert ingestion_calls[0][1] == "tenant-a"
+    assert ingestion_calls[0][2] == "org-a"
 
     duplicate, duplicate_status = operations.ingest_callback(
         "sandbox", "B2C", "result", captured["callback_token"], payload

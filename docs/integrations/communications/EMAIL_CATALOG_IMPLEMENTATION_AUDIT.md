@@ -2,21 +2,21 @@
 
 ## Executive result
 
-**No catalog email is verified end-to-end through provider delivery.** The canonical catalog contains 92 definitions. Eight onboarding transitions, public assisted-intake and access-application notices, verification-document review and approval-queue notices, durable onboarding provisioning-failure notices, team invitation acceptance/expiry, account email changes and user suspension/restoration, password changes, MFA activation/deactivation, materially new-device sign-ins, high-confidence suspicious sign-ins, organization lifecycle status changes, opted-in daily and weekly reconciliation summaries, reconciliation run start/completion events, verified-uploader receipt/validation/rejection notices, authorized investigation-case creation, assignment/reassignment, and significant status/resolution notices, support request receipt/assignment/update/resolution notices, terminal batch-import outcomes, M-Pesa configuration/validation/connection transitions (including a failed re-verification of a previously connected integration), terminal reconciliation failures, public service-incident open/update/resolution transitions, and approved scheduled-maintenance announcements now queue their matching catalog emails through the durable communications outbox. Verification and invitation-expiry reminders use dedicated secret-safe sender paths and stable provider idempotency keys. Their database attempt markers suppress duplicate scheduler runs, but they are not transactional delivery outboxes and cannot safely replay the same secret-bearing message after a process crash or uncertain provider outcome; see the reminder durability limitation below. Public-status messages require a confirmed subscriber and category opt-in, retain signed manage/unsubscribe links and one-click unsubscribe headers, and update monitor fingerprints in the same transaction as the outbox insert. The remaining catalog events have no production publisher identified, are protected by separate secure flows, or are gated. No staging send or inbox delivery was verified.
+**No catalog email is verified end-to-end through provider delivery.** The canonical catalog contains 93 definitions. Nine onboarding transitions, including cancellation with a linked restart draft, public assisted-intake and access-application notices, verification-document review and approval-queue notices, durable onboarding provisioning-failure notices, team invitation acceptance/expiry, account email changes and user suspension/restoration, password changes, MFA activation/deactivation, materially new-device sign-ins, high-confidence suspicious sign-ins, organization lifecycle status changes, opted-in daily and weekly reconciliation summaries, reconciliation run start/completion events, verified-uploader receipt/validation/rejection notices, authorized investigation-case creation, assignment/reassignment, and significant status/resolution notices, support request receipt/assignment/update/resolution notices, terminal batch-import outcomes, M-Pesa configuration/validation/connection transitions (including a failed re-verification of a previously connected integration), terminal reconciliation failures, public service-incident open/update/resolution transitions, and approved scheduled-maintenance announcements now queue their matching catalog emails through the durable communications outbox. Verification and invitation-expiry reminders use dedicated secret-safe sender paths and stable provider idempotency keys. Their database attempt markers suppress duplicate scheduler runs, but they are not transactional delivery outboxes and cannot safely replay the same secret-bearing message after a process crash or uncertain provider outcome; see the reminder durability limitation below. Public-status messages require a confirmed subscriber and category opt-in, retain signed manage/unsubscribe links and one-click unsubscribe headers, and update monitor fingerprints in the same transaction as the outbox insert. The remaining catalog events have no production publisher identified, are protected by separate secure flows, or are gated. No staging send or inbox delivery was verified.
 
 | Measure | Result |
 | --- | ---: |
-| Catalog notifications in the supplied specification | 92 |
+| Catalog notifications in the supplied specification | 93 |
 | Fully implemented end-to-end through the canonical catalog | 0 |
-| Partial: production catalog outbox trigger wired; delivery not verified | 49 |
+| Partial: production catalog outbox trigger wired; delivery not verified | 50 |
 | Partial: no production catalog publisher identified | 29 |
 | Protected: secret-bearing templates kept in separate flows | 6 |
 | Blocked: billing feature gate | 8 |
 | Current shared catalog design identifiers / layout-and-motif pairs | 1 / 1 |
-| Catalog previews available | 86 |
-| Catalog self-test-send eligible (permissions, verified identity and policy still apply) | 78 |
+| Catalog previews available | 87 |
+| Catalog self-test-send eligible (permissions, verified identity and policy still apply) | 79 |
 
-All 92 catalog entries now use the same simplified PesaGuard original design, identified as `PG-ORIGINAL`. The per-row design labels below are historical records from the superseded per-template layout matrix and are not current design metadata. The 78 preview/test-send eligible templates are designable samples, not proof that an event sends to its intended production audience. The six protected templates intentionally cannot be previewed or test-sent through Email Studio. The eight billing templates are preview-only until billing is implemented. The six protected live messages remain on dedicated secure flows and require separate visual parity verification.
+All 93 catalog entries now use the same simplified PesaGuard original design, identified as `PG-ORIGINAL`. The per-row design labels below are historical records from the superseded per-template layout matrix and are not current design metadata. The 79 preview/test-send eligible templates are designable samples, not proof that an event sends to its intended production audience. The six protected templates intentionally cannot be previewed or test-sent through Email Studio. The eight billing templates are preview-only until billing is implemented. The six protected live messages remain on dedicated secure flows and require separate visual parity verification.
 
 ## What ‘fully implemented’ means here
 
@@ -24,7 +24,7 @@ A notification counts as fully implemented only when the documented business tra
 
 ## Per-notification status
 
-Status applies to the canonical 92-event catalog, not to the existence of any similarly named standalone sender. ‘No publisher found’ means no production producer for that catalog key was found in the inspected code; it is not a claim that every separate legacy notification is absent.
+Status applies to the canonical 93-event catalog, not to the existence of any similarly named standalone sender. ‘No publisher found’ means no production producer for that catalog key was found in the inspected code; it is not a claim that every separate legacy notification is absent.
 
 | # | Category | Email | Catalog key | Design | Status | Finding / remaining work |
 | ---: | --- | --- | --- | --- | --- | --- |
@@ -120,10 +120,11 @@ Status applies to the canonical 92-event catalog, not to the existence of any si
 | 90 | Operations | Repeated email delivery failure | `email_delivery_failure` | `PG-E90` · Approval card / Editorial ticks | PARTIAL — catalog only | The outbox has retry/dead-letter thresholds and a verified platform-admin resolver, but the event specification explicitly forbids recursively sending another email to report email delivery failure; no separate in-app/on-call alert channel is defined. |
 | 91 | Operations | Platform security alert | `platform_security_alert` | `PG-E91` · Incident brief / Editorial ticks | PARTIAL — catalog only | Account-specific strong suspicious-sign-in notices are wired; no platform-wide security incident transition or role-checked security administrator roster exists. |
 | 92 | Digest | Daily platform operations digest | `daily_platform_operations_digest` | `PG-E92` · Report sheet / Editorial ticks | PARTIAL — catalog only | No scheduled digest job, defined operations metrics/period, or verified platform-operations recipient policy was identified. |
+| 93 | Onboarding | Application canceled | `organization_application_withdrawn` | `PG-ORIGINAL` | PARTIAL — catalog outbox wired | The authenticated applicant's withdrawal atomically marks the old application `WITHDRAWN`, creates one linked draft, and queues an idempotent cancellation email with an environment-aware `/onboarding` CTA. Provider delivery is unverified. |
 
 ## Implemented shared infrastructure (not sufficient to close the 92 event integrations)
 
-- The versioned catalog/specification and shared `PG-ORIGINAL` renderer exist; 86 entries can render safe previews. The historical per-row layout labels above are not active design variants.
+- The versioned catalog/specification and shared `PG-ORIGINAL` renderer exist; 87 entries can render safe previews. The historical per-row layout labels above are not active design variants.
 - The notification worker consumes `email.catalog` events and writes catalog email to the communications outbox. The shared mailer supports the provider lifecycle and delivery webhooks.
 - Email Studio test sends are server-bound to the signed-in user’s verified address; clients cannot choose a recipient, tenant, provider or arbitrary HTML. Billing test sends and secret-bearing flows are blocked.
 - The reference specification’s rule to keep routine callbacks, every transaction match, low-priority signals and ordinary job transitions out of email remains important; only meaningful transitions/thresholds should get producers.

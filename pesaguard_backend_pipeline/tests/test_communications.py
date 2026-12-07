@@ -12,7 +12,11 @@ from pesaguard_backend_pipeline.communications.application.notification_service 
 from pesaguard_backend_pipeline.communications.core.enums import CommunicationChannel, NotificationStatus
 from pesaguard_backend_pipeline.communications.core.interfaces import NotificationRequest
 from pesaguard_backend_pipeline.communications.core.exceptions import TransientCommunicationError
-from pesaguard_backend_pipeline.communications.models import CommunicationAttempt, CommunicationNotification
+from pesaguard_backend_pipeline.communications.models import (
+    CommunicationAttempt,
+    CommunicationNotification,
+    CommunicationWebhookEvent,
+)
 from pesaguard_backend_pipeline.communications.providers.africas_talking import AfricasTalkingProvider
 from pesaguard_backend_pipeline.communications.webhooks import process_delivery_webhook
 from pesaguard_backend_pipeline.communications.events import build_notification_event, discrepancy_notification_event
@@ -93,6 +97,40 @@ def test_notification_service_is_tenant_scoped_and_idempotent():
     assert first.status == NotificationStatus.ACCEPTED.value
 
 
+def test_notification_idempotency_key_cannot_be_reused_for_different_recipient_or_content():
+    session = _session()
+    service = NotificationService(session, AfricasTalkingProvider(FakeAfricasTalkingClient()))
+    original = NotificationRequest(
+        tenant_id="tenant-a",
+        recipient="0712345678",
+        message="Payment received",
+        idempotency_key="notification-1",
+    )
+    service.send(original)
+
+    with pytest.raises(ValueError, match="idempotency_key_conflict"):
+        service.send(NotificationRequest(
+            tenant_id="tenant-a",
+            recipient="+254700000001",
+            message="Payment received",
+            idempotency_key="notification-1",
+        ))
+    with pytest.raises(ValueError, match="idempotency_key_conflict"):
+        service.send(NotificationRequest(
+            tenant_id="tenant-a",
+            recipient="0712345678",
+            message="Different financial details",
+            idempotency_key="notification-1",
+        ))
+    with pytest.raises(ValueError, match="tenant_id is required"):
+        service.send(NotificationRequest(
+            tenant_id=" ",
+            recipient="0712345678",
+            message="Payment received",
+            idempotency_key="missing-tenant",
+        ))
+
+
 def test_notification_service_marks_transient_provider_failures_retryable():
     session = _session()
     service = NotificationService(
@@ -158,6 +196,43 @@ def test_delivery_webhook_rejects_invalid_signature():
         assert str(exc) == "invalid webhook signature"
     else:
         raise AssertionError("invalid webhook signature was accepted")
+
+
+def test_webhook_processing_error_is_sanitized_in_inbox(monkeypatch):
+    session = _session()
+    service = NotificationService(session, AfricasTalkingProvider(FakeAfricasTalkingClient()))
+    service.send(
+        NotificationRequest(
+            tenant_id="tenant-a",
+            recipient="0712345678",
+            message="Payment received",
+            idempotency_key="notification-1",
+        )
+    )
+    session.commit()
+
+    from pesaguard_backend_pipeline.communications import webhooks
+
+    def fail_processing(*args, **kwargs):
+        raise RuntimeError("provider details leaked-secret-value")
+
+    monkeypatch.setattr(webhooks, "_apply_delivery_payload", fail_processing)
+    body = json.dumps({"id": "event-processing-error", "messageId": "AT-1", "status": "Delivered"}).encode()
+    signature = hmac.new(b"webhook-secret", body, hashlib.sha256).hexdigest()
+
+    with pytest.raises(RuntimeError):
+        webhooks.process_delivery_webhook(
+            session,
+            body,
+            signature=signature,
+            secret="webhook-secret",
+        )
+
+    event = session.query(CommunicationWebhookEvent).filter_by(
+        provider_event_id="event-processing-error"
+    ).one()
+    assert event.last_error == "delivery_event_processing_failed"
+    assert "leaked-secret-value" not in event.last_error
 
 
 def test_notification_events_are_versioned_and_tenant_scoped():

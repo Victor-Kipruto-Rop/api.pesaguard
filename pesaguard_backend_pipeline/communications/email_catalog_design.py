@@ -9,9 +9,11 @@ from typing import Sequence
 try:
     from ..email_branding import render_branded_email
     from .email_design_tokens import EMAIL_DESIGN_TOKENS
+    from .urls import public_url
 except ImportError:
     from email_branding import render_branded_email
     from communications.email_design_tokens import EMAIL_DESIGN_TOKENS
+    from communications.urls import public_url
 
 
 # ---------------------------------------------------------------------------
@@ -294,6 +296,32 @@ _ONBOARDING_STORIES = {
         ),
         "next_title": "Your options",
     },
+    "organization_application_withdrawn": {
+        "layout": "application-withdrawal",
+        "accent": _FOREST,
+        "wash": "#EDF6F0",
+        "badge": "Application canceled",
+        "lead": (
+            "Your previous PesaGuard application was canceled at your request. A new "
+            "application draft is ready for you to continue. Review has stopped."
+        ),
+        "groups": (
+            ("Canceled application", (
+                "organization name",
+                "application reference",
+                "withdrawal timestamp",
+            )),
+            ("New application", (
+                "new application reference",
+            )),
+        ),
+        "next": (
+            "Continue the new application from the PesaGuard onboarding "
+            "page. Your previous application remains in the application history. "
+            "Your PesaGuard user account remains active; only this application was withdrawn."
+        ),
+        "next_title": "Continue onboarding",
+    },
     "organization_provisioning_started": {
         "layout": "provisioning-progress",
         "accent": _BLUE,
@@ -500,6 +528,7 @@ _COMPOSITION_LABELS = {
     "applicant_action": "Applicant action",
     "approval_milestone": "Approval milestone",
     "decision_notice": "Decision notice",
+    "application_withdrawal": "Application withdrawal",
     "provisioning_progress": "Provisioning progress",
     "workspace_activation": "Workspace activation",
     "lifecycle_update": "Lifecycle update",
@@ -542,6 +571,7 @@ _ONBOARDING_COMPOSITIONS = {
     "additional_information_required": "applicant_action",
     "organization_application_approved": "approval_milestone",
     "organization_application_rejected": "decision_notice",
+    "organization_application_withdrawn": "application_withdrawal",
     "organization_provisioning_started": "provisioning_progress",
     "organization_provisioned_successfully": "workspace_activation",
     "organization_provisioning_failed": "operations_incident",
@@ -571,6 +601,7 @@ _RENDERER_COMPOSITIONS = frozenset({
     "applicant_action",
     "approval_milestone",
     "decision_notice",
+    "application_withdrawal",
     "provisioning_progress",
     "workspace_activation",
     "lifecycle_update",
@@ -1030,6 +1061,12 @@ _NEXT_STEPS = {
 }
 
 _EVENT_NEXT_STEPS = {
+    "new_organization_submission": (
+        "Required action: review the request and verify the applicant and "
+        "organization details. Available actions: request additional "
+        "information, approve, or reject. Approval must continue through the "
+        "existing invitation process; this email does not grant workspace access."
+    ),
     "data_import_completed": (
         "A successful import does not mean records have been reconciled. "
         "Open the import results to review the processing outcome."
@@ -1378,9 +1415,14 @@ def _render_plain_content(
     event_reference: str | None,
     test_mode: bool,
     footer_links: Sequence[tuple[str, str]] = (),
+    onboarding_submission_confirmation: bool = False,
 ) -> str:
     spec = _design_spec(template_key)
     clean_fields = _compact_fields(fields)
+    is_access_request = template_key == "organization_application_submitted" and any(
+        _label_matches(label, "request type") and value.strip().casefold() == "access application"
+        for label, value in clean_fields
+    )
 
     output = [subject, ""]
 
@@ -1392,13 +1434,49 @@ def _render_plain_content(
         ))
 
     output.extend((
-        f"Hello {recipient_name or 'there'},",
+        f"Hi {(recipient_name or 'there').strip().split(' ', 1)[0]},"
+        if is_access_request
+        else "Hello Super Admin,"
+        if template_key == "new_organization_submission"
+        else f"Hello {recipient_name or 'there'},",
         "",
-        spec.lead,
+        (
+            f"We've received your application to set up {dict(clean_fields).get('Organization name', 'your organization')} on PesaGuard."
+            if is_access_request
+            else "Your organization’s onboarding has been successfully completed, "
+            "and your application has been submitted to PesaGuard."
+            if onboarding_submission_confirmation
+            else spec.lead
+        ),
         "",
     ))
 
-    for heading, entries in _field_groups(spec, clean_fields):
+    if is_access_request:
+        first_name = (recipient_name or "there").strip().split(" ", 1)[0]
+        fields_by_label = {label: value for label, value in clean_fields}
+        output.extend((
+            "Your organization application has been successfully submitted and is under review by PesaGuard.",
+            "", "Request details",
+            f"Request reference: {fields_by_label.get('Request reference', fields_by_label.get('Application reference', event_reference or ''))}",
+            f"Organization: {fields_by_label.get('Organization name', '')}",
+            f"Requested role: {fields_by_label.get('Requested role', 'Owner')}",
+            f"Submission date: {fields_by_label.get('Submission date', fields_by_label.get('Submission Date', ''))}",
+            "Status: Under review", "", "What happens next?",
+            "PesaGuard's onboarding team will review your organization details. You will receive an email when a decision is made or if additional information is required.",
+            "", "Submitting an application does not activate a workspace. Access will be available after approval and completion of the owner invitation process.",
+            "", "You can use your request reference when contacting PesaGuard support about this submission.",
+            "", "Regards,", "PesaGuard Team", "https://www.pesaguard.co.ke",
+            "Need help? support@pesaguard.co.ke", "",
+        ))
+    field_groups = (
+        []
+        if is_access_request
+        else
+        [("Application Details", clean_fields)]
+        if onboarding_submission_confirmation
+        else _field_groups(spec, clean_fields)
+    )
+    for heading, entries in field_groups:
         output.append(heading)
         output.extend(
             f"{label}: {value}"
@@ -1412,14 +1490,48 @@ def _render_plain_content(
             "",
         ))
 
-    output.extend((
-        spec.next_step and "Next step",
-        spec.next_step,
-        "",
-        f"{cta_label}: {action_url}",
-    ))
+    if is_access_request:
+        pass
+    elif onboarding_submission_confirmation:
+        output.extend((
+            "Our team will review your application and notify you once a decision has been made or if additional information is required.",
+            "",
+            "You can track your application progress through your PesaGuard Application Portal.",
+            "",
+            "Your operational workspace will be activated once your organization is approved.",
+            "",
+            "Thank you for choosing PesaGuard.",
+            "",
+            f"{cta_label}: {action_url}",
+            "",
+            "PesaGuard Team",
+            "",
+            "support@pesaguard.co.ke",
+            public_url("/"),
+        ))
+    else:
+        if template_key == "new_organization_submission":
+            output.extend((
+                "Required action",
+                spec.next_step,
+                "",
+                f"Review request: {action_url}",
+                "",
+                "This is an automated notification from PesaGuard. No organization membership or workspace access has been granted at this stage.",
+                "",
+                "Regards,",
+                "PesaGuard System Notifications",
+                "PesaGuard Administration",
+            ))
+        else:
+            output.extend((
+                spec.next_step and "Next step",
+                spec.next_step,
+                "",
+                f"{cta_label}: {action_url}",
+            ))
 
-    if event_reference:
+    if event_reference and not onboarding_submission_confirmation and not is_access_request:
         output.append(f"Reference: {event_reference}")
 
     if footer_links:
@@ -1431,19 +1543,19 @@ def _render_plain_content(
             ],
         ))
 
-    if spec.footer == "security":
+    if not onboarding_submission_confirmation and not is_access_request and spec.footer == "security":
         output.extend((
             "",
             "PesaGuard will never ask for your password or verification "
             "code by email.",
         ))
-    elif spec.footer == "operations":
+    elif not onboarding_submission_confirmation and not is_access_request and spec.footer == "operations":
         output.extend((
             "",
             "Internal PesaGuard operations notice. Handle according to "
             "access policy.",
         ))
-    else:
+    elif not onboarding_submission_confirmation and not is_access_request:
         output.extend((
             "",
             "Need help? support@pesaguard.co.ke",
@@ -1463,6 +1575,7 @@ def render_email_catalog_text(
     event_reference: str | None,
     test_mode: bool,
     footer_links: Sequence[tuple[str, str]] = (),
+    onboarding_submission_confirmation: bool = False,
 ) -> str:
     return _render_plain_content(
         template_key=template_key,
@@ -1474,6 +1587,7 @@ def render_email_catalog_text(
         event_reference=event_reference,
         test_mode=test_mode,
         footer_links=footer_links,
+        onboarding_submission_confirmation=onboarding_submission_confirmation,
     )
 
 
@@ -1591,6 +1705,7 @@ def _render_composition(
     action_url: str,
     event_reference: str | None,
     test_mode: bool,
+    onboarding_submission_confirmation: bool = False,
 ) -> str:
     clean_fields = _compact_fields(fields)
     groups = _field_groups(spec, clean_fields)
@@ -1615,33 +1730,62 @@ def _render_composition(
         )
 
     elif composition == "application_receipt":
-        reference = _find_field(
-            groups,
-            "application reference",
-            "application id",
-        )
-
-        body = _render_hero(
-            eyebrow="Application submitted",
-            heading=reference[1] if reference else title,
-            description=spec.lead,
-            accent=spec.accent,
-            wash=spec.wash,
-        )
-
-        if _mpesa_configuration_was_skipped(spec.key, clean_fields):
-            body += (
-                '<p style="margin:12px 0 0;padding:11px 13px;'
-                'background:#F2F7F4;color:#40584B;font-size:13px;'
-                'line-height:1.55;">'
-                '<strong>M-Pesa integration:</strong> Not configured.'
-                '</p>'
+        if onboarding_submission_confirmation:
+            body = (
+                '<p style="margin:0 0 17px;color:#40584B;font-size:14px;'
+                'line-height:1.65;">Your organization’s onboarding has been '
+                'successfully completed, and your application has been submitted '
+                'to PesaGuard.</p>'
+                + _render_group("Application Details", clean_fields, spec.accent)
+            )
+        elif spec.key == "organization_application_submitted" and any(
+            _label_matches(label, "request type") and value.strip().casefold() == "access application"
+            for label, value in clean_fields
+        ):
+            fields_by_label = {label: value for label, value in clean_fields}
+            first_name = (recipient_name or "there").strip().split(" ", 1)[0]
+            organization_name = fields_by_label.get("Organization name", "")
+            request_ref = fields_by_label.get("Request reference", fields_by_label.get("Application reference", event_reference or ""))
+            submission_date = fields_by_label.get("Submission date", fields_by_label.get("Submission Date", ""))
+            body = (
+                f'<p style="margin:0 0 14px;color:{_INK};">Hi {_esc(first_name)},</p>'
+                f'<p style="margin:0 0 14px;color:{_INK};">We\'ve received your application to set up <strong>{_esc(organization_name)}</strong> on PesaGuard.</p>'
+                '<p style="margin:0 0 18px;color:#40584B;line-height:1.6;">Your organization application has been successfully submitted and is under review by PesaGuard.</p>'
+                f'{_render_group("Request details", [("Request reference", request_ref), ("Organization", organization_name), ("Requested role", fields_by_label.get("Requested role", "Owner")), ("Submission date", submission_date), ("Status", "Under review")], spec.accent)}'
+                '<h3 style="color:#0B2E24;">What happens next?</h3>'
+                '<p style="color:#40584B;line-height:1.6;">PesaGuard\'s onboarding team will review your organization details. You will receive an email when a decision is made or if additional information is required.</p>'
+                '<p style="color:#40584B;line-height:1.6;">Submitting an application does not activate a workspace. Access will be available after approval and completion of the owner invitation process.</p>'
+                '<p style="color:#40584B;line-height:1.6;">You can use your request reference when contacting PesaGuard support about this submission.</p>'
+                f'<p style="color:#40584B;">Regards,<br><strong>PesaGuard Team</strong><br><a href="{_esc(public_url("/"))}">www.pesaguard.co.ke</a></p>'
+            )
+        else:
+            reference = _find_field(
+                groups,
+                "application reference",
+                "application id",
             )
 
-        body += "".join(
-            _render_group(name, entries, spec.accent)
-            for name, entries in groups
-        )
+            body = _render_hero(
+                eyebrow="Application submitted",
+                heading=reference[1] if reference else title,
+                description=spec.lead,
+                accent=spec.accent,
+                wash=spec.wash,
+            )
+
+            if _mpesa_configuration_was_skipped(spec.key, clean_fields):
+                body += (
+                    '<p style="margin:12px 0 0;padding:11px 13px;'
+                    'background:#F2F7F4;color:#40584B;font-size:13px;'
+                    'line-height:1.55;">'
+                    '<strong>M-Pesa integration:</strong> Not configured.'
+                    '</p>'
+                )
+
+            body += "".join(
+                _render_group(name, entries, spec.accent)
+                for name, entries in groups
+            )
 
     elif composition == "review_progress":
         body = _render_hero(
@@ -1729,6 +1873,19 @@ def _render_composition(
         body = _render_hero(
             eyebrow="Formal application decision",
             heading=title,
+            description=spec.lead,
+            accent=spec.accent,
+            wash=spec.wash,
+        )
+        body += "".join(
+            _render_group(name, entries, spec.accent, style="card")
+            for name, entries in groups
+        )
+
+    elif composition == "application_withdrawal":
+        body = _render_hero(
+            eyebrow="Application update",
+            heading="Application cancellation confirmed",
             description=spec.lead,
             accent=spec.accent,
             wash=spec.wash,
@@ -2070,24 +2227,41 @@ def _render_composition(
             'No real account event.</div>'
         )
 
+    greeting_text = (
+        "Hello Super Admin"
+        if spec.key == "new_organization_submission"
+        else f"Hello {recipient_name or 'there'}"
+    )
     greeting = (
         f'<p style="margin:0 0 16px;color:{_INK};font-size:14px;'
-        f'font-weight:600;">Hello {_esc(recipient_name or "there")},</p>'
+        f'font-weight:600;">{_esc(greeting_text)},</p>'
     )
 
     next_panel = (
-        f'<div style="margin:19px 0 0;padding:14px 16px;'
-        f'background:{_SOFT};">'
-        f'<strong style="color:{_FOREST};font-size:14px;">'
-        f'Next step</strong>'
-        f'<p style="margin:6px 0 0;color:#40584B;font-size:14px;'
-        f'line-height:1.65;">{_esc(spec.next_step)}</p></div>'
+        '<div style="margin:19px 0 0;color:#40584B;font-size:14px;'
+        'line-height:1.65;">'
+        '<p>Our team will review your application and notify you once a decision '
+        'has been made or if additional information is required.</p>'
+        '<p>You can track your application progress through your PesaGuard '
+        'Application Portal.</p>'
+        '<p>Your operational workspace will be activated once your organization '
+        'is approved.</p>'
+        '<p>Thank you for choosing PesaGuard.</p></div>'
+        if onboarding_submission_confirmation
+        else (
+            f'<div style="margin:19px 0 0;padding:14px 16px;'
+            f'background:{_SOFT};">'
+            f'<strong style="color:{_FOREST};font-size:14px;">'
+            f'{"Required action" if spec.key == "new_organization_submission" else "Next step"}</strong>'
+            f'<p style="margin:6px 0 0;color:#40584B;font-size:14px;'
+            f'line-height:1.65;">{_esc(spec.next_step)}</p></div>'
+        )
     )
 
     reference = (
         f'<p style="margin:13px 0 0;color:{_MUTED};font-size:12px;">'
         f'Reference: <strong>{_esc(event_reference)}</strong></p>'
-        if event_reference
+        if event_reference and not onboarding_submission_confirmation
         else ""
     )
 
@@ -2100,11 +2274,30 @@ def _render_composition(
         f'text-decoration:none;">{_esc(cta_label)}</a></div>'
     )
 
+    submission_signoff = (
+        '<p style="margin:18px 0 0;color:#40584B;font-size:14px;'
+        'line-height:1.65;">PesaGuard Team</p>'
+        '<p style="margin:8px 0 0;color:#40584B;font-size:13px;'
+        'line-height:1.6;"><a href="mailto:support@pesaguard.co.ke" '
+        'style="color:#176B45;">support@pesaguard.co.ke</a><br>'
+        f'<a href="{_esc(public_url("/"))}" style="color:#176B45;">'
+        f'{_esc(public_url("/"))}</a></p>'
+        if onboarding_submission_confirmation
+        else ""
+    )
+    operations_signoff = (
+        '<p style="margin:18px 0 0;color:#40584B;font-size:14px;line-height:1.6;">'
+        'Regards,<br><strong>PesaGuard System Notifications</strong><br>'
+        'PesaGuard Administration</p>'
+        if spec.key == "new_organization_submission"
+        else ""
+    )
+
     return (
         f'<div data-pesaguard-email-design="{_esc(spec.design_code)}" '
         f'data-pesaguard-email-template="{_esc(spec.key)}" '
         f'data-pesaguard-email-layout="{_esc(spec.composition)}">'
-        f'{preview}{greeting}{body}{next_panel}{cta}{reference}'
+        f'{preview}{greeting}{body}{next_panel}{cta}{submission_signoff}{operations_signoff}{reference}'
         '</div>'
     )
 
@@ -2127,6 +2320,7 @@ def render_email_catalog_document(
     event_reference: str | None,
     test_mode: bool,
     footer_links: Sequence[tuple[str, str]] = (),
+    onboarding_submission_confirmation: bool = False,
 ) -> str:
     spec = _design_spec(template_key)
 
@@ -2140,6 +2334,7 @@ def render_email_catalog_document(
         action_url=action_url,
         event_reference=event_reference,
         test_mode=test_mode,
+        onboarding_submission_confirmation=onboarding_submission_confirmation,
     )
 
     eyebrow = (

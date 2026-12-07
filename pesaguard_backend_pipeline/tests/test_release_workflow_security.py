@@ -62,7 +62,7 @@ def test_service_integration_uses_a_dedicated_kafka_gate():
 
     assert kafka_step["env"]["PESAGUARD_RUN_KAFKA_INTEGRATION"] == "1"
     assert "PESAGUARD_LIVE_E2E" not in kafka_step["env"]
-    assert kafka_step["run"] == "pytest -q pesaguard_backend_pipeline/tests/test_kafka_lag_live.py"
+    assert kafka_step["run"] == "pytest -q --require-integration-tests pesaguard_backend_pipeline/tests/test_kafka_lag_live.py"
 
 
 def test_ci_workflows_never_enable_unrestricted_webhook_sources():

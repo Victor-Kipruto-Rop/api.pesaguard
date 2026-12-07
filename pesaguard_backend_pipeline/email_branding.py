@@ -18,25 +18,13 @@ from urllib.parse import urlsplit
 from pesaguard_backend_pipeline.communications.email_design_tokens import (
     EMAIL_DESIGN_TOKENS,
 )
-
-
-EMAIL_BRAND_ICON_URL = (
-    "https://app.pesaguard.co.ke/pesaguard-brand-mark-email.png"
+from pesaguard_backend_pipeline.communications.urls import (
+    app_url,
+    is_trusted_email_url,
+    is_url_for,
+    public_url,
 )
 
-_DEFAULT_FOOTER_LINKS = (
-    ("Support center", "https://www.pesaguard.co.ke/support"),
-    ("Website", "https://www.pesaguard.co.ke"),
-)
-
-_ALLOWED_EMAIL_HOSTS = frozenset(
-    {
-        "pesaguard.co.ke",
-        "www.pesaguard.co.ke",
-        "app.pesaguard.co.ke",
-        "status.pesaguard.co.ke",
-    }
-)
 
 _BODY_CONTENT = re.compile(
     r"<body\b[^>]*>(.*?)</body\s*>",
@@ -84,34 +72,23 @@ def _is_security_communication(eyebrow: str) -> bool:
 
 
 def _is_safe_footer_url(url: str) -> bool:
-    """Validate an approved PesaGuard HTTPS footer destination."""
+    """Validate an approved PesaGuard destination for the active environment."""
     if not isinstance(url, str) or not url:
         return False
 
     try:
         parsed_url = urlsplit(url)
-        hostname = parsed_url.hostname
-        port = parsed_url.port
     except (TypeError, ValueError):
         return False
 
-    if parsed_url.scheme.casefold() != "https":
-        return False
-
-    if hostname is None or hostname.casefold() not in _ALLOWED_EMAIL_HOSTS:
-        return False
-
-    if parsed_url.username is not None or parsed_url.password is not None:
-        return False
-
-    if port not in (None, 443):
+    if not is_trusted_email_url(url):
         return False
 
     # Footer links must not contain arbitrary fragments. The status page
     # has a narrowly scoped capability for supported subscription actions.
     if parsed_url.fragment:
         valid_status_capability = (
-            hostname.casefold() == "status.pesaguard.co.ke"
+            is_url_for("status", url)
             and parsed_url.path in ("", "/")
             and _STATUS_FOOTER_CAPABILITY.fullmatch(
                 parsed_url.fragment
@@ -122,6 +99,13 @@ def _is_safe_footer_url(url: str) -> bool:
             return False
 
     return True
+
+
+def _default_footer_links() -> tuple[tuple[str, str], ...]:
+    return (
+        ("Support center", public_url("/support")),
+        ("Website", public_url("/")),
+    )
 
 
 def _render_footer_links(
@@ -242,9 +226,7 @@ def render_branded_email(
     language = "sw" if locale == "sw" else "en"
     year = datetime.now(UTC).year
 
-    effective_footer_links = (
-        footer_links or _DEFAULT_FOOTER_LINKS
-    )
+    effective_footer_links = footer_links or _default_footer_links()
 
     links_html = _render_footer_links(
         effective_footer_links
@@ -276,6 +258,8 @@ def render_branded_email(
         if links_html
         else ""
     )
+
+    brand_icon_url = app_url("/pesaguard-brand-mark-email.png")
 
     return f"""<!doctype html>
 <html lang="{language}">
@@ -397,7 +381,7 @@ def render_branded_email(
     white-space:nowrap;"
 >
 <img
-    src="{EMAIL_BRAND_ICON_URL}"
+    src="{brand_icon_url}"
     width="24"
     height="24"
     alt="PesaGuard"

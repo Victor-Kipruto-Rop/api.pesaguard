@@ -29,6 +29,7 @@ from pesaguard.modules.notifications.models import (
     CommunicationNotification,
     CommunicationWebhookEvent,
 )
+from pesaguard.modules.identity.auth_rbac import AuthRBAC
 from pesaguard_backend_pipeline.communications.providers.factory import (
     build_default_provider_for_channel,
 )
@@ -418,8 +419,8 @@ def process_resend_inbound_contact_event(
         ).one_or_none()
         if (
             assigned_admin is not None
-            and "platform-admin" in set(assigned_admin.roles or [])
-            and "manage:all_tenants" in set(assigned_admin.permissions or [])
+            and AuthRBAC.has_role(assigned_admin, "super-admin")
+            and AuthRBAC.has_permission_for_roles(assigned_admin.roles, "manage:all_tenants")
             and isinstance(assigned_admin.email, str)
             and EMAIL_PATTERN.fullmatch(assigned_admin.email)
         ):

@@ -12,46 +12,82 @@ import hashlib
 import json
 import os
 import re
-from datetime import datetime, timedelta, timezone
+import time
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 import uuid
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from typing import Any
 
 from flask import Blueprint, Response, current_app, jsonify, request, stream_with_context
-from sqlalchemy import func, or_
+from sqlalchemy import DateTime, Float, Integer, Text, and_, case, cast, func, or_
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from werkzeug.utils import secure_filename
 
-from auth_rbac import get_current_user, require_auth
-from action_audit import ActionAuditRecord, persist_audit_event
+from auth_rbac import AuthRBAC, get_current_user, require_auth
+from action_audit import ActionAuditEntry, ActionAuditRecord, persist_audit_event
 from communications.application.email_service import EmailService
 from communications.core.enums import CommunicationChannel, CommunicationPriority
 from communications.core.interfaces import NotificationRequest
 from communications.providers.factory import build_default_provider_for_channel
+from communications.urls import app_url
 from models import (
     DeletionRequest,
     Discrepancy,
     ExpectedLedgerEntry,
     IdempotencyRecord,
     ImportJob,
+    MpesaIntegration,
     Organization,
+    OrganizationMembership,
+    QuarantineRecord,
+    ReconciliationMatch,
+    reconciliation_match_source,
     Transaction,
     UserAccount,
+    ProcessedTransaction,
 )
 from deletion_workflow import DeletionWorkflow, DeletionWorkflowError
 from pesaguard.modules.transactions.application.validation_rules import (
     VALIDATION_RULE_CONDITIONS,
     VALIDATION_RULE_SEVERITIES,
     validation_rule_matches,
+    validate_validation_rule_payload,
+)
+from pesaguard.modules.risk.models import (
+    FraudRiskAssessment,
+    RiskRuleExecution,
+    RiskRuleSimulationRun,
+)
+from pesaguard.modules.risk.engine import (
+    MODEL_VERSION,
+    RISK_SCORE_BASIS,
+    RULE_EXPLANATIONS,
+    assess_transaction,
+)
+from pesaguard.workers.scheduled.recurrence import (
+    next_schedule_run,
+    validate_recurrence_options,
 )
 from r2_storage import R2ConfigurationError, R2ObjectStore, R2StorageError
-from reconciliation_sources import validate_reconciliation_selection
-from workflow_models import ManualMatchAssociation, TenantWorkflowRecord
+from reconciliation_sources import (
+    _parse_matching_configuration as parse_matching_configuration,
+    expected_ledger_snapshot_digest,
+    select_reconciliation_transaction_ids,
+    validate_reconciliation_selection,
+)
+from report_exports import (
+    DOWNLOAD_URL_TTL_SECONDS,
+    ReportExportError,
+    create_download_url,
+    report_artifact_key,
+)
+from workflow_models import ManualMatchAssociation, ReconciliationBatchRunItem, TenantWorkflowRecord
 
 DOMAIN_PATHS = {
     "reconciliation-runs": "reconciliation_run",
     "matching-rules": "matching_rule",
+    "risk-rules": "risk_rule",
     "data-quality-findings": "data_quality_finding",
     "reconciliation-schedules": "scheduled_reconciliation",
     "settlement-reviews": "settlement_review",
@@ -68,12 +104,13 @@ DOMAIN_PATHS = {
 VALID_STATUSES = {
     "reconciliation_run": {"draft", "requested", "queued", "running", "completed", "failed", "cancelled"},
     "matching_rule": {"draft", "open", "disabled"},
+    "risk_rule": {"draft", "open", "disabled", "archived"},
     "data_quality_finding": {"open", "triage", "in_progress", "resolved", "closed"},
     "scheduled_reconciliation": {"draft", "scheduled", "disabled", "cancelled"},
-    "settlement_review": {"open", "pending_review", "approved", "rejected", "resolved", "closed"},
-    "refund_reversal_request": {"requested", "pending_review", "approved", "rejected", "resolved", "closed"},
+    "settlement_review": {"open", "pending_review", "rejected", "resolved", "closed"},
+    "refund_reversal_request": {"requested", "pending_review", "rejected", "resolved", "closed"},
     "report_definition": {"draft", "open", "scheduled", "disabled"},
-    "report_run": {"requested", "queued", "running", "completed", "failed", "cancelled"},
+    "report_run": {"requested", "queued", "running", "completed", "failed", "cancelled", "expired"},
     "fraud_investigation": {"open", "triage", "in_progress", "needs_information", "resolved", "closed"},
     "privacy_request": {"requested", "pending_review", "approved", "rejected", "completed", "failed"},
     "support_case": {"draft", "open", "triage", "in_progress", "needs_information", "resolved", "closed"},
@@ -81,11 +118,20 @@ VALID_STATUSES = {
     "column_mapping": {"draft"},
     "validation_rule": {"draft"},
 }
+INVESTIGATION_RESOLUTION_OUTCOMES = {
+    "legitimate_activity",
+    "data_quality_issue",
+    "reconciliation_discrepancy",
+    "policy_violation",
+    "inconclusive",
+    "other",
+}
 # Client-supplied status is restricted to safe initial states. Terminal/review states
 # must be reached through the versioned transition path and its role checks.
 INITIAL_STATUSES = {
     "reconciliation_run": {"draft", "requested"},
     "matching_rule": {"draft"},
+    "risk_rule": {"draft"},
     "data_quality_finding": {"open"},
     "scheduled_reconciliation": {"draft", "scheduled", "disabled"},
     "settlement_review": {"open"},
@@ -124,6 +170,26 @@ def _normalize_utc(value: datetime) -> datetime:
     return value.astimezone(timezone.utc)
 
 
+def _investigation_risk_assessment_view(assessment: FraudRiskAssessment) -> dict[str, Any]:
+    rule_codes = list(assessment.rules_triggered or assessment.reason_codes or [])
+    current_model = assessment.model_version == MODEL_VERSION
+    return {
+        "id": assessment.id,
+        "risk_score": str(assessment.risk_score),
+        "risk_level": assessment.risk_level,
+        "action": assessment.action,
+        "reason_codes": assessment.reason_codes or [],
+        "rules_triggered": assessment.rules_triggered or [],
+        "rule_explanations": [{
+            "code": code,
+            "explanation": RULE_EXPLANATIONS.get(code) if current_model else None,
+        } for code in rule_codes if isinstance(code, str)],
+        "score_basis": RISK_SCORE_BASIS if current_model else None,
+        "model_version": assessment.model_version,
+        "detected_at": assessment.created_at.isoformat(),
+    }
+
+
 def _verified_support_requester(session, record):
     requester = session.query(UserAccount).filter_by(
         id=record.created_by,
@@ -147,7 +213,7 @@ def _verified_support_requester(session, record):
         requester is None
         or attributes.get("email_verified") is not True
         or not isinstance(requester.email, str)
-        or requester.status in {"suspended", "deactivated", "deleted"}
+        or requester.status != "active"
         or organization is None
     ):
         return None
@@ -155,9 +221,9 @@ def _verified_support_requester(session, record):
 
 
 INVESTIGATION_EMAIL_ROLES = {
-    "risk-investigator",
-    "compliance-officer",
-    "security-admin",
+    "analyst",
+    "auditor",
+    "owner",
 }
 INVESTIGATION_EMAIL_PERMISSIONS = {
     "manage:risk_investigations",
@@ -167,16 +233,8 @@ INVESTIGATION_EMAIL_PERMISSIONS = {
 
 def _is_verified_investigation_account(account, tenant_id):
     attributes = account.attributes if isinstance(account.attributes, dict) else {}
-    roles = {
-        role.strip().lower().replace("_", "-")
-        for role in account.roles
-        if isinstance(role, str) and role.strip()
-    } if isinstance(account.roles, list) else set()
-    permissions = (
-        {permission.strip().lower() for permission in account.permissions if isinstance(permission, str)}
-        if isinstance(account.permissions, list)
-        else set()
-    )
+    roles = AuthRBAC.normalize_roles(account.roles)
+    permissions = set(AuthRBAC._get_permissions_for_roles(sorted(roles)))
     return (
         account.tenant_id == tenant_id
         and account.status == "active"
@@ -192,6 +250,15 @@ def _is_verified_investigation_account(account, tenant_id):
     )
 
 
+def _is_organization_member(session, account, organization_id, tenant_id):
+    return session.query(OrganizationMembership.id).filter_by(
+        organization_id=organization_id,
+        tenant_id=tenant_id,
+        user_id=account.id,
+        active=True,
+    ).first() is not None
+
+
 def _queue_investigation_catalog_email(
     session,
     record,
@@ -204,17 +271,28 @@ def _queue_investigation_catalog_email(
 ):
     from communications.email_catalog import queue_catalog_email_for_account
 
+    accounts_query = session.query(UserAccount).filter_by(
+        tenant_id=record.tenant_id,
+        status="active",
+    )
+    if record.organization_id:
+        organization_members = session.query(OrganizationMembership.user_id).filter_by(
+            organization_id=record.organization_id,
+            tenant_id=record.tenant_id,
+            active=True,
+        )
+        accounts_query = accounts_query.filter(UserAccount.id.in_(organization_members))
     accounts = (
         recipient_accounts
         if recipient_accounts is not None
-        else session.query(UserAccount)
-        .filter_by(tenant_id=record.tenant_id, status="active")
-        .order_by(UserAccount.id.asc())
-        .all()
+        else accounts_query.order_by(UserAccount.id.asc()).all()
     )
-    organization = session.query(Organization).filter_by(
+    organization_query = session.query(Organization).filter_by(
         tenant_id=record.tenant_id,
-    ).first()
+    )
+    if record.organization_id:
+        organization_query = organization_query.filter_by(id=record.organization_id)
+    organization = organization_query.first()
     organization_name = (
         organization.name.strip()
         if organization is not None and isinstance(organization.name, str) and organization.name.strip()
@@ -223,6 +301,10 @@ def _queue_investigation_catalog_email(
     queued = 0
     for account in accounts:
         if not _is_verified_investigation_account(account, record.tenant_id):
+            continue
+        if record.organization_id and not _is_organization_member(
+            session, account, record.organization_id, record.tenant_id
+        ):
             continue
         recipient_digest = hashlib.sha256(
             f"{record.tenant_id}:{account.id}".encode("utf-8")
@@ -233,7 +315,7 @@ def _queue_investigation_catalog_email(
             tenant_id=record.tenant_id,
             account=account,
             event_id=event_id,
-            action_url="https://app.pesaguard.co.ke/dashboard",
+            action_url=app_url("/dashboard"),
             event_timestamp=event_timestamp,
             idempotency_key=f"email-catalog:{key}:{event_id}:{recipient_digest}",
             template_variables={"case_id": record.id},
@@ -259,8 +341,8 @@ def _queue_investigation_created_emails(session, record, *, event_timestamp):
             "related_alert_reference": "Not linked",
             "masked_transaction_references": "None attached",
             "initial_case_status": record.status,
-            "assignment_status": "Unassigned",
-            "investigation_dashboard_link": "https://app.pesaguard.co.ke/dashboard",
+            "assignment_status": "Assigned to the case creator",
+            "investigation_dashboard_link": app_url("/dashboard"),
         },
     )
 
@@ -272,6 +354,7 @@ ALLOWED_TRANSITIONS = {
         "completed": set(), "failed": {"requested"}, "cancelled": set(),
     },
     "matching_rule": {"draft": {"open", "disabled"}, "open": {"disabled"}, "disabled": {"open"}},
+    "risk_rule": {"draft": {"open", "disabled", "archived"}, "open": {"disabled", "archived"}, "disabled": {"open", "archived"}, "archived": set()},
     "data_quality_finding": {
         "open": {"triage", "in_progress", "resolved", "closed"},
         "triage": {"in_progress", "resolved", "closed"},
@@ -283,12 +366,12 @@ ALLOWED_TRANSITIONS = {
         "disabled": {"scheduled", "cancelled"}, "cancelled": set(),
     },
     "settlement_review": {
-        "open": {"pending_review", "closed"}, "pending_review": {"approved", "rejected"},
-        "approved": {"resolved", "closed"}, "rejected": {"closed"}, "resolved": {"closed"}, "closed": set(),
+        "open": {"pending_review", "closed"}, "pending_review": {"rejected", "resolved", "closed"},
+        "rejected": {"closed"}, "resolved": {"closed"}, "closed": set(),
     },
     "refund_reversal_request": {
-        "requested": {"pending_review", "closed"}, "pending_review": {"approved", "rejected"},
-        "approved": {"resolved", "closed"}, "rejected": {"closed"}, "resolved": {"closed"}, "closed": set(),
+        "requested": {"pending_review", "closed"}, "pending_review": {"rejected", "resolved", "closed"},
+        "rejected": {"closed"}, "resolved": {"closed"}, "closed": set(),
     },
     "report_definition": {
         "draft": {"open", "scheduled", "disabled"}, "open": {"scheduled", "disabled"},
@@ -297,7 +380,7 @@ ALLOWED_TRANSITIONS = {
     "report_run": {
         "requested": {"queued", "running", "completed", "failed", "cancelled"},
         "queued": {"running", "failed", "cancelled"}, "running": {"completed", "failed"},
-        "completed": set(), "failed": {"requested"}, "cancelled": set(),
+        "completed": {"expired"}, "failed": {"requested"}, "cancelled": set(), "expired": set(),
     },
     "fraud_investigation": {
         "open": {"triage", "in_progress", "closed"}, "triage": {"in_progress", "needs_information", "resolved", "closed"},
@@ -347,10 +430,109 @@ def create_workflow_blueprint(session_factory):
             return None, None
         return tenant_id, user_id
 
-    def _record_workflow_audit(session, *, tenant_id: str, user_id: str, action: str, domain: str, record_id: str, operation: str, version: int, details: dict[str, Any] | None = None) -> None:
+    def _organization_scope(principal, session, tenant_id: str, user_id: str):
+        if not getattr(principal, "organization_id_explicit", False):
+            return None, None
+        organization_id = str(getattr(principal, "organization_id", "") or "").strip()
+        if not organization_id or session.query(OrganizationMembership.id).filter_by(
+            organization_id=organization_id,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            active=True,
+        ).first() is None:
+            return None, (jsonify({
+                "error": "organization_access_required",
+                "message": "An active organization membership is required for this workflow.",
+            }), 403)
+        if session.query(Organization.id).filter_by(
+            id=organization_id,
+            tenant_id=tenant_id,
+        ).first() is None:
+            return None, (jsonify({
+                "error": "organization_access_required",
+                "message": "An active organization membership is required for this workflow.",
+            }), 403)
+        return organization_id, None
+
+    def _investigation_scope(principal, session, tenant_id: str, user_id: str):
+        organization_id, error = _organization_scope(
+            principal, session, tenant_id, user_id
+        )
+        if error:
+            return organization_id, error
+        if organization_id:
+            organization = session.query(Organization).filter_by(
+                id=organization_id,
+                tenant_id=tenant_id,
+                status="active",
+            ).one_or_none()
+            if organization is None:
+                return None, (jsonify({
+                    "error": "organization_access_required",
+                    "message": "Investigation access requires an active organization.",
+                }), 403)
+            return organization.id, None
+
+        memberships = session.query(OrganizationMembership.organization_id).filter_by(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            active=True,
+        ).distinct().all()
+        organization_ids = [item[0] for item in memberships]
+        if len(organization_ids) != 1:
+            return None, (jsonify({
+                "error": "organization_scope_required",
+                "message": "Investigation access requires one explicit active organization.",
+            }), 403)
+        organization = session.query(Organization).filter_by(
+            id=organization_ids[0],
+            tenant_id=tenant_id,
+            status="active",
+        ).one_or_none()
+        if organization is None:
+            return None, (jsonify({
+                "error": "organization_access_required",
+                "message": "An active organization membership is required for this workflow.",
+            }), 403)
+        return organization.id, None
+
+    def _organization_account_ids(session, tenant_id: str, organization_id: str):
+        return session.query(MpesaIntegration.shortcode).filter(
+            MpesaIntegration.tenant_id == tenant_id,
+            MpesaIntegration.organization_id == organization_id,
+        )
+
+    def _scope_transactions(query, session, tenant_id: str, organization_id: str | None):
+        if organization_id:
+            query = query.filter(Transaction.provider_account_id.in_(
+                _organization_account_ids(session, tenant_id, organization_id),
+            ))
+        return query
+
+    def _scope_discrepancies(query, session, tenant_id: str, organization_id: str | None):
+        if organization_id:
+            organization_transactions = session.query(Transaction.trans_id).filter(
+                Transaction.tenant_id == tenant_id,
+                Transaction.provider_account_id.in_(
+                    _organization_account_ids(session, tenant_id, organization_id),
+                ),
+            )
+            query = query.filter(Discrepancy.trans_id.in_(organization_transactions))
+        return query
+
+    def _record_workflow_audit(session, *, tenant_id: str, user_id: str, action: str, domain: str, record_id: str, operation: str, version: int, details: dict[str, Any] | None = None, event_key: str | None = None) -> None:
         """Persist an append-only audit event in the same transaction as a workflow mutation."""
         request_id = (request.headers.get("X-Request-ID") or "").strip()[:128] or None
         correlation_id = (request.headers.get("X-Correlation-ID") or "").strip()[:128] or None
+        audit_details = {
+            "domain": domain,
+            "operation": operation,
+            "status_version": version,
+            **(details or {}),
+        }
+        reason = audit_details.get("reason")
+        if not isinstance(reason, str) or not reason.strip():
+            audit_details["reason"] = f"Workflow {operation} recorded for {domain}."
         audit = ActionAuditRecord(
             tenant_id=tenant_id,
             actor=user_id,
@@ -363,31 +545,116 @@ def create_workflow_blueprint(session_factory):
             resource_id=record_id,
             request_id=request_id,
             correlation_id=correlation_id,
-            idempotency_key=f"workflow:{record_id}:{operation}:{version}",
-            details={
-                "domain": domain,
-                "operation": operation,
-                "status_version": version,
-                **(details or {}),
-            },
+            idempotency_key=f"workflow:{record_id}:{operation}:{version}:{event_key or 'version'}",
+            details=audit_details,
         )
         persist_audit_event(session, audit, event_type=f"workflow.{operation}")
 
+    def _is_organization_owner(session, record, user_id: str) -> bool:
+        principal = get_current_user()
+        roles = AuthRBAC.normalize_roles(getattr(principal, "roles", []))
+        if "super-admin" in roles:
+            return True
+        return session.query(OrganizationMembership.id).filter_by(
+            tenant_id=record.tenant_id,
+            organization_id=record.organization_id,
+            user_id=user_id,
+            role="owner",
+            active=True,
+        ).first() is not None
+
     def _serialize(record: TenantWorkflowRecord) -> dict[str, Any]:
+        payload = dict(record.payload or {})
+        if record.domain == "report_run":
+            payload.pop("request_hash", None)
+            payload.pop("artifact_object_key", None)
+            artifact = payload.get("artifact")
+            if isinstance(artifact, dict):
+                artifact = dict(artifact)
+                artifact.pop("object_key", None)
+                payload["artifact"] = artifact
+            payload["download_endpoint"] = (
+                f"/api/v1/report-runs/{record.id}/download"
+                if record.status == "completed"
+                and isinstance(artifact, dict)
+                and artifact.get("status") != "expired"
+                else None
+            )
         return {
             "id": record.id,
             "tenant_id": record.tenant_id,
+            "organization_id": record.organization_id,
             "domain": record.domain,
             "status": record.status,
             "title": record.title,
             "description": record.description,
-            "payload": record.payload or {},
+            "payload": payload,
+            "owner_user_id": record.owner_user_id,
             "version": record.version,
             "created_by": record.created_by,
             "updated_by": record.updated_by,
-            "created_at": record.created_at.isoformat() if record.created_at else None,
-            "updated_at": record.updated_at.isoformat() if record.updated_at else None,
+            "created_at": _normalize_utc(record.created_at).isoformat() if record.created_at else None,
+            "updated_at": _normalize_utc(record.updated_at).isoformat() if record.updated_at else None,
         }
+
+    def _matching_rule_snapshot(record: TenantWorkflowRecord) -> dict[str, Any]:
+        return {
+            "title": record.title,
+            "description": record.description,
+            "payload": dict(record.payload or {}),
+            "status": record.status,
+        }
+
+    def _risk_rule_snapshot(record: TenantWorkflowRecord) -> dict[str, Any]:
+        return {
+            "title": record.title,
+            "description": record.description,
+            "payload": dict(record.payload or {}),
+            "status": record.status,
+        }
+
+    def _risk_rule_conflict(session, *, record_id: str, tenant_id: str, organization_id: str, rule_code: str):
+        return session.query(TenantWorkflowRecord).filter(
+            TenantWorkflowRecord.tenant_id == tenant_id,
+            TenantWorkflowRecord.organization_id == organization_id,
+            TenantWorkflowRecord.domain == "risk_rule",
+            TenantWorkflowRecord.status == "open",
+            TenantWorkflowRecord.id != record_id,
+            TenantWorkflowRecord.payload["rule_code"].as_string() == rule_code,
+        ).order_by(TenantWorkflowRecord.id.asc()).first()
+
+    def _matching_rule_conflicts(
+        session,
+        *,
+        tenant_id: str,
+        record_id: str,
+        organization_id: str | None,
+        payload: dict[str, Any],
+    ) -> tuple[list[dict[str, str]], bool]:
+        currency = str(payload.get("currency") or "").strip().upper()
+        account = str(payload.get("provider_account_id") or "").strip()
+        conflicts = []
+        active_rules = session.query(TenantWorkflowRecord).filter(
+            TenantWorkflowRecord.tenant_id == tenant_id,
+            TenantWorkflowRecord.domain == "matching_rule",
+            TenantWorkflowRecord.status == "open",
+            TenantWorkflowRecord.id != record_id,
+        ).order_by(
+            TenantWorkflowRecord.updated_at.desc(),
+            TenantWorkflowRecord.id.asc(),
+        ).limit(100).all()
+        has_conflict = False
+        for active_rule in active_rules:
+            active_payload = active_rule.payload if isinstance(active_rule.payload, dict) else {}
+            active_currency = str(active_payload.get("currency") or "").strip().upper()
+            active_account = str(active_payload.get("provider_account_id") or "").strip()
+            currency_overlaps = not currency or not active_currency or currency == active_currency
+            account_overlaps = not account or not active_account or account == active_account
+            if currency_overlaps and account_overlaps:
+                has_conflict = True
+                if active_rule.organization_id == organization_id:
+                    conflicts.append({"id": active_rule.id, "title": active_rule.title})
+        return conflicts, has_conflict
 
     def _json_object():
         body = request.get_json(silent=True)
@@ -411,6 +678,13 @@ def create_workflow_blueprint(session_factory):
         if status is not None and status not in VALID_STATUSES[domain]:
             return None, "unsupported status for this workflow"
         if domain == "reconciliation_run":
+            schedule_id = payload.get("schedule_id")
+            if schedule_id is not None and (
+                not isinstance(schedule_id, str)
+                or not schedule_id.strip()
+                or len(schedule_id.strip()) > 128
+            ):
+                return None, "schedule_id must be a non-empty identifier of at most 128 characters"
             parsed_bounds = {}
             for field_name in ("start_at", "end_at"):
                 if field_name in payload:
@@ -435,6 +709,70 @@ def create_workflow_blueprint(session_factory):
                 or len(payload["provider_account_id"]) > 128
             ):
                 return None, "provider_account_id must be a non-empty string of at most 128 characters"
+        elif domain == "risk_rule":
+            supported_fields = {
+                "rule_code", "risk_category", "severity", "priority", "currency",
+                "amount_threshold", "velocity_limit", "window_seconds",
+                "min_transactions", "cooldown_seconds", "notifications_enabled",
+                "assignment_team", "internal_reference", "internal_notes",
+            }
+            unsupported = set(payload) - supported_fields
+            if unsupported:
+                return None, "Unsupported risk rule fields: " + ", ".join(sorted(unsupported))
+            if payload.get("rule_code") not in {
+                "velocity", "amount_threshold", "duplicate_activity", "unusual_time",
+                "rapid_transaction_changes", "cumulative_subthreshold_activity",
+            }:
+                return None, "rule_code is not supported by the existing risk engine"
+            if payload.get("risk_category") not in {
+                "velocity", "amount", "duplicate", "timing", "transaction_changes", "cumulative",
+            }:
+                return None, "risk_category is not supported"
+            expected_category = {
+                "velocity": "velocity",
+                "amount_threshold": "amount",
+                "duplicate_activity": "duplicate",
+                "unusual_time": "timing",
+                "rapid_transaction_changes": "transaction_changes",
+                "cumulative_subthreshold_activity": "cumulative",
+            }[payload["rule_code"]]
+            if payload["risk_category"] != expected_category:
+                return None, "risk_category must match the selected rule_code"
+            if payload.get("severity") not in {"LOW", "MEDIUM", "HIGH", "CRITICAL"}:
+                return None, "severity must be LOW, MEDIUM, HIGH or CRITICAL"
+            if not isinstance(payload.get("priority"), int) or isinstance(payload["priority"], bool) or not 1 <= payload["priority"] <= 100:
+                return None, "priority must be an integer between 1 and 100"
+            if payload.get("currency") != "KES":
+                return None, "currency must be KES"
+            if payload["rule_code"] in {"amount_threshold", "cumulative_subthreshold_activity"} and "amount_threshold" not in payload:
+                return None, "amount_threshold is required for this rule_code"
+            if payload["rule_code"] == "velocity" and "velocity_limit" not in payload:
+                return None, "velocity_limit is required for the velocity rule"
+            if "amount_threshold" in payload:
+                try:
+                    amount = Decimal(str(payload["amount_threshold"]))
+                except (InvalidOperation, ValueError):
+                    return None, "amount_threshold must be a valid decimal amount"
+                if not amount.is_finite() or amount < 0:
+                    return None, "amount_threshold must be a non-negative decimal amount"
+            if "velocity_limit" in payload:
+                limit = payload["velocity_limit"]
+                if not isinstance(limit, (int, float)) or isinstance(limit, bool) or limit <= 0:
+                    return None, "velocity_limit must be positive"
+            if "window_seconds" in payload:
+                window = payload["window_seconds"]
+                if not isinstance(window, int) or isinstance(window, bool) or not 60 <= window <= 604800:
+                    return None, "window_seconds must be between 60 and 604800"
+            if "min_transactions" in payload:
+                minimum = payload["min_transactions"]
+                if not isinstance(minimum, int) or isinstance(minimum, bool) or not 2 <= minimum <= 100:
+                    return None, "min_transactions must be between 2 and 100"
+            if "cooldown_seconds" in payload:
+                cooldown = payload["cooldown_seconds"]
+                if not isinstance(cooldown, int) or isinstance(cooldown, bool) or not 0 <= cooldown <= 604800:
+                    return None, "cooldown_seconds must be between 0 and 604800"
+            if not isinstance(payload.get("notifications_enabled"), bool):
+                return None, "notifications_enabled must be boolean"
             if "max_transactions" in payload and (
                 not isinstance(payload["max_transactions"], int)
                 or isinstance(payload["max_transactions"], bool)
@@ -442,6 +780,14 @@ def create_workflow_blueprint(session_factory):
             ):
                 return None, "max_transactions must be an integer between 1 and 5000"
         elif domain == "matching_rule":
+            unsupported_fields = set(payload) - {
+                "amount_tolerance",
+                "time_window_minutes",
+                "currency",
+                "provider_account_id",
+            }
+            if unsupported_fields:
+                return None, "Unsupported matching rule fields: " + ", ".join(sorted(unsupported_fields))
             if "amount_tolerance" in payload:
                 tolerance = payload["amount_tolerance"]
                 if not isinstance(tolerance, (int, float)) or isinstance(tolerance, bool) or not 0 <= tolerance <= 5:
@@ -464,8 +810,16 @@ def create_workflow_blueprint(session_factory):
                 return None, "provider_account_id must be a non-empty string of at most 128 characters"
         elif domain == "scheduled_reconciliation":
             cadence = payload.get("cadence")
-            if cadence not in {"hourly", "daily", "weekly", "monthly"}:
-                return None, "cadence must be hourly, daily, weekly or monthly"
+            recurrence_fields = {
+                "schedule_time", "schedule_minute", "start_date", "weekdays", "month_day",
+            }
+            if cadence not in {"hourly", "daily", "weekly", "monthly", "once"}:
+                return None, "cadence must be once, hourly, daily, weekly or monthly"
+            if cadence == "once" or recurrence_fields.intersection(payload):
+                try:
+                    validate_recurrence_options(payload)
+                except ValueError as exc:
+                    return None, str(exc)
             timezone_name = payload.get("timezone", "Africa/Nairobi")
             if not isinstance(timezone_name, str) or not timezone_name or len(timezone_name) > 64:
                 return None, "timezone must be a valid timezone name"
@@ -475,15 +829,59 @@ def create_workflow_blueprint(session_factory):
                 return None, "timezone must be a valid IANA timezone"
             if not isinstance(payload.get("enabled", True), bool):
                 return None, "enabled must be boolean"
+            if payload.get("enabled", True) is True:
+                for field_name, max_length in (("provider_account_id", 128), ("expected_ledger_import_id", 128)):
+                    value = payload.get(field_name)
+                    if not isinstance(value, str) or not value.strip() or len(value.strip()) > max_length:
+                        return None, f"{field_name} is required and must be at most {max_length} characters"
+                lookback_days = payload.get("lookback_days")
+                if not isinstance(lookback_days, int) or isinstance(lookback_days, bool) or not 1 <= lookback_days <= 90:
+                    return None, "lookback_days must be an integer between 1 and 90"
+                try:
+                    payload["matching_configuration"] = parse_matching_configuration(
+                        payload.get("matching_configuration")
+                    )
+                except ValueError as exc:
+                    return None, str(exc)
         elif domain in {"settlement_review", "refund_reversal_request"}:
             amount = payload.get("amount")
-            if amount is not None and (not isinstance(amount, (int, float)) or isinstance(amount, bool) or amount <= 0):
-                return None, "amount must be a positive number"
+            if amount is not None:
+                if isinstance(amount, str):
+                    if not re.fullmatch(r"[0-9]+(?:\.[0-9]{1,6})?", amount):
+                        return None, "amount must be a positive decimal amount"
+                    try:
+                        parsed_amount = Decimal(amount)
+                    except InvalidOperation:
+                        return None, "amount must be a positive decimal amount"
+                elif isinstance(amount, (int, float)) and not isinstance(amount, bool):
+                    try:
+                        parsed_amount = Decimal(str(amount))
+                    except InvalidOperation:
+                        return None, "amount must be a positive number"
+                else:
+                    return None, "amount must be a positive number"
+                if not parsed_amount.is_finite() or parsed_amount <= 0:
+                    return None, "amount must be a positive number"
             currency = payload.get("currency", "KES")
             if not isinstance(currency, str) or len(currency) != 3 or currency.upper() != currency:
                 return None, "currency must be an uppercase three-character ISO code"
             # Explicitly reject fields that could imply external financial execution.
-            forbidden = {"execute", "execute_payment", "provider_command", "destination_account", "settlement_instruction"}
+            forbidden = {
+                "execute",
+                "execute_payment",
+                "provider_command",
+                "destination_account",
+                "settlement_instruction",
+                "transfer",
+                "transfer_money",
+                "b2c",
+                "b2b",
+                "refund",
+                "reverse",
+                "settle",
+                "disburse",
+                "approve_disbursement",
+            }
             if forbidden.intersection(payload):
                 return None, "financial execution fields are not accepted; this API only records review requests"
         elif domain == "report_definition":
@@ -511,6 +909,60 @@ def create_workflow_blueprint(session_factory):
         elif domain == "report_run":
             if payload.get("report_type") not in {"transactions", "discrepancies", "reconciliation_summary"}:
                 return None, "report_type must be transactions, discrepancies or reconciliation_summary"
+            allowed = {"report_type", "period_start", "period_end", "filters"}
+            if set(payload) - allowed:
+                return None, "report runs accept only report_type, period_start, period_end and filters"
+            normalized_filters = payload.get("filters", {})
+            if not isinstance(normalized_filters, dict):
+                return None, "filters must be an object"
+            report_type = payload["report_type"]
+            filter_fields = {
+                "transactions": {"status"},
+                "discrepancies": {"status", "severity", "resolved"},
+                "reconciliation_summary": set(),
+            }[report_type]
+            if set(normalized_filters) - filter_fields:
+                return None, "filters contain unsupported fields for this report type"
+            if "status" in normalized_filters:
+                allowed_statuses = (
+                    {"RECEIVED", "VALIDATED", "PROCESSING", "RECONCILING", "RECONCILED", "FAILED", "REJECTED"}
+                    if report_type == "transactions"
+                    else {"needs_review", "reviewed", "resolved", "escalated"}
+                )
+                if normalized_filters["status"] not in allowed_statuses:
+                    return None, "filters.status is not supported"
+            if "severity" in normalized_filters and normalized_filters["severity"] not in {"info", "warning", "critical"}:
+                return None, "filters.severity is not supported"
+            if "resolved" in normalized_filters and not isinstance(normalized_filters["resolved"], bool):
+                return None, "filters.resolved must be boolean"
+            parsed_period: dict[str, str] = {}
+            now = datetime.now(timezone.utc)
+            for name, default in (
+                ("period_start", now - timedelta(days=30)),
+                ("period_end", now),
+            ):
+                value = payload.get(name)
+                if value is None:
+                    parsed_period[name] = default.isoformat()
+                    continue
+                if not isinstance(value, str):
+                    return None, f"{name} must be an ISO-8601 timestamp"
+                try:
+                    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+                except ValueError:
+                    return None, f"{name} must be an ISO-8601 timestamp"
+                if parsed.tzinfo is None:
+                    return None, f"{name} must include a timezone"
+                parsed_period[name] = parsed.astimezone(timezone.utc).isoformat()
+            period_start = datetime.fromisoformat(parsed_period["period_start"])
+            period_end = datetime.fromisoformat(parsed_period["period_end"])
+            if period_start >= period_end:
+                return None, "period_start must be earlier than period_end"
+            payload = {
+                "report_type": report_type,
+                **parsed_period,
+                "filters": normalized_filters,
+            }
         elif domain == "privacy_request":
             if payload.get("request_type") not in {"access", "export", "correction", "deletion"}:
                 return None, "request_type must be access, export, correction or deletion"
@@ -529,6 +981,8 @@ def create_workflow_blueprint(session_factory):
                 return None, "evidence must be a list with at most 100 items"
             if any(not isinstance(item, dict) for item in evidence):
                 return None, "each evidence item must be an object"
+            if creating and evidence:
+                return None, "evidence must be added through the append-only evidence workflow"
             assignment_fields = {
                 "assigned_investigator_user_id",
                 "assigned_at",
@@ -536,6 +990,37 @@ def create_workflow_blueprint(session_factory):
             }
             if (creating or "payload" in body) and assignment_fields.intersection(payload):
                 return None, "investigator assignment fields must use the assignment workflow"
+            system_fields = {
+                "finding_origin",
+                "transition_history",
+                "automated_risk_assessment",
+                "automated_risk_is_proven_fraud",
+            }
+            if creating and system_fields.intersection(payload):
+                return None, "system-controlled investigation fields cannot be supplied"
+            if creating and {
+                "risk_score",
+                "fraud_risk_score",
+                "risk_level",
+                "rules_triggered",
+                "reason_codes",
+                "risk_category",
+            }.intersection(payload):
+                return None, "risk indicators and scores must come from a persisted risk assessment"
+            for association_field in ("transaction_id", "risk_assessment_id"):
+                association_id = payload.get(association_field)
+                if association_id is not None and (
+                    not isinstance(association_id, str)
+                    or not association_id.strip()
+                    or len(association_id.strip()) > 255
+                ):
+                    return None, f"{association_field} must be a non-empty identifier of at most 255 characters"
+            if creating and (
+                payload.get("fraud_confirmed") is True
+                or payload.get("fraud_proven") is True
+                or payload.get("conclusion") in {"fraud", "fraud_confirmed", "proven_fraud"}
+            ):
+                return None, "automated risk signals cannot be recorded as proven fraud"
         elif domain == "support_case":
             if not isinstance(description, str) or len(description.strip()) < 10:
                 return None, "description must be at least 10 characters"
@@ -639,11 +1124,6 @@ def create_workflow_blueprint(session_factory):
         if not tenant_id:
             return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
         principal = get_current_user()
-        if domain in {"manual_match_proposal", "column_mapping", "validation_rule"} and getattr(principal, "organization_id_explicit", False):
-            return jsonify({
-                "error": "organization_scope_unsupported",
-                "message": "This workflow is tenant-scoped and cannot be safely narrowed to this organization.",
-            }), 409
         try:
             page = max(1, min(1000000, int(request.args.get("page", "1"))))
             per_page = max(1, min(100, int(request.args.get("per_page", "25"))))
@@ -656,32 +1136,818 @@ def create_workflow_blueprint(session_factory):
         search = request.args.get("q", "").strip()[:200]
         session = session_factory()
         try:
+            scope_resolver = (
+                _investigation_scope
+                if domain in {"fraud_investigation", "risk_rule", "report_run"}
+                else _organization_scope
+            )
+            organization_id, scope_error = scope_resolver(
+                principal, session, tenant_id, user_id
+            )
+            if scope_error:
+                return scope_error
             query = session.query(TenantWorkflowRecord).filter(
                 TenantWorkflowRecord.tenant_id == tenant_id,
                 TenantWorkflowRecord.domain == domain,
             )
+            if organization_id:
+                query = query.filter(TenantWorkflowRecord.organization_id == organization_id)
+            if domain == "fraud_investigation":
+                investigation_transaction_id = TenantWorkflowRecord.payload["transaction_id"].as_string()
+                unique_assessment_receipts = session.query(Transaction.trans_id).filter(
+                    Transaction.tenant_id == tenant_id,
+                ).group_by(Transaction.trans_id).having(func.count(Transaction.id) == 1)
+                query = query.outerjoin(
+                    Transaction,
+                    and_(
+                        Transaction.id == investigation_transaction_id,
+                        Transaction.tenant_id == tenant_id,
+                        Transaction.organization_id == organization_id,
+                    ),
+                ).outerjoin(
+                    FraudRiskAssessment,
+                    and_(
+                        FraudRiskAssessment.tenant_id == tenant_id,
+                        or_(
+                            FraudRiskAssessment.transaction_id == Transaction.id,
+                            and_(
+                                FraudRiskAssessment.transaction_id == Transaction.trans_id,
+                                Transaction.trans_id.in_(unique_assessment_receipts),
+                            ),
+                        ),
+                    ),
+                )
+            elif domain == "scheduled_reconciliation":
+                query = query.filter(TenantWorkflowRecord.organization_id.is_(None))
             if domain == "support_case":
                 query = query.filter(TenantWorkflowRecord.created_by == user_id)
+
+            if domain == "risk_rule":
+                category = request.args.get("category", "").strip()
+                severity = request.args.get("severity", "").strip().upper()
+                creator = request.args.get("creator", "").strip()[:128]
+                if category:
+                    if category not in {"velocity", "amount", "duplicate", "timing", "transaction_changes", "cumulative"}:
+                        return jsonify({"error": "invalid_category", "message": "Unsupported risk-rule category."}), 400
+                    query = query.filter(TenantWorkflowRecord.payload["risk_category"].as_string() == category)
+                if severity:
+                    if severity not in {"LOW", "MEDIUM", "HIGH", "CRITICAL"}:
+                        return jsonify({"error": "invalid_severity", "message": "Unsupported risk-rule severity."}), 400
+                    query = query.filter(TenantWorkflowRecord.payload["severity"].as_string() == severity)
+                if creator:
+                    query = query.filter(TenantWorkflowRecord.created_by == creator)
+                date_from = request.args.get("date_from", "").strip()
+                date_to = request.args.get("date_to", "").strip()
+                try:
+                    parsed_from = date.fromisoformat(date_from) if date_from else None
+                    parsed_to = date.fromisoformat(date_to) if date_to else None
+                    if ((parsed_from and parsed_from.isoformat() != date_from)
+                            or (parsed_to and parsed_to.isoformat() != date_to)
+                            or (parsed_from and parsed_to and parsed_from > parsed_to)):
+                        raise ValueError
+                except ValueError:
+                    return jsonify({"error": "invalid_date_range", "message": "date_from and date_to must be valid YYYY-MM-DD dates, with date_from on or before date_to."}), 400
+                nairobi = ZoneInfo("Africa/Nairobi")
+                if parsed_from:
+                    query = query.filter(TenantWorkflowRecord.updated_at >= datetime.combine(parsed_from, datetime.min.time(), tzinfo=nairobi))
+                if parsed_to:
+                    query = query.filter(TenantWorkflowRecord.updated_at < datetime.combine(parsed_to + timedelta(days=1), datetime.min.time(), tzinfo=nairobi))
+                risk_rule_sort = request.args.get("sort_by", "updated_at").strip()
+                risk_rule_sort_order = request.args.get("sort_order", "desc").strip().lower()
+                if risk_rule_sort not in {"updated_at", "created_at", "title", "status", "severity", "priority"}:
+                    return jsonify({"error": "invalid_sort", "message": "Unsupported risk-rule sort field."}), 400
+                if risk_rule_sort_order not in {"asc", "desc"}:
+                    return jsonify({"error": "invalid_sort", "message": "sort_order must be asc or desc."}), 400
+
+            summary_query = query
+            run_filters: dict[str, Any] | None = None
+            if domain == "reconciliation_run":
+                date_from = request.args.get("date_from", "").strip()
+                date_to = request.args.get("date_to", "").strip()
+                try:
+                    parsed_from = date.fromisoformat(date_from) if date_from else None
+                    parsed_to = date.fromisoformat(date_to) if date_to else None
+                    if (
+                        (parsed_from and parsed_from.isoformat() != date_from)
+                        or (parsed_to and parsed_to.isoformat() != date_to)
+                    ):
+                        raise ValueError
+                except ValueError:
+                    return jsonify({
+                        "error": "invalid_date_range",
+                        "message": "date_from and date_to must use YYYY-MM-DD.",
+                    }), 400
+                if parsed_from and parsed_to and parsed_from > parsed_to:
+                    return jsonify({
+                        "error": "invalid_date_range",
+                        "message": "date_from must be on or before date_to.",
+                    }), 400
+
+                nairobi = ZoneInfo("Africa/Nairobi")
+                if parsed_from:
+                    query = query.filter(
+                        TenantWorkflowRecord.created_at
+                        >= datetime.combine(parsed_from, datetime.min.time(), tzinfo=nairobi).astimezone(timezone.utc)
+                    )
+                if parsed_to:
+                    query = query.filter(
+                        TenantWorkflowRecord.created_at
+                        < datetime.combine(
+                            parsed_to + timedelta(days=1),
+                            datetime.min.time(),
+                            tzinfo=nairobi,
+                        ).astimezone(timezone.utc)
+                    )
+
+                run_type = request.args.get("run_type", "").strip()
+                if run_type and run_type != "batch":
+                    return jsonify({
+                        "error": "invalid_run_type",
+                        "message": "The only supported reconciliation run type is batch.",
+                    }), 400
+
+                source_expression = TenantWorkflowRecord.payload["provider_account_id"].as_string()
+                source_filter = request.args.get("source", "").strip()[:128]
+                if source_filter:
+                    query = query.filter(source_expression == source_filter)
+
+                minimum_rate = request.args.get("min_match_rate", "").strip()
+                maximum_rate = request.args.get("max_match_rate", "").strip()
+                try:
+                    min_rate = Decimal(minimum_rate) if minimum_rate else None
+                    max_rate = Decimal(maximum_rate) if maximum_rate else None
+                    if any(
+                        value is not None and (not value.is_finite() or value < 0 or value > 100)
+                        for value in (min_rate, max_rate)
+                    ):
+                        raise ValueError
+                    if min_rate is not None and max_rate is not None and min_rate > max_rate:
+                        raise ValueError
+                except (InvalidOperation, ValueError):
+                    return jsonify({
+                        "error": "invalid_match_rate_range",
+                        "message": "Match-rate bounds must be between 0 and 100 and minimum must not exceed maximum.",
+                    }), 400
+
+                match_rate_expression = cast(
+                    TenantWorkflowRecord.payload["results"]["match_rate"].as_string(),
+                    Float,
+                )
+                if min_rate is not None:
+                    query = query.filter(match_rate_expression >= float(min_rate))
+                if max_rate is not None:
+                    query = query.filter(match_rate_expression <= float(max_rate))
+
+                with_exceptions = request.args.get("with_exceptions", "").strip().lower()
+                if with_exceptions not in {"", "true", "false"}:
+                    return jsonify({
+                        "error": "invalid_exception_filter",
+                        "message": "with_exceptions must be true or false.",
+                    }), 400
+                if with_exceptions:
+                    discrepancies = cast(
+                        TenantWorkflowRecord.payload["results"]["discrepancies"].as_string(),
+                        Integer,
+                    )
+                    execution_status = TenantWorkflowRecord.payload["execution_status"].as_string()
+                    has_exceptions = or_(
+                        execution_status == "completed_with_exceptions",
+                        discrepancies > 0,
+                    )
+                    query = query.filter(has_exceptions if with_exceptions == "true" else ~has_exceptions)
+
+                sort_by = request.args.get("sort_by", "created_at").strip()
+                sort_order = request.args.get("sort_order", "desc").strip().lower()
+                if sort_by not in {"started_at", "created_at", "duration", "status", "match_rate"}:
+                    return jsonify({
+                        "error": "invalid_sort",
+                        "message": "sort_by must be started_at, created_at, duration, status or match_rate.",
+                    }), 400
+                if sort_order not in {"asc", "desc"}:
+                    return jsonify({
+                        "error": "invalid_sort",
+                        "message": "sort_order must be asc or desc.",
+                    }), 400
+
+                source_options_query = session.query(source_expression).filter(
+                    TenantWorkflowRecord.tenant_id == tenant_id,
+                    TenantWorkflowRecord.domain == domain,
+                )
+                if organization_id:
+                    source_options_query = source_options_query.filter(
+                        TenantWorkflowRecord.organization_id == organization_id,
+                    )
+                if parsed_from:
+                    source_options_query = source_options_query.filter(
+                        TenantWorkflowRecord.created_at
+                        >= datetime.combine(parsed_from, datetime.min.time(), tzinfo=nairobi).astimezone(timezone.utc)
+                    )
+                if parsed_to:
+                    source_options_query = source_options_query.filter(
+                        TenantWorkflowRecord.created_at
+                        < datetime.combine(
+                            parsed_to + timedelta(days=1),
+                            datetime.min.time(),
+                            tzinfo=nairobi,
+                        ).astimezone(timezone.utc)
+                    )
+                available_sources = sorted({
+                    str(row[0])
+                    for row in source_options_query
+                    .filter(source_expression.is_not(None))
+                    .distinct()
+                    .all()
+                    if row[0]
+                })
+                run_filters = {
+                    "date_from": date_from or None,
+                    "date_to": date_to or None,
+                    "run_type": run_type or None,
+                    "source": source_filter or None,
+                    "min_match_rate": float(min_rate) if min_rate is not None else None,
+                    "max_match_rate": float(max_rate) if max_rate is not None else None,
+                    "with_exceptions": with_exceptions == "true" if with_exceptions else None,
+                    "sort_by": sort_by,
+                    "sort_order": sort_order,
+                    "available_sources": available_sources,
+                }
+
             if statuses:
                 query = query.filter(TenantWorkflowRecord.status.in_(statuses))
+            investigation_sort_by = None
+            investigation_sort_order = None
+            if domain == "fraud_investigation":
+                date_from = request.args.get("date_from", "").strip()
+                date_to = request.args.get("date_to", "").strip()
+                try:
+                    parsed_from = date.fromisoformat(date_from) if date_from else None
+                    parsed_to = date.fromisoformat(date_to) if date_to else None
+                    if (
+                        (parsed_from and parsed_from.isoformat() != date_from)
+                        or (parsed_to and parsed_to.isoformat() != date_to)
+                    ):
+                        raise ValueError
+                except ValueError:
+                    return jsonify({
+                        "error": "invalid_date_range",
+                        "message": "date_from and date_to must use YYYY-MM-DD.",
+                    }), 400
+                if parsed_from and parsed_to and parsed_from > parsed_to:
+                    return jsonify({
+                        "error": "invalid_date_range",
+                        "message": "date_from must be on or before date_to.",
+                    }), 400
+                if parsed_from:
+                    query = query.filter(
+                        TenantWorkflowRecord.created_at
+                        >= datetime.combine(parsed_from, datetime.min.time(), timezone.utc)
+                    )
+                if parsed_to:
+                    query = query.filter(
+                        TenantWorkflowRecord.created_at
+                        < datetime.combine(
+                            parsed_to + timedelta(days=1),
+                            datetime.min.time(),
+                            timezone.utc,
+                        )
+                    )
+
+                assigned_expression = func.coalesce(
+                    TenantWorkflowRecord.payload["assigned_investigator_user_id"].as_string(),
+                    TenantWorkflowRecord.owner_user_id,
+                )
+                assigned_to = request.args.get("assigned_to", "").strip()
+                if assigned_to == "me":
+                    query = query.filter(assigned_expression == user_id)
+                elif assigned_to == "unassigned":
+                    query = query.filter(or_(
+                        assigned_expression.is_(None),
+                        assigned_expression == "",
+                    ))
+                elif assigned_to:
+                    return jsonify({
+                        "error": "invalid_assigned_to",
+                        "message": "assigned_to must be me or unassigned.",
+                    }), 400
+                investigator_id = request.args.get("investigator_id", "").strip()
+                if investigator_id:
+                    query = query.filter(assigned_expression == investigator_id)
+
+                severity = request.args.get("severity", "").strip().upper()
+                if severity:
+                    if severity not in {"LOW", "MEDIUM", "HIGH", "CRITICAL"}:
+                        return jsonify({
+                            "error": "invalid_severity",
+                            "message": "severity must be LOW, MEDIUM, HIGH or CRITICAL.",
+                        }), 400
+                    query = query.filter(FraudRiskAssessment.risk_level == severity)
+                category = request.args.get("category", "").strip()
+                if category:
+                    if not re.fullmatch(r"[a-z0-9_]{1,64}", category):
+                        return jsonify({
+                            "error": "invalid_category",
+                            "message": "category must be a risk-engine indicator code.",
+                        }), 400
+                    query = query.filter(
+                        cast(FraudRiskAssessment.rules_triggered, Text)
+                        .ilike(f'%"{category}"%')
+                    )
+
+                investigation_sort_by = request.args.get("sort_by", "created_at").strip()
+                investigation_sort_order = request.args.get("sort_order", "desc").strip().lower()
+                if investigation_sort_by not in {
+                    "created_at", "updated_at", "title", "status", "severity",
+                }:
+                    return jsonify({
+                        "error": "invalid_sort",
+                        "message": "sort_by must be created_at, updated_at, title, status or severity.",
+                    }), 400
+                if investigation_sort_order not in {"asc", "desc"}:
+                    return jsonify({
+                        "error": "invalid_sort",
+                        "message": "sort_order must be asc or desc.",
+                    }), 400
             if search:
-                query = query.filter(TenantWorkflowRecord.title.ilike(f"%{search}%"))
+                pattern = f"%{search}%"
+                search_fields = [
+                    TenantWorkflowRecord.id.ilike(pattern),
+                    TenantWorkflowRecord.title.ilike(pattern),
+                    TenantWorkflowRecord.status.ilike(pattern),
+                    TenantWorkflowRecord.description.ilike(pattern),
+                ]
+                if domain == "fraud_investigation":
+                    search_fields.extend([
+                        Transaction.trans_id.ilike(pattern),
+                        Transaction.external_reference.ilike(pattern),
+                        Transaction.provider_transaction_id.ilike(pattern),
+                        Transaction.id.ilike(pattern),
+                        FraudRiskAssessment.id.ilike(pattern),
+                    ])
+                query = query.filter(or_(*search_fields))
             total = query.count()
-            records = query.order_by(TenantWorkflowRecord.created_at.desc(), TenantWorkflowRecord.id.desc()).offset((page - 1) * per_page).limit(per_page).all()
-            return jsonify({"items": [_serialize(item) for item in records], "page": page, "per_page": per_page, "total": total})
+            matching_rule_summary = None
+            risk_rule_summary = None
+            matching_rule_sort = None
+            matching_rule_sort_order = None
+            if domain == "matching_rule":
+                matching_rule_sort = request.args.get("sort_by", "updated_at").strip()
+                matching_rule_sort_order = request.args.get("sort_order", "desc").strip().lower()
+                if matching_rule_sort not in {"updated_at", "title", "status"}:
+                    return jsonify({
+                        "error": "invalid_sort",
+                        "message": "sort_by must be updated_at, title or status.",
+                    }), 400
+                if matching_rule_sort_order not in {"asc", "desc"}:
+                    return jsonify({
+                        "error": "invalid_sort",
+                        "message": "sort_order must be asc or desc.",
+                    }), 400
+                status_counts = dict(summary_query.with_entities(
+                    TenantWorkflowRecord.status,
+                    func.count(TenantWorkflowRecord.id),
+                ).group_by(TenantWorkflowRecord.status).all())
+                matching_rule_summary = {
+                    "total": sum(status_counts.values()),
+                    "active": status_counts.get("open", 0),
+                    "inactive": status_counts.get("disabled", 0),
+                    "draft": status_counts.get("draft", 0),
+                }
+            if domain == "risk_rule":
+                status_counts = dict(summary_query.with_entities(
+                    TenantWorkflowRecord.status,
+                    func.count(TenantWorkflowRecord.id),
+                ).group_by(TenantWorkflowRecord.status).all())
+                last_updated_at = summary_query.with_entities(
+                    func.max(TenantWorkflowRecord.updated_at),
+                ).scalar()
+                risk_rule_summary = {
+                    "total": sum(status_counts.values()),
+                    "active": status_counts.get("open", 0),
+                    "inactive": status_counts.get("disabled", 0),
+                    "draft": status_counts.get("draft", 0),
+                    "archived": status_counts.get("archived", 0),
+                    "last_updated_at": last_updated_at.isoformat() if last_updated_at is not None else None,
+                }
+            if domain == "reconciliation_run":
+                if sort_by == "started_at":
+                    sort_expression = TenantWorkflowRecord.payload["started_at"].as_string()
+                elif sort_by == "duration":
+                    started_at = TenantWorkflowRecord.payload["started_at"].as_string()
+                    completed_at = TenantWorkflowRecord.payload["completed_at"].as_string()
+                    if session.bind.dialect.name == "sqlite":
+                        sort_expression = func.julianday(completed_at) - func.julianday(started_at)
+                    else:
+                        sort_expression = func.extract(
+                            "epoch",
+                            cast(completed_at, DateTime(timezone=True))
+                            - cast(started_at, DateTime(timezone=True)),
+                        )
+                elif sort_by == "match_rate":
+                    sort_expression = cast(
+                        TenantWorkflowRecord.payload["results"]["match_rate"].as_string(),
+                        Float,
+                    )
+                elif sort_by == "status":
+                    sort_expression = TenantWorkflowRecord.status
+                else:
+                    sort_expression = TenantWorkflowRecord.created_at
+                ordered = sort_expression.asc().nullslast() if sort_order == "asc" else sort_expression.desc().nullslast()
+                records = query.order_by(
+                    ordered,
+                    TenantWorkflowRecord.id.asc(),
+                ).offset((page - 1) * per_page).limit(per_page).all()
+            elif domain == "matching_rule":
+                sort_expression = {
+                    "updated_at": TenantWorkflowRecord.updated_at,
+                    "title": TenantWorkflowRecord.title,
+                    "status": TenantWorkflowRecord.status,
+                }[matching_rule_sort]
+                ordered = (
+                    sort_expression.asc().nullslast()
+                    if matching_rule_sort_order == "asc"
+                    else sort_expression.desc().nullslast()
+                )
+                records = query.order_by(
+                    ordered,
+                    TenantWorkflowRecord.id.asc(),
+                ).offset((page - 1) * per_page).limit(per_page).all()
+            elif domain == "risk_rule":
+                if risk_rule_sort == "severity":
+                    sort_expression = TenantWorkflowRecord.payload["severity"].as_string()
+                elif risk_rule_sort == "priority":
+                    sort_expression = cast(TenantWorkflowRecord.payload["priority"].as_string(), Integer)
+                else:
+                    sort_expression = {
+                        "updated_at": TenantWorkflowRecord.updated_at,
+                        "created_at": TenantWorkflowRecord.created_at,
+                        "title": TenantWorkflowRecord.title,
+                        "status": TenantWorkflowRecord.status,
+                    }[risk_rule_sort]
+                ordered = sort_expression.asc().nullslast() if risk_rule_sort_order == "asc" else sort_expression.desc().nullslast()
+                records = query.order_by(ordered, TenantWorkflowRecord.id.asc()).offset((page - 1) * per_page).limit(per_page).all()
+            elif domain == "fraud_investigation":
+                severity_order = case(
+                    (FraudRiskAssessment.risk_level == "CRITICAL", 4),
+                    (FraudRiskAssessment.risk_level == "HIGH", 3),
+                    (FraudRiskAssessment.risk_level == "MEDIUM", 2),
+                    (FraudRiskAssessment.risk_level == "LOW", 1),
+                    else_=0,
+                )
+                sort_expression = {
+                    "created_at": TenantWorkflowRecord.created_at,
+                    "updated_at": TenantWorkflowRecord.updated_at,
+                    "title": TenantWorkflowRecord.title,
+                    "status": TenantWorkflowRecord.status,
+                    "severity": severity_order,
+                }[investigation_sort_by]
+                ordered = (
+                    sort_expression.asc().nullslast()
+                    if investigation_sort_order == "asc"
+                    else sort_expression.desc().nullslast()
+                )
+                records = query.order_by(
+                    ordered,
+                    TenantWorkflowRecord.id.asc(),
+                ).offset((page - 1) * per_page).limit(per_page).all()
+            else:
+                records = query.order_by(TenantWorkflowRecord.created_at.desc(), TenantWorkflowRecord.id.desc()).offset((page - 1) * per_page).limit(per_page).all()
+            items = []
+            investigation_transaction_ids = set()
+            investigator_ids = set()
+            for item in records:
+                serialized = _serialize(item)
+                if domain == "fraud_investigation":
+                    serialized["payload"] = dict(serialized["payload"])
+                    serialized["payload"].pop("evidence", None)
+                    transaction_id = serialized["payload"].get("transaction_id")
+                    if isinstance(transaction_id, str) and transaction_id:
+                        investigation_transaction_ids.add(transaction_id)
+                    investigator_id = (
+                        serialized["payload"].get("assigned_investigator_user_id")
+                        or item.owner_user_id
+                    )
+                    if isinstance(investigator_id, str) and investigator_id:
+                        investigator_ids.add(investigator_id)
+                items.append(serialized)
+            response = {"items": items, "page": page, "per_page": per_page, "total": total}
+            if domain == "fraud_investigation":
+                scoped_transactions = {}
+                if investigation_transaction_ids:
+                    transactions = session.query(Transaction).filter(
+                        Transaction.id.in_(investigation_transaction_ids),
+                        Transaction.tenant_id == tenant_id,
+                        Transaction.organization_id == organization_id,
+                    ).all()
+                    scoped_transactions = {transaction.id: transaction for transaction in transactions}
+                assessment_by_transaction = {}
+                if scoped_transactions:
+                    assessments = session.query(FraudRiskAssessment).filter(
+                        FraudRiskAssessment.tenant_id == tenant_id,
+                        or_(
+                            FraudRiskAssessment.transaction_id.in_(scoped_transactions),
+                            FraudRiskAssessment.transaction_id.in_(
+                                session.query(Transaction.trans_id).filter(
+                                    Transaction.tenant_id == tenant_id,
+                                    Transaction.organization_id == organization_id,
+                                    Transaction.id.in_(scoped_transactions),
+                                    Transaction.trans_id.in_(
+                                        session.query(Transaction.trans_id).filter(
+                                            Transaction.tenant_id == tenant_id,
+                                        ).group_by(Transaction.trans_id).having(
+                                            func.count(Transaction.id) == 1
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ).all()
+                    assessment_by_transaction = {
+                        assessment.transaction_id: assessment
+                        for assessment in assessments
+                    }
+                investigator_names = {}
+                if investigator_ids:
+                    memberships = session.query(
+                        UserAccount.id,
+                        UserAccount.username,
+                    ).join(
+                        OrganizationMembership,
+                        and_(
+                            OrganizationMembership.user_id == UserAccount.id,
+                            OrganizationMembership.tenant_id == UserAccount.tenant_id,
+                        ),
+                    ).filter(
+                        UserAccount.id.in_(investigator_ids),
+                        UserAccount.tenant_id == tenant_id,
+                        UserAccount.status == "active",
+                        OrganizationMembership.organization_id == organization_id,
+                        OrganizationMembership.tenant_id == tenant_id,
+                        OrganizationMembership.active.is_(True),
+                    ).all()
+                    investigator_names = {
+                        user_id: username
+                        for user_id, username in memberships
+                        if isinstance(username, str) and username.strip()
+                    }
+                reconciliation_by_transaction = {}
+                transaction_references = {
+                    transaction.trans_id
+                    for transaction in scoped_transactions.values()
+                }
+                if transaction_references:
+                    matches = session.query(ReconciliationMatch, Transaction.id).join(
+                        Transaction,
+                        reconciliation_match_source(),
+                    ).filter(
+                        ReconciliationMatch.tenant_id == tenant_id,
+                        Transaction.id.in_(investigation_transaction_ids),
+                        Transaction.organization_id == organization_id,
+                    ).order_by(
+                        ReconciliationMatch.created_at.desc(),
+                        ReconciliationMatch.id.desc(),
+                    ).all()
+                    for match, source_id in matches:
+                        reconciliation_by_transaction.setdefault(source_id, match)
+
+                for item in items:
+                    transaction_id = item["payload"].get("transaction_id")
+                    transaction = scoped_transactions.get(transaction_id)
+                    assessment = assessment_by_transaction.get(transaction_id)
+                    investigator_id = (
+                        item["payload"].get("assigned_investigator_user_id")
+                        or item.get("owner_user_id")
+                    )
+                    item["assigned_investigator"] = {
+                        "id": investigator_id,
+                        "name": investigator_names.get(investigator_id),
+                    } if investigator_id else None
+                    item["related_transaction"] = None
+                    item["risk_assessment"] = None
+                    if transaction is not None:
+                        match = reconciliation_by_transaction.get(transaction.id)
+                        assessment = (
+                            assessment_by_transaction.get(transaction.id)
+                            or assessment_by_transaction.get(transaction.trans_id)
+                        )
+                        item["related_transaction"] = {
+                            "id": transaction.id,
+                            "receipt_number": transaction.trans_id,
+                            "reference": transaction.external_reference
+                            or transaction.provider_transaction_id,
+                            "amount": str(transaction.trans_amount),
+                            "currency": transaction.currency,
+                            "transaction_type": transaction.provider,
+                            "transaction_date": transaction.trans_time,
+                            "status": transaction.status,
+                            "reconciliation_status": match.status if match else None,
+                        }
+                        if assessment is not None:
+                            item["risk_assessment"] = _investigation_risk_assessment_view(assessment)
+                response["filters"] = {
+                    "statuses": sorted(VALID_STATUSES["fraud_investigation"]),
+                    "severities": ["LOW", "MEDIUM", "HIGH", "CRITICAL"],
+                    "sort_by": investigation_sort_by,
+                    "sort_order": investigation_sort_order,
+                }
+            if matching_rule_summary is not None:
+                response["summary"] = matching_rule_summary
+            if risk_rule_summary is not None:
+                response["summary"] = risk_rule_summary
+            if domain == "reconciliation_run":
+                payload = TenantWorkflowRecord.payload
+                result_data = payload["results"]
+                progress = payload["progress"]
+                run_status = TenantWorkflowRecord.status
+                result_source_records = result_data["source_records"].as_integer()
+                progress_completed = progress["completed"].as_integer()
+                progress_failed = progress["failed"].as_integer()
+                processed_per_run = case(
+                    (result_source_records.is_not(None), result_source_records),
+                    (run_status.in_(("draft", "requested", "queued")), 0),
+                    (
+                        progress_completed.is_not(None),
+                        func.coalesce(progress_completed, 0) + func.coalesce(progress_failed, 0),
+                    ),
+                    else_=None,
+                )
+                processed_unknown = query.filter(
+                    run_status.in_(("running", "completed", "failed", "cancelled")),
+                    processed_per_run.is_(None),
+                ).count()
+                processed_total = query.with_entities(func.sum(processed_per_run)).scalar()
+
+                status_counts = dict(query.with_entities(
+                    run_status,
+                    func.count(TenantWorkflowRecord.id),
+                ).group_by(run_status).all())
+                discrepancies = cast(result_data["discrepancies"].as_string(), Integer)
+                exceptions_count = query.filter(or_(
+                    payload["execution_status"].as_string() == "completed_with_exceptions",
+                    discrepancies > 0,
+                )).count()
+
+                matched_count = result_data["matched"].as_integer()
+                considered_count = result_data["considered"].as_integer()
+                completed_results = query.filter(run_status == "completed")
+                completed_results_missing = completed_results.filter(or_(
+                    matched_count.is_(None),
+                    considered_count.is_(None),
+                )).count()
+                matched_total = completed_results.with_entities(
+                    func.sum(matched_count),
+                ).scalar()
+                considered_total = completed_results.with_entities(
+                    func.sum(considered_count),
+                ).scalar()
+                reliable_match_rate = (
+                    round(int(matched_total) * 100 / int(considered_total), 2)
+                    if completed_results_missing == 0
+                    and considered_total is not None
+                    and int(considered_total) > 0
+                    else None
+                )
+
+                run_ids = query.with_entities(TenantWorkflowRecord.id).statement
+                unmatched_summary = session.query(
+                    func.count(ReconciliationMatch.id),
+                    func.sum(Transaction.trans_amount),
+                ).select_from(ReconciliationMatch).join(
+                    Transaction,
+                    reconciliation_match_source(),
+                ).join(
+                    ReconciliationBatchRunItem,
+                    and_(
+                        ReconciliationBatchRunItem.tenant_id == Transaction.tenant_id,
+                        ReconciliationBatchRunItem.transaction_id == Transaction.id,
+                        ReconciliationBatchRunItem.run_id == ReconciliationMatch.reconciliation_run_id,
+                    ),
+                ).filter(
+                    ReconciliationBatchRunItem.tenant_id == tenant_id,
+                    ReconciliationBatchRunItem.run_id.in_(run_ids),
+                    ReconciliationBatchRunItem.status == "completed",
+                    ReconciliationMatch.reconciliation_run_id.in_(run_ids),
+                    ReconciliationMatch.status == "UNMATCHED",
+                    Transaction.currency == "KES",
+                )
+                if organization_id:
+                    unmatched_summary = unmatched_summary.filter(
+                        Transaction.organization_id == organization_id,
+                    )
+                unmatched_match_count, unmatched_value = unmatched_summary.one()
+                expected_unmatched_count = completed_results.with_entities(
+                    func.sum(result_data["unmatched"].as_integer()),
+                ).scalar()
+                has_completed_results = completed_results.filter(
+                    result_source_records.is_not(None),
+                ).count() > 0
+                unmatched_value_available = (
+                    has_completed_results
+                    and expected_unmatched_count is not None
+                    and int(expected_unmatched_count) == int(unmatched_match_count or 0)
+                )
+                unmatched_value_kes = (
+                    format(Decimal(unmatched_value or 0), "f")
+                    if unmatched_value_available
+                    else None
+                )
+
+                response["summary"] = {
+                    "total_runs": total,
+                    "pending_runs": int(status_counts.get("requested", 0)),
+                    "queued_runs": int(status_counts.get("queued", 0)),
+                    "completed_runs": int(status_counts.get("completed", 0)),
+                    "running_runs": int(status_counts.get("running", 0)),
+                    "failed_runs": int(status_counts.get("failed", 0)),
+                    "cancelled_runs": int(status_counts.get("cancelled", 0)),
+                    "runs_with_exceptions": exceptions_count,
+                    "transactions_processed": (
+                        int(processed_total or 0) if processed_unknown == 0 else None
+                    ),
+                    "match_rate": reliable_match_rate,
+                    "unmatched_value_kes": unmatched_value_kes,
+                }
+                response["filters"] = run_filters
+            return jsonify(response)
         finally:
             session.close()
+
+    def _queue_report_run(tenant_id, organization_id, user_id, body, valid):
+        key = request.headers.get("Idempotency-Key", "").strip()
+        if len(key) > 200:
+            return jsonify({"error": "invalid_idempotency_key", "message": "Idempotency-Key is too long."}), 400
+        run_id = "wf_" + (
+            hashlib.sha256(json.dumps([tenant_id, organization_id, user_id, key]).encode()).hexdigest()[:32]
+            if key else uuid.uuid4().hex
+        )
+        request_hash = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        with session_factory() as session:
+            def replay(existing):
+                if existing is not None and existing.payload.get("request_hash") == request_hash:
+                    return jsonify({"item": _serialize(existing), "idempotent_replay": True}), 200
+                return jsonify({
+                    "error": "idempotency_conflict",
+                    "message": "This Idempotency-Key was already used for a different report request.",
+                }), 409
+
+            existing = session.get(TenantWorkflowRecord, run_id) if key else None
+            if existing is not None:
+                return replay(existing)
+            record = TenantWorkflowRecord(
+                id=run_id, tenant_id=tenant_id, organization_id=organization_id, domain="report_run",
+                status="queued", title=valid["title"], description=valid["description"],
+                created_by=user_id, updated_by=user_id,
+                payload={
+                    **valid["payload"],
+                    "request_hash": request_hash,
+                    "execution_mode": "queued_csv",
+                    "artifact_object_key": report_artifact_key(tenant_id, organization_id, run_id),
+                },
+            )
+            try:
+                session.add(record)
+                _record_workflow_audit(
+                    session, tenant_id=tenant_id, user_id=user_id, action="report.queued",
+                    domain="report_run", record_id=run_id, operation="report.queued", version=1,
+                )
+                response = {"item": _serialize(record)}
+                session.commit()
+                return jsonify(response), 201
+            except IntegrityError:
+                session.rollback()
+                existing = session.get(TenantWorkflowRecord, run_id) if key else None
+                if existing is not None:
+                    return replay(existing)
+            except SQLAlchemyError:
+                session.rollback()
+            return jsonify({
+                "error": "workflow_persistence_failed",
+                "message": "The report run could not be queued.",
+            }), 500
 
     def _create_domain(domain):
         tenant_id, user_id = _tenant_user()
         if not tenant_id:
             return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
         principal = get_current_user()
-        if domain in {"reconciliation_run", "column_mapping", "validation_rule"} and getattr(principal, "organization_id_explicit", False):
+        scope_session = session_factory()
+        try:
+            scope_resolver = (
+                _investigation_scope
+                if domain in {"fraud_investigation", "risk_rule", "report_run"}
+                else _organization_scope
+            )
+            organization_id, scope_error = scope_resolver(
+                principal, scope_session, tenant_id, user_id
+            )
+        finally:
+            scope_session.close()
+        if scope_error:
+            return scope_error
+        if domain == "reconciliation_run" and not organization_id:
             return jsonify({
-                "error": "organization_scope_unsupported",
-                "message": "This workflow is tenant-scoped and cannot be safely narrowed to this organization.",
-            }), 409
+                "error": "organization_scope_required",
+                "message": "Reconciliation runs must be scoped to an active organization.",
+            }), 403
         body, error = _json_object()
         if error:
             return error
@@ -724,9 +1990,111 @@ def create_workflow_blueprint(session_factory):
                 },
                 "execution_status": "queued_for_reconciliation_worker",
             }
+        if domain == "fraud_investigation":
+            payload = dict(valid["payload"])
+            transaction_id = payload.get("transaction_id")
+            risk_assessment_id = payload.get("risk_assessment_id")
+            association_session = session_factory()
+            try:
+                transaction = None
+                if isinstance(risk_assessment_id, str):
+                    assessment = association_session.query(FraudRiskAssessment).filter(
+                        FraudRiskAssessment.id == risk_assessment_id,
+                        FraudRiskAssessment.tenant_id == tenant_id,
+                    ).one_or_none()
+                    if assessment is None:
+                        return jsonify({
+                            "error": "risk_assessment_not_found",
+                            "message": "The risk assessment is not available in this organization.",
+                        }), 404
+                    associated_transactions = association_session.query(Transaction).filter(
+                        Transaction.tenant_id == tenant_id,
+                        Transaction.organization_id == organization_id,
+                        or_(
+                            Transaction.id == assessment.transaction_id,
+                            Transaction.trans_id == assessment.transaction_id,
+                        ),
+                    ).limit(2).all()
+                    if len(associated_transactions) != 1:
+                        return jsonify({
+                            "error": "risk_assessment_not_found",
+                            "message": "The risk assessment is not available in this organization.",
+                        }), 404
+                    transaction = associated_transactions[0]
+                    tenant_association_count = association_session.query(func.count(Transaction.id)).filter(
+                        Transaction.tenant_id == tenant_id,
+                        or_(
+                            Transaction.id == assessment.transaction_id,
+                            Transaction.trans_id == assessment.transaction_id,
+                        ),
+                    ).scalar()
+                    if tenant_association_count != 1:
+                        return jsonify({
+                            "error": "risk_assessment_not_found",
+                            "message": "The risk assessment cannot be safely associated with this organization.",
+                        }), 404
+                    if transaction_id and transaction_id.strip() not in {
+                        assessment.transaction_id,
+                        transaction.id,
+                        transaction.trans_id,
+                    }:
+                        return jsonify({
+                            "error": "risk_assessment_transaction_mismatch",
+                            "message": "The risk assessment does not belong to the selected transaction.",
+                        }), 400
+                    transaction_id = transaction.id
+                elif isinstance(transaction_id, str):
+                    transaction = association_session.query(Transaction).filter_by(
+                        id=transaction_id,
+                        tenant_id=tenant_id,
+                        organization_id=organization_id,
+                    ).one_or_none()
+                    if transaction is None:
+                        receipt_matches = association_session.query(Transaction).filter_by(
+                            trans_id=transaction_id,
+                            tenant_id=tenant_id,
+                            organization_id=organization_id,
+                        ).limit(2).all()
+                        receipt_count = association_session.query(func.count(Transaction.id)).filter_by(
+                            trans_id=transaction_id,
+                            tenant_id=tenant_id,
+                        ).scalar()
+                        if len(receipt_matches) == 1 and receipt_count == 1:
+                            transaction = receipt_matches[0]
+                    if transaction is None:
+                        return jsonify({
+                            "error": "transaction_not_found",
+                            "message": "The transaction is not available in this organization.",
+                        }), 404
+                    transaction_id = transaction.id
+                if transaction is not None:
+                    payload["transaction_id"] = transaction.id
+                if risk_assessment_id:
+                    payload["risk_assessment_id"] = risk_assessment_id
+            finally:
+                association_session.close()
+            payload.update({
+                "assigned_investigator_user_id": user_id,
+                "assigned_at": datetime.now(timezone.utc).isoformat(),
+                "assigned_by": user_id,
+                "finding_origin": "human_conclusion",
+            })
+            valid["payload"] = payload
+        elif domain == "data_quality_finding":
+            payload = dict(valid["payload"])
+            sensitivity = str(payload.get("sensitivity_level", "")).lower()
+            review_required = sensitivity in {"sensitive", "high", "critical"}
+            payload.update({
+                "finding_origin": "human_conclusion",
+                "review_required": review_required,
+                "review_status": "pending" if review_required else "not_required",
+                "automated_risk_is_proven_fraud": False,
+            })
+            valid["payload"] = payload
         status = requested_status or {
             "reconciliation_run": "requested",
             "matching_rule": "draft",
+            "risk_rule": "draft",
             "data_quality_finding": "open",
             "scheduled_reconciliation": "scheduled" if valid["payload"].get("enabled", True) else "disabled",
             "settlement_review": "open",
@@ -743,40 +2111,19 @@ def create_workflow_blueprint(session_factory):
         if domain == "scheduled_reconciliation" and status == "scheduled" and valid["payload"].get("enabled", True) is not True:
             return jsonify({"error": "schedule_disabled", "message": "A disabled schedule cannot be created in scheduled status."}), 400
         if domain == "report_run":
-            # A bounded execution reads only persisted rows belonging to the authenticated tenant.
-            report_type = valid["payload"]["report_type"]
-            session = session_factory()
-            try:
-                if report_type == "transactions":
-                    count = session.query(func.count(Transaction.id)).filter(Transaction.tenant_id == tenant_id).scalar() or 0
-                    amounts = session.query(Transaction.currency, func.sum(Transaction.trans_amount)).filter(
-                        Transaction.tenant_id == tenant_id
-                    ).group_by(Transaction.currency).all()
-                    result = {
-                        "report_type": report_type,
-                        "row_count": int(count),
-                        "recorded_amount_by_currency": {str(currency): str(amount or 0) for currency, amount in amounts},
-                    }
-                elif report_type == "discrepancies":
-                    count = session.query(func.count(Discrepancy.id)).filter(Discrepancy.tenant_id == tenant_id).scalar() or 0
-                    open_count = session.query(func.count(Discrepancy.id)).filter(Discrepancy.tenant_id == tenant_id, Discrepancy.resolved.is_(False)).scalar() or 0
-                    result = {"report_type": report_type, "row_count": int(count), "open_count": int(open_count)}
-                else:
-                    tx_count = session.query(func.count(Transaction.id)).filter(Transaction.tenant_id == tenant_id).scalar() or 0
-                    discrepancy_count = session.query(func.count(Discrepancy.id)).filter(Discrepancy.tenant_id == tenant_id).scalar() or 0
-                    result = {"report_type": report_type, "transaction_count": int(tx_count), "discrepancy_count": int(discrepancy_count)}
-                valid["payload"] = {**valid["payload"], "result": result, "executed_at": datetime.now(timezone.utc).isoformat(), "execution_mode": "synchronous_summary"}
-                status = "completed"
-            except Exception:
-                session.rollback()
-                return jsonify({"error": "report_execution_failed", "message": "Report summary could not be generated."}), 500
-            finally:
-                session.close()
+            return _queue_report_run(tenant_id, organization_id, user_id, body, valid)
         session = session_factory()
+        reconciliation_transaction_ids: list[str] = []
+        reconciliation_validation: dict[str, Any] | None = None
         manual_idempotency_key = None
         manual_request_hash = None
         reconciliation_idempotency_key = None
         reconciliation_request_hash = None
+        reconciliation_idempotency_provider = (
+            "reconciliation-run-api"
+            if not organization_id
+            else f"reconciliation-run-api:{organization_id}"
+        )
         if domain in {"manual_match_proposal", "reconciliation_run"}:
             idempotency_key = request.headers.get("Idempotency-Key", "").strip()
             if not idempotency_key or len(idempotency_key) > 200:
@@ -793,6 +2140,7 @@ def create_workflow_blueprint(session_factory):
                     json.dumps(
                         {
                             "tenant_id": tenant_id,
+                            "organization_id": organization_id,
                             "title": valid["title"],
                             "description": valid["description"],
                             "payload": valid["payload"],
@@ -804,10 +2152,70 @@ def create_workflow_blueprint(session_factory):
                     ).encode("utf-8")
                 ).hexdigest()
         try:
+            scope_resolver = (
+                _investigation_scope
+                if domain == "fraud_investigation"
+                else _organization_scope
+            )
+            organization_id, scope_error = scope_resolver(
+                principal, session, tenant_id, user_id
+            )
+            if scope_error:
+                return scope_error
+            if domain == "scheduled_reconciliation" and status == "scheduled":
+                if not organization_id:
+                    return jsonify({
+                        "error": "organization_scope_required",
+                        "message": "Scheduled reconciliations require an explicit active organization.",
+                    }), 403
+                schedule_payload = valid["payload"]
+                schedule_end = datetime.now(timezone.utc)
+                schedule_start = schedule_end - timedelta(days=schedule_payload["lookback_days"])
+                schedule_validation = validate_reconciliation_selection(
+                    session,
+                    tenant_id,
+                    {
+                        **schedule_payload,
+                        "start_at": schedule_start.isoformat(),
+                        "end_at": schedule_end.isoformat(),
+                    },
+                    organization_id=organization_id,
+                )
+                if not schedule_validation["ready"]:
+                    return jsonify({
+                        "error": "scheduled_reconciliation_selection_invalid",
+                        "message": "The schedule requires a valid organization-owned source, ledger import, matching configuration, and eligible data.",
+                        "validation": schedule_validation,
+                    }), 422
+                schedule_payload.pop("next_run_at", None)
+                schedule_payload.pop("last_run_at", None)
+                if (
+                    "schedule_time" in schedule_payload
+                    or "schedule_minute" in schedule_payload
+                    or schedule_payload.get("cadence") == "once"
+                ):
+                    next_run_at = next_schedule_run(
+                        schedule_end,
+                        schedule_payload,
+                        schedule_payload.get("timezone", "Africa/Nairobi"),
+                    )
+                    if next_run_at is None:
+                        return jsonify({
+                            "error": "schedule_time_in_past",
+                            "message": "Choose a future date and time for this schedule.",
+                        }), 400
+                    schedule_payload["next_run_at"] = next_run_at.isoformat()
             if domain == "reconciliation_run":
+                # Serialize creation per organization so concurrent requests
+                # cannot both pass the active-scope guard.
+                session.query(Organization.id).filter_by(
+                    id=organization_id, tenant_id=tenant_id
+                ).with_for_update().one()
                 existing_idempotency = session.query(IdempotencyRecord).filter(
                     IdempotencyRecord.tenant_id == tenant_id,
-                    IdempotencyRecord.provider == "reconciliation-run-api",
+                    IdempotencyRecord.organization_id == organization_id,
+                    IdempotencyRecord.provider == reconciliation_idempotency_provider,
+                    IdempotencyRecord.provider_account_id.is_(None),
                     IdempotencyRecord.idempotency_key == reconciliation_idempotency_key,
                 ).one_or_none()
                 if existing_idempotency is not None:
@@ -825,10 +2233,51 @@ def create_workflow_blueprint(session_factory):
                         "error": "idempotency_conflict",
                         "message": "The original reconciliation response is unavailable; use a new Idempotency-Key.",
                     }), 409
+                schedule_id = str(valid["payload"].get("schedule_id") or "").strip()
+                if schedule_id:
+                    schedule = session.query(TenantWorkflowRecord).filter_by(
+                        id=schedule_id,
+                        tenant_id=tenant_id,
+                        organization_id=organization_id,
+                        domain="scheduled_reconciliation",
+                    ).with_for_update().one_or_none()
+                    if schedule is None:
+                        return jsonify({
+                            "error": "schedule_not_found",
+                            "message": "The selected reconciliation schedule was not found.",
+                        }), 404
+                    schedule_config = dict(schedule.payload or {})
+                    if schedule.status != "scheduled" or schedule_config.get("enabled") is not True:
+                        return jsonify({
+                            "error": "schedule_not_active",
+                            "message": "Only an active reconciliation schedule can be run now.",
+                        }), 409
+                    lookback_days = schedule_config.get("lookback_days")
+                    if not isinstance(lookback_days, int) or isinstance(lookback_days, bool):
+                        return jsonify({
+                            "error": "schedule_configuration_invalid",
+                            "message": "The schedule configuration is not valid for an immediate run.",
+                        }), 409
+                    run_end = datetime.now(timezone.utc)
+                    valid["title"] = (schedule.title + " — manual run")[:200]
+                    valid["description"] = "Immediate reconciliation using the saved schedule configuration."
+                    valid["payload"] = {
+                        "schedule_id": schedule.id,
+                        "trigger_type": "manual_schedule_run",
+                        "cadence": schedule_config.get("cadence"),
+                        "start_at": (run_end - timedelta(days=lookback_days)).isoformat(),
+                        "end_at": run_end.isoformat(),
+                        "provider_account_id": schedule_config.get("provider_account_id"),
+                        "expected_ledger_import_id": schedule_config.get("expected_ledger_import_id"),
+                        "matching_configuration": schedule_config.get("matching_configuration", {}),
+                        "max_transactions": 5000,
+                        "execution_status": "queued_for_reconciliation_worker",
+                    }
                 validation = validate_reconciliation_selection(
                     session,
                     tenant_id,
                     valid["payload"],
+                    organization_id=organization_id,
                 )
                 if not validation["ready"]:
                     return jsonify({
@@ -836,11 +2285,64 @@ def create_workflow_blueprint(session_factory):
                         "message": "The selected reconciliation sources or configuration are not ready.",
                         "validation": validation,
                     }), 422
+                try:
+                    reconciliation_transaction_ids = select_reconciliation_transaction_ids(
+                        session,
+                        tenant_id,
+                        organization_id,
+                        validation["selection"],
+                    )
+                except ValueError:
+                    return jsonify({
+                        "error": "reconciliation_input_changed",
+                        "message": "The selected source data changed during validation. Refresh the selection and try again.",
+                    }), 409
+                reconciliation_validation = validation
+                selection = validation["selection"]
+                config = selection["matching_configuration"]
+                config_hash = hashlib.sha256(json.dumps(
+                    config, sort_keys=True, separators=(",", ":"),
+                ).encode("utf-8")).hexdigest()
+                input_hash = hashlib.sha256("\n".join(sorted(reconciliation_transaction_ids)).encode("utf-8")).hexdigest()
+                expected_count, expected_hash = expected_ledger_snapshot_digest(
+                    session,
+                    tenant_id,
+                    organization_id,
+                    selection["expected_ledger_import_id"],
+                )
+                if expected_count <= 0:
+                    return jsonify({
+                        "error": "reconciliation_input_changed",
+                        "message": "The selected ledger dataset changed during validation. Refresh the selection and try again.",
+                    }), 409
+                valid["payload"] = {
+                    **valid["payload"],
+                    "input_scope": {
+                        "organization_id": organization_id,
+                        "provider": "mpesa",
+                        "provider_account_id": selection["provider_account_id"],
+                        "expected_ledger_import_id": selection["expected_ledger_import_id"],
+                        "start_at": selection["start_at"],
+                        "end_at": selection["end_at"],
+                        "transaction_count": len(reconciliation_transaction_ids),
+                        "transaction_ids_sha256": input_hash,
+                        "expected_ledger_entry_count": expected_count,
+                        "expected_ledger_sha256": expected_hash,
+                    },
+                    "matching_rule_snapshot": config,
+                    "matching_configuration_sha256": config_hash,
+                    "snapshot_created_at": datetime.now(timezone.utc).isoformat(),
+                }
                 active_runs = session.query(TenantWorkflowRecord).filter(
                     TenantWorkflowRecord.tenant_id == tenant_id,
                     TenantWorkflowRecord.domain == "reconciliation_run",
                     TenantWorkflowRecord.status.in_(("requested", "queued", "running")),
-                ).with_for_update().limit(100).all()
+                )
+                if organization_id:
+                    active_runs = active_runs.filter(
+                        TenantWorkflowRecord.organization_id == organization_id
+                    )
+                active_runs = active_runs.with_for_update().limit(100).all()
                 selected = validation["selection"]
                 for active_run in active_runs:
                     active_payload = active_run.payload if isinstance(active_run.payload, dict) else {}
@@ -856,8 +2358,8 @@ def create_workflow_blueprint(session_factory):
                     except (TypeError, ValueError):
                         continue
                     if (
-                        active_start == selected_start
-                        and active_end == selected_end
+                        active_start <= selected_end
+                        and active_end >= selected_start
                         and active_payload.get("provider_account_id") == selected.get("provider_account_id")
                         and active_payload.get("expected_ledger_import_id") == selected.get("expected_ledger_import_id")
                     ):
@@ -868,16 +2370,16 @@ def create_workflow_blueprint(session_factory):
                             "status": active_run.status,
                         }), 409
             if domain == "manual_match_proposal":
-                if getattr(get_current_user(), "organization_id_explicit", False):
-                    return jsonify({
-                        "error": "organization_scope_unsupported",
-                        "message": "Expected-ledger imports are tenant-scoped and cannot be safely narrowed to this organization.",
-                    }), 409
-                transaction = session.query(Transaction).filter(
+                transaction_query = session.query(Transaction).filter(
                     Transaction.id == valid["payload"]["transaction_id"],
                     Transaction.tenant_id == tenant_id,
-                ).one_or_none()
-                expected_entry = session.query(ExpectedLedgerEntry).join(
+                )
+                if organization_id:
+                    transaction_query = _scope_transactions(
+                        transaction_query, session, tenant_id, organization_id
+                    )
+                transaction = transaction_query.one_or_none()
+                expected_query = session.query(ExpectedLedgerEntry).join(
                     ImportJob,
                     (ImportJob.id == ExpectedLedgerEntry.import_id)
                     & (ImportJob.tenant_id == ExpectedLedgerEntry.tenant_id),
@@ -886,7 +2388,12 @@ def create_workflow_blueprint(session_factory):
                     ExpectedLedgerEntry.tenant_id == tenant_id,
                     ImportJob.source == "expected_ledger",
                     ImportJob.status == "completed",
-                ).one_or_none()
+                )
+                if organization_id:
+                    expected_query = expected_query.filter(
+                        ImportJob.organization_id == organization_id
+                    )
+                expected_entry = expected_query.one_or_none()
                 if transaction is None or expected_entry is None:
                     return jsonify({
                         "error": "candidate_not_found",
@@ -927,7 +2434,9 @@ def create_workflow_blueprint(session_factory):
                 idempotency_provider = "manual-match-review"
                 existing_idempotency = session.query(IdempotencyRecord).filter(
                     IdempotencyRecord.tenant_id == tenant_id,
+                    IdempotencyRecord.organization_id == transaction.organization_id,
                     IdempotencyRecord.provider == idempotency_provider,
+                    IdempotencyRecord.provider_account_id == transaction.provider_account_id,
                     IdempotencyRecord.idempotency_key == manual_idempotency_key,
                 ).one_or_none()
                 if existing_idempotency is not None:
@@ -957,6 +2466,19 @@ def create_workflow_blueprint(session_factory):
                         "error": "candidate_already_associated",
                         "message": "The transaction or expected-ledger entry already has a manual association.",
                     }), 409
+                pending_proposal = session.query(TenantWorkflowRecord.id).filter(
+                    TenantWorkflowRecord.tenant_id == tenant_id,
+                    TenantWorkflowRecord.organization_id == organization_id,
+                    TenantWorkflowRecord.domain == "manual_match_proposal",
+                    TenantWorkflowRecord.status == "pending_review",
+                    TenantWorkflowRecord.payload["transaction_id"].as_string() == transaction.id,
+                    TenantWorkflowRecord.payload["expected_ledger_entry_id"].as_string() == expected_entry.id,
+                ).first()
+                if pending_proposal is not None:
+                    return jsonify({
+                        "error": "proposal_already_pending",
+                        "message": "A proposal for this transaction and expected-ledger entry is already pending independent review.",
+                    }), 409
             if domain == "support_case":
                 valid["payload"] = {
                     "category": valid["payload"]["category"],
@@ -965,16 +2487,32 @@ def create_workflow_blueprint(session_factory):
                 }
             record = TenantWorkflowRecord(
                 tenant_id=tenant_id, domain=domain, status=status,
+                organization_id=organization_id,
+                owner_user_id=user_id if domain == "fraud_investigation" else None,
                 title=valid["title"], description=valid["description"],
                 payload=valid["payload"], created_by=user_id, updated_by=user_id,
             )
             session.add(record)
             session.flush()
+            if domain == "reconciliation_run":
+                session.add_all([
+                    ReconciliationBatchRunItem(
+                        id="rri_" + hashlib.sha256(
+                            f"{record.id}:{transaction_id}".encode("utf-8")
+                        ).hexdigest()[:32],
+                        tenant_id=tenant_id,
+                        run_id=record.id,
+                        transaction_id=transaction_id,
+                        status="queued",
+                        created_at=datetime.now(timezone.utc),
+                    )
+                    for transaction_id in reconciliation_transaction_ids
+                ])
             response_body = {"item": _serialize(record)}
             if domain == "reconciliation_run":
                 response_body["validation"] = {
-                    "summary": validation["summary"],
-                    "warnings": validation["warnings"],
+                    "summary": reconciliation_validation["summary"],
+                    "warnings": reconciliation_validation["warnings"],
                 }
             if domain == "fraud_investigation":
                 _queue_investigation_created_emails(
@@ -988,14 +2526,26 @@ def create_workflow_blueprint(session_factory):
                 )
             _record_workflow_audit(
                 session, tenant_id=tenant_id, user_id=user_id,
-                action="configuration.created", domain=domain, record_id=record.id,
-                operation="created", version=record.version,
+                action="configuration.created",
+                domain=domain,
+                record_id=record.id,
+                operation="created",
+                version=record.version,
+                details=(
+                    {"configuration_snapshot": _matching_rule_snapshot(record)}
+                    if domain == "matching_rule"
+                    else {"configuration_snapshot": _risk_rule_snapshot(record)}
+                    if domain == "risk_rule"
+                    else None
+                ),
             )
             if domain == "manual_match_proposal":
                 session.add(IdempotencyRecord(
                     id="idem_" + uuid.uuid4().hex,
                     tenant_id=tenant_id,
+                    organization_id=transaction.organization_id,
                     provider="manual-match-review",
+                    provider_account_id=transaction.provider_account_id,
                     idempotency_key=manual_idempotency_key,
                     provider_transaction_id=f"manual-match-proposal:{manual_idempotency_key}",
                     request_hash=manual_request_hash,
@@ -1005,13 +2555,31 @@ def create_workflow_blueprint(session_factory):
                 session.add(IdempotencyRecord(
                     id="idem_" + uuid.uuid4().hex,
                     tenant_id=tenant_id,
-                    provider="reconciliation-run-api",
+                    organization_id=organization_id,
+                    provider=reconciliation_idempotency_provider,
+                    provider_account_id=None,
                     idempotency_key=reconciliation_idempotency_key,
                     provider_transaction_id=f"reconciliation-run:{record.id}",
                     request_hash=reconciliation_request_hash,
                     response=response_body,
                 ))
             session.commit()
+            if domain == "reconciliation_run":
+                try:
+                    from pesaguard.workers.reconciliation.queue import enqueue_reconciliation_batch_run
+
+                    enqueue_reconciliation_batch_run(
+                        tenant_id,
+                        record.id,
+                        reconciliation_idempotency_key,
+                    )
+                except Exception as enqueue_error:
+                    current_app.logger.warning(
+                        "Reconciliation run persisted but direct queue dispatch failed "
+                        "(run_id=%s, error_type=%s). The workflow scheduler remains responsible.",
+                        record.id,
+                        type(enqueue_error).__name__,
+                    )
             return jsonify(response_body), 201
         except IntegrityError:
             session.rollback()
@@ -1035,7 +2603,17 @@ def create_workflow_blueprint(session_factory):
                 try:
                     existing = replay_session.query(IdempotencyRecord).filter(
                         IdempotencyRecord.tenant_id == tenant_id,
+                        IdempotencyRecord.organization_id == (
+                            transaction.organization_id
+                            if domain == "manual_match_proposal"
+                            else organization_id
+                        ),
                         IdempotencyRecord.provider == idempotency_provider,
+                        IdempotencyRecord.provider_account_id == (
+                            transaction.provider_account_id
+                            if domain == "manual_match_proposal"
+                            else None
+                        ),
                         IdempotencyRecord.idempotency_key == idempotency_key,
                     ).one_or_none()
                     if (
@@ -1075,17 +2653,27 @@ def create_workflow_blueprint(session_factory):
         if not tenant_id:
             return None, (jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403)
         principal = get_current_user()
-        if domain in {"manual_match_proposal", "column_mapping", "validation_rule"} and getattr(principal, "organization_id_explicit", False):
-            return None, (jsonify({
-                "error": "organization_scope_unsupported",
-                "message": "This workflow is tenant-scoped and cannot be safely narrowed to this organization.",
-            }), 409)
         session = session_factory()
+        scope_resolver = (
+            _investigation_scope
+            if domain in {"fraud_investigation", "risk_rule", "report_run"}
+            else _organization_scope
+        )
+        organization_id, scope_error = scope_resolver(
+            principal, session, tenant_id, user_id
+        )
+        if scope_error:
+            session.close()
+            return None, scope_error
         query = session.query(TenantWorkflowRecord).filter_by(
             id=record_id,
             tenant_id=tenant_id,
             domain=domain,
         )
+        if organization_id:
+            query = query.filter(TenantWorkflowRecord.organization_id == organization_id)
+        elif domain == "scheduled_reconciliation":
+            query = query.filter(TenantWorkflowRecord.organization_id.is_(None))
         if domain == "support_case":
             query = query.filter(TenantWorkflowRecord.created_by == user_id)
         if for_update:
@@ -1094,6 +2682,30 @@ def create_workflow_blueprint(session_factory):
         if record is None:
             session.close()
             return None, (jsonify({"error": "not_found", "message": "Workflow record was not found."}), 404)
+        if domain == "fraud_investigation" and not for_update:
+            try:
+                _record_workflow_audit(
+                    session,
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    action="evidence.viewed",
+                    domain=domain,
+                    record_id=record.id,
+                    operation="evidence_viewed",
+                    version=record.version,
+                    details={
+                        "evidence_count": len((record.payload or {}).get("evidence") or []),
+                    },
+                    event_key=uuid.uuid4().hex,
+                )
+                session.commit()
+            except Exception:
+                session.rollback()
+                session.close()
+                return None, (jsonify({
+                    "error": "evidence_audit_failed",
+                    "message": "Evidence access could not be audited.",
+                }), 500)
         return (session, record), None
 
     def _update_domain(domain, record_id):
@@ -1108,6 +2720,19 @@ def create_workflow_blueprint(session_factory):
             return error
         session, record = result
         try:
+            if domain == "report_run":
+                return jsonify({
+                    "error": "report_run_immutable",
+                    "message": "Generated report metadata and artifacts cannot be changed through this endpoint.",
+                }), 409
+            if (
+                domain in {"settlement_review", "refund_reversal_request"}
+                and body.get("status") == "approved"
+            ):
+                return jsonify({
+                    "error": "financial_action_approval_not_supported",
+                    "message": "PesaGuard does not approve financial disbursements, settlements, refunds, or reversals.",
+                }), 409
             if domain == "manual_match_proposal" and set(body) - {
                 "status", "version", "transition_reason",
             }:
@@ -1147,15 +2772,136 @@ def create_workflow_blueprint(session_factory):
             target_payload = valid["payload"] if "payload" in body else dict(record.payload or {})
             previous_status = record.status
             target_status = valid["status"] or record.status
+            previous_payload = dict(record.payload or {})
+            if domain == "scheduled_reconciliation":
+                if "last_run_at" in previous_payload:
+                    target_payload["last_run_at"] = previous_payload["last_run_at"]
+                else:
+                    target_payload.pop("last_run_at", None)
+                if "next_run_at" in previous_payload:
+                    target_payload["next_run_at"] = previous_payload["next_run_at"]
+                else:
+                    target_payload.pop("next_run_at", None)
+                target_payload["enabled"] = target_status == "scheduled"
+            if domain == "fraud_investigation":
+                if "payload" in body and target_payload.get("evidence", []) != previous_payload.get("evidence", []):
+                    return jsonify({
+                        "error": "investigation_evidence_immutable",
+                        "message": "Investigation evidence can only be appended through the evidence workflow.",
+                    }), 409
+                protected_fields = {
+                    "assigned_investigator_user_id",
+                    "assigned_at",
+                    "assigned_by",
+                    "finding_origin",
+                    "automated_risk_assessment",
+                    "automated_risk_is_proven_fraud",
+                    "transition_history",
+                    "transition_reason",
+                }
+                if any(
+                    field_name in target_payload
+                    and target_payload[field_name] != previous_payload.get(field_name)
+                    for field_name in protected_fields
+                ):
+                    return jsonify({
+                        "error": "investigation_system_fields_immutable",
+                        "message": "Assignment, origin and transition records cannot be replaced.",
+                    }), 409
+                for field_name in protected_fields:
+                    if field_name in previous_payload:
+                        target_payload[field_name] = previous_payload[field_name]
+            elif domain == "data_quality_finding":
+                protected_fields = {
+                    "finding_origin",
+                    "review_required",
+                    "review_status",
+                    "reviewed_by",
+                    "reviewed_at",
+                    "review_reason",
+                    "automated_risk_is_proven_fraud",
+                }
+                if any(
+                    field_name in target_payload
+                    and target_payload[field_name] != previous_payload.get(field_name)
+                    for field_name in protected_fields
+                ):
+                    return jsonify({
+                        "error": "finding_review_fields_immutable",
+                        "message": "Finding origin and review metadata are controlled by the review workflow.",
+                    }), 409
+                for field_name in protected_fields:
+                    if field_name in previous_payload:
+                        target_payload[field_name] = previous_payload[field_name]
+            if "payload" in body:
+                valid["payload"] = target_payload
+            if domain == "reconciliation_run":
+                if previous_status == "completed":
+                    return jsonify({
+                        "error": "completed_reconciliation_immutable",
+                        "message": "Completed reconciliation runs and results cannot be modified.",
+                    }), 409
+                if previous_status != "draft" and any(
+                    field in body for field in ("title", "description", "payload")
+                ):
+                    return jsonify({
+                        "error": "reconciliation_configuration_immutable",
+                        "message": "The input scope and matching configuration are fixed once a run is submitted.",
+                    }), 409
+                if valid["status"] in {"queued", "running", "completed", "failed"}:
+                    return jsonify({
+                        "error": "worker_managed_reconciliation_status",
+                        "message": "Only the reconciliation worker can queue, execute, complete, or fail a run.",
+                    }), 409
             if domain == "scheduled_reconciliation" and target_status == "scheduled":
+                if not record.organization_id:
+                    return jsonify({
+                        "error": "organization_scope_required",
+                        "message": "Scheduled reconciliations require an explicit active organization.",
+                    }), 403
                 cadence = target_payload.get("cadence")
                 timezone_name = target_payload.get("timezone", "Africa/Nairobi")
-                if cadence not in {"hourly", "daily", "weekly", "monthly"} or target_payload.get("enabled", True) is not True:
+                if cadence not in {"once", "hourly", "daily", "weekly", "monthly"} or target_payload.get("enabled", True) is not True:
                     return jsonify({"error": "schedule_required", "message": "A scheduled reconciliation requires an enabled supported cadence."}), 400
                 try:
                     ZoneInfo(timezone_name)
                 except (ZoneInfoNotFoundError, TypeError, ValueError):
                     return jsonify({"error": "invalid_schedule_timezone", "message": "A scheduled reconciliation requires a valid IANA timezone."}), 400
+                schedule_end = datetime.now(timezone.utc)
+                schedule_validation = validate_reconciliation_selection(
+                    session,
+                    tenant_id,
+                    {
+                        **target_payload,
+                        "start_at": (schedule_end - timedelta(days=target_payload["lookback_days"])).isoformat(),
+                        "end_at": schedule_end.isoformat(),
+                    },
+                    organization_id=record.organization_id,
+                )
+                if not schedule_validation["ready"]:
+                    return jsonify({
+                        "error": "scheduled_reconciliation_selection_invalid",
+                        "message": "The schedule requires a valid organization-owned source, ledger import, matching configuration, and eligible data.",
+                        "validation": schedule_validation,
+                    }), 422
+                if (
+                    "payload" in body or target_status != previous_status
+                ) and (
+                    "schedule_time" in target_payload
+                    or "schedule_minute" in target_payload
+                    or cadence == "once"
+                ):
+                    next_run_at = next_schedule_run(
+                        datetime.now(timezone.utc),
+                        target_payload,
+                        timezone_name,
+                    )
+                    if next_run_at is None:
+                        return jsonify({
+                            "error": "schedule_time_in_past",
+                            "message": "Choose a future date and time for this schedule.",
+                        }), 400
+                    target_payload["next_run_at"] = next_run_at.isoformat()
             if domain == "report_definition" and target_status == "scheduled":
                 schedule = target_payload.get("schedule")
                 if not isinstance(schedule, dict) or schedule.get("cadence") not in {"hourly", "daily", "weekly", "monthly"} or schedule.get("enabled", True) is not True:
@@ -1164,6 +2910,46 @@ def create_workflow_blueprint(session_factory):
                     ZoneInfo(schedule.get("timezone", "Africa/Nairobi"))
                 except (ZoneInfoNotFoundError, TypeError, ValueError):
                     return jsonify({"error": "invalid_schedule_timezone", "message": "A report schedule requires a valid IANA timezone."}), 400
+            if (
+                domain == "matching_rule"
+                and target_status == "open"
+                and (target_status != previous_status or "payload" in body)
+            ):
+                conflicts, has_conflict = _matching_rule_conflicts(
+                    session,
+                    tenant_id=tenant_id,
+                    record_id=record.id,
+                    organization_id=record.organization_id,
+                    payload=target_payload,
+                )
+                if has_conflict:
+                    return jsonify({
+                        "error": "matching_rule_conflict",
+                        "message": "This rule overlaps with an enabled rule. Disable or narrow the existing rule before enabling this one.",
+                        "conflicts": conflicts,
+                    }), 409
+
+            if domain == "risk_rule" and target_status == "open":
+                # Serialize activations within an organization so concurrent requests
+                # cannot both pass the one-active-detector-per-code check.
+                session.query(Organization.id).filter_by(
+                    id=record.organization_id,
+                    tenant_id=tenant_id,
+                ).with_for_update().first()
+                conflicting_rule = _risk_rule_conflict(
+                    session,
+                    record_id=record.id,
+                    tenant_id=tenant_id,
+                    organization_id=record.organization_id,
+                    rule_code=str(target_payload.get("rule_code") or ""),
+                )
+                if conflicting_rule is not None:
+                    return jsonify({
+                        "error": "risk_rule_code_conflict",
+                        "message": "Only one active organization rule can use each supported detection code. Deactivate the existing rule before activating another.",
+                        "conflicting_rule_id": conflicting_rule.id,
+                    }), 409
+
             if valid["title"] is not None:
                 record.title = valid["title"]
             if valid["description"] is not None:
@@ -1183,18 +2969,164 @@ def create_workflow_blueprint(session_factory):
                         "assigned_investigator_user_id",
                         "assigned_at",
                         "assigned_by",
+                        "resolution_outcome",
+                        "resolution_explanation",
+                        "resolution_history",
+                        "resolved_by",
+                        "resolved_at",
                     }:
                         if field_name in previous_payload:
                             next_payload[field_name] = previous_payload[field_name]
                 record.payload = next_payload
+            if domain == "scheduled_reconciliation":
+                record.payload = target_payload
             if valid["status"] is not None and valid["status"] != record.status:
                 allowed = ALLOWED_TRANSITIONS[domain].get(record.status, set())
                 if valid["status"] not in allowed:
                     return jsonify({"error": "invalid_status_transition", "message": f"Cannot transition {domain} from {record.status} to {valid['status']}."}), 409
+                if domain == "reconciliation_run":
+                    retry_payload = dict(record.payload or {})
+                    now = datetime.now(timezone.utc)
+                    if valid["status"] == "cancelled":
+                        retry_payload.update({
+                            "execution_status": "cancelled",
+                            "completed_at": now.isoformat(),
+                            "lease_expires_at": None,
+                        })
+                        session.query(ReconciliationBatchRunItem).filter(
+                            ReconciliationBatchRunItem.tenant_id == tenant_id,
+                            ReconciliationBatchRunItem.run_id == record.id,
+                            ReconciliationBatchRunItem.status.in_(("queued", "running", "failed")),
+                        ).update({
+                            ReconciliationBatchRunItem.status: "cancelled",
+                            ReconciliationBatchRunItem.error_code: "RECONCILIATION_CANCELLED",
+                            ReconciliationBatchRunItem.completed_at: now,
+                        }, synchronize_session=False)
+                        record.payload = retry_payload
+                    elif valid["status"] == "requested" and previous_status == "failed":
+                        retry_payload.update({
+                            "execution_status": "queued_for_reconciliation_worker",
+                            "started_at": None,
+                            "completed_at": None,
+                            "lease_expires_at": None,
+                            "progress": None,
+                        })
+                        retry_payload.pop("failure_reason", None)
+                        retry_payload.pop("failure_code", None)
+                        record.payload = retry_payload
+                        session.query(ReconciliationBatchRunItem).filter(
+                            ReconciliationBatchRunItem.tenant_id == tenant_id,
+                            ReconciliationBatchRunItem.run_id == record.id,
+                            ReconciliationBatchRunItem.status.in_(("failed", "cancelled", "skipped")),
+                        ).update({
+                            ReconciliationBatchRunItem.status: "queued",
+                            ReconciliationBatchRunItem.error_code: None,
+                            ReconciliationBatchRunItem.started_at: None,
+                            ReconciliationBatchRunItem.completed_at: None,
+                        }, synchronize_session=False)
+                if domain == "fraud_investigation":
+                    transition_reason = body.get("transition_reason")
+                    resolution_outcome = body.get("resolution_outcome")
+                    if valid["status"] == "resolved" and (
+                        not isinstance(resolution_outcome, str)
+                        or resolution_outcome not in INVESTIGATION_RESOLUTION_OUTCOMES
+                    ):
+                        return jsonify({
+                            "error": "resolution_outcome_required",
+                            "message": "Choose a supported resolution outcome.",
+                        }), 400
+                    if valid["status"] != "resolved" and resolution_outcome is not None:
+                        return jsonify({
+                            "error": "resolution_outcome_not_applicable",
+                            "message": "A resolution outcome is only accepted when resolving an investigation.",
+                        }), 400
+                    if valid["status"] in {"resolved", "closed"} and (
+                        not isinstance(transition_reason, str)
+                        or not 10 <= len(transition_reason.strip()) <= 1000
+                    ):
+                        return jsonify({
+                            "error": "transition_reason_required",
+                            "message": "A reason between 10 and 1000 characters is required to resolve or close an investigation.",
+                        }), 400
+                    if valid["status"] == "closed" and not _is_organization_owner(
+                        session, record, user_id
+                    ):
+                        return jsonify({
+                            "error": "investigation_closure_forbidden",
+                            "message": "Only an organization owner may close an investigation.",
+                        }), 403
+                    if valid["status"] == "resolved" and (
+                        user_id != record.owner_user_id
+                        and not _is_organization_owner(session, record, user_id)
+                    ):
+                        return jsonify({
+                            "error": "investigation_resolution_forbidden",
+                            "message": "Only the assigned investigation owner or an organization owner may resolve an investigation.",
+                        }), 403
+                    history = list(previous_payload.get("transition_history") or [])
+                    transition = {
+                        "from_status": previous_status,
+                        "to_status": valid["status"],
+                        "changed_by": user_id,
+                        "changed_at": datetime.now(timezone.utc).isoformat(),
+                    }
+                    if isinstance(transition_reason, str) and transition_reason.strip():
+                        transition["reason"] = transition_reason.strip()
+                    if valid["status"] == "resolved":
+                        resolved_at = datetime.now(timezone.utc).isoformat()
+                        transition["resolution_outcome"] = resolution_outcome
+                        history_of_resolutions = list(previous_payload.get("resolution_history") or [])
+                        history_of_resolutions.append({
+                            "outcome": resolution_outcome,
+                            "explanation": transition_reason.strip(),
+                            "resolved_by": user_id,
+                            "resolved_at": resolved_at,
+                        })
+                        target_payload.update({
+                            "resolution_outcome": resolution_outcome,
+                            "resolution_explanation": transition_reason.strip(),
+                            "resolution_history": history_of_resolutions,
+                            "resolved_by": user_id,
+                            "resolved_at": resolved_at,
+                        })
+                    history.append(transition)
+                    target_payload["transition_history"] = history
+                    if valid["status"] in {"resolved", "closed"}:
+                        target_payload["transition_reason"] = transition_reason.strip()
+                    record.payload = target_payload
+                if domain == "data_quality_finding":
+                    review_required = previous_payload.get("review_required") is True
+                    if review_required:
+                        transition_reason = body.get("transition_reason")
+                        if user_id == record.created_by:
+                            return jsonify({
+                                "error": "independent_review_required",
+                                "message": "A different authorized reviewer must review this sensitive finding.",
+                            }), 403
+                        if not _is_organization_owner(session, record, user_id):
+                            return jsonify({
+                                "error": "finding_review_permission_required",
+                                "message": "An organization owner must review this sensitive finding.",
+                            }), 403
+                        if (
+                            not isinstance(transition_reason, str)
+                            or not 10 <= len(transition_reason.strip()) <= 1000
+                        ):
+                            return jsonify({
+                                "error": "transition_reason_required",
+                                "message": "A review reason between 10 and 1000 characters is required.",
+                            }), 400
+                        target_payload.update({
+                            "review_status": "reviewed",
+                            "reviewed_by": user_id,
+                            "reviewed_at": datetime.now(timezone.utc).isoformat(),
+                            "review_reason": transition_reason.strip(),
+                        })
+                        record.payload = target_payload
                 if domain in {"settlement_review", "refund_reversal_request", "privacy_request", "manual_match_proposal"}:
                     current_user = get_current_user()
-                    roles = {str(role).lower() for role in (getattr(current_user, "roles", []) or [])}
-                    if not roles.intersection({"admin", "owner", "finance_manager", "compliance_officer", "security_admin"}):
+                    roles = AuthRBAC.normalize_roles(getattr(current_user, "roles", []))
+                    if not roles.intersection({"owner", "super-admin"}):
                         return jsonify({"error": "review_permission_required", "message": "A privileged reviewer is required to change this request status."}), 403
                 if domain == "manual_match_proposal":
                     transition_reason = body.get("transition_reason")
@@ -1210,11 +3142,19 @@ def create_workflow_blueprint(session_factory):
                         }), 403
                     if valid["status"] == "approved":
                         payload = dict(record.payload or {})
-                        transaction = session.query(Transaction).filter(
+                        transaction_query = session.query(Transaction).filter(
                             Transaction.id == payload.get("transaction_id"),
                             Transaction.tenant_id == tenant_id,
-                        ).with_for_update().one_or_none()
-                        expected_entry = session.query(ExpectedLedgerEntry).join(
+                        )
+                        if record.organization_id:
+                            transaction_query = _scope_transactions(
+                                transaction_query,
+                                session,
+                                tenant_id,
+                                record.organization_id,
+                            )
+                        transaction = transaction_query.with_for_update().one_or_none()
+                        expected_query = session.query(ExpectedLedgerEntry).join(
                             ImportJob,
                             (ImportJob.id == ExpectedLedgerEntry.import_id)
                             & (ImportJob.tenant_id == ExpectedLedgerEntry.tenant_id),
@@ -1223,7 +3163,12 @@ def create_workflow_blueprint(session_factory):
                             ExpectedLedgerEntry.tenant_id == tenant_id,
                             ImportJob.source == "expected_ledger",
                             ImportJob.status == "completed",
-                        ).with_for_update().one_or_none()
+                        )
+                        if record.organization_id:
+                            expected_query = expected_query.filter(
+                                ImportJob.organization_id == record.organization_id
+                            )
+                        expected_entry = expected_query.with_for_update().one_or_none()
                         if transaction is None or expected_entry is None:
                             return jsonify({
                                 "error": "proposal_evidence_unavailable",
@@ -1362,27 +3307,49 @@ def create_workflow_blueprint(session_factory):
                             ),
                             "assigned_investigator": "Not assigned",
                             "next_action": "Review the case in the PesaGuard dashboard.",
-                            "secure_case_link": "https://app.pesaguard.co.ke/dashboard",
+                            "secure_case_link": app_url("/dashboard"),
                         },
                     )
+            audit_details = {
+                "from_status": previous_status,
+                "to_status": record.status,
+                "changed_fields": sorted(
+                    field for field in ("title", "description", "payload", "status")
+                    if field in body
+                ),
+            }
+            if domain == "matching_rule":
+                audit_details["configuration_snapshot"] = _matching_rule_snapshot(record)
+            elif domain == "risk_rule":
+                audit_details["configuration_snapshot"] = _risk_rule_snapshot(record)
+            elif domain == "manual_match_proposal":
+                audit_details["review_decision"] = record.status
+                if record.status == "approved":
+                    audit_details["manual_association_id"] = record.payload["manual_association"]["id"]
             _record_workflow_audit(
                 session, tenant_id=tenant_id, user_id=user_id,
                 action="configuration.updated", domain=domain, record_id=record.id,
-                operation="updated", version=record.version,
-                details=(
-                    {
-                        "review_decision": record.status,
-                        **(
-                            {"manual_association_id": record.payload["manual_association"]["id"]}
-                            if record.status == "approved"
-                            else {}
-                        ),
-                    }
-                    if domain == "manual_match_proposal"
-                    else None
-                ),
+                operation="status_transition" if valid["status"] is not None and valid["status"] != previous_status else "updated",
+                version=record.version,
+                details=audit_details,
             )
             session.commit()
+            if domain == "reconciliation_run" and previous_status == "failed" and record.status == "requested":
+                try:
+                    from pesaguard.workers.reconciliation.queue import enqueue_reconciliation_batch_run
+
+                    enqueue_reconciliation_batch_run(
+                        tenant_id,
+                        record.id,
+                        f"reconciliation-retry:{record.id}:{record.version}",
+                    )
+                except Exception as enqueue_error:
+                    current_app.logger.warning(
+                        "Reconciliation retry persisted but direct queue dispatch failed "
+                        "(run_id=%s, error_type=%s).",
+                        record.id,
+                        type(enqueue_error).__name__,
+                    )
             return jsonify({"item": _serialize(record)})
         except IntegrityError:
             session.rollback()
@@ -1424,11 +3391,18 @@ def create_workflow_blueprint(session_factory):
 
         session = session_factory()
         try:
+            principal = get_current_user()
+            user_id = str(getattr(principal, "user_id", "") or getattr(principal, "id", "") or "").strip()
+            organization_id, scope_error = _organization_scope(principal, session, tenant_id, user_id)
+            if scope_error:
+                return scope_error
             query = session.query(TenantWorkflowRecord).filter(
                 TenantWorkflowRecord.tenant_id == tenant_id,
                 TenantWorkflowRecord.domain.in_({"settlement_review", "refund_reversal_request"}),
                 TenantWorkflowRecord.status.in_(statuses or supported_statuses),
             )
+            if organization_id:
+                query = query.filter(TenantWorkflowRecord.organization_id == organization_id)
             if search:
                 query = query.filter(TenantWorkflowRecord.title.ilike(f"%{search}%"))
             total = query.count()
@@ -1488,10 +3462,17 @@ def create_workflow_blueprint(session_factory):
         window_end = window_start + timedelta(days=days)
         session = session_factory()
         try:
+            principal = get_current_user()
+            user_id = str(getattr(principal, "user_id", "") or getattr(principal, "id", "") or "").strip()
+            organization_id, scope_error = _organization_scope(principal, session, tenant_id, user_id)
+            if scope_error:
+                return scope_error
             query_scope = (
                 TenantWorkflowRecord.tenant_id == tenant_id,
                 TenantWorkflowRecord.domain == "data_quality_finding",
             )
+            if organization_id:
+                query_scope += (TenantWorkflowRecord.organization_id == organization_id,)
             status_rows = session.query(
                 TenantWorkflowRecord.status,
                 func.count(TenantWorkflowRecord.id),
@@ -1545,24 +3526,955 @@ def create_workflow_blueprint(session_factory):
         finally:
             session.close()
 
+    def _quarantine_item(record: QuarantineRecord) -> dict[str, Any]:
+        return {
+            "id": record.id,
+            "organization_id": record.organization_id,
+            "source": record.source_type or record.provider_id,
+            "import_id": record.source_import_id,
+            "record_number": record.source_record_number,
+            "transaction_id": record.transaction_id,
+            "reason": record.reason,
+            "failure_rule": record.failure_rule,
+            "quality_rule_version": record.quality_rule_version,
+            "status": record.status,
+            "payload": record.payload,
+            "normalized_payload": record.normalized_payload,
+            "rejection_context": record.rejection_context,
+            "reviewed_by": record.reviewed_by,
+            "reviewed_at": record.reviewed_at.isoformat() if record.reviewed_at else None,
+            "review_reason": record.review_reason,
+            "review_action": record.review_action,
+            "correction_payload": record.correction_payload,
+            "reprocessed_at": record.reprocessed_at.isoformat() if record.reprocessed_at else None,
+            "reprocessed_transaction_id": record.reprocessed_transaction_id,
+            "created_at": record.created_at.isoformat() if record.created_at else None,
+        }
+
+    @bp.get("/api/v1/quarantine-records")
+    @require_auth("read:transactions")
+    def list_quarantine_records():
+        tenant_id, user_id = _tenant_user()
+        if not tenant_id:
+            return jsonify({"error": "tenant_context_required"}), 403
+        session = session_factory()
+        try:
+            organization_id, scope_error = _organization_scope(
+                get_current_user(), session, tenant_id, user_id,
+            )
+            if scope_error:
+                return scope_error
+            page = max(1, min(1000000, int(request.args.get("page", "1"))))
+            per_page = max(1, min(100, int(request.args.get("per_page", "25"))))
+            query = session.query(QuarantineRecord).filter(QuarantineRecord.tenant_id == tenant_id)
+            if organization_id:
+                query = query.filter(QuarantineRecord.organization_id == organization_id)
+            status = request.args.get("status", "").strip()
+            if status:
+                allowed = {"quarantined", "rejected", "corrected", "reprocessing", "reprocessed", "reprocess_failed"}
+                if status not in allowed:
+                    return jsonify({"error": "invalid_quarantine_status"}), 400
+                query = query.filter(QuarantineRecord.status == status)
+            import_id = request.args.get("import_id", "").strip()
+            if import_id:
+                query = query.filter(QuarantineRecord.source_import_id == import_id)
+            total = query.count()
+            rows = query.order_by(
+                QuarantineRecord.created_at.desc(), QuarantineRecord.id.desc(),
+            ).offset((page - 1) * per_page).limit(per_page).all()
+            return jsonify({"items": [_quarantine_item(row) for row in rows], "page": page, "per_page": per_page, "total": total})
+        except ValueError:
+            return jsonify({"error": "invalid_pagination"}), 400
+        finally:
+            session.close()
+
+    @bp.post("/api/v1/quarantine-records/<record_id>/review")
+    @require_auth("write:settings")
+    def review_quarantine_record(record_id: str):
+        tenant_id, user_id = _tenant_user()
+        if not tenant_id:
+            return jsonify({"error": "tenant_context_required"}), 403
+        body, error = _json_object()
+        if error:
+            return error
+        action = body.get("action")
+        reason = body.get("reason")
+        correction = body.get("corrected_payload")
+        if action not in {"reject", "reprocess"}:
+            return jsonify({"error": "invalid_quarantine_action", "message": "Choose reject or reprocess."}), 400
+        if not isinstance(reason, str) or not 3 <= len(reason.strip()) <= 512:
+            return jsonify({"error": "review_reason_required", "message": "A review reason between 3 and 512 characters is required."}), 400
+        if action == "reprocess" and (not isinstance(correction, dict) or not correction):
+            return jsonify({"error": "corrected_payload_required", "message": "Reprocessing requires a corrected data object."}), 400
+        if action == "reprocess" and len(json.dumps(correction, default=str).encode("utf-8")) > 65536:
+            return jsonify({"error": "corrected_payload_too_large"}), 413
+
+        session = session_factory()
+        try:
+            organization_id, scope_error = _organization_scope(
+                get_current_user(), session, tenant_id, user_id,
+            )
+            if scope_error:
+                return scope_error
+            query = session.query(QuarantineRecord).filter_by(id=record_id, tenant_id=tenant_id).with_for_update()
+            if organization_id:
+                query = query.filter(QuarantineRecord.organization_id == organization_id)
+            record = query.one_or_none()
+            if record is None:
+                return jsonify({"error": "quarantine_record_not_found"}), 404
+            if record.status not in {"quarantined", "corrected", "reprocess_failed"}:
+                return jsonify({"error": "quarantine_record_not_reviewable", "status": record.status}), 409
+
+            review_context = dict(record.rejection_context or {})
+            review_version = int(review_context.get("review_version", 0)) + 1
+            timestamp = datetime.now(timezone.utc)
+            record.reviewed_by = user_id
+            record.reviewed_at = timestamp
+            record.review_reason = reason.strip()
+            record.review_action = action
+            review_context["review_version"] = review_version
+            if action == "reject":
+                record.status = "rejected"
+                record.rejection_context = review_context
+                _record_workflow_audit(
+                    session, tenant_id=tenant_id, user_id=user_id,
+                    action="quarantine.rejected", domain="quarantine_record",
+                    record_id=record.id, operation="review", version=review_version,
+                    details={"reason": reason.strip(), "source_import_id": record.source_import_id},
+                )
+                session.commit()
+                return jsonify({"item": _quarantine_item(record)}), 200
+
+            for snapshot in (review_context.get("validation_rule_snapshots") or []):
+                try:
+                    rule = validate_validation_rule_payload(snapshot.get("payload"))
+                except (AttributeError, ValueError, TypeError):
+                    return jsonify({"error": "quality_rule_snapshot_invalid"}), 409
+                raw_value = correction.get(rule["field"])
+                if not validation_rule_matches(rule["condition"], "" if raw_value is None else str(raw_value)):
+                    return jsonify({
+                        "error": "corrected_payload_fails_quality_rule",
+                        "field": rule["field"],
+                        "rule_version": snapshot.get("version"),
+                    }), 422
+
+            record.correction_payload = json.loads(json.dumps(correction, ensure_ascii=False, default=str))
+            record.status = "reprocessing"
+            record.rejection_context = review_context
+            correction_hash = hashlib.sha256(json.dumps(
+                record.correction_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+            ).encode("utf-8")).hexdigest()
+            _record_workflow_audit(
+                session, tenant_id=tenant_id, user_id=user_id,
+                action="quarantine.reprocess_requested", domain="quarantine_record",
+                record_id=record.id, operation="reprocess", version=review_version,
+                details={"reason": reason.strip(), "correction_sha256": correction_hash, "source_import_id": record.source_import_id},
+            )
+            session.commit()
+            source_type = record.source_type or record.provider_id
+            target_organization_id = record.organization_id
+            source_import_id = record.source_import_id
+            record_payload = dict(record.correction_payload)
+            record_id_value = record.id
+        finally:
+            session.close()
+
+        try:
+            from event_store import EventStore, ProcessResult
+            from pesaguard.modules.transactions.application.ingestion import IngestionService
+            result = IngestionService(EventStore()).ingest(
+                source_type,
+                record_payload,
+                tenant_id=tenant_id,
+                organization_id=target_organization_id or "",
+                source_job_id=source_import_id,
+            )
+            successful = result.result in {ProcessResult.STORED, ProcessResult.DUPLICATE}
+            transaction_id = result.envelope.canonical.transaction_id
+            failure_code = None if successful else "corrected_payload_rejected"
+        except Exception as exc:
+            current_app.logger.warning(
+                "Quarantined record reprocessing failed (record_id=%s, error_type=%s).",
+                record_id_value,
+                type(exc).__name__,
+            )
+            successful = False
+            transaction_id = None
+            failure_code = "reprocessing_unavailable"
+
+        session = session_factory()
+        try:
+            record = session.query(QuarantineRecord).filter_by(
+                id=record_id_value, tenant_id=tenant_id,
+            ).with_for_update().one_or_none()
+            if record is None or record.status != "reprocessing":
+                return jsonify({"error": "quarantine_review_state_changed"}), 409
+            record.status = "reprocessed" if successful else "reprocess_failed"
+            record.reprocessed_at = datetime.now(timezone.utc)
+            record.reprocessed_transaction_id = transaction_id
+            review_context = dict(record.rejection_context or {})
+            review_context["reprocessing_result"] = "accepted" if successful else failure_code
+            record.rejection_context = review_context
+            review_version = int(review_context.get("review_version", 1)) + 1
+            _record_workflow_audit(
+                session, tenant_id=tenant_id, user_id=user_id,
+                action="quarantine.reprocessed" if successful else "quarantine.reprocess_failed",
+                domain="quarantine_record", record_id=record.id,
+                operation="reprocess_result", version=review_version,
+                details={"result": "accepted" if successful else failure_code, "transaction_id": transaction_id},
+            )
+            session.commit()
+            if not successful:
+                return jsonify({
+                    "error": failure_code,
+                    "message": "The corrected record did not pass ingestion. The original remains quarantined for another review.",
+                    "item": _quarantine_item(record),
+                }), 422
+            return jsonify({"item": _quarantine_item(record)}), 200
+        finally:
+            session.close()
+
+    @bp.get("/api/v1/reconciliation-schedules/summary")
+    @require_auth("read:transactions")
+    def reconciliation_schedule_summary():
+        tenant_id, user_id = _tenant_user()
+        if not tenant_id:
+            return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+        session = session_factory()
+        try:
+            organization_id, scope_error = _organization_scope(
+                get_current_user(), session, tenant_id, user_id
+            )
+            if scope_error:
+                return scope_error
+            if not organization_id:
+                return jsonify({
+                    "error": "organization_scope_required",
+                    "message": "Scheduled reconciliations require an explicit active organization.",
+                }), 403
+
+            schedules = session.query(TenantWorkflowRecord).filter_by(
+                tenant_id=tenant_id,
+                organization_id=organization_id,
+                domain="scheduled_reconciliation",
+            ).order_by(TenantWorkflowRecord.updated_at.desc()).all()
+            schedule_ids = {item.id for item in schedules}
+            runs = session.query(TenantWorkflowRecord).filter(
+                TenantWorkflowRecord.tenant_id == tenant_id,
+                TenantWorkflowRecord.organization_id == organization_id,
+                TenantWorkflowRecord.domain == "reconciliation_run",
+                TenantWorkflowRecord.payload["schedule_id"].as_string().is_not(None),
+            ).order_by(
+                TenantWorkflowRecord.updated_at.desc(),
+                TenantWorkflowRecord.id.desc(),
+            ).all()
+            execution_counts: dict[str, int] = {}
+            latest_runs: dict[str, TenantWorkflowRecord] = {}
+            last_successful_run_at = None
+            for run in runs:
+                schedule_id = str((run.payload or {}).get("schedule_id") or "")
+                if schedule_id not in schedule_ids:
+                    continue
+                execution_counts[schedule_id] = execution_counts.get(schedule_id, 0) + 1
+                latest_runs.setdefault(schedule_id, run)
+                if run.status == "completed" and last_successful_run_at is None:
+                    last_successful_run_at = run.updated_at
+
+            upcoming = []
+            now = datetime.now(timezone.utc)
+            for schedule in schedules:
+                if schedule.status != "scheduled":
+                    continue
+                config = dict(schedule.payload or {})
+                next_run_at = config.get("next_run_at")
+                if not isinstance(next_run_at, str):
+                    continue
+                try:
+                    scheduled_at = datetime.fromisoformat(
+                        next_run_at.replace("Z", "+00:00")
+                    ).astimezone(timezone.utc)
+                except (TypeError, ValueError):
+                    continue
+                upcoming.append({
+                    "id": schedule.id,
+                    "title": schedule.title,
+                    "cadence": config.get("cadence"),
+                    "timezone": config.get("timezone", "Africa/Nairobi"),
+                    "next_run_at": scheduled_at.isoformat(),
+                    "overdue": scheduled_at <= now,
+                })
+            upcoming.sort(key=lambda item: (item["next_run_at"], item["id"]))
+
+            status_counts = {
+                status: sum(item.status == status for item in schedules)
+                for status in ("scheduled", "disabled", "draft", "cancelled")
+            }
+            return jsonify({
+                "total": len(schedules),
+                "active": status_counts["scheduled"],
+                "paused": status_counts["disabled"],
+                "draft": status_counts["draft"],
+                "cancelled": status_counts["cancelled"],
+                "requiring_attention": sum(
+                    latest_runs.get(schedule.id) is not None
+                    and latest_runs[schedule.id].status == "failed"
+                    for schedule in schedules
+                ),
+                "total_executions": sum(execution_counts.values()),
+                "last_successful_run_at": (
+                    last_successful_run_at.isoformat()
+                    if last_successful_run_at is not None else None
+                ),
+                "upcoming": upcoming[:5],
+            }), 200
+        except SQLAlchemyError:
+            current_app.logger.exception("Scheduled reconciliation summary query failed")
+            return jsonify({
+                "error": "reconciliation_schedule_summary_unavailable",
+                "message": "Schedule summary is temporarily unavailable.",
+            }), 503
+        finally:
+            session.close()
+
+    @bp.get("/api/v1/reconciliation-schedules/<record_id>/runs")
+    @require_auth("read:transactions")
+    def reconciliation_schedule_runs(record_id: str):
+        result, error = _get_domain_record(
+            "scheduled_reconciliation", record_id
+        )
+        if error:
+            return error
+        session, _schedule = result
+        try:
+            raw_page = request.args.get("page", "1")
+            raw_per_page = request.args.get("per_page", "10")
+            if (
+                not raw_page.isascii()
+                or not raw_page.isdecimal()
+                or not raw_per_page.isascii()
+                or not raw_per_page.isdecimal()
+            ):
+                return jsonify({
+                    "error": "invalid_pagination",
+                    "message": "page must be positive and per_page must be between 1 and 100.",
+                }), 400
+            page = int(raw_page)
+            per_page = int(raw_per_page)
+            if page < 1 or page > 1_000_000 or not 1 <= per_page <= 100:
+                return jsonify({
+                    "error": "invalid_pagination",
+                    "message": "page must be positive and per_page must be between 1 and 100.",
+                }), 400
+            query = session.query(TenantWorkflowRecord).filter(
+                TenantWorkflowRecord.tenant_id == _schedule.tenant_id,
+                TenantWorkflowRecord.organization_id == _schedule.organization_id,
+                TenantWorkflowRecord.domain == "reconciliation_run",
+                TenantWorkflowRecord.payload["schedule_id"].as_string() == _schedule.id,
+            )
+            total = query.count()
+            records = query.order_by(
+                TenantWorkflowRecord.created_at.desc(),
+                TenantWorkflowRecord.id.desc(),
+            ).offset((page - 1) * per_page).limit(per_page).all()
+            return jsonify({
+                "items": [_serialize(record) for record in records],
+                "page": page,
+                "per_page": per_page,
+                "total": total,
+            }), 200
+        except SQLAlchemyError:
+            current_app.logger.exception("Scheduled reconciliation execution history query failed")
+            return jsonify({
+                "error": "reconciliation_schedule_history_unavailable",
+                "message": "Execution history is temporarily unavailable.",
+            }), 503
+        finally:
+            session.close()
+
     for slug, domain in DOMAIN_PATHS.items():
         endpoint = slug.replace("-", "_")
         read_permission = (
             "read:discrepancies" if domain == "manual_match_proposal"
-            else "read:transactions" if domain == "reconciliation_run"
+            else "read:transactions" if domain in {"reconciliation_run", "scheduled_reconciliation"}
             else "read:settings" if domain in {"column_mapping", "validation_rule"}
             else "read:analytics" if domain in {"report_definition", "report_run"}
             else "read:settings" if domain in {"privacy_request", "support_case"}
             else "read:discrepancies"
         )
-        write_permission = "write:discrepancies"
+        create_permission = "write:discrepancies"
+        update_permission = "write:discrepancies"
+        if domain == "reconciliation_run":
+            create_permission = "execute:reconciliation"
+            update_permission = "execute:reconciliation"
         if domain in {"privacy_request", "support_case", "report_definition", "report_run", "column_mapping", "validation_rule"}:
-            write_permission = "write:settings"
+            create_permission = "write:settings"
+            update_permission = "write:settings"
+        if domain == "report_run":
+            create_permission = "generate:reports"
         bp.add_url_rule(f"/api/v1/{slug}", endpoint=f"list_{endpoint}", view_func=require_auth(read_permission)(_make_list(domain, _list_domain)), methods=["GET"])
-        bp.add_url_rule(f"/api/v1/{slug}", endpoint=f"create_{endpoint}", view_func=require_auth(write_permission)(_make_create(domain, _create_domain)), methods=["POST"])
+        bp.add_url_rule(f"/api/v1/{slug}", endpoint=f"create_{endpoint}", view_func=require_auth(create_permission)(_make_create(domain, _create_domain)), methods=["POST"])
         bp.add_url_rule(f"/api/v1/{slug}/<record_id>", endpoint=f"get_{endpoint}", view_func=require_auth(read_permission)(_make_get(domain, _get_domain_record, _serialize)), methods=["GET"])
         if domain != "support_case":
-            bp.add_url_rule(f"/api/v1/{slug}/<record_id>", endpoint=f"update_{endpoint}", view_func=require_auth(write_permission)(_make_update(domain, _update_domain)), methods=["PATCH"])
+            bp.add_url_rule(f"/api/v1/{slug}/<record_id>", endpoint=f"update_{endpoint}", view_func=require_auth(update_permission)(_make_update(domain, _update_domain)), methods=["PATCH"])
+
+    @bp.get("/api/v1/fraud-investigations/summary")
+    @require_auth("read:discrepancies")
+    def fraud_investigation_summary():
+        tenant_id, user_id = _tenant_user()
+        if not tenant_id:
+            return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+        session = session_factory()
+        try:
+            organization_id, scope_error = _investigation_scope(
+                get_current_user(), session, tenant_id, user_id
+            )
+            if scope_error:
+                return scope_error
+            case_query = session.query(TenantWorkflowRecord).filter(
+                TenantWorkflowRecord.tenant_id == tenant_id,
+                TenantWorkflowRecord.organization_id == organization_id,
+                TenantWorkflowRecord.domain == "fraud_investigation",
+            )
+            status_counts = dict(case_query.with_entities(
+                TenantWorkflowRecord.status,
+                func.count(TenantWorkflowRecord.id),
+            ).group_by(TenantWorkflowRecord.status).all())
+            statuses = sorted(VALID_STATUSES["fraud_investigation"])
+            by_status = {status: int(status_counts.get(status, 0)) for status in statuses}
+
+            transaction_id_expression = TenantWorkflowRecord.payload["transaction_id"].as_string()
+            risk_rows = session.query(
+                FraudRiskAssessment.risk_level,
+                FraudRiskAssessment.rules_triggered,
+            ).select_from(TenantWorkflowRecord).join(
+                Transaction,
+                and_(
+                    Transaction.id == transaction_id_expression,
+                    Transaction.tenant_id == tenant_id,
+                    Transaction.organization_id == organization_id,
+                ),
+            ).join(
+                FraudRiskAssessment,
+                and_(
+                    FraudRiskAssessment.transaction_id == Transaction.id,
+                    FraudRiskAssessment.tenant_id == tenant_id,
+                ),
+            ).filter(
+                TenantWorkflowRecord.tenant_id == tenant_id,
+                TenantWorkflowRecord.organization_id == organization_id,
+                TenantWorkflowRecord.domain == "fraud_investigation",
+            ).all()
+            by_severity = {level: 0 for level in ("LOW", "MEDIUM", "HIGH", "CRITICAL")}
+            by_category: dict[str, int] = {}
+            for risk_level, rules_triggered in risk_rows:
+                if risk_level in by_severity:
+                    by_severity[risk_level] += 1
+                if isinstance(rules_triggered, list):
+                    for rule_code in set(rules_triggered):
+                        if isinstance(rule_code, str) and re.fullmatch(r"[a-z0-9_]{1,64}", rule_code):
+                            by_category[rule_code] = by_category.get(rule_code, 0) + 1
+
+            outcome_expression = TenantWorkflowRecord.payload["resolution_outcome"].as_string()
+            resolution_outcomes = dict(case_query.filter(
+                TenantWorkflowRecord.status.in_(("resolved", "closed")),
+                outcome_expression.is_not(None),
+            ).with_entities(
+                outcome_expression,
+                func.count(TenantWorkflowRecord.id),
+            ).group_by(outcome_expression).all())
+
+            today_utc = datetime.now(timezone.utc).date()
+            first_day = today_utc - timedelta(days=29)
+            daily_counts = dict(case_query.filter(
+                TenantWorkflowRecord.created_at
+                >= datetime.combine(first_day, datetime.min.time(), timezone.utc),
+            ).with_entities(
+                func.date(TenantWorkflowRecord.created_at),
+                func.count(TenantWorkflowRecord.id),
+            ).group_by(func.date(TenantWorkflowRecord.created_at)).all())
+            volume_over_time = []
+            for offset in range(30):
+                bucket_date = first_day + timedelta(days=offset)
+                count = daily_counts.get(bucket_date)
+                if count is None:
+                    count = daily_counts.get(bucket_date.isoformat(), 0)
+                volume_over_time.append({
+                    "date": bucket_date.isoformat(),
+                    "count": int(count or 0),
+                })
+
+            return jsonify({
+                "total": int(sum(by_status.values())),
+                "by_status": by_status,
+                "by_severity": by_severity,
+                "by_category": dict(sorted(by_category.items())),
+                "high_priority": by_severity["HIGH"] + by_severity["CRITICAL"],
+                "volume_over_time": volume_over_time,
+                "resolution_outcomes": resolution_outcomes,
+                "average_resolution_minutes": None,
+            }), 200, {"Cache-Control": "private, no-store"}
+        except SQLAlchemyError:
+            current_app.logger.exception("Investigation summary query failed")
+            return jsonify({
+                "error": "investigation_summary_unavailable",
+                "message": "Investigation summary is temporarily unavailable.",
+            }), 503
+        finally:
+            session.close()
+
+    @bp.get("/api/v1/fraud-investigations/investigators")
+    @require_auth("read:discrepancies")
+    def fraud_investigation_investigators():
+        tenant_id, user_id = _tenant_user()
+        if not tenant_id:
+            return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+        session = session_factory()
+        try:
+            organization_id, scope_error = _investigation_scope(
+                get_current_user(), session, tenant_id, user_id
+            )
+            if scope_error:
+                return scope_error
+            members = session.query(UserAccount).join(
+                OrganizationMembership,
+                and_(
+                    OrganizationMembership.user_id == UserAccount.id,
+                    OrganizationMembership.tenant_id == UserAccount.tenant_id,
+                ),
+            ).filter(
+                UserAccount.tenant_id == tenant_id,
+                UserAccount.status == "active",
+                OrganizationMembership.tenant_id == tenant_id,
+                OrganizationMembership.organization_id == organization_id,
+                OrganizationMembership.active.is_(True),
+            ).order_by(UserAccount.username.asc(), UserAccount.id.asc()).all()
+            return jsonify({
+                "items": [{
+                    "id": member.id,
+                    "name": member.username.strip() if isinstance(member.username, str) else member.id,
+                } for member in members if _is_verified_investigation_account(member, tenant_id)],
+            }), 200, {"Cache-Control": "private, no-store"}
+        except SQLAlchemyError:
+            current_app.logger.exception("Investigation member directory query failed")
+            return jsonify({
+                "error": "investigation_investigators_unavailable",
+                "message": "The organization investigator list is temporarily unavailable.",
+            }), 503
+        finally:
+            session.close()
+
+    @bp.get("/api/v1/fraud-investigations/<record_id>/context")
+    @require_auth("read:discrepancies")
+    def fraud_investigation_context(record_id: str):
+        result, error = _get_domain_record("fraud_investigation", record_id)
+        if error:
+            return error
+        session, record = result
+        try:
+            payload = record.payload if isinstance(record.payload, dict) else {}
+            transaction_id = payload.get("transaction_id")
+            transaction = None
+            risk_assessment = None
+            related_exceptions = []
+            reconciliation_status = None
+            if isinstance(transaction_id, str) and transaction_id:
+                transaction = session.query(Transaction).filter_by(
+                    id=transaction_id,
+                    tenant_id=record.tenant_id,
+                    organization_id=record.organization_id,
+                ).one_or_none()
+                if transaction is None:
+                    same_tenant_transaction = session.query(Transaction.id).filter_by(
+                        id=transaction_id,
+                        tenant_id=record.tenant_id,
+                    ).first()
+                    if same_tenant_transaction is None:
+                        receipt_matches = session.query(Transaction).filter_by(
+                            trans_id=transaction_id,
+                            tenant_id=record.tenant_id,
+                            organization_id=record.organization_id,
+                        ).limit(2).all()
+                        receipt_count = session.query(func.count(Transaction.id)).filter_by(
+                            trans_id=transaction_id,
+                            tenant_id=record.tenant_id,
+                        ).scalar()
+                        if len(receipt_matches) == 1 and receipt_count == 1:
+                            transaction = receipt_matches[0]
+            if transaction is not None:
+                risk_assessment_id = payload.get("risk_assessment_id")
+                if isinstance(risk_assessment_id, str) and risk_assessment_id:
+                    risk_query = session.query(FraudRiskAssessment).filter_by(
+                        tenant_id=record.tenant_id,
+                        id=risk_assessment_id,
+                    )
+                    assessment = risk_query.one_or_none()
+                    if assessment is not None and assessment.transaction_id not in {
+                        transaction.id,
+                        transaction.trans_id,
+                    }:
+                        assessment = None
+                else:
+                    assessment = session.query(FraudRiskAssessment).filter_by(
+                        tenant_id=record.tenant_id,
+                        transaction_id=transaction.id,
+                    ).one_or_none()
+                    if assessment is None:
+                        legacy_assessments = session.query(FraudRiskAssessment).filter_by(
+                            tenant_id=record.tenant_id,
+                            transaction_id=transaction.trans_id,
+                        ).limit(2).all()
+                        receipt_count = session.query(func.count(Transaction.id)).filter_by(
+                            tenant_id=record.tenant_id,
+                            trans_id=transaction.trans_id,
+                        ).scalar()
+                        if len(legacy_assessments) == 1 and receipt_count == 1:
+                            assessment = legacy_assessments[0]
+                if assessment is not None:
+                    risk_assessment = _investigation_risk_assessment_view(assessment)
+
+                transaction_count = session.query(func.count(Transaction.id)).filter_by(
+                    tenant_id=record.tenant_id,
+                    organization_id=record.organization_id,
+                    trans_id=transaction.trans_id,
+                ).scalar()
+                if transaction_count == 1:
+                    match = session.query(ReconciliationMatch).filter_by(
+                        tenant_id=record.tenant_id,
+                        transaction_id=transaction.trans_id,
+                    ).order_by(
+                        ReconciliationMatch.created_at.desc(),
+                        ReconciliationMatch.id.desc(),
+                    ).first()
+                    reconciliation_status = match.status if match is not None else None
+
+                discrepancies = session.query(Discrepancy).filter_by(
+                    tenant_id=record.tenant_id,
+                    source_type="transaction",
+                    source_transaction_id=transaction.id,
+                ).order_by(Discrepancy.detected_at.desc(), Discrepancy.id.asc()).all()
+                related_exceptions = [{
+                    "id": item.id,
+                    "category": item.anomaly_type,
+                    "severity": item.severity,
+                    "status": item.status,
+                    "detected_at": item.detected_at.isoformat() if item.detected_at else None,
+                } for item in discrepancies]
+
+            related_transaction = None
+            if transaction is not None:
+                related_transaction = {
+                    "id": transaction.id,
+                    "receipt_number": transaction.trans_id,
+                    "reference": transaction.external_reference
+                    or transaction.provider_transaction_id,
+                    "amount": str(transaction.trans_amount),
+                    "currency": transaction.currency,
+                    "transaction_type": transaction.provider,
+                    "transaction_date": transaction.trans_time,
+                    "source_account_reference": transaction.provider_account_id,
+                    "status": transaction.status,
+                    "reconciliation_status": reconciliation_status,
+                }
+            return jsonify({
+                "transaction": related_transaction,
+                "risk_assessment": risk_assessment,
+                "related_exceptions": related_exceptions,
+            }), 200, {"Cache-Control": "private, no-store"}
+        except SQLAlchemyError:
+            current_app.logger.exception(
+                "Investigation context query failed (record_id=%s)",
+                record_id,
+            )
+            return jsonify({
+                "error": "investigation_context_unavailable",
+                "message": "Investigation context is temporarily unavailable.",
+            }), 503
+        finally:
+            session.close()
+
+    @bp.get("/api/v1/fraud-investigations/<record_id>/timeline")
+    @require_auth("read:discrepancies")
+    def fraud_investigation_timeline(record_id: str):
+        result, error = _get_domain_record("fraud_investigation", record_id)
+        if error:
+            return error
+        session, record = result
+        try:
+            try:
+                page = max(1, min(1_000_000, int(request.args.get("page", "1"))))
+                per_page = max(1, min(100, int(request.args.get("per_page", "25"))))
+            except ValueError:
+                return jsonify({
+                    "error": "invalid_pagination",
+                    "message": "page and per_page must be integers.",
+                }), 400
+            query = session.query(ActionAuditEntry).filter(
+                ActionAuditEntry.tenant_id == record.tenant_id,
+                ActionAuditEntry.resource_type == "fraud_investigation",
+                ActionAuditEntry.resource_id == record.id,
+            )
+            total = query.count()
+            events = query.order_by(
+                ActionAuditEntry.created_at.desc(),
+                ActionAuditEntry.id.desc(),
+            ).offset((page - 1) * per_page).limit(per_page).all()
+            items = []
+            for event in reversed(events):
+                details = event.details if isinstance(event.details, dict) else {}
+                items.append({
+                    "id": event.id,
+                    "action": event.action,
+                    "operation": details.get("operation"),
+                    "status_version": details.get("status_version"),
+                    "reason": details.get("reason") if isinstance(details.get("reason"), str) else None,
+                    "actor": event.actor_display_name or event.actor,
+                    "actor_id": event.actor_id,
+                    "created_at": event.created_at.isoformat(),
+                })
+            return jsonify({
+                "items": items,
+                "page": page,
+                "per_page": per_page,
+                "total": total,
+            }), 200, {"Cache-Control": "private, no-store"}
+        except SQLAlchemyError:
+            current_app.logger.exception(
+                "Investigation timeline query failed (record_id=%s)",
+                record_id,
+            )
+            return jsonify({
+                "error": "investigation_timeline_unavailable",
+                "message": "Investigation timeline is temporarily unavailable.",
+            }), 503
+        finally:
+            session.close()
+
+    @bp.get("/api/v1/reconciliation-runs/<record_id>/results")
+    @require_auth("read:transactions")
+    def reconciliation_run_results(record_id: str):
+        result, error = _get_domain_record("reconciliation_run", record_id)
+        if error:
+            return error
+        session, run = result
+        try:
+            try:
+                page = max(1, min(1_000_000, int(request.args.get("page", "1"))))
+                per_page = max(1, min(100, int(request.args.get("per_page", "25"))))
+            except ValueError:
+                return jsonify({
+                    "error": "invalid_pagination",
+                    "message": "page and per_page must be integers.",
+                }), 400
+
+            status = request.args.get("status", "").strip().upper()
+            supported_match_statuses = {
+                "MATCHED", "UNMATCHED", "PARTIAL", "MISMATCH",
+                "DUPLICATE", "PENDING", "EXCEPTION", "AMBIGUOUS",
+            }
+            if status and status not in supported_match_statuses:
+                return jsonify({
+                    "error": "invalid_status",
+                    "message": "Unsupported reconciliation result status.",
+                }), 400
+            search = request.args.get("q", "").strip()[:200]
+
+            base_query = session.query(ReconciliationMatch, Transaction).join(
+                Transaction,
+                reconciliation_match_source(),
+            ).join(
+                ReconciliationBatchRunItem,
+                and_(
+                    ReconciliationBatchRunItem.tenant_id == Transaction.tenant_id,
+                    ReconciliationBatchRunItem.transaction_id == Transaction.id,
+                    ReconciliationBatchRunItem.run_id == ReconciliationMatch.reconciliation_run_id,
+                ),
+            ).filter(
+                ReconciliationMatch.tenant_id == run.tenant_id,
+                ReconciliationMatch.reconciliation_run_id == run.id,
+                ReconciliationBatchRunItem.status == "completed",
+            )
+            if run.organization_id:
+                base_query = base_query.filter(
+                    Transaction.organization_id == run.organization_id,
+                )
+
+            if status:
+                filtered_query = base_query.filter(ReconciliationMatch.status == status)
+            else:
+                filtered_query = base_query
+            if search:
+                pattern = f"%{search}%"
+                filtered_query = filtered_query.filter(or_(
+                    ReconciliationMatch.id.ilike(pattern),
+                    ReconciliationMatch.transaction_id.ilike(pattern),
+                    Transaction.provider_transaction_id.ilike(pattern),
+                    Transaction.external_reference.ilike(pattern),
+                ))
+
+            total = filtered_query.count()
+            rows = filtered_query.order_by(
+                ReconciliationMatch.match_timestamp.desc(),
+                ReconciliationMatch.id.asc(),
+            ).offset((page - 1) * per_page).limit(per_page).all()
+
+            grouped = base_query.with_entities(
+                ReconciliationMatch.status,
+                func.count(ReconciliationMatch.id),
+                func.sum(case(
+                    (Transaction.currency == "KES", Transaction.trans_amount),
+                    else_=Decimal("0.00"),
+                )),
+            ).group_by(ReconciliationMatch.status).all()
+            counts_by_status = {str(row[0]): int(row[1] or 0) for row in grouped}
+            values_by_status = {
+                str(row[0]): format(Decimal(row[2] or 0), "f")
+                for row in grouped
+            }
+            considered = sum(
+                count for result_status, count in counts_by_status.items()
+                if result_status != "PENDING"
+            )
+            matched = counts_by_status.get("MATCHED", 0)
+            return jsonify({
+                "run_id": run.id,
+                "items": [
+                    {
+                        "id": match.id,
+                        "transaction_id": transaction.id,
+                        "transaction_reference": match.transaction_id,
+                        "amount": format(Decimal(transaction.trans_amount), "f"),
+                        "currency": transaction.currency,
+                        "status": match.status,
+                        "match_score": float(match.match_score),
+                        "match_timestamp": (
+                            match.match_timestamp.isoformat()
+                            if match.match_timestamp else None
+                        ),
+                        "processing_latency_ms": float(match.processing_latency_ms),
+                        "matching_rules": (
+                            list(match.matching_rules)
+                            if isinstance(match.matching_rules, list)
+                            else []
+                        ),
+                    }
+                    for match, transaction in rows
+                ],
+                "page": page,
+                "per_page": per_page,
+                "total": total,
+                "summary": {
+                    "total": sum(counts_by_status.values()),
+                    "matched": matched,
+                    "partial": counts_by_status.get("PARTIAL", 0),
+                    "unmatched": counts_by_status.get("UNMATCHED", 0),
+                    "exceptions": sum(
+                        counts_by_status.get(result_status, 0)
+                        for result_status in ("MISMATCH", "DUPLICATE", "EXCEPTION", "AMBIGUOUS")
+                    ),
+                    "match_rate": round(matched * 100 / considered, 2) if considered else None,
+                    "matched_value_kes": values_by_status.get("MATCHED", "0.00"),
+                    "unmatched_value_kes": values_by_status.get("UNMATCHED", "0.00"),
+                    "counts_by_status": counts_by_status,
+                },
+            })
+        except SQLAlchemyError:
+            session.rollback()
+            current_app.logger.exception("reconciliation_run_results_unavailable")
+            return jsonify({
+                "error": "reconciliation_results_unavailable",
+                "message": "Run results are temporarily unavailable. Please retry.",
+            }), 503
+        finally:
+            session.close()
+
+    @bp.get("/api/v1/report-runs/<record_id>/download")
+    @require_auth("read:analytics")
+    def report_run_download(record_id: str):
+        result, error = _get_domain_record("report_run", record_id, for_update=True)
+        if error:
+            return error
+        session, record = result
+        try:
+            payload = dict(record.payload or {})
+            artifact = payload.get("artifact")
+            object_key = payload.get("artifact_object_key")
+            if record.status == "expired":
+                return jsonify({
+                    "error": "report_expired",
+                    "message": "This report artifact has expired.",
+                }), 410
+            if record.status != "completed" or not isinstance(artifact, dict) or not object_key:
+                return jsonify({
+                    "error": "report_not_downloadable",
+                    "message": "This report has no available generated artifact.",
+                }), 409
+            try:
+                expires_at = datetime.fromisoformat(artifact["expires_at"].replace("Z", "+00:00"))
+                if expires_at.tzinfo is None:
+                    raise ValueError("Artifact expiry must be timezone-aware")
+            except (KeyError, AttributeError, ValueError):
+                return jsonify({
+                    "error": "report_not_downloadable",
+                    "message": "This report has no available generated artifact.",
+                }), 409
+            now = datetime.now(timezone.utc)
+            seconds_remaining = int((expires_at - now).total_seconds())
+            if seconds_remaining < 1:
+                previous_status = record.status
+                record.status = "expired"
+                artifact["status"] = "expired"
+                payload["artifact"] = artifact
+                record.payload = payload
+                tenant_id, user_id = _tenant_user()
+                record.updated_by = user_id
+                record.updated_at = now
+                _record_workflow_audit(
+                    session,
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    action="report.expired",
+                    domain="report_run",
+                    record_id=record.id,
+                    operation="report.expired",
+                    version=record.version,
+                    details={"previous_status": previous_status, "new_status": "expired"},
+                )
+                session.commit()
+                return jsonify({
+                    "error": "report_expired",
+                    "message": "This report artifact has expired.",
+                }), 410
+            lifetime = min(seconds_remaining, DOWNLOAD_URL_TTL_SECONDS)
+            download_url = create_download_url(object_key, expires_in=lifetime)
+            link_expiry = (now + timedelta(seconds=lifetime)).isoformat()
+            tenant_id, user_id = _tenant_user()
+            _record_workflow_audit(
+                session,
+                tenant_id=tenant_id,
+                user_id=user_id,
+                action="report.download_link_issued",
+                domain="report_run",
+                record_id=record.id,
+                operation="report.download_link_issued",
+                version=record.version,
+                details={
+                    "expires_at": link_expiry,
+                    "format": artifact.get("format"),
+                },
+            )
+            session.commit()
+            return jsonify({
+                "download_url": download_url,
+                "expires_at": link_expiry,
+            })
+        except ReportExportError:
+            session.rollback()
+            return jsonify({
+                "error": "report_download_unavailable",
+                "message": "The report download is temporarily unavailable.",
+            }), 503
+        finally:
+            session.close()
 
     @bp.post("/api/v1/column-mappings/preview")
     @require_auth("read:settings")
@@ -1794,8 +4706,8 @@ def create_workflow_blueprint(session_factory):
         session, record = result
         try:
             principal = get_current_user()
-            roles = {str(role).lower() for role in (getattr(principal, "roles", []) or [])}
-            if not roles.intersection({"admin", "owner", "compliance_officer", "security_admin"}):
+            roles = AuthRBAC.normalize_roles(getattr(principal, "roles", []))
+            if not roles.intersection({"owner", "super-admin"}):
                 return jsonify({"error": "privacy_execution_permission_required", "message": "A privileged compliance/security reviewer is required."}), 403
             payload = dict(record.payload or {})
             if payload.get("request_type") != "deletion":
@@ -1872,7 +4784,7 @@ def create_workflow_blueprint(session_factory):
                     and item.requested_by == record.created_by
                     and payload.get("reviewed_by") != item.requested_by
                     and user_id != item.requested_by
-                    and bool(roles.intersection({"admin", "owner", "compliance_officer", "security_admin"}))
+                    and bool(roles.intersection({"owner", "super-admin"}))
                 ),
                 authorization_reference=authorization_reference.strip(),
             )
@@ -1909,6 +4821,379 @@ def create_workflow_blueprint(session_factory):
         finally:
             session.close()
 
+    @bp.get("/api/v1/matching-rules/<record_id>/versions")
+    @require_auth("read:discrepancies")
+    def matching_rule_versions(record_id):
+        tenant_id, _ = _tenant_user()
+        if not tenant_id:
+            return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+        result, error = _get_domain_record("matching_rule", record_id)
+        if error:
+            return error
+        session, record = result
+        try:
+            audit_entries = session.query(ActionAuditEntry).filter(
+                ActionAuditEntry.tenant_id == tenant_id,
+                ActionAuditEntry.resource_type == "matching_rule",
+                ActionAuditEntry.resource_id == record.id,
+                ActionAuditEntry.outcome == "success",
+            ).order_by(
+                ActionAuditEntry.created_at.asc(),
+                ActionAuditEntry.tenant_sequence.asc(),
+            ).all()
+            versions = []
+            for entry in audit_entries:
+                details = entry.details if isinstance(entry.details, dict) else {}
+                snapshot = details.get("configuration_snapshot")
+                version = details.get("status_version")
+                if not isinstance(snapshot, dict) or not isinstance(version, int):
+                    continue
+                versions.append({
+                    "version": version,
+                    "operation": details.get("operation"),
+                    "changed_by": entry.actor_id or entry.actor,
+                    "changed_at": entry.created_at.isoformat() if entry.created_at else None,
+                    "configuration": snapshot,
+                })
+            recorded_versions = {item["version"] for item in versions}
+            return jsonify({
+                "items": versions,
+                "current_version": record.version,
+                "history_complete": recorded_versions == set(range(1, record.version + 1)),
+            })
+        finally:
+            session.close()
+
+    @bp.get("/api/v1/risk-rules/<record_id>/versions")
+    @require_auth("read:discrepancies")
+    def risk_rule_versions(record_id):
+        tenant_id, _ = _tenant_user()
+        if not tenant_id:
+            return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+        result, error = _get_domain_record("risk_rule", record_id)
+        if error:
+            return error
+        session, record = result
+        try:
+            audit_entries = session.query(ActionAuditEntry).filter(
+                ActionAuditEntry.tenant_id == tenant_id,
+                ActionAuditEntry.resource_type == "risk_rule",
+                ActionAuditEntry.resource_id == record.id,
+                ActionAuditEntry.outcome == "success",
+            ).order_by(
+                ActionAuditEntry.created_at.asc(),
+                ActionAuditEntry.tenant_sequence.asc(),
+            ).all()
+            versions = []
+            for entry in audit_entries:
+                details = entry.details if isinstance(entry.details, dict) else {}
+                snapshot = details.get("configuration_snapshot")
+                version = details.get("status_version")
+                if not isinstance(snapshot, dict) or not isinstance(version, int):
+                    continue
+                versions.append({
+                    "version": version,
+                    "operation": details.get("operation"),
+                    "reason": details.get("reason"),
+                    "changed_by": entry.actor_id or entry.actor,
+                    "changed_at": entry.created_at.isoformat() if entry.created_at else None,
+                    "configuration": snapshot,
+                })
+            recorded_versions = {item["version"] for item in versions}
+            return jsonify({
+                "items": versions,
+                "current_version": record.version,
+                "history_complete": recorded_versions == set(range(1, record.version + 1)),
+            })
+        finally:
+            session.close()
+
+    @bp.get("/api/v1/risk-rules/<record_id>/executions")
+    @require_auth("read:discrepancies")
+    def risk_rule_executions(record_id):
+        tenant_id, _ = _tenant_user()
+        if not tenant_id:
+            return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+        result, error = _get_domain_record("risk_rule", record_id)
+        if error:
+            return error
+        session, record = result
+        try:
+            try:
+                page = max(1, min(1_000_000, int(request.args.get("page", "1"))))
+                per_page = max(1, min(100, int(request.args.get("per_page", "25"))))
+            except ValueError:
+                return jsonify({"error": "invalid_pagination", "message": "page and per_page must be integers."}), 400
+            execution_type = request.args.get("type", "").strip().lower()
+            if execution_type and execution_type not in {"live", "simulation"}:
+                return jsonify({"error": "invalid_execution_type", "message": "type must be live or simulation."}), 400
+            query = session.query(RiskRuleExecution).filter(
+                RiskRuleExecution.tenant_id == tenant_id,
+                RiskRuleExecution.organization_id == record.organization_id,
+                RiskRuleExecution.rule_id == record.id,
+            )
+            if execution_type:
+                query = query.filter(RiskRuleExecution.execution_type == execution_type)
+            total = query.count()
+            summary = {
+                "evaluated": query.count(),
+                "matched": query.filter(RiskRuleExecution.result == "matched").count(),
+                "not_matched": query.filter(RiskRuleExecution.result == "not_matched").count(),
+                "errors": query.filter(RiskRuleExecution.result == "error").count(),
+            }
+            entries = query.order_by(
+                RiskRuleExecution.evaluated_at.desc(),
+                RiskRuleExecution.id.desc(),
+            ).offset((page - 1) * per_page).limit(per_page).all()
+            return jsonify({
+                "items": [{
+                    "id": item.id,
+                    "run_id": item.run_id,
+                    "execution_type": item.execution_type,
+                    "result": item.result,
+                    "rule_code": item.rule_code,
+                    "rule_version": item.rule_version,
+                    "priority": item.priority,
+                    "severity": item.severity,
+                    "evaluated_at": item.evaluated_at.isoformat(),
+                    "duration_ms": item.duration_ms,
+                    "error_code": item.error_code,
+                    "simulation_run_id": item.simulation_run_id,
+                } for item in entries],
+                "summary": summary,
+                "page": page,
+                "per_page": per_page,
+                "total": total,
+            })
+        finally:
+            session.close()
+
+    @bp.post("/api/v1/risk-rules/<record_id>/simulate")
+    @require_auth("write:discrepancies")
+    def simulate_risk_rule(record_id):
+        tenant_id, user_id = _tenant_user()
+        if not tenant_id or not user_id:
+            return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+        body, body_error = _json_object()
+        if body_error:
+            return body_error
+        if set(body) != {"start_at", "end_at"}:
+            return jsonify({"error": "invalid_simulation_scope", "message": "Only start_at and end_at may be supplied."}), 400
+        idempotency_key = request.headers.get("Idempotency-Key", "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9._:-]{16,128}", idempotency_key):
+            return jsonify({"error": "idempotency_key_required", "message": "Provide an Idempotency-Key between 16 and 128 safe characters."}), 400
+        parsed_bounds = {}
+        for field_name in ("start_at", "end_at"):
+            value = body.get(field_name)
+            if not isinstance(value, str):
+                return jsonify({"error": "invalid_simulation_scope", "message": f"{field_name} must be an ISO-8601 timestamp with timezone."}), 400
+            try:
+                parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            except ValueError:
+                return jsonify({"error": "invalid_simulation_scope", "message": f"{field_name} must be an ISO-8601 timestamp with timezone."}), 400
+            if parsed.tzinfo is None or parsed.utcoffset() is None:
+                return jsonify({"error": "invalid_simulation_scope", "message": f"{field_name} must include a timezone."}), 400
+            parsed_bounds[field_name] = parsed.astimezone(timezone.utc)
+        start_at, end_at = parsed_bounds["start_at"], parsed_bounds["end_at"]
+        duration_seconds = (end_at - start_at).total_seconds()
+        if duration_seconds < 0 or duration_seconds > 7 * 24 * 3600:
+            return jsonify({"error": "invalid_simulation_period", "message": "The simulation period must be ordered and no longer than seven days."}), 400
+
+        result, record_error = _get_domain_record("risk_rule", record_id, for_update=True)
+        if record_error:
+            return record_error
+        session, record = result
+        started_at = datetime.now(timezone.utc)
+        timer_start = time.perf_counter()
+        try:
+            prior_run = session.query(RiskRuleSimulationRun).filter_by(
+                tenant_id=tenant_id,
+                rule_id=record.id,
+                created_by=user_id,
+                idempotency_key=idempotency_key,
+            ).first()
+            if prior_run is not None:
+                prior_scope = prior_run.input_scope if isinstance(prior_run.input_scope, dict) else {}
+                if prior_scope.get("start_at") != start_at.isoformat() or prior_scope.get("end_at") != end_at.isoformat():
+                    return jsonify({
+                        "error": "idempotency_key_conflict",
+                        "message": "This idempotency key was already used for a different simulation period.",
+                    }), 409
+                return jsonify({
+                    "run": {
+                        "id": prior_run.id,
+                        "status": prior_run.status,
+                        "rule_id": prior_run.rule_id,
+                        "rule_version": prior_run.rule_version,
+                        "input_scope": prior_run.input_scope,
+                        "evaluated_count": prior_run.evaluated_count,
+                        "matched_count": prior_run.matched_count,
+                        "not_matched_count": prior_run.evaluated_count - prior_run.matched_count - prior_run.error_count,
+                        "error_count": prior_run.error_count,
+                        "duration_ms": prior_run.duration_ms,
+                        "started_at": prior_run.started_at.isoformat(),
+                        "completed_at": prior_run.completed_at.isoformat(),
+                    },
+                    "production_alerts_created": 0,
+                    "source_transactions_modified": 0,
+                    "duplicate_request": True,
+                })
+            transaction_query = session.query(Transaction).filter(
+                Transaction.tenant_id == tenant_id,
+                Transaction.organization_id == record.organization_id,
+                Transaction.provider == "mpesa",
+                Transaction.created_at >= start_at,
+                Transaction.created_at <= end_at,
+            )
+            transaction_count = transaction_query.count()
+            if transaction_count > 500:
+                return jsonify({
+                    "error": "simulation_scope_too_large",
+                    "message": "The selected period contains more than 500 M-Pesa transactions. Choose a narrower period.",
+                    "transaction_count": transaction_count,
+                    "maximum_transactions": 500,
+                }), 422
+            transactions = transaction_query.order_by(Transaction.created_at.asc(), Transaction.id.asc()).all()
+            simulation_id = "rrsim_" + uuid.uuid4().hex
+            payload = dict(record.payload or {})
+            config = {
+                **payload,
+                "_rule_id": record.id,
+                "_rule_version": record.version,
+                "_rule_title": record.title,
+            }
+            matched_count = 0
+            error_count = 0
+            for transaction in transactions:
+                item_started = time.perf_counter()
+                result_code = "not_matched"
+                error_code = None
+                try:
+                    history_rows = session.query(Transaction).filter(
+                        Transaction.tenant_id == tenant_id,
+                        Transaction.organization_id == record.organization_id,
+                        Transaction.provider == "mpesa",
+                        Transaction.provider_account_id == transaction.provider_account_id,
+                        Transaction.created_at < transaction.created_at,
+                    ).order_by(Transaction.created_at.desc(), Transaction.id.desc()).limit(100).all()
+                    transaction_data = {
+                        "TransID": transaction.trans_id,
+                        "TransAmount": str(transaction.trans_amount),
+                        "MSISDN": transaction.msisdn,
+                        "BusinessShortCode": transaction.business_short_code,
+                        "TransTime": transaction.trans_time,
+                        "Currency": transaction.currency,
+                    }
+                    history = [{
+                        "TransID": item.trans_id,
+                        "TransAmount": str(item.trans_amount),
+                        "MSISDN": item.msisdn,
+                        "BusinessShortCode": item.business_short_code,
+                        "TransTime": item.trans_time,
+                        "Currency": item.currency,
+                    } for item in history_rows]
+                    decision = assess_transaction(transaction_data, history, rule_configs=[config])
+                    is_match = record.payload.get("rule_code") in decision.rules_triggered
+                    result_code = "matched" if is_match else "not_matched"
+                    matched_count += int(is_match)
+                except Exception as exc:
+                    result_code = "error"
+                    error_code = type(exc).__name__[:64]
+                    error_count += 1
+                item_duration_ms = max(0, int((time.perf_counter() - item_started) * 1000))
+                session.add(RiskRuleExecution(
+                    id="rrex_" + uuid.uuid4().hex,
+                    run_id=simulation_id,
+                    tenant_id=tenant_id,
+                    organization_id=record.organization_id,
+                    rule_id=record.id,
+                    rule_version=record.version,
+                    rule_code=str(payload["rule_code"]),
+                    priority=int(payload["priority"]),
+                    severity=str(payload["severity"]),
+                    transaction_id=transaction.trans_id,
+                    execution_type="simulation",
+                    simulation_run_id=simulation_id,
+                    result=result_code,
+                    error_code=error_code,
+                    duration_ms=item_duration_ms,
+                    evaluated_at=datetime.now(timezone.utc),
+                ))
+
+            completed_at = datetime.now(timezone.utc)
+            elapsed_ms = max(0, int((time.perf_counter() - timer_start) * 1000))
+            run_status = "completed_with_errors" if error_count else "completed"
+            scope = {
+                "provider": "mpesa",
+                "start_at": start_at.isoformat(),
+                "end_at": end_at.isoformat(),
+                "transaction_count": len(transactions),
+                "maximum_transactions": 500,
+            }
+            session.add(RiskRuleSimulationRun(
+                id=simulation_id,
+                tenant_id=tenant_id,
+                organization_id=record.organization_id,
+                rule_id=record.id,
+                rule_version=record.version,
+                created_by=user_id,
+                idempotency_key=idempotency_key,
+                status=run_status,
+                input_scope=scope,
+                evaluated_count=len(transactions),
+                matched_count=matched_count,
+                error_count=error_count,
+                duration_ms=elapsed_ms,
+                started_at=started_at,
+                completed_at=completed_at,
+                created_at=completed_at,
+            ))
+            _record_workflow_audit(
+                session,
+                tenant_id=tenant_id,
+                user_id=user_id,
+                action="risk_rule.simulated",
+                domain="risk_rule",
+                record_id=record.id,
+                operation="simulation.completed",
+                version=record.version,
+                event_key=simulation_id,
+                details={
+                    "simulation_run_id": simulation_id,
+                    "simulation_status": run_status,
+                    "input_scope": scope,
+                    "evaluated_count": len(transactions),
+                    "matched_count": matched_count,
+                    "error_count": error_count,
+                    "duration_ms": elapsed_ms,
+                },
+            )
+            session.commit()
+            return jsonify({
+                "run": {
+                    "id": simulation_id,
+                    "status": run_status,
+                    "rule_id": record.id,
+                    "rule_version": record.version,
+                    "input_scope": scope,
+                    "evaluated_count": len(transactions),
+                    "matched_count": matched_count,
+                    "not_matched_count": len(transactions) - matched_count - error_count,
+                    "error_count": error_count,
+                    "duration_ms": elapsed_ms,
+                    "started_at": started_at.isoformat(),
+                    "completed_at": completed_at.isoformat(),
+                },
+                "production_alerts_created": 0,
+                "source_transactions_modified": 0,
+            }), 201
+        except SQLAlchemyError:
+            session.rollback()
+            current_app.logger.exception("Risk-rule simulation persistence failed (rule_id=%s).", record.id)
+            return jsonify({"error": "risk_rule_simulation_unavailable", "message": "Simulation results could not be recorded safely."}), 503
+        finally:
+            session.close()
+
     # Matching-rule deletion is a soft-disable to preserve auditability of prior runs.
     @bp.delete("/api/v1/matching-rules/<record_id>")
     @require_auth("write:discrepancies")
@@ -1931,6 +5216,7 @@ def create_workflow_blueprint(session_factory):
                 session, tenant_id=tenant_id, user_id=user_id,
                 action="configuration.updated", domain="matching_rule", record_id=record.id,
                 operation="soft_disabled", version=record.version,
+                details={"configuration_snapshot": _matching_rule_snapshot(record)},
             )
             session.commit()
             return jsonify({"item": _serialize(record), "disabled": True})
@@ -1942,7 +5228,7 @@ def create_workflow_blueprint(session_factory):
 
     # Evidence is append-only metadata attached to a tenant-scoped investigation.
     @bp.post("/api/v1/fraud-investigations/<record_id>/evidence")
-    @require_auth("write:discrepancies")
+    @require_auth("write:investigation_notes")
     def append_investigation_evidence(record_id):
         tenant_id, user_id = _tenant_user()
         if not tenant_id:
@@ -1957,7 +5243,9 @@ def create_workflow_blueprint(session_factory):
             return jsonify({"error": "validation_error", "message": "evidence.type is required."}), 400
         if _contains_sensitive_evidence(evidence):
             return jsonify({"error": "sensitive_evidence_rejected", "message": "Raw payment payloads and sensitive credentials cannot be attached."}), 400
-        result, error = _get_domain_record("fraud_investigation", record_id)
+        result, error = _get_domain_record(
+            "fraud_investigation", record_id, for_update=True
+        )
         if error:
             return error
         session, record = result
@@ -1968,7 +5256,7 @@ def create_workflow_blueprint(session_factory):
                 return jsonify({"error": "evidence_limit_reached", "message": "A case can contain at most 100 evidence items."}), 409
             evidence_items.append({
                 **evidence,
-                "evidence_id": "ev_" + __import__("uuid").uuid4().hex,
+                "evidence_id": "ev_" + uuid.uuid4().hex,
                 "added_by": user_id,
                 "added_at": datetime.now(timezone.utc).isoformat(),
             })
@@ -1980,13 +5268,79 @@ def create_workflow_blueprint(session_factory):
             _record_workflow_audit(
                 session, tenant_id=tenant_id, user_id=user_id,
                 action="configuration.updated", domain="fraud_investigation", record_id=record.id,
-                operation="evidence_appended", version=record.version,
+                operation="evidence_added", version=record.version,
+                details={
+                    "evidence_id": evidence_items[-1]["evidence_id"],
+                    "evidence_type": evidence_items[-1]["type"],
+                },
             )
             session.commit()
             return jsonify({"item": _serialize(record)}), 201
         except Exception:
             session.rollback()
             return jsonify({"error": "evidence_persistence_failed", "message": "Evidence could not be attached."}), 500
+        finally:
+            session.close()
+
+    @bp.get("/api/v1/fraud-investigations/<record_id>/evidence")
+    @require_auth("read:discrepancies")
+    def list_investigation_evidence(record_id):
+        result, error = _get_domain_record("fraud_investigation", record_id)
+        if error:
+            return error
+        session, record = result
+        try:
+            return jsonify({
+                "items": list((record.payload or {}).get("evidence") or []),
+                "version": record.version,
+            })
+        finally:
+            session.close()
+
+    @bp.get("/api/v1/fraud-investigations/<record_id>/evidence/export")
+    @require_auth("read:discrepancies")
+    def export_investigation_evidence(record_id):
+        tenant_id, user_id = _tenant_user()
+        result, error = _get_domain_record("fraud_investigation", record_id)
+        if error:
+            return error
+        session, record = result
+        try:
+            evidence_items = list((record.payload or {}).get("evidence") or [])
+            _record_workflow_audit(
+                session,
+                tenant_id=tenant_id,
+                user_id=user_id,
+                action="evidence.exported",
+                domain="fraud_investigation",
+                record_id=record.id,
+                operation="evidence_exported",
+                version=record.version,
+                details={
+                    "evidence_count": len(evidence_items),
+                    "evidence_ids": [
+                        item["evidence_id"]
+                        for item in evidence_items
+                        if isinstance(item, dict) and isinstance(item.get("evidence_id"), str)
+                    ],
+                },
+                event_key=uuid.uuid4().hex,
+            )
+            session.commit()
+            return Response(
+                json.dumps({"items": evidence_items}, ensure_ascii=False),
+                mimetype="application/json",
+                headers={
+                    "Cache-Control": "private, no-store",
+                    "Content-Disposition": f'attachment; filename="investigation-{record.id}-evidence.json"',
+                },
+            )
+        except Exception:
+            session.rollback()
+            return jsonify({
+                "error": "evidence_export_failed",
+                "message": "Evidence export could not be audited or generated.",
+            }), 500
         finally:
             session.close()
 
@@ -2030,7 +5384,16 @@ def create_workflow_blueprint(session_factory):
                 tenant_id=tenant_id,
                 status="active",
             ).one_or_none()
-            if investigator is None or not _is_verified_investigation_account(investigator, tenant_id):
+            if (
+                investigator is None
+                or not _is_verified_investigation_account(investigator, tenant_id)
+                or (
+                    record.organization_id
+                    and not _is_organization_member(
+                        session, investigator, record.organization_id, tenant_id
+                    )
+                )
+            ):
                 return jsonify({
                     "error": "investigator_not_found",
                     "message": "An active, verified investigator in this tenant was not found.",
@@ -2050,6 +5413,12 @@ def create_workflow_blueprint(session_factory):
                 if (
                     previous_assignee is None
                     or not _is_verified_investigation_account(previous_assignee, tenant_id)
+                    or (
+                        record.organization_id
+                        and not _is_organization_member(
+                            session, previous_assignee, record.organization_id, tenant_id
+                        )
+                    )
                 ):
                     previous_assignee = None
 
@@ -2107,7 +5476,7 @@ def create_workflow_blueprint(session_factory):
                         "reassignment_timestamp": event_timestamp,
                         "current_case_status": record.status,
                         "next_action": "Review the case in the PesaGuard dashboard.",
-                        "investigation_link": "https://app.pesaguard.co.ke/dashboard",
+                        "investigation_link": app_url("/dashboard"),
                     },
                 )
             else:
@@ -2126,7 +5495,7 @@ def create_workflow_blueprint(session_factory):
                         "assignment_timestamp": event_timestamp,
                         "assigned_by": assigned_by,
                         "required_next_action": "Review the case in the PesaGuard dashboard.",
-                        "investigation_link": "https://app.pesaguard.co.ke/dashboard",
+                        "investigation_link": app_url("/dashboard"),
                     },
                 )
             session.commit()
@@ -2148,6 +5517,21 @@ def create_workflow_blueprint(session_factory):
     def support_attachment_key(tenant_id: str, record_id: str, attachment_id: str) -> str:
         safe_tenant = re.sub(r"[^A-Za-z0-9._-]", "_", tenant_id)
         return f"support-case-attachments/{safe_tenant}/{record_id}/{attachment_id}"
+
+    def _owned_support_case_query(session, record_id, tenant_id, user_id):
+        query = session.query(TenantWorkflowRecord).filter_by(
+            id=record_id,
+            tenant_id=tenant_id,
+            domain="support_case",
+            created_by=user_id,
+        )
+        principal = get_current_user()
+        if getattr(principal, "organization_id_explicit", False):
+            query = query.filter(
+                TenantWorkflowRecord.organization_id
+                == getattr(principal, "organization_id", None)
+            )
+        return query
 
     @bp.patch("/api/v1/support-cases/<record_id>")
     @require_auth("write:settings")
@@ -2173,9 +5557,8 @@ def create_workflow_blueprint(session_factory):
         if message:
             return jsonify({"error": "validation_error", "message": message}), 400
         with session_factory() as session:
-            record = session.query(TenantWorkflowRecord).filter_by(
-                id=record_id, tenant_id=tenant_id, domain="support_case",
-                created_by=user_id,
+            record = _owned_support_case_query(
+                session, record_id, tenant_id, user_id
             ).with_for_update().one_or_none()
             if record is None:
                 return jsonify({"error": "not_found", "message": "Support request was not found."}), 404
@@ -2213,8 +5596,8 @@ def create_workflow_blueprint(session_factory):
         return bool(
             user
             and getattr(user, "principal_type", "user") == "user"
-            and "platform-admin" in set(getattr(user, "roles", []) or [])
-            and "manage:all_tenants" in set(getattr(user, "permissions", []) or [])
+            and AuthRBAC.has_role(user, "super-admin")
+            and AuthRBAC.check_permission(user, "manage:all_tenants")
         )
 
     @bp.get("/api/v1/admin/support-cases/<record_id>/attachments/<attachment_id>")
@@ -2290,9 +5673,8 @@ def create_workflow_blueprint(session_factory):
             return jsonify({"error": "invalid_file_type", "message": "The document content does not match its file type."}), 400
 
         with session_factory() as session:
-            record = session.query(TenantWorkflowRecord).filter_by(
-                id=record_id, tenant_id=tenant_id, domain="support_case",
-                created_by=user_id,
+            record = _owned_support_case_query(
+                session, record_id, tenant_id, user_id
             ).one_or_none()
             if record is None:
                 return jsonify({"error": "not_found", "message": "Support request was not found."}), 404
@@ -2320,9 +5702,8 @@ def create_workflow_blueprint(session_factory):
             return jsonify({"error": "attachment_storage_unavailable", "message": "Document storage is temporarily unavailable. Try again shortly."}), 503
 
         with session_factory() as session:
-            record = session.query(TenantWorkflowRecord).filter_by(
-                id=record_id, tenant_id=tenant_id, domain="support_case",
-                created_by=user_id,
+            record = _owned_support_case_query(
+                session, record_id, tenant_id, user_id
             ).with_for_update().one_or_none()
             if record is None or record.status != "draft":
                 try:
@@ -2392,9 +5773,8 @@ def create_workflow_blueprint(session_factory):
         if not tenant_id:
             return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
         with session_factory() as session:
-            record = session.query(TenantWorkflowRecord).filter_by(
-                id=record_id, tenant_id=tenant_id, domain="support_case",
-                created_by=user_id,
+            record = _owned_support_case_query(
+                session, record_id, tenant_id, user_id
             ).one_or_none()
             if record is None:
                 return jsonify({"error": "not_found", "message": "Support request was not found."}), 404
@@ -2435,9 +5815,8 @@ def create_workflow_blueprint(session_factory):
         from pesaguard.modules.support.public_contact import configured_contact_recipient
 
         with session_factory() as session:
-            record = session.query(TenantWorkflowRecord).filter_by(
-                id=record_id, tenant_id=tenant_id, domain="support_case",
-                created_by=user_id,
+            record = _owned_support_case_query(
+                session, record_id, tenant_id, user_id
             ).with_for_update().one_or_none()
             if record is None:
                 return jsonify({"error": "not_found", "message": "Support request was not found."}), 404
@@ -2554,8 +5933,8 @@ def create_workflow_blueprint(session_factory):
         if not (
             user
             and getattr(user, "principal_type", "user") == "user"
-            and "platform-admin" in set(getattr(user, "roles", []) or [])
-            and "manage:all_tenants" in set(getattr(user, "permissions", []) or [])
+            and AuthRBAC.has_role(user, "super-admin")
+            and AuthRBAC.check_permission(user, "manage:all_tenants")
         ):
             return jsonify({"error": "forbidden", "message": "Access is not permitted."}), 403
         try:
@@ -2595,8 +5974,8 @@ def create_workflow_blueprint(session_factory):
         if not (
             user
             and getattr(user, "principal_type", "user") == "user"
-            and "platform-admin" in set(getattr(user, "roles", []) or [])
-            and "manage:all_tenants" in set(getattr(user, "permissions", []) or [])
+            and AuthRBAC.has_role(user, "super-admin")
+            and AuthRBAC.check_permission(user, "manage:all_tenants")
         ):
             return jsonify({"error": "forbidden", "message": "Access is not permitted."}), 403
         body, error = _json_object()
@@ -2660,7 +6039,7 @@ def create_workflow_blueprint(session_factory):
                                 ),
                                 "current_status": "Needs information",
                                 "secure_conversation_link": (
-                                    "https://app.pesaguard.co.ke/dashboard"
+                                    app_url("/dashboard")
                                 ),
                             },
                         )

@@ -43,7 +43,10 @@ configure_revocation_store(
 
 
 @pytest.fixture(autouse=True)
-def reset_in_memory_login_rate_limits(monkeypatch):
+def reset_in_memory_login_rate_limits(monkeypatch, request):
+    if request.node.get_closest_marker("integration"):
+        yield
+        return
     from app_4_advanced_features import _LOGIN_PROTECTION_LIMITERS
     import rate_limiter
     from rate_limiter import TokenBucketRateLimiter, _memory_limiter

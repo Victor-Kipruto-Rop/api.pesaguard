@@ -5,6 +5,7 @@ from ingestion import CanonicalTransaction
 def test_enrichment_adds_merchant_customer_history_risk_device_and_frequency():
     transaction = CanonicalTransaction(
         tenant_id="tenant-a",
+        organization_id="org-a",
         provider="mpesa",
         provider_account_id="acct-1",
         transaction_id="txn-1",

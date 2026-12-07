@@ -30,8 +30,8 @@ from data_quality import (
     DataQualityFailure,
     DataQualityRule,
     DataQualityResult,
-    DataQualityRule,
     DataQualityStatus,
+    QUALITY_RULE_VERSION,
     run_data_quality,
 )
 from dq_rules import (
@@ -173,6 +173,7 @@ def _provenance_row_from_quality(
         "event_id": lineage["event_id"],
         "schema_version": schema_version,
         "pipeline_version": pipeline_version,
+        "quality_rule_version": result.quality_rule_version,
         "dq_status": result.status,
         "dq_completeness": result.completeness,
         "dq_validity": result.validity,
@@ -208,6 +209,7 @@ def persist_provenance(
         raw_payload_sha256=row["raw_hash"],
         schema_version=row["schema_version"],
         pipeline_version=row["pipeline_version"],
+        quality_rule_version=row["quality_rule_version"],
         dq_status=row["dq_status"],
         dq_completeness=row["dq_completeness"],
         dq_validity=row["dq_validity"],
@@ -235,6 +237,10 @@ def quarantine_record(
     schema_version: Optional[str] = None,
     pipeline_version: Optional[str] = None,
     quarantine_reason: Optional[str] = None,
+    organization_id: Optional[str] = None,
+    source_import_id: Optional[str] = None,
+    source_record_number: Optional[int] = None,
+    normalized_payload: Optional[Dict[str, Any]] = None,
 ) -> QuarantineRecord:
     row = _provenance_row_from_quality(
         result, raw, schema_version=schema_version, pipeline_version=pipeline_version
@@ -263,6 +269,12 @@ def quarantine_record(
         id=quarantine_id,
         transaction_id=row["transaction_id"],
         tenant_id=row["tenant_id"],
+        organization_id=organization_id,
+        source_type=row["provider_id"],
+        source_import_id=source_import_id,
+        source_record_number=source_record_number,
+        quality_rule_version=QUALITY_RULE_VERSION,
+        normalized_payload=_safe_json(normalized_payload) if normalized_payload is not None else row["normalized_snapshot"],
         provider_id=row["provider_id"],
         lineage_id=row["lineage_id"],
         reason=failure_reasons or "quality_gate_failure",
@@ -276,6 +288,7 @@ def quarantine_record(
             "failures": row["dq_failures"],
             "schema_version": row["schema_version"],
             "pipeline_version": row["pipeline_version"],
+            "quality_rule_version": row["quality_rule_version"],
             "event_id": row["event_id"],
         },
     )
@@ -341,6 +354,7 @@ class DataProvenance:
         *,
         quarantine_on_failure: bool = True,
         trusted_tenant_id: Optional[str] = None,
+        trusted_organization_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         quality = self.evaluate(raw, trusted_tenant_id=trusted_tenant_id)
         effective_raw = dict(raw)
@@ -355,6 +369,8 @@ class DataProvenance:
                     effective_raw,
                     schema_version=self.schema_version,
                     pipeline_version=self.pipeline_version,
+                    organization_id=trusted_organization_id,
+                    normalized_payload=_normalize_payload(effective_raw),
                 )
             return {
                 "decision": "quarantined",
@@ -390,6 +406,8 @@ class DataProvenance:
                 schema_version=self.schema_version,
                 pipeline_version=self.pipeline_version,
                 quarantine_reason=f"schema_incompatible: {schema_note}",
+                organization_id=trusted_organization_id,
+                normalized_payload=_normalize_payload(effective_raw),
             )
             return {
                 "decision": "quarantined",
@@ -422,6 +440,7 @@ def record_webhook_provenance(
     schema_version: Optional[str] = None,
     pipeline_version: Optional[str] = None,
     trusted_tenant_id: Optional[str] = None,
+    trusted_organization_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Convenience wrapper used by the webhook ingestion path.
 
@@ -437,4 +456,5 @@ def record_webhook_provenance(
         session,
         quarantine_on_failure=True,
         trusted_tenant_id=trusted_tenant_id,
+        trusted_organization_id=trusted_organization_id,
     )

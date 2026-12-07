@@ -24,6 +24,14 @@ and personal account security, while tenant APIs remain blocked. API keys do not
 the portal allowlist. The provisioning worker emits customer-visible start, completion,
 failure, and activation timeline events without job identifiers or internal diagnostics.
 
+After onboarding submission, applicants are sent directly to
+`/applications/submitted` to track the application in this portal. The portal uses the
+existing application-status APIs and does not grant dashboard access. Tenant APIs
+continue enforcing their own permissions, organization state, and membership checks.
+
+M-Pesa remains optional and its status is informational for activation; this handoff
+does not impose a new global M-Pesa requirement on active workspaces.
+
 ## Deployment
 
 No schema migration is required. Deploy the API authorization change and app together.

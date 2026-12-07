@@ -34,6 +34,7 @@ def webhook_client(monkeypatch):
                 tenant_id="tenant-a",
                 name="Tenant A",
                 slug="tenant-a",
+                status="active",
             ))
             session.add(PaymentProvider(
                 id="provider-tenant-a-123456",
@@ -58,6 +59,34 @@ def webhook_client(monkeypatch):
             webhook_app.event_store.engine.dispose()
         except Exception:
             pass
+
+
+def _register_local_mpesa_callback_source(webhook_app):
+    from models import PaymentProvider
+
+    with webhook_app.event_store.Session() as session:
+        provider = session.query(PaymentProvider).filter_by(
+            id="provider-tenant-a-123456"
+        ).one()
+        provider.connection_status = "connected"
+        provider.credentials = {
+            "consumer_key": {"ciphertext": "test-key-ciphertext"},
+            "consumer_secret": {"ciphertext": "test-secret-ciphertext"},
+        }
+        provider.account_configuration = {
+            "account_type": "PAYBILL",
+            "shortcode": "123456",
+            "callback_url": "https://sandbox.example.test",
+        }
+        provider.api_configuration = {"environment": "sandbox"}
+        provider.health_details = {"callback_status": "registered"}
+        session.commit()
+
+    return webhook_app.mpesa_integration_registry.sync_provider(
+        "tenant-a",
+        "provider-tenant-a-123456",
+        organization_id="org-tenant-a",
+    )
 
 
 @pytest.fixture()
@@ -120,7 +149,7 @@ def dashboard_client(monkeypatch):
                     tenant_id="tenant-a",
                     organization_id="org-tenant-a",
                     user_id="ops-1",
-                    role="member",
+                    role="analyst",
                     active=True,
                 ),
                 app_2.OrganizationMembership(
@@ -128,7 +157,7 @@ def dashboard_client(monkeypatch):
                     tenant_id="tenant-a",
                     organization_id="org-tenant-a",
                     user_id="ops-tenant-a",
-                    role="member",
+                    role="analyst",
                     active=True,
                 ),
             ])
@@ -205,6 +234,16 @@ def test_sandbox_c2b_callback_routes_by_organization_and_replay_is_idempotent(
     )
     assert synced is not None
     integration_id = synced["id"]
+    from event_store import _organization_source_exists
+
+    with webhook_app.event_store.Session() as session:
+        assert _organization_source_exists(
+            session,
+            tenant_id="tenant-a",
+            organization_id="org-tenant-a",
+            provider="mpesa",
+            account_id=integration_id.upper(),
+        )
     queued_drains = []
     monkeypatch.setattr(
         webhook_app,
@@ -417,6 +456,29 @@ def test_sandbox_c2b_callback_routes_by_organization_and_replay_is_idempotent(
         ).one()
         assert conflicting_event.last_error_code == "transaction_quarantined"
 
+    with webhook_app.event_store.Session() as session:
+        service = session.query(MpesaServiceConfiguration).filter_by(
+            tenant_id="tenant-a",
+            organization_id="org-tenant-a",
+            integration_id=integration_id,
+            service_code="C2B",
+        ).one()
+        service.enabled = False
+        service.operational_status = "DISABLED"
+        session.commit()
+
+    disabled_callback = webhook_client.post(
+        "/webhook/mpesa/sandbox/confirmation?token=test-callback-route-token-0123456789",
+        json={**payload, "TransID": "SANDBOX-C2B-DISABLED-001"},
+    )
+    assert disabled_callback.status_code == 403
+    with webhook_app.event_store.Session() as session:
+        assert session.query(MpesaCallbackInboxEvent).filter_by(
+            tenant_id="tenant-a",
+            integration_id=integration_id,
+            provider_transaction_id="SANDBOX-C2B-DISABLED-001",
+        ).count() == 0
+
 
 def test_legacy_mpesa_confirmation_requires_configured_shared_secret(webhook_client):
     payload = {
@@ -462,6 +524,7 @@ def test_dashboard_scopes_results_to_the_authenticated_tenant(dashboard_client):
                 id="tenant-a-1",
                 trans_id="tenant-a-1",
                 tenant_id="tenant-a",
+                source_type="operational",
                 anomaly_type="missing_payment",
                 status="needs_review",
                 severity="critical",
@@ -472,6 +535,7 @@ def test_dashboard_scopes_results_to_the_authenticated_tenant(dashboard_client):
                 id="tenant-b-1",
                 trans_id="tenant-b-1",
                 tenant_id="tenant-b",
+                source_type="operational",
                 anomaly_type="duplicate",
                 status="needs_review",
                 severity="warning",
@@ -496,6 +560,10 @@ def test_dashboard_scopes_results_to_the_authenticated_tenant(dashboard_client):
 
 
 def test_webhook_persists_before_processing_and_ignores_replays(webhook_client, monkeypatch):
+    import app as webhook_app
+
+    integration = _register_local_mpesa_callback_source(webhook_app)
+    assert integration is not None
     payload = {
         "TransactionType": "Pay Bill",
         "TransID": "abc-123",
@@ -523,9 +591,11 @@ def test_webhook_persists_before_processing_and_ignores_replays(webhook_client, 
         session.query(PaymentProvider).filter_by(id="provider-tenant-a-123456").one()
         inbox_event = session.query(MpesaCallbackInboxEvent).filter_by(
             tenant_id="tenant-a",
-            provider_account_scope="legacy:123456",
+            integration_id=integration["id"],
             provider_transaction_id="abc-123",
         ).one()
+        assert inbox_event.organization_id == "org-tenant-a"
+        assert inbox_event.environment == "sandbox"
         assert inbox_event.status == "pending"
         assert "254700000000" not in inbox_event.payload_ciphertext
         assert session.query(Transaction).filter_by(
@@ -565,7 +635,7 @@ def test_webhook_persists_before_processing_and_ignores_replays(webhook_client, 
     with webhook_app.event_store.Session() as session:
         inbox_event = session.query(MpesaCallbackInboxEvent).filter_by(
             tenant_id="tenant-a",
-            provider_account_scope="legacy:123456",
+            integration_id=integration["id"],
             provider_transaction_id="abc-123",
         ).one()
         transaction = session.query(Transaction).filter_by(
@@ -574,7 +644,8 @@ def test_webhook_persists_before_processing_and_ignores_replays(webhook_client, 
         ).one()
         assert inbox_event.status == "processed"
         assert transaction.provider == "mpesa"
-        assert transaction.provider_account_id == "123456"
+        assert transaction.provider_account_id == integration["id"].upper()
+        assert transaction.business_short_code == "123456"
 
     duplicate_response = webhook_client.post(
         "/webhook/mpesa/confirmation",
@@ -590,6 +661,7 @@ def test_callback_queue_failure_is_recovered_by_scheduler(webhook_client, monkey
     import workflow_scheduler
     from models import MpesaCallbackInboxEvent
 
+    assert _register_local_mpesa_callback_source(webhook_app) is not None
     callback_queue_attempts = []
     monkeypatch.setattr(
         webhook_app,
@@ -635,7 +707,7 @@ def test_callback_queue_failure_is_recovered_by_scheduler(webhook_client, monkey
     assert scheduled == [13]
 
 
-def test_callback_worker_quarantines_malformed_transaction(webhook_client, monkeypatch):
+def test_malformed_mpesa_callback_is_rejected_before_persistence(webhook_client, monkeypatch):
     import app as webhook_app
     from models import MpesaCallbackInboxEvent
 
@@ -644,31 +716,38 @@ def test_callback_worker_quarantines_malformed_transaction(webhook_client, monke
         "enqueue_mpesa_callback_drain",
         lambda: {"status": "queued"},
     )
-    payload = {
-        "TransactionType": "Pay Bill",
-        "TransID": "CALLBACK-INVALID-AMOUNT",
-        "TransTime": "20261122123000",
-        "TransAmount": "not-a-number",
-        "BusinessShortCode": "123456",
-        "MSISDN": "254700000000",
-    }
-    response = webhook_client.post(
-        "/webhook/mpesa/confirmation",
-        json=payload,
-        headers={"X-Daraja-Shared-Secret": "test-secret"},
-    )
+    for payload in (
+        {
+            "TransactionType": "Pay Bill",
+            "TransID": "CALLBACK-INVALID-AMOUNT",
+            "TransTime": "20261122123000",
+            "TransAmount": "not-a-number",
+            "BusinessShortCode": "123456",
+            "MSISDN": "254700000000",
+        },
+        {
+            "TransactionType": "Pay Bill",
+            "TransID": "CALLBACK-INVALID-TIME",
+            "TransTime": "not-a-timestamp",
+            "TransAmount": "42.50",
+            "BusinessShortCode": "123456",
+            "MSISDN": "254700000000",
+        },
+    ):
+        response = webhook_client.post(
+            "/webhook/mpesa/confirmation",
+            json=payload,
+            headers={"X-Daraja-Shared-Secret": "test-secret"},
+        )
+        assert response.status_code == 400
 
-    assert response.status_code == 200
-    result = webhook_app.mpesa_callback_inbox.drain(limit=10)
-
-    assert result["quarantined"] == 1
     with webhook_app.event_store.Session() as session:
-        event = session.query(MpesaCallbackInboxEvent).filter_by(
-            tenant_id="tenant-a",
-            provider_transaction_id="CALLBACK-INVALID-AMOUNT",
-        ).one()
-        assert event.status == "quarantined"
-        assert event.last_error_code == "invalid_payload"
+        assert session.query(MpesaCallbackInboxEvent).filter(
+            MpesaCallbackInboxEvent.tenant_id == "tenant-a",
+            MpesaCallbackInboxEvent.provider_transaction_id.in_(
+                ["CALLBACK-INVALID-AMOUNT", "CALLBACK-INVALID-TIME"]
+            ),
+        ).count() == 0
 
 
 def test_callback_worker_retries_transient_ingestion_failure(webhook_client, monkeypatch):
@@ -679,6 +758,7 @@ def test_callback_worker_retries_transient_ingestion_failure(webhook_client, mon
         MpesaCallbackInbox,
     )
 
+    assert _register_local_mpesa_callback_source(webhook_app) is not None
     monkeypatch.setattr(
         webhook_app,
         "enqueue_mpesa_callback_drain",
@@ -748,6 +828,7 @@ def test_callback_worker_reclaims_expired_processing_lease(webhook_client, monke
         MpesaCallbackInbox,
     )
 
+    assert _register_local_mpesa_callback_source(webhook_app) is not None
     monkeypatch.setattr(
         webhook_app,
         "enqueue_mpesa_callback_drain",
@@ -801,51 +882,33 @@ def test_callback_worker_reclaims_expired_processing_lease(webhook_client, monke
         assert event.attempt_count == 2
 
 
-@pytest.mark.parametrize(
-    ("signature", "expected_status"),
-    [
-        ("valid", 200),
-        ("invalid", 403),
-    ],
-)
-def test_webhook_verifies_daraja_signature(
-    webhook_client, monkeypatch, signature, expected_status
+def test_unscoped_mpesa_callbacks_are_disabled_in_deployments(
+    webhook_client,
+    monkeypatch,
 ):
-    import json
+    import app as webhook_app
 
-    from shared.daraja.validator import compute_hmac
-
-    monkeypatch.setenv("DARAJA_CONSUMER_SECRET", "consumer-secret")
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "production")
+    monkeypatch.setattr(webhook_app, "runtime_environment", lambda: "production")
     payload = {
         "TransactionType": "Pay Bill",
-        "TransID": f"signature-{signature}",
+        "TransID": "LEGACY-CALLBACK-PRODUCTION",
         "TransTime": "20240101120000",
         "TransAmount": "10",
         "BusinessShortCode": "123456",
         "MSISDN": "254700000000",
-        "Provider": "mpesa",
-        "Currency": "KES",
-        "BillRefNumber": f"test-ref-{signature}",
-        "schema_version": "1.0",
     }
-    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-    daraja_signature = (
-        compute_hmac("consumer-secret", body).hex()
-        if signature == "valid"
-        else "00" * 32
-    )
 
-    response = webhook_client.post(
+    for path in (
         "/webhook/mpesa/confirmation",
-        data=body,
-        content_type="application/json",
-        headers={
-            "X-Daraja-Shared-Secret": "test-secret",
-            "X-Daraja-Signature": daraja_signature,
-        },
-    )
-
-    assert response.status_code == expected_status
+        "/webhook/mpesa/validation",
+    ):
+        response = webhook_client.post(
+            path,
+            json=payload,
+            headers={"X-Daraja-Shared-Secret": "test-secret"},
+        )
+        assert response.status_code == 410
 
 
 def test_webhook_health_returns_ok_when_services_available(webhook_client, monkeypatch):
@@ -1263,7 +1326,7 @@ def test_enqueue_transaction_event_returns_failed_when_rq_dependency_is_missing(
 
     result = background_tasks_module.enqueue_transaction_event("mpesa.transactions.raw", {"TransID": "abc"})
     assert result["status"] == "failed"
-    assert "rq or redis package not installed" in result["error"]
+    assert result["error"] == "queue_unavailable"
 
 
 def test_enqueue_transaction_event_queues_job_when_redis_available(monkeypatch):

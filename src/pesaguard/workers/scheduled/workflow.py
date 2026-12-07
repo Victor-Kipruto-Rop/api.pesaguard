@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import html
+import json
 import logging
 import os
 import secrets
@@ -24,10 +25,14 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from sqlalchemy import and_, func, or_
 
 from pesaguard_backend_pipeline.environment import required_env
+from communications.urls import app_url
+from pesaguard.modules.identity.auth_rbac import AuthRBAC
 from pesaguard_backend_pipeline.models import (
     Base,
     Discrepancy,
     EmailNotification,
+    ExpectedLedgerEntry,
+    ImportJob,
     MpesaCallbackInboxEvent,
     Organization,
     OrganizationInvitation,
@@ -38,21 +43,28 @@ from pesaguard_backend_pipeline.models import (
     TransactionOutbox,
     UserAccount,
 )
+from reconciliation_sources import (
+    expected_ledger_snapshot_digest,
+    select_reconciliation_transaction_ids,
+    validate_reconciliation_selection,
+)
 from pesaguard_backend_pipeline.communications.models import (
     CommunicationEmailDeliveryCapability,
     CommunicationOtpChallenge,
 )
 from pesaguard.modules.identity.otp import OtpRateLimited, issue_otp
 from public_contact import (
-    CONTACT_ADMIN_URL,
     EMAIL_PATTERN,
     configured_contact_recipient,
+    contact_admin_url,
 )
 from sqlalchemy.exc import SQLAlchemyError
-from pesaguard_backend_pipeline.workflow_models import TenantWorkflowRecord
+from pesaguard_backend_pipeline.workflow_models import ReconciliationBatchRunItem, TenantWorkflowRecord
+from pesaguard_backend_pipeline.models import reconciliation_match_source
 from pesaguard.infrastructure.database import create_database_engine, create_session_factory
 from pesaguard.workers.mpesa.callback_queue import enqueue_mpesa_callback_drain
 from pesaguard.workers.transactions.outbox_queue import enqueue_transaction_outbox_drain
+from pesaguard.workers.scheduled.recurrence import next_schedule_run
 
 from pesaguard_backend_pipeline.action_audit import (
     ActionAuditRecord,
@@ -76,6 +88,7 @@ from pesaguard_backend_pipeline.communications.providers.factory import (
 
 logger = logging.getLogger("pesaguard.workflow_scheduler")
 CADENCES = {"hourly", "daily", "weekly", "monthly"}
+RECONCILIATION_CADENCES = CADENCES | {"once"}
 MAX_BATCH = max(1, min(500, int(os.getenv("PESAGUARD_WORKFLOW_SCHEDULER_BATCH", "100"))))
 EMAIL_VERIFICATION_REMINDER_HOURS = max(
     1,
@@ -136,7 +149,12 @@ def _schedule_for(record: TenantWorkflowRecord) -> tuple[dict[str, Any], str] | 
     if config.get("enabled", True) is not True:
         return None
     cadence = config.get("cadence")
-    if cadence not in CADENCES:
+    supported_cadences = (
+        RECONCILIATION_CADENCES
+        if record.domain == "scheduled_reconciliation"
+        else CADENCES
+    )
+    if cadence not in supported_cadences:
         return None
     timezone_name = config.get("timezone", "Africa/Nairobi")
     if not isinstance(timezone_name, str):
@@ -179,7 +197,7 @@ def _report_summary(session, tenant_id: str, report_type: str) -> dict[str, Any]
             "unmatched_count": status_counts.get("UNMATCHED", 0),
             "exception_count": sum(
                 status_counts.get(status, 0)
-                for status in ("PARTIAL", "MISMATCH", "DUPLICATE", "EXCEPTION")
+                for status in ("PARTIAL", "MISMATCH", "DUPLICATE", "EXCEPTION", "AMBIGUOUS")
             ),
         }
     raise ValueError("Unsupported report type.")
@@ -218,7 +236,7 @@ def _weekly_reconciliation_digest_details(
 
     current_counts = match_counts(current_start, current_end)
     previous_counts = match_counts(previous_start, current_start)
-    exception_statuses = ("PARTIAL", "MISMATCH", "DUPLICATE", "EXCEPTION")
+    exception_statuses = ("PARTIAL", "MISMATCH", "DUPLICATE", "EXCEPTION", "AMBIGUOUS")
     evaluated = sum(current_counts.values())
     matched = current_counts.get("MATCHED", 0)
     unmatched = current_counts.get("UNMATCHED", 0)
@@ -293,6 +311,9 @@ def _safe_reconciliation_failure_code(error: Exception) -> str:
         "ledger_connector_unavailable",
         "max_transactions_reached",
         "pending_transaction_payload_missing",
+        "reconciliation_input_snapshot_missing_or_incomplete",
+        "reconciliation_configuration_snapshot_invalid",
+        "expected_ledger_input_changed",
     }
     if isinstance(error, RuntimeError) and str(error) in allowed_codes:
         return str(error)
@@ -358,7 +379,7 @@ def _queue_reconciliation_started_email(
         if end_period
         else "All pending transactions at run start"
     )
-    dashboard_url = "https://app.pesaguard.co.ke/reconciliation"
+    dashboard_url = app_url("/reconciliation")
     from pesaguard_backend_pipeline.communications.email_catalog import (
         queue_catalog_email_for_account,
     )
@@ -404,7 +425,7 @@ def _queue_reconciliation_completed_email(
     progress = progress if isinstance(progress, dict) else {}
     raw_counts = progress.get("match_status_counts")
     raw_counts = raw_counts if isinstance(raw_counts, dict) else {}
-    statuses = ("MATCHED", "UNMATCHED", "PARTIAL", "MISMATCH", "DUPLICATE", "PENDING", "EXCEPTION")
+    statuses = ("MATCHED", "UNMATCHED", "PARTIAL", "MISMATCH", "DUPLICATE", "PENDING", "EXCEPTION", "AMBIGUOUS")
     status_counts = {
         status: count
         for status in statuses
@@ -429,9 +450,9 @@ def _queue_reconciliation_completed_email(
     )
     matched = status_counts.get("MATCHED", 0)
     unmatched = status_counts.get("UNMATCHED", 0)
-    exceptions = sum(status_counts.get(status, 0) for status in ("PARTIAL", "MISMATCH", "DUPLICATE", "EXCEPTION"))
+    exceptions = sum(status_counts.get(status, 0) for status in ("PARTIAL", "MISMATCH", "DUPLICATE", "EXCEPTION", "AMBIGUOUS"))
     duration = max(0, int((completion_timestamp - start_timestamp).total_seconds()))
-    dashboard_url = "https://app.pesaguard.co.ke/reconciliation"
+    dashboard_url = app_url("/reconciliation")
     from pesaguard_backend_pipeline.communications.email_catalog import (
         queue_catalog_email_for_account,
     )
@@ -489,6 +510,31 @@ def _queue_reconciliation_failure_email(
     )
     reason = str(payload.get("failure_reason") or "processing_error")
     failure_categories = {
+        "reconciliation_input_snapshot_missing_or_incomplete": (
+            "Validated reconciliation input scope unavailable",
+            "The run did not contain a complete organization-scoped snapshot of provider transactions and ledger entries.",
+            "Configure the source account, ledger import, date window, and matching rule, then create a new run.",
+        ),
+        "reconciliation_configuration_snapshot_invalid": (
+            "Reconciliation configuration snapshot invalid",
+            "The matching configuration could not be verified against the snapshot recorded for this run.",
+            "Review the matching rule and create a new run with a validated configuration.",
+        ),
+        "expected_ledger_input_changed": (
+            "Ledger input changed",
+            "The expected-ledger data changed after the run snapshot was recorded.",
+            "Refresh the ledger selection and create a new run against the current data.",
+        ),
+        "scheduled_reconciliation_source_scope_not_configured": (
+            "Scheduled reconciliation source scope is not configured",
+            "The schedule does not contain a validated organization-scoped provider and ledger selection.",
+            "Configure the provider account, ledger import, date window, and matching rule before scheduling.",
+        ),
+        "scheduled_reconciliation_organization_missing": (
+            "Scheduled reconciliation organization is missing",
+            "The schedule could not be associated with an organization.",
+            "Contact an organization administrator to repair the schedule before creating another run.",
+        ),
         "ledger_connector_unavailable": (
             "Ledger connector unavailable",
             "Verify the tenant's ledger connection before retrying.",
@@ -538,7 +584,7 @@ def _queue_reconciliation_failure_email(
         tenant_id=run.tenant_id,
         account=account,
         event_id=f"reconciliation_{event_digest}",
-        action_url="https://app.pesaguard.co.ke/reconciliation",
+        action_url=app_url("/reconciliation"),
         event_timestamp=failure_timestamp,
         idempotency_key=f"email-catalog:reconciliation-failed:{event_digest}",
         details={
@@ -606,7 +652,20 @@ def run_due_workflows(session_factory, *, now: datetime | None = None, limit: in
                 stored_next = config.get("next_run_at")
                 due_at = _parse_datetime(stored_next)
                 if due_at is None:
-                    due_at = _next_run(schedule.created_at, cadence, timezone_name)
+                    if (
+                        schedule.domain == "scheduled_reconciliation"
+                        and (
+                            "schedule_time" in config
+                            or "schedule_minute" in config
+                            or cadence == "once"
+                        )
+                    ):
+                        due_at = next_schedule_run(schedule.created_at, config, timezone_name)
+                    elif cadence in CADENCES:
+                        due_at = _next_run(schedule.created_at, cadence, timezone_name)
+                if due_at is None:
+                    stats["skipped"] += 1
+                    continue
                 if due_at > instant:
                     stats["skipped"] += 1
                     continue
@@ -614,23 +673,168 @@ def run_due_workflows(session_factory, *, now: datetime | None = None, limit: in
                 digest = hashlib.sha256(f"{schedule.tenant_id}:{schedule.id}:{scheduled_for}".encode("utf-8")).hexdigest()[:32]
                 run_id = "wfr_" + digest
                 existing = session.get(TenantWorkflowRecord, run_id)
+                audit_action = "configuration.updated"
                 if existing is None and schedule.domain == "scheduled_reconciliation":
+                    schedule_configuration = dict(payload)
+                    end_at = _as_utc(due_at)
+                    lookback_days = schedule_configuration.get("lookback_days")
+                    scope_status = "validated"
+                    scope_error = None
+                    transaction_ids: list[str] = []
+                    expected_count = 0
+                    expected_hash = ""
+                    selection_payload = {
+                        **schedule_configuration,
+                        "start_at": (
+                            end_at - timedelta(days=lookback_days)
+                        ).isoformat() if isinstance(lookback_days, int) and not isinstance(lookback_days, bool) else "",
+                        "end_at": end_at.isoformat(),
+                    }
+                    if not schedule.organization_id:
+                        scope_status = "failed"
+                        scope_error = "scheduled_reconciliation_organization_missing"
+                        validation = {
+                            "ready": False,
+                            "errors": [{"code": scope_error, "message": "The schedule has no organization scope."}],
+                        }
+                    else:
+                        session.query(Organization.id).filter_by(
+                            id=schedule.organization_id,
+                            tenant_id=schedule.tenant_id,
+                        ).with_for_update().one_or_none()
+                        validation = validate_reconciliation_selection(
+                            session,
+                            schedule.tenant_id,
+                            selection_payload,
+                            organization_id=schedule.organization_id,
+                            now=end_at,
+                        )
+                    if schedule.organization_id and not validation["ready"]:
+                        scope_status = "failed"
+                        scope_error = "scheduled_reconciliation_selection_invalid"
+                    elif validation["ready"]:
+                        selection = validation["selection"]
+                        active_runs = session.query(TenantWorkflowRecord).filter(
+                            TenantWorkflowRecord.tenant_id == schedule.tenant_id,
+                            TenantWorkflowRecord.organization_id == schedule.organization_id,
+                            TenantWorkflowRecord.domain == "reconciliation_run",
+                            TenantWorkflowRecord.status.in_(("requested", "queued", "running")),
+                        ).with_for_update().limit(100).all()
+                        overlapping_run_id = None
+                        for active_run in active_runs:
+                            active_payload = active_run.payload if isinstance(active_run.payload, dict) else {}
+                            if (
+                                active_payload.get("provider_account_id") != selection["provider_account_id"]
+                                or active_payload.get("expected_ledger_import_id") != selection["expected_ledger_import_id"]
+                            ):
+                                continue
+                            active_start = _parse_datetime(active_payload.get("start_at"))
+                            active_end = _parse_datetime(active_payload.get("end_at"))
+                            if (
+                                active_start is not None and active_end is not None
+                                and active_start <= selection["end_at"]
+                                and active_end >= selection["start_at"]
+                            ):
+                                overlapping_run_id = active_run.id
+                                break
+                        if overlapping_run_id:
+                            scope_status = "failed"
+                            scope_error = "overlapping_active_reconciliation_run"
+                            validation = {
+                                **validation,
+                                "ready": False,
+                                "errors": [{
+                                    "code": scope_error,
+                                    "message": "Another active reconciliation run already owns an overlapping source period.",
+                                }],
+                            }
+                        else:
+                            transaction_ids = select_reconciliation_transaction_ids(
+                                session,
+                                schedule.tenant_id,
+                                schedule.organization_id,
+                                selection,
+                            )
+                            expected_count, expected_hash = expected_ledger_snapshot_digest(
+                                session,
+                                schedule.tenant_id,
+                                schedule.organization_id,
+                                selection["expected_ledger_import_id"],
+                            )
+                        if validation["ready"] and (not transaction_ids or not expected_count):
+                            scope_status = "failed"
+                            scope_error = "scheduled_reconciliation_selection_invalid"
+                    matching_snapshot = (
+                        validation.get("selection", {}).get("matching_configuration")
+                        if validation.get("ready") else schedule_configuration.get("matching_configuration", {})
+                    )
+                    configuration_hash = hashlib.sha256(json.dumps(
+                        matching_snapshot, sort_keys=True, separators=(",", ":"),
+                    ).encode("utf-8")).hexdigest()
+                    input_scope = {
+                        "organization_id": schedule.organization_id,
+                        "scope_status": scope_status,
+                        "provider": "mpesa",
+                        "provider_account_id": schedule_configuration.get("provider_account_id"),
+                        "expected_ledger_import_id": schedule_configuration.get("expected_ledger_import_id"),
+                        "start_at": selection_payload["start_at"],
+                        "end_at": selection_payload["end_at"],
+                        "transaction_count": len(transaction_ids),
+                        "transaction_ids_sha256": hashlib.sha256("\n".join(sorted(transaction_ids)).encode("utf-8")).hexdigest(),
+                        "expected_ledger_entry_count": expected_count,
+                        "expected_ledger_sha256": expected_hash,
+                    }
+                    is_ready = scope_status == "validated"
+                    audit_action = (
+                        "reconciliation_run.queued"
+                        if is_ready
+                        else "reconciliation_run.failed_validation"
+                    )
                     session.add(TenantWorkflowRecord(
                         id=run_id,
                         tenant_id=schedule.tenant_id,
+                        organization_id=schedule.organization_id,
                         domain="reconciliation_run",
-                        status="queued",
+                        status="queued" if is_ready else "failed",
                         title=(schedule.title + " — scheduled run")[:200],
-                        description="Queued by the scheduler; completion requires the reconciliation worker.",
+                        description=(
+                            "Queued with a validated source and matching-rule snapshot."
+                            if is_ready else "This scheduled run failed source validation before execution."
+                        ),
                         payload={
                             "schedule_id": schedule.id,
                             "scheduled_for": scheduled_for,
                             "cadence": cadence,
-                            "execution_status": "queued_for_reconciliation_worker",
+                            "start_at": selection_payload["start_at"],
+                            "end_at": selection_payload["end_at"],
+                            "provider_account_id": schedule_configuration.get("provider_account_id"),
+                            "expected_ledger_import_id": schedule_configuration.get("expected_ledger_import_id"),
+                            "max_transactions": 5000,
+                            "execution_status": "queued_for_reconciliation_worker" if is_ready else "failed",
+                            "failure_code": scope_error,
+                            "failure_reason": None if is_ready else "The source selection is unavailable or has no eligible records for this scheduled period.",
+                            "validation_errors": [] if is_ready else validation.get("errors", []),
+                            "input_scope": input_scope,
+                            "matching_rule_snapshot": matching_snapshot,
+                            "matching_configuration_sha256": configuration_hash,
+                            "snapshot_created_at": instant.isoformat(),
+                            **({} if is_ready else {"failed_at": instant.isoformat()}),
                         },
                         created_by="workflow_scheduler",
                         updated_by="workflow_scheduler",
                     ))
+                    if is_ready:
+                        session.flush()
+                        session.add_all([
+                            ReconciliationBatchRunItem(
+                                id="rr_item_" + hashlib.sha256(f"{run_id}:{transaction_id}".encode("utf-8")).hexdigest()[:48],
+                                tenant_id=schedule.tenant_id,
+                                run_id=run_id,
+                                transaction_id=transaction_id,
+                                status="queued",
+                            )
+                            for transaction_id in transaction_ids
+                        ])
                 elif existing is None and schedule.domain == "report_definition":
                     report_type = payload.get("report_type")
                     result = _report_summary(session, schedule.tenant_id, str(report_type or ""))
@@ -678,7 +882,7 @@ def run_due_workflows(session_factory, *, now: datetime | None = None, limit: in
                                 queue_catalog_email_for_account,
                             )
 
-                            dashboard_url = "https://app.pesaguard.co.ke/reconciliation"
+                            dashboard_url = app_url("/reconciliation")
                             if cadence == "weekly":
                                 digest_details = _weekly_reconciliation_digest_details(
                                     session,
@@ -727,7 +931,7 @@ def run_due_workflows(session_factory, *, now: datetime | None = None, limit: in
                                 unmatched = daily_status_counts.get("UNMATCHED", 0)
                                 exceptions = sum(
                                     daily_status_counts.get(status, 0)
-                                    for status in ("PARTIAL", "MISMATCH", "DUPLICATE", "EXCEPTION")
+                                    for status in ("PARTIAL", "MISMATCH", "DUPLICATE", "EXCEPTION", "AMBIGUOUS")
                                 )
                                 evaluated = sum(daily_status_counts.values())
                                 unresolved = session.query(Discrepancy.id).filter(
@@ -782,7 +986,20 @@ def run_due_workflows(session_factory, *, now: datetime | None = None, limit: in
                         updated_by="workflow_scheduler",
                     ))
                 payload["last_run_at"] = instant.isoformat()
-                next_run_at = _next_run(instant, cadence, timezone_name).isoformat()
+                next_occurrence = (
+                    None
+                    if cadence == "once"
+                    else (
+                        next_schedule_run(instant, config, timezone_name)
+                        if schedule.domain == "scheduled_reconciliation"
+                        and (
+                            "schedule_time" in config
+                            or "schedule_minute" in config
+                        )
+                        else _next_run(instant, cadence, timezone_name)
+                    )
+                )
+                next_run_at = next_occurrence.isoformat() if next_occurrence else None
                 if schedule.domain == "scheduled_reconciliation":
                     payload["next_run_at"] = next_run_at
                 else:
@@ -790,10 +1007,20 @@ def run_due_workflows(session_factory, *, now: datetime | None = None, limit: in
                     config["next_run_at"] = next_run_at
                     payload["schedule"] = config
                 schedule.payload = payload
+                if cadence == "once":
+                    schedule.status = "disabled"
+                    payload["enabled"] = False
+                    schedule.payload = payload
                 schedule.version += 1
                 schedule.updated_at = instant
                 schedule.updated_by = "workflow_scheduler"
-                _audit(session, record=schedule, action="configuration.updated", scheduled_for=scheduled_for, run_id=run_id)
+                _audit(
+                    session,
+                    record=schedule,
+                    action=audit_action,
+                    scheduled_for=scheduled_for,
+                    run_id=run_id,
+                )
                 session.commit()
                 stats["dispatched"] += 1
             except Exception:
@@ -899,27 +1126,12 @@ def _audit_run_transition(session, run: TenantWorkflowRecord, action: str, now: 
     persist_audit_event(session, audit, event_type="workflow.reconciliation_run")
 
 
-def _pending_processed_query(session, tenant_id: str, payload: dict[str, Any]):
-    query = session.query(ProcessedTransaction).filter(
-        ProcessedTransaction.tenant_id == tenant_id,
-        ProcessedTransaction.reconciliation_status == "pending",
-        ProcessedTransaction.status.in_(["received", "validated", "stored"]),
+def _pending_run_items_query(session, tenant_id: str, run_id: str):
+    return session.query(ReconciliationBatchRunItem).filter(
+        ReconciliationBatchRunItem.tenant_id == tenant_id,
+        ReconciliationBatchRunItem.run_id == run_id,
+        ReconciliationBatchRunItem.status.in_(("queued", "failed", "running")),
     )
-    provider_account_id = payload.get("provider_account_id")
-    if provider_account_id:
-        query = query.filter(ProcessedTransaction.provider_account_id == provider_account_id)
-    for field_name, operator in (("start_at", ">="), ("end_at", "<=")):
-        raw_value = payload.get(field_name)
-        if raw_value is None:
-            continue
-        parsed = _parse_datetime(raw_value)
-        if parsed is None:
-            raise ValueError(f"{field_name} is not a valid timezone-aware timestamp")
-        if operator == ">=":
-            query = query.filter(ProcessedTransaction.received_at >= parsed)
-        else:
-            query = query.filter(ProcessedTransaction.received_at <= parsed)
-    return query
 
 
 def process_queued_reconciliation_runs(
@@ -996,9 +1208,88 @@ def process_queued_reconciliation_runs(
             tenant_id = run.tenant_id
             run_payload = dict(payload)
             try:
-                pending_query = _pending_processed_query(session, tenant_id, run_payload)
+                input_scope = run_payload.get("input_scope")
+                matching_snapshot = run_payload.get("matching_rule_snapshot")
+                if (
+                    not isinstance(input_scope, dict)
+                    or input_scope.get("organization_id") != run.organization_id
+                    or not isinstance(matching_snapshot, dict)
+                ):
+                    raise RuntimeError("reconciliation_input_snapshot_missing_or_incomplete")
+                if (
+                    hashlib.sha256(json.dumps(
+                        matching_snapshot, sort_keys=True, separators=(",", ":"),
+                    ).encode("utf-8")).hexdigest()
+                    != run_payload.get("matching_configuration_sha256")
+                ):
+                    raise RuntimeError("reconciliation_configuration_snapshot_invalid")
+                item_count = session.query(ReconciliationBatchRunItem.id).filter_by(
+                    tenant_id=tenant_id, run_id=run.id
+                ).count()
+                input_transaction_ids = [row[0] for row in session.query(
+                    ReconciliationBatchRunItem.transaction_id,
+                ).filter_by(
+                    tenant_id=tenant_id, run_id=run.id,
+                ).order_by(ReconciliationBatchRunItem.transaction_id.asc()).all()]
+                input_transaction_digest = hashlib.sha256(
+                    "\n".join(input_transaction_ids).encode("utf-8")
+                ).hexdigest()
+                legacy_ordered_input_ids = [row[0] for row in session.query(
+                    ReconciliationBatchRunItem.transaction_id,
+                ).join(
+                    Transaction,
+                    and_(
+                        Transaction.tenant_id == ReconciliationBatchRunItem.tenant_id,
+                        Transaction.id == ReconciliationBatchRunItem.transaction_id,
+                    ),
+                ).join(
+                    ProcessedTransaction,
+                    and_(
+                        ProcessedTransaction.tenant_id == Transaction.tenant_id,
+                        ProcessedTransaction.provider_account_id == Transaction.provider_account_id,
+                        ProcessedTransaction.daraja_trans_id == Transaction.trans_id,
+                    ),
+                ).filter(
+                    ReconciliationBatchRunItem.tenant_id == tenant_id,
+                    ReconciliationBatchRunItem.run_id == run.id,
+                ).order_by(
+                    ProcessedTransaction.received_at.asc(), Transaction.id.asc(),
+                ).all()]
+                legacy_ordered_input_digest = hashlib.sha256(
+                    "\n".join(legacy_ordered_input_ids).encode("utf-8")
+                ).hexdigest()
+                if (
+                    item_count != input_scope.get("transaction_count")
+                    or item_count <= 0
+                    or input_scope.get("transaction_ids_sha256") not in {
+                        input_transaction_digest,
+                        legacy_ordered_input_digest,
+                    }
+                ):
+                    raise RuntimeError("reconciliation_input_snapshot_missing_or_incomplete")
+                from reconciliation_sources import expected_ledger_snapshot_digest
+                expected_count, expected_hash = expected_ledger_snapshot_digest(
+                    session,
+                    tenant_id,
+                    run.organization_id,
+                    str(input_scope.get("expected_ledger_import_id") or ""),
+                )
+                if (
+                    expected_count != input_scope.get("expected_ledger_entry_count")
+                    or expected_hash != input_scope.get("expected_ledger_sha256")
+                ):
+                    raise RuntimeError("expected_ledger_input_changed")
+                pending_query = _pending_run_items_query(session, tenant_id, run.id)
                 pending_count = pending_query.count()
                 if pending_count == 0:
+                    total_input_count = session.query(ReconciliationBatchRunItem.id).filter_by(
+                        tenant_id=tenant_id, run_id=run.id
+                    ).count()
+                    completed_input_count = session.query(ReconciliationBatchRunItem.id).filter_by(
+                        tenant_id=tenant_id, run_id=run.id, status="completed"
+                    ).count()
+                    if total_input_count == 0 or completed_input_count != total_input_count:
+                        raise RuntimeError("reconciliation_input_snapshot_missing_or_incomplete")
                     final_payload = dict(run_payload)
                     final_payload.update({
                         "execution_status": "completed",
@@ -1006,6 +1297,8 @@ def process_queued_reconciliation_runs(
                         "lease_expires_at": None,
                         "progress": {
                             **dict(final_payload.get("progress") or {}),
+                            "transactions_attempted": completed_input_count,
+                            "total": total_input_count,
                             "pending_remaining": 0,
                             "last_batch_attempted": 0,
                         },
@@ -1021,28 +1314,25 @@ def process_queued_reconciliation_runs(
                     stats["completed"] += 1
                     continue
 
-                joined_query = session.query(ProcessedTransaction, Transaction).join(
+                joined_query = session.query(ProcessedTransaction, Transaction, ReconciliationBatchRunItem).join(
                     Transaction,
                     and_(
                         Transaction.tenant_id == ProcessedTransaction.tenant_id,
                         Transaction.provider_account_id == ProcessedTransaction.provider_account_id,
                         Transaction.trans_id == ProcessedTransaction.daraja_trans_id,
                     ),
+                ).join(
+                    ReconciliationBatchRunItem,
+                    and_(
+                        ReconciliationBatchRunItem.tenant_id == Transaction.tenant_id,
+                        ReconciliationBatchRunItem.transaction_id == Transaction.id,
+                    ),
                 ).filter(
-                    ProcessedTransaction.tenant_id == tenant_id,
-                    ProcessedTransaction.reconciliation_status == "pending",
-                    ProcessedTransaction.status.in_(["received", "validated", "stored"]),
+                    ReconciliationBatchRunItem.tenant_id == tenant_id,
+                    ReconciliationBatchRunItem.run_id == run.id,
+                    ReconciliationBatchRunItem.status.in_(("queued", "failed", "running")),
+                    Transaction.organization_id == run.organization_id,
                 )
-                if run_payload.get("provider_account_id"):
-                    joined_query = joined_query.filter(
-                        ProcessedTransaction.provider_account_id == run_payload["provider_account_id"]
-                    )
-                start_at = _parse_datetime(run_payload.get("start_at")) if run_payload.get("start_at") else None
-                end_at = _parse_datetime(run_payload.get("end_at")) if run_payload.get("end_at") else None
-                if start_at:
-                    joined_query = joined_query.filter(ProcessedTransaction.received_at >= start_at)
-                if end_at:
-                    joined_query = joined_query.filter(ProcessedTransaction.received_at <= end_at)
                 join_count = joined_query.count()
                 if join_count < pending_count:
                     raise RuntimeError("pending_transaction_payload_missing")
@@ -1069,6 +1359,7 @@ def process_queued_reconciliation_runs(
                         "DUPLICATE",
                         "PENDING",
                         "EXCEPTION",
+                        "AMBIGUOUS",
                     ):
                         count = previous_status_counts.get(status)
                         if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
@@ -1084,38 +1375,50 @@ def process_queued_reconciliation_runs(
                 attempted_this_batch = 0
                 processed_transaction_ids = []
                 transaction_failed = False
-                for processed_record, transaction in rows:
+                for processed_record, transaction, run_item in rows:
+                    run_item.status = "running"
+                    run_item.started_at = run_item.started_at or datetime.now(timezone.utc)
+                    session.commit()
                     event = dict(transaction.raw_payload or {})
                     if not event.get("TransID") and not event.get("trans_id"):
                         event["TransID"] = processed_record.daraja_trans_id
                     event["tenant_id"] = tenant_id
-                    if not event.get("provider_account_id"):
-                        event["provider_account_id"] = processed_record.provider_account_id
+                    event["TransID"] = transaction.trans_id
+                    event["provider_account_id"] = transaction.provider_account_id
                     if not reconciliation_job._process_message_unbounded(
                         event,
                         consumer=None,
                         producer=None,
                         connector_registry=registry,
                         reconciliation_run_id=run.id,
+                        transaction_record_id=transaction.id,
                         reconciliation_run_options=(
                             run_payload
                             if run_payload.get("expected_ledger_import_id")
                             else None
                         ),
                     ):
+                        run_item.status = "failed"
+                        run_item.error_code = "RECONCILIATION_PROCESSING_FAILED"
+                        session.commit()
                         transaction_failed = True
                         break
+                    run_item.status = "completed"
+                    run_item.error_code = None
+                    run_item.completed_at = datetime.now(timezone.utc)
+                    session.commit()
                     attempted_this_batch += 1
-                    processed_transaction_ids.append(processed_record.daraja_trans_id)
+                    processed_transaction_ids.append(transaction.id)
                     stats["transactions_attempted"] += 1
 
                 if processed_transaction_ids:
                     match_status_rows = session.query(
-                        ReconciliationMatch.transaction_id,
+                        Transaction.id,
                         ReconciliationMatch.status,
-                    ).filter(
+                    ).select_from(ReconciliationMatch).join(Transaction, reconciliation_match_source()).filter(
                         ReconciliationMatch.tenant_id == tenant_id,
-                        ReconciliationMatch.transaction_id.in_(processed_transaction_ids),
+                        Transaction.id.in_(processed_transaction_ids),
+                        ReconciliationMatch.reconciliation_run_id == run.id,
                     ).all()
                     for _transaction_id, match_status in match_status_rows:
                         if isinstance(match_status, str):
@@ -1130,7 +1433,7 @@ def process_queued_reconciliation_runs(
                 current_payload = dict(run.payload or {})
                 progress = dict(current_payload.get("progress") or {})
                 attempted_total = int(progress.get("transactions_attempted", 0)) + attempted_this_batch
-                pending_after = _pending_processed_query(session, tenant_id, run_payload).count()
+                pending_after = _pending_run_items_query(session, tenant_id, run.id).count()
                 progress.update({
                     "transactions_attempted": attempted_total,
                     "last_batch_attempted": attempted_this_batch,
@@ -1277,8 +1580,8 @@ def queue_contact_sla_breach_notifications(
                 ).one_or_none()
                 if (
                     assigned is not None
-                    and "platform-admin" in set(assigned.roles or [])
-                    and "manage:all_tenants" in set(assigned.permissions or [])
+                    and AuthRBAC.has_role(assigned, "super-admin")
+                    and AuthRBAC.has_permission_for_roles(assigned.roles, "manage:all_tenants")
                     and isinstance(assigned.email, str)
                     and EMAIL_PATTERN.fullmatch(assigned.email)
                 ):
@@ -1287,7 +1590,8 @@ def queue_contact_sla_breach_notifications(
                 stats["unconfigured"] += 1
                 continue
 
-            dashboard_url = html.escape(CONTACT_ADMIN_URL, quote=True)
+            contact_url = contact_admin_url()
+            dashboard_url = html.escape(contact_url, quote=True)
             reference = html.escape(enquiry.reference_number)
             enquiry_label = html.escape(enquiry.enquiry_type.title())
             priority = html.escape(enquiry.priority)
@@ -1297,7 +1601,7 @@ def queue_contact_sla_breach_notifications(
                 f"The first-response target has been exceeded for {enquiry.enquiry_type} "
                 f"enquiry {enquiry.reference_number}.\n"
                 f"Priority: {enquiry.priority}\nDue: {due_at.isoformat()}\n"
-                f"Open the contact inbox: {CONTACT_ADMIN_URL}"
+                f"Open the contact inbox: {contact_url}"
             )
             notification_id = "contact-sla-" + hashlib.sha256(
                 idempotency_key.encode("utf-8"),
@@ -1783,6 +2087,7 @@ def queue_account_email_reminders(
 
 def main() -> None:
     import logging as _logging
+    from pesaguard.workers.reporting.reports import wake_report_artifact_worker
 
     _logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper())
     database_url = required_env("DATABASE_URL")
@@ -1803,6 +2108,7 @@ def main() -> None:
         while True:
             due_stats = run_due_workflows(session_factory)
             run_stats = process_queued_reconciliation_runs(session_factory)
+            report_stats = wake_report_artifact_worker(session_factory)
             sla_stats = queue_contact_sla_breach_notifications(session_factory)
             email_stats = queue_account_email_reminders(session_factory)
             invitation_expiry_stats = expire_pending_invitations(session_factory)
@@ -1813,9 +2119,10 @@ def main() -> None:
                 run_public_status_monitor()
                 last_status_check = time.monotonic()
             logger.info(
-                "Workflow scheduler cycle: schedules=%s reconciliation_runs=%s contact_sla=%s account_emails=%s invitation_expiry=%s mpesa_callback_recovery=%s transaction_outbox_recovery=%s",
+                "Workflow scheduler cycle: schedules=%s reconciliation_runs=%s report_runs=%s contact_sla=%s account_emails=%s invitation_expiry=%s mpesa_callback_recovery=%s transaction_outbox_recovery=%s",
                 due_stats,
                 run_stats,
+                report_stats,
                 sla_stats,
                 email_stats,
                 invitation_expiry_stats,
