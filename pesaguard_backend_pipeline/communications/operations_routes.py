@@ -492,7 +492,7 @@ def create_operations_blueprint(session_factory, require_auth_fn, current_user_f
             session.close()
 
     @blueprint.get("/provider-outcomes/unresolved")
-    @require_auth_fn("read:communications")
+    @require_auth_fn("manage:all_tenants")
     def unresolved_provider_outcomes_route():
         user = current_user_fn()
         platform_admin = _operator_is_platform_admin(user)
@@ -578,7 +578,7 @@ def create_operations_blueprint(session_factory, require_auth_fn, current_user_f
             session.close()
 
     @blueprint.post("/provider-outcomes/<notification_id>/resolve")
-    @require_auth_fn("manage:communications")
+    @require_auth_fn("manage:all_tenants")
     def resolve_provider_outcome_route(notification_id: str):
         user = current_user_fn()
         if not _operator_is_platform_admin(user):

@@ -1578,6 +1578,126 @@
         }
       }
     },
+    "/imports/options": {
+      "get": {
+        "tags": [
+          "Imports"
+        ],
+        "summary": "Get supported import sources and file limits",
+        "description": "Returns the import sources supported by active ingestion adapters and the server-configured upload size limit.",
+        "operationId": "getTenantImportOptions",
+        "x-required-permission": "read:transactions",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "apiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantHeader"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Supported import sources and server upload constraints",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "sources",
+                    "max_file_size_bytes",
+                    "supported_formats"
+                  ],
+                  "properties": {
+                    "sources": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": ["id", "name"],
+                        "properties": {
+                          "id": {"type": "string"},
+                          "name": {"type": "string"}
+                        },
+                        "additionalProperties": false
+                      }
+                    },
+                    "max_file_size_bytes": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "supported_formats": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "enum": ["csv"]
+                      }
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Tenant context or permission is required"
+          }
+        }
+      }
+    },
+    "/imports/summary": {
+      "get": {
+        "tags": [
+          "Imports"
+        ],
+        "summary": "Get tenant import totals",
+        "description": "Returns aggregate counts for the authenticated tenant and organization scope, independent of history pagination.",
+        "operationId": "getTenantImportSummary",
+        "x-required-permission": "read:transactions",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "apiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantHeader"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Tenant-scoped import totals",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["total", "completed", "processing", "failed"],
+                  "properties": {
+                    "total": {"type": "integer", "minimum": 0},
+                    "completed": {"type": "integer", "minimum": 0},
+                    "processing": {"type": "integer", "minimum": 0},
+                    "failed": {"type": "integer", "minimum": 0}
+                  },
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Tenant context or permission is required"
+          },
+          "503": {
+            "description": "Import totals are temporarily unavailable"
+          }
+        }
+      }
+    },
     "/imports": {
       "get": {
         "tags": [
@@ -1633,6 +1753,62 @@
                 "failed"
               ]
             }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 200
+            }
+          },
+          {
+            "name": "source",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": ["created_at"],
+              "default": "created_at"
+            }
+          },
+          {
+            "name": "order",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": ["asc", "desc"],
+              "default": "desc"
+            }
           }
         ],
         "responses": {
@@ -1662,6 +1838,11 @@
                           "records_received",
                           "records_valid",
                           "records_failed",
+                          "records_duplicates",
+                          "records_review_required",
+                          "retryable",
+                          "retry_count",
+                          "retry_of_import_id",
                           "column_mapping_id",
                           "column_mapping_version",
                           "validation_rules"
@@ -1699,6 +1880,27 @@
                           "records_failed": {
                             "type": "integer",
                             "minimum": 0
+                          },
+                          "records_duplicates": {
+                            "type": "integer",
+                            "minimum": 0
+                          },
+                          "records_review_required": {
+                            "type": "integer",
+                            "minimum": 0
+                          },
+                          "retryable": {
+                            "type": "boolean"
+                          },
+                          "retry_count": {
+                            "type": "integer",
+                            "minimum": 0
+                          },
+                          "retry_of_import_id": {
+                            "type": ["string", "null"]
+                          },
+                          "submitted_by": {
+                            "type": ["string", "null"]
                           },
                           "column_mapping_id": {
                             "type": ["string", "null"]
@@ -1780,9 +1982,9 @@
         "summary": "Queue a tenant-scoped CSV import",
         "description": "Stores a bounded CSV and creates a queued job. The response includes the submission request's correlation ID for linking the API request to the job. When column_mapping_id or validation_rule_ids are supplied, the API validates every draft belongs to the authenticated tenant, confirms any submitted expected versions are current, pins immutable versioned snapshots, and requires Idempotency-Key. The worker applies the mapping before normalization; explicitly selected blocking rules reject failing rows, while review and warning rules ingest rows and create aggregated quality findings. Rules are never globally activated.",
         "operationId": "createTenantImport",
-        "x-required-permission": "write:transactions",
+        "x-required-permission": "write:imports",
         "x-idempotency-required": false,
-        "security": [{"bearerAuth": []}, {"apiKeyAuth": []}],
+        "security": [{"bearerAuth": []}],
         "parameters": [
           {"$ref": "#/components/parameters/TenantHeader"},
           {
@@ -1878,6 +2080,9 @@
                     "tenant_id",
                     "source",
                     "filename",
+                    "file_format",
+                    "created_at",
+                    "submitted_by",
                     "records_received",
                     "records_valid",
                     "records_failed",
@@ -1905,6 +2110,16 @@
                     },
                     "filename": {
                       "type": "string"
+                    },
+                    "file_format": {
+                      "type": "string"
+                    },
+                    "created_at": {
+                      "type": ["string", "null"],
+                      "format": "date-time"
+                    },
+                    "submitted_by": {
+                      "type": ["string", "null"]
                     },
                     "records_received": {
                       "type": "integer",

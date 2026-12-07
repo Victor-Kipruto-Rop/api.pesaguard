@@ -16,7 +16,7 @@ import time
 import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, time as datetime_time, timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from email.utils import parsedate_to_datetime
@@ -3959,6 +3959,65 @@ def metrics():
     return Response(build_metrics_payload(), mimetype="text/plain; version=0.0.4")
 
 
+@app.route("/api/v1/imports/options", methods=["GET"])
+@require_auth(required_permission="read:transactions")
+def import_options():
+    """Return file-import sources and the active upload limit."""
+    supported_sources = (
+        ("mpesa", "M-Pesa"),
+        ("airtel-money", "Airtel Money"),
+        ("bank", "Bank"),
+        ("pos", "Point of sale"),
+        ("csv", "Other CSV data"),
+    )
+    adapters = batch_import_service.ingestion_service.adapters
+    return jsonify({
+        "sources": [
+            {"id": source_id, "name": label}
+            for source_id, label in supported_sources
+            if source_id in adapters
+        ],
+        "max_file_size_bytes": MAX_IMPORT_BYTES,
+        "supported_formats": ["csv"],
+    }), 200
+
+
+@app.route("/api/v1/imports/summary", methods=["GET"])
+@require_auth(required_permission="read:transactions")
+def import_summary():
+    """Return full-scope import totals, independent of history pagination."""
+    user = get_current_user()
+    tenant_id = str(getattr(user, "tenant_id", "") or "").strip()
+    if not tenant_id:
+        return jsonify({"error": "tenant_context_required", "message": "Authenticated tenant context is required."}), 403
+
+    session = _open_session(read_only=True)
+    try:
+        organization_id, scope_error = _organization_scope_for_user(session, tenant_id)
+        if scope_error:
+            return scope_error
+        query = session.query(
+            func.count(ImportJob.id),
+            func.sum(case((ImportJob.status == "completed", 1), else_=0)),
+            func.sum(case((ImportJob.status.in_(("queued", "running")), 1), else_=0)),
+            func.sum(case((ImportJob.status == "failed", 1), else_=0)),
+        ).filter(ImportJob.tenant_id == tenant_id)
+        if organization_id:
+            query = query.filter(ImportJob.organization_id == organization_id)
+        total, completed, processing, failed = query.one()
+        return jsonify({
+            "total": int(total or 0),
+            "completed": int(completed or 0),
+            "processing": int(processing or 0),
+            "failed": int(failed or 0),
+        }), 200
+    except SQLAlchemyError:
+        logger.exception("Tenant import summary query failed")
+        return jsonify({"error": "imports_unavailable", "message": "Import summary is temporarily unavailable."}), 503
+    finally:
+        session.close()
+
+
 @app.route("/api/v1/imports", methods=["GET"])
 @require_auth(required_permission="read:transactions")
 def list_imports():
@@ -3980,6 +4039,26 @@ def list_imports():
     search = request.args.get("q", "").strip()
     if len(search) > 200:
         return jsonify({"error": "invalid_search_query", "message": "Search queries must be 200 characters or fewer."}), 400
+    source = request.args.get("source", "").strip().lower()
+    if source and not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", source):
+        return jsonify({"error": "invalid_source", "message": "Choose a supported financial source."}), 400
+    date_from = request.args.get("from", "").strip()
+    date_to = request.args.get("to", "").strip()
+    try:
+        from_day = date.fromisoformat(date_from) if date_from else None
+        to_day = date.fromisoformat(date_to) if date_to else None
+        if (date_from and (len(date_from) != 10 or from_day.isoformat() != date_from)) or (
+            date_to and (len(date_to) != 10 or to_day.isoformat() != date_to)
+        ):
+            raise ValueError
+        if (from_day and to_day and from_day > to_day) or to_day == date.max:
+            raise ValueError
+    except ValueError:
+        return jsonify({"error": "invalid_date_range", "message": "Enter a valid date range."}), 400
+    sort = request.args.get("sort", "created_at").strip().lower()
+    order = request.args.get("order", "desc").strip().lower()
+    if sort != "created_at" or order not in {"asc", "desc"}:
+        return jsonify({"error": "invalid_sort", "message": "Imports can be sorted by date in ascending or descending order."}), 400
 
     session = _open_session(read_only=True)
     try:
@@ -3991,6 +4070,12 @@ def list_imports():
             query = query.filter(ImportJob.organization_id == organization_id)
         if status:
             query = query.filter(ImportJob.status == status)
+        if source:
+            query = query.filter(ImportJob.source == source)
+        if from_day:
+            query = query.filter(ImportJob.created_at >= datetime.combine(from_day, datetime_time.min, tzinfo=UTC))
+        if to_day:
+            query = query.filter(ImportJob.created_at < datetime.combine(to_day + timedelta(days=1), datetime_time.min, tzinfo=UTC))
         if search:
             pattern = f"%{search}%"
             query = query.filter(
@@ -4000,12 +4085,21 @@ def list_imports():
                 | ImportJob.status.ilike(pattern)
             )
         total = query.count()
+        sort_column = ImportJob.created_at.asc() if order == "asc" else ImportJob.created_at.desc()
         rows = (
-            query.order_by(ImportJob.created_at.desc(), ImportJob.id.asc())
+            query.order_by(sort_column, ImportJob.id.asc())
             .offset((page - 1) * per_page)
             .limit(per_page)
             .all()
         )
+        uploader_ids = {job.uploader_user_id for job in rows if job.uploader_user_id}
+        uploader_names = {
+            user_id: username
+            for user_id, username in session.query(UserAccount.id, UserAccount.username).filter(
+                UserAccount.tenant_id == tenant_id,
+                UserAccount.id.in_(uploader_ids),
+            ).all()
+        } if uploader_ids else {}
         return jsonify({
             "items": [{
                 "import_id": job.id,
@@ -4023,6 +4117,7 @@ def list_imports():
                 "retryable": job.retryable,
                 "retry_count": job.retry_count,
                 "retry_of_import_id": job.retry_of_import_id,
+                "submitted_by": uploader_names.get(job.uploader_user_id),
                 "column_mapping_id": job.column_mapping_id,
                 "column_mapping_version": job.column_mapping_version,
                 "validation_rules": [
@@ -4121,7 +4216,7 @@ def import_source_activity():
 
 
 @app.route("/api/v1/imports", methods=["POST"])
-@require_auth(required_permission="write:transactions")
+@require_auth(required_permission="write:imports")
 def create_import():
     """Store a tenant-scoped import object and create a queued batch job."""
     tenant_id = get_current_user().tenant_id
@@ -4197,6 +4292,8 @@ def create_import():
             "tenant_id": job.tenant_id,
             "source": job.source,
             "filename": job.filename,
+            "file_format": job.file_format,
+            "created_at": job.created_at.isoformat() if job.created_at else None,
             "status": job.status,
             "records_received": job.records_received,
             "records_valid": job.records_valid,
@@ -4206,6 +4303,13 @@ def create_import():
             "retryable": job.retryable,
             "retry_count": job.retry_count,
             "retry_of_import_id": job.retry_of_import_id,
+            "submitted_by": (
+                session.query(UserAccount.username).filter_by(
+                    id=job.uploader_user_id,
+                    tenant_id=tenant_id,
+                ).scalar()
+                if job.uploader_user_id else None
+            ),
             "submission_correlation_id": job.submission_correlation_id,
             "column_mapping_id": job.column_mapping_id,
             "column_mapping_version": job.column_mapping_version,
@@ -4387,6 +4491,15 @@ def get_import(import_id: str):
             "tenant_id": job.tenant_id,
             "source": job.source,
             "filename": job.filename,
+            "file_format": job.file_format,
+            "created_at": job.created_at.isoformat() if job.created_at else None,
+            "submitted_by": (
+                session.query(UserAccount.username).filter_by(
+                    id=job.uploader_user_id,
+                    tenant_id=tenant_id,
+                ).scalar()
+                if job.uploader_user_id else None
+            ),
             "records_received": job.records_received,
             "records_valid": job.records_valid,
             "records_failed": job.records_failed,
@@ -4415,7 +4528,7 @@ def get_import(import_id: str):
 
 
 @app.route("/api/v1/imports/<import_id>/retry", methods=["POST"])
-@require_auth(required_permission="write:transactions")
+@require_auth(required_permission="write:imports")
 def retry_import(import_id: str):
     """Create a new, tenant-scoped attempt for a retryable technical failure."""
     user = get_current_user()

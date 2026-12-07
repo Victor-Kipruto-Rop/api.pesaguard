@@ -885,6 +885,7 @@ class AuthRBAC:
     _TENANT_ADMIN_PERMISSIONS = (
         "read:discrepancies",
         "read:transactions",
+        "write:imports",
         "manage:expected_payments",
         "write:discrepancies",
         "review:discrepancies",

@@ -1848,15 +1848,35 @@ def test_import_history_is_paginated_and_tenant_scoped(dashboard_api, monkeypatc
     assert payload["total"] == 1
     assert payload["items"][0]["import_id"] == "import-job-a"
     assert payload["items"][0]["filename"] == "tenant-a.csv"
+    assert payload["items"][0]["file_format"] == "csv"
+    assert "submitted_by" in payload["items"][0]
     assert payload["items"][0]["validation_rules"] == [{"id": "rule-amount", "version": 2}]
 
     failed = client.get("/api/v1/imports?status=failed")
     assert failed.status_code == 200
     assert failed.get_json()["total"] == 1
+    searched = client.get("/api/v1/imports?q=tenant-a.csv&source=mpesa")
+    assert searched.status_code == 200
+    assert searched.get_json()["total"] == 1
+    invalid_range = client.get("/api/v1/imports?from=2026-03-02&to=2026-03-01")
+    assert invalid_range.status_code == 400
+
+    options = client.get("/api/v1/imports/options")
+    assert options.status_code == 200
+    assert options.json["supported_formats"] == ["csv"]
+    assert options.json["max_file_size_bytes"] > 0
+    assert all({"id", "name"} <= set(item) for item in options.json["sources"])
+
+    summary = client.get("/api/v1/imports/summary")
+    assert summary.status_code == 200
+    assert summary.json == {"total": 1, "completed": 0, "processing": 0, "failed": 1}
 
     details = client.get("/api/v1/imports/import-job-a")
     assert details.status_code == 200
     details_payload = details.get_json()
+    assert details_payload["file_format"] == "csv"
+    assert "created_at" in details_payload
+    assert "submitted_by" in details_payload
     assert details_payload["error_summary_count"] == 21
     assert details_payload["submission_correlation_id"] == "import-request-correlation"
     assert details_payload["validation_rules"] == [{"id": "rule-amount", "version": 2}]
@@ -2337,6 +2357,9 @@ def test_batch_import_route_forwards_column_mapping_id(dashboard_api, monkeypatc
                 tenant_id=kwargs["tenant_id"],
                 source=kwargs["source"],
                 filename=kwargs["filename"],
+                file_format="csv",
+                created_at=None,
+                uploader_user_id=kwargs["uploader_user_id"],
                 status="queued",
                 records_received=0,
                 records_valid=0,
@@ -3569,6 +3592,9 @@ def test_import_route_accepts_a_streamed_upload_over_api_default_limit(dashboard
             tenant_id=tenant_id,
             source=source,
             filename=filename,
+            file_format="csv",
+            created_at=None,
+            uploader_user_id=uploader_user_id,
             status="queued",
             records_received=0,
             records_valid=0,

@@ -21,6 +21,8 @@ def test_authoritative_openapi_contract_covers_required_domains():
         "/catalog/datasets/{dataset_name}",
         "/lineage/transactions/{transaction_id}",
         "/operations/outbox",
+        "/imports/options",
+        "/imports/summary",
         "/imports/source-activity",
         "/imports",
         "/reconciliation/requests",
@@ -100,6 +102,8 @@ def test_authoritative_openapi_contract_covers_required_domains():
     assert mapping_preview["requestBody"]["content"]["application/json"]["schema"]["properties"]["rows"]["maxItems"] == 10
     assert "not persisted" in mapping_preview["description"]
     mapped_import_post = spec["paths"]["/imports"]["post"]
+    assert mapped_import_post["x-required-permission"] == "write:imports"
+    assert mapped_import_post["security"] == [{"bearerAuth": []}]
     assert "pins immutable versioned snapshots" in mapped_import_post["description"]
     assert mapped_import_post["requestBody"]["content"]["multipart/form-data"]["schema"]["properties"]["column_mapping_id"]["type"] == "string"
     assert mapped_import_post["requestBody"]["content"]["multipart/form-data"]["schema"]["properties"]["validation_rule_ids"]["maxItems"] == 10
@@ -137,6 +141,11 @@ def test_authoritative_openapi_contract_covers_required_domains():
     assert login_request["properties"]["email"]["format"] == "email"
     assert "username" not in login_request["properties"]
     import_details = spec["paths"]["/imports/{import_id}"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
+    assert {"file_format", "created_at", "submitted_by"} <= set(import_details["properties"])
+    import_options = spec["paths"]["/imports/options"]["get"]
+    assert import_options["x-required-permission"] == "read:transactions"
+    import_summary = spec["paths"]["/imports/summary"]["get"]
+    assert import_summary["x-required-permission"] == "read:transactions"
     assert "error_summary_count" in import_details["required"]
     assert import_details["properties"]["errors"]["maxItems"] == 20
     assert "error" not in import_details["properties"]["errors"]["items"]["properties"]
@@ -180,10 +189,12 @@ def test_authoritative_contract_operations_match_registered_routes():
                 assert operation["x-required-permission"] == getattr(
                     view, "required_permission", None
                 ), f"Permission contract mismatch: {method.upper()} {route_path}"
-                assert operation["security"] == [
-                    {"bearerAuth": []},
-                    {"apiKeyAuth": []},
-                ]
+                expected_security = (
+                    [{"bearerAuth": []}]
+                    if operation["x-required-permission"] == "write:imports"
+                    else [{"bearerAuth": []}, {"apiKeyAuth": []}]
+                )
+                assert operation["security"] == expected_security
                 tenantless_shared_metadata_routes = {
                     "/api/v1/catalog/datasets",
                     "/api/v1/catalog/datasets/<dataset_name>",

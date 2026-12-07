@@ -35,6 +35,9 @@ GET /api/v1/iam/external-identities -> manage:users
 GET /api/v1/iam/identity -> UNMAPPED
 GET /api/v1/iam/password-policy -> manage:settings
 GET /api/v1/iam/service-identities -> manage:users
+GET /api/v1/imports -> read:transactions
+GET /api/v1/imports/options -> read:transactions
+GET /api/v1/imports/summary -> read:transactions
 GET /api/v1/imports/<import_id> -> read:transactions
 GET /api/v1/lineage/transactions/<transaction_id> -> read:analytics
 GET /api/v1/metrics/merchants -> read:analytics
@@ -122,7 +125,8 @@ POST /api/v1/iam/roles -> manage:users
 POST /api/v1/iam/service-identities -> manage:users
 POST /api/v1/iam/service-identities/<identity_id>/rotate-secret -> manage:users
 POST /api/v1/iam/tenants -> manage:all_tenants
-POST /api/v1/imports -> write:transactions
+POST /api/v1/imports -> write:imports
+POST /api/v1/imports/<import_id>/retry -> write:imports
 POST /api/v1/operations/dead-letters/<dead_letter_id>/replay -> resolve:discrepancies
 POST /api/v1/organizations -> manage:organizations
 POST /api/v1/transactions/<transaction_id>/review -> review:discrepancies

@@ -85,6 +85,9 @@ CORE_PERMISSIONS: Dict[str, PermissionDefinition] = {
     "write:transactions": PermissionDefinition(
         "write:transactions", "Create transaction records (restricted).",
         "Transactions", "transactions", "write", "High", True),
+    "write:imports": PermissionDefinition(
+        "write:imports", "Submit and retry tenant-scoped financial data imports.",
+        "Transactions", "imports", "write", "High", True),
     "manage:expected_payments": PermissionDefinition(
         "manage:expected_payments", "Create and manage expected payment records.",
         "Payments", "expected_payments", "manage", "Medium", True),
@@ -207,6 +210,7 @@ MACHINE_DENIED = frozenset({
     "manage:tenant_isolation",
     "manage:security",
     "manage:mfa",
+    "write:imports",
 })
 
 
@@ -317,6 +321,9 @@ ENDPOINT_PERMISSIONS: Dict[str, str] = {
     "GET /api/v1/iam/external-identities": "manage:users",
     "GET /api/v1/iam/password-policy": "manage:settings",
     "GET /api/v1/iam/service-identities": "manage:users",
+    "GET /api/v1/imports": "read:transactions",
+    "GET /api/v1/imports/options": "read:transactions",
+    "GET /api/v1/imports/summary": "read:transactions",
     "GET /api/v1/imports/<import_id>": "read:transactions",
     "GET /api/v1/lineage/transactions/<transaction_id>": "read:analytics",
     "GET /api/v1/metrics/merchants": "read:analytics",
@@ -402,7 +409,8 @@ ENDPOINT_PERMISSIONS: Dict[str, str] = {
     "POST /api/v1/iam/service-identities": "manage:users",
     "POST /api/v1/iam/service-identities/<identity_id>/rotate-secret": "manage:users",
     "POST /api/v1/iam/tenants": "manage:all_tenants",
-    "POST /api/v1/imports": "write:transactions",
+    "POST /api/v1/imports": "write:imports",
+    "POST /api/v1/imports/<import_id>/retry": "write:imports",
     "POST /api/v1/expected-ledger/columns": "write:transactions",
     "POST /api/v1/manual-match-proposals": "write:discrepancies",
     "POST /api/v1/fraud-investigations/<record_id>/evidence": "write:investigation_notes",

@@ -5,6 +5,7 @@ import tempfile
 import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 
 import pytest
 from auth_rbac import AuthRBAC
@@ -116,6 +117,161 @@ def test_workflow_records_are_persisted_and_tenant_scoped(workflow_client):
     assert listed.get_json()["total"] == 1
     assert all(row["tenant_id"] == "tenant-a" for row in listed.get_json()["items"])
     assert client.get("/api/v1/data-quality-findings/wf-tenant-b", headers=headers).status_code == 404
+
+
+def test_data_quality_summary_filters_and_activity_are_tenant_scoped(workflow_client):
+    client, app_module, headers = workflow_client
+    today = datetime.now(ZoneInfo("Africa/Nairobi")).date().isoformat()
+    created = client.post(
+        "/api/v1/data-quality-findings",
+        headers=headers,
+        json={
+            "title": "Missing bank reference",
+            "description": "A test finding with a persisted source and severity.",
+            "payload": {
+                "finding_code": "BANK_REFERENCE_MISSING",
+                "severity": "high",
+                "source_name": "Bank ledger",
+            },
+        },
+    )
+    assert created.status_code == 201
+    first = created.get_json()["item"]
+    second_created = client.post(
+        "/api/v1/data-quality-findings",
+        headers=headers,
+        json={
+            "title": "Import warning",
+            "payload": {"severity": "warning", "source_name": "Bank import"},
+        },
+    )
+    assert second_created.status_code == 201
+
+    updated = client.patch(
+        f"/api/v1/data-quality-findings/{first['id']}",
+        headers=headers,
+        json={"status": "triage", "version": first["version"]},
+    )
+    assert updated.status_code == 200
+
+    summary = client.get("/api/v1/data-quality-findings/summary", headers=headers)
+    assert summary.status_code == 200
+    assert summary.get_json()["summary"] == {
+        "total": 2,
+        "open": 1,
+        "under_review": 1,
+        "resolved": 0,
+        "closed": 0,
+    }
+    assert summary.get_json()["source_options"] == ["Bank import", "Bank ledger"]
+    assert summary.get_json()["time_zone"] == "Africa/Nairobi"
+
+    filtered = client.get(
+        "/api/v1/data-quality-findings"
+        f"?q=BANK_REFERENCE&severity=high&source=Bank%20ledger&date_from={today}"
+        f"&date_to={today}&sort_by=title&sort_order=asc",
+        headers=headers,
+    )
+    assert filtered.status_code == 200
+    assert filtered.get_json()["total"] == 1
+    assert filtered.get_json()["items"][0]["id"] == first["id"]
+    assert client.get(
+        "/api/v1/data-quality-findings?severity=urgent",
+        headers=headers,
+    ).status_code == 400
+    assert client.get(
+        "/api/v1/data-quality-findings?date_from=2030-01-02&date_to=2029-01-01",
+        headers=headers,
+    ).status_code == 400
+
+    history = client.get(
+        f"/api/v1/data-quality-findings/{first['id']}/history",
+        headers=headers,
+    )
+    assert history.status_code == 200
+    assert history.get_json()["total"] == 2
+    assert history.get_json()["items"][0]["operation"] == "created"
+    assert history.get_json()["items"][-1]["to_status"] == "triage"
+    assert "actor" not in history.get_json()["items"][-1]
+    older_history = client.get(
+        f"/api/v1/data-quality-findings/{first['id']}/history?page=2&per_page=1",
+        headers=headers,
+    )
+    assert older_history.status_code == 200
+    assert older_history.get_json()["items"][0]["operation"] == "created"
+    assert older_history.get_json()["total"] == 2
+    assert client.get(
+        f"/api/v1/data-quality-findings/{first['id']}/history?page=1&per_page=invalid",
+        headers=headers,
+    ).status_code == 400
+
+    with app_module.SessionLocal() as session:
+        from workflow_models import TenantWorkflowRecord
+
+        session.add(TenantWorkflowRecord(
+            id="wf-tenant-b-history",
+            tenant_id="tenant-b",
+            domain="data_quality_finding",
+            status="open",
+            title="Other tenant finding",
+            payload={},
+            created_by="user-b",
+            updated_by="user-b",
+        ))
+        session.commit()
+    assert client.get(
+        "/api/v1/data-quality-findings/wf-tenant-b-history/history",
+        headers=headers,
+    ).status_code == 404
+    assert client.get(
+        "/api/v1/data-quality-findings/summary",
+        headers=headers,
+    ).get_json()["summary"]["total"] == 2
+
+
+def test_data_quality_date_filters_use_the_organization_timezone(workflow_client):
+    client, app_module, headers = workflow_client
+    with app_module.SessionLocal() as session:
+        organization = session.query(app_module.Organization).filter_by(
+            tenant_id="tenant-a",
+        ).one()
+        organization.settings = {"time_zone": "America/Los_Angeles"}
+        for record_id, created_at in (
+            ("finding-before-local-day", datetime(2026, 12, 1, 7, 59, tzinfo=UTC)),
+            ("finding-local-day-start", datetime(2026, 12, 1, 8, 0, tzinfo=UTC)),
+            ("finding-local-day-end", datetime(2026, 12, 2, 7, 59, tzinfo=UTC)),
+            ("finding-after-local-day", datetime(2026, 12, 2, 8, 0, tzinfo=UTC)),
+        ):
+            session.add(workflow_models.TenantWorkflowRecord(
+                id=record_id,
+                tenant_id="tenant-a",
+                organization_id=organization.id,
+                domain="data_quality_finding",
+                status="open",
+                title=record_id,
+                payload={},
+                created_by="workflow-admin",
+                updated_by="workflow-admin",
+                created_at=created_at,
+                updated_at=created_at,
+            ))
+        session.commit()
+
+    response = client.get(
+        "/api/v1/data-quality-findings?date_from=2026-12-01&date_to=2026-12-01",
+        headers=headers,
+    )
+    assert response.status_code == 200
+    payload = response.get_json()
+    assert payload["time_zone"] == "America/Los_Angeles"
+    assert {item["id"] for item in payload["items"]} == {
+        "finding-local-day-start",
+        "finding-local-day-end",
+    }
+
+    summary = client.get("/api/v1/data-quality-findings/summary", headers=headers)
+    assert summary.status_code == 200
+    assert summary.get_json()["time_zone"] == "America/Los_Angeles"
 
 
 def test_quarantine_records_are_tenant_scoped_and_review_actions_are_audited(workflow_client):
@@ -391,6 +547,16 @@ def test_organization_scoped_workflow_reads_hide_other_organizations(workflow_cl
     ]
     assert client.get(
         "/api/v1/data-quality-findings/finding-organization-b",
+        headers=scoped_headers,
+    ).status_code == 404
+    summary = client.get(
+        "/api/v1/data-quality-findings/summary",
+        headers=scoped_headers,
+    )
+    assert summary.status_code == 200
+    assert summary.get_json()["summary"]["total"] == 1
+    assert client.get(
+        "/api/v1/data-quality-findings/finding-organization-b/history",
         headers=scoped_headers,
     ).status_code == 404
     trends = client.get(

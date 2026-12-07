@@ -439,8 +439,13 @@ def test_manual_provider_resolution_requires_evidence_and_is_idempotent():
         db.add(notification)
         db.commit()
 
-    def require_auth(_permission):
-        return lambda handler: handler
+    route_permissions = {}
+
+    def require_auth(permission):
+        def decorate(handler):
+            route_permissions[handler.__name__] = permission
+            return handler
+        return decorate
 
     operator = SimpleNamespace(
         tenant_id="platform-system",
@@ -453,6 +458,8 @@ def test_manual_provider_resolution_requires_evidence_and_is_idempotent():
         require_auth,
         lambda: operator,
     ))
+    assert route_permissions["unresolved_provider_outcomes_route"] == "manage:all_tenants"
+    assert route_permissions["resolve_provider_outcome_route"] == "manage:all_tenants"
     client = app.test_client()
 
     unresolved = client.get("/api/v1/communications/provider-outcomes/unresolved")

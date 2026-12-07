@@ -77,13 +77,21 @@ def test_unmapped_endpoint_denies():
     assert required_permission_for("GET", "/nope/missing") is None
 
 
+def test_import_read_routes_require_transaction_read_permission():
+    for path in ("/api/v1/imports", "/api/v1/imports/options", "/api/v1/imports/summary"):
+        assert required_permission_for("GET", path) == "read:transactions"
+    assert required_permission_for("POST", "/api/v1/imports") == "write:imports"
+    assert required_permission_for("POST", "/api/v1/imports/<import_id>/retry") == "write:imports"
+
+
 def test_normalize_machine_scopes_rejects_privileged():
     from auth_rbac import AuthRBAC
     assert AuthRBAC.normalize_machine_scopes(["read:analytics"]) == ["read:analytics"]
     # Security-critical violations still raise (fail closed at issuance).
     for bad in (["*"], ["manage:*"], ["internal:key-sync"], ["admin:x"],
                 ["manage:all_tenants"], ["manage:security"], ["audit:read"],
-                ["events:read"], ["fraud:write"], ["service:publish"]):
+                ["events:read"], ["fraud:write"], ["service:publish"],
+                ["write:imports"]):
         with pytest.raises(ValueError):
             AuthRBAC.normalize_machine_scopes(bad)
     assert AuthRBAC.normalize_machine_scopes(["usage:read"]) == ["read:usage"]
@@ -137,6 +145,11 @@ def test_owner_is_the_canonical_tenant_administrator_role():
     from auth_rbac import AuthRBAC
 
     assert AuthRBAC._get_permissions_for_roles(["owner"]) == AuthRBAC._get_permissions_for_roles(["admin"])
+    owner_permissions = set(AuthRBAC._get_permissions_for_roles(["organization-admin"]))
+    assert "write:imports" in owner_permissions
+    assert "write:transactions" not in owner_permissions
+    assert "write:imports" not in AuthRBAC._get_permissions_for_roles(["analyst"])
+    assert "write:imports" not in AuthRBAC._get_permissions_for_roles(["auditor"])
 
 
 def test_organization_scoped_roles_do_not_receive_tenant_wide_provider_access():

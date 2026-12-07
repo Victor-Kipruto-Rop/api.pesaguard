@@ -118,6 +118,7 @@ VALID_STATUSES = {
     "column_mapping": {"draft"},
     "validation_rule": {"draft"},
 }
+DEFAULT_DATA_QUALITY_TIME_ZONE = "Africa/Nairobi"
 INVESTIGATION_RESOLUTION_OUTCOMES = {
     "legitimate_activity",
     "data_quality_issue",
@@ -453,6 +454,25 @@ def create_workflow_blueprint(session_factory):
                 "message": "An active organization membership is required for this workflow.",
             }), 403)
         return organization_id, None
+
+    def _data_quality_time_zone(session, tenant_id: str, organization_id: str | None) -> str:
+        organizations = session.query(Organization).filter_by(tenant_id=tenant_id)
+        if organization_id:
+            organization = organizations.filter_by(id=organization_id).one_or_none()
+        else:
+            matches = organizations.order_by(Organization.id).limit(2).all()
+            organization = matches[0] if len(matches) == 1 else None
+        settings = organization.settings if organization and isinstance(organization.settings, dict) else {}
+        configured_time_zone = settings.get("time_zone")
+        if isinstance(configured_time_zone, str) and configured_time_zone.strip():
+            candidate = configured_time_zone.strip()
+            try:
+                ZoneInfo(candidate)
+            except ZoneInfoNotFoundError:
+                pass
+            else:
+                return candidate
+        return DEFAULT_DATA_QUALITY_TIME_ZONE
 
     def _investigation_scope(principal, session, tenant_id: str, user_id: str):
         organization_id, error = _organization_scope(
@@ -1146,6 +1166,11 @@ def create_workflow_blueprint(session_factory):
             )
             if scope_error:
                 return scope_error
+            data_quality_timezone = (
+                _data_quality_time_zone(session, tenant_id, organization_id)
+                if domain == "data_quality_finding"
+                else None
+            )
             query = session.query(TenantWorkflowRecord).filter(
                 TenantWorkflowRecord.tenant_id == tenant_id,
                 TenantWorkflowRecord.domain == domain,
@@ -1218,6 +1243,76 @@ def create_workflow_blueprint(session_factory):
                     return jsonify({"error": "invalid_sort", "message": "Unsupported risk-rule sort field."}), 400
                 if risk_rule_sort_order not in {"asc", "desc"}:
                     return jsonify({"error": "invalid_sort", "message": "sort_order must be asc or desc."}), 400
+            data_quality_sort = None
+            data_quality_sort_order = None
+            if domain == "data_quality_finding":
+                severity = request.args.get("severity", "").strip().lower()
+                if severity:
+                    if severity not in {"low", "medium", "high", "critical", "warning", "review", "blocking"}:
+                        return jsonify({
+                            "error": "invalid_severity",
+                            "message": "Unsupported data-quality finding severity.",
+                        }), 400
+                    query = query.filter(
+                        func.lower(TenantWorkflowRecord.payload["severity"].as_string()) == severity
+                    )
+
+                source = request.args.get("source", "").strip()[:128]
+                if source:
+                    query = query.filter(
+                        TenantWorkflowRecord.payload["source_name"].as_string() == source
+                    )
+
+                date_from = request.args.get("date_from", "").strip()
+                date_to = request.args.get("date_to", "").strip()
+                try:
+                    parsed_from = date.fromisoformat(date_from) if date_from else None
+                    parsed_to = date.fromisoformat(date_to) if date_to else None
+                    if (
+                        (parsed_from and parsed_from.isoformat() != date_from)
+                        or (parsed_to and parsed_to.isoformat() != date_to)
+                        or (parsed_from and parsed_to and parsed_from > parsed_to)
+                    ):
+                        raise ValueError
+                except ValueError:
+                    return jsonify({
+                        "error": "invalid_date_range",
+                        "message": "date_from and date_to must be valid YYYY-MM-DD dates, with date_from on or before date_to.",
+                    }), 400
+                finding_zone = ZoneInfo(
+                    data_quality_timezone or DEFAULT_DATA_QUALITY_TIME_ZONE
+                )
+                if parsed_from:
+                    query = query.filter(
+                        TenantWorkflowRecord.created_at
+                        >= datetime.combine(
+                            parsed_from,
+                            datetime.min.time(),
+                            tzinfo=finding_zone,
+                        ).astimezone(timezone.utc)
+                    )
+                if parsed_to:
+                    query = query.filter(
+                        TenantWorkflowRecord.created_at
+                        < datetime.combine(
+                            parsed_to + timedelta(days=1),
+                            datetime.min.time(),
+                            tzinfo=finding_zone,
+                        ).astimezone(timezone.utc)
+                    )
+
+                data_quality_sort = request.args.get("sort_by", "created_at").strip()
+                data_quality_sort_order = request.args.get("sort_order", "desc").strip().lower()
+                if data_quality_sort not in {"created_at", "updated_at", "title", "status"}:
+                    return jsonify({
+                        "error": "invalid_sort",
+                        "message": "sort_by must be created_at, updated_at, title or status.",
+                    }), 400
+                if data_quality_sort_order not in {"asc", "desc"}:
+                    return jsonify({
+                        "error": "invalid_sort",
+                        "message": "sort_order must be asc or desc.",
+                    }), 400
 
             summary_query = query
             run_filters: dict[str, Any] | None = None
@@ -1483,6 +1578,11 @@ def create_workflow_blueprint(session_factory):
                         Transaction.id.ilike(pattern),
                         FraudRiskAssessment.id.ilike(pattern),
                     ])
+                elif domain == "data_quality_finding":
+                    search_fields.extend([
+                        TenantWorkflowRecord.payload["finding_code"].as_string().ilike(pattern),
+                        TenantWorkflowRecord.payload["source_name"].as_string().ilike(pattern),
+                    ])
                 query = query.filter(or_(*search_fields))
             total = query.count()
             matching_rule_summary = None
@@ -1609,6 +1709,22 @@ def create_workflow_blueprint(session_factory):
                     ordered,
                     TenantWorkflowRecord.id.asc(),
                 ).offset((page - 1) * per_page).limit(per_page).all()
+            elif domain == "data_quality_finding":
+                sort_expression = {
+                    "created_at": TenantWorkflowRecord.created_at,
+                    "updated_at": TenantWorkflowRecord.updated_at,
+                    "title": TenantWorkflowRecord.title,
+                    "status": TenantWorkflowRecord.status,
+                }[data_quality_sort]
+                ordered = (
+                    sort_expression.asc().nullslast()
+                    if data_quality_sort_order == "asc"
+                    else sort_expression.desc().nullslast()
+                )
+                records = query.order_by(
+                    ordered,
+                    TenantWorkflowRecord.id.asc(),
+                ).offset((page - 1) * per_page).limit(per_page).all()
             else:
                 records = query.order_by(TenantWorkflowRecord.created_at.desc(), TenantWorkflowRecord.id.desc()).offset((page - 1) * per_page).limit(per_page).all()
             items = []
@@ -1630,6 +1746,8 @@ def create_workflow_blueprint(session_factory):
                         investigator_ids.add(investigator_id)
                 items.append(serialized)
             response = {"items": items, "page": page, "per_page": per_page, "total": total}
+            if domain == "data_quality_finding":
+                response["time_zone"] = data_quality_timezone
             if domain == "fraud_investigation":
                 scoped_transactions = {}
                 if investigation_transaction_ids:
@@ -3916,6 +4034,168 @@ def create_workflow_blueprint(session_factory):
         bp.add_url_rule(f"/api/v1/{slug}/<record_id>", endpoint=f"get_{endpoint}", view_func=require_auth(read_permission)(_make_get(domain, _get_domain_record, _serialize)), methods=["GET"])
         if domain != "support_case":
             bp.add_url_rule(f"/api/v1/{slug}/<record_id>", endpoint=f"update_{endpoint}", view_func=require_auth(update_permission)(_make_update(domain, _update_domain)), methods=["PATCH"])
+
+    @bp.get("/api/v1/data-quality-findings/summary")
+    @require_auth("read:discrepancies")
+    def data_quality_findings_summary():
+        tenant_id, user_id = _tenant_user()
+        if not tenant_id:
+            return jsonify({
+                "error": "tenant_context_required",
+                "message": "Authenticated tenant context is required.",
+            }), 403
+        session = session_factory()
+        try:
+            organization_id, scope_error = _organization_scope(
+                get_current_user(), session, tenant_id, user_id
+            )
+            if scope_error:
+                return scope_error
+            query = session.query(TenantWorkflowRecord).filter(
+                TenantWorkflowRecord.tenant_id == tenant_id,
+                TenantWorkflowRecord.domain == "data_quality_finding",
+            )
+            if organization_id:
+                query = query.filter(TenantWorkflowRecord.organization_id == organization_id)
+
+            status_counts = dict(query.with_entities(
+                TenantWorkflowRecord.status,
+                func.count(TenantWorkflowRecord.id),
+            ).group_by(TenantWorkflowRecord.status).all())
+            total = int(sum(status_counts.values()))
+            source_expression = TenantWorkflowRecord.payload["source_name"].as_string()
+            source_rows = session.query(source_expression).select_from(
+                TenantWorkflowRecord
+            ).filter(
+                TenantWorkflowRecord.tenant_id == tenant_id,
+                TenantWorkflowRecord.domain == "data_quality_finding",
+                source_expression.is_not(None),
+                source_expression != "",
+            )
+            if organization_id:
+                source_rows = source_rows.filter(
+                    TenantWorkflowRecord.organization_id == organization_id
+                )
+            sources = [
+                source[0]
+                for source in source_rows.distinct().order_by(source_expression).limit(100).all()
+                if isinstance(source[0], str) and source[0].strip()
+            ]
+            last_updated_at = query.with_entities(
+                func.max(TenantWorkflowRecord.updated_at)
+            ).scalar()
+            return jsonify({
+                "summary": {
+                    "total": total,
+                    "open": int(status_counts.get("open", 0)),
+                    "under_review": int(status_counts.get("triage", 0))
+                    + int(status_counts.get("in_progress", 0)),
+                    "resolved": int(status_counts.get("resolved", 0)),
+                    "closed": int(status_counts.get("closed", 0)),
+                },
+                "source_options": sources,
+                "time_zone": _data_quality_time_zone(
+                    session, tenant_id, organization_id
+                ),
+                "last_updated_at": _normalize_utc(last_updated_at).isoformat()
+                if last_updated_at
+                else None,
+            })
+        except SQLAlchemyError as error:
+            current_app.logger.exception(
+                "Data-quality finding summary query failed: %s",
+                type(error).__name__,
+            )
+            return jsonify({
+                "error": "data_quality_summary_unavailable",
+                "message": "Data-quality finding summary is temporarily unavailable.",
+            }), 503
+        finally:
+            session.close()
+
+    @bp.get("/api/v1/data-quality-findings/<record_id>/history")
+    @require_auth("read:discrepancies")
+    def data_quality_finding_history(record_id: str):
+        tenant_id, user_id = _tenant_user()
+        if not tenant_id:
+            return jsonify({
+                "error": "tenant_context_required",
+                "message": "Authenticated tenant context is required.",
+            }), 403
+        try:
+            page = max(1, min(1_000_000, int(request.args.get("page", "1"))))
+            per_page = max(1, min(100, int(request.args.get("per_page", "20"))))
+        except ValueError:
+            return jsonify({
+                "error": "invalid_pagination",
+                "message": "page and per_page must be integers.",
+            }), 400
+        session = session_factory()
+        try:
+            organization_id, scope_error = _organization_scope(
+                get_current_user(), session, tenant_id, user_id
+            )
+            if scope_error:
+                return scope_error
+            record_query = session.query(TenantWorkflowRecord).filter_by(
+                id=record_id,
+                tenant_id=tenant_id,
+                domain="data_quality_finding",
+            )
+            if organization_id:
+                record_query = record_query.filter(
+                    TenantWorkflowRecord.organization_id == organization_id
+                )
+            if record_query.first() is None:
+                return jsonify({
+                    "error": "not_found",
+                    "message": "Data-quality finding was not found.",
+                }), 404
+
+            history_query = session.query(ActionAuditEntry).filter(
+                ActionAuditEntry.tenant_id == tenant_id,
+                ActionAuditEntry.resource_type == "data_quality_finding",
+                ActionAuditEntry.resource_id == record_id,
+                ActionAuditEntry.outcome == "success",
+            )
+            total = history_query.count()
+            entries = history_query.order_by(
+                ActionAuditEntry.created_at.desc(),
+                ActionAuditEntry.tenant_sequence.desc(),
+            ).offset((page - 1) * per_page).limit(per_page).all()
+            valid_statuses = VALID_STATUSES["data_quality_finding"]
+            events = []
+            for entry in reversed(entries):
+                details = entry.details if isinstance(entry.details, dict) else {}
+                operation = details.get("operation")
+                if operation not in {"created", "updated", "status_transition"}:
+                    operation = "updated"
+                from_status = details.get("from_status")
+                to_status = details.get("to_status")
+                events.append({
+                    "operation": operation,
+                    "from_status": from_status if from_status in valid_statuses else None,
+                    "to_status": to_status if to_status in valid_statuses else None,
+                    "actor_type": "user" if entry.actor_type == "user" else "system",
+                    "created_at": _normalize_utc(entry.created_at).isoformat(),
+                })
+            return jsonify({
+                "items": events,
+                "total": total,
+                "page": page,
+                "per_page": per_page,
+            })
+        except SQLAlchemyError as error:
+            current_app.logger.exception(
+                "Data-quality finding history query failed: %s",
+                type(error).__name__,
+            )
+            return jsonify({
+                "error": "data_quality_history_unavailable",
+                "message": "Finding activity is temporarily unavailable.",
+            }), 503
+        finally:
+            session.close()
 
     @bp.get("/api/v1/fraud-investigations/summary")
     @require_auth("read:discrepancies")

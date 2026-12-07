@@ -20,6 +20,14 @@ This contract describes the additive workflow endpoints introduced for the tenan
 
 Each collection supports `GET` and `POST`; each `/<record_id>` route supports tenant-scoped `GET` and `PATCH`, except support cases whose `PATCH` is draft-only. Matching rules additionally support `DELETE`, implemented as an auditable soft-disable (`status=disabled`) rather than physical deletion. List parameters: `page` (minimum 1), `per_page` (1–100), `status` (comma-separated validated statuses), and `q` (title search). Updates accept optional `version`; mismatches return HTTP 409.
 
+## Data quality findings
+
+- `GET /api/v1/data-quality-findings` supports `q`, `status`, `severity`, `source`, `date_from`, `date_to`, `sort_by`, and `sort_order`. Dates are inclusive calendar dates in the active organization's configured `settings.time_zone`; the response includes `time_zone` so clients can label the boundary accurately. If the tenant-wide request has no single organization scope, or no valid configured zone is available, the API uses `Africa/Nairobi`.
+- `source` filters `payload.source_name`, the financial source label. `payload.finding_origin` and `payload.source` describe how a finding was recorded or detected and must not be presented as the financial source.
+- `GET /api/v1/data-quality-findings/summary` returns persisted counts by supported lifecycle group, distinct `source_name` options, the most recently updated finding timestamp, and the effective `time_zone`. It is independent of list pagination and remains tenant/organization scoped.
+- `GET /api/v1/data-quality-findings/<record_id>/history` returns paginated, actor-redacted audit events after verifying the finding is in scope. It does not expose raw audit payloads or actor identifiers.
+- Findings use `open`, `triage`, `in_progress`, `resolved`, and `closed`. `closed` is terminal; `resolved` can only transition to `closed`. Sensitive findings may require an independent organization-owner review and a 10–1,000 character reason. Create and update operations persist audit history through the existing workflow API; no schema migration is required for these routes.
+
 ## Support request lifecycle
 
 - `POST /api/v1/support-cases` creates a draft with `title`, `description`, and `payload.category` / `payload.request_type`. The only accepted initial status is `draft`; references, submission timestamps, and attachment metadata are server-managed.
