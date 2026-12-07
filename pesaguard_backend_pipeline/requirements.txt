@@ -65,4 +65,4 @@ opentelemetry-instrumentation-requests==0.66b2
 opentelemetry-instrumentation-httpx==0.66b2
 
 # Firebase Cloud Messaging delivery (server-side only; service account via secret env).
-firebase-admin==7.7.0
+firebase-admin==7.8.0
