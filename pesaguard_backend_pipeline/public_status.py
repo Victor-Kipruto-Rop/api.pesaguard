@@ -25,6 +25,12 @@ from sqlalchemy.exc import IntegrityError
 from email_service import EmailService
 from communications.urls import api_url, status_url
 from models import PublicStatusEmailWebhookEvent, PublicStatusSnapshot, PublicStatusSubscription
+from public_status_catalog import (
+    PUBLIC_SERVICE_CATEGORIES,
+    aggregate_service_statuses,
+    overall_status,
+    public_status_payload,
+)
 from status_email_templates import render_status_email
 
 STATUS_SITE_URL = "https://status.pesaguard.co.ke/"
@@ -458,10 +464,10 @@ def _as_utc(value: datetime) -> datetime:
 
 def _sample_status(record: PublicStatusSnapshot, service_id: str | None = None) -> str:
     if not service_id:
-        return str(record.overall_status or "unknown").lower()
-    for service in record.services or []:
-        if isinstance(service, dict) and str(service.get("id") or "") == service_id:
-            return str(service.get("status") or "unknown").lower()
+        return overall_status(aggregate_service_statuses(record.services or []))
+    for service in aggregate_service_statuses(record.services or []):
+        if service["id"] == service_id:
+            return service["status"]
     return "unknown"
 
 
@@ -583,12 +589,10 @@ def _format_duration(seconds: float) -> str:
 def _recent_downtime(records: list[PublicStatusSnapshot], now: datetime) -> list[dict[str, str]]:
     if not records:
         return []
-    latest_services = records[-1].services or []
     targets: list[tuple[str | None, str]] = [(None, "PesaGuard overall")]
     targets.extend(
-        (str(item.get("id")), str(item.get("name") or item.get("id")))
-        for item in latest_services
-        if isinstance(item, dict) and item.get("id")
+        (category["id"], category["name"])
+        for category in PUBLIC_SERVICE_CATEGORIES
     )
     events = []
     for service_id, service_name in targets:
@@ -636,11 +640,11 @@ def build_public_status_history(session_factory: Callable[[], Any]) -> dict[str,
         for name, duration in HISTORY_RANGES.items()
     }
     latest = records[-1] if records else None
-    latest_services = latest.services if latest and isinstance(latest.services, list) else []
+    latest_services = aggregate_service_statuses(
+        latest.services if latest and isinstance(latest.services, list) else []
+    )
     services = []
     for service in latest_services:
-        if not isinstance(service, dict) or not service.get("id"):
-            continue
         service_id = str(service["id"])
         service_name = str(service.get("name") or service_id)
         service_periods = {
@@ -715,6 +719,7 @@ def create_public_status_blueprint(
         from public_status_operations import attach_public_operations, attach_service_heartbeats
         payload = attach_service_heartbeats(payload, session_factory)
         payload = attach_public_operations(payload, session_factory)
+        payload = public_status_payload(payload)
         code = 200 if payload["overall"]["status"] == "operational" else 503
         return jsonify(payload), code
 

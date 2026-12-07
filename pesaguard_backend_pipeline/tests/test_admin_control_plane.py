@@ -112,15 +112,17 @@ def test_admin_routes_reject_missing_and_invalid_sessions(control_plane, monkeyp
         (["support"], ["manage:all_tenants"]),
     ],
 )
+@pytest.mark.parametrize("path", ["session", "overview", "performance", "users", "roles", "mpesa/integrations"])
 def test_admin_routes_reject_tenant_or_incomplete_roles(
     control_plane,
     monkeypatch,
     roles,
     permissions,
+    path,
 ):
     _authorize_as(monkeypatch, control_plane, _principal(roles, permissions))
     response = TestClient(control_plane.app).get(
-        "/api/v1/admin/session",
+        f"/api/v1/admin/{path}",
         headers={"Authorization": "Bearer valid"},
     )
     assert response.status_code == 403
@@ -547,6 +549,7 @@ def test_admin_registers_are_paginated_and_do_not_return_payment_personal_data(
                     tenant_id="tenant-b",
                     name="Beta Finance",
                     slug="beta-finance",
+                    status="suspended",
                 ),
                 Transaction(
                     id="txn-a",
@@ -589,6 +592,10 @@ def test_admin_registers_are_paginated_and_do_not_return_payment_personal_data(
     assert organizations.status_code == 200
     assert organizations.json()["total"] == 1
     assert organizations.json()["items"][0]["id"] == "org-a"
+    suspended = client.get("/api/v1/admin/organizations?status=suspended", headers=headers)
+    assert suspended.status_code == 200
+    assert suspended.json()["total"] == 1
+    assert suspended.json()["items"][0]["id"] == "org-b"
 
     transactions = client.get(
         "/api/v1/admin/transactions",
@@ -614,3 +621,64 @@ def test_admin_registers_are_paginated_and_do_not_return_payment_personal_data(
 
     control_plane.app.dependency_overrides.clear()
     engine.dispose()
+
+
+def test_user_directory_filters_admin_roles_and_never_exposes_credentials(control_plane, monkeypatch):
+    from pesaguard_backend_pipeline.models import UserAccount
+    _authorize_as(monkeypatch, control_plane, _principal(["super-admin"], ["manage:all_tenants"]))
+    admin_api = importlib.import_module("pesaguard_backend_pipeline.admin_api")
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine, tables=[UserAccount.__table__])
+    with Session(engine) as session:
+        session.add_all([
+            UserAccount(id="owner", tenant_id="tenant-a", username="Owner", email="owner@example.test", roles=["owner"],
+                        password_hash="NEVER-EXPOSE", password_salt="NEVER-EXPOSE", attributes={"email_verified": True, "secret": "NEVER-EXPOSE"}),
+            UserAccount(id="analyst", tenant_id="tenant-b", username="Analyst", roles=["analyst"]),
+            UserAccount(id="legacy", tenant_id="tenant-c", username="Legacy admin", roles=["platform_admin"]),
+            UserAccount(id="unknown", tenant_id="tenant-d", username="Unknown", roles=["auditor"]),
+        ])
+        session.commit()
+        # Simulate pre-migration rows without invoking current write-boundary normalization.
+        session.execute(UserAccount.__table__.update().where(UserAccount.id == "unknown").values(roles=["invented-role"]))
+        session.execute(UserAccount.__table__.update().where(UserAccount.id == "legacy").values(roles=["platform_admin"]))
+        session.commit()
+    def test_session():
+        with Session(engine) as session:
+            yield session
+    control_plane.app.dependency_overrides[admin_api.get_admin_session] = test_session
+    try:
+        client = TestClient(control_plane.app)
+        headers = {"Authorization": "Bearer valid"}
+        users = client.get("/api/v1/admin/users", headers=headers)
+        assert users.status_code == 200
+        assert users.json()["total"] == 4
+        assert "NEVER-EXPOSE" not in users.text
+        assert all("password_hash" not in row and "attributes" not in row for row in users.json()["items"])
+        assert next(row for row in users.json()["items"] if row["id"] == "unknown")["roles"] == ["auditor"]
+        admins = client.get("/api/v1/admin/users?administrators=true&limit=1", headers=headers)
+        assert admins.json()["total"] == 2
+        assert len(admins.json()["items"]) == 1
+        found = client.get("/api/v1/admin/users?search=owner@example.test", headers=headers)
+        assert found.json()["total"] == 1
+        assert client.get("/api/v1/admin/users?status=unknown", headers=headers).status_code == 422
+        roles = client.get("/api/v1/admin/roles", headers=headers).json()["items"]
+        assert {row["name"] for row in roles} == {"super-admin", "owner", "analyst", "auditor"}
+        assert all("manage:all_tenants" not in row["permissions"] for row in roles if row["scope"] == "tenant")
+    finally:
+        control_plane.app.dependency_overrides.clear()
+        engine.dispose()
+
+
+@pytest.mark.parametrize("principal", [
+    _principal(["owner"], ["manage:all_tenants"]),
+    _principal(["super-admin"], []),
+    _principal(["super-admin"], ["manage:all_tenants"], mfa_verified=False),
+])
+def test_mpesa_mutations_require_platform_permission_and_live_mfa(control_plane, monkeypatch, principal):
+    _authorize_as(monkeypatch, control_plane, principal)
+    response = TestClient(control_plane.app).post(
+        "/api/v1/admin/mpesa/integrations/integration-a/c2b",
+        headers={"Authorization": "Bearer valid", "Idempotency-Key": "test-action-001"},
+        json={"enabled": True, "reason": "Verified C2B service configuration"},
+    )
+    assert response.status_code == 403

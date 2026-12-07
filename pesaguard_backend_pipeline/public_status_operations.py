@@ -19,6 +19,7 @@ from typing import Any, Callable
 from flask import Blueprint, jsonify, request
 
 from models import PublicStatusHeartbeat, PublicStatusIncident, PublicStatusMaintenance
+from public_status_catalog import sanitize_public_record
 
 INCIDENT_STATES = {"investigating", "identified", "monitoring", "resolved"}
 INCIDENT_SEVERITIES = {"minor", "major", "critical"}
@@ -125,6 +126,10 @@ def _maintenance_json(item: PublicStatusMaintenance) -> dict[str, Any]:
         "created": _iso(item.created_at),
         "updated": _iso(item.updated_at),
     }
+
+
+def _public_record(item: dict[str, Any], record_type: str) -> dict[str, Any] | None:
+    return sanitize_public_record(item, record_type)
 
 
 _DEVELOPER_SOURCE_LOCK = threading.Lock()
@@ -558,12 +563,16 @@ def create_public_status_operations_blueprint(session_factory: Callable[[], Any]
                 PublicStatusIncident.is_public.is_(True)
             ).order_by(PublicStatusIncident.updated_at.desc()).limit(100).all()
             developer = _developer_platform_operations()
-            incidents = [_incident_json(item) for item in records] + (developer.get("incidents") or [])
+            incidents = [
+                public_item
+                for item in [_incident_json(record) for record in records]
+                + (developer.get("incidents") or [])
+                if (public_item := _public_record(item, "incident")) is not None
+            ]
             incidents.sort(key=lambda item: item.get("updated") or item.get("created") or "", reverse=True)
             return jsonify({
                 "verified": True,
                 "generatedAt": _iso(_now()),
-                "sourceStatus": developer.get("status", "not_configured"),
                 "incidents": incidents[:100],
             })
         finally:
@@ -605,14 +614,19 @@ def create_public_status_operations_blueprint(session_factory: Callable[[], Any]
             if changed:
                 session.commit()
             developer = _developer_platform_operations()
-            maintenance = [_maintenance_json(item) for item in records]
+            maintenance = [
+                public_item
+                for item in [_maintenance_json(record) for record in records]
+                if (public_item := _public_record(item, "maintenance")) is not None
+            ]
             if developer.get("maintenance"):
-                maintenance.append(developer["maintenance"])
+                public_maintenance = _public_record(developer["maintenance"], "maintenance")
+                if public_maintenance:
+                    maintenance.append(public_maintenance)
             maintenance.sort(key=lambda item: item.get("scheduledStart") or "", reverse=True)
             return jsonify({
                 "verified": True,
                 "generatedAt": _iso(_now()),
-                "sourceStatus": developer.get("status", "not_configured"),
                 "maintenance": maintenance[:100],
             })
         finally:

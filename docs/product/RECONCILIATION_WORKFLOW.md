@@ -158,10 +158,12 @@ row/size limits.
 The page shows persisted status, rule, run, transaction details, comparison
 fields, and recorded outcome history. Summary values are derived from the
 filtered server-side records; unmatched KES value includes only KES rows and
-does not convert other currencies. The page does not infer a match category,
-fabricate investigation state, or expose discrepancy-resolution actions. The
-existing discrepancy workflow is not linked to these organization-scoped
-outcomes.
+does not convert other currencies. The page does not infer a match category or
+expose discrepancy-resolution actions. An existing investigation is linked
+only when its persisted transaction ID matches the outcome's transaction record
+within the same tenant and organization. The API returns those links only to
+users with `read:discrepancies` and active membership in the investigation's
+organization; the page never infers or creates investigation state.
 
 Expected-ledger candidates are retrieved through
 `GET /api/v1/manual-matching/candidates` for completed imports within the

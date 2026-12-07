@@ -3068,6 +3068,12 @@ def test_reconciliation_matches_expose_only_authorized_organization_investigatio
     assert unauthorized.status_code == 200
     assert unauthorized.get_json()["items"][0]["investigations"] == []
 
+    principal.permissions = {"read:transactions", "read:discrepancies"}
+    principal.organization_id_explicit = False
+    unscoped = client.get("/api/v1/reconciliation/matches?status=UNMATCHED", headers=headers)
+    assert unscoped.status_code == 200
+    assert unscoped.get_json()["items"][0]["investigations"] == []
+
 
 def test_reconciliation_matches_filter_by_multiple_statuses_provider_age_and_summary(dashboard_api):
     from models import ReconciliationMatch, Transaction

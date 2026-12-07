@@ -2190,6 +2190,9 @@ def onboarding_admin_applications():
         return jsonify({"error": "invalid_pagination"}), 400
     method = str(request.args.get("method") or "").strip().upper()
     status = str(request.args.get("status") or "").strip().upper()
+    status_group = str(request.args.get("status_group") or "").strip().lower()
+    if status_group not in {"", "approved"}:
+        return jsonify({"error": "invalid_status_group"}), 400
     if method and method not in METHODS:
         return jsonify({"error": "invalid_method"}), 400
     with _session_factory()() as session:
@@ -2202,6 +2205,10 @@ def onboarding_admin_applications():
             query = query.filter(OnboardingSubmission.onboarding_method == method)
         if status:
             query = query.filter(OnboardingSubmission.application_status == status)
+        if status_group == "approved":
+            query = query.filter(OnboardingSubmission.application_status.in_(
+                ("APPROVED", "PROVISIONING", "PROVISIONING_FAILED", "ACTIVE"),
+            ))
         total = query.count()
         rows = query.order_by(OnboardingSubmission.created_at.desc()).offset(offset).limit(limit).all()
         requests_by_submission: dict[tuple[str, str], list[dict[str, Any]]] = {}

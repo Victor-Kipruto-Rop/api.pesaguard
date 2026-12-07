@@ -5,12 +5,15 @@ from __future__ import annotations
 import re
 import logging
 from collections.abc import Generator
-from datetime import UTC, datetime, time
+from datetime import UTC, datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Response
-from sqlalchemy import and_, func, literal, or_, union_all
+from sqlalchemy import and_, func, literal, or_, select, union_all
 from sqlalchemy.orm import Session
+from .analytics import processing_metrics, transaction_summary
+from .mpesa import inventory as mpesa_inventory, set_c2b_state
+from .transactions import channel_expression, transaction_detail
 
 from pesaguard_backend_pipeline.auth_rbac import (
     AuthenticationUnavailable,
@@ -32,6 +35,7 @@ from pesaguard_backend_pipeline.models import (
     ReconciliationMatch,
     Transaction,
     UserIdentity,
+    UserAccount,
 )
 from pesaguard_backend_pipeline.communications.email_catalog import (
     EMAIL_CATALOG,
@@ -137,6 +141,39 @@ def get_email_studio_write_session() -> Generator[Session, None, None]:
 AdminPrincipal = Annotated[User, Depends(require_platform_admin)]
 AdminSession = Annotated[Session, Depends(get_admin_session)]
 EmailStudioWriteSession = Annotated[Session, Depends(get_email_studio_write_session)]
+
+
+@router.get("/mpesa/integrations")
+def admin_mpesa_integrations(
+    principal: AdminPrincipal, session: AdminSession, response: Response,
+    search: str = Query(default="", max_length=128),
+    environment: str = Query(default="", pattern="^(sandbox|production)?$"),
+    limit: int = Query(default=25, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+) -> dict:
+    response.headers["Cache-Control"] = "no-store"
+    return mpesa_inventory(session, search=search.strip(), environment=environment, limit=limit, offset=offset)
+
+
+@router.post("/mpesa/integrations/{integration_id}/c2b")
+def admin_mpesa_c2b(
+    payload: dict, principal: AdminPrincipal, session: EmailStudioWriteSession,
+    response: Response, integration_id: str = Path(min_length=1, max_length=64),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> dict:
+    response.headers["Cache-Control"] = "no-store"
+    if (set(payload) != {"enabled", "reason"} or type(payload.get("enabled")) is not bool
+            or not isinstance(payload.get("reason"), str)
+            or not 10 <= len(payload["reason"].strip()) <= 500
+            or not idempotency_key or not _EMAIL_STUDIO_IDEMPOTENCY_KEY.fullmatch(idempotency_key)):
+        raise HTTPException(400, detail={"error": "invalid_integration_action"})
+    try:
+        return set_c2b_state(session, integration_id=integration_id, actor_id=principal.user_id,
+                             enabled=payload["enabled"], reason=payload["reason"].strip(),
+                             idempotency_key=idempotency_key)
+    except Exception:
+        session.rollback()
+        raise
 
 
 @router.get("/email-studio/catalog")
@@ -351,10 +388,8 @@ def admin_overview(
 ) -> dict:
     del principal
     now = datetime.now(UTC)
-    today_start = datetime.combine(now.date(), time.min, tzinfo=UTC)
     pending_states = ("SUBMITTED", "UNDER_REVIEW", "ACTION_REQUIRED")
 
-    transaction_today = _count(session, Transaction, Transaction.created_at >= today_start)
     return {
         "as_of": now.isoformat(),
         "organizations": {
@@ -366,10 +401,7 @@ def admin_overview(
                 OnboardingSubmission.application_status.in_(pending_states),
             ),
         },
-        "transactions": {
-            "total": _count(session, Transaction),
-            "today": transaction_today,
-        },
+        "transactions": transaction_summary(session, now),
         "reconciliation": {
             "runs": _count(session, ReconciliationMatch),
         },
@@ -387,6 +419,16 @@ def admin_overview(
             "failed_jobs": _count(session, ImportJob, ImportJob.status == "failed"),
         },
     }
+
+
+@router.get("/performance")
+def admin_performance(
+    principal: AdminPrincipal,
+    session: AdminSession,
+    days: int = Query(default=30, ge=1, le=90),
+) -> dict:
+    del principal
+    return processing_metrics(session, datetime.now(UTC), days)
 
 
 @router.get("/organizations")
@@ -439,6 +481,56 @@ def admin_organizations(
         "limit": limit,
         "offset": offset,
     }
+
+
+@router.get("/users")
+def admin_users(
+    principal: AdminPrincipal,
+    session: AdminSession,
+    search: str = Query(default="", max_length=100),
+    status: str | None = Query(default=None, max_length=32),
+    administrators: bool = False,
+    limit: int = Query(default=25, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+) -> dict:
+    del principal
+    query = session.query(UserAccount)
+    if search.strip():
+        pattern = f"%{search.strip()}%"
+        query = query.filter(or_(UserAccount.username.ilike(pattern), UserAccount.canonical_email.ilike(pattern), UserAccount.id.ilike(pattern)))
+    if status:
+        if status not in {"pending_verification", "active", "locked", "suspended", "disabled", "deactivated", "deletion_pending", "deleted"}:
+            raise HTTPException(status_code=422, detail={"error": "invalid_account_status"})
+        query = query.filter(UserAccount.status == status)
+    if administrators:
+        if session.get_bind().dialect.name == "postgresql":
+            roles = func.json_array_elements_text(UserAccount.roles).table_valued("value").render_derived()
+        else:
+            roles = func.json_each(UserAccount.roles).table_valued("value")
+        normalized = func.lower(func.replace(func.replace(func.replace(func.trim(roles.c.value), " ", "-"), "_", "-"), "/", "-"))
+        aliases = {"owner", "super-admin"} | {name.replace("_", "-") for name, role in AuthRBAC.ROLE_ALIASES.items() if role in {"owner", "super-admin"}}
+        query = query.filter(select(literal(1)).select_from(roles).where(normalized.in_(aliases)).exists())
+    total = query.count()
+    accounts = query.order_by(UserAccount.created_at.desc(), UserAccount.id).offset(offset).limit(limit).all()
+    return {
+        "items": [{
+            "id": account.id, "tenant_id": account.tenant_id, "username": account.username,
+            "email": account.canonical_email or account.email, "status": account.status,
+            "roles": sorted({AuthRBAC.normalize_role_name(role) or "auditor" for role in (account.roles or [])}) or ["auditor"],
+            "email_verified": (account.attributes or {}).get("email_verified") is True,
+            "onboarding_completed": (account.attributes or {}).get("onboarding_completed") is True,
+            "mfa_enabled": account.mfa_enabled, "created_at": _iso(account.created_at),
+        } for account in accounts],
+        "total": total, "limit": limit, "offset": offset,
+    }
+
+
+@router.get("/roles")
+def admin_roles(principal: AdminPrincipal) -> dict:
+    del principal
+    return {"items": [{"name": role, "scope": "platform" if role == "super-admin" else "tenant",
+                       "permissions": sorted(set(permissions))}
+                      for role, permissions in AuthRBAC.ROLE_PERMISSIONS.items()]}
 
 
 @router.get("/organizations/{organization_id}")
@@ -562,11 +654,18 @@ def admin_transactions(
     search: str = Query(default="", max_length=120),
     tenant_id: str | None = Query(default=None, max_length=128),
     status: str | None = Query(default=None, max_length=32),
+    channel: str = Query(default="", pattern="^(C2B|B2C|B2B|STK_PUSH|REVERSAL|UNCLASSIFIED)?$"),
+    failures: bool = Query(default=False),
     limit: int = Query(default=25, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
 ) -> dict:
     del principal
+    channel_value = channel_expression()
     query = session.query(Transaction)
+    if channel:
+        query = query.filter(channel_value == channel)
+    if failures:
+        query = query.filter(Transaction.status.in_(["FAILED", "REJECTED"]))
     normalized_tenant = tenant_id.strip() if tenant_id else ""
     if normalized_tenant:
         query = query.filter(Transaction.tenant_id == normalized_tenant)
@@ -586,7 +685,7 @@ def admin_transactions(
 
     total = int(query.with_entities(func.count(Transaction.id)).scalar() or 0)
     rows = (
-        query.order_by(Transaction.created_at.desc(), Transaction.id.asc())
+        query.add_columns(channel_value.label("channel")).order_by(Transaction.created_at.desc(), Transaction.id.asc())
         .offset(offset)
         .limit(limit)
         .all()
@@ -599,18 +698,28 @@ def admin_transactions(
                 "provider_reference": row.provider_transaction_id,
                 "tenant_id": row.tenant_id,
                 "source": row.provider,
+                "channel": row_channel,
                 "amount": str(row.trans_amount),
                 "currency": row.currency,
                 "transaction_date": row.trans_time,
                 "ingested_at": _iso(row.created_at),
                 "status": row.status,
             }
-            for row in rows
+            for row, row_channel in rows
         ],
         "total": total,
         "limit": limit,
         "offset": offset,
     }
+
+
+@router.get("/transactions/{transaction_id}")
+def admin_transaction_detail(
+    principal: AdminPrincipal, session: AdminSession, response: Response,
+    transaction_id: str = Path(min_length=1, max_length=128),
+) -> dict:
+    response.headers["Cache-Control"] = "no-store"
+    return transaction_detail(session, transaction_id)
 
 
 @router.get("/reconciliation")

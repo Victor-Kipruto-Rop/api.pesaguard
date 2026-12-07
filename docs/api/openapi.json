@@ -2180,7 +2180,7 @@
         "summary": "Queue an idempotent expected-ledger CSV import",
         "description": "Assigns an organization-scoped import from the authenticated active organization membership when the caller is organization-scoped.",
         "operationId": "createExpectedLedgerImport",
-        "x-required-permission": "write:transactions",
+        "x-required-permission": "manage:expected_payments",
         "security": [
           {
             "bearerAuth": []

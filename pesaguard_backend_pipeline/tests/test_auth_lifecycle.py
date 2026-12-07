@@ -1111,6 +1111,29 @@ def test_refresh_cookie_is_host_only_and_not_secure_on_local_http(monkeypatch):
     assert "SameSite=Lax" in cookie
 
 
+def test_auth_default_cors_includes_admin_origin(client, monkeypatch):
+    monkeypatch.delenv("PESAGUARD_CORS_ALLOWED_ORIGINS", raising=False)
+    monkeypatch.delenv("PESAGUARD_ALLOWED_ORIGIN", raising=False)
+    response = client.options("/auth/refresh", headers={
+        "Origin": "https://admin.pesaguard.co.ke",
+        "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "content-type",
+    })
+    assert response.status_code == 200
+    assert response.headers.get("Access-Control-Allow-Origin") == "https://admin.pesaguard.co.ke"
+    assert response.headers.get("Access-Control-Allow-Credentials") == "true"
+
+
+def test_auth_explicit_cors_allowlist_is_not_broadened_for_admin(client, monkeypatch):
+    monkeypatch.setenv("PESAGUARD_CORS_ALLOWED_ORIGINS", "https://app.pesaguard.co.ke")
+    monkeypatch.delenv("PESAGUARD_ALLOWED_ORIGIN", raising=False)
+    response = client.options("/auth/refresh", headers={
+        "Origin": "https://admin.pesaguard.co.ke",
+        "Access-Control-Request-Method": "POST",
+    })
+    assert "Access-Control-Allow-Origin" not in response.headers
+
+
 def test_refresh_without_a_token_is_classified_as_an_expired_session(client):
     response = client.post("/auth/refresh", json={})
 
