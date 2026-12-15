@@ -2105,6 +2105,20 @@ def test_verification_review_submission_and_decision_are_idempotent(client, monk
     )
     assert progress.status_code == 200
 
+    with monkeypatch.context() as policy:
+        policy.setenv(
+            "PESAGUARD_ONBOARDING_DOCUMENT_REQUIREMENTS",
+            '{"DEFAULT":["memorandum_articles","bank_settlement_proof"]}',
+        )
+        listing = client.get("/auth/onboarding/verification-documents", headers=auth_headers)
+        assert listing.status_code == 200, listing.get_json()
+        expected = ["bank_settlement_proof", "memorandum_articles"]
+        assert listing.get_json()["base_required_document_types"] == expected
+        assert listing.get_json()["required_document_types"] == expected
+        missing_configured = client.post("/auth/onboarding/verification/submit", headers=auth_headers)
+        assert missing_configured.status_code == 400
+        assert missing_configured.get_json()["error"]["details"]["missing_document_types"] == expected
+
     missing_submission = client.post(
         "/auth/onboarding/verification/submit",
         headers=auth_headers,
@@ -4311,6 +4325,21 @@ def test_onboarding_invitation_acceptance_attaches_the_owner_and_stays_tenant_sc
         json={"token": foreign_token},
     )
     assert cross_tenant_acceptance.status_code == 404
+
+    draft = client.post(
+        "/auth/onboarding/progress",
+        headers=headers,
+        json={"current_step": "verification", "data": {"organization_name": "Invited Organization", "registration_number": "BR-68391"}},
+    )
+    assert draft.status_code == 200, draft.get_json()
+    with monkeypatch.context() as policy:
+        policy.setenv(
+            "PESAGUARD_ONBOARDING_DOCUMENT_REQUIREMENTS",
+            '{"DEFAULT":["certificate_of_incorporation"]}',
+        )
+        verification = client.post("/auth/onboarding/verification/submit", headers=headers)
+        assert verification.status_code == 200, verification.get_json()
+        assert verification.get_json()["status"] == "review_required"
 
 
 def test_assisted_case_profile_edits_validate_sync_draft_org_and_audit_changes():

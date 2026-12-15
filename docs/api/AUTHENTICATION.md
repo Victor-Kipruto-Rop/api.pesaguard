@@ -51,6 +51,7 @@ Configure role-specific limits with `PESAGUARD_SESSION_STANDARD_IDLE_TIMEOUT_MIN
 
 ### Workspace onboarding and access
 
+- `POST /auth/onboarding/start` saves completion of Welcome without creating a blank organization. Reloading resumes the server-saved step.
 - A verified first-time Google identity starts or resumes an onboarding draft, not a workspace session with financial access. A matching team invitation can be explicitly accepted. An isolated Google-only account can join the invitation’s active tenant; existing workspace or draft accounts are not automatically moved.
 - Submit an organization application using `POST /auth/onboarding/submissions`. This queues review and the submission confirmation. While waiting for review or provisioning, sign-in stays available and returns the applicant to Application Status. The older `POST /auth/onboarding/complete` route reports completion for existing applications only; it cannot activate a draft.
 - A structured information request authorizes edits to the requested sections. Optional M-Pesa configuration may be skipped and completed after activation. No financial access is granted before authoritative approval and activation or an active membership in an already-active workspace.

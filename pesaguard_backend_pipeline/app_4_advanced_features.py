@@ -6282,6 +6282,26 @@ def review_onboarding_evidence_document(document_id: str):
         return _api_error("document_review_unavailable", "The document review could not be completed.", 503)
 
 
+def _current_applicant_onboarding_evidence(
+    session, *, tenant_id: str, user_id: str, organization_id: str, assisted_case_id: str = "",
+) -> list[OnboardingEvidenceDocument]:
+    """Scope applicant and representative evidence to this organization/case."""
+    document = OnboardingEvidenceDocument
+    scope = (document.user_id == user_id) & (
+        (document.organization_id == organization_id) | document.organization_id.is_(None)
+    )
+    if assisted_case_id and session.query(AssistedOnboardingCase.id).filter_by(
+        id=assisted_case_id, tenant_id=tenant_id, organization_id=organization_id,
+    ).first() is not None:
+        scope = scope | (
+            (document.assisted_case_id == assisted_case_id)
+            & (document.organization_id == organization_id)
+        )
+    return session.query(document).filter(
+        document.tenant_id == tenant_id, document.is_current.is_(True), scope,
+    ).order_by(document.uploaded_at.asc(), document.id.asc()).all()
+
+
 @_idempotent_route("/auth/onboarding/verification-documents", methods=["GET"])
 @require_auth()
 def list_onboarding_verification_documents():
@@ -6292,48 +6312,39 @@ def list_onboarding_verification_documents():
         organization_id = _onboarding_organization_id(session, user_id, tenant_id)
         if organization_id is None:
             return _api_error("onboarding_workspace_unavailable", "Save your organization profile before managing verification documents.", 409)
-        documents = session.query(OnboardingEvidenceDocument).filter_by(
-            user_id=user_id,
-            tenant_id=tenant_id,
-            organization_id=organization_id,
-            is_current=True,
-        ).order_by(
-            OnboardingEvidenceDocument.uploaded_at.asc(),
-            OnboardingEvidenceDocument.id.asc(),
-        ).all()
-        legacy_documents = session.query(OnboardingEvidenceDocument).filter_by(
-            user_id=user_id,
-            tenant_id=tenant_id,
-            organization_id=None,
-            is_current=True,
-        ).order_by(OnboardingEvidenceDocument.uploaded_at.asc()).all()
+        account = session.query(UserAccount).filter_by(id=user_id, tenant_id=tenant_id).first()
+        if account is None:
+            return _api_error("user_not_found", "Authenticated user could not be resolved.", 404)
+        attributes = dict(account.attributes or {})
+        try:
+            onboarding_data = _default_onboarding_data(account, account.username)
+            onboarding_data.update(_read_onboarding_draft(attributes))
+        except (ValueError, TypeError):
+            return _api_error("onboarding_draft_unavailable", "Saved onboarding data could not be loaded.", 500)
+        try:
+            required_types = _required_onboarding_documents(onboarding_data)
+            # Expose the server policy before applicant-specific conditions so
+            # the wizard can preview changes while those choices are being saved.
+            base_required_types = _required_onboarding_documents({
+                **onboarding_data, "license_sector": "not_applicable", "submitter_is_director": True,
+            })
+        except _OnboardingDocumentRequirementsConfigurationError:
+            logger.exception("Onboarding document requirements configuration is invalid.")
+            return _api_error("document_requirements_unavailable", "Organization document requirements are temporarily unavailable.", 503)
+
+        documents = _current_applicant_onboarding_evidence(
+            session, tenant_id=tenant_id, user_id=user_id, organization_id=organization_id,
+            assisted_case_id=str(attributes.get("assisted_case_id") or "").strip(),
+        )
+        legacy_documents = [document for document in documents if document.organization_id is None]
         for document in legacy_documents:
             document.organization_id = organization_id
         if legacy_documents:
             session.commit()
-        account = session.query(UserAccount).filter_by(id=user_id, tenant_id=tenant_id).first()
-        attributes = dict(account.attributes or {}) if account is not None else {}
-        case_id = str(attributes.get("assisted_case_id") or "").strip()
-        case_documents = []
-        if case_id:
-            case = session.query(AssistedOnboardingCase).filter_by(
-                id=case_id,
-                tenant_id=tenant_id,
-                organization_id=organization_id,
-            ).first()
-            if case is not None:
-                case_documents = session.query(OnboardingEvidenceDocument).filter_by(
-                    tenant_id=tenant_id,
-                    organization_id=organization_id,
-                    assisted_case_id=case_id,
-                    is_current=True,
-                ).order_by(OnboardingEvidenceDocument.uploaded_at.asc()).all()
-        all_documents = {
-            document.id: document
-            for document in documents + legacy_documents + case_documents
-        }
         return jsonify({
-            "documents": [_serialize_onboarding_evidence(item) for item in all_documents.values()],
+            "documents": [_serialize_onboarding_evidence(document) for document in documents],
+            "base_required_document_types": sorted(base_required_types),
+            "required_document_types": sorted(required_types),
         }), 200
 
 
@@ -8219,6 +8230,9 @@ def submit_onboarding_verification():
             ).with_for_update().first()
             if account is None:
                 return _api_error("user_not_found", "Authenticated user could not be resolved.", 404)
+            organization_id = _onboarding_organization_id(session, user_id, tenant_id)
+            if organization_id is None:
+                return _api_error("onboarding_workspace_unavailable", "Save your organization profile before submitting verification.", 409)
             attributes = dict(account.attributes or {})
             existing_verification = attributes.get("organization_verification", {})
             if (
@@ -8247,13 +8261,13 @@ def submit_onboarding_verification():
                     "Organization document requirements are temporarily unavailable.",
                     503,
                 )
-            documents = session.query(OnboardingEvidenceDocument.document_type).filter_by(
-                tenant_id=tenant_id,
-                user_id=user_id,
-                storage_status="stored",
-                is_current=True,
-            ).all()
-            available_docs = {row[0] for row in documents}
+            documents = _current_applicant_onboarding_evidence(
+                session, tenant_id=tenant_id, user_id=user_id, organization_id=organization_id,
+                assisted_case_id=str(attributes.get("assisted_case_id") or "").strip(),
+            )
+            available_docs = {
+                document.document_type for document in documents if document.storage_status == "stored"
+            }
             missing = sorted(required_docs - available_docs)
             if missing:
                 return _api_error(
@@ -8758,6 +8772,39 @@ def get_representative_assisted_onboarding_draft(case_id: str):
             "completion_percentage": state["completion_percentage"],
             "last_saved_at": state["last_saved_at"],
         }), 200
+
+
+@_idempotent_route("/auth/onboarding/start", methods=["POST"])
+@require_auth()
+def start_onboarding():
+    """Persist the Welcome-to-Organization transition without creating a workspace."""
+    if request.get_json(silent=True) not in (None, {}):
+        return _api_error("invalid_onboarding_start", "Refresh the onboarding page and try again.", 400)
+    principal = getattr(g, "user", None)
+    user_id = str(getattr(principal, "user_id", "") or "").strip()
+    tenant_id = str(getattr(principal, "tenant_id", "") or "").strip()
+    try:
+        with SessionLocal() as session:
+            account = session.query(UserAccount).filter_by(
+                id=user_id, tenant_id=tenant_id,
+            ).with_for_update().first()
+            if account is None:
+                return _api_error("user_not_found", "Authenticated user could not be resolved.", 404)
+            attributes = dict(account.attributes or {})
+            if not attributes.get("email_verified", False):
+                return _api_error("email_verification_required", "Verify your email before starting onboarding.", 403)
+            if attributes.get("onboarding_completed", False):
+                return _api_error("onboarding_already_completed", "Workspace setup is already complete.", 409)
+            current_step = attributes.get("onboarding_current_step", "welcome")
+            if current_step == "welcome":
+                current_step = "organization"
+                attributes["onboarding_current_step"] = current_step
+                account.attributes = attributes
+                session.commit()
+            return jsonify({"current_step": current_step}), 200
+    except SQLAlchemyError:
+        logger.exception("Onboarding start persistence failed (request_id=%s).", _request_id_value())
+        return _api_error("onboarding_save_failed", "We couldn't save the first step. Try again.", 503)
 
 
 @_idempotent_route("/auth/onboarding/progress", methods=["POST"])
@@ -9536,7 +9583,11 @@ def accept_organization_invitation():
             invitation = session.query(OrganizationInvitation).filter_by(
                 token_digest=digest,
             ).with_for_update().first()
-            if invitation is None or not hmac.compare_digest(invitation.token_digest, digest):
+            if (
+                invitation is None
+                or not hmac.compare_digest(invitation.token_digest, digest)
+                or (invitation.tenant_id != tenant_id and invitation.invitation_type != "team")
+            ):
                 return _api_error("invalid_invitation", "This invitation is invalid or expired. Ask the workspace owner for a new one.", 404)
             normalized_email = _normalize_registration_email(account.email)
             invited_email = _normalize_registration_email(invitation.email)

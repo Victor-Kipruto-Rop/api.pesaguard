@@ -301,6 +301,14 @@ def test_new_google_user_is_verified_resumes_onboarding_and_sets_shared_session_
         access = api_client.get("/api/v1/auth/onboarding/access-resolution", headers=auth_headers)
         assert access.status_code == 200, access.json()
         assert access.json()["destination"] == "onboarding"
+        assert status.json()["current_step"] == "welcome"
+        for _ in range(2):
+            started = api_client.post("/api/v1/auth/onboarding/start", headers=auth_headers, json={})
+            assert started.status_code == 200, started.json()
+            assert started.json()["current_step"] == "organization"
+        progress_after_reload = api_client.get("/api/v1/auth/onboarding", headers=auth_headers).json()
+        assert progress_after_reload["current_step"] == "organization"
+        assert progress_after_reload["organization_id"] is None
 
 
 def test_first_google_sign_in_keeps_session_when_notification_raises(
