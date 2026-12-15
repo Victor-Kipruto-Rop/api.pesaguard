@@ -3925,6 +3925,16 @@ def resolve_onboarding_access():
             return jsonify({"destination": "dashboard", "code": "ACTIVE_MEMBERSHIP"}), 200
         if (
             organization is not None
+            and membership is not None
+            and membership.active
+            and organization.owner_user_id != user_id
+        ):
+            return jsonify({
+                "destination": "pending_admin_approval",
+                "code": "INVITED_WORKSPACE_PENDING",
+            }), 200
+        if (
+            organization is not None
             and organization.status == "active"
             and membership is not None
             and membership.active
@@ -3936,6 +3946,7 @@ def resolve_onboarding_access():
             if (
                 str(activation.get("status") or "").upper() == "ACTIVE"
                 and bool(str(activation.get("activated_by_user_id") or "").strip())
+                and str(activation.get("activated_by_user_id") or "").strip() != user_id
             ):
                 return jsonify({"destination": "dashboard", "code": "ACTIVE_LEGACY_APPROVAL"}), 200
         if submission is not None:
@@ -4007,6 +4018,7 @@ def resolve_onboarding_access():
                     and membership.active
                     and str(activation.get("status") or "").upper() == "ACTIVE"
                     and bool(str(activation.get("activated_by_user_id") or "").strip())
+                    and str(activation.get("activated_by_user_id") or "").strip() != user_id
                 )
                 if legacy_approved:
                     return jsonify({"destination": "dashboard", "code": "ACTIVE_LEGACY_APPROVAL"}), 200
@@ -4047,6 +4059,7 @@ def resolve_onboarding_access():
             legacy_approved = (
                 str(activation.get("status") or "").upper() == "ACTIVE"
                 and bool(str(activation.get("activated_by_user_id") or "").strip())
+                and str(activation.get("activated_by_user_id") or "").strip() != user_id
             )
             submission_approved = (
                 submission is not None

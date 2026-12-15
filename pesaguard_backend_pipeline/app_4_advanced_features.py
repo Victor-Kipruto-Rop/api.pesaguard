@@ -140,7 +140,6 @@ from pesaguard_backend_pipeline.communications.mailer import (
     MailResult,
     OnboardingSavedReminderEmail,
     VerificationStatusEmail,
-    WorkspaceActivatedEmail,
     dispatch_email_template,
     send_account_notice_email,
     send_credentials_changed_email,
@@ -5682,6 +5681,27 @@ def get_onboarding_status():
             id=organization_id,
             tenant_id=tenant_id,
         ).first() if organization_id else None
+        selected_organization_id = str(attributes.get("organization_id") or "").strip()
+        team_organization = session.query(Organization).join(
+            OrganizationMembership,
+            (OrganizationMembership.organization_id == Organization.id)
+            & (OrganizationMembership.tenant_id == Organization.tenant_id),
+        ).filter(
+            Organization.id == selected_organization_id,
+            Organization.tenant_id == tenant_id,
+            Organization.owner_user_id != user_id,
+            OrganizationMembership.user_id == user_id,
+            OrganizationMembership.active.is_(True),
+        ).first() if selected_organization_id else None
+        if team_organization is not None:
+            # Membership never exposes the owner's application or draft, even
+            # when the invited member has an organization-admin role.
+            organization = None
+            organization_id = team_organization.id
+            onboarding_completed = team_organization.status == "active"
+            onboarding_data = _default_onboarding_data(account, display_name)
+            onboarding_data["organization_name"] = team_organization.name
+            onboarding_data["workspace_name"] = team_organization.name
         organization_settings = dict(organization.settings or {}) if organization else {}
         saved_state = organization_settings.get("onboarding_state", {})
         if not isinstance(saved_state, dict):
@@ -5721,7 +5741,10 @@ def get_onboarding_status():
             and str(organization.status or "").strip().lower() == "active"
             and verification_status in {"verified", "not_required"}
         )
-        if submission is not None:
+        if team_organization is not None:
+            activation_status = "ACTIVE" if onboarding_completed else "PENDING_VERIFICATION"
+            verification_status = "not_required" if onboarding_completed else "not_started"
+        elif submission is not None:
             activation_status = (
                 "ACTIVE"
                 if workspace_is_active
@@ -8857,6 +8880,38 @@ def save_onboarding_progress():
                 key for key, value in step_data.items()
                 if previous_data.get(key) != value
             )
+            if correction_submission is not None and changed_fields:
+                requests_for_revision = session.query(OnboardingInformationRequest).filter_by(
+                    submission_id=correction_submission.id,
+                    tenant_id=tenant_id,
+                    organization_id=correction_submission.organization_id,
+                ).all()
+                if requests_for_revision:
+                    fields_by_section = {
+                        "business_information": _ONBOARDING_ORGANIZATION_FIELDS,
+                        "organization_details": _ONBOARDING_ORGANIZATION_FIELDS,
+                        "ownership_contacts": {
+                            "verification_people", "ownership_records", "authorized_representatives",
+                            "submitter_is_director", "primary_contact_name", "primary_contact_title",
+                            "primary_contact_email", "primary_contact_phone",
+                        },
+                        "documents": {"license_sector"},
+                        "mpesa": _ONBOARDING_STEP_FIELDS["sources"],
+                    }
+                    allowed_fields = {"terms_accepted"}
+                    for item in requests_for_revision:
+                        if item.status in {"open", "responded"} and (
+                            (assisted_case_id and item.responsible_party == "representative")
+                            or (not assisted_case_id and item.responsible_party != "representative")
+                        ):
+                            allowed_fields.update(fields_by_section.get(item.section, set()))
+                    if set(changed_fields) - allowed_fields:
+                        return reject(
+                            "onboarding_section_not_requested",
+                            "Only sections listed in your application’s open information requests can be changed.",
+                            "onboarding",
+                            409,
+                        )
             issue = _validate_onboarding_data(merged)
             if issue:
                 return reject("invalid_onboarding_data", issue["message"], issue["field"])
@@ -9428,6 +9483,31 @@ def revoke_onboarding_team_member(member_id: str):
     return jsonify({"member": {"id": member_id, "status": "revoked"}}), 200
 
 
+_INVITED_TEAM_AUTH_ROLES = {"admin": "org-admin", "finance": "operator", "read-only": "read-only"}
+
+
+def _isolated_google_invitee_can_join(session, account, attributes, principal) -> bool:
+    """Only a verified Google-only identity without workspace history may be moved."""
+    return (
+        bool(account.google_sub)
+        and account.status == "active"
+        and re.fullmatch(r"tenant-[0-9a-f]{32}", account.tenant_id) is not None
+        and not account.password_hash
+        and not account.mfa_enabled
+        and not attributes.get("organization_id")
+        and not attributes.get("onboarding_completed")
+        and not attributes.get("onboarding_draft")
+        and not attributes.get("onboarding_current_step")
+        and bool(getattr(principal, "session_id", None))
+        and session.query(PasswordCredential.user_id).filter_by(user_id=account.id).first() is None
+        and session.query(OrganizationMembership.id).filter_by(user_id=account.id).first() is None
+        and session.query(Organization.id).filter_by(tenant_id=account.tenant_id).first() is None
+        and session.query(OnboardingSubmission.id).filter_by(
+            requested_by_user_id=account.id,
+        ).first() is None
+    )
+
+
 @_idempotent_route("/auth/invitations/accept", methods=["POST"])
 @require_auth()
 def accept_organization_invitation():
@@ -9450,14 +9530,19 @@ def accept_organization_invitation():
             attributes = dict(account.attributes or {})
             if not attributes.get("email_verified", False):
                 return _api_error("email_verification_required", "Verify your email before accepting a workspace invitation.", 403)
+            # The unique, high-entropy invitation proof is resolved first; no
+            # target-tenant information or membership is returned before verifying
+            # the account email, invite status, and supported transfer policy.
             invitation = session.query(OrganizationInvitation).filter_by(
                 token_digest=digest,
-                tenant_id=tenant_id,
             ).with_for_update().first()
             if invitation is None or not hmac.compare_digest(invitation.token_digest, digest):
                 return _api_error("invalid_invitation", "This invitation is invalid or expired. Ask the workspace owner for a new one.", 404)
             normalized_email = _normalize_registration_email(account.email)
-            if not normalized_email or not hmac.compare_digest(invitation.email, normalized_email):
+            invited_email = _normalize_registration_email(invitation.email)
+            if not normalized_email or not invited_email or not hmac.compare_digest(
+                invited_email.encode("utf-8"), normalized_email.encode("utf-8"),
+            ):
                 return _api_error("invitation_email_mismatch", "Sign in with the email address that received this invitation.", 403)
             expires_at = invitation.expires_at
             if expires_at.tzinfo is None:
@@ -9467,12 +9552,59 @@ def accept_organization_invitation():
                     invitation.status = "expired"
                     session.commit()
                 return _api_error("invitation_expired", "This invitation is no longer available. Ask the workspace owner for a new one.", 410)
+            switching_tenant = invitation.tenant_id != tenant_id
+            if switching_tenant and (
+                invitation.invitation_type != "team"
+                or invitation.role not in _INVITED_TEAM_AUTH_ROLES
+                or not _isolated_google_invitee_can_join(session, account, attributes, principal)
+            ):
+                return _api_error(
+                    "invitation_workspace_conflict",
+                    "This account cannot be moved to the invited workspace. Contact support.",
+                    409,
+                )
             organization = session.query(Organization).filter_by(
                 id=invitation.organization_id,
-                tenant_id=tenant_id,
-            ).first()
+                tenant_id=invitation.tenant_id,
+            ).with_for_update().first()
             if organization is None:
                 return _api_error("invalid_invitation", "This invitation is no longer available. Ask the workspace owner for a new one.", 404)
+            if switching_tenant and organization.status != "active":
+                return _api_error(
+                    "invitation_workspace_pending",
+                    "This workspace is not active yet. You can return to this invitation after activation.",
+                    409,
+                )
+            if switching_tenant:
+                previous_session = session.query(UserSession).filter_by(
+                    id=principal.session_id,
+                    user_id=user_id,
+                    tenant_id=tenant_id,
+                    active=True,
+                    state="ACTIVE",
+                    authentication_method="google_oidc",
+                ).with_for_update().first()
+                if previous_session is None:
+                    return _api_error("google_sign_in_required", "Sign in with Google before accepting this invitation.", 403)
+                auth_method = previous_session.authentication_method
+                device_id = previous_session.device_id
+                for old_session in session.query(UserSession).filter_by(
+                    user_id=user_id, tenant_id=tenant_id, active=True,
+                ).with_for_update().all():
+                    old_session.state = "REVOKED"
+                    old_session.active = False
+                    old_session.revoked_at = _now_utc()
+                tenant_id = invitation.tenant_id
+                account.tenant_id = tenant_id
+                account.roles = [_INVITED_TEAM_AUTH_ROLES[invitation.role]]
+                account.permissions = AuthRBAC._get_permissions_for_roles(list(account.roles))
+                identity = session.get(UserIdentity, user_id)
+                if identity is not None:
+                    identity.tenant_id = tenant_id
+                attributes["organization_id"] = organization.id
+                attributes["onboarding_completed"] = True
+                account.attributes = attributes
+                flag_modified(account, "attributes")
             onboarding_admin_invitation = invitation.invitation_type == "onboarding_admin"
             membership_role = "owner" if onboarding_admin_invitation else invitation.role
             if onboarding_admin_invitation:
@@ -9513,6 +9645,14 @@ def accept_organization_invitation():
                 if existing is not None:
                     existing.active = False
             else:
+                if attributes.get("organization_id") in {None, "", organization.id}:
+                    attributes["organization_id"] = organization.id
+                    # Team members do not submit a separate application. The
+                    # workspace approval check still blocks all financial access
+                    # until this organization and membership are active.
+                    attributes["onboarding_completed"] = True
+                    account.attributes = attributes
+                    flag_modified(account, "attributes")
                 if existing is None:
                     session.add(OrganizationMembership(
                         id=f"member_{uuid.uuid4().hex[:12]}",
@@ -9555,11 +9695,40 @@ def accept_organization_invitation():
                 f"organization.invitation.accept:{invitation.id}",
             )
             session.commit()
-            return jsonify({
+            response = jsonify({
                 "accepted": True,
                 "organization_id": organization.id,
                 "role": membership_role,
-            }), 200
+                "session_rebind_required": switching_tenant,
+            })
+            if switching_tenant:
+                # The tenant and membership were committed together. New cookies
+                # are only issued for the accepted account and bound to the
+                # target tenant; old sessions were revoked in that transaction.
+                user_agent = request.headers.get("User-Agent")
+                ip_address = get_client_ip(request)
+                try:
+                    access_token, refresh_token, session_id = _issue_refresh_and_access_tokens(
+                        account, device_id, user_agent, ip_address,
+                    )
+                    _create_session_record(
+                        account, session_id, device_id, user_agent, ip_address,
+                        organization_id=organization.id,
+                        authentication_method=auth_method,
+                    )
+                except (AuthenticationUnavailable, SQLAlchemyError, ValueError):
+                    logger.error("Invited Google session could not be reissued (request_id=%s).", _request_id_value())
+                    response = jsonify({
+                        "accepted": True,
+                        "organization_id": organization.id,
+                        "role": membership_role,
+                        "session_rebind_required": True,
+                        "sign_in_required": True,
+                    })
+                else:
+                    _set_auth_refresh_cookie(response, refresh_token)
+                    _set_auth_session_cookie(response, access_token)
+            return response, 200
     except SQLAlchemyError:
         logger.exception("Organization invitation acceptance failed (user_id=%s).", user_id)
         return _api_error("invitation_acceptance_failed", "The invitation could not be accepted. Try again.", 503)
@@ -9568,367 +9737,57 @@ def accept_organization_invitation():
 @_idempotent_route("/auth/onboarding/complete", methods=["POST"])
 @require_auth()
 def complete_onboarding():
+    """Legacy readback only. Review and provisioning are the only activation path."""
     principal = getattr(g, "user", None)
     user_id = str(getattr(principal, "user_id", "") or "").strip()
     tenant_id = str(getattr(principal, "tenant_id", "default") or "default").strip() or "default"
-    payload = request.get_json(silent=True)
-    if (
-        not isinstance(payload, dict)
-        or set(payload) != {"organization_id"}
-        or not isinstance(payload.get("organization_id"), str)
-        or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", payload["organization_id"].strip())
-    ):
+    body = request.get_json(silent=True)
+    organization_id = body.get("organization_id") if isinstance(body, dict) and set(body) == {"organization_id"} else None
+    if not isinstance(organization_id, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", organization_id):
         return _api_error("invalid_organization", "Refresh your workspace details and try again.", 400)
-    requested_organization_id = payload["organization_id"].strip()
-    request_key = str(request.headers.get("Idempotency-Key", "")).strip()
-    if request_key and (len(request_key) > 128 or not re.fullmatch(r"[A-Za-z0-9._:-]+", request_key)):
-        return _api_error("invalid_idempotency_key", "Refresh and try again with a valid idempotency key.", 400)
-
-    organization_id = ""
-    organization_name = ""
-    recipient = ""
-    should_send_notification = False
-    notification_claim_id = ""
-    try:
-        with SessionLocal() as session:
-            with session.begin():
-                account = session.query(UserAccount).filter_by(
-                    id=user_id, tenant_id=tenant_id,
-                ).with_for_update().first()
-                if account is None:
-                    return _api_error("user_not_found", "Authenticated user could not be resolved.", 404)
-                attributes = dict(account.attributes or {})
-                if not attributes.get("email_verified", False):
-                    return _api_error("email_verification_required", "Verify your email before completing onboarding.", 403)
-                verification = attributes.get("organization_verification", {})
-                verification_status = (
-                    str(verification.get("status") or "").strip().lower()
-                    if isinstance(verification, dict) else ""
-                )
-                activation_status = (
-                    "ACTIVE" if verification_status in {"verified", "not_required"}
-                    else "PENDING_VERIFICATION"
-                )
-                saved_organization_id = str(attributes.get("organization_id") or "")
-                if saved_organization_id != requested_organization_id:
-                    return _api_error("workspace_not_found", "The requested workspace could not be found.", 404)
-                organization = session.query(Organization).filter_by(
-                    id=requested_organization_id,
-                    tenant_id=tenant_id,
-                    owner_user_id=user_id,
-                ).with_for_update().first()
-                if organization is None:
-                    return _api_error("workspace_not_found", "The requested workspace could not be found.", 404)
-                membership = session.query(OrganizationMembership).filter_by(
-                    tenant_id=tenant_id,
-                    user_id=user_id,
-                    organization_id=requested_organization_id,
-                    active=True,
-                ).first()
-                if membership is not None and membership.role not in {"owner", "admin"}:
-                    return _api_error("workspace_not_found", "The requested workspace could not be found.", 404)
-                if attributes.get("onboarding_completed", False):
-                    organization_id = organization.id
-                    organization_name = organization.name
-                else:
-                    try:
-                        data = _default_onboarding_data(account, account.username)
-                        data.update(_read_onboarding_draft(attributes))
-                    except (ValueError, TypeError):
-                        return _api_error("onboarding_draft_unavailable", "Saved onboarding data could not be loaded.", 500)
-                    issue = _validate_onboarding_data(data)
-                    if issue:
-                        return _api_error("invalid_onboarding_data", issue["message"], 400, issue)
-                    required_profile_fields = {
-                        "organization_name": "Enter your legal organization name before completing setup.",
-                        "organization_type": "Choose an organization type before completing setup.",
-                        "registration_number": "Enter the business registration number before completing setup.",
-                        "tax_identifier": "Enter the KRA PIN or Tax ID before completing setup.",
-                        "contact_phone": "Enter a valid contact phone number before completing setup.",
-                        "region": "Enter the county or region before completing setup.",
-                        "city": "Enter the town or city before completing setup.",
-                        "workspace_name": "Enter a workspace name before completing setup.",
-                        "workspace_slug": "Set a valid workspace identifier before completing setup.",
-                    }
-                    missing_profile = next(
-                        (field for field in required_profile_fields if not str(data.get(field) or "").strip()),
-                        None,
-                    )
-                    if missing_profile:
-                        issue = {
-                            "field": missing_profile,
-                            "message": required_profile_fields[missing_profile],
-                        }
-                        return _api_error("invalid_onboarding_data", issue["message"], 400, issue)
-                    if not data.get("terms_accepted"):
-                        issue = {"field": "terms_accepted", "message": "Accept the Terms of Service and Privacy Policy to complete setup."}
-                        return _api_error("invalid_onboarding_data", issue["message"], 400, issue)
-                    organization_name = str(data.get("workspace_name") or data["organization_name"]).strip()
-                    slug = str(data.get("workspace_slug") or "").strip().lower()
-                    if not slug:
-                        slug = re.sub(r"[^a-z0-9]+", "-", organization_name.lower()).strip("-") or f"workspace-{user_id[:8].lower()}"
-                    if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", slug):
-                        issue = {"field": "workspace_slug", "message": "Use 1 to 63 lowercase letters, numbers, or hyphens for the workspace identifier."}
-                        return _api_error("invalid_onboarding_data", issue["message"], 400, issue)
-                    duplicate = session.query(Organization).filter_by(tenant_id=tenant_id, slug=slug).first()
-                    if duplicate is not None and duplicate.owner_user_id != user_id:
-                        return _api_error("workspace_slug_unavailable", "This workspace identifier is already in use.", 409, {"field": "workspace_slug"})
-                    organization = organization or duplicate or session.query(Organization).filter_by(
-                        tenant_id=tenant_id, owner_user_id=user_id,
-                    ).with_for_update().first()
-                    if organization is None:
-                        organization = Organization(
-                            id=f"org_{uuid.uuid4().hex[:12]}",
-                            tenant_id=tenant_id,
-                            name=organization_name[:160],
-                            slug=slug,
-                            owner_user_id=user_id,
-                            status="active" if activation_status == "ACTIVE" else "pending_verification",
-                            settings={
-                                "default_currency": data.get("default_currency") or "KES",
-                                "time_zone": data.get("time_zone") or "Africa/Nairobi",
-                                "selected_source_ids": data.get("selected_source_ids", []),
-                                "selected_service_ids": data.get("selected_service_ids", []),
-                                "business_profile": {
-                                    "industry": str(data.get("industry") or "")[:100],
-                                    "organization_type": str(data.get("organization_type") or "")[:80],
-                                    "use_cases": [
-                                        item for item in data.get("use_cases", [])
-                                        if isinstance(item, str)
-                                    ][:20],
-                                },
-                                "onboarding_configuration": encrypt_value({
-                                    "financial_source_configurations": data.get("financial_source_configurations", {}),
-                                    "mpesa_configuration_draft": data.get("mpesa_configuration_draft", {}),
-                                    "reconciliation_draft": data.get("reconciliation_draft"),
-                                    "monthly_volume": data.get("monthly_volume", ""),
-                                    "record_source": data.get("record_source", ""),
-                                }),
-                            },
-                            created_at=_now_utc(),
-                            updated_at=_now_utc(),
-                        )
-                        session.add(organization)
-                        session.flush()
-                    else:
-                        organization.name = organization_name[:160]
-                        organization.slug = slug
-                        organization.status = (
-                            "active" if activation_status == "ACTIVE" else "pending_verification"
-                        )
-                        organization_settings = dict(organization.settings or {})
-                        organization_settings.update({
-                            "default_currency": data.get("default_currency") or "KES",
-                            "time_zone": data.get("time_zone") or "Africa/Nairobi",
-                            "selected_source_ids": data.get("selected_source_ids", []),
-                            "selected_service_ids": data.get("selected_service_ids", []),
-                            "business_profile": {
-                                "industry": str(data.get("industry") or "")[:100],
-                                "organization_type": str(data.get("organization_type") or "")[:80],
-                                "use_cases": [
-                                    item for item in data.get("use_cases", [])
-                                    if isinstance(item, str)
-                                ][:20],
-                            },
-                            "onboarding_configuration": encrypt_value({
-                                "financial_source_configurations": data.get("financial_source_configurations", {}),
-                                "mpesa_configuration_draft": data.get("mpesa_configuration_draft", {}),
-                                "reconciliation_draft": data.get("reconciliation_draft"),
-                                "monthly_volume": data.get("monthly_volume", ""),
-                                "record_source": data.get("record_source", ""),
-                            }),
-                        })
-                        organization.settings = organization_settings
-                    organization_id = organization.id
-                    activated_at = _now_utc().isoformat()
-                    organization_settings = dict(organization.settings or {})
-                    organization_state = _onboarding_state(
-                        data,
-                        "complete",
-                        verification_status,
-                        last_saved_at=activated_at,
-                        activation_status=activation_status,
-                    )
-                    organization_settings["onboarding_state"] = organization_state
-                    organization_settings["activation"] = {
-                        "status": activation_status,
-                        "completed_at": activated_at,
-                        **(
-                            {
-                                "activated_at": activated_at,
-                                "activated_by_user_id": user_id,
-                            }
-                            if activation_status == "ACTIVE" else {}
-                        ),
-                    }
-                    membership = session.query(OrganizationMembership).filter_by(
-                        tenant_id=tenant_id, user_id=user_id, organization_id=organization_id,
-                    ).first()
-                    if membership is None:
-                        membership = OrganizationMembership(
-                            id=f"member_{uuid.uuid4().hex[:12]}",
-                            tenant_id=tenant_id,
-                            user_id=user_id,
-                            organization_id=organization_id,
-                            role="owner",
-                            active=True,
-                            created_at=_now_utc(),
-                        )
-                        session.add(membership)
-                    else:
-                        membership.role = "owner"
-                        membership.active = True
-                    mpesa_integrations = session.query(MpesaIntegration).filter_by(
-                        tenant_id=tenant_id,
-                        organization_id=organization_id,
-                    ).order_by(MpesaIntegration.environment, MpesaIntegration.account_type).all()
-                    organization_settings["dashboard_state"] = {
-                        "currency": organization_settings.get("default_currency") or "KES",
-                        "time_zone": organization_settings.get("time_zone") or "Africa/Nairobi",
-                        "mpesa": {
-                            "configuration_status": "saved" if mpesa_integrations else "not_configured",
-                            "accounts": [
-                                {
-                                    "channel": integration.account_type.lower()
-                                    if integration.account_type in {"PAYBILL", "BUY_GOODS"}
-                                    else "unknown",
-                                    "environment": integration.environment
-                                    if integration.environment in {"sandbox", "production"}
-                                    else "sandbox",
-                                    "connection_status": integration.status
-                                    if integration.status in {"connected", "failed"}
-                                    else "unknown",
-                                }
-                                for integration in mpesa_integrations
-                            ],
-                        },
-                        "security_access": {
-                            "owner_user_id": user_id,
-                            "owner_role": "owner",
-                            "owner_email_verified": True,
-                        },
-                    }
-                    organization.settings = organization_settings
-                    session.add(ActionAuditEntry(
-                        id=f"audit_{uuid.uuid4().hex[:32]}",
-                        tenant_id=tenant_id,
-                        actor=user_id,
-                        action=(
-                            "onboarding.workspace_activated"
-                            if activation_status == "ACTIVE"
-                            else "onboarding.workspace_completed"
-                        ),
-                        category="configuration",
-                        outcome="success",
-                        resource_type="organization",
-                        resource_id=organization_id,
-                        details={
-                            "activation_status": activation_status,
-                            "current_step": "complete",
-                        },
-                        idempotency_key=f"onboarding.complete:{organization_id}",
-                        created_at=_now_utc(),
-                    ))
-                    attributes.update({
-                        "organization_id": organization_id,
-                        "onboarding_completed": True,
-                        "onboarding_current_step": "complete",
-                        "onboarding_activation": {
-                            "status": activation_status,
-                            "completed_at": activated_at,
-                            **(
-                                {"activated_at": activated_at}
-                                if activation_status == "ACTIVE" else {}
-                            ),
-                        },
-                        "onboarding_completion": {
-                            "idempotency_key": request_key or uuid.uuid4().hex,
-                            "organization_id": organization_id,
-                            "completed_at": _now_utc().isoformat(),
-                        },
-                    })
-                recipient = account.email or ""
-                if recipient and activation_status == "ACTIVE":
-                    notification = attributes.get("onboarding_notification", {})
-                    if not isinstance(notification, dict):
-                        notification = {}
-                    claim_is_stale = True
-                    if notification.get("status") == "sending":
-                        try:
-                            claimed_at = datetime.fromisoformat(str(notification.get("claimed_at", "")))
-                            claim_is_stale = _now_utc() - claimed_at >= timedelta(minutes=5)
-                        except ValueError:
-                            claim_is_stale = True
-                    if notification.get("status") != "accepted" and (
-                        notification.get("status") != "sending" or claim_is_stale
-                    ):
-                        notification_claim_id = uuid.uuid4().hex
-                        notification.update({
-                            "status": "sending",
-                            "claim_id": notification_claim_id,
-                            "claimed_at": _now_utc().isoformat(),
-                            "attempt_count": int(notification.get("attempt_count", 0)) + 1,
-                        })
-                        attributes["onboarding_notification"] = notification
-                        account.attributes = attributes
-                        should_send_notification = True
-                elif recipient:
-                    attributes["onboarding_notification"] = {
-                        "status": "skipped",
-                        "reason": "verification_pending",
-                        "updated_at": _now_utc().isoformat(),
-                    }
-                    account.attributes = attributes
-                else:
-                    attributes["onboarding_notification"] = {
-                        "status": "skipped",
-                        "reason": "missing_recipient",
-                        "updated_at": _now_utc().isoformat(),
-                    }
-                    account.attributes = attributes
-        if should_send_notification and recipient:
-            activation_email: WorkspaceActivatedEmail = {
-                "template": "workspace_activated",
-                "to": recipient.strip().lower(),
-                "user_id": user_id,
-                "event_id": organization_id,
-                "workspace_name": organization_name,
-                "dashboard_url": os.getenv("PESAGUARD_APP_URL", "https://app.pesaguard.co.ke").rstrip("/") + "/dashboard",
-            }
-            result = dispatch_email_template(activation_email)
-            with SessionLocal() as session:
-                with session.begin():
-                    account = session.query(UserAccount).filter_by(id=user_id, tenant_id=tenant_id).with_for_update().first()
-                    if account is not None:
-                        attributes = dict(account.attributes or {})
-                        notification = attributes.get("onboarding_notification", {})
-                        if (
-                            isinstance(notification, dict)
-                            and notification.get("claim_id") == notification_claim_id
-                        ):
-                            notification.update({
-                                "status": "accepted" if result.ok else "failed",
-                                "updated_at": _now_utc().isoformat(),
-                                "error_code": None if result.ok else (result.error_code or "EMAIL_DELIVERY_FAILED"),
-                            })
-                            if result.ok:
-                                notification["accepted_at"] = notification["updated_at"]
-                            attributes["onboarding_notification"] = notification
-                            attributes["onboarding_notification_accepted_at"] = (
-                                notification["accepted_at"] if result.ok else None
-                            )
-                            account.attributes = attributes
-            if not result.ok:
-                logger.error("Onboarding completion email delivery failed (user_id=%s, error_code=%s).", user_id, result.error_code or "EMAIL_DELIVERY_FAILED")
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(id=user_id, tenant_id=tenant_id).first()
+        organization = session.query(Organization).filter_by(
+            id=organization_id, tenant_id=tenant_id, owner_user_id=user_id,
+        ).first()
+        attributes = dict(account.attributes or {}) if account else {}
+        if organization is None or attributes.get("organization_id") != organization_id:
+            return _api_error("workspace_not_found", "The requested workspace could not be found.", 404)
+        if not attributes.get("email_verified", False):
+            return _api_error("email_verification_required", "Verify your email before completing onboarding.", 403)
+        if not attributes.get("onboarding_completed", False):
+            return _api_error(
+                "application_submission_required",
+                "Submit your application for review before workspace activation.",
+                409,
+            )
+        submission = session.query(OnboardingSubmission).filter_by(
+            tenant_id=tenant_id,
+            organization_id=organization_id,
+            requested_by_user_id=user_id,
+        ).order_by(OnboardingSubmission.created_at.desc()).first()
+        settings = organization.settings if isinstance(organization.settings, dict) else {}
+        activation = settings.get("activation")
+        reviewed_legacy = (
+            isinstance(activation, dict)
+            and activation.get("status") == "ACTIVE"
+            and bool(activation.get("activated_by_user_id"))
+            and activation["activated_by_user_id"] != user_id
+        )
+        provisioned = (
+            submission is not None
+            and submission.application_status == "ACTIVE"
+            and submission.provisioning_status == "ACTIVE"
+        )
         return jsonify({
             "onboarding_required": False,
             "organization_id": organization_id,
             "onboarding_completed": True,
-            "activation_status": activation_status,
+            "activation_status": (
+                "ACTIVE" if organization.status == "active" and (provisioned or reviewed_legacy)
+                else "PENDING_VERIFICATION"
+            ),
         }), 200
-    except SQLAlchemyError:
-        logger.exception("Atomic onboarding completion failed (user_id=%s).", user_id)
-        return _api_error("onboarding_completion_failed", "Workspace setup could not be completed. Retry safely.", 503)
 
 
 @_idempotent_route("/auth/verify-email/resend", methods=["POST"])

@@ -620,3 +620,158 @@ def test_google_sign_in_reuses_existing_password_account_and_password_signup_can
             session.query(UserIdentity).filter_by(user_id=user_id).delete(synchronize_session=False)
             session.query(UserAccount).filter_by(id=user_id).delete(synchronize_session=False)
             session.commit()
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_code"),
+    [
+        ("active", 200),
+        ("inactive-workspace", 409),
+        ("wrong-email", 403),
+        ("already-started", 409),
+    ],
+)
+def test_first_time_google_team_invitation_rebinds_only_an_eligible_account(
+    client, google_configuration, monkeypatch, case, expected_code,
+):
+    import hashlib
+
+    from fastapi.testclient import TestClient
+
+    from models import Organization, OrganizationInvitation, OrganizationMembership
+    from pesaguard_backend_pipeline.canonical_app import app as canonical_app
+
+    # Flask's context-preserving test client would leak the previous request's
+    # principal into ASGI's WSGI adapter. Production uses a fresh context.
+    client.preserve_context = False
+    suffix = uuid.uuid4().hex
+    email = f"invitee-{suffix}@example.test"
+    subject = f"google-invitee-{suffix}"
+    organization_id = f"org-{suffix}"
+    target_tenant = f"existing-workspace-{suffix}"
+    invite_token = uuid.uuid4().hex
+    monkeypatch.setattr(advanced, "_send_welcome_email_once", lambda *_: None)
+    monkeypatch.setattr(advanced, "_send_login_detected_alert", lambda *_: None)
+    _, state_parameters, cookie_data = _start_flow(client)
+    _mock_token_exchange(monkeypatch, _id_token(nonce=cookie_data["nonce"], email=email, subject=subject))
+    callback = client.get(
+        "/api/v1/auth/google/callback",
+        query_string={"code": "authorization-code", "state": state_parameters["state"][0]},
+        base_url="https://api.pesaguard.co.ke",
+    )
+    assert callback.status_code == 302
+    refresh_cookie = client.get_cookie("pesaguard_refresh_token", domain="pesaguard.co.ke")
+    assert refresh_cookie is not None
+
+    now = datetime.now(UTC)
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(google_sub=subject).one()
+        account_id = account.id
+        original_tenant = account.tenant_id
+        if case == "already-started":
+            account.attributes = {**account.attributes, "onboarding_current_step": "organization"}
+        session.add(Organization(
+            id=organization_id, tenant_id=target_tenant, name="Existing Workspace",
+            slug=f"invited-{suffix}", owner_user_id=f"owner-{suffix}",
+            status="pending_verification" if case == "inactive-workspace" else "active",
+        ))
+        session.add(OrganizationInvitation(
+            id=f"invite-{suffix}", tenant_id=target_tenant, organization_id=organization_id,
+            email="other@example.test" if case == "wrong-email" else email,
+            role="read-only", invitation_type="team", purpose="TEAM_MEMBER",
+            token_digest=hashlib.sha256(invite_token.encode()).hexdigest(),
+            status="pending", invited_by_user_id=f"owner-{suffix}", expires_at=now + timedelta(hours=1),
+        ))
+        session.commit()
+
+    with TestClient(canonical_app, base_url="https://api.pesaguard.co.ke") as api:
+        api.cookies.set("pesaguard_refresh_token", refresh_cookie.value, domain=".pesaguard.co.ke")
+        login = api.post("/api/v1/auth/refresh", json={})
+        assert login.status_code == 200, login.json()
+        old_token = login.json()["access_token"]
+        accepted = api.post(
+            "/api/v1/auth/invitations/accept",
+            headers={"Authorization": f"Bearer {old_token}"},
+            json={"token": invite_token},
+        )
+        assert accepted.status_code == expected_code, accepted.json()
+        if case == "active":
+            assert accepted.json()["session_rebind_required"] is True
+            assert accepted.json().get("sign_in_required") is not True
+            restored = api.post("/api/v1/auth/refresh", json={})
+            assert restored.status_code == 200, restored.json()
+            assert restored.json()["tenant_id"] == target_tenant
+            assert restored.json()["onboarding_completed"] is True
+            headers = {"Authorization": f"Bearer {restored.json()['access_token']}"}
+            principal = advanced.AuthRBAC.verify_token(restored.json()["access_token"])
+            assert principal is not None
+            assert (principal.tenant_id, principal.user_id) == (target_tenant, account_id)
+            with SessionLocal() as lookup:
+                assert lookup.query(UserAccount).filter_by(tenant_id=target_tenant, id=account_id).first() is not None
+            diagnostic_status = api.get("/api/v1/auth/onboarding", headers=headers)
+            assert diagnostic_status.status_code == 200, diagnostic_status.json()
+            access = api.get("/api/v1/auth/onboarding/access-resolution", headers=headers)
+            assert access.status_code == 200, access.json()
+            assert access.json()["code"] == "ACTIVE_MEMBERSHIP"
+            status = api.get("/api/v1/auth/onboarding", headers=headers)
+            assert status.json()["activation_status"] == "ACTIVE"
+            assert "application" not in status.json()
+            assert api.get(
+                "/api/v1/auth/onboarding",
+                headers={"Authorization": f"Bearer {old_token}"},
+            ).status_code == 401, "the old-tenant token must stop working"
+        else:
+            assert not accepted.json().get("accepted")
+
+    with SessionLocal() as session:
+        account = session.get(UserAccount, account_id)
+        invitation = session.get(OrganizationInvitation, f"invite-{suffix}")
+        memberships = session.query(OrganizationMembership).filter_by(user_id=account_id).all()
+        if case == "active":
+            assert account.tenant_id == target_tenant
+            assert account.roles == ["read-only"]
+            assert invitation.status == "accepted"
+            assert len(memberships) == 1 and memberships[0].organization_id == organization_id
+            assert not session.query(UserSession).filter_by(
+                user_id=account_id, tenant_id=original_tenant, active=True,
+            ).first()
+        else:
+            assert account.tenant_id == original_tenant
+            assert invitation.status == "pending"
+            assert not memberships
+
+
+def test_legacy_onboarding_completion_cannot_activate_an_unreviewed_workspace(client, monkeypatch):
+    from models import Organization, OrganizationMembership
+
+    suffix = uuid.uuid4().hex
+    user_id, tenant_id, organization_id = f"owner-{suffix}", f"tenant-{suffix}", f"org-{suffix}"
+    with SessionLocal() as session:
+        session.add(UserAccount(
+            id=user_id, tenant_id=tenant_id, username=user_id, email=f"{user_id}@example.test",
+            roles=["operator"],
+            attributes={
+                "organization_id": organization_id,
+                "email_verified": True,
+                "onboarding_completed": False,
+                "organization_verification": {"status": "verified"},
+            },
+        ))
+        session.add(Organization(
+            id=organization_id, tenant_id=tenant_id, name="Draft Workspace",
+            slug=f"draft-{suffix}", owner_user_id=user_id, status="draft",
+        ))
+        session.commit()
+    token = advanced.AuthRBAC.generate_token(
+        user_id=user_id, username=user_id, tenant_id=tenant_id, roles=["operator"],
+        email_verified=True, onboarding_completed=False,
+    )
+    headers = {"Authorization": f"Bearer {token}"}
+    response = client.post(
+        "/auth/onboarding/complete", headers=headers, json={"organization_id": organization_id},
+    )
+    assert response.status_code == 409
+    assert response.get_json()["error"]["code"] == "application_submission_required"
+    with SessionLocal() as session:
+        assert session.get(Organization, organization_id).status == "draft"
+        assert not session.query(OrganizationMembership).filter_by(user_id=user_id).first()

@@ -49,6 +49,12 @@ Session idle and absolute limits are enforced by the API: standard roles default
 
 Configure role-specific limits with `PESAGUARD_SESSION_STANDARD_IDLE_TIMEOUT_MINUTES`, `PESAGUARD_SESSION_STANDARD_ABSOLUTE_TIMEOUT_HOURS`, `PESAGUARD_SESSION_ADMIN_IDLE_TIMEOUT_MINUTES`, `PESAGUARD_SESSION_ADMIN_ABSOLUTE_TIMEOUT_HOURS`, `PESAGUARD_SESSION_TRUSTED_IDLE_TIMEOUT_HOURS`, and `PESAGUARD_SESSION_TRUSTED_ABSOLUTE_TIMEOUT_DAYS`. Values must be positive integers within the defaults/maximums shown above.
 
+### Workspace onboarding and access
+
+- A verified first-time Google identity starts or resumes an onboarding draft, not a workspace session with financial access. A matching team invitation can be explicitly accepted. An isolated Google-only account can join the invitation’s active tenant; existing workspace or draft accounts are not automatically moved.
+- Submit an organization application using `POST /auth/onboarding/submissions`. This queues review and the submission confirmation. While waiting for review or provisioning, sign-in stays available and returns the applicant to Application Status. The older `POST /auth/onboarding/complete` route reports completion for existing applications only; it cannot activate a draft.
+- A structured information request authorizes edits to the requested sections. Optional M-Pesa configuration may be skipped and completed after activation. No financial access is granted before authoritative approval and activation or an active membership in an already-active workspace.
+
 ### Registration behavior for existing accounts
 
 `POST /auth/register` normalizes email addresses before looking up an account. A new account is created unverified and returns `201` with status `NEW_REGISTRATION`. An existing unverified account returns `200` with status `UNVERIFIED_ACCOUNT_RESUMED`; registration updates are staged until the latest verification code is accepted. An existing verified account returns `409` with error code `EMAIL_ALREADY_VERIFIED` and does not change the account. Clients should keep the user on the registration form and offer sign-in and password-reset links for that conflict.

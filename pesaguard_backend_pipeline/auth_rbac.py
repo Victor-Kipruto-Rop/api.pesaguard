@@ -2267,6 +2267,7 @@ def _workspace_approval_is_granted(user: User) -> bool:
                 str(activation.get("status") or "").upper() == "ACTIVE"
                 and isinstance(activation.get("activated_by_user_id"), str)
                 and bool(activation.get("activated_by_user_id").strip())
+                and activation["activated_by_user_id"].strip() != user.user_id
             )
             if legacy_approved:
                 return True
