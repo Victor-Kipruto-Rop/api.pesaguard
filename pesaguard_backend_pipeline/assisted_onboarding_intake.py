@@ -17,6 +17,7 @@ from communications.application.email_service import EmailService
 from communications.core.enums import CommunicationChannel, CommunicationPriority
 from communications.core.interfaces import CommunicationProvider, NotificationRequest
 from communications.providers.factory import build_default_provider_for_channel
+from email_branding import render_email_action
 from flask import Blueprint, current_app, jsonify, request
 from models import (
     AssistedOnboardingCase,
@@ -516,7 +517,7 @@ def _queue_request_emails(
                 f"<p><strong>Organization:</strong> {html.escape(record.organization_name)}</p>"
                 f"<p><strong>Contact:</strong> {html.escape(record.full_name)}</p>"
                 f"<p><strong>Email:</strong> {html.escape(record.work_email)}</p>"
-                f'<p><a href="{html.escape(admin_url, quote=True)}">Open the Operations workspace</a></p>'
+                + render_email_action("Open the Operations workspace", admin_url)
             ),
             "assisted_onboarding_operations_request",
             f"assisted-request:{record.id}:operations",
@@ -538,8 +539,8 @@ def _queue_request_emails(
                 "<p>Your request has been received. The PesaGuard team will review your request and contact you using your preferred contact method.</p>"
                 f"<p>Reference: <strong>{html.escape(record.reference_number)}</strong></p>"
                 f"<h3>Request summary</h3><ul>{summary_markup}</ul>"
-                f'<p><a href="{html.escape(track_url, quote=True)}" style="display:inline-block;background:#2cb34a;color:#15392d;padding:12px 20px;border-radius:8px;font-weight:700;text-decoration:none;">Track My Request</a></p>'
-                "<p>Approval is required before tenant dashboard access is available.</p><p>PesaGuard</p>"
+                + render_email_action("Track My Request", track_url)
+                + "<p>Approval is required before tenant dashboard access is available.</p><p>PesaGuard</p>"
             ),
             "assisted_onboarding_request_acknowledgement",
             f"assisted-request:{record.id}:requester",
@@ -656,7 +657,7 @@ def _queue_customer_update_email(
                     "<h2>Customer added information</h2>"
                     f"<p>New information was added to request <strong>{html.escape(reference)}</strong> "
                     f"for {html.escape(organization_name)}.</p>"
-                    f'<p><a href="{html.escape(admin_url, quote=True)}">Open the Operations workspace</a></p>'
+                    + render_email_action("Open the Operations workspace", admin_url)
                 ),
                 purpose="assisted_onboarding_customer_update",
                 idempotency_key=f"assisted-request:{request_id}:customer-update:{update_id}",
@@ -734,8 +735,8 @@ def _enqueue_customer_status_email(
             "<p>PesaGuard Operations updated your assisted onboarding request.</p>"
             f"<p><strong>Status:</strong> {html.escape(status_label)}</p>"
             f"<p>{html.escape(update)}</p>"
-            f'<p><a href="{html.escape(track_url, quote=True)}">Track your request securely</a></p>'
-            "<p>PesaGuard</p>"
+            + render_email_action("Track your request securely", track_url)
+            + "<p>PesaGuard</p>"
         ),
         purpose="assisted_onboarding_request_status_update",
         idempotency_key=f"assisted-request:{item.id}:review:{update_id}",
@@ -780,8 +781,8 @@ def _queue_tracking_link_email(
                     "<p>A secure link was requested for your PesaGuard request. "
                     "Use the link below to view its current status.</p>"
                     f"<p>Reference: <strong>{html.escape(item.reference_number)}</strong></p>"
-                    f'<p><a href="{html.escape(track_url, quote=True)}">Track your request securely</a></p>'
-                    "<p>If you did not request this link, you can ignore this message.</p><p>PesaGuard</p>"
+                    + render_email_action("Track your request securely", track_url)
+                    + "<p>If you did not request this link, you can ignore this message.</p><p>PesaGuard</p>"
                 ),
                 purpose="assisted_onboarding_tracking_link",
                 idempotency_key=f"assisted-request:{item.id}:tracking-link:{minute_key}",

@@ -20,12 +20,12 @@ from .core.interfaces import NotificationRequest
 from .providers.factory import build_resend_email_provider, build_smtp_email_provider
 
 if TYPE_CHECKING:
-    from pesaguard_backend_pipeline.email_branding import render_branded_email
+    from pesaguard_backend_pipeline.email_branding import render_branded_email, render_email_action
 else:
     try:
-        from ..email_branding import render_branded_email
+        from ..email_branding import render_branded_email, render_email_action
     except ImportError:
-        from email_branding import render_branded_email
+        from email_branding import render_branded_email, render_email_action
 
 logger = logging.getLogger("pesaguard.communications.mailer")
 
@@ -534,16 +534,7 @@ def _account_security_url() -> str:
 
 
 def _email_action_button(label: str, url: str) -> str:
-    safe_label = html.escape(label, quote=True)
-    safe_url = html.escape(url, quote=True)
-    return (
-        '<table role="presentation" cellspacing="0" cellpadding="0" border="0" '
-        'style="border-collapse:collapse;"><tr><td align="center" bgcolor="#145c3d" '
-        'style="background-color:#145c3d;border-radius:7px;">'
-        f'<a href="{safe_url}" style="display:inline-block;padding:13px 20px;color:#ffffff;'
-        'font-family:Arial,Helvetica,sans-serif;font-size:14px;font-weight:700;'
-        f'text-decoration:none;">{safe_label}</a></td></tr></table>'
-    )
+    return render_email_action(label, url)
 
 
 def _safe_policy_url(value: str) -> str:
@@ -689,8 +680,8 @@ def render_application_submission_confirmation(
         '<p style="margin:0 0 22px;">Our team will review the information and documents submitted. '
         "You can follow your application's progress at any time using the button below.</p>"
         '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" '
-        'style="width:100%;border:1px solid #e1e9e4;border-radius:10px;border-collapse:separate;'
-        'border-spacing:0;background-color:#f8fbf9;">'
+        'style="width:100%;border:1px solid #dce8dd;border-radius:12px;border-collapse:separate;'
+        'border-spacing:0;background-color:#f6fbf7;">'
         f"{detail_rows}"
         '<tr><td style="padding:11px 14px;color:#52635a;font-size:13px;line-height:1.5;">'
         'M-Pesa configuration</td><td align="right" style="padding:11px 14px;color:#173a2a;'
@@ -699,8 +690,8 @@ def render_application_submission_confirmation(
         '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" '
         'style="width:100%;"><tr><td align="center" style="padding:26px 0;">'
         '<table role="presentation" cellspacing="0" cellpadding="0" border="0" '
-        'style="width:100%;max-width:320px;"><tr><td align="center" bgcolor="#145c3d" '
-        'style="background-color:#145c3d;border-radius:8px;">'
+        'style="width:100%;max-width:320px;"><tr><td align="center" bgcolor="#15392d" '
+        'style="background-color:#15392d;border-radius:999px;mso-padding-alt:15px 20px;">'
         f'<a href="{tracking_safe}" aria-label="Track application progress for {reference_safe}" '
         'style="display:block;padding:15px 20px;color:#ffffff;font-family:Arial,Helvetica,sans-serif;'
         'font-size:15px;line-height:20px;font-weight:700;text-decoration:none;">'
@@ -1108,8 +1099,8 @@ def _verification_email_content(code: str, expires_in_minutes: int, title: str) 
         "Enter this 6-digit verification code to confirm your email address and continue "
         "setting up your PesaGuard workspace.</p>"
         '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" '
-        'style="width:100%;border-collapse:collapse;"><tr><td align="center" '
-        'style="padding:21px 12px;background-color:#eaf7f0;border:1px solid #cfe9da;'
+        'style="width:100%;border-collapse:separate;border-spacing:0;"><tr><td align="center" bgcolor="#e8f4eb" '
+        'style="padding:21px 12px;background-color:#e8f4eb;border:1px solid #d1e8d5;'
         'border-radius:10px;">'
         f'<span style="color:#145c3d;font-family:Arial,Helvetica,sans-serif;font-size:34px;'
         f'font-weight:700;letter-spacing:9px;line-height:1.2;font-variant-numeric:tabular-nums;">'
@@ -1230,13 +1221,8 @@ def send_password_reset_email(
     markup = _layout(
         "Reset your password",
         '<p>If you requested a password reset for a PesaGuard account, use the button below.</p>'
-        '<table role="presentation" cellspacing="0" cellpadding="0"><tr>'
-        '<td align="center" bgcolor="#145c3d" style="background-color:#145c3d;border-radius:7px">'
-        f'<a href="{escaped_url}" style="display:inline-block;padding:13px 20px;'
-        'border-radius:7px;background-color:#145c3d;color:#ffffff;font-family:Arial,Helvetica,sans-serif;'
-        'font-size:14px;line-height:1.2;font-weight:700;text-decoration:none">Reset your password</a>'
-        "</td></tr></table>"
-        f'<p style="margin:20px 0 0;color:#40584b;font-size:14px;line-height:1.6;">'
+        + render_email_action("Reset your password", safe_reset_url)
+        + f'<p style="margin:20px 0 0;color:#40584b;font-size:14px;line-height:1.6;">'
         f"This link expires in {expires_in_minutes} minutes and can only be used once.</p>"
         '<p style="margin:12px 0 0;color:#40584b;font-size:14px;line-height:1.6;">'
         "If you did not request a password reset, you can safely ignore this email.</p>"
@@ -1331,7 +1317,6 @@ def send_welcome_onboarding_email(
     recipient_name = _plain_label(full_name or first_name or "there") or "there"
     safe_name = html.escape(recipient_name, quote=True)
     workspace_url = _safe_workspace_url(dashboard_url)
-    safe_url = html.escape(workspace_url, quote=True)
     subject = "Welcome to PesaGuard"
     steps = (
         ("Organization Profile", "Add your organization and workspace details."),
@@ -1373,14 +1358,8 @@ def send_welcome_onboarding_email(
         '<p style="margin:7px 0 22px;color:#40584b;font-size:14px;line-height:1.6;">'
         "After submitting, track your application in PesaGuard. The dashboard opens once your "
         "application is approved and your workspace is activated.</p>"
-        '<table role="presentation" cellspacing="0" cellpadding="0" border="0" '
-        'style="border-collapse:collapse;"><tr><td align="center" bgcolor="#145c3d" '
-        'style="background-color:#145c3d;border-radius:7px;">'
-        f'<a href="{safe_url}" style="display:inline-block;padding:13px 20px;color:#ffffff;'
-        'font-family:Arial,Helvetica,sans-serif;font-size:14px;font-weight:700;line-height:1.2;'
-        'text-decoration:none;">Continue workspace setup</a>'
-        '</td></tr></table>'
-        '<p style="margin:20px 0 0;color:#52635a;font-size:12px;line-height:1.6;">'
+        + render_email_action("Continue workspace setup", workspace_url)
+        + '<p style="margin:20px 0 0;color:#52635a;font-size:12px;line-height:1.6;">'
         "For your security, never share your password or verification code with anyone.</p>",
         preheader="Your account is ready. Start your PesaGuard workspace application.",
         eyebrow="Welcome to PesaGuard",
@@ -1695,13 +1674,8 @@ def send_team_invite_email(
         "You've been invited",
         f"<p>{safe_inviter} invited you to join <strong>{safe_workspace}</strong> on PesaGuard "
         f"as <strong>{safe_role}</strong>.</p>"
-        '<table role="presentation" cellspacing="0" cellpadding="0" border="0" '
-        'style="border-collapse:collapse;"><tr><td align="center" bgcolor="#145c3d" '
-        'style="background-color:#145c3d;border-radius:7px;">'
-        f'<a href="{safe_url}" style="display:inline-block;padding:13px 20px;color:#ffffff;'
-        'font-family:Arial,Helvetica,sans-serif;font-size:14px;font-weight:700;'
-        'text-decoration:none;">Accept invitation</a></td></tr></table>'
-        f'<p style="margin:18px 0 0;color:#40584b;font-size:14px;line-height:1.6;">'
+        + render_email_action("Accept invitation", safe_invite_url)
+        + f'<p style="margin:18px 0 0;color:#40584b;font-size:14px;line-height:1.6;">'
         f"This invitation expires in {expires_in_days} days.</p>"
         '<p style="margin:12px 0 0;color:#52635a;font-size:12px;line-height:1.6;">'
         f"If the button does not work, copy and paste this link: <a href=\"{safe_url}\" "
