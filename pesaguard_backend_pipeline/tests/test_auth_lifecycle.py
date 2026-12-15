@@ -56,6 +56,7 @@ from models import (
     UserSession,
 )
 from werkzeug.exceptions import BadRequest
+from workspace_activation_fixtures import record_approval, seed_application, seed_provisioned_application
 
 TEST_PASSWORD = "Tamarind-Cobalt-451!Quartz"
 
@@ -610,9 +611,7 @@ def test_workspace_approval_requires_admin_activation_and_active_membership():
 
         assert _workspace_approval_is_granted(principal) is False
 
-        # The legacy administrator approval workflow records an explicit
-        # activation actor on the organization instead of advancing the
-        # centralized submission provisioning fields.
+        # A settings marker is not a substitute for canonical staff approval.
         with SessionLocal() as session:
             organization = session.query(Organization).filter_by(
                 id=organization_id,
@@ -625,7 +624,7 @@ def test_workspace_approval_requires_admin_activation_and_active_membership():
                 },
             }
             session.commit()
-        assert _workspace_approval_is_granted(principal) is True
+        assert _workspace_approval_is_granted(principal) is False
 
         with SessionLocal() as session:
             organization = session.query(Organization).filter_by(
@@ -639,6 +638,13 @@ def test_workspace_approval_requires_admin_activation_and_active_membership():
             ).one()
             submission.application_status = "ACTIVE"
             submission.provisioning_status = "ACTIVE"
+            submission.organization_verification_status = "VERIFIED"
+            session.commit()
+        assert _workspace_approval_is_granted(principal) is False
+
+        with SessionLocal() as session:
+            submission = session.get(OnboardingSubmission, submission_id)
+            record_approval(session, submission)
             session.commit()
         assert _workspace_approval_is_granted(principal) is True
 
@@ -653,6 +659,9 @@ def test_workspace_approval_requires_admin_activation_and_active_membership():
         assert _workspace_approval_is_granted(principal) is False
     finally:
         with SessionLocal() as session:
+            session.query(OnboardingApplicationDecision).filter_by(
+                submission_id=submission_id, tenant_id=tenant_id,
+            ).delete()
             session.query(OnboardingSubmission).filter_by(
                 id=submission_id,
                 tenant_id=tenant_id,
@@ -777,10 +786,26 @@ def test_access_resolution_keeps_unapproved_owner_on_status_until_admin_activati
             g.user = applicant
             response = onboarding_workflow_routes.resolve_onboarding_access()
             body = response[0].get_json() if isinstance(response, tuple) else response.get_json()
+            assert body["destination"] == "pending_admin_approval"
+
+        with SessionLocal() as session:
+            seed_provisioned_application(session, tenant_id, organization_id, user_id)
+            session.commit()
+        with app.test_request_context(
+            "/auth/onboarding/access-resolution",
+            method="GET",
+            headers={"Authorization": "Bearer test"},
+        ):
+            g.user = applicant
+            response = onboarding_workflow_routes.resolve_onboarding_access()
+            body = response[0].get_json() if isinstance(response, tuple) else response.get_json()
             assert body["destination"] == "dashboard"
-            assert body["code"] == "ACTIVE_LEGACY_APPROVAL"
+            assert body["code"] == "ACTIVE"
     finally:
         with SessionLocal() as session:
+            session.query(OnboardingApplicationDecision).filter_by(tenant_id=tenant_id, organization_id=organization_id).delete()
+            session.query(OnboardingSubmission).filter_by(tenant_id=tenant_id, organization_id=organization_id).delete()
+            session.query(OrganizationApproval).filter_by(tenant_id=tenant_id, organization_id=organization_id).delete()
             session.query(OrganizationMembership).filter_by(
                 tenant_id=tenant_id,
                 user_id=user_id,
@@ -1852,10 +1877,33 @@ def test_onboarding_progress_resumes_and_completion_is_idempotent(client, monkey
         headers=completion_headers,
         json=activation_payload,
     )
-    assert first.status_code == 200, first.get_data(as_text=True)
-    assert second.status_code == 200
-    assert first.get_json()["organization_id"] == second.get_json()["organization_id"]
+    assert first.status_code == second.status_code == 409
+    assert first.get_json()["error"]["code"] == second.get_json()["error"]["code"] == "application_submission_required"
     assert [payload["template"] for payload in email_payloads] == ["onboarding_saved_reminder"]
+
+    # The legacy completion route must not create the submission or change a
+    # draft. Seed persisted submission facts for the following readback checks.
+    with SessionLocal() as session:
+        applicant = session.get(UserAccount, user_id)
+        organization = session.get(Organization, organization_id)
+        assert applicant.attributes["onboarding_completed"] is False
+        assert organization.status == "draft"
+        assert session.query(OnboardingSubmission).filter_by(
+            tenant_id=tenant_id, organization_id=organization_id,
+        ).first() is None
+        seed_application(session, tenant_id, organization_id, user_id, verification="SUBMITTED")
+        applicant.attributes = {
+            **applicant.attributes, "onboarding_completed": True, "onboarding_current_step": "complete",
+            "onboarding_activation": {"status": "PENDING_VERIFICATION"},
+        }
+        organization.status = "pending_verification"
+        session.commit()
+    readback_headers = {**headers, "Idempotency-Key": str(uuid.uuid4())}
+    for _ in range(2):
+        readback = client.post("/auth/onboarding/complete", headers=readback_headers, json=activation_payload)
+        assert readback.status_code == 200, readback.get_json()
+        assert readback.get_json()["organization_id"] == organization_id
+        assert readback.get_json()["activation_status"] == "PENDING_VERIFICATION"
     with SessionLocal() as session:
         organizations = session.query(Organization).filter_by(
             tenant_id=tenant_id, owner_user_id=user_id,
@@ -1873,19 +1921,6 @@ def test_onboarding_progress_resumes_and_completion_is_idempotent(client, monkey
         assert account.attributes["onboarding_current_step"] == "complete"
         assert account.attributes["onboarding_activation"]["status"] == "PENDING_VERIFICATION"
         assert account.attributes["organization_verification"]["status"] == "review_required"
-        dashboard_state = organizations[0].settings["dashboard_state"]
-        assert dashboard_state["currency"] == "KES"
-        assert dashboard_state["time_zone"] == "Africa/Nairobi"
-        assert dashboard_state["mpesa"] == {
-            "configuration_status": "not_configured",
-            "accounts": [],
-        }
-        assert dashboard_state["security_access"] == {
-            "owner_user_id": user_id,
-            "owner_role": "owner",
-            "owner_email_verified": True,
-        }
-        assert "credentials" not in repr(dashboard_state).lower()
     final = client.get("/auth/onboarding", headers=headers).get_json()
     assert final["onboarding_required"] is False
     assert final["current_step"] == "complete"
@@ -1920,8 +1955,8 @@ def test_onboarding_progress_resumes_and_completion_is_idempotent(client, monkey
     ):
         g.user = refreshed_principal
         read_response, read_status = protected_dashboard_action()
-    assert read_status == 200
-    assert read_response == {"ok": True}
+    assert read_status == 403
+    assert read_response.get_json()["code"] == "ACCOUNT_PENDING_APPROVAL"
 
     with app.test_request_context(
         "/api/v1/integrations/mpesa/connect",
@@ -1931,7 +1966,7 @@ def test_onboarding_progress_resumes_and_completion_is_idempotent(client, monkey
         g.user = refreshed_principal
         blocked_financial_write, blocked_status = protected_dashboard_action()
     assert blocked_status == 403
-    assert blocked_financial_write.get_json()["code"] == "ORGANIZATION_VERIFICATION_REQUIRED"
+    assert blocked_financial_write.get_json()["code"] == "ACCOUNT_PENDING_APPROVAL"
 
     foreign_email = f"foreign-{uuid.uuid4().hex}@example.com"
     foreign_tenant = f"foreign-{uuid.uuid4().hex[:8]}"
@@ -2012,6 +2047,23 @@ def test_onboarding_progress_resumes_and_completion_is_idempotent(client, monkey
             tenant_id=tenant_id,
             user_id=target_user_id,
         ).one().id
+    denied_while_pending = client.patch(
+        f"/auth/onboarding/team/members/{member_id}", headers=headers, json={"role": "read-only"},
+    )
+    assert denied_while_pending.status_code == 403
+    with SessionLocal() as session:
+        organization = session.get(Organization, organization_id)
+        account = session.get(UserAccount, user_id)
+        submission = session.query(OnboardingSubmission).filter_by(
+            tenant_id=tenant_id, organization_id=organization_id,
+        ).one()
+        organization.status = "active"
+        account.attributes = {**account.attributes, "organization_verification": {"status": "verified"}}
+        submission.application_status = "ACTIVE"
+        submission.provisioning_status = "ACTIVE"
+        submission.organization_verification_status = "VERIFIED"
+        record_approval(session, submission)
+        session.commit()
     role_change = client.patch(
         f"/auth/onboarding/team/members/{member_id}",
         headers=headers,
@@ -2039,6 +2091,9 @@ def test_onboarding_progress_resumes_and_completion_is_idempotent(client, monkey
         session.query(OrganizationMembership).filter_by(user_id=target_user_id, tenant_id=tenant_id).delete()
         session.query(UserAccount).filter_by(id=target_user_id, tenant_id=tenant_id).delete()
         session.query(OrganizationMembership).filter_by(user_id=user_id, tenant_id=tenant_id).delete()
+        session.query(OnboardingApplicationDecision).filter_by(organization_id=organization_id, tenant_id=tenant_id).delete()
+        session.query(OnboardingSubmission).filter_by(organization_id=organization_id, tenant_id=tenant_id).delete()
+        session.query(OrganizationApproval).filter_by(organization_id=organization_id, tenant_id=tenant_id).delete()
         session.query(Organization).filter_by(owner_user_id=user_id, tenant_id=tenant_id).delete()
         session.query(UserSession).filter_by(user_id=user_id, tenant_id=tenant_id).delete()
         session.query(UserIdentity).filter_by(email=email, tenant_id=tenant_id).delete()

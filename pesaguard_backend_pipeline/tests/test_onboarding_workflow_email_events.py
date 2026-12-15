@@ -19,6 +19,7 @@ from models import (
     UserAccount,
 )
 from pesaguard_backend_pipeline import onboarding_workflow_routes as routes
+from workspace_activation_fixtures import record_approval
 
 
 @pytest.fixture
@@ -442,13 +443,15 @@ def test_provisioning_retries_latest_application_and_does_not_reuse_old_success(
         old.created_at = datetime.now(timezone.utc) - timedelta(days=1)
         latest_reference = f"PG-{uuid4().hex[:12].upper()}"
         latest_id = f"submission-{uuid4().hex[:16]}"
-        session.add(OnboardingSubmission(
+        latest = OnboardingSubmission(
             id=latest_id, tenant_id=tenant_id, organization_id=organization_id,
             requested_by_user_id=user_id, application_reference=latest_reference, application_status="APPROVED",
             organization_verification_status="VERIFIED", status="approved",
             activation_workflow_id=old.activation_workflow_id,
             idempotency_key=f"new-{latest_id}",
-        ))
+        )
+        session.add(latest)
+        record_approval(session, latest)
         job_id = f"provision-{uuid4().hex[:16]}"
         session.add(OnboardingProvisioningJob(
             id=job_id, tenant_id=tenant_id, organization_id=organization_id,

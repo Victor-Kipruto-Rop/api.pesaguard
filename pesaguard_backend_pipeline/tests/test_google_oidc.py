@@ -648,6 +648,7 @@ def test_first_time_google_team_invitation_rebinds_only_an_eligible_account(
 
     from models import Organization, OrganizationInvitation, OrganizationMembership
     from pesaguard_backend_pipeline.canonical_app import app as canonical_app
+    from workspace_activation_fixtures import seed_provisioned_application
 
     # Flask's context-preserving test client would leak the previous request's
     # principal into ASGI's WSGI adapter. Production uses a fresh context.
@@ -684,6 +685,8 @@ def test_first_time_google_team_invitation_rebinds_only_an_eligible_account(
             status="pending_verification" if case == "inactive-workspace" else "active",
             settings={"activation": {"status": "ACTIVE", "activated_by_user_id": "staff-reviewer"}},
         ))
+        if case != "inactive-workspace":
+            seed_provisioned_application(session, target_tenant, organization_id, f"owner-{suffix}")
         session.add(OrganizationInvitation(
             id=f"invite-{suffix}", tenant_id=target_tenant, organization_id=organization_id,
             email="other@example.test" if case == "wrong-email" else email,

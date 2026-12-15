@@ -10,6 +10,7 @@ import pytest
 import app_4_advanced_features as api
 from auth_rbac import AuthRBAC, User, _workspace_approval_is_granted
 from models import Organization, OrganizationInvitation, OrganizationMembership, UserAccount
+from workspace_activation_fixtures import seed_provisioned_application
 
 
 def seed_invitation(*, status="pending", approved=True):
@@ -22,6 +23,8 @@ def seed_invitation(*, status="pending", approved=True):
             status="active", settings={"activation": {"status": "ACTIVE",
                       "activated_by_user_id": "staff-approved" if approved else "original-owner"}},
         ))
+        if approved:
+            seed_provisioned_application(session, tenant, organization_id, "original-owner")
         session.add(OrganizationInvitation(
             id=f"invite-{key}", tenant_id=tenant, organization_id=organization_id, email=email, role="read-only",
             token_digest=hashlib.sha256(token.encode()).hexdigest(), status=status, purpose="TEAM_MEMBER",

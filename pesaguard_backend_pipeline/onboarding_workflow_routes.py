@@ -15,7 +15,7 @@ from flask import Blueprint, g, jsonify, request
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
-from auth_rbac import AuthenticationUnavailable, AuthRBAC, get_current_user, require_auth, workspace_has_confirmed_activation
+from auth_rbac import AuthenticationUnavailable, AuthRBAC, get_current_user, require_auth, workspace_has_confirmed_activation, workspace_has_staff_approval
 from rate_limiter import rate_limit
 from pesaguard_backend_pipeline.communications.onboarding_events import enqueue_onboarding_event_email
 from pesaguard_backend_pipeline.data_protection import decrypt_value, encrypt_value
@@ -748,6 +748,11 @@ def _activate_workspace(session, submission: OnboardingSubmission, actor_user_id
     if submission.application_status != "APPROVED":
         return False
     if submission.organization_verification_status not in {"VERIFIED", "NOT_REQUIRED"}:
+        return False
+    # The decision and activation may commit together. Flush before checking
+    # the latest staff decision, including sessions configured without autoflush.
+    session.flush()
+    if not workspace_has_staff_approval(session, organization, submission):
         return False
 
     now = _now()

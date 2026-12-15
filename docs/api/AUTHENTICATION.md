@@ -45,9 +45,11 @@ The following paths are registered in the authentication Flask application. Unle
 | POST | `/auth/verify-email` |
 | POST | `/auth/verify-email/resend` |
 
-Session idle and absolute limits are enforced by the API: standard roles default to 30 minutes idle and 12 hours absolute; administrators and workspace owners default to 15 minutes idle and 8 hours absolute. An MFA-verified trusted device may use up to 7 days idle and 30 days absolute, with trust itself expiring after 30 days. The configured limits cannot exceed those maximums. Authenticated read requests do not extend idle expiry; clients renew it through `POST /auth/sessions/{session_id}/renew` after observed user activity. Renewal never extends the absolute expiry.
+The API enforces a 30-minute idle limit and a 12-hour absolute limit for standard sessions, and a 15-minute idle limit and an 8-hour absolute limit for workspace owners, workspace administrators and platform administrators. The absolute window starts at sign-in. Device trust does not extend either window. Previously stored session windows are clamped to these limits; a shorter existing window remains in effect.
 
-Configure role-specific limits with `PESAGUARD_SESSION_STANDARD_IDLE_TIMEOUT_MINUTES`, `PESAGUARD_SESSION_STANDARD_ABSOLUTE_TIMEOUT_HOURS`, `PESAGUARD_SESSION_ADMIN_IDLE_TIMEOUT_MINUTES`, `PESAGUARD_SESSION_ADMIN_ABSOLUTE_TIMEOUT_HOURS`, `PESAGUARD_SESSION_TRUSTED_IDLE_TIMEOUT_HOURS`, and `PESAGUARD_SESSION_TRUSTED_ABSOLUTE_TIMEOUT_DAYS`. Values must be positive integers within the defaults/maximums shown above.
+Reads, polling and token refresh do not count as browser activity. To renew idle time for the current session, the dashboard sends `POST /auth/sessions/{session_id}/renew` with `{"activity":"user_interaction"}` after deliberate foreground activity. Renewal cannot move the absolute deadline. Auth and renewal responses expose `session_idle_expires_at`, `session_absolute_expires_at`, and `session_deadlines_observed_at` so clients can warn before either limit. Once a session expires, the user signs in again and completes their enrolled MFA when required.
+
+Positive values in `PESAGUARD_SESSION_STANDARD_IDLE_TIMEOUT_MINUTES`, `PESAGUARD_SESSION_STANDARD_ABSOLUTE_TIMEOUT_HOURS`, `PESAGUARD_SESSION_ADMIN_IDLE_TIMEOUT_MINUTES`, and `PESAGUARD_SESSION_ADMIN_ABSOLUTE_TIMEOUT_HOURS` can shorten these windows. Larger legacy settings are clamped; the former trusted-device session timeout settings are no longer used.
 
 ### Workspace onboarding and access
 

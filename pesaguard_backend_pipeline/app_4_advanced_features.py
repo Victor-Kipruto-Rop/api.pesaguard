@@ -65,7 +65,7 @@ from werkzeug.exceptions import HTTPException
 
 from pesaguard_backend_pipeline.webhook_manager import WebhookManager
 from pesaguard_backend_pipeline.communications.lifecycle_routes import create_lifecycle_blueprint
-from pesaguard_backend_pipeline.auth_rbac import AuthenticationUnavailable, AuthRBAC, IdentityAccessService, RefreshTokenRotationInProgress, _jwt_signing_key, configure_revocation_store, require_auth, require_tenant_access, require_resource_access, get_current_user, session_policy_for_roles, workspace_has_confirmed_activation
+from pesaguard_backend_pipeline.auth_rbac import AuthenticationUnavailable, AuthRBAC, IdentityAccessService, RefreshTokenRotationInProgress, _jwt_signing_key, configure_revocation_store, require_auth, require_tenant_access, require_resource_access, get_current_user, session_policy_for_roles, session_timing_for_record, workspace_has_confirmed_activation
 from pesaguard_backend_pipeline.rate_limiter import ENABLE_REDIS_RATE_LIMITING, RateLimiter, rate_limit, get_rate_limit_status
 from pesaguard_backend_pipeline.email_service import EmailService
 from pesaguard_backend_pipeline.escalation_engine import EscalationEngine
@@ -1074,6 +1074,33 @@ def _new_session_id(prefix: str = "sess") -> str:
     return f"{prefix}_{secrets.token_urlsafe(32)}"
 
 
+def _session_deadlines_payload(record, roles=None, *, now=None):
+    policy, idle, absolute = session_timing_for_record(
+        issued_at=record.issued_at, last_activity_at=record.last_activity_at,
+        expires_at=record.expires_at, absolute_expires_at=record.absolute_expires_at,
+        metadata=record.session_metadata, roles=roles,
+    )
+    if idle is None or absolute is None:
+        return {}
+    return {
+        "session_idle_expires_at": idle.isoformat(),
+        "session_absolute_expires_at": absolute.isoformat(),
+        "session_deadlines_observed_at": (now or _now_utc()).isoformat(),
+        "session_idle_timeout_seconds": policy["idle_timeout_seconds"],
+    }
+
+
+def _add_auth_session_deadlines(token_payload):
+    session_id = token_payload.get("session_id")
+    if not isinstance(session_id, str):
+        return
+    with SessionLocal() as session:
+        record = session.get(UserSession, session_id)
+        if record is not None and record.active and record.state == "ACTIVE":
+            account = session.query(UserAccount).filter_by(id=record.user_id, tenant_id=record.tenant_id).first()
+            token_payload.update(_session_deadlines_payload(record, account.roles if account is not None else None))
+
+
 @app.after_request
 def _inject_security_headers(response: Response) -> Response:
     """Inject robust security and CORS headers into all API responses."""
@@ -1131,6 +1158,8 @@ def _inject_security_headers(response: Response) -> Response:
         )
         if isinstance(access_token, str) and access_token.strip():
             _set_auth_session_cookie(response, access_token.strip())
+            _add_auth_session_deadlines(token_payload)
+            response.set_data(json.dumps(payload, separators=(",", ":"), ensure_ascii=False))
         refresh_token = token_payload.get("refresh_token") if isinstance(token_payload, dict) else None
         if isinstance(refresh_token, str) and refresh_token.strip():
             _set_auth_refresh_cookie(response, refresh_token.strip())
@@ -3071,13 +3100,7 @@ def _create_session_record(
             )
             if device.revoked_at is not None:
                 raise ValueError("revoked device cannot create a new session")
-        trusted_device = bool(
-            device
-            and device.trusted
-            and device.trusted_expires_at
-            and not _is_expired(device.trusted_expires_at)
-        )
-        session_policy = session_policy_for_roles(roles, trusted_device=trusted_device)
+        session_policy = session_policy_for_roles(roles)
         absolute_expires_at = now + timedelta(seconds=session_policy["absolute_lifetime_seconds"])
         session.add(UserSession(
             id=session_id,
@@ -5745,9 +5768,12 @@ def get_onboarding_status():
             logger.exception("Persisted onboarding draft is unreadable (user_id=%s).", user_id)
             return _api_error("onboarding_draft_unavailable", "Saved onboarding data could not be loaded. Contact support.", 500)
         organization_id = _onboarding_organization_id(session, user_id, tenant_id) or ""
+        # Only the applicant/owner can receive the owner's full application
+        # status; the team-member branch returns its own minimal workspace view.
         organization = session.query(Organization).filter_by(
             id=organization_id,
             tenant_id=tenant_id,
+            owner_user_id=user_id,
         ).first() if organization_id else None
         selected_organization_id = str(attributes.get("organization_id") or "").strip()
         team_organization = session.query(Organization).join(
@@ -9331,7 +9357,7 @@ def _add_onboarding_audit(
 
 
 @_idempotent_route("/auth/onboarding/team", methods=["GET"])
-@require_auth()
+@require_auth(workspace_required=True)
 def list_onboarding_team():
     principal = getattr(g, "user", None)
     user_id = str(getattr(principal, "user_id", "") or "").strip()
@@ -9374,7 +9400,7 @@ def list_onboarding_team():
 
 @_idempotent_route("/auth/onboarding/team/invitations", methods=["POST"])
 @rate_limit(max_requests_per_minute=5, tokens_per_request=1, endpoint_name="onboarding_team_invite")
-@require_auth()
+@require_auth(workspace_required=True)
 def create_onboarding_team_invitation():
     principal = getattr(g, "user", None)
     user_id = str(getattr(principal, "user_id", "") or "").strip()
@@ -9517,7 +9543,7 @@ def create_onboarding_team_invitation():
 
 
 @_idempotent_route("/auth/onboarding/team/members/<member_id>", methods=["PATCH"])
-@require_auth()
+@require_auth(workspace_required=True)
 def update_onboarding_team_member(member_id: str):
     principal = getattr(g, "user", None)
     user_id = str(getattr(principal, "user_id", "") or "").strip()
@@ -9593,7 +9619,7 @@ def update_onboarding_team_member(member_id: str):
 
 
 @_idempotent_route("/auth/onboarding/team/members/<member_id>", methods=["DELETE"])
-@require_auth()
+@require_auth(workspace_required=True)
 def revoke_onboarding_team_member(member_id: str):
     principal = getattr(g, "user", None)
     user_id = str(getattr(principal, "user_id", "") or "").strip()
@@ -11311,37 +11337,41 @@ def revoke_session_route(session_id):
 @require_auth()
 @rate_limit(max_requests_per_minute=60, endpoint_name="auth_session_renew")
 def renew_session_route(session_id):
-    """Renew activity and idle validity without extending the absolute session limit."""
+    """Record explicit activity on the current browser session without moving absolute expiry."""
     current_user = get_current_user()
-    session = SessionLocal()
-    try:
-        record = session.query(UserSession).filter_by(id=session_id, tenant_id=current_user.tenant_id, user_id=current_user.user_id).first()
+    if current_user.session_id != session_id:
+        return _api_error("resource_not_found", "Session not found.", 404)
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or payload.get("activity") != "user_interaction":
+        return _api_error("invalid_session_activity", "Only current browser activity can renew this session.", 400)
+    with SessionLocal() as session:
+        record = session.query(UserSession).filter_by(
+            id=session_id, tenant_id=current_user.tenant_id, user_id=current_user.user_id,
+        ).with_for_update().first()
         if record is None:
             return _api_error("resource_not_found", "Session not found.", 404)
         if record.state != "ACTIVE" or not record.active:
-            return _api_error("session_expired", "Session is no longer renewable.", 401)
+            return _api_error("session_expired", "Sign in again to continue.", 401)
         now = _now_utc()
-        metadata = dict(record.session_metadata or {})
-        policy = metadata.get("session_policy")
-        if not isinstance(policy, dict):
-            policy = session_policy_for_roles(metadata.get("roles", []))
-        absolute_expires_at = record.absolute_expires_at
-        if absolute_expires_at is not None and _is_expired(absolute_expires_at):
+        policy, idle, absolute = session_timing_for_record(
+            issued_at=record.issued_at, last_activity_at=record.last_activity_at,
+            expires_at=record.expires_at, absolute_expires_at=record.absolute_expires_at,
+            metadata=record.session_metadata, roles=current_user.roles,
+        )
+        if idle is None or absolute is None or min(idle, absolute) <= now:
             record.active = False
             record.state = "EXPIRED"
             session.commit()
-            return _api_error("session_expired", "Session is no longer renewable.", 401)
-        if absolute_expires_at is not None and absolute_expires_at.tzinfo is None:
-            absolute_expires_at = absolute_expires_at.replace(tzinfo=timezone.utc)
+            return _api_error("session_expired", "Sign in again to continue.", 401)
         record.last_activity_at = now
-        record.expires_at = min(
-            now + timedelta(seconds=policy["idle_timeout_seconds"]),
-            absolute_expires_at or now + timedelta(seconds=policy["absolute_lifetime_seconds"]),
-        )
+        record.absolute_expires_at = absolute
+        record.expires_at = min(now + timedelta(seconds=int(policy["idle_timeout_seconds"])), absolute)
+        record.session_metadata = {**(record.session_metadata or {}), "session_policy": policy}
+        deadlines = _session_deadlines_payload(record, current_user.roles, now=now)
         session.commit()
-        return _api_success({"session_id": record.id, "state": record.state, "last_activity_at": record.last_activity_at.isoformat()}, 200)
-    finally:
-        session.close()
+        return _api_success({
+            "session_id": session_id, "state": "ACTIVE", "last_activity_at": now.isoformat(), **deadlines,
+        }, 200)
 
 
 @_idempotent_route("/auth/logout", methods=["POST"])

@@ -81,6 +81,8 @@ from models import (
     ReconciliationOutbox,
     TransactionOutbox,
     Organization,
+    OnboardingInformationRequest,
+    OnboardingSubmission,
     OrganizationInvitation,
     OrganizationMembership,
     PaymentProvider,
@@ -907,58 +909,70 @@ def _current_mpesa_scope() -> tuple[str, str] | None:
 
 
 def _onboarding_mpesa_owner_scope(user) -> tuple[str, str] | None:
-    roles = getattr(user, "roles", [])
+    """Allow a verified owner to edit only their own unsubmitted/requested draft."""
     if (
-        user is None
-        or getattr(user, "principal_type", "user") != "user"
+        user is None or not getattr(user, "session_id", None)
+        or getattr(user, "principal_type", None) != "user"
         or getattr(user, "email_verified", None) is not True
-        or getattr(user, "onboarding_completed", None) is not False
-        or not isinstance(roles, list)
-        or not any(AuthRBAC.normalize_role_name(role) == "org-admin" for role in roles)
     ):
         return None
-    user_id = getattr(user, "user_id", None)
-    tenant_id = getattr(user, "tenant_id", None)
-    if not isinstance(user_id, str) or not user_id.strip() or not tenant_id:
-        return None
-
-    token_organization_id = _current_organization_id()
+    user_id = user.user_id
+    tenant_id = user.tenant_id
     with SessionLocal(read_only=False) as session:
-        account = session.query(UserAccount).filter_by(
-            id=user_id,
-            tenant_id=tenant_id,
-        ).first()
-        attributes = account.attributes if account is not None else None
-        account_organization_id = (
-            str(attributes.get("organization_id") or "").strip()
-            if isinstance(attributes, dict) else ""
-        )
-        if (
-            token_organization_id
-            and account_organization_id
-            and token_organization_id != account_organization_id
+        account = session.query(UserAccount).filter_by(id=user_id, tenant_id=tenant_id, status="active").first()
+        attributes = account.attributes if account is not None and isinstance(account.attributes, dict) else {}
+        organization_id = str(attributes.get("organization_id") or "").strip()
+        if not organization_id or (
+            getattr(user, "organization_id", None) and user.organization_id != organization_id
         ):
             return None
-        organization_id = token_organization_id or account_organization_id
-        if not organization_id:
-            return None
-        organization = session.query(Organization.id).filter_by(
-            id=organization_id,
-            tenant_id=tenant_id,
-            owner_user_id=user_id,
-            status="draft",
+        organization = session.query(Organization).filter_by(
+            id=organization_id, tenant_id=tenant_id, owner_user_id=user_id,
         ).first()
+        if organization is None or organization.status not in {"draft", "pending_approval", "pending_verification"}:
+            return None
+        submission = session.query(OnboardingSubmission).filter_by(
+            tenant_id=tenant_id, organization_id=organization_id, requested_by_user_id=user_id,
+        ).order_by(OnboardingSubmission.created_at.desc(), OnboardingSubmission.id.desc()).first()
+        if submission is None or submission.application_status in {"DRAFT", "INVITED", "IN_PROGRESS"}:
+            if organization.status != "draft" or attributes.get("onboarding_completed") is True:
+                return None
+        elif submission.application_status == "ACTION_REQUIRED":
+            permitted_request = session.query(OnboardingInformationRequest.id).filter_by(
+                tenant_id=tenant_id, organization_id=organization_id, submission_id=submission.id,
+                section="mpesa", status="open",
+            ).filter(OnboardingInformationRequest.responsible_party.in_(("applicant", "business"))).first()
+            if permitted_request is None:
+                return None
+        else:
+            return None
+    return tenant_id, organization_id
 
-    return (tenant_id, organization[0]) if organization is not None else None
 
+def require_mpesa_access(required_permission: str, *, allow_draft: str | None = None):
+    """Grant only named draft operations; all other M-Pesa calls need workspace approval."""
+    def check_draft(user) -> bool:
+        if allow_draft == "save":
+            payload = request.get_json(silent=True)
+            if not isinstance(payload, dict) or payload.get("draft") is not True:
+                return False
+            if not AuthRBAC.check_permission(user, required_permission):
+                return False
+        scope = _onboarding_mpesa_owner_scope(user)
+        if scope is None:
+            return False
+        g.onboarding_mpesa_scope = scope
+        return True
 
-def require_mpesa_access(required_permission: str):
-    """Allow draft-workspace owners to configure M-Pesa without granting tenant-wide access."""
     def decorator(f):
         @wraps(f)
-        @require_auth()
+        @require_auth(onboarding_setup=check_draft if allow_draft else None)
         def decorated_function(*args, **kwargs):
             user = get_current_user()
+            if getattr(g, "onboarding_setup_authorized", False):
+                if g.onboarding_mpesa_scope == _current_mpesa_scope():
+                    return f(*args, **kwargs)
+                return jsonify({"error": "insufficient_scope", "message": "Access denied."}), 403
             try:
                 permitted = AuthRBAC.check_permission(user, required_permission)
             except AuthenticationUnavailable:
@@ -967,10 +981,8 @@ def require_mpesa_access(required_permission: str):
                     "message": "Authorization state is temporarily unavailable.",
                 }), 503
             if not permitted:
-                owner_scope = _onboarding_mpesa_owner_scope(user)
-                if owner_scope is None or owner_scope != _current_mpesa_scope():
-                    record_security_event()
-                    return jsonify({"error": "insufficient_scope", "message": "Access denied."}), 403
+                record_security_event()
+                return jsonify({"error": "insufficient_scope", "message": "Access denied."}), 403
             return f(*args, **kwargs)
 
         decorated_function.required_permission = required_permission
@@ -1574,7 +1586,7 @@ def _validate_mpesa_configuration_payload(payload: dict[str, Any], *, partial: b
 
 @app.route("/api/v1/mpesa/configuration", methods=["GET"])
 @app.route("/mpesa/configuration", methods=["GET"])
-@require_mpesa_access("read:providers")
+@require_mpesa_access("read:providers", allow_draft="read")
 def get_mpesa_configuration():
     scope = _current_mpesa_scope()
     if not scope:
@@ -1593,7 +1605,7 @@ def get_mpesa_configuration():
 
 @app.route("/api/v1/mpesa/configuration", methods=["POST", "PUT"])
 @app.route("/mpesa/configuration", methods=["POST", "PUT"])
-@require_mpesa_access("manage:providers")
+@require_mpesa_access("manage:providers", allow_draft="save")
 def save_mpesa_configuration():
     scope = _current_mpesa_scope()
     if not scope:
@@ -1668,12 +1680,16 @@ def save_mpesa_configuration():
             request_id=get_correlation_id(),
             organization_id=organization_id,
         )
-        integration = mpesa_integrations.sync_provider(
-            tenant_id,
-            result["id"],
-            actor_id=actor_id,
-            organization_id=organization_id,
-        )
+        # A draft cannot create or update an operational integration or enqueue
+        # callback registration. Only the approved-workspace path may do that.
+        integration = None
+        if not normalized["draft"]:
+            integration = mpesa_integrations.sync_provider(
+                tenant_id,
+                result["id"],
+                actor_id=actor_id,
+                organization_id=organization_id,
+            )
     except MpesaConfigurationError as exc:
         return jsonify({"error": exc.code, "message": str(exc)}), exc.status_code
     except Exception as error:
@@ -1789,7 +1805,7 @@ def _queue_mpesa_verification(
 
 
 @app.route("/api/v1/integrations/mpesa/status", methods=["GET"])
-@require_mpesa_access("read:providers")
+@require_mpesa_access("read:providers", allow_draft="read")
 def get_mpesa_integration_status():
     scope = _current_mpesa_scope()
     if not scope:
@@ -3680,7 +3696,9 @@ def _inject_security_headers(response: Response) -> Response:
     response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
     if request.path == "/docs":
         response.headers["Content-Security-Policy"] = "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; connect-src 'self'"
-    if request.path.startswith((
+    if getattr(g, "user", None) is not None or request.path.startswith((
+        "/api/v1/",
+        "/mpesa/",
         "/v1/",
         "/tenant/",
         "/tenants/",
