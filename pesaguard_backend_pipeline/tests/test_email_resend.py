@@ -200,13 +200,13 @@ def test_welcome_email_renders_safe_actionable_html_and_plain_text(monkeypatch, 
     required_content = (
         "PesaGuard",
         "Organization Profile",
-        "Organization Verification",
-        "M-Pesa source setup",
-        "Reconciliation rules",
-        "Security and access controls",
-        "Workspace activation",
-        "reconcile M-Pesa payments in KES",
-        "Africa/Nairobi",
+        "Documents",
+        "Verification",
+        "Optional M-Pesa setup",
+        "Review",
+        "Submission",
+        "track your application in PesaGuard",
+        "approved and your workspace is activated",
         "https://app.pesaguard.co.ke/onboarding",
         "support@pesaguard.co.ke",
     )
@@ -747,6 +747,41 @@ def test_auth_delivery_diagnostics_capture_reset_and_login_email_failures(
     assert "sample-reset-token" not in str(errors)
 
 
+
+def test_invitation_resends_have_distinct_keys_without_changing_initial_send(monkeypatch):
+    from communications import mailer
+
+    captured = []
+
+    def deliver(request):
+        captured.append(request)
+        return type("ProviderResult", (), {"provider_message_id": "invite-email"})()
+
+    _stub_mailer_provider(monkeypatch, mailer, deliver)
+    for token, event_id in (
+        ("A" * 48, None),
+        ("B" * 48, "resend-first"),
+        ("B" * 48, "resend-first"),
+        ("C" * 48, "resend-second"),
+    ):
+        assert mailer.send_team_invite_email(
+            to="person@example.test",
+            invitation_id="invite-1",
+            organization_id="org-1",
+            workspace_name="Workspace",
+            invited_by="Admin",
+            invite_url=f"https://app.pesaguard.co.ke/accept-invite?token={token}",
+            delivery_event_id=event_id,
+        ).ok
+
+    base = "team-invite/org-1/invite-1"
+    assert [request.idempotency_key for request in captured] == [
+        base, f"{base}/resend-first", f"{base}/resend-first", f"{base}/resend-second",
+    ]
+    for request in captured:
+        assert not any(c * 48 in request.idempotency_key for c in "ABC")
+
+
 def test_email_action_buttons_use_registered_dashboard_routes_and_match_plain_text(monkeypatch):
     from urllib.parse import parse_qs, urlsplit
     import re
@@ -822,7 +857,7 @@ def test_email_action_buttons_use_registered_dashboard_routes_and_match_plain_te
         webhook_id="webhook-1", attempts=3, error_summary="Delivery failed",
     )
 
-    assert len(captured) == 13
+    assert len(captured) == 14
     expected = {
         "/onboarding",
         "/reset-password",
@@ -871,6 +906,58 @@ def test_email_action_buttons_use_registered_dashboard_routes_and_match_plain_te
     ]
     assert security_handoffs
     assert all(parse_qs(url.query).get("next") == ["/security"] for url in security_handoffs)
+
+
+
+def test_workspace_activation_email_opens_dashboard_without_claiming_mpesa_connected():
+    from communications import mailer
+
+    rendered = mailer.render_workspace_activated_email(
+        workspace_name="Example <SACCO>",
+        dashboard_url="https://app.pesaguard.co.ke/onboarding/status",
+    )
+    assert rendered.subject == "Your PesaGuard workspace is active"
+    assert 'href="https://app.pesaguard.co.ke/dashboard"' in rendered.html
+    assert "Open dashboard: https://app.pesaguard.co.ke/dashboard" in rendered.text
+    assert "Example &lt;SACCO&gt;" in rendered.html
+    for content in (rendered.html, rendered.text):
+        assert "Connect M-Pesa if you skipped setup." in content
+        assert "Import your ledger records." in content
+        assert "Review matching rules" in content
+        assert "ready for M-Pesa reconciliation" not in content
+        assert "/onboarding/status" not in content
+
+    unsafe = mailer.render_workspace_activated_email(
+        workspace_name="Example",
+        dashboard_url="https://evil.example/dashboard?token=must-not-leak",
+    )
+    assert "https://app.pesaguard.co.ke/dashboard" in unsafe.text
+    assert "must-not-leak" not in unsafe.text + unsafe.html
+
+
+def test_saved_onboarding_reminder_links_to_resume_and_keeps_mpesa_optional(monkeypatch):
+    from communications import mailer
+
+    captured = []
+
+    def deliver(request):
+        captured.append(request)
+        return type("ProviderResult", (), {"provider_message_id": "draft-email"})()
+
+    _stub_mailer_provider(monkeypatch, mailer, deliver)
+    result = mailer.send_onboarding_saved_reminder_email(
+        to="person@example.test",
+        user_id="user-1",
+        event_id="draft-1",
+        workspace_name="Workspace",
+        dashboard_url="https://app.pesaguard.co.ke/onboarding",
+    )
+    assert result.ok
+    for content in (captured[0].message, captured[0].variables["html"]):
+        assert "pick up where you left off" in content
+        assert "You can skip M-Pesa setup" in content
+        assert "https://app.pesaguard.co.ke/onboarding" in content
+        assert "reconciliation rules, and access settings" not in content
 
 
 def test_workspace_email_url_maps_legacy_workspace_to_registered_dashboard_route(monkeypatch):

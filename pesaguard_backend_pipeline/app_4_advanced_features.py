@@ -139,7 +139,6 @@ from pesaguard_backend_pipeline.communications.mailer import (
     AccessUpdatedEmail,
     MailResult,
     OnboardingSavedReminderEmail,
-    VerificationStatusEmail,
     dispatch_email_template,
     send_account_notice_email,
     send_credentials_changed_email,
@@ -1737,6 +1736,7 @@ def _send_welcome_email_once(user_record: UserAccount) -> None:
             sent_at = _now_utc().isoformat()
             attributes["welcome_email_sent_at"] = sent_at
             attributes["welcomeEmailSentAt"] = sent_at
+            attributes.pop("welcome_email_pending", None)
             stored.attributes = attributes
             session.commit()
             user_record.attributes = attributes
@@ -8493,7 +8493,6 @@ def decide_onboarding_verification_review(job_id: str):
         return _api_error("invalid_verification_decision", "Choose approve or reject and provide a valid reason.", 400)
     if not idempotency_key or len(idempotency_key) > 128 or not re.fullmatch(r"[A-Za-z0-9._:-]+", idempotency_key):
         return _api_error("invalid_idempotency_key", "A valid Idempotency-Key header is required.", 400)
-    verification_email: VerificationStatusEmail | None = None
     try:
         with SessionLocal() as session:
             account, attributes, verification = _find_onboarding_review_job(
@@ -8547,30 +8546,28 @@ def decide_onboarding_verification_review(job_id: str):
                 tenant_id=tenant_id,
             ).first() if organization_id else None
             activation_status = "PENDING_VERIFICATION"
+            activated_by_this_review = False
             if organization is not None:
                 submission = session.query(OnboardingSubmission).filter_by(
                     tenant_id=tenant_id,
                     organization_id=organization.id,
                 ).order_by(OnboardingSubmission.created_at.desc()).first()
-                application_approved = submission is None or (
-                    submission.application_status in {"APPROVED", "ACTIVE"}
-                    or submission.status == "approved"
-                )
                 if submission is not None:
                     submission.organization_verification_status = status.upper()
-                if status == "verified" and application_approved:
-                    if submission is None:
-                        activation_status = "ACTIVE"
-                    else:
-                        from pesaguard_backend_pipeline.onboarding_workflow_routes import _activate_workspace
+                if status == "verified" and submission is not None and submission.application_status == "APPROVED":
+                    from pesaguard_backend_pipeline.onboarding_workflow_routes import _activate_workspace
 
-                        submission.provisioning_status = "PROVISIONING"
-                        activation_status = (
-                            "ACTIVE"
-                            if _activate_workspace(session, submission, reviewer_id)
-                            else "PENDING_PROVISIONING"
-                        )
+                    submission.provisioning_status = "PROVISIONING"
+                    activated_by_this_review = _activate_workspace(session, submission, reviewer_id)
+                    activation_status = "ACTIVE" if activated_by_this_review else "PENDING_PROVISIONING"
+                elif status == "verified" and submission is not None and (
+                    submission.application_status == "ACTIVE"
+                    and submission.provisioning_status == "ACTIVE"
+                    and organization.status == "active"
+                ):
+                    activation_status = "ACTIVE"
                 elif status == "verified":
+                    # Document verification alone is not application approval.
                     activation_status = "PENDING_APPROVAL"
                 elif status == "rejected":
                     activation_status = "VERIFICATION_REJECTED"
@@ -8582,15 +8579,11 @@ def decide_onboarding_verification_review(job_id: str):
                     else "pending_verification"
                 )
                 organization_settings = dict(organization.settings or {})
-                activation = {
-                    "status": activation_status,
-                    "updated_at": updated_at,
-                }
-                if activation_status == "ACTIVE":
-                    activation.update({
-                        "activated_at": updated_at,
-                        "activated_by_user_id": account.id,
-                    })
+                prior_activation = organization_settings.get("activation")
+                activation = dict(prior_activation) if (
+                    activation_status == "ACTIVE" and isinstance(prior_activation, dict)
+                ) else {}
+                activation.update({"status": activation_status, "updated_at": updated_at})
                 organization_settings["activation"] = activation
                 onboarding_state = organization_settings.get("onboarding_state")
                 if isinstance(onboarding_state, dict):
@@ -8611,26 +8604,14 @@ def decide_onboarding_verification_review(job_id: str):
                     }
                     account.attributes = dict(attributes)
                     flag_modified(account, "attributes")
-            recipient = str(account.email or "").strip().lower()
-            if recipient and organization is not None:
-                verification_email = {
-                    "template": "verification_status",
-                    "to": recipient,
-                    "organization_id": organization.id,
-                    "event_id": review_id,
-                    "organization_name": organization.name,
-                    "status": status.upper(),
-                    "dashboard_url": os.getenv("PESAGUARD_APP_URL", "https://app.pesaguard.co.ke").rstrip("/") + "/dashboard",
-                }
-            session.commit()
-        if verification_email is not None:
-            result = dispatch_email_template(verification_email)
-            if not result.ok:
-                logger.error(
-                    "Organization verification update email was not accepted (review_id=%s, error_code=%s).",
-                    review_id,
-                    result.error_code or "EMAIL_DELIVERY_FAILED",
+            if organization is not None and not activated_by_this_review:
+                from pesaguard_backend_pipeline.communications.onboarding_events import enqueue_document_verification_email
+
+                enqueue_document_verification_email(
+                    session, tenant_id=tenant_id, user_id=account.id, organization_id=organization.id,
+                    review_id=review_id, status=status,
                 )
+            session.commit()
         return jsonify({
             "job_id": job_id,
             "status": status,
@@ -11991,6 +11972,7 @@ def _link_google_account(claims: Dict[str, Any]) -> tuple[UserAccount, bool]:
                     "email_verified": True,
                     "email_verified_at": now.isoformat(),
                     "onboarding_completed": False,
+                    "welcome_email_pending": True,
                     "failed_login_count": 0,
                 },
                 mfa_enabled=False,
@@ -12023,6 +12005,10 @@ def _link_google_account(claims: Dict[str, Any]) -> tuple[UserAccount, bool]:
             attributes["email_verified"] = True
             attributes["email_verified_at"] = now.isoformat()
             attributes.setdefault("onboarding_completed", False)
+            if was_unverified and not (
+                attributes.get("welcome_email_sent_at") or attributes.get("welcomeEmailSentAt")
+            ):
+                attributes["welcome_email_pending"] = True
             account.attributes = attributes
             account.email = email
             account.google_sub = subject
@@ -12035,7 +12021,7 @@ def _link_google_account(claims: Dict[str, Any]) -> tuple[UserAccount, bool]:
             )
             identity.last_login_at = now
             identity.last_activity_at = now
-            welcome_required = was_unverified
+            welcome_required = attributes.get("welcome_email_pending") is True
 
         device_id = uuid.uuid4().hex
         session_id = _new_session_id()

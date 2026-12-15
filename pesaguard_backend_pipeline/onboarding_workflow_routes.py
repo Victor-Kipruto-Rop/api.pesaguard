@@ -16,6 +16,7 @@ from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from auth_rbac import AuthenticationUnavailable, AuthRBAC, get_current_user, require_auth
+from pesaguard_backend_pipeline.communications.onboarding_events import enqueue_onboarding_event_email
 from pesaguard_backend_pipeline.data_protection import decrypt_value, encrypt_value
 from onboarding_roles import ASSISTED_ONBOARDING_REPRESENTATIVE_ROLES
 from models import (
@@ -450,6 +451,7 @@ def _invitation_email(
     organization_id: str,
     organization_name: str,
     inviter: str,
+    delivery_event_id: str | None = None,
 ) -> Any:
     from pesaguard_backend_pipeline.communications.mailer import send_team_invite_email
     import os
@@ -464,6 +466,7 @@ def _invitation_email(
         role=role,
         invite_url=f"{app_url}/accept-invite?token={quote(token, safe='')}",
         expires_in_days=7,
+        delivery_event_id=delivery_event_id,
     )
 
 
@@ -740,6 +743,15 @@ def _activate_workspace(session, submission: OnboardingSubmission, actor_user_id
         message="Organization verification is complete and your workspace is active.",
         href="/",
         idempotency_key=f"workspace-activated:{submission.id}",
+    )
+    enqueue_onboarding_event_email(
+        session,
+        tenant_id=submission.tenant_id,
+        user_id=owner.id,
+        organization_id=organization.id,
+        application_reference=submission.application_reference,
+        event_type="workspace_activated",
+        event_key=f"workspace-activated:{submission.id}",
     )
     for step_order, step_key in enumerate((
         "organization_validation",
@@ -1066,6 +1078,7 @@ def revoke_onboarding_invitation(invitation_id: str):
 def resend_onboarding_invitation(invitation_id: str):
     actor = _principal()
     token = secrets.token_urlsafe(32)
+    token_digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
     now = _now()
     try:
         with _session_factory()() as session:
@@ -1087,7 +1100,7 @@ def resend_onboarding_invitation(invitation_id: str):
                 ).first()
                 if organization is None:
                     return jsonify({"error": "invitation_not_found"}), 404
-                invitation.token_digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+                invitation.token_digest = token_digest
                 invitation.expires_at = now + timedelta(days=7)
                 invitation.provider_status = "unknown"
                 invitation_snapshot = {
@@ -1107,6 +1120,9 @@ def resend_onboarding_invitation(invitation_id: str):
             organization_id=organization_snapshot["id"],
             organization_name=organization_snapshot["name"],
             inviter=_user_id(actor),
+            # A rotated link is a different email from the original invite.
+            # Reuse the key only for retries of this exact delivery.
+            delivery_event_id=f"resend-{token_digest[:24]}",
         )
         with _session_factory()() as session:
             with session.begin():
@@ -1645,6 +1661,33 @@ def review_onboarding_application(application_reference: str):
                         actor_user_id=actor_id,
                         created_at=_now(),
                     ))
+                # Staff-only requests keep their in-app staff workflow without
+                # telling the applicant that a private action is theirs to complete.
+                applicant_action = decision != "request_information" or any(
+                    item["responsible_party"] != "representative" for item in information_requests
+                )
+                # A synchronous activation already queued a more useful email.
+                activated_in_this_review = decision == "approve" and submission.application_status == "ACTIVE"
+                if applicant_action and not activated_in_this_review:
+                    email_event = {
+                        "start_review": "application_under_review",
+                        "approve": "application_approved",
+                        "reject": "application_rejected",
+                        "request_information": "application_action_required",
+                        "request_verification": "application_further_verification_required",
+                    }[decision]
+                    # The same reviewer action in one submission cycle should
+                    # not email twice even if ACTION_REQUIRED is still reviewable.
+                    cycle = hashlib.sha256(submission.idempotency_key.encode("utf-8")).hexdigest()[:16]
+                    enqueue_onboarding_event_email(
+                        session,
+                        tenant_id=submission.tenant_id,
+                        user_id=submission.requested_by_user_id,
+                        organization_id=organization.id,
+                        application_reference=submission.application_reference,
+                        event_type=email_event,
+                        event_key=f"{review_key}:{cycle}",
+                    )
                 return jsonify({
                     "application_reference": submission.application_reference,
                     "status": submission.application_status,
@@ -3253,6 +3296,10 @@ def retry_onboarding_provisioning(organization_id: str):
             return jsonify({"error": "provisioning_not_found"}), 404
         if submission.application_status not in {"APPROVED", "PROVISIONING_FAILED"}:
             return jsonify({"error": "application_not_approved"}), 409
+        was_provisioning_failed = (
+            submission.application_status == "PROVISIONING_FAILED"
+            or submission.provisioning_status == "PROVISIONING_FAILED"
+        )
         job = session.query(OnboardingProvisioningJob).filter_by(
             tenant_id=submission.tenant_id,
             organization_id=organization_id,
@@ -3299,6 +3346,16 @@ def retry_onboarding_provisioning(organization_id: str):
             step_order=1,
             error_code="activation_requirements_pending",
         )
+        if not was_provisioning_failed:
+            enqueue_onboarding_event_email(
+                session,
+                tenant_id=submission.tenant_id,
+                user_id=submission.requested_by_user_id,
+                organization_id=submission.organization_id,
+                application_reference=submission.application_reference,
+                event_type="provisioning_failed",
+                event_key=f"provisioning-failed:{job.id}:{job.attempt_count}",
+            )
         session.commit()
         return jsonify({
             "application_status": submission.application_status,
@@ -3535,6 +3592,19 @@ def review_verification_request(request_id: str):
                 href="/onboarding/status",
                 idempotency_key=f"verification-notify:{verification_request.id}:{decision}",
             )
+            if decision in {"satisfied", "rejected"}:
+                enqueue_onboarding_event_email(
+                    session,
+                    tenant_id=submission.tenant_id,
+                    user_id=submission.requested_by_user_id,
+                    organization_id=submission.organization_id,
+                    application_reference=submission.application_reference,
+                    event_type=(
+                        "further_verification_accepted"
+                        if decision == "satisfied" else "further_verification_not_accepted"
+                    ),
+                    event_key=f"verification:{verification_request.id}:{decision}",
+                )
         session.commit()
         return jsonify({
             "verification_request_id": verification_request.id,
@@ -4340,6 +4410,15 @@ def withdraw_self_service_application(application_reference: str):
             from_status=old_status,
             to_status="WITHDRAWN",
             visibility="customer",
+        )
+        enqueue_onboarding_event_email(
+            session,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            organization_id=submission.organization_id,
+            application_reference=submission.application_reference,
+            event_type="application_withdrawn",
+            event_key=f"application-withdrawn:{submission.id}",
         )
         session.commit()
         return jsonify({

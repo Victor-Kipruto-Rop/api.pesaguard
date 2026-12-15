@@ -2050,13 +2050,8 @@ def test_onboarding_progress_resumes_and_completion_is_idempotent(client, monkey
 
 
 def test_verification_review_submission_and_decision_are_idempotent(client, monkeypatch):
-    verification_email_payloads = []
-    monkeypatch.setattr(
-        advanced_features,
-        "dispatch_email_template",
-        lambda payload: verification_email_payloads.append(dict(payload))
-        or SimpleNamespace(ok=True, message_id="verification-update", error_code=None),
-    )
+    from pesaguard_backend_pipeline.communications.models import CommunicationNotification, CommunicationOutboxEntry
+
     email = f"verification-review-{uuid.uuid4().hex}@example.com"
     tenant_id = f"review-{uuid.uuid4().hex[:8]}"
     username = f"review-{uuid.uuid4().hex[:12]}"
@@ -2257,11 +2252,15 @@ def test_verification_review_submission_and_decision_are_idempotent(client, monk
     )
     assert decision.status_code == 200, decision.get_data(as_text=True)
     assert decision.get_json()["status"] == "verified", decision.get_data(as_text=True)
-    assert len(verification_email_payloads) == 1
-    assert verification_email_payloads[0]["template"] == "verification_status"
-    assert verification_email_payloads[0]["status"] == "VERIFIED"
-    assert "Evidence matches the submitted profile." not in str(verification_email_payloads[0])
     with SessionLocal() as session:
+        notification = session.query(CommunicationNotification).filter_by(
+            tenant_id=tenant_id, template_id="onboarding.organization_verification",
+        ).one()
+        assert notification.recipient == email
+        assert notification.status == "queued"
+        assert "Evidence matches the submitted profile." not in notification.message
+        assert "/dashboard" not in notification.metadata_json["html"]
+        assert session.query(CommunicationOutboxEntry).filter_by(notification_id=notification.id).count() == 1
         account = session.query(UserAccount).filter_by(id=user_id, tenant_id=tenant_id).one()
         organization = session.query(Organization).filter_by(
             tenant_id=tenant_id,
@@ -2271,8 +2270,9 @@ def test_verification_review_submission_and_decision_are_idempotent(client, monk
             account.attributes["organization_verification"]
         )
         assert account.attributes["organization_verification"]["review_decision"]["idempotency_key"] == "review-decision-1"
-        assert organization.status == "active"
-        assert account.attributes["onboarding_activation"]["status"] == "ACTIVE"
+        assert organization.status == "pending_approval"
+        assert organization.settings["activation"]["status"] == "PENDING_APPROVAL"
+        assert account.attributes["onboarding_activation"]["status"] == "PENDING_APPROVAL"
     retry = client.post(
         f"/auth/review/onboarding-verification/{job_id}",
         headers=decision_headers,
@@ -2288,6 +2288,9 @@ def test_verification_review_submission_and_decision_are_idempotent(client, monk
     assert retry.get_json()["review_id"] == decision.get_json()["review_id"]
     assert reused_key.status_code == 409
     with SessionLocal() as session:
+        assert session.query(CommunicationNotification).filter_by(
+            tenant_id=tenant_id, template_id="onboarding.organization_verification",
+        ).count() == 1
         account = session.query(UserAccount).filter_by(id=user_id, tenant_id=tenant_id).one()
         assert account.attributes["organization_verification"]["status"] == "verified"
         session.query(OnboardingEvidenceDocument).filter_by(
@@ -2974,6 +2977,17 @@ def test_onboarding_application_submission_is_persisted_and_tenant_isolated(clie
             )
 
     with SessionLocal() as session:
+        # The lifecycle can enqueue other valid notifications. Keep this
+        # receipt-specific retry exercise scoped to its own outbox entry.
+        other_outbox_availability = {}
+        other_pending = session.query(CommunicationOutboxEntry).filter(
+            CommunicationOutboxEntry.notification_id != email_notification_id,
+            CommunicationOutboxEntry.status.in_(("pending", "retrying", "leased")),
+        ).all()
+        for entry in other_pending:
+            other_outbox_availability[entry.id] = entry.available_at
+            entry.available_at = datetime.now(UTC) + timedelta(days=1)
+        session.flush()
         assert process_outbox_once(
             session,
             provider_factory=FailingEmailProvider,
@@ -3020,6 +3034,8 @@ def test_onboarding_application_submission_is_persisted_and_tenant_isolated(clie
         assert webhook_result["delivery_status"] == "delivered"
         persisted = session.query(OnboardingSubmission).filter_by(id=submission_id).one()
         assert persisted.status == "submitted"
+        for entry_id, available_at in other_outbox_availability.items():
+            session.get(CommunicationOutboxEntry, entry_id).available_at = available_at
         session.commit()
 
     with SessionLocal() as session:
@@ -4567,9 +4583,11 @@ def test_operations_can_list_resend_and_revoke_onboarding_invitations(monkeypatc
     assert "token_digest" not in invitation_json
 
     sent_tokens = []
+    sent_delivery_ids = []
 
     def accept_email(**kwargs):
         sent_tokens.append(kwargs["token"])
+        sent_delivery_ids.append(kwargs["delivery_event_id"])
         return SimpleNamespace(ok=True, message_id="mock-email", error_code=None, error_reason=None)
 
     monkeypatch.setattr(onboarding_workflow_routes, "_invitation_email", accept_email)
@@ -4585,6 +4603,8 @@ def test_operations_can_list_resend_and_revoke_onboarding_invitations(monkeypatc
     assert response.get_json()["email_provider_accepted"] is True
     assert response.get_json()["delivery_confirmed"] is False
     assert len(sent_tokens) == 1
+    resent_digest = hashlib.sha256(sent_tokens[0].encode("utf-8")).hexdigest()
+    assert sent_delivery_ids == [f"resend-{resent_digest[:24]}"]
     assert "token_digest" not in response.get_json()["invitation"]
 
     with app.test_request_context(

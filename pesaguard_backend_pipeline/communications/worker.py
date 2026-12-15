@@ -174,7 +174,10 @@ def process_outbox_once(
                 from .providers.factory import build_default_provider_for_channel
                 provider = build_default_provider_for_channel(channel)
             elif use_configured_provider_factory and channel is CommunicationChannel.EMAIL:
-                if notification.template_id == "onboarding.application_submission_confirmation":
+                if (
+                    notification.provider == "centralized_email"
+                    or notification.template_id == "onboarding.application_submission_confirmation"
+                ):
                     from .providers.email import CentralizedTransactionalEmailProvider
                     provider = CentralizedTransactionalEmailProvider()
                 else:

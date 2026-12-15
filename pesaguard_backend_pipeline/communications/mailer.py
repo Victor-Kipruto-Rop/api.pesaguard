@@ -51,6 +51,7 @@ class EmailEvent(str, Enum):
     SYSTEM_ALERT = "SYSTEM_ALERT"
     ONBOARDING_SAVED_REMINDER = "ONBOARDING_SAVED_REMINDER"
     ONBOARDING_APPLICATION_SUBMITTED = "ONBOARDING_APPLICATION_SUBMITTED"
+    ONBOARDING_APPLICATION_UPDATED = "ONBOARDING_APPLICATION_UPDATED"
     WORKSPACE_ACTIVATED = "WORKSPACE_ACTIVATED"
     ACCESS_UPDATED = "ACCESS_UPDATED"
     MPESA_SOURCE_ALERT = "MPESA_SOURCE_ALERT"
@@ -353,6 +354,7 @@ _EVENT_SENDER_TYPES = {
     EmailEvent.ORG_VERIFICATION_STATUS.value: "onboarding",
     EmailEvent.TEAM_INVITE_SENT.value: "onboarding",
     EmailEvent.ONBOARDING_APPLICATION_SUBMITTED.value: "onboarding",
+    EmailEvent.ONBOARDING_APPLICATION_UPDATED.value: "onboarding",
     EmailEvent.ONBOARDING_SAVED_REMINDER.value: "onboarding",
     EmailEvent.WORKSPACE_ACTIVATED.value: "welcome",
     EmailEvent.ACCESS_UPDATED.value: "security",
@@ -1329,12 +1331,10 @@ def send_welcome_onboarding_email(
     safe_url = html.escape(workspace_url, quote=True)
     subject = "Welcome to PesaGuard"
     steps = (
-        ("Organization Profile", "Add your organization details."),
-        ("Organization Verification", "Provide the information needed to verify your organization."),
-        ("M-Pesa source setup", "Connect the M-Pesa source you use to receive payments."),
-        ("Reconciliation rules", "Set the rules PesaGuard will use to match payments."),
-        ("Security and access controls", "Choose who can access the workspace and what they can do."),
-        ("Workspace activation", "Review the setup and activate your workspace."),
+        ("Organization Profile", "Add your organization and workspace details."),
+        ("Documents & Verification", "Provide the documents needed to verify your organization."),
+        ("Optional M-Pesa setup", "Connect your account now or skip this step."),
+        ("Review & Submission", "Check your application and submit it for review."),
     )
     text_steps = "\n".join(f"- {label}: {description}" for label, description in steps)
     html_steps = "".join(
@@ -1347,11 +1347,11 @@ def send_welcome_onboarding_email(
     )
     text = (
         f"Welcome to PesaGuard\n\nHello {recipient_name},\n\n"
-        "Your workspace is ready for its first setup steps.\n\n"
+        "Your PesaGuard account is ready. You can now start your workspace application.\n\n"
         "What you can do next:\n"
         f"{text_steps}\n\n"
-        "After activation, reconcile M-Pesa payments in KES, with payment times shown in "
-        "Africa/Nairobi.\n\n"
+        "After submitting, track your application in PesaGuard. The dashboard opens once your "
+        "application is approved and your workspace is activated.\n\n"
         f"Continue workspace setup: {workspace_url}\n\n"
         "For your security, never share your password or verification code with anyone.\n\n"
         "Questions? Contact support@pesaguard.co.ke.\n\n"
@@ -1362,14 +1362,14 @@ def send_welcome_onboarding_email(
         f'<p style="margin:0 0 12px;color:#173a2a;font-size:16px;font-weight:700;line-height:1.5;">'
         f"Hello {safe_name},</p>"
         '<p style="margin:0 0 22px;color:#40584b;font-size:15px;line-height:1.7;">'
-        "Your PesaGuard workspace is ready for its first setup steps.</p>"
+        "Your PesaGuard account is ready. You can now start your workspace application.</p>"
         '<p style="margin:0 0 12px;color:#173a2a;font-size:15px;font-weight:700;line-height:1.5;">'
         "What you can do next</p>"
         '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" '
         f'style="width:100%;border-collapse:collapse;">{html_steps}</table>'
         '<p style="margin:7px 0 22px;color:#40584b;font-size:14px;line-height:1.6;">'
-        "After activation, reconcile M-Pesa payments in KES, with payment times shown in "
-        "Africa/Nairobi.</p>"
+        "After submitting, track your application in PesaGuard. The dashboard opens once your "
+        "application is approved and your workspace is activated.</p>"
         '<table role="presentation" cellspacing="0" cellpadding="0" border="0" '
         'style="border-collapse:collapse;"><tr><td align="center" bgcolor="#145c3d" '
         'style="background-color:#145c3d;border-radius:7px;">'
@@ -1379,7 +1379,7 @@ def send_welcome_onboarding_email(
         '</td></tr></table>'
         '<p style="margin:20px 0 0;color:#52635a;font-size:12px;line-height:1.6;">'
         "For your security, never share your password or verification code with anyone.</p>",
-        preheader="Your PesaGuard workspace is ready for setup.",
+        preheader="Your account is ready. Start your PesaGuard workspace application.",
         eyebrow="Welcome to PesaGuard",
     )
     return _send(
@@ -1588,16 +1588,12 @@ def send_excess_otp_attempts_email(
     )
 
 
-def send_org_verification_status_email(
+def render_org_verification_status_email(
     *,
-    to: str,
-    organization_id: str,
-    event_id: str,
     organization_name: str,
     status: str,
-    details: str,
     dashboard_url: str = "https://app.pesaguard.co.ke/onboarding",
-) -> MailResult:
+) -> RenderedEmail:
     status_key = _plain_label(status, limit=40).upper()
     status_copy = {
         "VERIFIED": ("verified", "Your organization has been verified. Continue to the next setup step."),
@@ -1636,13 +1632,29 @@ def send_org_verification_status_email(
         preheader="An update is available for your organization verification.",
         eyebrow="Organization Verification",
     )
+    return RenderedEmail(subject=subject, text=text, html=markup)
+
+
+def send_org_verification_status_email(
+    *,
+    to: str,
+    organization_id: str,
+    event_id: str,
+    organization_name: str,
+    status: str,
+    details: str,
+    dashboard_url: str = "https://app.pesaguard.co.ke/onboarding",
+) -> MailResult:
     del details
+    rendered = render_org_verification_status_email(
+        organization_name=organization_name, status=status, dashboard_url=dashboard_url,
+    )
     return send_event_email(
         event=EmailEvent.ORG_VERIFICATION_STATUS,
         to=to,
-        subject=subject,
-        text=text,
-        markup=markup,
+        subject=rendered.subject,
+        text=rendered.text,
+        markup=rendered.html,
         idempotency_key=f"org-verification/{organization_id}/{event_id}",
     )
 
@@ -1657,6 +1669,7 @@ def send_team_invite_email(
     organization_id: str | None = None,
     role: str = "member",
     expires_in_days: int = 7,
+    delivery_event_id: str | None = None,
 ) -> MailResult:
     safe_invite_url = _safe_one_time_url(invite_url, path="/accept-invite")
     if safe_invite_url is None:
@@ -1694,13 +1707,18 @@ def send_team_invite_email(
         eyebrow="Team Invitation",
     )
     scope = organization_id or workspace_name
+    idempotency_key = f"team-invite/{scope}/{invitation_id}"
+    if delivery_event_id is not None:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", delivery_event_id):
+            raise ValueError("Invitation delivery event ID is invalid.")
+        idempotency_key = f"{idempotency_key}/{delivery_event_id}"
     return send_event_email(
         event=EmailEvent.TEAM_INVITE_SENT,
         to=to,
         subject=subject,
         text=text,
         markup=markup,
-        idempotency_key=f"team-invite/{scope}/{invitation_id}",
+        idempotency_key=idempotency_key,
     )
 
 
@@ -1754,14 +1772,15 @@ def send_onboarding_saved_reminder_email(
     safe_url = html.escape(workspace_url, quote=True)
     subject = "Continue setting up your PesaGuard workspace"
     text = (
-        f"Your setup progress for {workspace_name} was saved. Continue onboarding when you are ready: "
-        f"{workspace_url}"
+        f"Your setup progress for {workspace_name} was saved. Sign in to pick up where you left off.\n\n"
+        "You can skip M-Pesa setup and connect it from your dashboard after activation.\n\n"
+        f"Continue workspace setup: {workspace_url}"
     )
     markup = _layout(
         "Your setup progress is saved",
         f'<p>Your setup progress for <strong>{safe_name}</strong> is saved.</p>'
-        '<p>Continue when you are ready. You can review your organization profile, verification, '
-        "M-Pesa source, reconciliation rules, and access settings as you complete setup.</p>"
+        "<p>Sign in to pick up where you left off. You can skip M-Pesa setup and connect it "
+        "from your dashboard after activation.</p>"
         f'<p><a href="{safe_url}" style="color:#145c3d;font-weight:700;">Continue workspace setup</a></p>',
         preheader="Your PesaGuard onboarding progress is saved.",
         eyebrow="Onboarding Reminder",
@@ -1776,6 +1795,42 @@ def send_onboarding_saved_reminder_email(
     )
 
 
+def render_workspace_activated_email(
+    *,
+    workspace_name: str,
+    dashboard_url: str = "https://app.pesaguard.co.ke/dashboard",
+) -> RenderedEmail:
+    """Render the activation notice without assuming a payment channel is connected."""
+    workspace_name = _plain_label(workspace_name) or "Your workspace"
+    safe_name = html.escape(workspace_name, quote=True)
+    workspace_url = _safe_workspace_url(dashboard_url, fallback_path="/dashboard")
+    dashboard_path = urlsplit(workspace_url).path
+    if dashboard_path != "/dashboard":
+        workspace_url = workspace_url.removesuffix(dashboard_path) + "/dashboard"
+    subject = "Your PesaGuard workspace is active"
+    steps = (
+        "Connect M-Pesa if you skipped setup.",
+        "Import your ledger records.",
+        "Review matching rules before running your first reconciliation.",
+    )
+    plain_steps = "\n".join(f"- {step}" for step in steps)
+    html_steps = "".join(f"<li>{html.escape(step)}</li>" for step in steps)
+    text = (
+        f"{workspace_name} is active. You can now open your PesaGuard dashboard.\n\n"
+        f"Open dashboard: {workspace_url}\n\n"
+        f"Next steps, when you are ready:\n{plain_steps}"
+    )
+    markup = _layout(
+        "Your workspace is active",
+        f"<p><strong>{safe_name}</strong> is active. You can now open your PesaGuard dashboard.</p>"
+        f'{_email_action_button("Open dashboard", workspace_url)}'
+        f"<p>Next steps, when you are ready:</p><ul>{html_steps}</ul>",
+        preheader="Your workspace is active. Open your PesaGuard dashboard to get started.",
+        eyebrow="Workspace Activated",
+    )
+    return RenderedEmail(subject=subject, text=text, html=markup)
+
+
 def send_workspace_activated_email(
     *,
     to: str,
@@ -1784,34 +1839,13 @@ def send_workspace_activated_email(
     workspace_name: str,
     dashboard_url: str,
 ) -> MailResult:
-    workspace_name = _plain_label(workspace_name)
-    safe_name = html.escape(workspace_name, quote=True)
-    workspace_url = _safe_workspace_url(dashboard_url or "https://app.pesaguard.co.ke/dashboard", fallback_path="/dashboard")
-    safe_url = html.escape(workspace_url, quote=True)
-    subject = "Your PesaGuard workspace is active"
-    text = (
-        f"{workspace_name} is active and ready for M-Pesa reconciliation in KES, with payment times "
-        f"shown in Africa/Nairobi. Open your workspace: {workspace_url}"
-    )
-    markup = _layout(
-        "Your workspace is active",
-        f'<p><strong>{safe_name}</strong> is ready for M-Pesa reconciliation in KES, with payment '
-        "times shown in Africa/Nairobi.</p>"
-        '<table role="presentation" cellspacing="0" cellpadding="0" border="0" '
-        'style="border-collapse:collapse;"><tr><td align="center" bgcolor="#145c3d" '
-        'style="background-color:#145c3d;border-radius:7px;">'
-        f'<a href="{safe_url}" style="display:inline-block;padding:13px 20px;color:#ffffff;'
-        'font-family:Arial,Helvetica,sans-serif;font-size:14px;font-weight:700;'
-        'text-decoration:none;">Open your workspace</a></td></tr></table>',
-        preheader="Your workspace is active and ready for M-Pesa reconciliation.",
-        eyebrow="Workspace Activated",
-    )
+    rendered = render_workspace_activated_email(workspace_name=workspace_name, dashboard_url=dashboard_url)
     return send_event_email(
         event=EmailEvent.WORKSPACE_ACTIVATED,
         to=to,
-        subject=subject,
-        text=text,
-        markup=markup,
+        subject=rendered.subject,
+        text=rendered.text,
+        markup=rendered.html,
         idempotency_key=f"workspace-activated/{user_id}/{event_id}",
     )
 

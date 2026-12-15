@@ -783,3 +783,36 @@ def test_legacy_onboarding_completion_cannot_activate_an_unreviewed_workspace(cl
     with SessionLocal() as session:
         assert session.get(Organization, organization_id).status == "draft"
         assert not session.query(OrganizationMembership).filter_by(user_id=user_id).first()
+
+
+def test_failed_first_google_welcome_is_retried_but_not_resent_after_acceptance(
+    client, google_configuration, monkeypatch,
+):
+    attempts = []
+
+    def fake_welcome(**kwargs):
+        attempts.append(kwargs)
+        if len(attempts) == 1:
+            return SimpleNamespace(ok=False, error_code="TEMPORARY_UNAVAILABLE")
+        return SimpleNamespace(ok=True, message_id="mock-welcome-accepted", error_code=None)
+
+    monkeypatch.setattr(advanced, "send_welcome_onboarding_email", fake_welcome)
+    monkeypatch.setattr(advanced, "_send_login_detected_alert", lambda *_: None)
+    suffix = uuid.uuid4().hex
+    email, subject = f"google-retry-{suffix}@example.test", f"google-retry-{suffix}"
+    for _ in range(3):
+        _, state_parameters, cookie_data = _start_flow(client)
+        _mock_token_exchange(monkeypatch, _id_token(nonce=cookie_data["nonce"], email=email, subject=subject))
+        callback = client.get(
+            "/api/v1/auth/google/callback",
+            query_string={"code": "authorization-code", "state": state_parameters["state"][0]},
+            base_url="https://api.pesaguard.co.ke",
+        )
+        assert callback.status_code == 302
+        assert callback.headers["Location"] == "https://app.pesaguard.co.ke/onboarding?provider=google"
+    assert len(attempts) == 2
+    assert attempts[0]["user_id"] == attempts[1]["user_id"]
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(google_sub=subject).one()
+        assert account.attributes.get("welcome_email_sent_at")
+        assert not account.attributes.get("welcome_email_pending")
