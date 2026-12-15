@@ -65,7 +65,7 @@ from werkzeug.exceptions import HTTPException
 
 from pesaguard_backend_pipeline.webhook_manager import WebhookManager
 from pesaguard_backend_pipeline.communications.lifecycle_routes import create_lifecycle_blueprint
-from pesaguard_backend_pipeline.auth_rbac import AuthenticationUnavailable, AuthRBAC, IdentityAccessService, RefreshTokenRotationInProgress, _jwt_signing_key, configure_revocation_store, require_auth, require_tenant_access, require_resource_access, get_current_user, session_policy_for_roles
+from pesaguard_backend_pipeline.auth_rbac import AuthenticationUnavailable, AuthRBAC, IdentityAccessService, RefreshTokenRotationInProgress, _jwt_signing_key, configure_revocation_store, require_auth, require_tenant_access, require_resource_access, get_current_user, session_policy_for_roles, workspace_has_confirmed_activation
 from pesaguard_backend_pipeline.rate_limiter import ENABLE_REDIS_RATE_LIMITING, RateLimiter, rate_limit, get_rate_limit_status
 from pesaguard_backend_pipeline.email_service import EmailService
 from pesaguard_backend_pipeline.escalation_engine import EscalationEngine
@@ -2019,11 +2019,38 @@ def _lock_auth_identity(session, namespace: str, value: str) -> None:
     )
 
 
+def _signup_invitation(session, token: str, email: str):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", token):
+        return None
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    invitation = session.query(OrganizationInvitation).filter_by(token_digest=digest).with_for_update().one_or_none()
+    if (
+        invitation is None or invitation.status != "pending" or _is_expired(invitation.expires_at)
+        or _normalize_registration_email(invitation.email) != email
+        or invitation.invitation_type not in {"team", "onboarding_admin"}
+        or (invitation.invitation_type == "team" and invitation.role not in _INVITED_TEAM_AUTH_ROLES)
+    ):
+        return None
+    organization = session.query(Organization).filter_by(
+        id=invitation.organization_id, tenant_id=invitation.tenant_id,
+    ).one_or_none()
+    if organization is None or (
+        invitation.invitation_type == "team" and not workspace_has_confirmed_activation(session, organization)
+    ):
+        return None
+    return invitation
+
+
 def _register_local_user(data: Dict[str, Any]) -> Dict[str, Any]:
     username = str(data.get("username") or "").strip()
     email = _normalize_registration_email(data.get("email"))
     password = data.get("password")
-    tenant_id = str(data.get("tenant_id") or "default").strip() or "default"
+    tenant_id = (
+        str(data.get("tenant_id") or "default").strip() or "default"
+    ) if _allow_test_verification_tokens() else "default"
+    invitation_token = data.get("invitation_token")
+    if invitation_token is not None and not isinstance(invitation_token, str):
+        return {"error": "invalid_invitation", "message": "This invitation could not be used. Open the latest invitation sent to your email."}
     first_name = str(data.get("first_name") or "").strip() or None
     last_name = str(data.get("last_name") or "").strip() or None
     display_name = str(data.get("display_name") or "").strip() or None
@@ -2053,9 +2080,23 @@ def _register_local_user(data: Dict[str, Any]) -> Dict[str, Any]:
                 "message": "This email is associated with more than one account. Contact support before continuing.",
             }
         existing = email_matches[0] if email_matches else None
+        invitation = None
+        if invitation_token is not None:
+            invitation = _signup_invitation(session, invitation_token, email)
+            if invitation is None:
+                return {"error": "invalid_invitation", "message": "This invitation could not be used. Open the latest invitation sent to your email."}
+            tenant_id = invitation.tenant_id
         if existing is not None:
-            tenant_id = existing.tenant_id
             existing_attributes = dict(existing.attributes or {})
+            pending_invitation = existing_attributes.get("pending_signup_invitation_id")
+            if invitation is not None and existing.tenant_id != invitation.tenant_id:
+                return {
+                    "error": "invitation_account_conflict",
+                    "message": "This account already belongs to another workspace. Contact support before accepting the invitation.",
+                }
+            if pending_invitation and invitation is not None and invitation.id != pending_invitation:
+                return {"error": "invalid_invitation", "message": "Open the invitation used to start your registration."}
+            tenant_id = existing.tenant_id
             if bool(existing_attributes.get("email_verified", False)):
                 _registration_audit(session, existing, "registration.duplicate", "denied")
                 session.commit()
@@ -2176,9 +2217,10 @@ def _register_local_user(data: Dict[str, Any]) -> Dict[str, Any]:
             password_hash=None,
             # nosec B106: this is a placeholder algorithm label for non-password identity data, not a credential secret.
             password_salt="argon2id",
-            roles=["operator"],
-            permissions=AuthRBAC._get_permissions_for_roles(["operator"]),
+            roles=["read-only"] if invitation else ["operator"],
+            permissions=AuthRBAC._get_permissions_for_roles(["read-only"] if invitation else ["operator"]),
             attributes={
+                **({"pending_signup_invitation_id": invitation.id} if invitation else {}),
                 "email_verified": False,
                 "onboarding_completed": False,
                 "failed_login_count": 0,
@@ -2977,6 +3019,7 @@ def _issue_refresh_and_access_tokens(user_record: UserAccount, device_id: Option
         organization_id=organization_id,
         email_verified=email_verified,
         onboarding_completed=onboarding_completed,
+        expected_authorization_version=getattr(user_record, "authorization_version", None),
     )
     refresh_token = AuthRBAC.generate_refresh_token(
         user_id=user_record.id,
@@ -2990,6 +3033,7 @@ def _issue_refresh_and_access_tokens(user_record: UserAccount, device_id: Option
         ip_address=ip_address,
         email_verified=email_verified,
         onboarding_completed=onboarding_completed,
+        expected_authorization_version=getattr(user_record, "authorization_version", None),
     )
     return access_token, refresh_token, session_id
 
@@ -3601,6 +3645,7 @@ def _start_login_email_mfa_challenge(
                 "user_id": account.id,
                 "next_path": next_path,
                 "device_id": device_id,
+                "authorization_version": int(account.authorization_version or 0),
                 "risk": risk_result,
             },
         )
@@ -3915,7 +3960,7 @@ def login():
             mfa_code = data.get("mfa_code") or data.get("totp_code") or data.get("recovery_code")
             if not mfa_code:
                 mfa_policy = _mfa_policy_for_tenant(user_record.tenant_id)
-                if "webauthn" in mfa_policy["allowed_factors"]:
+                if user_record.mfa_enabled and "webauthn" in mfa_policy["allowed_factors"]:
                     session = SessionLocal()
                     try:
                         webauthn_factors = session.query(MFAFactor).filter_by(
@@ -3936,15 +3981,15 @@ def login():
                                         "device_id": device_id,
                                         "risk": risk_result,
                                         "authorization_version": int(user_record.authorization_version or 0),
+                                        "next_path": _validated_post_otp_path(data.get("next")),
                                     },
                                     policy=mfa_policy,
                                 )
                             except (ValueError, RuntimeError) as exc:
                                 logger.warning("WebAuthn login configuration rejected: %s", exc)
-                                return jsonify({
-                                    "error": "webauthn_unavailable",
-                                    "message": "WebAuthn authentication is not configured for this origin.",
-                                }), 503
+                                return _api_error(
+                                    "mfa_required", "Use an enrolled authenticator or recovery code, or contact your administrator.", 401,
+                                )
                             session.commit()
                             return jsonify({
                                 "status": "mfa_challenge_required",
@@ -3958,7 +4003,7 @@ def login():
                 next_path = _validated_post_otp_path(data.get("next")) or (
                     "/dashboard" if bool((user_record.attributes or {}).get("onboarding_completed", False)) else "/onboarding"
                 )
-                if user_record.email:
+                if risk_requires_mfa and not user_record.mfa_enabled and user_record.email:
                     return _start_login_email_mfa_challenge(
                         user_record,
                         next_path=next_path,
@@ -4149,33 +4194,43 @@ def verify_login_email_otp():
             id=challenge_id,
             tenant_id=tenant_id,
             purpose="login_mfa",
-        ).first()
-        if challenge is None or not verify_otp(session, challenge, code):
-            session.commit()
+        ).with_for_update().first()
+        if challenge is None:
             return _api_error("invalid_login_challenge", "The verification code is invalid or has expired.", 400)
 
         context = dict(challenge.context_json or {})
         account = session.query(UserAccount).filter_by(
             id=str(context.get("user_id") or ""),
             tenant_id=tenant_id,
-        ).first()
-        if account is None:
-            session.rollback()
+        ).with_for_update().first()
+        if (
+            account is None
+            or account.status != "active"
+            or not bool((account.attributes or {}).get("email_verified", False))
+            or int(account.authorization_version or 0) != context.get("authorization_version")
+            or account.email != challenge.recipient
+            or account.mfa_enabled
+            or _mfa_is_required(account)
+            or (context.get("risk") or {}).get("action") != "require_mfa"
+        ):
+            return _api_error("invalid_login_challenge", "Sign in again to continue verification.", 400)
+        device_id = str(context.get("device_id") or "")
+        location_info = _trusted_location_from_request()
+        risk_result, revoked_device = _assess_login_risk(
+            account, device_id, get_client_ip(request), request.headers.get("User-Agent"), location_info,
+        )
+        if revoked_device or risk_result.get("action") in {"block", "review"}:
+            return _api_error("login_blocked_for_review", "This sign-in cannot be completed under current risk policy.", 403)
+        if not verify_otp(session, challenge, code):
+            session.commit()
             return _api_error("invalid_login_challenge", "The verification code is invalid or has expired.", 400)
         session.commit()
-
-        device_id = str(context.get("device_id") or uuid.uuid4().hex)
-        risk_result = dict(context.get("risk") or {})
-        risk_result.setdefault("risk_score", 0)
-        risk_result.setdefault("risk_level", "low")
-        risk_result.setdefault("signals", {})
         access_token, refresh_token, session_id = _issue_refresh_and_access_tokens(
             account,
             device_id=device_id,
             user_agent=request.headers.get("User-Agent"),
             ip_address=get_client_ip(request),
         )
-        location_info = _trusted_location_from_request()
         _create_session_record(
             account,
             session_id,
@@ -4183,7 +4238,7 @@ def verify_login_email_otp():
             request.headers.get("User-Agent"),
             get_client_ip(request),
             authentication_method="password+email_otp",
-            mfa_verified=True,
+            mfa_verified=False,
             location_info=location_info,
             risk_result=risk_result,
         )
@@ -4239,7 +4294,7 @@ def refresh_auth_tokens():
         or "pesaguard_refresh_token"
     )
     if not isinstance(token, str) or not token.strip():
-        return _api_error("session_expired", "Your session expired. Verify your email to continue.", 401)
+        return _api_error("session_expired", "Your session expired. Sign in again to continue.", 401)
 
     try:
         rotated = AuthRBAC.rotate_refresh_token(
@@ -4257,8 +4312,10 @@ def refresh_auth_tokens():
         })
         response.headers["Retry-After"] = "1"
         return response, 409
+    except AuthenticationUnavailable:
+        return _api_error("authentication_unavailable", "Could not safely refresh the session. Sign in again.", 503)
     if rotated is None:
-        return _api_error("session_expired", "Your session expired. Verify your email to continue.", 401)
+        return _api_error("session_expired", "Your session expired. Sign in again to continue.", 401)
 
     user, replacement_refresh_token = rotated
     with SessionLocal() as lookup_session:
@@ -4283,20 +4340,24 @@ def refresh_auth_tokens():
                 session_record.organization_id is not None
                 and session_record.organization_id != organization_id
             ):
-                return _api_error("session_expired", "Your session expired. Verify your email to continue.", 401)
+                return _api_error("session_expired", "Your session expired. Sign in again to continue.", 401)
             if session_record.organization_id is None:
                 session_record.organization_id = organization_id
                 bind_session.commit()
-    access_token = AuthRBAC.generate_token(
-        user_id=user.user_id,
-        username=user.username,
-        tenant_id=user.tenant_id,
-        roles=user.roles,
-        session_id=user.session_id,
-        organization_id=organization_id,
-        email_verified=email_verified,
-        onboarding_completed=onboarding_completed,
-    )
+    try:
+        access_token = AuthRBAC.generate_token(
+            user_id=user.user_id,
+            username=user.username,
+            tenant_id=user.tenant_id,
+            roles=user.roles,
+            session_id=user.session_id,
+            organization_id=organization_id,
+            email_verified=email_verified,
+            onboarding_completed=onboarding_completed,
+            expected_authorization_version=getattr(user, "authorization_version", None),
+        )
+    except AuthenticationUnavailable:
+        return _api_error("authentication_unavailable", "Could not safely refresh the session. Sign in again.", 503)
     return jsonify({
         "access_token": access_token,
         "refresh_token": replacement_refresh_token,
@@ -4347,19 +4408,19 @@ def sign_in_options():
 
 
 @_idempotent_route("/auth/passkey/login/options", methods=["POST"])
-@rate_limit(max_requests_per_minute=10, tokens_per_request=1, endpoint_name="auth_passkey_login_options")
+@rate_limit(max_requests_per_minute=10, endpoint_name="auth_passkey_login_options")
 def passkey_login_options():
     return _api_error("passkey_not_enabled", "Passkey sign-in is not enabled for this account.", 404)
 
 
 @_idempotent_route("/auth/passkey/login/verify", methods=["POST"])
-@rate_limit(max_requests_per_minute=10, tokens_per_request=1, endpoint_name="auth_passkey_login_verify")
+@rate_limit(max_requests_per_minute=10, endpoint_name="auth_passkey_login_verify")
 def passkey_login_verify():
     return _api_error("passkey_not_enabled", "Passkey sign-in is not enabled for this account.", 404)
 
 
 @_idempotent_route("/auth/register", methods=["POST"])
-@rate_limit(max_requests_per_minute=30, tokens_per_request=1, endpoint_name="auth_register")
+@rate_limit(max_requests_per_minute=12, endpoint_name="auth_register")
 def register_user():
     """Create a new local user account with password and email verification rules."""
     data = request.json or {}
@@ -4416,7 +4477,7 @@ def register_user():
 
 
 @_idempotent_route("/auth/verify-email", methods=["POST"])
-@rate_limit(max_requests_per_minute=30, tokens_per_request=1, endpoint_name="auth_verify_email")
+@rate_limit(max_requests_per_minute=12, endpoint_name="auth_verify_email")
 def verify_email():
     """Verify a local-user email using the issued token."""
     data = request.json or {}
@@ -4567,6 +4628,8 @@ def verify_email():
     if verified_account is None:
         return _api_error("user_not_found", "User account could not be activated.", 404)
     _send_welcome_email_once(verified_account)
+    if verified_account.mfa_enabled or _mfa_is_required(verified_account):
+        return _api_error("email_verified_sign_in_required", "Email verified. Sign in to continue.", 401)
     access_token, refresh_token, session_id = _issue_refresh_and_access_tokens(
         verified_account,
         device_id=data.get("device_id"),
@@ -5703,7 +5766,7 @@ def get_onboarding_status():
             # when the invited member has an organization-admin role.
             organization = None
             organization_id = team_organization.id
-            onboarding_completed = team_organization.status == "active"
+            onboarding_completed = True
             onboarding_data = _default_onboarding_data(account, display_name)
             onboarding_data["organization_name"] = team_organization.name
             onboarding_data["workspace_name"] = team_organization.name
@@ -5741,20 +5804,15 @@ def get_onboarding_status():
             current_step = "review"
         elif current_step not in _ONBOARDING_STEPS and current_step != "welcome":
             current_step = "organization"
-        workspace_is_active = (
-            organization is not None
-            and str(organization.status or "").strip().lower() == "active"
-            and verification_status in {"verified", "not_required"}
-        )
+        workspace_is_active = workspace_has_confirmed_activation(session, organization)
         if team_organization is not None:
-            activation_status = "ACTIVE" if onboarding_completed else "PENDING_VERIFICATION"
-            verification_status = "not_required" if onboarding_completed else "not_started"
+            team_activated = workspace_has_confirmed_activation(session, team_organization)
+            activation_status = "ACTIVE" if team_activated else "PENDING_VERIFICATION"
+            verification_status = "not_required" if team_activated else "not_started"
         elif submission is not None:
             activation_status = (
                 "ACTIVE"
                 if workspace_is_active
-                and getattr(submission, "application_status", None) == "ACTIVE"
-                and getattr(submission, "provisioning_status", None) == "ACTIVE"
                 else "PENDING_VERIFICATION"
             )
         else:
@@ -5772,6 +5830,7 @@ def get_onboarding_status():
         )
         return jsonify({
             "onboarding_required": not onboarding_completed,
+            "invitation_acceptance_required": bool(attributes.get("pending_signup_invitation_id")),
             "current_step": current_step,
             "data": onboarding_data,
             "supported_currencies": ["KES"],
@@ -7688,6 +7747,42 @@ def submit_onboarding_information_request_response(request_id: str):
         )
 
 
+def _applicant_further_verification_upload_scope(
+    session, *, tenant_id, user_id, organization_id, application_reference, request_id,
+    document_type, lock=False,
+):
+    from pesaguard_backend_pipeline.onboarding_workflow_routes import (
+        _latest_further_verification_request,
+        _latest_organization_application,
+    )
+
+    application = _latest_organization_application(session, organization_id, lock=lock)
+    if (
+        application is None
+        or application.tenant_id != tenant_id
+        or application.requested_by_user_id != user_id
+        or application.application_reference != application_reference
+        or application.application_status != "ACTION_REQUIRED"
+    ):
+        return None, _api_error(
+            "verification_request_changed", "Refresh Application Status to see the current verification request.", 409,
+        )
+    verification = _latest_further_verification_request(session, application, lock=lock)
+    if verification is None or verification.id != request_id or verification.status not in {"REQUESTED", "REJECTED"}:
+        return None, _api_error(
+            "verification_request_changed", "Refresh Application Status to see the current verification request.", 409,
+        )
+    required = {
+        item.strip().lower() for item in (verification.requirements or [])
+        if isinstance(item, str) and item.strip()
+    }
+    if document_type not in required:
+        return None, _api_error(
+            "document_not_requested", "This document type is not part of the current verification request.", 400,
+        )
+    return application, None
+
+
 @_idempotent_route("/auth/onboarding/verification-documents", methods=["POST"])
 @require_auth()
 def upload_onboarding_verification_document():
@@ -7696,6 +7791,14 @@ def upload_onboarding_verification_document():
     user_id = str(getattr(principal, "user_id", "") or "").strip()
     tenant_id = str(getattr(principal, "tenant_id", "default") or "default").strip() or "default"
     document_type = str(request.form.get("document_type", "")).strip()
+    application_reference = str(request.form.get("application_reference", "")).strip()
+    verification_request_id = str(request.form.get("verification_request_id", "")).strip()
+    scoped_upload = "application_reference" in request.form or "verification_request_id" in request.form
+    if scoped_upload and not (
+        re.fullmatch(r"[A-Za-z0-9._:-]{1,64}", application_reference)
+        and re.fullmatch(r"[A-Za-z0-9._:-]{1,64}", verification_request_id)
+    ):
+        return _api_error("invalid_verification_request", "An application and verification request are required.", 400)
     upload = request.files.get("file")
     if document_type not in _ONBOARDING_DOCUMENT_TYPES:
         return _api_error("invalid_document_type", "Choose a supported organization evidence document type.", 400, {"field": "document_type"})
@@ -7708,6 +7811,15 @@ def upload_onboarding_verification_document():
         account = session.query(UserAccount).filter_by(id=user_id, tenant_id=tenant_id).first()
         attributes = dict(account.attributes or {}) if account is not None else {}
         case_id = str(attributes.get("assisted_case_id") or "").strip()
+        if scoped_upload and organization_id is not None:
+            application, scope_error = _applicant_further_verification_upload_scope(
+                session, tenant_id=tenant_id, user_id=user_id, organization_id=organization_id,
+                application_reference=application_reference, request_id=verification_request_id,
+                document_type=document_type,
+            )
+            if scope_error:
+                return scope_error
+            case_id = str(application.assisted_case_id or "").strip() if application.onboarding_method == "ASSISTED" else ""
         if case_id and session.query(AssistedOnboardingCase.id).filter_by(
             id=case_id,
             tenant_id=tenant_id,
@@ -7718,10 +7830,12 @@ def upload_onboarding_verification_document():
         return _api_error("onboarding_workspace_unavailable", "Save your organization profile before uploading verification documents.", 409)
 
     digest = hashlib.sha256(content).hexdigest()
+    object_key = None
+    object_store = None
+    commit_attempted = False
     try:
         encrypted_payload = encrypt_value(base64.b64encode(content).decode("ascii"))
         document_id = f"onboard_doc_{uuid.uuid4().hex[:16]}"
-        object_key = None
         if os.getenv("PESAGUARD_DOCUMENT_STORAGE", "database").strip().lower() == "r2":
             validate_cloudflare_r2_environment(required=True)
             from r2_storage import R2ObjectStore, document_object_key
@@ -7733,12 +7847,28 @@ def upload_onboarding_verification_document():
                 file_name,
                 organization_id=organization_id,
             )
-            R2ObjectStore().put(
+            object_store = R2ObjectStore()
+            object_store.put(
                 object_key,
                 encrypted_payload.encode("utf-8"),
                 "application/octet-stream",
             )
         with SessionLocal() as session:
+            if scoped_upload:
+                # The reviewer/submit endpoints lock application before request.
+                # Recheck both after uploading the object, before making it current.
+                application, scope_error = _applicant_further_verification_upload_scope(
+                    session, tenant_id=tenant_id, user_id=user_id, organization_id=organization_id,
+                    application_reference=application_reference, request_id=verification_request_id,
+                    document_type=document_type, lock=True,
+                )
+                if scope_error:
+                    return scope_error
+                locked_case_id = str(application.assisted_case_id or "").strip() if application.onboarding_method == "ASSISTED" else ""
+                if locked_case_id != case_id:
+                    return _api_error(
+                        "verification_request_changed", "Refresh Application Status to see the current verification request.", 409,
+                    )
             account = session.query(UserAccount).filter_by(
                 id=user_id,
                 tenant_id=tenant_id,
@@ -7746,6 +7876,10 @@ def upload_onboarding_verification_document():
             if account is None:
                 session.rollback()
                 return _api_error("user_not_found", "Authenticated user could not be resolved.", 404)
+            if scoped_upload and _onboarding_organization_id(session, user_id, tenant_id) != organization_id:
+                return _api_error(
+                    "verification_request_changed", "Refresh Application Status to see the current verification request.", 409,
+                )
             if case_id and session.query(AssistedOnboardingCase.id).filter_by(
                 id=case_id,
                 tenant_id=tenant_id,
@@ -7795,6 +7929,7 @@ def upload_onboarding_verification_document():
                 uploaded_at=_now_utc(),
             )
             session.add(document)
+            commit_attempted = True
             session.commit()
             session.refresh(document)
             return jsonify({"document": _serialize_onboarding_evidence(document)}), 201
@@ -7805,6 +7940,15 @@ def upload_onboarding_verification_document():
         logger.exception("Cloudflare R2 onboarding evidence upload failed (user_id=%s, document_type=%s).", user_id, document_type)
         return _api_error("document_storage_failed", "The document could not be stored securely. Try again.", 503)
 
+    finally:
+        # A request superseded during storage must not leave an unused object.
+        # If commit itself was attempted its outcome may be uncertain: retain the
+        # object rather than delete evidence that could already have a DB row.
+        if object_store is not None and object_key and not commit_attempted:
+            try:
+                object_store.delete(object_key)
+            except Exception:
+                logger.warning("Unused onboarding evidence object could not be removed.")
 
 @_idempotent_route(
     "/auth/onboarding/admin/assisted-cases/<case_id>/documents",
@@ -9543,6 +9687,7 @@ def _isolated_google_invitee_can_join(session, account, attributes, principal) -
 
 @_idempotent_route("/auth/invitations/accept", methods=["POST"])
 @require_auth()
+@rate_limit(max_requests_per_minute=15, endpoint_name="auth_invitation_accept")
 def accept_organization_invitation():
     principal = getattr(g, "user", None)
     user_id = str(getattr(principal, "user_id", "") or "").strip()
@@ -9606,31 +9751,34 @@ def accept_organization_invitation():
             ).with_for_update().first()
             if organization is None:
                 return _api_error("invalid_invitation", "This invitation is no longer available. Ask the workspace owner for a new one.", 404)
-            if switching_tenant and organization.status != "active":
-                return _api_error(
-                    "invitation_workspace_pending",
-                    "This workspace is not active yet. You can return to this invitation after activation.",
-                    409,
-                )
-            if switching_tenant:
-                previous_session = session.query(UserSession).filter_by(
-                    id=principal.session_id,
-                    user_id=user_id,
-                    tenant_id=tenant_id,
-                    active=True,
-                    state="ACTIVE",
-                    authentication_method="google_oidc",
+            if invitation.invitation_type == "team" and not workspace_has_confirmed_activation(session, organization):
+                return _api_error("invitation_workspace_pending", "This workspace is not active yet. Return to the invitation after approval.", 409)
+            pending_signup_invitation = attributes.get("pending_signup_invitation_id")
+            if pending_signup_invitation and pending_signup_invitation != invitation.id:
+                return _api_error("invalid_invitation", "Open the invitation used to start your registration.", 403)
+            rebind_session = bool(switching_tenant or pending_signup_invitation)
+            if rebind_session:
+                current_session = session.query(UserSession).filter_by(
+                    id=principal.session_id, user_id=user_id, tenant_id=tenant_id, active=True, state="ACTIVE",
                 ).with_for_update().first()
-                if previous_session is None:
-                    return _api_error("google_sign_in_required", "Sign in with Google before accepting this invitation.", 403)
-                auth_method = previous_session.authentication_method
-                device_id = previous_session.device_id
+                if current_session is None or (switching_tenant and current_session.authentication_method != "google_oidc"):
+                    return _api_error("invitation_sign_in_required", "Sign in again before accepting this invitation.", 403)
+                auth_method = current_session.authentication_method
+                previous_mfa_verified = current_session.mfa_verified is True
+                device_id = current_session.device_id
                 for old_session in session.query(UserSession).filter_by(
                     user_id=user_id, tenant_id=tenant_id, active=True,
                 ).with_for_update().all():
                     old_session.state = "REVOKED"
                     old_session.active = False
                     old_session.revoked_at = _now_utc()
+                account.authorization_version = int(account.authorization_version or 0) + 1
+                attributes.pop("pending_signup_invitation_id", None)
+                if pending_signup_invitation:
+                    invited_role = _INVITED_TEAM_AUTH_ROLES[invitation.role] if invitation.invitation_type == "team" else "operator"
+                    account.roles = [invited_role]
+                    account.permissions = AuthRBAC._get_permissions_for_roles(account.roles)
+            if switching_tenant:
                 tenant_id = invitation.tenant_id
                 account.tenant_id = tenant_id
                 account.roles = [_INVITED_TEAM_AUTH_ROLES[invitation.role]]
@@ -9736,9 +9884,9 @@ def accept_organization_invitation():
                 "accepted": True,
                 "organization_id": organization.id,
                 "role": membership_role,
-                "session_rebind_required": switching_tenant,
+                "session_rebind_required": rebind_session,
             })
-            if switching_tenant:
+            if rebind_session:
                 # The tenant and membership were committed together. New cookies
                 # are only issued for the accepted account and bound to the
                 # target tenant; old sessions were revoked in that transaction.
@@ -9752,9 +9900,10 @@ def accept_organization_invitation():
                         account, session_id, device_id, user_agent, ip_address,
                         organization_id=organization.id,
                         authentication_method=auth_method,
+                        mfa_verified=previous_mfa_verified,
                     )
                 except (AuthenticationUnavailable, SQLAlchemyError, ValueError):
-                    logger.error("Invited Google session could not be reissued (request_id=%s).", _request_id_value())
+                    logger.error("Invited workspace session could not be reissued (request_id=%s).", _request_id_value())
                     response = jsonify({
                         "accepted": True,
                         "organization_id": organization.id,
@@ -9798,30 +9947,12 @@ def complete_onboarding():
                 "Submit your application for review before workspace activation.",
                 409,
             )
-        submission = session.query(OnboardingSubmission).filter_by(
-            tenant_id=tenant_id,
-            organization_id=organization_id,
-            requested_by_user_id=user_id,
-        ).order_by(OnboardingSubmission.created_at.desc()).first()
-        settings = organization.settings if isinstance(organization.settings, dict) else {}
-        activation = settings.get("activation")
-        reviewed_legacy = (
-            isinstance(activation, dict)
-            and activation.get("status") == "ACTIVE"
-            and bool(activation.get("activated_by_user_id"))
-            and activation["activated_by_user_id"] != user_id
-        )
-        provisioned = (
-            submission is not None
-            and submission.application_status == "ACTIVE"
-            and submission.provisioning_status == "ACTIVE"
-        )
         return jsonify({
             "onboarding_required": False,
             "organization_id": organization_id,
             "onboarding_completed": True,
             "activation_status": (
-                "ACTIVE" if organization.status == "active" and (provisioned or reviewed_legacy)
+                "ACTIVE" if workspace_has_confirmed_activation(session, organization)
                 else "PENDING_VERIFICATION"
             ),
         }), 200
@@ -9949,68 +10080,37 @@ def _session_step_up_challenge(
     account: UserAccount,
     *,
     next_path: Optional[str],
-    allow_immediate_retry: bool = False,
 ) -> tuple[CommunicationOtpChallenge, str, str]:
-    email_verified = bool((account.attributes or {}).get("email_verified", False))
-    if not email_verified:
-        code = _create_email_verification_state(session, account, next_path=next_path)
-        challenge = session.query(CommunicationOtpChallenge).filter_by(
-            tenant_id=account.tenant_id,
-            recipient=account.email or "",
-            purpose="email_verification",
-        ).order_by(CommunicationOtpChallenge.created_at.desc()).first()
-        if challenge is None:
-            raise RuntimeError("Email verification challenge was not persisted.")
-        return challenge, code, "email_verification"
-
-    challenge, code = issue_otp(
-        session,
+    # The public recovery endpoints can confirm a pending mailbox, not
+    # reauthenticate an existing verified account.
+    code = _create_email_verification_state(
+        session, account, next_path=next_path,
+    )
+    challenge = session.query(CommunicationOtpChallenge).filter_by(
         tenant_id=account.tenant_id,
         recipient=account.email or "",
-        purpose="session_step_up",
-        ttl_seconds=300,
-        ip_address=get_client_ip(request),
-        context={
-            "user_id": account.id,
-            "next_path": next_path,
-        },
-        allow_immediate_retry=allow_immediate_retry,
-    )
-    return challenge, code, "session_step_up"
+        purpose="email_verification",
+    ).order_by(CommunicationOtpChallenge.created_at.desc()).first()
+    if challenge is None:
+        raise RuntimeError("Email verification challenge was not persisted.")
+    return challenge, code, "email_verification"
 
 
 def _deliver_session_step_up(
     account: UserAccount,
-    challenge: CommunicationOtpChallenge,
     code: str,
-    purpose: str,
     *,
     is_resend: bool = False,
 ) -> bool:
-    if purpose == "email_verification":
-        return _deliver_verification_email(
-            account.tenant_id,
-            account.id,
-            account.email,
-            code,
-            is_resend=is_resend,
-        ).ok
-    result = send_login_security_otp_email(
-        to=account.email or "",
-        code=code,
-        ip_address=get_client_ip(request) or "unknown",
-        device=request.headers.get("User-Agent", "Unknown device")[:160],
-        user_id=account.id,
-        otp_window_id=challenge.id,
-        expires_in_minutes=5,
-    )
-    return bool(result.ok)
+    return _deliver_verification_email(
+        account.tenant_id, account.id, account.email, code, is_resend=is_resend,
+    ).ok
 
 
 @_idempotent_route("/auth/session-step-up", methods=["POST"])
 @rate_limit(max_requests_per_minute=5, tokens_per_request=1, endpoint_name="auth_session_step_up")
 def request_session_step_up():
-    """Issue a short-lived email OTP after an authenticated browser session expires."""
+    """Allow pending email verification to resume without granting a login for verified accounts."""
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return _api_error("invalid_request", "A JSON object is required.", 400)
@@ -10024,7 +10124,10 @@ def request_session_step_up():
         "delivery_status": "FAILED",
     }
     account = _resolve_local_user(identifier, requested_tenant_id)
-    if account is None or not account.email or account.status in {"locked", "suspended", "deactivated", "deleted"}:
+    if (
+        account is None or not account.email or account.status not in {"pending_verification", "active"}
+        or bool((account.attributes or {}).get("email_verified", False))
+    ):
         return jsonify(generic_response), 202
     tenant_id = account.tenant_id
 
@@ -10034,7 +10137,10 @@ def request_session_step_up():
             id=account.id,
             tenant_id=tenant_id,
         ).with_for_update().first()
-        if stored is None:
+        if (
+            stored is None or stored.status not in {"pending_verification", "active"}
+            or bool((stored.attributes or {}).get("email_verified", False))
+        ):
             return jsonify(generic_response), 202
         try:
             challenge, code, purpose = _session_step_up_challenge(
@@ -10044,7 +10150,7 @@ def request_session_step_up():
             )
         except OtpRateLimited as exc:
             session.rollback()
-            purpose = "email_verification" if not bool((stored.attributes or {}).get("email_verified", False)) else "session_step_up"
+            purpose = "email_verification"
             active_challenge = session.query(CommunicationOtpChallenge).filter_by(
                 tenant_id=tenant_id,
                 recipient=stored.email or "",
@@ -10073,7 +10179,7 @@ def request_session_step_up():
                 "message": f"Please wait {exc.retry_after_seconds}s before requesting another verification code.",
             }), 429
         session.commit()
-        delivered = _deliver_session_step_up(stored, challenge, code, purpose)
+        delivered = _deliver_session_step_up(stored, code)
         if not delivered:
             challenge.context_json = {**(challenge.context_json or {}), "delivery_failed": True}
             session.commit()
@@ -10112,7 +10218,10 @@ def resend_session_step_up():
         "delivery_status": "SENT",
     }
     account = _resolve_local_user(identifier, tenant_id)
-    if account is None or not account.email or account.status in {"locked", "suspended", "deactivated", "deleted"}:
+    if (
+        account is None or not account.email or account.status not in {"pending_verification", "active"}
+        or bool((account.attributes or {}).get("email_verified", False))
+    ):
         return jsonify(generic_response), 202
 
     session = SessionLocal()
@@ -10121,22 +10230,23 @@ def resend_session_step_up():
             id=account.id,
             tenant_id=tenant_id,
         ).with_for_update().first()
-        if stored is None:
+        if (
+            stored is None or stored.status not in {"pending_verification", "active"}
+            or bool((stored.attributes or {}).get("email_verified", False))
+        ):
             return jsonify(generic_response), 202
-        purpose = "email_verification" if not bool((stored.attributes or {}).get("email_verified", False)) else "session_step_up"
+        purpose = "email_verification"
         latest = session.query(CommunicationOtpChallenge).filter_by(
             tenant_id=tenant_id,
             recipient=stored.email or "",
             purpose=purpose,
         ).order_by(CommunicationOtpChallenge.created_at.desc()).first()
-        allow_retry = bool(latest and (latest.context_json or {}).get("delivery_failed"))
         preserved_next_path = _validated_post_otp_path((latest.context_json or {}).get("next_path")) if latest else None
         try:
             challenge, code, purpose = _session_step_up_challenge(
                 session,
                 stored,
                 next_path=preserved_next_path,
-                allow_immediate_retry=allow_retry,
             )
         except OtpRateLimited as exc:
             session.rollback()
@@ -10148,7 +10258,7 @@ def resend_session_step_up():
                 "message": f"Please wait {exc.retry_after_seconds}s before requesting another verification code.",
             }), 429
         session.commit()
-        delivered = _deliver_session_step_up(stored, challenge, code, purpose, is_resend=True)
+        delivered = _deliver_session_step_up(stored, code, is_resend=True)
         if not delivered:
             challenge.context_json = {**(challenge.context_json or {}), "delivery_failed": True}
             session.commit()
@@ -10192,10 +10302,13 @@ def verify_session_step_up():
 
     session = SessionLocal()
     try:
-        stored = session.get(UserAccount, account.id)
-        if stored is None:
-            return _api_error("OTP_INVALID", "The verification code is incorrect or has expired.", 400, {"remaining_attempts": 0})
-        purpose = "email_verification" if not bool((stored.attributes or {}).get("email_verified", False)) else "session_step_up"
+        stored = session.query(UserAccount).filter_by(id=account.id, tenant_id=tenant_id).with_for_update().first()
+        if (
+            stored is None or stored.status not in {"pending_verification", "active"}
+            or bool((stored.attributes or {}).get("email_verified", False))
+        ):
+            return _api_error("reauthentication_required", "Sign in again to continue.", 401)
+        purpose = "email_verification"
         challenge = session.query(CommunicationOtpChallenge).filter_by(
             tenant_id=tenant_id,
             recipient=stored.email or "",
@@ -10280,8 +10393,9 @@ def verify_session_step_up():
                     "delivery_status": "CONSUMED",
                 }
         session.commit()
-        if purpose == "email_verification":
-            _send_welcome_email_once(stored)
+        _send_welcome_email_once(stored)
+        if stored.mfa_enabled or _mfa_is_required(stored):
+            return _api_error("email_verified_sign_in_required", "Email verified. Sign in to continue.", 401)
 
         access_token, refresh_token, session_id = _issue_refresh_and_access_tokens(
             stored,
@@ -10295,11 +10409,9 @@ def verify_session_step_up():
             data.get("device_id"),
             request.headers.get("User-Agent"),
             get_client_ip(request),
-            authentication_method="session_step_up",
-            mfa_verified=True,
+            authentication_method="email_verification",
+            mfa_verified=False,
         )
-        if purpose == "session_step_up":
-            _send_login_detected_alert(stored, session_id)
         attrs = dict(stored.attributes or {})
         onboarding_completed = bool(attrs.get("onboarding_completed", False))
         challenged_next = challenge_context.get("next_path")
@@ -11130,6 +11242,7 @@ def revoke_service_credential_route(credential_id: str):
 
 @_idempotent_route("/auth/sessions", methods=["GET"])
 @require_auth()
+@rate_limit(max_requests_per_minute=60, endpoint_name="auth_sessions_list")
 def list_sessions():
     """List the caller's sessions, or all tenant sessions for user managers."""
     current_user = get_current_user()
@@ -11167,6 +11280,7 @@ def list_sessions():
 
 @_idempotent_route("/auth/sessions/<session_id>/revoke", methods=["POST"])
 @require_auth()
+@rate_limit(max_requests_per_minute=20, endpoint_name="auth_session_revoke")
 def revoke_session_route(session_id):
     """Revoke a device session and persist the session state."""
     tenant_id = get_current_user().tenant_id
@@ -11195,6 +11309,7 @@ def revoke_session_route(session_id):
 
 @_idempotent_route("/auth/sessions/<session_id>/renew", methods=["POST"])
 @require_auth()
+@rate_limit(max_requests_per_minute=60, endpoint_name="auth_session_renew")
 def renew_session_route(session_id):
     """Renew activity and idle validity without extending the absolute session limit."""
     current_user = get_current_user()
@@ -13762,6 +13877,7 @@ def _verify_webauthn_credential(response: Any, expected_challenge: str, *, regis
 
 @_idempotent_route("/auth/mfa/webauthn/enroll/options", methods=["POST"])
 @require_auth()
+@rate_limit(max_requests_per_minute=10, endpoint_name="auth_webauthn_enroll_options")
 def begin_webauthn_enrollment_route():
     current_user = get_current_user()
     policy = _mfa_policy_for_tenant(current_user.tenant_id)
@@ -13830,6 +13946,7 @@ def begin_webauthn_enrollment_route():
 
 @_idempotent_route("/auth/mfa/webauthn/enroll/verify", methods=["POST"])
 @require_auth()
+@rate_limit(max_requests_per_minute=10, endpoint_name="auth_webauthn_enroll_verify")
 def verify_webauthn_enrollment_route():
     current_user = get_current_user()
     payload = request.get_json(silent=True) or {}
@@ -14043,6 +14160,9 @@ def verify_webauthn_login_route():
         if (
             account is None
             or account.status != "active"
+            or not account.mfa_enabled
+            or not bool((account.attributes or {}).get("email_verified", False))
+            or "webauthn" not in policy["allowed_factors"]
             or int(account.authorization_version or 0) != int(challenge_data.get("authorization_version", -1))
         ):
             challenge.status = "failed"
@@ -14104,8 +14224,11 @@ def verify_webauthn_login_route():
             id=user_record.id,
             tenant_id=user_record.tenant_id,
         ).with_for_update().first()
-        if db_user is None or db_user.status != "active":
-            return _api_error("invalid_mfa_challenge", "The account is no longer active.", 401)
+        if (
+            db_user is None or db_user.status != "active" or not db_user.mfa_enabled
+            or int(db_user.authorization_version or 0) != int(challenge_data.get("authorization_version", -1))
+        ):
+            return _api_error("invalid_mfa_challenge", "The account changed after this sign-in challenge was issued.", 401)
         db_user.attributes = user_record.attributes
         db_user.status = "active"
         identity = _upsert_user_identity(
@@ -14144,6 +14267,7 @@ def verify_webauthn_login_route():
     )
     principal = _build_local_jwt_user(user_record)
     return jsonify({
+        "redirect_to": _validated_post_otp_path(challenge_data.get("next_path")),
         "token": access_token,
         "access_token": access_token,
         "refresh_token": refresh_token,
@@ -14176,6 +14300,7 @@ def verify_webauthn_login_route():
 
 @_idempotent_route("/auth/mfa/webauthn/step-up/options", methods=["POST"])
 @require_auth()
+@rate_limit(max_requests_per_minute=15, endpoint_name="auth_webauthn_step_up_options")
 def begin_webauthn_step_up_route():
     current_user = get_current_user()
     policy = _mfa_policy_for_tenant(current_user.tenant_id)
@@ -14223,6 +14348,7 @@ def begin_webauthn_step_up_route():
 
 @_idempotent_route("/auth/mfa/webauthn/step-up/verify", methods=["POST"])
 @require_auth()
+@rate_limit(max_requests_per_minute=15, endpoint_name="auth_webauthn_step_up_verify")
 def verify_webauthn_step_up_route():
     current_user = get_current_user()
     session_id = getattr(current_user, "session_id", None)
@@ -14353,6 +14479,7 @@ def update_mfa_policy_route():
 
 @_idempotent_route("/auth/mfa/enroll", methods=["POST"])
 @require_auth()
+@rate_limit(max_requests_per_minute=10, endpoint_name="auth_mfa_enroll")
 def enroll_mfa_route():
     """Create an encrypted pending TOTP factor and reveal setup material once."""
     current_user = get_current_user()
@@ -14444,6 +14571,7 @@ def enroll_mfa_route():
 
 @_idempotent_route("/auth/mfa/enroll/verify", methods=["POST"])
 @require_auth()
+@rate_limit(max_requests_per_minute=10, endpoint_name="auth_mfa_enroll_verify")
 def verify_mfa_enrollment_route():
     """Activate a pending TOTP factor after bounded, replay-safe verification."""
     code = str((request.get_json(silent=True) or {}).get("code") or "").strip()
@@ -14738,94 +14866,227 @@ def verify_mfa_email_route():
         session.close()
 
 
+_MFA_RESET_CHALLENGE_TYPE = "factor_reset"
+
+
+def _mfa_reset_account_eligible(account: Optional[UserAccount]) -> bool:
+    return bool(
+        account is not None
+        and account.status == "active"
+        and account.email
+        and (account.attributes or {}).get("email_verified", False)
+    )
+
+
+def _mfa_reset_session_active(session, principal) -> bool:
+    session_id = getattr(principal, "session_id", None)
+    if not session_id:
+        return False
+    record = session.query(UserSession).filter_by(
+        id=session_id, tenant_id=principal.tenant_id, user_id=principal.user_id, active=True, state="ACTIVE",
+    ).with_for_update().first()
+    return bool(record and not _is_expired(record.expires_at) and not _is_expired(record.absolute_expires_at))
+
+
+def _mfa_reset_not_available():
+    return _api_error(
+        "mfa_reset_support_required",
+        "MFA cannot be reset through this flow. Contact your workspace administrator to verify your identity and replace a factor.",
+        403,
+    )
+
+
 @_idempotent_route("/auth/mfa/reset/request", methods=["POST"])
 @require_auth()
+@rate_limit(max_requests_per_minute=5, endpoint_name="mfa_reset_request", fail_closed=True)
 def request_mfa_reset_route():
-    """Start a reset workflow for the caller or a tenant-scoped user."""
-    current_user = get_current_user()
-    data = request.json or {}
-    target_user_id = data.get("user_id") or current_user.user_id
-    if target_user_id != current_user.user_id and "manage:mfa" not in current_user.permissions:
+    """Require fresh enrolled-factor proof before issuing a reset confirmation."""
+    principal = get_current_user()
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return _api_error("invalid_request", "A JSON object is required.", 400)
+    target_user_id = str(data.get("user_id") or principal.user_id).strip()
+    if target_user_id != principal.user_id and "manage:mfa" not in principal.permissions:
         return _api_error("permission_denied", "MFA reset for another user requires manage:mfa.", 403)
-    session = SessionLocal()
-    try:
-        account = session.query(UserAccount).filter_by(id=target_user_id, tenant_id=current_user.tenant_id).first()
-        if account is None or not account.email:
-            return _api_error("resource_not_found", "MFA user not found.", 404)
+    code_proof = str(data.get("mfa_code") or data.get("recovery_code") or "").strip()
+    passkey_proof = str(data.get("mfa_challenge_id") or "").strip()
+    if bool(code_proof) == bool(passkey_proof):
+        return _api_error("mfa_reset_proof_required", "Verify an enrolled factor before resetting MFA. If you no longer have one, contact your workspace administrator.", 401)
+
+    with SessionLocal() as lookup:
+        actor = lookup.query(UserAccount).filter_by(id=principal.user_id, tenant_id=principal.tenant_id).first()
+        target = lookup.query(UserAccount).filter_by(id=target_user_id, tenant_id=principal.tenant_id).first()
+        if not _mfa_reset_account_eligible(actor) or not actor.mfa_enabled:
+            return _mfa_reset_not_available()
+        if not _mfa_reset_account_eligible(target) or not target.mfa_enabled or _mfa_is_required(target):
+            return _mfa_reset_not_available()
+        authorization_version = int(actor.authorization_version or 0)
+    if code_proof and (
+        not re.fullmatch(r"(?:[0-9]{6}|[A-Fa-f0-9]{16})", code_proof)
+        or not _verify_mfa_code(actor, code_proof.upper())
+    ):
+        return _api_error("mfa_reset_proof_required", "The enrolled factor could not be verified. Try a current code or contact your workspace administrator.", 401)
+
+    with SessionLocal() as session:
+        accounts = {
+            row.id: row for row in session.query(UserAccount).filter(
+                UserAccount.tenant_id == principal.tenant_id,
+                UserAccount.id.in_({principal.user_id, target_user_id}),
+            ).order_by(UserAccount.id).with_for_update().all()
+        }
+        actor, account = accounts.get(principal.user_id), accounts.get(target_user_id)
+        if (
+            not _mfa_reset_account_eligible(actor) or not actor.mfa_enabled
+            or int(actor.authorization_version or 0) != authorization_version
+            or not _mfa_reset_account_eligible(account) or not account.mfa_enabled or _mfa_is_required(account)
+            or not _mfa_reset_session_active(session, principal)
+        ):
+            return _mfa_reset_not_available()
+
+        actor_policy = _mfa_policy_for_tenant(principal.tenant_id)
+        if passkey_proof:
+            proof = session.query(MFAChallenge).filter_by(
+                id=passkey_proof, user_id=principal.user_id, tenant_id=principal.tenant_id,
+                challenge_type="webauthn_step_up", status="verified",
+            ).with_for_update().first()
+            if (
+                "webauthn" not in actor_policy["allowed_factors"] or proof is None or _is_expired(proof.expires_at)
+                or (proof.challenge_data or {}).get("session_id") != principal.session_id
+            ):
+                return _api_error("mfa_reset_proof_required", "Verify your registered passkey again before resetting MFA.", 401)
+            proof.status = "consumed"
+
         code = f"{secrets.randbelow(1_000_000):06d}"
-        challenge_id = f"mfa_reset_{uuid.uuid4().hex[:12]}"
+        challenge_id = f"mfa_reset_{uuid.uuid4().hex}"
+        expires_in = min(actor_policy["challenge_ttl_seconds"], 900)
+        test_code_allowed = _allow_test_verification_tokens()
         session.add(MFAChallenge(
-            id=challenge_id,
-            user_id=account.id,
-            tenant_id=account.tenant_id,
-            code_hash=hashlib.sha256(code.encode("utf-8")).hexdigest(),
-            status="pending",
-            expires_at=_now_utc() + timedelta(minutes=15),
-            attempts=0,
+            id=challenge_id, user_id=account.id, tenant_id=account.tenant_id,
+            challenge_type=_MFA_RESET_CHALLENGE_TYPE,
+            code_hash=_password_reset_token_hash(f"{challenge_id}:{code}", account.id),
+            challenge_data={
+                "requester": actor.id,
+                "session_id": principal.session_id,
+                "requester_version": authorization_version,
+                "target_version": int(account.authorization_version or 0),
+                "target_email": account.email,
+            },
+            status="pending" if test_code_allowed else "delivery_pending",
+            expires_at=_now_utc() + timedelta(seconds=expires_in), attempts=0,
         ))
+        recipient = account.email
+        account_id = account.id
         session.commit()
-        if _is_production_environment():
-            mail_result = send_login_security_otp_email(
-                to=account.email,
-                code=code,
-                ip_address=get_client_ip(request) or "unknown",
-                device="MFA reset",
-                user_id=account.id,
-                otp_window_id=challenge_id,
-                expires_in_minutes=15,
-            )
-            delivered, delivery_error = mail_result.ok, mail_result.error_code
-            if not delivered:
-                session.query(MFAChallenge).filter_by(id=challenge_id).update({MFAChallenge.status: "delivery_failed"})
+
+    if not test_code_allowed:
+        result = send_login_security_otp_email(
+            to=recipient, code=code, ip_address=get_client_ip(request) or "unknown",
+            device="MFA reset", user_id=account_id, otp_window_id=challenge_id,
+            expires_in_minutes=(expires_in + 59) // 60,
+        )
+        with SessionLocal() as session:
+            challenge = session.get(MFAChallenge, challenge_id)
+            if challenge is not None and challenge.status == "delivery_pending":
+                challenge.status = "pending" if result.ok else "delivery_failed"
                 session.commit()
-                logger.error("MFA reset email delivery failed for challenge %s: %s", challenge_id, delivery_error)
-                return _api_error("email_delivery_failed", "Unable to deliver the MFA reset email.", 503)
-            return _api_success({"challenge_id": challenge_id, "status": "sent", "expires_in": 900}, 201)
-        return _api_success({"challenge_id": challenge_id, "status": "sent", "verification_code": code, "expires_in": 900}, 201)
-    finally:
-        session.close()
+        if not result.ok:
+            logger.error("MFA reset email delivery failed for challenge %s.", challenge_id)
+            return _api_error("email_delivery_failed", "Unable to deliver the MFA reset email.", 503)
+    return _api_success({
+        "challenge_id": challenge_id, "status": "sent", "expires_in": expires_in,
+        **({"verification_code": code} if test_code_allowed else {}),
+    }, 201)
 
 
 @_idempotent_route("/auth/mfa/reset/confirm", methods=["POST"])
 @require_auth()
+@rate_limit(max_requests_per_minute=10, endpoint_name="mfa_reset_confirm", fail_closed=True)
 def confirm_mfa_reset_route():
-    """Complete a verified MFA reset and invalidate all existing sessions."""
-    data = request.json or {}
-    current_user = get_current_user()
-    target_user_id = data.get("user_id") or current_user.user_id
-    if target_user_id != current_user.user_id and "manage:mfa" not in current_user.permissions:
+    """Reset optional MFA only after both bound proofs, revoking old security material."""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return _api_error("invalid_request", "A JSON object is required.", 400)
+    principal = get_current_user()
+    target_user_id = str(data.get("user_id") or principal.user_id).strip()
+    if target_user_id != principal.user_id and "manage:mfa" not in principal.permissions:
         return _api_error("permission_denied", "MFA reset for another user requires manage:mfa.", 403)
-    session = SessionLocal()
-    try:
+    code = str(data.get("code") or "").strip()
+    invalid_reset = "This MFA reset is no longer valid. Start again with an enrolled factor or contact your workspace administrator."
+    with SessionLocal() as session:
+        accounts = {
+            row.id: row for row in session.query(UserAccount).filter(
+                UserAccount.tenant_id == principal.tenant_id,
+                UserAccount.id.in_({principal.user_id, target_user_id}),
+            ).order_by(UserAccount.id).with_for_update().all()
+        }
+        actor, account = accounts.get(principal.user_id), accounts.get(target_user_id)
+        if (
+            not _mfa_reset_account_eligible(actor) or not actor.mfa_enabled
+            or not _mfa_reset_account_eligible(account) or not account.mfa_enabled or _mfa_is_required(account)
+            or not _mfa_reset_session_active(session, principal)
+        ):
+            return _mfa_reset_not_available()
         record = session.query(MFAChallenge).filter_by(
-            id=data.get("challenge_id"),
-            user_id=target_user_id,
-            tenant_id=current_user.tenant_id,
-            status="pending",
-        ).first()
-        if record is None or _is_expired(record.expires_at) or record.attempts >= 5:
-            return _api_error("invalid_mfa_reset", "The MFA reset challenge is invalid or expired.", 401)
+            id=str(data.get("challenge_id") or "").strip(), user_id=target_user_id,
+            tenant_id=principal.tenant_id, challenge_type=_MFA_RESET_CHALLENGE_TYPE, status="pending",
+        ).with_for_update().first()
+        context = (record.challenge_data or {}) if record is not None else {}
+        if (
+            record is None or _is_expired(record.expires_at) or record.attempts >= 5
+            or context.get("requester") != actor.id or context.get("session_id") != principal.session_id
+            or context.get("requester_version") != int(actor.authorization_version or 0)
+            or context.get("target_version") != int(account.authorization_version or 0)
+            or context.get("target_email") != account.email
+        ):
+            return _api_error("invalid_mfa_reset", invalid_reset, 401)
         record.attempts += 1
-        if not hmac.compare_digest(record.code_hash, hashlib.sha256(str(data.get("code") or "").encode("utf-8")).hexdigest()):
+        if not re.fullmatch(r"[0-9]{6}", code) or not hmac.compare_digest(
+            record.code_hash, _password_reset_token_hash(f"{record.id}:{code}", account.id),
+        ):
             if record.attempts >= 5:
                 record.status = "failed"
             session.commit()
-            return _api_error("invalid_mfa_reset", "The MFA reset code is invalid.", 401)
-        account = session.query(UserAccount).filter_by(id=target_user_id, tenant_id=current_user.tenant_id).first()
-        if account is None:
-            return _api_error("resource_not_found", "MFA user not found.", 404)
+            return _api_error("invalid_mfa_reset", invalid_reset, 401)
+
+        now = _now_utc()
         attrs = dict(account.attributes or {})
         for key in ("mfa_totp_secret", "mfa_pending_secret", "mfa_recovery_code_hashes", "mfa_pending_recovery_code_hashes"):
             attrs.pop(key, None)
         account.attributes = attrs
         account.mfa_enabled = False
         account.authorization_version += 1
-        record.status = "verified"
+        record.status = "consumed"
+        record.code_hash = ""
+        session.flush()
+        session.query(MFAFactor).filter(
+            MFAFactor.user_id == account.id, MFAFactor.tenant_id == account.tenant_id, MFAFactor.status != "revoked",
+        ).update({MFAFactor.status: "revoked", MFAFactor.revoked_at: now, MFAFactor.secret_encrypted: None,
+                  MFAFactor.credential_public_key: None, MFAFactor.locked_until: None}, synchronize_session=False)
+        session.query(MFARecovery).filter_by(user_id=account.id, tenant_id=account.tenant_id).delete(synchronize_session=False)
+        session.query(MFAChallenge).filter(
+            MFAChallenge.user_id == account.id, MFAChallenge.tenant_id == account.tenant_id,
+            MFAChallenge.status.in_(("pending", "delivery_pending", "verified", "verifying")),
+        ).update({MFAChallenge.status: "failed", MFAChallenge.code_hash: ""}, synchronize_session=False)
+        sessions = session.query(UserSession).filter_by(
+            user_id=account.id, tenant_id=account.tenant_id, active=True,
+        ).with_for_update().all()
+        session_ids = [browser.id for browser in sessions]
+        for browser in sessions:
+            browser.active = False
+            browser.state = "REVOKED"
+            browser.revoked_at = now
+        _record_mfa_event(session, account.tenant_id, account.id, "factor.reset", "success",
+                          challenge_id=record.id, details={"requester": actor.id})
         session.commit()
-    finally:
-        session.close()
-    _revoke_user_sessions(target_user_id, current_user.tenant_id, "mfa reset")
-    return _api_success({"status": "reset", "mfa_enabled": False}, 200)
+
+    # The account authorization version and revoked DB sessions already reject
+    # old credentials; cleanup the separate persisted refresh families as well.
+    for session_id in session_ids:
+        try:
+            AuthRBAC.revoke_session_tokens(session_id, reason="mfa reset")
+        except AuthenticationUnavailable:
+            logger.warning("Refresh-family cleanup unavailable after MFA reset (session_id=%s).", session_id)
+    return _api_success({"status": "reset", "mfa_enabled": False, "sign_in_required": target_user_id == principal.user_id}, 200)
 
 
 @_idempotent_route("/auth/mfa/challenge", methods=["POST"])

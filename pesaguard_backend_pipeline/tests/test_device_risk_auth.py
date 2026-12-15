@@ -234,6 +234,10 @@ def test_login_risk_policy_uses_email_step_up_or_blocks(client, monkeypatch):
     )
     assert verified.status_code == 200
     assert verified.get_json()["access_token"]
+    with SessionLocal() as session:
+        session_record = session.get(UserSession, verified.get_json()["session_id"])
+        assert session_record.authentication_method == "password+email_otp"
+        assert session_record.mfa_verified is False
 
     blocked = _login(client, compromised_email, tenant_id, "new-compromised-device", "192.0.2.101")
     assert blocked.status_code == 403
@@ -241,6 +245,23 @@ def test_login_risk_policy_uses_email_step_up_or_blocks(client, monkeypatch):
 
     _clean(stepup_email, tenant_id)
     _clean(compromised_email, tenant_id)
+
+
+def test_enrolled_mfa_selects_a_registered_factor_not_email(client, monkeypatch):
+    tenant_id, email = "mfa-enforced-login-tenant", "enrolled-sign-in@example.com"
+    _clean(email, tenant_id)
+    _create_user(client, "enrolled-sign-in", email, tenant_id)
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
+        account.mfa_enabled = True
+        session.commit()
+    deliveries = []
+    monkeypatch.setattr(advanced_features, "send_login_security_otp_email", lambda **kwargs: deliveries.append(kwargs))
+    response = _login(client, email, tenant_id, "enrolled-browser")
+    assert response.status_code == 401
+    assert response.get_json()["error"] == "mfa_required"
+    assert deliveries == []
+    _clean(email, tenant_id)
 
 
 def test_login_email_otp_delivery_failure_is_reported_and_can_be_retried(client, monkeypatch):

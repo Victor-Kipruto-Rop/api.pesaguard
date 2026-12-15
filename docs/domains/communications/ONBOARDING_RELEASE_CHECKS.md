@@ -1,0 +1,59 @@
+# Onboarding and authentication release checks
+
+These changes are layered on the onboarding and lifecycle reminder drafts.
+The dashboard hides the Google buttons on sign-in and registration; this is
+not an API-level OAuth kill switch. Do not merge older variants that restore
+those buttons as-is. Scheduled optional mail is still disabled until a
+staging pass confirms the behavior and delivery.
+
+## Expected behavior
+
+- **Invited new accounts:** Use the invitation to bind registration to the
+  correct workspace. Verify the specified email before offering explicit
+  acceptance. Until then the account cannot start an unrelated onboarding
+  application or open workspace resources. Acceptance applies the assigned
+  role, revokes the provisional session, and starts a fresh workspace session.
+  An existing account connected to another tenant is not silently moved.
+- **Workspace approval:** All workspace roles use the same activation check.
+  Modern onboarding requires an active application and provisioning record.
+  A genuine legacy staff activation is accepted for compatible legacy records,
+  but self-activation does not grant access. Audit old records before rollout.
+- **Further verification:** Every replacement belongs to the correct applicant,
+  application and current verification request. The status page shows
+  requested and received documents. A rejection goes back to Action required;
+  it queues a correction notification and supports a fresh replacement round.
+  Provisioning retries target the latest application or reject a stale
+  application reference instead of changing an older application.
+- **Authentication:** Account verification and emailed risk step-up are
+  distinct from enrolled MFA. Honor authenticator, recovery, or enrolled
+  passkey policy when signing in. For expired sessions, start a fresh sign-in;
+  email alone never restores an MFA session. Logout only reports success
+  when the API confirms revocation, and offers a retry on failure.
+- **Rate limiting:** Production and staging both require Redis for request
+  protection. Auth routes retain existing per-account and OTP controls and
+  have explicit request budgets for signup, verification, invitations, MFA,
+  and session management. Exhaustion returns 429 and Retry-After; loss of
+  the distributed limiter returns a retryable 503 rather than falling back
+  to per-worker limits. Local route budgets are isolated.
+
+## Staging matrix
+
+1. Use an isolated database and test inboxes. Test fresh signup and repeated
+   sign-in with and without enrolled MFA, password reset, recovery code,
+   physical passkey, idle and absolute expiry, refresh rotation across tabs,
+   current-session logout and logout-all.
+2. Register a first-time invited user; verify the correct inbox, accept the
+   invite, assert the old session no longer works, and verify the assigned
+   role. Repeat with revoked/expired invitations and an email mismatch.
+3. Start an independent application, request documents, reject a replacement,
+   resubmit, approve and activate. Confirm the applicant sees Action required
+   and the email CTA opens their own application. Retry provisioning after a
+   reapplication and roll back the test data.
+4. Repeat selected checks on two worker replicas using staging Redis and
+   PostgreSQL. Observe 429, 503 during a Redis outage, and recovery.
+5. Review any old workspaces marked active without approval and reconcile
+   them before rollout. Never automatically grant access from a status label.
+
+This work improves the current five-screen wizard. It does not create separate
+Reconciliation Configuration or Security & Access steps, or set an automatic
+expiry policy for applications.

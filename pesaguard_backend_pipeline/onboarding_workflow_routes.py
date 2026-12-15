@@ -15,7 +15,8 @@ from flask import Blueprint, g, jsonify, request
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
-from auth_rbac import AuthenticationUnavailable, AuthRBAC, get_current_user, require_auth
+from auth_rbac import AuthenticationUnavailable, AuthRBAC, get_current_user, require_auth, workspace_has_confirmed_activation
+from rate_limiter import rate_limit
 from pesaguard_backend_pipeline.communications.onboarding_events import enqueue_onboarding_event_email
 from pesaguard_backend_pipeline.data_protection import decrypt_value, encrypt_value
 from onboarding_roles import ASSISTED_ONBOARDING_REPRESENTATIVE_ROLES
@@ -635,12 +636,105 @@ def _create_invited_submission(
     return submission
 
 
+def _latest_organization_application(session, organization_id, *, lock=False):
+    query = session.query(OnboardingSubmission).join(
+        Organization,
+        (Organization.id == OnboardingSubmission.organization_id)
+        & (Organization.tenant_id == OnboardingSubmission.tenant_id),
+    ).filter(Organization.id == organization_id).order_by(
+        OnboardingSubmission.created_at.desc(), OnboardingSubmission.id.desc(),
+    )
+    return query.with_for_update(of=OnboardingSubmission).first() if lock else query.first()
+
+
+def _latest_further_verification_request(session, submission, *, lock=False):
+    query = session.query(OnboardingVerificationRequest).filter_by(
+        tenant_id=submission.tenant_id,
+        organization_id=submission.organization_id,
+        submission_id=submission.id,
+    ).order_by(OnboardingVerificationRequest.requested_at.desc(), OnboardingVerificationRequest.id.desc())
+    return query.with_for_update().first() if lock else query.first()
+
+
+def _organization_document_verification_status(session, submission):
+    # Further verification is supplemental; only the base document reviewer
+    # may set the independent organization verification record on the owner.
+    owner = session.query(UserAccount).filter_by(
+        tenant_id=submission.tenant_id, id=submission.requested_by_user_id,
+    ).first()
+    attributes = owner.attributes if owner and isinstance(owner.attributes, dict) else {}
+    verification = attributes.get("organization_verification")
+    status = verification.get("status") if isinstance(verification, dict) else None
+    return {"verified": "VERIFIED", "not_required": "NOT_REQUIRED", "rejected": "REJECTED"}.get(
+        status if isinstance(status, str) else None, "SUBMITTED",
+    )
+
+
+def _current_further_verification_evidence(
+    session, submission, *, uploaded_after=None, uploaded_by=None, usable_only=False,
+):
+    document = OnboardingEvidenceDocument
+    own_org = (document.organization_id == submission.organization_id) | document.organization_id.is_(None)
+    scope = (document.user_id == submission.requested_by_user_id) & own_org & document.assisted_case_id.is_(None)
+    if submission.onboarding_method == "ASSISTED" and submission.assisted_case_id:
+        if session.query(AssistedOnboardingCase.id).filter_by(
+            id=submission.assisted_case_id, tenant_id=submission.tenant_id, organization_id=submission.organization_id,
+        ).first() is not None:
+            scope = scope | (
+                (document.assisted_case_id == submission.assisted_case_id)
+                & (document.organization_id == submission.organization_id)
+            )
+    query = session.query(document).filter(
+        document.tenant_id == submission.tenant_id,
+        document.is_current.is_(True),
+        document.storage_status == "stored",
+        scope,
+    )
+    if uploaded_after is not None:
+        query = query.filter(document.uploaded_at > uploaded_after)
+    if uploaded_by is not None:
+        query = query.filter(document.uploaded_at <= uploaded_by)
+    if usable_only:
+        query = query.filter(
+            document.verification_status.notin_(("REJECTED", "REUPLOAD_REQUIRED", "EXPIRED")),
+            (document.expires_at.is_(None) | (document.expires_at > _now())),
+        )
+    return query.order_by(document.uploaded_at.asc(), document.id.asc()).all()
+
+
+def _missing_further_verification_evidence(verification_request, documents):
+    required = {
+        item.strip().lower() for item in (verification_request.requirements or [])
+        if isinstance(item, str) and item.strip()
+    }
+    return sorted(required - {document.document_type for document in documents})
+
+
+def _bind_provisioning_job(job, submission, now):
+    if job.submission_id == submission.id:
+        return
+    # The database permits a single job row per organization. Preserve its old
+    # append-only steps and monotonic attempt numbers, but don't inherit success.
+    job.submission_id = submission.id
+    job.idempotency_key = f"onboarding-provision:{submission.id}"
+    job.status = "queued"
+    job.updated_at = now
+    job.completed_at = None
+    job.last_error_code = None
+
+
 def _activate_workspace(session, submission: OnboardingSubmission, actor_user_id: str) -> bool:
     organization = session.query(Organization).filter_by(
         id=submission.organization_id,
         tenant_id=submission.tenant_id,
     ).with_for_update().first()
-    if organization is None or not organization.owner_user_id:
+    if organization is None or organization.owner_user_id != submission.requested_by_user_id:
+        return False
+    latest = _latest_organization_application(session, organization.id)
+    if latest is None or latest.id != submission.id:
+        return False
+    further = _latest_further_verification_request(session, submission)
+    if further is not None and further.status != "SATISFIED":
         return False
     owner = session.query(UserAccount).filter_by(
         id=organization.owner_user_id,
@@ -675,9 +769,12 @@ def _activate_workspace(session, submission: OnboardingSubmission, actor_user_id
         )
         session.add(job)
         session.flush()
-    elif job.status == "completed":
-        return True
-    elif job.status != "processing":
+    else:
+        _bind_provisioning_job(job, submission, now)
+    if job.status == "completed":
+        # A prior app's completed job is reset by _bind_provisioning_job.
+        return False
+    if job.status != "processing":
         job.status = "processing"
         job.attempt_count += 1
         job.last_error_code = None
@@ -773,6 +870,7 @@ def _activate_workspace(session, submission: OnboardingSubmission, actor_user_id
 
 
 @bp.get("/invitations/validate/<token>")
+@rate_limit(max_requests_per_minute=20, endpoint_name="onboarding_invitation_preview")
 def validate_onboarding_invitation(token: str):
     if not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", token):
         return jsonify({"error": "invitation_unavailable", "message": "This invitation is invalid or expired."}), 404
@@ -1427,6 +1525,10 @@ def review_onboarding_application(application_reference: str):
                 )
                 if submission.application_status not in allowed_states:
                     return jsonify({"error": "application_not_reviewable"}), 409
+                if decision == "approve":
+                    further = _latest_further_verification_request(session, submission)
+                    if further is not None and further.status != "SATISFIED":
+                        return jsonify({"error": "further_verification_pending"}), 409
                 if submission.onboarding_method == "ASSISTED":
                     if not submission.assisted_case_id:
                         return jsonify({"error": "assisted_case_unavailable"}), 409
@@ -3236,16 +3338,16 @@ def invite_assisted_onboarding_administrator(case_id: str):
 @require_auth("manage:all_tenants")
 def onboarding_provisioning_status(organization_id: str):
     with _session_factory()() as session:
-        submission = session.query(OnboardingSubmission).filter_by(
-            organization_id=organization_id,
-        ).first()
+        submission = _latest_organization_application(session, organization_id)
         if submission is None:
             return jsonify({"error": "provisioning_not_found"}), 404
         job = session.query(OnboardingProvisioningJob).filter_by(
             tenant_id=submission.tenant_id,
             organization_id=organization_id,
+            submission_id=submission.id,
         ).first()
         return jsonify({
+            "application_reference": submission.application_reference,
             "application_status": submission.application_status,
             "provisioning_status": submission.provisioning_status,
             "job": None if job is None else {
@@ -3271,6 +3373,7 @@ def onboarding_provisioning_status(organization_id: str):
                     .filter_by(
                         tenant_id=submission.tenant_id,
                         organization_id=organization_id,
+                        submission_id=submission.id,
                     )
                     .order_by(
                         OnboardingProvisioningStep.attempt_number.asc(),
@@ -3289,11 +3392,12 @@ def retry_onboarding_provisioning(organization_id: str):
     actor_id = _user_id(actor)
     now = _now()
     with _session_factory()() as session:
-        submission = session.query(OnboardingSubmission).filter_by(
-            organization_id=organization_id,
-        ).with_for_update().first()
+        submission = _latest_organization_application(session, organization_id, lock=True)
         if submission is None:
             return jsonify({"error": "provisioning_not_found"}), 404
+        requested_reference = request.args.get("application_reference")
+        if requested_reference and requested_reference != submission.application_reference:
+            return jsonify({"error": "provisioning_application_changed"}), 409
         if submission.application_status not in {"APPROVED", "PROVISIONING_FAILED"}:
             return jsonify({"error": "application_not_approved"}), 409
         was_provisioning_failed = (
@@ -3318,6 +3422,8 @@ def retry_onboarding_provisioning(organization_id: str):
             )
             session.add(job)
             session.flush()
+        else:
+            _bind_provisioning_job(job, submission, now)
         job.status = "processing"
         job.attempt_count += 1
         job.last_error_code = None
@@ -3533,13 +3639,40 @@ def review_verification_request(request_id: str):
     if decision not in {"under_review", "satisfied", "rejected"} or not reason or len(reason) > 4000:
         return jsonify({"error": "invalid_verification_review"}), 400
     with _session_factory()() as session:
-        verification_request = session.query(OnboardingVerificationRequest).filter_by(
-            id=request_id,
-        ).with_for_update().first()
-        if verification_request is None:
+        reference = session.query(
+            OnboardingVerificationRequest.submission_id,
+            OnboardingVerificationRequest.tenant_id,
+            OnboardingVerificationRequest.organization_id,
+        ).filter_by(id=request_id).first()
+        if reference is None:
             return jsonify({"error": "verification_request_not_found"}), 404
-        if verification_request.status not in {"REQUESTED", "SUBMITTED", "UNDER_REVIEW"}:
+        # Keep lock order identical to applicant submit: application, then request.
+        submission = session.query(OnboardingSubmission).filter_by(
+            id=reference.submission_id,
+            tenant_id=reference.tenant_id,
+            organization_id=reference.organization_id,
+        ).with_for_update().first()
+        if submission is None:
+            return jsonify({"error": "verification_request_not_found"}), 404
+        application = _latest_organization_application(session, submission.organization_id)
+        verification_request = _latest_further_verification_request(session, submission, lock=True)
+        if (
+            application is None or application.id != submission.id
+            or verification_request is None or verification_request.id != request_id
+            or submission.application_status not in {"UNDER_REVIEW", "ACTION_REQUIRED"}
+            or verification_request.status not in {"SUBMITTED", "UNDER_REVIEW"}
+            or verification_request.submitted_at is None
+        ):
             return jsonify({"error": "verification_request_not_reviewable"}), 409
+        if decision == "satisfied":
+            documents = _current_further_verification_evidence(
+                session, submission, uploaded_by=verification_request.submitted_at, usable_only=True,
+            )
+            if _missing_further_verification_evidence(verification_request, documents):
+                return jsonify({"error": "verification_evidence_changed"}), 409
+
+        old_status = submission.application_status
+        cycle = hashlib.sha256(_utc_isoformat(verification_request.submitted_at).encode()).hexdigest()[:16]
         verification_request.reviewer_user_id = actor_id
         verification_request.reviewed_at = _now()
         verification_request.status = {
@@ -3547,68 +3680,72 @@ def review_verification_request(request_id: str):
             "satisfied": "SATISFIED",
             "rejected": "REJECTED",
         }[decision]
-        submission = session.query(OnboardingSubmission).filter_by(
-            id=verification_request.submission_id,
-            tenant_id=verification_request.tenant_id,
-        ).with_for_update().first()
-        if submission is not None:
-            if decision == "satisfied":
-                submission.organization_verification_status = "VERIFIED"
-                submission.application_status = "UNDER_REVIEW"
-                submission.review_status = "under_review"
-                submission.status = "submitted"
-                submission.customer_status_explanation = "Further verification was satisfied. The application remains under review."
-            elif decision == "rejected":
-                submission.organization_verification_status = "REJECTED"
-                submission.customer_status_explanation = reason
-            else:
-                submission.organization_verification_status = "UNDER_REVIEW"
-            submission.updated_at = _now()
-            _event(
-                session,
-                tenant_id=submission.tenant_id,
-                organization_id=submission.organization_id,
-                submission_id=submission.id,
-                event_type=f"verification_{decision}",
-                idempotency_key=f"verification-{verification_request.id}:{decision}",
-                actor_user_id=actor_id,
-                from_status="ACTION_REQUIRED",
-                to_status=verification_request.status,
-                visibility="customer",
-                details={"reason": reason},
+        if decision == "satisfied":
+            base_status = _organization_document_verification_status(session, submission)
+            submission.organization_verification_status = base_status
+            submission.customer_status_explanation = (
+                "Further verification was accepted. Follow any other open requests in your application."
+                if old_status == "ACTION_REQUIRED" else
+                "Further verification was accepted. Your application remains under review."
+                if base_status in {"VERIFIED", "NOT_REQUIRED"} else
+                "Further verification was accepted. The required organization document review is separate."
             )
-            _notify(
+        elif decision == "rejected":
+            submission.application_status = "ACTION_REQUIRED"
+            submission.organization_verification_status = "REJECTED"
+            submission.review_status = "action_required"
+            submission.status = "needs_information"
+            submission.customer_status_explanation = reason
+        else:
+            submission.organization_verification_status = "UNDER_REVIEW"
+        submission.updated_at = _now()
+        key = f"verification:{verification_request.id}:{decision}:{cycle}"
+        _event(
+            session,
+            tenant_id=submission.tenant_id,
+            organization_id=submission.organization_id,
+            submission_id=submission.id,
+            event_type=f"verification_{decision}",
+            idempotency_key=key,
+            actor_user_id=actor_id,
+            from_status=old_status,
+            to_status=submission.application_status,
+            visibility="customer",
+            details={"reason": reason},
+        )
+        _notify(
+            session,
+            tenant_id=submission.tenant_id,
+            user_id=submission.requested_by_user_id,
+            organization_id=submission.organization_id,
+            notification_type=f"verification_{decision}",
+            title={
+                "under_review": "Your evidence is under review",
+                "satisfied": "Further verification completed",
+                "rejected": "Further verification was not accepted",
+            }[decision],
+            message=reason,
+            href="/onboarding/status",
+            idempotency_key=f"verification-notify:{key}",
+        )
+        if decision in {"satisfied", "rejected"}:
+            enqueue_onboarding_event_email(
                 session,
                 tenant_id=submission.tenant_id,
                 user_id=submission.requested_by_user_id,
                 organization_id=submission.organization_id,
-                notification_type=f"verification_{decision}",
-                title={
-                    "under_review": "Your evidence is under review",
-                    "satisfied": "Further verification completed",
-                    "rejected": "Further verification was not accepted",
-                }[decision],
-                message=reason,
-                href="/onboarding/status",
-                idempotency_key=f"verification-notify:{verification_request.id}:{decision}",
+                application_reference=submission.application_reference,
+                event_type=(
+                    "further_verification_accepted"
+                    if decision == "satisfied" else "further_verification_not_accepted"
+                ),
+                event_key=key,
             )
-            if decision in {"satisfied", "rejected"}:
-                enqueue_onboarding_event_email(
-                    session,
-                    tenant_id=submission.tenant_id,
-                    user_id=submission.requested_by_user_id,
-                    organization_id=submission.organization_id,
-                    application_reference=submission.application_reference,
-                    event_type=(
-                        "further_verification_accepted"
-                        if decision == "satisfied" else "further_verification_not_accepted"
-                    ),
-                    event_key=f"verification:{verification_request.id}:{decision}",
-                )
         session.commit()
         return jsonify({
             "verification_request_id": verification_request.id,
             "status": verification_request.status,
+            "application_status": submission.application_status,
         }), 200
 
 
@@ -3626,31 +3763,33 @@ def get_application_verification(application_reference: str):
         ).first()
         if submission is None:
             return jsonify({"error": "application_not_found"}), 404
-        verification_request = (
-            session.query(OnboardingVerificationRequest)
-            .filter_by(tenant_id=tenant_id, submission_id=submission.id)
-            .order_by(OnboardingVerificationRequest.requested_at.desc())
-            .first()
-        )
+        verification_request = _latest_further_verification_request(session, submission)
         if verification_request is None:
             return jsonify({"error": "verification_request_not_found"}), 404
-        documents = session.query(OnboardingEvidenceDocument).filter(
-            OnboardingEvidenceDocument.tenant_id == tenant_id,
-            OnboardingEvidenceDocument.organization_id == submission.organization_id,
-            OnboardingEvidenceDocument.is_current.is_(True),
-        ).all()
+        documents = _current_further_verification_evidence(session, submission)
+        usable_documents = _current_further_verification_evidence(
+            session, submission,
+            uploaded_after=verification_request.reviewed_at if verification_request.status == "REJECTED" else None,
+            uploaded_by=verification_request.submitted_at
+            if verification_request.status in {"SUBMITTED", "UNDER_REVIEW", "SATISFIED"} else None,
+            usable_only=True,
+        )
         return jsonify({
             "application_reference": application_reference,
+            "verification_request_id": verification_request.id,
             "status": verification_request.status,
             "requirements": verification_request.requirements,
             "customer_message": verification_request.customer_message,
             "requested_at": verification_request.requested_at.isoformat(),
             "submitted_at": verification_request.submitted_at.isoformat() if verification_request.submitted_at else None,
+            "reviewed_at": verification_request.reviewed_at.isoformat() if verification_request.reviewed_at else None,
+            "missing_document_types": _missing_further_verification_evidence(verification_request, usable_documents),
             "documents": [{
                 "id": document.id,
                 "document_type": document.document_type,
                 "file_name": document.file_name,
                 "verification_status": document.verification_status,
+                "storage_status": document.storage_status,
                 "uploaded_at": document.uploaded_at.isoformat(),
             } for document in documents],
         }), 200
@@ -3662,6 +3801,14 @@ def submit_application_verification(application_reference: str):
     actor = _principal()
     tenant_id = _tenant_id(actor)
     user_id = _user_id(actor)
+    payload = request.get_json(silent=True)
+    if payload is not None and not isinstance(payload, dict):
+        return jsonify({"error": "invalid_verification_request"}), 400
+    requested_id = (payload or {}).get("verification_request_id")
+    if requested_id is not None and (
+        not isinstance(requested_id, str) or re.fullmatch(r"[A-Za-z0-9._:-]{1,64}", requested_id) is None
+    ):
+        return jsonify({"error": "invalid_verification_request"}), 400
     with _session_factory()() as session:
         submission = session.query(OnboardingSubmission).filter_by(
             application_reference=application_reference,
@@ -3670,35 +3817,27 @@ def submit_application_verification(application_reference: str):
         ).with_for_update().first()
         if submission is None:
             return jsonify({"error": "application_not_found"}), 404
-        verification_request = (
-            session.query(OnboardingVerificationRequest)
-            .filter_by(tenant_id=tenant_id, submission_id=submission.id)
-            .order_by(OnboardingVerificationRequest.requested_at.desc())
-            .with_for_update()
-            .first()
-        )
+        application = _latest_organization_application(session, submission.organization_id)
+        if (
+            application is None or application.id != submission.id
+            or submission.application_status != "ACTION_REQUIRED"
+        ):
+            return jsonify({"error": "verification_not_resubmittable"}), 409
+        verification_request = _latest_further_verification_request(session, submission, lock=True)
         if verification_request is None:
             return jsonify({"error": "verification_request_not_found"}), 404
+        if requested_id is not None and requested_id != verification_request.id:
+            return jsonify({"error": "verification_request_changed"}), 409
         if verification_request.status not in {"REQUESTED", "REJECTED"}:
             return jsonify({"error": "verification_not_resubmittable"}), 409
-        required_types = {
-            str(item).strip().lower()
-            for item in verification_request.requirements
-            if isinstance(item, str) and str(item).strip()
-        }
-        available_types = {
-            row.document_type
-            for row in session.query(OnboardingEvidenceDocument).filter(
-                OnboardingEvidenceDocument.tenant_id == tenant_id,
-                (
-                    (OnboardingEvidenceDocument.organization_id == submission.organization_id)
-                    | (OnboardingEvidenceDocument.organization_id.is_(None))
-                ),
-                OnboardingEvidenceDocument.is_current.is_(True),
-                OnboardingEvidenceDocument.storage_status == "stored",
-            ).all()
-        }
-        missing = sorted(required_types - available_types)
+        # A rejected packet cannot be resubmitted unchanged.
+        retry = verification_request.status == "REJECTED"
+        documents = _current_further_verification_evidence(
+            session, submission,
+            uploaded_after=verification_request.reviewed_at if retry else None,
+            usable_only=True,
+        )
+        missing = _missing_further_verification_evidence(verification_request, documents)
         if missing:
             return jsonify({
                 "error": "verification_evidence_required",
@@ -3706,6 +3845,7 @@ def submit_application_verification(application_reference: str):
             }), 400
         verification_request.status = "SUBMITTED"
         verification_request.submitted_at = _now()
+        cycle = hashlib.sha256(_utc_isoformat(verification_request.submitted_at).encode()).hexdigest()[:16]
         submission.application_status = "UNDER_REVIEW"
         submission.organization_verification_status = "UNDER_REVIEW"
         submission.review_status = "under_review"
@@ -3718,7 +3858,7 @@ def submit_application_verification(application_reference: str):
             organization_id=submission.organization_id,
             submission_id=submission.id,
             event_type="verification_evidence_submitted",
-            idempotency_key=f"verification-evidence-submitted:{verification_request.id}",
+            idempotency_key=f"verification-evidence-submitted:{verification_request.id}:{cycle}",
             actor_user_id=user_id,
             from_status="ACTION_REQUIRED",
             to_status="UNDER_REVIEW",
@@ -3733,11 +3873,12 @@ def submit_application_verification(application_reference: str):
             title="Further verification evidence submitted",
             message="Your evidence was submitted for administrative review.",
             href="/onboarding/status",
-            idempotency_key=f"verification-evidence-notify:{verification_request.id}",
+            idempotency_key=f"verification-evidence-notify:{verification_request.id}:{cycle}",
         )
         session.commit()
         return jsonify({
             "application_reference": application_reference,
+            "verification_request_id": verification_request.id,
             "status": "SUBMITTED",
         }), 202
 
@@ -3841,7 +3982,7 @@ def list_active_onboarding_memberships():
                 id=membership.organization_id,
                 tenant_id=tenant_id,
             ).first()
-            if organization is not None and organization.status == "active":
+            if workspace_has_confirmed_activation(session, organization):
                 items.append({
                     "organization_id": organization.id,
                     "organization_name": organization.name,
@@ -3873,7 +4014,7 @@ def select_onboarding_membership():
             id=organization_id,
             tenant_id=tenant_id,
         ).first()
-        if membership is None or organization is None or organization.status != "active":
+        if membership is None or not workspace_has_confirmed_activation(session, organization):
             return jsonify({"error": "membership_not_available"}), 403
         account = session.query(UserAccount).filter_by(id=user_id, tenant_id=tenant_id).first()
         if account is None:
@@ -3915,6 +4056,8 @@ def resolve_onboarding_access():
                 "destination": "email_verification",
                 "code": "EMAIL_UNVERIFIED",
             }), 200
+        if attributes.get("pending_signup_invitation_id"):
+            return jsonify({"destination": "accept_invite", "code": "INVITATION_ACCEPTANCE_REQUIRED"}), 200
         if AuthRBAC.check_permission(actor, "manage:all_tenants"):
             return jsonify({"destination": "dashboard", "code": "PLATFORM_ADMIN"}), 200
 
@@ -3983,54 +4126,21 @@ def resolve_onboarding_access():
                 "destination": "suspended_tenant",
                 "code": f"TENANT_{organization.status.upper()}",
             }), 200
-        if (
-            organization is not None
-            and organization.status == "active"
-            and membership is not None
-            and membership.active
-            and organization.owner_user_id != user_id
-        ):
-            # An active membership in an active workspace is the owning
-            # administrator's approval for an invited member.
-            return jsonify({"destination": "dashboard", "code": "ACTIVE_MEMBERSHIP"}), 200
-        if (
-            organization is not None
-            and membership is not None
-            and membership.active
-            and organization.owner_user_id != user_id
-        ):
-            return jsonify({
-                "destination": "pending_admin_approval",
-                "code": "INVITED_WORKSPACE_PENDING",
-            }), 200
-        if (
-            organization is not None
-            and organization.status == "active"
-            and membership is not None
-            and membership.active
-            and organization.owner_user_id == user_id
-        ):
-            organization_settings = organization.settings if isinstance(organization.settings, dict) else {}
-            activation_value = organization_settings.get("activation")
-            activation = activation_value if isinstance(activation_value, dict) else {}
-            if (
-                str(activation.get("status") or "").upper() == "ACTIVE"
-                and bool(str(activation.get("activated_by_user_id") or "").strip())
-                and str(activation.get("activated_by_user_id") or "").strip() != user_id
-            ):
-                return jsonify({"destination": "dashboard", "code": "ACTIVE_LEGACY_APPROVAL"}), 200
+        if organization is not None and membership is not None and membership.active:
+            activated = workspace_has_confirmed_activation(session, organization)
+            if activated:
+                code = "ACTIVE_MEMBERSHIP" if organization.owner_user_id != user_id else (
+                    "ACTIVE" if submission is not None and submission.application_status == "ACTIVE"
+                    else "ACTIVE_LEGACY_APPROVAL"
+                )
+                return jsonify({"destination": "dashboard", "code": code}), 200
+            if organization.owner_user_id != user_id:
+                return jsonify({
+                    "destination": "pending_admin_approval",
+                    "code": "INVITED_WORKSPACE_PENDING",
+                }), 200
         if submission is not None:
             status = submission.application_status
-            appeal = session.query(OnboardingAppeal).filter_by(
-                tenant_id=tenant_id,
-                original_submission_id=submission.id,
-            ).order_by(OnboardingAppeal.submitted_at.desc()).first()
-            if appeal is not None and appeal.status in {"SUBMITTED", "UNDER_REVIEW"}:
-                return jsonify({
-                    "destination": "appeal_pending",
-                    "code": appeal.status,
-                    "appeal_id": appeal.id,
-                }), 200
             appeal = session.query(OnboardingAppeal).filter_by(
                 tenant_id=tenant_id,
                 original_submission_id=submission.id,
@@ -4044,10 +4154,7 @@ def resolve_onboarding_access():
             if status in {"SUBMITTED", "UNDER_REVIEW", "PROVISIONING"}:
                 return jsonify({"destination": "application_status", "code": status}), 200
             if status == "ACTION_REQUIRED":
-                verification_request = session.query(OnboardingVerificationRequest).filter_by(
-                    tenant_id=tenant_id,
-                    submission_id=submission.id,
-                ).order_by(OnboardingVerificationRequest.requested_at.desc()).first()
+                verification_request = _latest_further_verification_request(session, submission)
                 if (
                     verification_request is not None
                     and verification_request.status in {"REQUESTED", "SUBMITTED", "UNDER_REVIEW", "REJECTED"}
@@ -4078,32 +4185,10 @@ def resolve_onboarding_access():
                     "customer_reason": decision.customer_reason if decision else submission.customer_status_explanation,
                 }), 200
             if status == "APPROVED":
-                organization_settings = organization.settings if organization is not None and isinstance(organization.settings, dict) else {}
-                activation_value = organization_settings.get("activation")
-                activation = activation_value if isinstance(activation_value, dict) else {}
-                legacy_approved = (
-                    organization is not None
-                    and organization.status == "active"
-                    and membership is not None
-                    and membership.active
-                    and str(activation.get("status") or "").upper() == "ACTIVE"
-                    and bool(str(activation.get("activated_by_user_id") or "").strip())
-                    and str(activation.get("activated_by_user_id") or "").strip() != user_id
-                )
-                if legacy_approved:
-                    return jsonify({"destination": "dashboard", "code": "ACTIVE_LEGACY_APPROVAL"}), 200
                 return jsonify({"destination": "activation_status", "code": status}), 200
             if status == "PROVISIONING_FAILED":
                 return jsonify({"destination": "activation_status", "code": status}), 200
             if status == "ACTIVE":
-                if (
-                    organization is not None
-                    and organization.status == "active"
-                    and membership is not None
-                    and membership.active
-                    and submission.provisioning_status == "ACTIVE"
-                ):
-                    return jsonify({"destination": "dashboard", "code": "ACTIVE"}), 200
                 return jsonify({
                     "destination": "activation_status",
                     "code": "WORKSPACE_ACTIVATION_PENDING",
@@ -4119,29 +4204,10 @@ def resolve_onboarding_access():
             }), 200
         if membership is None or not membership.active:
             return jsonify({"destination": "membership_revoked", "code": "MEMBERSHIP_REVOKED"}), 200
-        if organization.owner_user_id == user_id:
-            # Owners may only enter after the application was approved and
-            # provisioning completed. The activation record is a compatibility
-            # path for workspaces approved by the legacy admin workflow.
-            organization_settings = organization.settings if isinstance(organization.settings, dict) else {}
-            activation_value = organization_settings.get("activation")
-            activation = activation_value if isinstance(activation_value, dict) else {}
-            legacy_approved = (
-                str(activation.get("status") or "").upper() == "ACTIVE"
-                and bool(str(activation.get("activated_by_user_id") or "").strip())
-                and str(activation.get("activated_by_user_id") or "").strip() != user_id
-            )
-            submission_approved = (
-                submission is not None
-                and submission.application_status == "ACTIVE"
-                and submission.provisioning_status == "ACTIVE"
-            )
-            if not (submission_approved or legacy_approved):
-                return jsonify({
-                    "destination": "pending_admin_approval",
-                    "code": "ADMIN_APPROVAL_REQUIRED",
-                }), 200
-        return jsonify({"destination": "dashboard", "code": "ACTIVE"}), 200
+        return jsonify({
+            "destination": "pending_admin_approval",
+            "code": "ADMIN_APPROVAL_REQUIRED",
+        }), 200
 
 
 @bp.post("/applications/<application_reference>/reapply")

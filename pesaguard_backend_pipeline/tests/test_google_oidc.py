@@ -682,6 +682,7 @@ def test_first_time_google_team_invitation_rebinds_only_an_eligible_account(
             id=organization_id, tenant_id=target_tenant, name="Existing Workspace",
             slug=f"invited-{suffix}", owner_user_id=f"owner-{suffix}",
             status="pending_verification" if case == "inactive-workspace" else "active",
+            settings={"activation": {"status": "ACTIVE", "activated_by_user_id": "staff-reviewer"}},
         ))
         session.add(OrganizationInvitation(
             id=f"invite-{suffix}", tenant_id=target_tenant, organization_id=organization_id,

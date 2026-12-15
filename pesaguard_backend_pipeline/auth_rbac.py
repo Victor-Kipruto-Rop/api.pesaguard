@@ -607,6 +607,7 @@ class User:
         api_key_ip_allowlist: Optional[List[str]] = None,
         email_verified: Optional[bool] = None,
         onboarding_completed: Optional[bool] = None,
+        invitation_acceptance_required: bool = False,
     ):
         self.user_id = user_id
         self.username = username
@@ -619,6 +620,7 @@ class User:
         self.api_key_ip_allowlist = api_key_ip_allowlist or []
         self.email_verified = email_verified
         self.onboarding_completed = onboarding_completed
+        self.invitation_acceptance_required = invitation_acceptance_required
 
 
 class IdentityAccessService:
@@ -1083,6 +1085,7 @@ class AuthRBAC:
         organization_id: Optional[str] = None,
         email_verified: Optional[bool] = None,
         onboarding_completed: Optional[bool] = None,
+        expected_authorization_version: Optional[int] = None,
     ) -> str:
         """Generate a short-lived access JWT with explicit security claims and minimal payload data."""
         if runtime_environment() in {"production", "staging"} and not (
@@ -1092,6 +1095,8 @@ class AuthRBAC:
         if not _valid_tenant_id(tenant_id):
             raise ValueError("tenant_id must match the configured tenant ID format.")
         authorization_version = _account_authorization_version(user_id, tenant_id)
+        if expected_authorization_version is not None and authorization_version != expected_authorization_version:
+            raise AuthenticationUnavailable("Authorization changed. Sign in again.")
         normalized_roles = cls._normalize_roles_for_token(roles)
         permissions = cls._get_permissions_for_roles(normalized_roles)
         now = datetime.now(timezone.utc)
@@ -1142,11 +1147,14 @@ class AuthRBAC:
         ip_address: Optional[str] = None,
         email_verified: Optional[bool] = None,
         onboarding_completed: Optional[bool] = None,
+        expected_authorization_version: Optional[int] = None,
     ) -> str:
         """Generate and persist a refresh token in a revocable token family."""
         if not _valid_tenant_id(tenant_id):
             raise ValueError("tenant_id must match the configured tenant ID format.")
         authorization_version = _account_authorization_version(user_id, tenant_id)
+        if expected_authorization_version is not None and authorization_version != expected_authorization_version:
+            raise AuthenticationUnavailable("Authorization changed. Sign in again.")
         normalized_roles = cls._normalize_roles_for_token(roles)
         permissions = cls._get_permissions_for_roles(normalized_roles)
         now = datetime.now(timezone.utc)
@@ -1365,6 +1373,7 @@ class AuthRBAC:
             session_id=payload.get("session_id"),
             email_verified=email_verified,
             onboarding_completed=onboarding_completed,
+            invitation_acceptance_required=bool(account_context.get("pending_signup_invitation_id")),
         )
         principal.permissions = sorted(
             set(principal.permissions).union(cls._assigned_role_permissions(principal))
@@ -1471,7 +1480,7 @@ class AuthRBAC:
             logger.warning("JWT payload contains permissions not consistent with confirmed roles for user %s", user_id)
             return None
 
-        return User(
+        principal = User(
             user_id=user_id,
             username=username,
             tenant_id=tenant_id,
@@ -1480,6 +1489,8 @@ class AuthRBAC:
             organization_id=payload.get("organization_id"),
             session_id=payload.get("session_id"),
         )
+        principal.authorization_version = payload["auth_version"]
+        return principal
 
     @classmethod
     def rotate_refresh_token(
@@ -1618,6 +1629,7 @@ class AuthRBAC:
             username=user.username,
             tenant_id=user.tenant_id,
             roles=user.roles,
+            expected_authorization_version=payload["auth_version"],
             session_id=payload.get("session_id"),
             organization_id=payload.get("organization_id"),
             family_id=family_id,
@@ -2178,13 +2190,43 @@ def _organization_lifecycle_restricts_access(user: User) -> bool:
 
 
 
+def workspace_has_confirmed_activation(session, organization) -> bool:
+    """Apply the same workspace gate to owners, invited users and status views."""
+    if organization is None or str(organization.status or "").strip().lower() != "active":
+        return False
+    owner_id = str(organization.owner_user_id or "").strip()
+    if not owner_id:
+        return False
+    try:
+        from pesaguard_backend_pipeline.models import OnboardingSubmission
+    except ImportError:
+        from models import OnboardingSubmission
+    submission = session.query(OnboardingSubmission).filter_by(
+        tenant_id=organization.tenant_id, organization_id=organization.id,
+    ).order_by(OnboardingSubmission.created_at.desc(), OnboardingSubmission.id.desc()).first()
+    if submission is not None:
+        application_state = str(submission.application_status or "").upper()
+        provisioning_state = str(submission.provisioning_status or "").upper()
+        if application_state == "ACTIVE" and provisioning_state == "ACTIVE":
+            return True
+        # Legacy staff approval wrote activation separately and could leave an
+        # already-submitted application untouched. Do not honor it for a draft,
+        # rejected application, or one with active/failed modern provisioning.
+        if application_state not in {"SUBMITTED", "UNDER_REVIEW", "APPROVED"} or provisioning_state != "NOT_STARTED":
+            return False
+    settings = organization.settings if isinstance(organization.settings, dict) else {}
+    activation = settings.get("activation")
+    if not isinstance(activation, dict):
+        return False
+    actor = str(activation.get("activated_by_user_id") or "").strip()
+    return bool(actor and actor != owner_id and str(activation.get("status") or "").upper() == "ACTIVE")
+
+
 def _workspace_approval_is_granted(user: User) -> bool:
     """Require a real approved/activated organization before customer dashboard access.
 
-    Organization owners must have an ACTIVE onboarding application and an ACTIVE
-    provisioning state (or a recorded legacy administrator activation). Invited
-    members may enter an already-active organization only through an active
-    organization membership. Platform-wide administrators and machine principals
+    All customer roles need an active membership and a confirmed organization
+    activation. Legacy self-activation cannot grant access to any role. Platform-wide administrators and machine principals
     are governed by their own permission/scope checks.
     """
     if getattr(user, "principal_type", "user") != "user":
@@ -2196,13 +2238,12 @@ def _workspace_approval_is_granted(user: User) -> bool:
         _ensure_revocation_store_ready()
         try:
             from pesaguard_backend_pipeline.models import (
-                OnboardingSubmission,
                 Organization,
                 OrganizationMembership,
                 UserAccount,
             )
         except ImportError:
-            from models import OnboardingSubmission, Organization, OrganizationMembership, UserAccount
+            from models import Organization, OrganizationMembership, UserAccount
 
         session = _RevocationSession()
         try:
@@ -2245,37 +2286,7 @@ def _workspace_approval_is_granted(user: User) -> bool:
                 id=organization_id,
                 tenant_id=user.tenant_id,
             ).first()
-            if organization is None or str(organization.status or "").strip().lower() != "active":
-                return False
-
-            if organization.owner_user_id != user.user_id:
-                # An active membership in an active organization is the
-                # organization administrator's approval for an invited member.
-                return True
-
-            submission = session.query(OnboardingSubmission).filter_by(
-                tenant_id=user.tenant_id,
-                organization_id=organization_id,
-                requested_by_user_id=user.user_id,
-            ).order_by(OnboardingSubmission.created_at.desc()).first()
-            # Compatibility for workspaces activated by the legacy approval
-            # workflow before provisioning state was centralized.
-            settings = organization.settings if isinstance(organization.settings, dict) else {}
-            activation = settings.get("activation")
-            activation = activation if isinstance(activation, dict) else {}
-            legacy_approved = (
-                str(activation.get("status") or "").upper() == "ACTIVE"
-                and isinstance(activation.get("activated_by_user_id"), str)
-                and bool(activation.get("activated_by_user_id").strip())
-                and activation["activated_by_user_id"].strip() != user.user_id
-            )
-            if legacy_approved:
-                return True
-            if submission is None:
-                return False
-            application_status = str(submission.application_status or "").upper()
-            provisioning_status = str(submission.provisioning_status or "").upper()
-            return application_status == "ACTIVE" and provisioning_status == "ACTIVE"
+            return workspace_has_confirmed_activation(session, organization)
         finally:
             session.close()
     except AuthenticationUnavailable:
@@ -2285,6 +2296,16 @@ def _workspace_approval_is_granted(user: User) -> bool:
 
 def require_auth(required_permission: Optional[str] = None):
     """Route decorator enforcing JWT bearer token authentication and permission checks."""
+    def is_personal_session_route(path: str) -> bool:
+        normalized = path.rstrip("/")
+        for prefix in ("/api/v1", "/api"):
+            if normalized.startswith(prefix + "/auth/"):
+                normalized = normalized.removeprefix(prefix)
+                break
+        return normalized in {"/auth/sessions", "/auth/devices", "/auth/logout", "/auth/logout-all"} or (
+            normalized.startswith(("/auth/sessions/", "/auth/devices/"))
+        )
+
     def is_allowed_before_onboarding(path: str) -> bool:
         normalized_path = path.rstrip("/")
         allowed_exact_paths = {
@@ -2318,7 +2339,7 @@ def require_auth(required_permission: Optional[str] = None):
             "/auth/webauthn",
             "/api/v1/auth/webauthn",
         )
-        return normalized_path in allowed_exact_paths or any(
+        return is_personal_session_route(normalized_path) or normalized_path in allowed_exact_paths or any(
             normalized_path == prefix or normalized_path.startswith(prefix + "/")
             for prefix in allowed_prefixes
         )
@@ -2390,9 +2411,8 @@ def require_auth(required_permission: Optional[str] = None):
                 return jsonify({
                     "error": "SESSION_EXPIRED",
                     "code": "SESSION_EXPIRED",
-                    "message": "Your session expired or is missing. Verify your email to continue.",
-                    "next": "/verify-email",
-                    "stepUpRequired": True,
+                    "message": "Your session expired or is missing. Sign in again to continue.",
+                    "next": "/login",
                 }), 401
 
             else:
@@ -2404,9 +2424,8 @@ def require_auth(required_permission: Optional[str] = None):
                         return jsonify({
                             "error": "SESSION_EXPIRED",
                             "code": "SESSION_EXPIRED",
-                            "message": "Your session expired or is invalid. Verify your email to continue.",
-                            "next": "/verify-email",
-                            "stepUpRequired": True,
+                            "message": "Your session expired or is invalid. Sign in again to continue.",
+                            "next": "/login",
                         }), 401
                     try:
                         user = AuthRBAC.verify_token(token)
@@ -2432,6 +2451,40 @@ def require_auth(required_permission: Optional[str] = None):
                     "next": "/verify-email",
                     "stepUpRequired": True,
                 }), 403
+
+            if getattr(user, "invitation_acceptance_required", False):
+                path = request.path.rstrip("/")
+                for prefix in ("/api/v1", "/api"):
+                    if path.startswith(prefix + "/auth/"):
+                        path = path.removeprefix(prefix)
+                        break
+                allowed = path in {
+                    "/auth/invitations/accept", "/auth/onboarding", "/auth/verify",
+                    "/auth/logout", "/auth/logout-all", "/auth/access-resolution", "/auth/onboarding/access-resolution",
+                } and (path != "/auth/onboarding" or request.method == "GET")
+                if not allowed:
+                    return jsonify({
+                        "error": "invitation_acceptance_required",
+                        "message": "Open the invitation sent to your verified email to finish joining the workspace.",
+                        "next": "/accept-invite",
+                    }), 403
+
+            if required_permission != "manage:all_tenants" and not is_personal_session_route(request.path):
+                try:
+                    lifecycle_restricted = _organization_lifecycle_restricts_access(user)
+                except AuthenticationUnavailable:
+                    _record_security_event()
+                    return jsonify({
+                        "error": "authorization_unavailable",
+                        "message": "Workspace access is temporarily unavailable.",
+                    }), 503
+                if lifecycle_restricted:
+                    _record_security_event()
+                    return jsonify({
+                        "error": "organization_access_restricted",
+                        "code": "ORGANIZATION_ACCESS_RESTRICTED",
+                        "message": "Workspace access is unavailable. Contact PesaGuard support.",
+                    }), 403
 
             if (
                 getattr(user, "principal_type", "user") == "user"
@@ -2467,23 +2520,6 @@ def require_auth(required_permission: Optional[str] = None):
                         "code": "ACCOUNT_PENDING_APPROVAL",
                         "message": "Your account is verified, but workspace access is waiting for administrator approval.",
                         "next": "/onboarding/status",
-                    }), 403
-
-            if required_permission != "manage:all_tenants":
-                try:
-                    lifecycle_restricted = _organization_lifecycle_restricts_access(user)
-                except AuthenticationUnavailable:
-                    _record_security_event()
-                    return jsonify({
-                        "error": "authorization_unavailable",
-                        "message": "Workspace access is temporarily unavailable.",
-                    }), 503
-                if lifecycle_restricted:
-                    _record_security_event()
-                    return jsonify({
-                        "error": "organization_access_restricted",
-                        "code": "ORGANIZATION_ACCESS_RESTRICTED",
-                        "message": "Workspace access is unavailable. Contact PesaGuard support.",
                     }), 403
 
             if (

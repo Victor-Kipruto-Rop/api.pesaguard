@@ -8,6 +8,7 @@ and fallback thread-safe in-memory Token Bucket algorithm for standalone single-
 from __future__ import annotations
 
 import logging
+import math
 import os
 import threading
 import time
@@ -15,7 +16,7 @@ from functools import wraps
 from typing import Any, Dict, Optional, Tuple
 
 from environment import runtime_environment
-from flask import Response, g, jsonify, request
+from flask import Response, g, jsonify, make_response, request
 from security_helpers import get_client_ip
 
 logger = logging.getLogger("pesaguard.rate_limiter")
@@ -132,8 +133,9 @@ class TokenBucketRateLimiter:
 
     def set_limits(self, max_requests_per_minute: int) -> None:
         """Update rate limit configuration."""
-        self.max_tokens_per_minute = max_requests_per_minute
-        self.refill_rate = max_requests_per_minute / 60.0
+        with self._lock:
+            self.max_tokens_per_minute = max(1, max_requests_per_minute)
+            self.refill_rate = self.max_tokens_per_minute / 60.0
 
     def _evict_stale_buckets(self, current_time: float) -> None:
         """Purge stale buckets to prevent memory bloat under unauthenticated IP sweeps."""
@@ -160,38 +162,27 @@ class TokenBucketRateLimiter:
             else:
                 del self.distinct_reservations[key]
 
-    def is_allowed(self, client_id: str, endpoint: str, tokens_required: int = 1) -> Tuple[bool, Dict[str, Any]]:
-        """Evaluate token availability for a request."""
+    def is_allowed(
+        self, client_id: str, endpoint: str, tokens_required: int = 1, *, limit_per_minute: int | None = None,
+    ) -> Tuple[bool, Dict[str, Any]]:
+        """Use the route's own capacity without mutating shared process settings."""
         bucket_key = f"{client_id}:{endpoint}"
         current_time = time.time()
 
         with self._lock:
             self._evict_stale_buckets(current_time)
-
-            if bucket_key not in self.buckets:
-                self.buckets[bucket_key] = (float(self.max_tokens_per_minute), current_time)
-
-            tokens, last_refill = self.buckets[bucket_key]
-            time_passed = current_time - last_refill
-
-            tokens = min(float(self.max_tokens_per_minute), tokens + (time_passed * self.refill_rate))
-
-            if tokens >= tokens_required:
+            limit = max(1, limit_per_minute if limit_per_minute is not None else self.max_tokens_per_minute)
+            refill_rate = limit / 60.0
+            tokens, last_refill = self.buckets.get(bucket_key, (float(limit), current_time))
+            tokens = min(float(limit), tokens + max(0, current_time - last_refill) * refill_rate)
+            allowed = tokens >= tokens_required
+            if allowed:
                 tokens -= tokens_required
-                self.buckets[bucket_key] = (tokens, current_time)
-                return True, {
-                    "remaining": int(tokens),
-                    "limit": self.max_tokens_per_minute,
-                    "reset_in": 0,
-                    "retry_after": 0,
-                }
-
             self.buckets[bucket_key] = (tokens, current_time)
-            needed = tokens_required - tokens
-            reset_in = int(needed / self.refill_rate) + 1
-            return False, {
-                "remaining": 0,
-                "limit": self.max_tokens_per_minute,
+            reset_in = 0 if allowed else max(1, math.ceil((tokens_required - tokens) / refill_rate))
+            return allowed, {
+                "remaining": int(tokens) if allowed else 0,
+                "limit": limit,
                 "reset_in": reset_in,
                 "retry_after": reset_in,
             }
@@ -431,7 +422,7 @@ class RateLimiter:
         # Authentication and webhook protection must never silently downgrade to
         # per-process limits in production. Tests/development can explicitly opt in
         # to the in-memory fallback with fail_closed=False.
-        self.fail_closed = runtime_environment() == "production" if fail_closed is None else fail_closed
+        self.fail_closed = runtime_environment() in {"production", "staging"} if fail_closed is None else fail_closed
         self._memory = TokenBucketRateLimiter(default_max_per_minute=default_max_per_minute)
         self._redis = RedisRateLimiter() if ENABLE_REDIS_RATE_LIMITING else None
 
@@ -582,7 +573,7 @@ def rate_limit(
     def decorator(func):
         @wraps(func)
         def decorated_function(*args, **kwargs):
-            production = runtime_environment() == "production"
+            production = runtime_environment() in {"production", "staging"}
             require_distributed_limiter = production or fail_closed is True
             if production and not ENABLE_REDIS_RATE_LIMITING:
                 _record_auth_limiter_unavailable()
@@ -592,6 +583,7 @@ def rate_limit(
                 })
                 response.status_code = 503
                 response.headers["Retry-After"] = "1"
+                response.headers["Cache-Control"] = "no-store"
                 return response
 
             client_id = _get_client_identifier()
@@ -622,9 +614,11 @@ def rate_limit(
                         })
                         resp.status_code = 503
                         resp.headers["Retry-After"] = "1"
+                        resp.headers["Cache-Control"] = "no-store"
                         return resp
-                    _memory_limiter.set_limits(max_requests_per_minute)
-                    allowed, status = _memory_limiter.is_allowed(client_id, endpoint, tokens_per_request)
+                    allowed, status = _memory_limiter.is_allowed(
+                        client_id, endpoint, tokens_per_request, limit_per_minute=max_requests_per_minute,
+                    )
             else:
                 if require_distributed_limiter:
                     try:
@@ -640,9 +634,11 @@ def rate_limit(
                     })
                     resp.status_code = 503
                     resp.headers["Retry-After"] = "1"
+                    resp.headers["Cache-Control"] = "no-store"
                     return resp
-                _memory_limiter.set_limits(max_requests_per_minute)
-                allowed, status = _memory_limiter.is_allowed(client_id, endpoint, tokens_per_request)
+                allowed, status = _memory_limiter.is_allowed(
+                    client_id, endpoint, tokens_per_request, limit_per_minute=max_requests_per_minute,
+                )
 
             g.rate_limit_status = status
 
@@ -656,20 +652,19 @@ def rate_limit(
                     "retry_after": retry_after,
                 })
                 resp.status_code = 429
-                resp.headers["Retry-After"] = str(retry_after)
+                resp.headers["Retry-After"] = str(max(1, int(retry_after)))
+                resp.headers["Cache-Control"] = "no-store"
                 resp.headers["X-RateLimit-Limit"] = str(status.get("limit", max_requests_per_minute))
                 resp.headers["X-RateLimit-Remaining"] = "0"
                 resp.headers["X-RateLimit-Reset"] = str(retry_after)
                 return resp
 
-            response = func(*args, **kwargs)
-
-            # Attach telemetry headers to valid responses
-            if isinstance(response, Response):
-                response.headers["X-RateLimit-Limit"] = str(status.get("limit", max_requests_per_minute))
-                response.headers["X-RateLimit-Remaining"] = str(status.get("remaining", 0))
-
-            return response
+            result = func(*args, **kwargs)
+            explicit_response = isinstance(result, tuple) and isinstance(result[0], Response)
+            response = result[0] if explicit_response else make_response(result)
+            response.headers["X-RateLimit-Limit"] = str(status.get("limit", max_requests_per_minute))
+            response.headers["X-RateLimit-Remaining"] = str(status.get("remaining", 0))
+            return result if explicit_response else response
 
         return decorated_function
 

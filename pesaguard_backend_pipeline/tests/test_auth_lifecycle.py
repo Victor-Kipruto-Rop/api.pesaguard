@@ -3634,7 +3634,7 @@ def test_login_alert_device_names_cover_mobile_and_linux_user_agents():
     ) == "Firefox on Linux"
 
 
-def test_session_expiry_step_up_issues_and_verifies_a_fresh_otp(client, monkeypatch):
+def test_verified_account_requires_sign_in_again_after_session_expiry(client, monkeypatch):
     email = "stepup-user@example.com"
     username = "stepup-user"
     tenant_id = "test-tenant"
@@ -3692,24 +3692,8 @@ def test_session_expiry_step_up_issues_and_verifies_a_fresh_otp(client, monkeypa
         },
     )
     assert challenge.status_code == 202
-    assert challenge.get_json()["delivery_status"] == "SENT"
-    assert len(delivered_codes) == 1
-
-    invalid = client.post(
-        "/auth/session-step-up/verify",
-        json={"identifier": username, "tenant_id": tenant_id, "code": "000000"},
-    )
-    assert invalid.status_code == 400
-    assert invalid.get_json()["error"]["details"]["remaining_attempts"] == 4
-
-    verified = client.post(
-        "/auth/session-step-up/verify",
-        json={"identifier": username, "tenant_id": tenant_id, "code": delivered_codes[0]},
-    )
-    assert verified.status_code == 200
-    assert verified.get_json()["redirectTo"] == "/transactions?q=failed"
-    assert verified.get_json()["email_verified"] is True
-    assert verified.get_json()["onboarding_completed"] is True
+    assert challenge.get_json()["masked_email"] is None
+    assert delivered_codes == []
 
     login_response = client.post(
         "/auth/login",
@@ -3749,45 +3733,18 @@ def test_session_step_up_attempt_limit_sends_security_alert(client, monkeypatch)
         },
     )
     assert registration.status_code == 201
-    verified = client.post(
-        "/auth/verify-email",
-        json={
-            "email": email,
-            "token": registration.get_json()["verification_token"],
-            "tenant_id": tenant_id,
-        },
-    )
-    assert verified.status_code == 200
-    with SessionLocal() as session:
-        account = session.query(UserAccount).filter_by(username=username, tenant_id=tenant_id).one()
-        attrs = dict(account.attributes or {})
-        attrs["onboarding_completed"] = True
-        account.attributes = attrs
-        session.commit()
-
-    delivered_codes = []
     alerts = []
-    monkeypatch.setattr(
-        advanced_features,
-        "send_login_security_otp_email",
-        lambda **kwargs: delivered_codes.append(kwargs["code"]) or SimpleNamespace(ok=True),
-    )
     monkeypatch.setattr(
         advanced_features,
         "send_excess_otp_attempts_email",
         lambda **kwargs: alerts.append(kwargs) or SimpleNamespace(ok=True),
     )
-    challenge = client.post(
-        "/auth/session-step-up",
-        json={"identifier": username, "tenant_id": tenant_id},
-    )
-    assert challenge.status_code == 202
-    assert len(delivered_codes) == 1
+    wrong_code = "000000" if registration.get_json()["verification_token"] != "000000" else "111111"
 
     responses = [
         client.post(
             "/auth/session-step-up/verify",
-            json={"identifier": username, "tenant_id": tenant_id, "code": "000000"},
+            json={"identifier": username, "tenant_id": tenant_id, "code": wrong_code},
         )
         for _ in range(5)
     ]
@@ -3795,7 +3752,7 @@ def test_session_step_up_attempt_limit_sends_security_alert(client, monkeypatch)
     assert [response.status_code for response in responses] == [400, 400, 400, 400, 423]
     assert len(alerts) == 1
     assert alerts[0]["to"] == email
-    assert alerts[0]["purpose"] == "session step up"
+    assert alerts[0]["purpose"] == "email verification"
     _clean_user_email(email, tenant_id)
 
 
@@ -4030,9 +3987,9 @@ def test_totp_recovery_email_and_reset_workflow(client, monkeypatch):
         "/auth/login",
         json={"username": email, "password": "OriginalPass123!", "tenant_id": tenant_id},
     )
-    assert missing_mfa.status_code == 403
-    assert missing_mfa.get_json()["error"] == "login_email_mfa_required"
-    assert missing_mfa.get_json()["login_challenge_id"]
+    assert missing_mfa.status_code == 401
+    assert missing_mfa.get_json()["error"] == "mfa_required"
+    assert "login_challenge_id" not in missing_mfa.get_json()
 
     recovery_login = client.post(
         "/auth/login",
@@ -4058,15 +4015,38 @@ def test_totp_recovery_email_and_reset_workflow(client, monkeypatch):
     assert email_verified.status_code == 200
     assert email_verified.get_json()["verified"] is True
 
-    reset_request = client.post("/auth/mfa/reset/request", headers=headers, json={})
-    assert reset_request.status_code == 201
-    reset_body = reset_request.get_json()
-    reset_confirm = client.post(
-        "/auth/mfa/reset/confirm",
-        headers=headers,
-        json={"challenge_id": reset_body["challenge_id"], "code": reset_body["verification_code"]},
+    from models import MFAFactor, MFARecovery
+
+    reset_without_factor = client.post("/auth/mfa/reset/request", headers=headers, json={})
+    assert reset_without_factor.status_code == 401
+
+    reset_request = client.post(
+        "/auth/mfa/reset/request", headers=headers,
+        json={"recovery_code": enrollment_body["recovery_codes"][1]},
     )
+    assert reset_request.status_code == 201, reset_request.get_data(as_text=True)
+    reset_body = reset_request.get_json()
+    confirmation = {"challenge_id": reset_body["challenge_id"], "code": reset_body["verification_code"]}
+
+    with SessionLocal() as session:
+        affected_account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
+        account_id = affected_account.id
+        authorization_version = affected_account.authorization_version
+        assert session.query(MFAFactor).filter_by(user_id=account_id, status="active").count() == 1
+        assert session.query(MFARecovery).filter_by(user_id=account_id, used_at=None).count() >= 1
+
+    reset_confirm = client.post("/auth/mfa/reset/confirm", headers=headers, json=confirmation)
     assert reset_confirm.status_code == 200, reset_confirm.get_data(as_text=True)
+    assert reset_confirm.get_json()["sign_in_required"] is True
+    assert client.get("/auth/verify", headers=headers).status_code == 401
+    with SessionLocal() as session:
+        affected_account = session.get(UserAccount, account_id)
+        assert affected_account.mfa_enabled is False
+        assert affected_account.authorization_version == authorization_version + 1
+        factors = session.query(MFAFactor).filter_by(tenant_id=tenant_id, user_id=account_id).all()
+        assert factors and all(factor.status == "revoked" and factor.secret_encrypted is None for factor in factors)
+        assert not session.query(MFARecovery).filter_by(tenant_id=tenant_id, user_id=account_id).count()
+        assert not session.query(UserSession).filter_by(tenant_id=tenant_id, user_id=account_id, active=True).count()
 
     after_reset = client.post(
         "/auth/login",
