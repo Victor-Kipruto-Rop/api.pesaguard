@@ -816,3 +816,112 @@ def test_failed_first_google_welcome_is_retried_but_not_resent_after_acceptance(
         account = session.query(UserAccount).filter_by(google_sub=subject).one()
         assert account.attributes.get("welcome_email_sent_at")
         assert not account.attributes.get("welcome_email_pending")
+
+
+def _prepare_google_mfa_test_account(*, role="operator", factor=None):
+    from models import MFAFactor, MFARecovery
+
+    key = uuid.uuid4().hex
+    account_id, tenant_id = f"google-mfa-user-{key}", f"google-mfa-tenant-{key}"
+    email = f"{key}@example.test"
+    if factor == "totp":
+        factor_secret = "JBSWY3DPEHPK3PXP"
+    elif factor == "recovery":
+        factor_secret = uuid.uuid4().hex[:16].upper()
+    else:
+        factor_secret = None
+    with SessionLocal() as session:
+        session.add(UserAccount(
+            id=account_id,
+            tenant_id=tenant_id,
+            username=key,
+            email=email,
+            roles=[role],
+            status="active",
+            mfa_enabled=factor is not None,
+            attributes={"email_verified": True, "onboarding_completed": False},
+        ))
+        if factor == "totp":
+            session.add(MFAFactor(
+                tenant_id=tenant_id,
+                user_id=account_id,
+                factor_type="totp",
+                status="active",
+                secret_encrypted=advanced.encrypt_value(factor_secret),
+            ))
+        elif factor == "recovery":
+            session.add(MFARecovery(
+                tenant_id=tenant_id,
+                user_id=account_id,
+                code_hash=advanced._hash_recovery_code(factor_secret),
+            ))
+        session.commit()
+    return account_id, email, f"google-subject-{key}", factor_secret
+
+
+def _return_from_google(client, monkeypatch, email, subject):
+    _, state_parameters, cookie_data = _start_flow(client)
+    _mock_token_exchange(monkeypatch, _id_token(
+        nonce=cookie_data["nonce"], email=email, subject=subject,
+    ))
+    return client.get(
+        "/api/v1/auth/google/callback",
+        query_string={"state": state_parameters["state"][0], "code": "test-authorization-code"},
+        base_url="https://api.pesaguard.co.ke",
+    )
+
+
+@pytest.mark.parametrize("factor", ["totp", "recovery"])
+def test_google_mfa_finishes_with_the_pre_existing_factor(
+    client, google_configuration, monkeypatch, factor,
+):
+    account_id, email, subject, secret = _prepare_google_mfa_test_account(factor=factor)
+    monkeypatch.setattr(advanced, "_send_login_detected_alert", lambda *_: None)
+    callback = _return_from_google(client, monkeypatch, email, subject)
+    assert callback.status_code == 302
+    assert callback.headers["Location"] == "https://app.pesaguard.co.ke/mfa-challenge?provider=google"
+    cookies = callback.headers.getlist("Set-Cookie")
+    pending_cookie = next(item for item in cookies if item.startswith("pesaguard_google_mfa="))
+    assert "HttpOnly" in pending_cookie and "Secure" in pending_cookie and "SameSite=Lax" in pending_cookie
+    assert not any(value.startswith(("pesaguard_session=", "pesaguard_refresh_token=")) for value in cookies)
+    with SessionLocal() as session:
+        assert session.get(UserAccount, account_id).google_sub is None
+        assert not session.query(UserSession).filter_by(user_id=account_id).count()
+
+    base = "https://api.pesaguard.co.ke"
+    status = client.get("/auth/google/mfa", base_url=base)
+    assert status.status_code == 200
+    assert status.get_json() == {"code_available": True, "webauthn_options": None}
+    otp = advanced._totp_code(secret) if factor == "totp" else secret
+    result = client.post(
+        "/auth/google/mfa/verify", base_url=base,
+        headers={"Origin": "https://app.pesaguard.co.ke"},
+        json={"code": otp},
+    )
+    assert result.status_code == 200, result.get_json()
+    data = result.get_json()
+    assert data["user_id"] == account_id
+    assert data["onboarding_completed"] is False
+    assert data["redirect_to"] == "/onboarding?provider=google"
+    result_cookies = result.headers.getlist("Set-Cookie")
+    assert any(value.startswith("pesaguard_session=") for value in result_cookies)
+    assert any(value.startswith("pesaguard_refresh_token=") for value in result_cookies)
+    with SessionLocal() as session:
+        assert session.get(UserAccount, account_id).google_sub == subject
+        created = session.get(UserSession, data["session_id"])
+        assert created.mfa_verified is True
+        assert created.authentication_method == "google_oidc+mfa"
+        assert session.query(UserSession).filter_by(user_id=account_id).count() == 1
+
+
+def test_google_mfa_required_role_respects_required_enrollment(
+    client, google_configuration, monkeypatch,
+):
+    monkeypatch.setenv("PESAGUARD_MFA_ADMIN_ENFORCED", "true")
+    account_id, email, subject, _ = _prepare_google_mfa_test_account(role="admin")
+    callback = _return_from_google(client, monkeypatch, email, subject)
+    assert callback.status_code == 302
+    assert parse_qs(urlparse(callback.headers["Location"]).query)["error"] == ["mfa_enrollment_required"]
+    with SessionLocal() as session:
+        assert session.get(UserAccount, account_id).google_sub is None
+        assert not session.query(UserSession).filter_by(user_id=account_id).count()

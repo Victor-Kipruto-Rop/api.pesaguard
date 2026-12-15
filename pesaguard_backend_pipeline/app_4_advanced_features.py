@@ -64,6 +64,7 @@ from werkzeug.utils import secure_filename
 from werkzeug.exceptions import HTTPException
 
 from pesaguard_backend_pipeline.webhook_manager import WebhookManager
+from pesaguard_backend_pipeline.communications.lifecycle_routes import create_lifecycle_blueprint
 from pesaguard_backend_pipeline.auth_rbac import AuthenticationUnavailable, AuthRBAC, IdentityAccessService, RefreshTokenRotationInProgress, _jwt_signing_key, configure_revocation_store, require_auth, require_tenant_access, require_resource_access, get_current_user, session_policy_for_roles
 from pesaguard_backend_pipeline.rate_limiter import ENABLE_REDIS_RATE_LIMITING, RateLimiter, rate_limit, get_rate_limit_status
 from pesaguard_backend_pipeline.email_service import EmailService
@@ -252,6 +253,10 @@ def _instrument_engine_query_timing(engine) -> None:
 
 engine = create_db_engine(DATABASE_URL)
 SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
+
+if "lifecycle_email" not in app.blueprints:
+    app.register_blueprint(create_lifecycle_blueprint(lambda: SessionLocal(), require_auth))
+
 configure_revocation_store(engine, SessionLocal)
 
 email_service = EmailService()
@@ -11795,6 +11800,8 @@ class GoogleOIDCError(Exception):
 
 
 _GOOGLE_OAUTH_COOKIE = "pesaguard_google_oauth"
+_GOOGLE_MFA_COOKIE = "pesaguard_google_mfa"
+_GOOGLE_MFA_CHALLENGE_TYPE = "google_oidc_login"
 _GOOGLE_OAUTH_TTL_SECONDS = 10 * 60
 _GOOGLE_TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token"
 _GOOGLE_JWKS_URI = "https://www.googleapis.com/oauth2/v3/certs"
@@ -11934,7 +11941,12 @@ def _consume_google_oauth_state(state: str, nonce: str) -> Optional[str]:
         session.close()
 
 
-def _link_google_account(claims: Dict[str, Any]) -> tuple[UserAccount, bool]:
+def _link_google_account(
+    claims: Dict[str, Any],
+    next_path: str,
+    *,
+    verified_account: tuple[str, int] | None = None,
+) -> tuple[UserAccount, bool] | Response:
     email = str(claims["email"]).strip().lower()
     subject = str(claims["sub"]).strip()
     now = _now_utc()
@@ -11956,7 +11968,12 @@ def _link_google_account(claims: Dict[str, Any]) -> tuple[UserAccount, bool]:
         if subject_match is not None and email_match is not None and subject_match.id != email_match.id:
             raise GoogleOIDCError("account_link_failed", 409)
         account = subject_match or email_match
-        is_new_user = account is None
+        if verified_account is not None and (
+            account is None
+            or (account.id, int(account.authorization_version or 0)) != verified_account
+            or not account.mfa_enabled
+        ):
+            raise GoogleOIDCError("invalid_mfa_challenge", 401)
         if account is None:
             tenant_id = f"tenant-{uuid.uuid4().hex}"
             username = email.split("@", 1)[0][:64] or f"google-{uuid.uuid4().hex[:12]}"
@@ -11978,6 +11995,8 @@ def _link_google_account(claims: Dict[str, Any]) -> tuple[UserAccount, bool]:
                 mfa_enabled=False,
                 status="active",
             )
+            if _mfa_is_required(account):
+                raise GoogleOIDCError("mfa_enrollment_required", 403)
             session.add(account)
             session.flush()
             given_name = claims.get("given_name")
@@ -12000,6 +12019,10 @@ def _link_google_account(claims: Dict[str, Any]) -> tuple[UserAccount, bool]:
                 raise GoogleOIDCError("account_link_failed", 409)
             if account.email and account.email.strip().lower() != email:
                 raise GoogleOIDCError("account_link_failed", 409)
+            if _mfa_is_required(account) and not account.mfa_enabled:
+                raise GoogleOIDCError("mfa_enrollment_required", 403)
+            if account.mfa_enabled and verified_account is None:
+                return _start_google_mfa(session, account, claims, next_path)
             attributes = dict(account.attributes or {})
             was_unverified = not bool(attributes.get("email_verified", False))
             attributes["email_verified"] = True
@@ -12049,8 +12072,8 @@ def _link_google_account(claims: Dict[str, Any]) -> tuple[UserAccount, bool]:
                 absolute_expires_at,
             ),
             absolute_expires_at=absolute_expires_at,
-            authentication_method="google_oidc",
-            mfa_verified=False,
+            authentication_method="google_oidc+mfa" if verified_account is not None else "google_oidc",
+            mfa_verified=verified_account is not None,
             session_metadata={
                 "source": "google-oidc",
                 "device_id": device_id,
@@ -12086,7 +12109,7 @@ def _link_google_account(claims: Dict[str, Any]) -> tuple[UserAccount, bool]:
         session.close()
 
 
-def _google_sign_in_response(account: UserAccount, next_path: str) -> Response:
+def _google_sign_in_response(account: UserAccount, next_path: str, *, as_json: bool = False) -> Response:
     session_id = account._google_session_id
     device_id = account._google_device_id
     user_agent = account._google_user_agent
@@ -12119,12 +12142,26 @@ def _google_sign_in_response(account: UserAccount, next_path: str) -> Response:
         onboarding_completed=onboarding_completed,
     )
     destination = "/onboarding?provider=google" if not onboarding_completed else next_path
-    response = redirect(
-        f"{os.getenv('PESAGUARD_APP_URL', 'https://app.pesaguard.co.ke').rstrip('/')}{destination}",
-        code=302,
-    )
+    if as_json:
+        response = jsonify({
+            "access_token": access_token,
+            "expires_in": AuthRBAC.ACCESS_TOKEN_TTL_MINUTES * 60,
+            "session_id": session_id,
+            "user_id": account.id,
+            "username": account.username,
+            "tenant_id": account.tenant_id,
+            "email_verified": True,
+            "onboarding_completed": onboarding_completed,
+            "redirect_to": destination,
+        })
+        # The shared auth response hook sets the access cookie from JSON.
+    else:
+        response = redirect(
+            f"{os.getenv('PESAGUARD_APP_URL', 'https://app.pesaguard.co.ke').rstrip('/')}{destination}",
+            code=302,
+        )
+        _set_auth_session_cookie(response, access_token)
     _set_auth_refresh_cookie(response, refresh_token)
-    _set_auth_session_cookie(response, access_token)
 
     # Notifications are best effort after successful authentication. In
     # particular, a first-time user's welcome email must not discard their
@@ -12146,7 +12183,212 @@ def _google_sign_in_response(account: UserAccount, next_path: str) -> Response:
             type(exc).__name__,
             _request_id_value(),
         )
+    if request.cookies.get(_GOOGLE_MFA_COOKIE):
+        response.delete_cookie(
+            _GOOGLE_MFA_COOKIE, path="/", secure=_google_callback_cookie_options()["secure"],
+            httponly=True, samesite="Lax",
+        )
     return _clear_google_oauth_cookie(response)
+
+
+def _google_mfa_error():
+    return _api_error(
+        "google_mfa_expired", "This Google verification expired. Start Google sign-in again.", 401,
+    )
+
+
+def _start_google_mfa(session, account: UserAccount, claims: dict, next_path: str) -> Response:
+    policy = _mfa_policy_for_tenant(account.tenant_id)
+    cookie_secret = secrets.token_urlsafe(32)
+    context = {
+        "cookie_hash": hashlib.sha256(cookie_secret.encode("ascii")).hexdigest(),
+        "authorization_version": int(account.authorization_version or 0),
+        "google_sub": str(claims["sub"]).strip(),
+        "email": claims["email"],
+        "next_path": next_path,
+    }
+    factors = session.query(MFAFactor).filter_by(
+        tenant_id=account.tenant_id,
+        user_id=account.id,
+    ).filter(MFAFactor.status.in_(("active", "locked"))).all()
+    webauthn_factors = [
+        factor for factor in factors
+        if factor.factor_type == "webauthn" and factor.credential_id
+        and (factor.status == "active" or _is_expired(factor.locked_until))
+    ] if "webauthn" in policy["allowed_factors"] else []
+    permits_code = (
+        ("totp" in policy["allowed_factors"] and any(factor.factor_type == "totp" for factor in factors))
+        or session.query(MFARecovery.id).filter_by(
+            tenant_id=account.tenant_id, user_id=account.id, used_at=None,
+        ).first() is not None
+    )
+    options = None
+    if webauthn_factors:
+        try:
+            challenge, options = _start_webauthn_assertion(
+                session,
+                tenant_id=account.tenant_id,
+                user_id=account.id,
+                factors=webauthn_factors,
+                challenge_type=_GOOGLE_MFA_CHALLENGE_TYPE,
+                challenge_data=context,
+                policy=policy,
+            )
+        except (ValueError, RuntimeError):
+            if not permits_code:
+                raise GoogleOIDCError("google_mfa_unavailable", 503) from None
+    if options is None:
+        if not permits_code:
+            raise GoogleOIDCError("google_mfa_unavailable", 403)
+        challenge = _add_mfa_challenge(
+            session,
+            tenant_id=account.tenant_id,
+            user_id=account.id,
+            challenge_type=_GOOGLE_MFA_CHALLENGE_TYPE,
+            challenge=secrets.token_bytes(32),
+            challenge_data=context,
+            expires_in=policy["challenge_ttl_seconds"],
+        )
+    challenge.challenge_data = {
+        **challenge.challenge_data, "permits_code": permits_code, "webauthn_options": options,
+    }
+    session.commit()
+    app_url = os.getenv("PESAGUARD_APP_URL", "https://app.pesaguard.co.ke").rstrip("/")
+    response = redirect(f"{app_url}/mfa-challenge?provider=google", code=302)
+    cookie_options = {**_google_callback_cookie_options(), "max_age": policy["challenge_ttl_seconds"]}
+    response.set_cookie(_GOOGLE_MFA_COOKIE, f"{challenge.id}.{cookie_secret}", **cookie_options)
+    return _clear_google_oauth_cookie(response)
+
+
+def _google_mfa_challenge(session, *, lock: bool = False) -> Optional[MFAChallenge]:
+    raw_cookie = request.cookies.get(_GOOGLE_MFA_COOKIE, "")
+    if not re.fullmatch(r"mfa_challenge_[a-f0-9]{32}\.[A-Za-z0-9_-]{43}", raw_cookie):
+        return None
+    challenge_id, cookie_secret = raw_cookie.split(".", 1)
+    query = session.query(MFAChallenge).filter_by(
+        id=challenge_id, challenge_type=_GOOGLE_MFA_CHALLENGE_TYPE,
+    )
+    challenge = (query.with_for_update() if lock else query).first()
+    if challenge is None or challenge.status != "pending" or _is_expired(challenge.expires_at):
+        return None
+    cookie_hash = (challenge.challenge_data or {}).get("cookie_hash")
+    if not isinstance(cookie_hash, str) or not hmac.compare_digest(
+        cookie_hash, hashlib.sha256(cookie_secret.encode("ascii")).hexdigest(),
+    ):
+        return None
+    return challenge
+
+
+@_idempotent_route("/auth/google/mfa", methods=["GET"])
+@rate_limit(max_requests_per_minute=20, endpoint_name="google_mfa_status", fail_closed=True)
+def google_mfa_status():
+    with SessionLocal() as session:
+        challenge = _google_mfa_challenge(session)
+        if challenge is None:
+            return _google_mfa_error()
+        data = challenge.challenge_data or {}
+        return _google_no_store_response(jsonify({
+            "code_available": data.get("permits_code") is True,
+            "webauthn_options": data.get("webauthn_options"),
+        }))
+
+
+@_idempotent_route("/auth/google/mfa/verify", methods=["POST"])
+@rate_limit(max_requests_per_minute=10, endpoint_name="google_mfa_verify", fail_closed=True)
+def google_mfa_verify():
+    app_url = os.getenv("PESAGUARD_APP_URL", "https://app.pesaguard.co.ke").rstrip("/")
+    if request.headers.get("Origin") != app_url:
+        return _api_error("google_mfa_origin_invalid", "Start verification from the PesaGuard app.", 403)
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or set(payload) not in ({"code"}, {"credential"}):
+        return _api_error("invalid_mfa_request", "Provide an authenticator code, recovery code or passkey.", 400)
+    code = payload.get("code")
+    credential = payload.get("credential")
+    if "code" in payload and (
+        not isinstance(code, str) or not re.fullmatch(r"(?:[0-9]{6}|[A-Fa-f0-9]{16})", code.strip())
+    ):
+        return _api_error("invalid_mfa_code", "Enter a valid authenticator or recovery code.", 400)
+    if "credential" in payload and not isinstance(credential, dict):
+        return _api_error("invalid_mfa_request", "The passkey response could not be read.", 400)
+
+    with SessionLocal() as session:
+        challenge = _google_mfa_challenge(session, lock=True)
+        if challenge is None:
+            return _google_mfa_error()
+        context = dict(challenge.challenge_data or {})
+        policy = _mfa_policy_for_tenant(challenge.tenant_id)
+        account = session.query(UserAccount).filter_by(
+            id=challenge.user_id, tenant_id=challenge.tenant_id,
+        ).first()
+        if (
+            account is None
+            or account.status not in {"active", "pending_verification"}
+            or not account.mfa_enabled
+            or int(account.authorization_version or 0) != context.get("authorization_version")
+            or (account.google_sub and account.google_sub != context.get("google_sub"))
+            or str(account.email or "").strip().lower() != context.get("email")
+            or int(challenge.attempts or 0) >= policy["attempt_limit"]
+        ):
+            return _google_mfa_error()
+        if code is not None and context.get("permits_code") is not True:
+            return _api_error("google_mfa_factor_unavailable", "Use your registered passkey.", 403)
+        if credential is not None and (
+            context.get("webauthn_options") is None or "webauthn" not in policy["allowed_factors"]
+        ):
+            return _api_error("google_mfa_factor_unavailable", "Use your authenticator or recovery code.", 403)
+        challenge_id = challenge.id
+        if credential is not None:
+            factor, failure_reason = _verify_webauthn_assertion(session, challenge, credential, policy)
+            if failure_reason:
+                _record_webauthn_failure(session, challenge, policy, factor=factor)
+                session.commit()
+                return _api_error("invalid_mfa_code", "The passkey could not be verified.", 401)
+            challenge.status = "verified"
+            session.commit()
+        else:
+            # Claim before the existing TOTP/recovery verifier consumes a code
+            # in its own transaction. A concurrent request cannot reuse it.
+            challenge.status = "verifying"
+            challenge.attempts = int(challenge.attempts or 0) + 1
+            session.commit()
+
+    if code is not None:
+        verified = _verify_mfa_code(account, code.strip().upper())
+        with SessionLocal() as session:
+            challenge = session.query(MFAChallenge).filter_by(
+                id=challenge_id, challenge_type=_GOOGLE_MFA_CHALLENGE_TYPE, status="verifying",
+            ).with_for_update().first()
+            if challenge is None:
+                return _google_mfa_error()
+            expired = _is_expired(challenge.expires_at)
+            if verified and not expired:
+                challenge.status = "verified"
+            elif expired or challenge.attempts >= policy["attempt_limit"]:
+                challenge.status = "failed"
+            else:
+                challenge.status = "pending"
+            session.commit()
+        if expired:
+            return _google_mfa_error()
+        if not verified:
+            return _api_error("invalid_mfa_code", "The authenticator or recovery code was not accepted.", 401)
+
+    next_path = _validated_post_otp_path(context.get("next_path")) or "/dashboard"
+    try:
+        completed = _link_google_account(
+            {"sub": context["google_sub"], "email": context["email"]},
+            next_path,
+            verified_account=(account.id, int(context["authorization_version"])),
+        )
+        if not isinstance(completed, tuple):
+            return _google_mfa_error()
+        user, _welcome_required = completed
+        return _google_sign_in_response(user, next_path, as_json=True)
+    except GoogleOIDCError:
+        return _google_mfa_error()
+    except (AuthenticationUnavailable, SQLAlchemyError, ValueError) as exc:
+        logger.error("Google MFA session could not be issued (error_type=%s).", type(exc).__name__)
+        return _api_error("google_session_unavailable", "The session could not be started. Try again.", 503)
 
 
 def google_auth_start():
@@ -12283,7 +12525,10 @@ def google_auth_callback():
     try:
         email = str(claims["email"]).strip().lower()
         claims["email"] = email
-        account, _welcome_required = _link_google_account(claims)
+        linked = _link_google_account(claims, next_path)
+        if not isinstance(linked, tuple):
+            return linked
+        account, _welcome_required = linked
     except GoogleOIDCError as exc:
         return _google_error_response(exc.code, exc.status_code)
 

@@ -11,6 +11,7 @@ import random
 from datetime import datetime, timezone
 from typing import Any, Callable
 
+from sqlalchemy import text as sql_text
 from sqlalchemy.orm import Session
 
 import time
@@ -151,6 +152,11 @@ def process_outbox_once(
     for entry in entries:
         notification = session.query(CommunicationNotification).filter_by(id=entry.notification_id).one()
         notification.status = transition(notification.status, "processing")
+        if not _reminder_is_current(session, notification):
+            notification.status = transition(notification.status, "cancelled")
+            complete_entry(session, entry, worker_id=worker_id)
+            session.commit()
+            continue
         _report_sla_breach_if_needed(session, notification)
         started_at = datetime.now(timezone.utc)
         attempt = CommunicationAttempt(
@@ -226,6 +232,35 @@ def process_outbox_once(
                                  provider_failures=provider_failures)
         session.commit()
     return len(entries)
+
+
+def _reminder_is_current(session: Session, notification: CommunicationNotification) -> bool:
+    from pesaguard_backend_pipeline.communications.lifecycle import TEMPLATES, enabled, lifecycle_reminder_is_current
+    from pesaguard_backend_pipeline.communications.team_invitation_reminders import TEAM_INVITATION_REMINDER_TEMPLATE, team_invitation_reminder_is_current
+
+    if notification.template_id == TEAM_INVITATION_REMINDER_TEMPLATE:
+        return enabled() and team_invitation_reminder_is_current(session, notification)
+    if notification.template_id in TEMPLATES:
+        return enabled() and lifecycle_reminder_is_current(session, notification, now=datetime.now(timezone.utc))
+    return True
+
+
+def schedule_reminders_once(session: Session, *, after: str = "", invitations: bool = True) -> str:
+    from pesaguard_backend_pipeline.communications.lifecycle import enabled, enqueue_due_lifecycle_reminders
+    from pesaguard_backend_pipeline.communications.team_invitation_reminders import enqueue_due_team_invitation_reminders
+
+    if not enabled():
+        return ""
+    # Serialize planner transactions across existing worker replicas.
+    if session.get_bind().dialect.name == "postgresql" and not session.execute(
+        sql_text("SELECT pg_try_advisory_xact_lock(826047112)")
+    ).scalar():
+        return after
+    now = datetime.now(timezone.utc)
+    _, cursor = enqueue_due_lifecycle_reminders(session, now=now, after=after)
+    if invitations:
+        enqueue_due_team_invitation_reminders(session, now=now)
+    return cursor
 
 
 def _mark_public_contact_delivery(session: Session, notification: CommunicationNotification) -> None:
@@ -493,14 +528,33 @@ def run_worker(session_factory: Callable[[], Session], *, provider_factory: Call
     worker_id = f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
     interval = max(1, int(os.getenv("PESAGUARD_OUTBOX_POLL_SECONDS", "5")))
     governor = RateGovernor(provider_rates={"africas_talking": default_provider_rate_per_minute()})
+    next_page = next_invites = 0.0
+    cursor = ""
     while True:
         session = session_factory()
         try:
+            tick = time.monotonic()
+            if tick >= next_page:
+                try:
+                    invites_due = tick >= next_invites
+                    next_cursor = schedule_reminders_once(session, after=cursor, invitations=invites_due)
+                    session.commit()
+                    cursor = next_cursor
+                    if invites_due:
+                        next_invites = tick + 900
+                    next_page = tick + (10 if cursor else 900)
+                except Exception:
+                    session.rollback()
+                    logger.exception("Lifecycle reminder planner failed; normal outbox delivery continues.")
+                    next_page = tick + 60
             processed = process_outbox_once(session, provider_factory=provider_factory, worker_id=worker_id)
             if processed:
                 wait = governor.wait_seconds("africas_talking")
                 if wait > 0:
                     time.sleep(min(wait, interval))
+        except Exception:
+            session.rollback()
+            logger.exception("Communications outbox pass failed; will retry.")
         finally:
             session.close()
         time.sleep(interval)

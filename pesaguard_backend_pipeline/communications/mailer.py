@@ -338,6 +338,7 @@ _LAST_AUTH_DELIVERY_ERRORS: dict[str, dict[str, object] | None] = {
 _AUTH_DELIVERY_ERRORS_LOCK = Lock()
 
 _EVENT_SENDER_TYPES = {
+    "LIFECYCLE_MARKETING": "welcome",
     EmailEvent.EMAIL_VERIFY.value: "otp",
     EmailEvent.RESEND_OTP.value: "otp",
     EmailEvent.SESSION_STEP_UP_OTP.value: "otp",
@@ -923,7 +924,9 @@ def _send(
             resend_error = exc
             _log_delivery_failure(purpose_name, "resend_primary", "resend", to, exc)
 
-    if diagnostic_provider == "resend":
+    # Do not bypass Resend's recipient/suppression rules or unsubscribe
+    # headers by falling back to the transactional SMTP route for marketing.
+    if diagnostic_provider == "resend" or purpose_name == "LIFECYCLE_MARKETING":
         failure = resend_error or CommunicationError(
             "Resend failed without a provider error",
             code="PROVIDER_UNAVAILABLE",

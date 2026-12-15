@@ -68,6 +68,13 @@ class CentralizedTransactionalEmailProvider:
         from ..mailer import send_transactional_email
 
         send_email = self._send_email or send_transactional_email
+        delivery_options: dict[str, Any] = {}
+        unsubscribe = variables.get("lifecycle_unsubscribe")
+        if purpose == "LIFECYCLE_MARKETING" and isinstance(unsubscribe, str) and unsubscribe:
+            delivery_options["headers"] = {
+                "List-Unsubscribe": f"<{unsubscribe}>",
+                "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+            }
         result = send_email(
             to=self.validate_recipient(request.channel, request.recipient),
             subject=subject,
@@ -75,6 +82,7 @@ class CentralizedTransactionalEmailProvider:
             markup=markup,
             template_type=purpose,
             idempotency_key=request.idempotency_key,
+            **delivery_options,
         )
         if result.ok and result.message_id and result.provider in {"resend", "smtp"}:
             return ProviderMessage(

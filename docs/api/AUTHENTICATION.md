@@ -162,3 +162,5 @@ This list is derived from route decorators in the current backend source. It int
 - Never expose credentials in browser bundles, URLs, source control, logs, screenshots, or telemetry.
 - Rotate or revoke credentials through the supported endpoint or operator workflow.
 - Confirm token expiry, key status, tenant binding, and operation-specific permissions before troubleshooting an authorization failure.
+
+See [Lifecycle reminders and optional email](../domains/communications/LIFECYCLE_REMINDERS.md) for scheduling, unsubscribe, and rollout.
