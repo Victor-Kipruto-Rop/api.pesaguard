@@ -12222,16 +12222,34 @@ def _google_sign_in_response(account: UserAccount, next_path: str) -> Response:
         email_verified=True,
         onboarding_completed=onboarding_completed,
     )
-    if account._google_welcome_required:
-        _send_welcome_email_once(account)
-    _send_login_detected_alert(account, session_id)
-    destination = "/onboarding" if not onboarding_completed else next_path
+    destination = "/onboarding?provider=google" if not onboarding_completed else next_path
     response = redirect(
         f"{os.getenv('PESAGUARD_APP_URL', 'https://app.pesaguard.co.ke').rstrip('/')}{destination}",
         code=302,
     )
     _set_auth_refresh_cookie(response, refresh_token)
     _set_auth_session_cookie(response, access_token)
+
+    # Notifications are best effort after successful authentication. In
+    # particular, a first-time user's welcome email must not discard their
+    # session cookies or turn a verified Google callback into a login failure.
+    if account._google_welcome_required:
+        try:
+            _send_welcome_email_once(account)
+        except Exception as exc:
+            logger.error(
+                "Google welcome email failed (error_type=%s, request_id=%s).",
+                type(exc).__name__,
+                _request_id_value(),
+            )
+    try:
+        _send_login_detected_alert(account, session_id)
+    except Exception as exc:
+        logger.error(
+            "Google login alert failed (error_type=%s, request_id=%s).",
+            type(exc).__name__,
+            _request_id_value(),
+        )
     return _clear_google_oauth_cookie(response)
 
 
@@ -12375,9 +12393,13 @@ def google_auth_callback():
 
     try:
         return _google_sign_in_response(account, next_path)
-    except (AuthenticationUnavailable, SQLAlchemyError, ValueError):
-        logger.error("Google OIDC session could not be issued.")
-        return _clear_google_oauth_cookie(_google_login_redirect("oauth_error"))
+    except (AuthenticationUnavailable, SQLAlchemyError, ValueError) as exc:
+        logger.error(
+            "Google OIDC session could not be issued (error_type=%s, request_id=%s).",
+            type(exc).__name__,
+            _request_id_value(),
+        )
+        return _google_error_response("google_session_unavailable", 503)
 
 
 for _google_start_rule, _google_start_endpoint in (

@@ -245,7 +245,7 @@ def test_new_google_user_is_verified_resumes_onboarding_and_sets_shared_session_
     )
 
     assert response.status_code == 302
-    assert response.headers["Location"] == "https://app.pesaguard.co.ke/onboarding"
+    assert response.headers["Location"] == "https://app.pesaguard.co.ke/onboarding?provider=google"
     assert response.headers["Cache-Control"] == "no-store"
     session_cookie = next(value for value in response.headers.getlist("Set-Cookie") if value.startswith("pesaguard_session="))
     assert "Domain=pesaguard.co.ke" in session_cookie
@@ -269,6 +269,73 @@ def test_new_google_user_is_verified_resumes_onboarding_and_sets_shared_session_
         user_session = session.query(UserSession).filter_by(user_id=account.id).one()
         assert user_session.authentication_method == "google_oidc"
         assert user_session.active is True
+        session_id = user_session.id
+
+    from fastapi.testclient import TestClient
+
+    from pesaguard_backend_pipeline.canonical_app import app as canonical_app
+
+    # The browser calls the public ASGI entry point for the second half of
+    # Google sign-in; a Flask-only callback assertion cannot verify this.
+    refresh_cookie = client.get_cookie("pesaguard_refresh_token", domain="pesaguard.co.ke")
+    assert refresh_cookie is not None
+    refresh_headers = {
+        "Origin": "https://app.pesaguard.co.ke",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0",
+        "X-Forwarded-For": "203.0.113.25",
+    }
+    with TestClient(canonical_app, base_url="https://api.pesaguard.co.ke") as api_client:
+        api_client.cookies.set("pesaguard_refresh_token", refresh_cookie.value, domain=".pesaguard.co.ke")
+        refreshed = api_client.post("/api/v1/auth/refresh", json={}, headers=refresh_headers)
+        assert refreshed.status_code == 200, refreshed.json()
+        assert refreshed.headers["Access-Control-Allow-Credentials"] == "true"
+        refreshed_session = refreshed.json()
+        assert refreshed_session["session_id"] == session_id
+        assert refreshed_session["email_verified"] is True
+        assert refreshed_session["onboarding_completed"] is False
+        assert "refresh_token" not in refreshed_session
+        auth_headers = {"Authorization": f"Bearer {refreshed_session['access_token']}"}
+        status = api_client.get("/api/v1/auth/onboarding", headers=auth_headers)
+        assert status.status_code == 200, status.json()
+        assert status.json()["onboarding_required"] is True
+        access = api_client.get("/api/v1/auth/onboarding/access-resolution", headers=auth_headers)
+        assert access.status_code == 200, access.json()
+        assert access.json()["destination"] == "onboarding"
+
+
+def test_first_google_sign_in_keeps_session_when_notification_raises(
+    client, google_configuration, monkeypatch, caplog,
+):
+    def unavailable(*args, **kwargs):
+        raise ValueError("provider details that must not be logged")
+
+    monkeypatch.setattr(advanced, "send_welcome_onboarding_email", unavailable)
+    monkeypatch.setattr(advanced, "send_new_login_detected_email", unavailable)
+    _, state_parameters, cookie_data = _start_flow(client)
+    subject = f"google-{uuid.uuid4().hex}"
+    _mock_token_exchange(
+        monkeypatch,
+        _id_token(nonce=cookie_data["nonce"], email=f"{subject}@example.test", subject=subject),
+    )
+
+    response = client.get(
+        "/api/v1/auth/google/callback",
+        query_string={"code": "authorization-code", "state": state_parameters["state"][0]},
+        base_url="https://api.pesaguard.co.ke",
+    )
+    assert response.status_code == 302
+    assert response.headers["Location"] == "https://app.pesaguard.co.ke/onboarding?provider=google"
+    cookies = response.headers.getlist("Set-Cookie")
+    assert any(cookie.startswith("pesaguard_session=") for cookie in cookies)
+    assert any(cookie.startswith("pesaguard_refresh_token=") for cookie in cookies)
+    assert "Google welcome email failed" in caplog.text
+    assert "Google login alert failed" in caplog.text
+    assert "provider details that must not be logged" not in caplog.text
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(google_sub=subject).one()
+        assert not account.attributes.get("welcome_email_sent_at")
+        assert account.attributes["onboarding_completed"] is False
+
 
 
 def test_login_alert_ignores_geo_headers_from_untrusted_peer(client, monkeypatch):
@@ -344,7 +411,7 @@ def test_google_sign_in_links_unverified_local_account_and_sends_welcome_only_on
             base_url="https://api.pesaguard.co.ke",
         )
         assert response.status_code == 302
-        assert response.headers["Location"] == "https://app.pesaguard.co.ke/onboarding"
+        assert response.headers["Location"] == "https://app.pesaguard.co.ke/onboarding?provider=google"
 
     assert len(welcomes) == 1
     with SessionLocal() as session:
