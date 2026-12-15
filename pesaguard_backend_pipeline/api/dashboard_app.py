@@ -181,6 +181,7 @@ DEFAULT_CORS_ALLOWED_ORIGINS = ",".join((
     "https://app.pesaguard.co.ke",
     "https://docs.pesaguard.co.ke",
     "https://status.pesaguard.co.ke",
+    "https://admin.pesaguard.co.ke",
 ))
 LOCAL_STATUS_ORIGINS = {
     "http://localhost:4174",

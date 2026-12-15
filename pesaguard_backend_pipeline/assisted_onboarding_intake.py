@@ -10,7 +10,7 @@ import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
-from urllib.parse import quote
+from urllib.parse import quote, urlencode, urlsplit
 
 from auth_rbac import require_auth
 from communications.application.email_service import EmailService
@@ -24,6 +24,7 @@ from models import (
     AssistedOnboardingRequestEvent,
     OnboardingSubmission,
     Organization,
+    OrganizationInvitation,
 )
 from onboarding_workflow_routes import (
     _email,
@@ -406,6 +407,73 @@ def _request_summary_fields(values: dict[str, Any]) -> list[tuple[str, str]]:
     ]
 
 
+def _staff_request_url(request_id: str) -> str:
+    """Send staff to the protected console, never to the applicant's tracker."""
+    default = "https://admin.pesaguard.co.ke"
+    configured = os.getenv("ASSISTED_ONBOARDING_ADMIN_URL", default).strip()
+    try:
+        parsed = urlsplit(configured)
+        if (
+            parsed.scheme != "https"
+            or parsed.hostname not in {"admin.pesaguard.co.ke", "admin.staging.pesaguard.co.ke"}
+            or parsed.username or parsed.password or parsed.query or parsed.fragment
+            or parsed.port not in (None, 443)
+        ):
+            parsed = urlsplit(default)
+    except ValueError:
+        parsed = urlsplit(default)
+    return f"https://{parsed.hostname}/assisted-onboarding?" + urlencode({"request": request_id})
+
+
+def _organization_available_for_conversion(session, organization) -> bool:
+    """Never attach a public request to another case, applicant or invitation."""
+    if (
+        organization is None or organization.status != "draft"
+        or organization.owner_user_id is not None
+        or organization.onboarding_method not in {"SELF_SERVICE", "ASSISTED"}
+    ):
+        return False
+    scope = {"tenant_id": organization.tenant_id, "organization_id": organization.id}
+    return (
+        session.query(OnboardingSubmission.id).filter_by(**scope).first() is None
+        and session.query(AssistedOnboardingCase.id).filter_by(**scope).first() is None
+        and session.query(OrganizationInvitation.id).filter_by(**scope).filter(
+            OrganizationInvitation.status.in_(("pending", "accepted")),
+        ).first() is None
+    )
+
+
+def _public_assisted_handoff(session, record: AssistedOnboardingRequest) -> str | None:
+    """Project only the next safe public action, not private case/application data."""
+    if record.status != "CONVERTED_TO_CASE":
+        return None
+    case = session.query(AssistedOnboardingCase).filter_by(source_request_id=record.id).one_or_none()
+    if case is None:
+        return "WAITING_FOR_INVITATION"
+    if str(case.status or "").lower() in {"cancelled", "closed", "withdrawn"}:
+        return "CASE_CLOSED"
+    if not case.invitation_id:
+        return "WAITING_FOR_INVITATION"
+    invitation = session.query(OrganizationInvitation).filter_by(
+        id=case.invitation_id, assisted_case_id=case.id, tenant_id=case.tenant_id,
+        organization_id=case.organization_id, invitation_type="onboarding_admin",
+    ).one_or_none()
+    if invitation is None:
+        return "WAITING_FOR_INVITATION"
+    if invitation.status == "accepted" and invitation.accepted_at is not None:
+        return "CONTINUE_IN_APP"
+    expires = invitation.expires_at
+    if expires.tzinfo is None:
+        expires = expires.replace(tzinfo=timezone.utc)
+    if invitation.status != "pending" or expires <= _now():
+        return "WAITING_FOR_INVITATION"
+    if invitation.provider_status in {"failed", "bounced", "complained", "rejected"}:
+        return "DELIVERY_NEEDS_ATTENTION"
+    if invitation.provider_status in {"accepted", "delivered", "sent", "submitted"}:
+        return "INVITATION_ISSUED"
+    return "WAITING_FOR_INVITATION"
+
+
 def _queue_request_emails(
     session_factory: Callable[[], Any],
     provider: CommunicationProvider,
@@ -422,10 +490,7 @@ def _queue_request_emails(
         f"{base_url}/assisted-onboarding/track"
         f"?reference={quote(record.reference_number, safe='')}#token={quote(tracking_token, safe='')}"
     )
-    admin_url = os.getenv(
-        "ASSISTED_ONBOARDING_ADMIN_URL",
-        "https://app.pesaguard.co.ke/assisted-onboarding",
-    )
+    admin_url = _staff_request_url(record.id)
     recipient = (
         os.getenv("ASSISTED_ONBOARDING_NOTIFICATION_EMAIL", "").strip()
         or configured_contact_recipient("sales")
@@ -549,10 +614,7 @@ def _queue_customer_update_email(
     organization_name: str,
     update_id: str,
 ) -> bool:
-    admin_url = os.getenv(
-        "ASSISTED_ONBOARDING_ADMIN_URL",
-        "https://app.pesaguard.co.ke/assisted-onboarding",
-    )
+    admin_url = _staff_request_url(request_id)
     recipient = (
         os.getenv("ASSISTED_ONBOARDING_NOTIFICATION_EMAIL", "").strip()
         or configured_contact_recipient("sales")
@@ -959,6 +1021,7 @@ def create_assisted_onboarding_blueprint(
                 "updated_at": record.updated_at.isoformat(),
                 "customer_visible_update": record.customer_visible_update,
                 "next_action": _status_next_action(record.status),
+                "assisted_handoff": _public_assisted_handoff(session, record),
                 "timeline": [{
                     "event_type": event.event_type,
                     "from_status": event.from_status,
@@ -1115,6 +1178,7 @@ def create_assisted_onboarding_blueprint(
             return _error("invalid_status", "Choose a valid request status.", 400)
         try:
             limit = min(100, max(1, int(request.args.get("limit", "50"))))
+            offset = min(100000, max(0, int(request.args.get("offset", "0"))))
         except ValueError:
             return _error("invalid_pagination", "Check the request list filters.", 400)
         with session_factory() as session:
@@ -1122,7 +1186,9 @@ def create_assisted_onboarding_blueprint(
             if status:
                 query = query.filter_by(status=status)
             total = query.count()
-            rows = query.order_by(AssistedOnboardingRequest.created_at.desc()).limit(limit).all()
+            rows = query.order_by(
+                AssistedOnboardingRequest.created_at.desc(), AssistedOnboardingRequest.id.desc(),
+            ).offset(offset).limit(limit).all()
             status_counts = {
                 row_status: count
                 for row_status, count in session.query(
@@ -1144,6 +1210,7 @@ def create_assisted_onboarding_blueprint(
                 } for item in rows],
                 "total": total,
                 "limit": limit,
+                "offset": offset,
                 "status_counts": status_counts,
             }), 200
 
@@ -1162,6 +1229,7 @@ def create_assisted_onboarding_blueprint(
             events = session.query(AssistedOnboardingRequestEvent).filter_by(
                 request_id=item.id,
             ).order_by(AssistedOnboardingRequestEvent.created_at.asc()).all()
+            case_id = session.query(AssistedOnboardingCase.id).filter_by(source_request_id=item.id).scalar()
             return jsonify({
                 "request": {
                     "id": item.id,
@@ -1175,6 +1243,7 @@ def create_assisted_onboarding_blueprint(
                     "created_at": item.created_at.isoformat(),
                     "updated_at": item.updated_at.isoformat(),
                     "converted": bool(item.converted_at),
+                    "case_id": case_id,
                 },
                 "events": [{
                     "event_type": event.event_type,
@@ -1322,12 +1391,23 @@ def create_assisted_onboarding_blueprint(
             applications = session.query(OnboardingSubmission.organization_id).filter_by(
                 tenant_id=tenant_id,
             )
+            existing_cases = session.query(AssistedOnboardingCase.organization_id).filter(
+                AssistedOnboardingCase.tenant_id == tenant_id,
+                AssistedOnboardingCase.organization_id.isnot(None),
+            )
+            existing_invites = session.query(OrganizationInvitation.organization_id).filter(
+                OrganizationInvitation.tenant_id == tenant_id,
+                OrganizationInvitation.organization_id.isnot(None),
+                OrganizationInvitation.status.in_(("pending", "accepted")),
+            )
             organizations = session.query(Organization).filter(
                 Organization.tenant_id == tenant_id,
                 Organization.status == "draft",
                 Organization.owner_user_id.is_(None),
                 or_(*identity_filters),
                 ~Organization.id.in_(applications),
+                ~Organization.id.in_(existing_cases),
+                ~Organization.id.in_(existing_invites),
             ).order_by(Organization.name.asc()).limit(20).all()
             return jsonify({
                 "items": [{
@@ -1393,15 +1473,7 @@ def create_assisted_onboarding_blueprint(
                                 "The selected organization could not be found.",
                                 404,
                             )
-                        if (
-                            organization.status != "draft"
-                            or organization.owner_user_id is not None
-                            or organization.onboarding_method not in {"SELF_SERVICE", "ASSISTED"}
-                            or session.query(OnboardingSubmission.id).filter_by(
-                                tenant_id=tenant_id,
-                                organization_id=organization.id,
-                            ).first() is not None
-                        ):
+                        if not _organization_available_for_conversion(session, organization):
                             return _error(
                                 "organization_match_not_available",
                                 "The selected organization already has an owner, application, or active lifecycle.",
@@ -1436,7 +1508,7 @@ def create_assisted_onboarding_blueprint(
                             registration_number_digest=registration_digest,
                         ).with_for_update().one_or_none()
                         if organization is not None and (
-                            organization.status != "draft"
+                            not _organization_available_for_conversion(session, organization)
                             or organization.onboarding_method != "ASSISTED"
                         ):
                             return _error(

@@ -2408,7 +2408,7 @@ def require_auth(
                         origin.strip()
                         for origin in os.getenv(
                             "PESAGUARD_CORS_ALLOWED_ORIGINS",
-                            "https://app.pesaguard.co.ke,https://www.pesaguard.co.ke",
+                            "https://app.pesaguard.co.ke,https://www.pesaguard.co.ke,https://admin.pesaguard.co.ke",
                         ).split(",")
                         if origin.strip()
                     }

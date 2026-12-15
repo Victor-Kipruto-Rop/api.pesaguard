@@ -471,6 +471,25 @@ def _invitation_email(
     )
 
 
+def _onboarding_administrator_is_eligible(session, email, tenant_id, organization_id=None) -> bool:
+    accounts = session.query(UserAccount).filter(func.lower(func.trim(UserAccount.email)) == email).limit(2).all()
+    if not accounts:
+        return True
+    if len(accounts) != 1 or accounts[0].tenant_id != tenant_id:
+        return False
+    account = accounts[0]
+    attributes = account.attributes if isinstance(account.attributes, dict) else {}
+    current_organization = str(attributes.get("organization_id") or "").strip()
+    return not current_organization or current_organization == organization_id
+
+
+def _administrator_conflict():
+    return jsonify({
+        "error": "assisted_administrator_account_conflict",
+        "message": "This administrator already has an incompatible workspace identity. Choose another authorized administrator or contact support.",
+    }), 409
+
+
 def _make_organization_and_invitation(
     session,
     *,
@@ -624,7 +643,10 @@ def _create_invited_submission(
         customer_status_explanation="Your organization setup invitation is ready.",
         invitation_id=invitation.id,
         assisted_case_id=assisted_case_id,
-        metadata={"method": onboarding_method, "invitation_id": invitation.id},
+        metadata_json={
+            "method": onboarding_method, "invitation_id": invitation.id,
+            "assisted_invitation_created_by": invitation.invited_by_user_id,
+        },
         activation_workflow_id=workflow.id,
         idempotency_key=f"invited-onboarding:{invitation.id}",
         status="queued",
@@ -634,6 +656,139 @@ def _create_invited_submission(
     session.add(submission)
     session.flush()
     return submission
+
+
+_ASSISTED_NEW_ASSIGNMENT_ROLES = {"operations", "platform-admin"}
+_ASSISTED_DRAFT_APPLICATION_STATES = {"DRAFT", "INVITED", "IN_PROGRESS"}
+_ASSISTED_TERMINAL_CASE_STATES = {"closed", "cancelled", "active", "rejected", "withdrawn"}
+_ASSISTED_CASE_STAGES = {
+    "SUBMITTED": "submitted",
+    "UNDER_REVIEW": "under_review",
+    "ACTION_REQUIRED": "action_required",
+    "APPROVED": "approved",
+    "PROVISIONING": "provisioning",
+    "PROVISIONING_FAILED": "approved",
+    "ACTIVE": "active",
+    "REJECTED": "rejected",
+    "WITHDRAWN": "withdrawn",
+}
+
+
+class AssistedAdministratorConflict(Exception):
+    """An existing identity cannot claim this administrator invitation."""
+
+
+class AssistedHandoffConflict(ValueError):
+    """An invitation or case no longer matches an editable assisted application."""
+
+
+def _assisted_case_for_submission(session, submission, *, lock=False):
+    if submission.onboarding_method != "ASSISTED" or not submission.assisted_case_id:
+        return None
+    query = session.query(AssistedOnboardingCase).filter_by(
+        id=submission.assisted_case_id,
+        tenant_id=submission.tenant_id,
+        organization_id=submission.organization_id,
+    )
+    return query.with_for_update().first() if lock else query.first()
+
+
+def sync_assisted_case_stage(session, submission, *, case=None):
+    """Project application-owned stages to the scoped staff case in the caller's transaction."""
+    stage = _ASSISTED_CASE_STAGES.get(submission.application_status)
+    if submission.onboarding_method != "ASSISTED" or stage is None:
+        return
+    case = case or _assisted_case_for_submission(session, submission, lock=True)
+    if case is None or case.status in {"cancelled", "closed"}:
+        raise AssistedHandoffConflict("Assisted case unavailable")
+    case.status = stage
+    case.updated_at = _now()
+
+
+def claim_assisted_invited_application(session, *, invitation, organization, applicant_user_id):
+    """Bind the exact pre-submission invitation to its authenticated applicant."""
+    if (
+        invitation.invitation_type != "onboarding_admin"
+        or invitation.purpose != "ASSISTED_ONBOARDING_ADMIN"
+        or organization.onboarding_method != "ASSISTED"
+        or organization.status != "draft"
+        or organization.owner_user_id not in {None, applicant_user_id}
+        or invitation.tenant_id != organization.tenant_id
+        or invitation.organization_id != organization.id
+        or invitation.status not in {"pending", "accepted"}
+        or (invitation.status == "accepted" and invitation.accepted_by_user_id != applicant_user_id)
+    ):
+        raise AssistedHandoffConflict("Invitation and organization do not match")
+    case = None
+    if invitation.assisted_case_id:
+        case = session.query(AssistedOnboardingCase).filter_by(
+            id=invitation.assisted_case_id, tenant_id=organization.tenant_id,
+            organization_id=organization.id, invitation_id=invitation.id,
+        ).with_for_update().first()
+        if case is None or case.status in _ASSISTED_TERMINAL_CASE_STATES:
+            raise AssistedHandoffConflict("Case is not available")
+    elif session.query(AssistedOnboardingCase.id).filter_by(
+        organization_id=organization.id, tenant_id=organization.tenant_id,
+    ).first() is not None:
+        raise AssistedHandoffConflict("Organization already belongs to an assisted case")
+
+    submission = _latest_organization_application(session, organization.id, lock=True)
+    if submission is not None and (
+        submission.assisted_case_id != invitation.assisted_case_id
+        or submission.invitation_id != invitation.id
+        or submission.onboarding_method != "ASSISTED"
+        or submission.application_status not in _ASSISTED_DRAFT_APPLICATION_STATES
+        or submission.submitted_at is not None
+        or submission.queue_job_id is not None
+        or submission.requested_by_user_id not in {applicant_user_id, invitation.invited_by_user_id}
+    ):
+        raise AssistedHandoffConflict("Application is not claimable")
+    if case is None:
+        case = AssistedOnboardingCase(
+            id=f"assist_{uuid.uuid4().hex[:20]}", tenant_id=organization.tenant_id,
+            organization_id=organization.id, invitation_id=invitation.id,
+            created_by_user_id=invitation.invited_by_user_id, status="awaiting_administrator",
+            encrypted_details=encrypt_value(json.dumps({
+                "organization_name": organization.name, "administrator_email": invitation.email,
+            })),
+        )
+        session.add(case)
+        session.flush()
+        invitation.assisted_case_id = case.id
+        if submission is not None:
+            submission.assisted_case_id = case.id
+    if submission is None:
+        submission = _create_invited_submission(
+            session, tenant_id=organization.tenant_id, organization=organization,
+            invitation=invitation, applicant_user_id=applicant_user_id, assisted_case_id=case.id,
+        )
+    workflow = session.query(OrganizationApproval).filter_by(
+        id=submission.activation_workflow_id, tenant_id=organization.tenant_id, organization_id=organization.id,
+        request_type="onboarding_submission", status="pending",
+    ).with_for_update().first()
+    if workflow is None or workflow.requested_by not in {applicant_user_id, invitation.invited_by_user_id}:
+        raise AssistedHandoffConflict("Approval workflow is not claimable")
+
+    now = _now()
+    provenance = dict(submission.metadata_json or {})
+    provenance.setdefault("assisted_invitation_created_by", invitation.invited_by_user_id)
+    provenance["assisted_claimed_by"] = applicant_user_id
+    submission.metadata_json = provenance
+    submission.requested_by_user_id = applicant_user_id
+    submission.application_status = "IN_PROGRESS"
+    submission.customer_status_explanation = "Your assisted application is ready for you to complete."
+    submission.updated_at = now
+    workflow.requested_by = applicant_user_id
+    workflow.approval_metadata = {
+        **dict(workflow.approval_metadata or {}),
+        "application_reference": submission.application_reference,
+        "submission_id": submission.id,
+        "invitation_id": invitation.id,
+        "invited_by_user_id": invitation.invited_by_user_id,
+    }
+    case.status = "in_progress"
+    case.updated_at = now
+    return submission, case
 
 
 def _latest_organization_application(session, organization_id, *, lock=False):
@@ -733,6 +888,11 @@ def _activate_workspace(session, submission: OnboardingSubmission, actor_user_id
     latest = _latest_organization_application(session, organization.id)
     if latest is None or latest.id != submission.id:
         return False
+    assisted_case = _assisted_case_for_submission(session, submission, lock=True)
+    if submission.onboarding_method == "ASSISTED" and (
+        assisted_case is None or assisted_case.status in _ASSISTED_TERMINAL_CASE_STATES
+    ):
+        return False
     further = _latest_further_verification_request(session, submission)
     if further is not None and further.status != "SATISFIED":
         return False
@@ -820,6 +980,7 @@ def _activate_workspace(session, submission: OnboardingSubmission, actor_user_id
     submission.application_status = "ACTIVE"
     submission.provisioning_status = "ACTIVE"
     submission.updated_at = now
+    sync_assisted_case_stage(session, submission, case=assisted_case)
     job.status = "completed"
     job.completed_at = now
     job.updated_at = now
@@ -921,6 +1082,8 @@ def create_onboarding_invitation():
     try:
         with _session_factory()() as session:
             with session.begin():
+                if not _onboarding_administrator_is_eligible(session, administrator_email, _tenant_id(actor)):
+                    return _administrator_conflict()
                 existing = session.query(OrganizationInvitation).join(
                     Organization,
                     Organization.id == OrganizationInvitation.organization_id,
@@ -1203,6 +1366,19 @@ def resend_onboarding_invitation(invitation_id: str):
                 ).first()
                 if organization is None:
                     return jsonify({"error": "invitation_not_found"}), 404
+                if organization.status != "draft":
+                    return jsonify({"error": "invitation_not_resendable"}), 409
+                if invitation.assisted_case_id:
+                    case = session.query(AssistedOnboardingCase).filter_by(
+                        id=invitation.assisted_case_id, tenant_id=invitation.tenant_id,
+                        organization_id=organization.id, invitation_id=invitation.id,
+                    ).first()
+                    if case is None or case.status in _ASSISTED_TERMINAL_CASE_STATES:
+                        return jsonify({"error": "invitation_not_resendable"}), 409
+                if not _onboarding_administrator_is_eligible(
+                    session, _email(invitation.email), invitation.tenant_id, organization.id,
+                ):
+                    return _administrator_conflict()
                 invitation.token_digest = token_digest
                 invitation.expires_at = now + timedelta(days=7)
                 invitation.provider_status = "unknown"
@@ -1396,6 +1572,11 @@ def onboarding_admin_applications():
         )
         if method:
             query = query.filter(OnboardingSubmission.onboarding_method == method)
+        if request.args.get("scope") == "staff_assisted":
+            tenant_id = _tenant_id(_principal())
+            if not tenant_id or method != "ASSISTED":
+                return jsonify({"error": "application_list_unavailable"}), 403
+            query = query.filter(OnboardingSubmission.tenant_id == tenant_id)
         if status:
             query = query.filter(OnboardingSubmission.application_status == status)
         total = query.count()
@@ -1419,6 +1600,7 @@ def onboarding_admin_applications():
                 "tenant_id": submission.tenant_id,
                 "organization_id": organization.id,
                 "organization_name": organization.name,
+                "assisted_case_id": submission.assisted_case_id,
                 "method": submission.onboarding_method,
                 "status": submission.application_status,
                 "legacy_status": submission.status,
@@ -1434,6 +1616,57 @@ def onboarding_admin_applications():
             "limit": limit,
             "offset": offset,
         }), 200
+
+
+@bp.get("/admin/assisted-access")
+@require_auth("manage:all_tenants")
+def get_assisted_admin_access():
+    if not _tenant_id(_principal()):
+        return jsonify({"error": "assisted_operations_unavailable"}), 403
+    return jsonify({"allowed": True}), 200
+
+
+@bp.get("/admin/applications/<application_reference>")
+@require_auth("manage:all_tenants")
+def get_assisted_admin_application(application_reference: str):
+    """Canonical assisted application detail; do not expose uploaded file contents."""
+    tenant_id = _tenant_id(_principal())
+    if not tenant_id:
+        return jsonify({"error": "application_not_found"}), 404
+    with _session_factory()() as session:
+        row = session.query(OnboardingSubmission, Organization).join(
+            Organization,
+            (Organization.id == OnboardingSubmission.organization_id)
+            & (Organization.tenant_id == OnboardingSubmission.tenant_id),
+        ).filter(
+            OnboardingSubmission.application_reference == application_reference,
+            OnboardingSubmission.onboarding_method == "ASSISTED",
+            OnboardingSubmission.tenant_id == tenant_id,
+        ).one_or_none()
+        if row is None:
+            return jsonify({"error": "application_not_found"}), 404
+        submission, organization = row
+        requests = session.query(OnboardingInformationRequest).filter_by(
+            tenant_id=submission.tenant_id,
+            submission_id=submission.id,
+        ).order_by(
+            OnboardingInformationRequest.requested_at.asc(),
+            OnboardingInformationRequest.id.asc(),
+        ).all()
+        return jsonify({"application": {
+            "application_reference": submission.application_reference,
+            "assisted_case_id": submission.assisted_case_id,
+            "organization_id": organization.id,
+            "organization_name": organization.name,
+            "method": submission.onboarding_method,
+            "status": submission.application_status,
+            "current_step": submission.current_step,
+            "organization_verification_status": submission.organization_verification_status,
+            "provisioning_status": submission.provisioning_status,
+            "submitted_at": submission.submitted_at.isoformat() if submission.submitted_at else None,
+            "created_at": submission.created_at.isoformat(),
+            "information_requests": [_serialize_information_request(item) for item in requests],
+        }}), 200
 
 
 @bp.post("/admin/applications/<application_reference>/review")
@@ -1518,9 +1751,15 @@ def review_onboarding_application(application_reference: str):
     try:
         with _session_factory()() as session:
             with session.begin():
-                submission = session.query(OnboardingSubmission).filter_by(
+                query = session.query(OnboardingSubmission).filter_by(
                     application_reference=application_reference,
-                ).with_for_update().first()
+                )
+                if request.args.get("method") == "ASSISTED":
+                    tenant_id = _tenant_id(actor)
+                    if not tenant_id:
+                        return jsonify({"error": "application_not_found"}), 404
+                    query = query.filter_by(tenant_id=tenant_id, onboarding_method="ASSISTED")
+                submission = query.with_for_update().first()
                 if submission is None:
                     return jsonify({"error": "application_not_found"}), 404
                 allowed_states = (
@@ -1528,12 +1767,18 @@ def review_onboarding_application(application_reference: str):
                     if decision != "start_review"
                     else {"SUBMITTED"}
                 )
-                if submission.application_status not in allowed_states:
+                current = _latest_organization_application(session, submission.organization_id)
+                if (
+                    current is None or current.id != submission.id
+                    or submission.application_status not in allowed_states
+                    or (submission.status in {"queued", "queue_failed"} and submission.queue_job_id is None)
+                ):
                     return jsonify({"error": "application_not_reviewable"}), 409
                 if decision == "approve":
                     further = _latest_further_verification_request(session, submission)
                     if further is not None and further.status != "SATISFIED":
                         return jsonify({"error": "further_verification_pending"}), 409
+                assisted_case = None
                 if submission.onboarding_method == "ASSISTED":
                     if not submission.assisted_case_id:
                         return jsonify({"error": "assisted_case_unavailable"}), 409
@@ -1542,7 +1787,7 @@ def review_onboarding_application(application_reference: str):
                         tenant_id=submission.tenant_id,
                         organization_id=submission.organization_id,
                     ).with_for_update().first()
-                    if assisted_case is None:
+                    if assisted_case is None or assisted_case.status in _ASSISTED_TERMINAL_CASE_STATES:
                         return jsonify({"error": "assisted_case_unavailable"}), 409
                     preparer_ids = {
                         user_id
@@ -1593,6 +1838,8 @@ def review_onboarding_application(application_reference: str):
                 ).with_for_update().first()
                 if organization is None or workflow is None:
                     return jsonify({"error": "application_not_found"}), 404
+                if assisted_case is not None and organization.owner_user_id != submission.requested_by_user_id:
+                    return jsonify({"error": "assisted_application_owner_unconfirmed"}), 409
                 old_status = submission.application_status
                 if decision == "start_review":
                     new_status = "UNDER_REVIEW"
@@ -1620,6 +1867,7 @@ def review_onboarding_application(application_reference: str):
                 submission.assigned_reviewer_id = actor_id
                 submission.status = legacy_status
                 submission.updated_at = _now()
+                sync_assisted_case_stage(session, submission, case=assisted_case)
                 workflow.status = legacy_status
                 workflow.approver_id = actor_id
                 workflow.reason = reason
@@ -1930,10 +2178,11 @@ def get_authenticated_assisted_case():
             id=case.organization_id,
             tenant_id=tenant_id,
         ).first()
-        submission = session.query(OnboardingSubmission).filter_by(
-            tenant_id=tenant_id,
-            organization_id=case.organization_id,
-        ).first()
+        submission = _latest_organization_application(session, case.organization_id) if organization else None
+        if submission is not None and (
+            submission.assisted_case_id != case.id or submission.requested_by_user_id != user_id
+        ):
+            submission = None
         case_payload = _serialize_case(case, include_details=True)
         details = case_payload.get("details", {})
         if not isinstance(details, dict):
@@ -2036,6 +2285,11 @@ def get_authenticated_assisted_case():
 @require_auth("manage:all_tenants")
 def list_assisted_onboarding_cases():
     status = str(request.args.get("status") or "").strip()
+    try:
+        limit = min(100, max(1, int(request.args.get("limit", "100"))))
+        offset = max(0, min(100_000, int(request.args.get("offset", "0"))))
+    except ValueError:
+        return jsonify({"error": "invalid_pagination"}), 400
     tenant_id = _tenant_id(_principal())
     if not tenant_id:
         return jsonify({"error": "case_list_unavailable"}), 403
@@ -2043,7 +2297,9 @@ def list_assisted_onboarding_cases():
         query = session.query(AssistedOnboardingCase).filter_by(tenant_id=tenant_id)
         if status:
             query = query.filter_by(status=status)
-        cases = query.order_by(AssistedOnboardingCase.created_at.desc()).limit(100).all()
+        cases = query.order_by(
+            AssistedOnboardingCase.created_at.desc(), AssistedOnboardingCase.id.desc(),
+        ).offset(offset).limit(limit).all()
         total = query.count()
         status_counts = {
             case_status: count
@@ -2070,7 +2326,44 @@ def list_assisted_onboarding_cases():
                 items.append(item)
         except (ValueError, TypeError, json.JSONDecodeError):
             return jsonify({"error": "case_data_unavailable"}), 500
-        return jsonify({"items": items, "total": total, "status_counts": status_counts}), 200
+        return jsonify({
+            "items": items, "total": total, "status_counts": status_counts,
+            "offset": offset, "limit": limit,
+        }), 200
+
+
+@bp.get("/admin/assisted-cases/<case_id>")
+@require_auth("manage:all_tenants")
+def get_admin_assisted_onboarding_case(case_id: str):
+    tenant_id = _tenant_id(_principal())
+    if not tenant_id:
+        return jsonify({"error": "case_not_found"}), 404
+    with _session_factory()() as session:
+        case = session.query(AssistedOnboardingCase).filter_by(
+            tenant_id=tenant_id,
+            id=case_id,
+        ).one_or_none()
+        if case is None:
+            return jsonify({"error": "case_not_found"}), 404
+        try:
+            item = _serialize_case(case, include_details=True)
+        except (ValueError, TypeError, json.JSONDecodeError):
+            return jsonify({"error": "case_data_unavailable"}), 503
+        invitation = session.query(OrganizationInvitation).filter_by(
+            tenant_id=tenant_id,
+            organization_id=case.organization_id,
+            id=case.invitation_id,
+            invitation_type="onboarding_admin",
+        ).one_or_none() if case.invitation_id else None
+        item["invitation_status"] = invitation.status if invitation else None
+        application = session.query(OnboardingSubmission).filter_by(
+            tenant_id=tenant_id,
+            organization_id=case.organization_id,
+            onboarding_method="ASSISTED",
+            assisted_case_id=case.id,
+        ).order_by(OnboardingSubmission.created_at.desc(), OnboardingSubmission.id.desc()).first()
+        item["application_reference"] = application.application_reference if application else None
+        return jsonify({"case": item}), 200
 
 
 @bp.get("/representative/assisted-cases")
@@ -2089,12 +2382,28 @@ def list_assigned_assisted_onboarding_cases():
     if not 1 <= limit <= 100 or not 0 <= offset <= 100_000:
         return jsonify({"error": "invalid_pagination"}), 400
     with _session_factory()() as session:
-        if _assisted_representative_account(session, tenant_id, user_id) is None:
+        representative = _assisted_representative_account(session, tenant_id, user_id)
+        if representative is None:
             return jsonify({"error": "representative_unavailable"}), 403
         query = session.query(AssistedOnboardingCase).filter_by(
             tenant_id=tenant_id,
             assigned_to_user_id=user_id,
         )
+        staff_roles = {
+            role.strip().lower().replace("_", "-")
+            for role in representative.roles if isinstance(role, str)
+        }
+        # Generic operator is also used for new applicants. Only a current
+        # assignment can establish an operator's place in this staff console.
+        workspace_access = bool(
+            staff_roles.intersection({"operations", "platform-admin"})
+            or query.filter(AssistedOnboardingCase.status.notin_(_ASSISTED_TERMINAL_CASE_STATES)).first()
+        )
+        if not workspace_access:
+            return jsonify({
+                "representative_workspace_access": False, "items": [], "total": 0,
+                "status_counts": {}, "limit": limit, "offset": offset,
+            }), 200
         total = query.count()
         cases = query.order_by(
             AssistedOnboardingCase.updated_at.desc(),
@@ -2119,6 +2428,7 @@ def list_assigned_assisted_onboarding_cases():
             )
             return jsonify({"error": "assigned_cases_unavailable"}), 503
         return jsonify({
+            "representative_workspace_access": True,
             "items": items,
             "total": total,
             "status_counts": status_counts,
@@ -2155,7 +2465,7 @@ def list_assisted_onboarding_representatives():
                 role.strip().lower().replace("_", "-")
                 for role in roles
                 if isinstance(role, str)
-                and role.strip().lower().replace("_", "-") in ASSISTED_ONBOARDING_REPRESENTATIVE_ROLES
+                and role.strip().lower().replace("_", "-") in _ASSISTED_NEW_ASSIGNMENT_ROLES
             })
             if not eligible_roles:
                 continue
@@ -3054,7 +3364,12 @@ def update_assisted_onboarding_case(case_id: str):
         ).with_for_update().first()
         if case is None:
             return jsonify({"error": "case_not_found"}), 404
-        if case.status in {"closed", "cancelled", "submitted"}:
+        application = _latest_organization_application(session, case.organization_id) if case.organization_id else None
+        if case.status in _ASSISTED_TERMINAL_CASE_STATES or (
+            application is not None
+            and application.application_status not in _ASSISTED_DRAFT_APPLICATION_STATES
+            and set(payload) & {"status", "details"}
+        ):
             return jsonify({"error": "case_not_editable"}), 409
         changed_fields: list[str] = []
         if "status" in payload:
@@ -3093,7 +3408,7 @@ def update_assisted_onboarding_case(case_id: str):
                     eligible = any(
                         isinstance(role, str)
                         and role.strip().lower().replace("_", "-")
-                        in ASSISTED_ONBOARDING_REPRESENTATIVE_ROLES
+                        in _ASSISTED_NEW_ASSIGNMENT_ROLES
                         for role in roles
                     )
                     if not eligible:
@@ -3224,24 +3539,41 @@ def cancel_assisted_onboarding_case(case_id: str):
     actor = _principal()
     tenant_id = _tenant_id(actor)
     with _session_factory()() as session:
+        reference = session.query(AssistedOnboardingCase).filter_by(id=case_id, tenant_id=tenant_id).first()
+        if reference is None:
+            return jsonify({"error": "case_not_found"}), 404
+        invitation_id = reference.invitation_id
+        invitation = session.query(OrganizationInvitation).filter_by(
+            id=invitation_id, tenant_id=tenant_id,
+        ).with_for_update().first() if invitation_id else None
         case = session.query(AssistedOnboardingCase).filter_by(
-            id=case_id,
-            tenant_id=tenant_id,
-        ).with_for_update().first()
+            id=case_id, tenant_id=tenant_id,
+        ).populate_existing().with_for_update().first()
         if case is None:
             return jsonify({"error": "case_not_found"}), 404
-        if case.status in {"submitted", "closed", "cancelled"}:
+        application = _latest_organization_application(session, case.organization_id) if case.organization_id else None
+        if (
+            case.invitation_id != invitation_id
+            or case.status in _ASSISTED_TERMINAL_CASE_STATES
+            or (invitation is not None and invitation.status == "accepted")
+            or (
+                application is not None
+                and (
+                    application.application_status not in _ASSISTED_DRAFT_APPLICATION_STATES
+                    or application.submitted_at is not None
+                )
+            )
+        ):
             return jsonify({"error": "case_not_cancellable"}), 409
         case.status = "cancelled"
         case.updated_at = _now()
-        if case.invitation_id:
-            invitation = session.query(OrganizationInvitation).filter_by(
-                id=case.invitation_id,
-                tenant_id=tenant_id,
-            ).with_for_update().first()
-            if invitation is not None and invitation.status == "pending":
-                invitation.status = "revoked"
-                invitation.revoked_at = _now()
+        if invitation is not None and invitation.status == "pending":
+            invitation.status = "revoked"
+            invitation.revoked_at = _now()
+        if application is not None:
+            application.application_status = "WITHDRAWN"
+            application.customer_status_explanation = "This assisted onboarding case was cancelled before submission."
+            application.updated_at = _now()
         session.commit()
         return jsonify({"id": case.id, "status": case.status}), 200
 
@@ -3264,14 +3596,42 @@ def invite_assisted_onboarding_administrator(case_id: str):
                 ).with_for_update().first()
                 if case is None:
                     return jsonify({"error": "case_not_found"}), 404
+                if case.status in _ASSISTED_TERMINAL_CASE_STATES:
+                    return jsonify({"error": "assisted_case_not_editable"}), 409
+                old_invitation = None
                 if case.invitation_id:
-                    existing = session.query(OrganizationInvitation).filter_by(
+                    old_invitation = session.query(OrganizationInvitation).filter_by(
                         id=case.invitation_id,
                         tenant_id=tenant_id,
                     ).first()
-                    if existing and existing.status == "pending":
-                        return jsonify({"error": "invitation_already_pending"}), 409
+                    if old_invitation is not None:
+                        if old_invitation.status == "accepted":
+                            return jsonify({"error": "assisted_case_not_editable"}), 409
+                        if old_invitation.status == "pending":
+                            if _utc_isoformat(old_invitation.expires_at) > _utc_isoformat(_now()):
+                                return jsonify({"error": "invitation_already_pending"}), 409
+                            old_invitation.status = "expired"
+                existing_application = (
+                    _latest_organization_application(session, case.organization_id)
+                    if case.organization_id else None
+                )
+                if existing_application is not None and (
+                    old_invitation is None
+                    or existing_application.invitation_id != old_invitation.id
+                    or existing_application.assisted_case_id != case.id
+                    or existing_application.application_status != "INVITED"
+                    or existing_application.submitted_at is not None
+                    or existing_application.requested_by_user_id != old_invitation.invited_by_user_id
+                ):
+                    return jsonify({"error": "assisted_case_not_editable"}), 409
                 details = json.loads(decrypt_value(case.encrypted_details))
+                email = _email(details.get("administrator_email"))
+                if not email:
+                    raise ValueError("Assisted case administrator is unavailable")
+                if not _onboarding_administrator_is_eligible(session, email, tenant_id, case.organization_id):
+                    # Roll back any tentative expiry update; never mutate the
+                    # case or its invitation on an identity conflict.
+                    raise AssistedAdministratorConflict()
                 organization, invitation, token = _make_organization_and_invitation(
                     session,
                     tenant_id=tenant_id,
@@ -3281,19 +3641,42 @@ def invite_assisted_onboarding_administrator(case_id: str):
                     registration_number=details.get("registration_number"),
                     assisted_case_id=case.id,
                     existing_organization_id=case.organization_id,
+                    intended_administrator_name=details.get("administrator_name"),
                 )
-                _create_invited_submission(
-                    session,
-                    tenant_id=tenant_id,
-                    organization=organization,
-                    invitation=invitation,
-                    applicant_user_id=actor_id,
-                    assisted_case_id=case.id,
-                )
+                if existing_application is None:
+                    _create_invited_submission(
+                        session, tenant_id=tenant_id, organization=organization, invitation=invitation,
+                        applicant_user_id=actor_id, assisted_case_id=case.id,
+                    )
+                else:
+                    workflow = session.query(OrganizationApproval).filter_by(
+                        id=existing_application.activation_workflow_id, tenant_id=tenant_id,
+                        organization_id=organization.id, status="pending",
+                    ).with_for_update().first()
+                    if workflow is None:
+                        raise AssistedHandoffConflict("Approval workflow is not available")
+                    prior_metadata = dict(existing_application.metadata_json or {})
+                    prior_metadata.setdefault("assisted_invitation_created_by", old_invitation.invited_by_user_id)
+                    existing_application.metadata_json = {**prior_metadata, "invitation_id": invitation.id}
+                    existing_application.invitation_id = invitation.id
+                    existing_application.requested_by_user_id = actor_id
+                    workflow.requested_by = actor_id
+                    workflow.approval_metadata = {
+                        **dict(workflow.approval_metadata or {}), "invitation_id": invitation.id,
+                    }
                 case.organization_id = organization.id
                 case.invitation_id = invitation.id
                 case.status = "awaiting_administrator"
                 case.updated_at = _now()
+                if old_invitation is not None:
+                    _event(
+                        session, tenant_id=tenant_id, organization_id=organization.id,
+                        submission_id=existing_application.id if existing_application is not None else None,
+                        event_type="assisted_invitation_replaced",
+                        idempotency_key=f"assisted-invitation-replaced:{invitation.id}",
+                        actor_user_id=actor_id, visibility="internal",
+                        details={"previous_invitation_id": old_invitation.id, "invitation_id": invitation.id},
+                    )
         result = _invitation_email(
             invitation_id=invitation.id,
             email=invitation.email,
@@ -3312,13 +3695,18 @@ def invite_assisted_onboarding_administrator(case_id: str):
                 ).with_for_update().first()
                 if stored is not None:
                     stored.provider_status = "accepted" if result.ok else "failed"
-                    if not result.ok:
+                    if result.ok:
+                        stored.last_sent_at = _now()
+                    if not result.ok and stored.status == "pending":
                         stored.status = "revoked"
                 case_row = session.query(AssistedOnboardingCase).filter_by(
                     id=case_id,
                     tenant_id=tenant_id,
                 ).with_for_update().first()
-                if case_row is not None and not result.ok:
+                if (
+                    case_row is not None and case_row.invitation_id == invitation.id
+                    and case_row.status == "awaiting_administrator" and not result.ok
+                ):
                     case_row.status = "open"
                     case_row.updated_at = _now()
         if not result.ok:
@@ -3330,6 +3718,10 @@ def invite_assisted_onboarding_administrator(case_id: str):
             "email_accepted": True,
             "delivery_confirmed": False,
         }), 201
+    except AssistedAdministratorConflict:
+        return _administrator_conflict()
+    except AssistedHandoffConflict:
+        return jsonify({"error": "assisted_case_not_editable"}), 409
     except (ValueError, KeyError, TypeError, json.JSONDecodeError):
         return jsonify({"error": "case_data_invalid"}), 409
     except IntegrityError:
@@ -3346,6 +3738,14 @@ def onboarding_provisioning_status(organization_id: str):
         submission = _latest_organization_application(session, organization_id)
         if submission is None:
             return jsonify({"error": "provisioning_not_found"}), 404
+        if request.args.get("method") == "ASSISTED" and (
+            submission.onboarding_method != "ASSISTED"
+            or submission.tenant_id != _tenant_id(_principal())
+        ):
+            return jsonify({"error": "provisioning_not_found"}), 404
+        requested_reference = request.args.get("application_reference")
+        if requested_reference and requested_reference != submission.application_reference:
+            return jsonify({"error": "provisioning_application_changed"}), 409
         job = session.query(OnboardingProvisioningJob).filter_by(
             tenant_id=submission.tenant_id,
             organization_id=organization_id,
@@ -3400,11 +3800,21 @@ def retry_onboarding_provisioning(organization_id: str):
         submission = _latest_organization_application(session, organization_id, lock=True)
         if submission is None:
             return jsonify({"error": "provisioning_not_found"}), 404
+        if request.args.get("method") == "ASSISTED" and (
+            submission.onboarding_method != "ASSISTED"
+            or submission.tenant_id != _tenant_id(_principal())
+        ):
+            return jsonify({"error": "provisioning_not_found"}), 404
         requested_reference = request.args.get("application_reference")
         if requested_reference and requested_reference != submission.application_reference:
             return jsonify({"error": "provisioning_application_changed"}), 409
         if submission.application_status not in {"APPROVED", "PROVISIONING_FAILED"}:
             return jsonify({"error": "application_not_approved"}), 409
+        assisted_case = _assisted_case_for_submission(session, submission, lock=True)
+        if submission.onboarding_method == "ASSISTED" and (
+            assisted_case is None or assisted_case.status in _ASSISTED_TERMINAL_CASE_STATES
+        ):
+            return jsonify({"error": "assisted_case_unavailable"}), 409
         was_provisioning_failed = (
             submission.application_status == "PROVISIONING_FAILED"
             or submission.provisioning_status == "PROVISIONING_FAILED"
@@ -3445,6 +3855,7 @@ def retry_onboarding_provisioning(organization_id: str):
             }), 200
         submission.application_status = "PROVISIONING_FAILED"
         submission.provisioning_status = "PROVISIONING_FAILED"
+        sync_assisted_case_stage(session, submission, case=assisted_case)
         job.status = "failed"
         job.last_error_code = "activation_requirements_pending"
         job.updated_at = now
@@ -3676,6 +4087,11 @@ def review_verification_request(request_id: str):
             if _missing_further_verification_evidence(verification_request, documents):
                 return jsonify({"error": "verification_evidence_changed"}), 409
 
+        assisted_case = _assisted_case_for_submission(session, submission, lock=True)
+        if submission.onboarding_method == "ASSISTED" and (
+            assisted_case is None or assisted_case.status in _ASSISTED_TERMINAL_CASE_STATES
+        ):
+            return jsonify({"error": "assisted_case_unavailable"}), 409
         old_status = submission.application_status
         cycle = hashlib.sha256(_utc_isoformat(verification_request.submitted_at).encode()).hexdigest()[:16]
         verification_request.reviewer_user_id = actor_id
@@ -3704,6 +4120,7 @@ def review_verification_request(request_id: str):
         else:
             submission.organization_verification_status = "UNDER_REVIEW"
         submission.updated_at = _now()
+        sync_assisted_case_stage(session, submission, case=assisted_case)
         key = f"verification:{verification_request.id}:{decision}:{cycle}"
         _event(
             session,
@@ -3835,6 +4252,11 @@ def submit_application_verification(application_reference: str):
             return jsonify({"error": "verification_request_changed"}), 409
         if verification_request.status not in {"REQUESTED", "REJECTED"}:
             return jsonify({"error": "verification_not_resubmittable"}), 409
+        assisted_case = _assisted_case_for_submission(session, submission, lock=True)
+        if submission.onboarding_method == "ASSISTED" and (
+            assisted_case is None or assisted_case.status in _ASSISTED_TERMINAL_CASE_STATES
+        ):
+            return jsonify({"error": "assisted_case_unavailable"}), 409
         # A rejected packet cannot be resubmitted unchanged.
         retry = verification_request.status == "REJECTED"
         documents = _current_further_verification_evidence(
@@ -3857,6 +4279,7 @@ def submit_application_verification(application_reference: str):
         submission.status = "submitted"
         submission.customer_status_explanation = "Further verification evidence was submitted and is under review."
         submission.updated_at = _now()
+        sync_assisted_case_stage(session, submission, case=assisted_case)
         _event(
             session,
             tenant_id=tenant_id,
@@ -3952,11 +4375,20 @@ def review_application_appeal(appeal_id: str):
                 tenant_id=appeal.tenant_id,
             ).with_for_update().first()
             if submission is not None and decision == "overturned":
+                current = _latest_organization_application(session, submission.organization_id)
+                if current is None or current.id != submission.id or submission.application_status != "REJECTED":
+                    return jsonify({"error": "application_not_reviewable"}), 409
+                assisted_case = _assisted_case_for_submission(session, submission, lock=True)
+                if submission.onboarding_method == "ASSISTED" and (
+                    assisted_case is None or assisted_case.status in {"closed", "cancelled", "active", "withdrawn"}
+                ):
+                    return jsonify({"error": "assisted_case_unavailable"}), 409
                 submission.application_status = "UNDER_REVIEW"
                 submission.review_status = "under_review"
                 submission.status = "submitted"
                 submission.customer_status_explanation = "The appeal outcome requires a further application review."
                 submission.updated_at = _now()
+                sync_assisted_case_stage(session, submission, case=assisted_case)
                 organization = session.query(Organization).filter_by(
                     id=submission.organization_id,
                     tenant_id=submission.tenant_id,
@@ -4253,6 +4685,15 @@ def reapply_for_onboarding(application_reference: str):
             return jsonify({"error": "application_not_found"}), 404
         if organization.owner_user_id != user_id:
             return jsonify({"error": "application_not_found"}), 404
+        current = _latest_organization_application(session, organization.id)
+        if current is None or current.id != previous.id:
+            return jsonify({"error": "reapplication_not_allowed"}), 409
+        assisted_case = _assisted_case_for_submission(session, previous, lock=True)
+        if previous.onboarding_method == "ASSISTED":
+            if assisted_case is None or assisted_case.status in {"closed", "cancelled", "active", "withdrawn"}:
+                return jsonify({"error": "assisted_case_unavailable"}), 409
+            assisted_case.status = "in_progress"
+            assisted_case.updated_at = now
 
         new_reference = f"PG-{now:%Y%m%d}-{uuid.uuid4().hex[:12].upper()}"
         new_id = f"onboard_submission_{uuid.uuid4().hex[:20]}"
@@ -4457,12 +4898,21 @@ def withdraw_self_service_application(application_reference: str):
         ).with_for_update().first()
         if submission is None:
             return jsonify({"error": "application_not_found"}), 404
-        if submission.application_status not in {"DRAFT", "SUBMITTED", "UNDER_REVIEW", "ACTION_REQUIRED"}:
+        current = _latest_organization_application(session, submission.organization_id)
+        if current is None or current.id != submission.id or submission.application_status not in {
+            "DRAFT", "IN_PROGRESS", "SUBMITTED", "UNDER_REVIEW", "ACTION_REQUIRED",
+        }:
             return jsonify({"error": "application_not_withdrawable"}), 409
+        assisted_case = _assisted_case_for_submission(session, submission, lock=True)
+        if submission.onboarding_method == "ASSISTED" and (
+            assisted_case is None or assisted_case.status in _ASSISTED_TERMINAL_CASE_STATES
+        ):
+            return jsonify({"error": "assisted_case_unavailable"}), 409
         old_status = submission.application_status
         submission.application_status = "WITHDRAWN"
         submission.review_status = "withdrawn"
         submission.updated_at = _now()
+        sync_assisted_case_stage(session, submission, case=assisted_case)
         organization = session.query(Organization).filter_by(
             id=submission.organization_id,
             tenant_id=tenant_id,

@@ -2685,12 +2685,14 @@ def test_onboarding_application_submission_is_persisted_and_tenant_isolated(clie
         assert uploaded.status_code == 201, uploaded.get_data(as_text=True)
 
     assisted_case_id = f"assist-application-{uuid.uuid4().hex[:12]}"
+    invitation_id = f"invite-application-{uuid.uuid4().hex[:12]}"
     user_id = login.get_json()["user"]["id"]
     with SessionLocal() as session:
         account = session.query(UserAccount).filter_by(id=user_id, tenant_id=tenant_id).one()
         attributes = dict(account.attributes or {})
         attributes.update({
             "assisted_case_id": assisted_case_id,
+            "invitation_id": invitation_id,
             "onboarding_method": "ASSISTED",
         })
         attributes["organization_verification"] = {
@@ -2709,13 +2711,21 @@ def test_onboarding_application_submission_is_persisted_and_tenant_isolated(clie
             organization_id=organization_id,
             assigned_to_user_id="application-operations-actor",
             created_by_user_id="application-operations-actor",
-            status="awaiting_administrator",
+            invitation_id=invitation_id,
+            status="in_progress",
             encrypted_details=encrypt_value(json.dumps({
                 "organization_name": organization_data["organization_name"],
                 "administrator_email": email,
             })),
             created_at=datetime.now(UTC),
             updated_at=datetime.now(UTC),
+        ))
+        session.add(OrganizationInvitation(
+            id=invitation_id, tenant_id=tenant_id, organization_id=organization_id,
+            assisted_case_id=assisted_case_id, email=email, role="admin", invitation_type="onboarding_admin",
+            purpose="ASSISTED_ONBOARDING_ADMIN", status="accepted", accepted_by_user_id=user_id,
+            invited_by_user_id="application-operations-actor", token_digest=hashlib.sha256(invitation_id.encode()).hexdigest(),
+            expires_at=datetime.now(UTC) + timedelta(days=1), accepted_at=datetime.now(UTC),
         ))
         session.commit()
 
@@ -3270,6 +3280,7 @@ def test_onboarding_application_submission_is_persisted_and_tenant_isolated(clie
         persisted = session.query(OnboardingSubmission).filter_by(id=submission_id).one()
         persisted.application_status = "APPROVED"
         persisted.status = "approved"
+        record_approval(session, persisted, reviewer_id=platform_admin.user_id)
         session.commit()
     activate_workspace = onboarding_workflow_routes._activate_workspace
     monkeypatch.setattr(onboarding_workflow_routes, "_activate_workspace", lambda *_args: False)
@@ -4169,6 +4180,7 @@ def test_onboarding_invitation_acceptance_attaches_the_owner_and_stays_tenant_sc
             id=case_id,
             tenant_id=tenant_id,
             organization_id=organization_id,
+            invitation_id=invitation_id,
             assigned_to_user_id="private-operations-actor",
             created_by_user_id="private-operations-actor",
             status="awaiting_administrator",
@@ -5114,6 +5126,7 @@ def test_assisted_case_assignment_requires_active_staff_and_records_audit_and_no
     foreign_tenant_id = f"foreign-assignment-{uuid.uuid4().hex[:8]}"
     now = datetime.now(UTC)
 
+    customer_operator_id = f"customer-operator-{uuid.uuid4().hex[:12]}"
     with SessionLocal() as session:
         session.add_all([
             UserAccount(
@@ -5128,23 +5141,25 @@ def test_assisted_case_assignment_requires_active_staff_and_records_audit_and_no
                 id=inactive_id,
                 tenant_id=tenant_id,
                 username="Inactive Representative",
-                roles=["operator"],
+                roles=["operations"],
                 status="inactive",
             ),
             UserAccount(
                 id=replacement_id,
                 tenant_id=tenant_id,
                 username="Replacement Representative",
-                roles=["operator"],
+                roles=["operations"],
                 status="active",
             ),
             UserAccount(
                 id=foreign_id,
                 tenant_id=foreign_tenant_id,
                 username="Foreign Representative",
-                roles=["operator"],
+                roles=["operations"],
                 status="active",
             ),
+            UserAccount(id=customer_operator_id, tenant_id=tenant_id, username=customer_operator_id,
+                        roles=["operator"], status="active"),
             AssistedOnboardingCase(
                 id=case_id,
                 tenant_id=tenant_id,
@@ -5205,7 +5220,7 @@ def test_assisted_case_assignment_requires_active_staff_and_records_audit_and_no
     assert next(item for item in items if item["user_id"] == representative_id)["open_case_count"] == 1
     assert next(item for item in items if item["user_id"] == replacement_id)["open_case_count"] == 0
 
-    for ineligible_id in (inactive_id, foreign_id):
+    for ineligible_id in (inactive_id, foreign_id, customer_operator_id):
         with app.test_request_context(
             f"/auth/onboarding/admin/assisted-cases/{case_id}",
             method="PATCH",
@@ -5283,6 +5298,39 @@ def test_assisted_case_assignment_requires_active_staff_and_records_audit_and_no
             tenant_id=foreign_tenant_id,
         ).delete(synchronize_session=False)
         session.commit()
+
+
+def test_staff_console_capability_uses_the_authenticated_account(client):
+    tenant_id = f"rep-console-{uuid.uuid4().hex[:10]}"
+    customer_id = f"operator-{uuid.uuid4().hex[:10]}"
+    staff_id = f"platform-{uuid.uuid4().hex[:10]}"
+    with SessionLocal() as session:
+        for user_id, role in ((customer_id, "operator"), (staff_id, "platform-admin")):
+            session.add(UserAccount(
+                id=user_id, username=user_id, email=f"{user_id}@example.test",
+                tenant_id=tenant_id, status="active", roles=[role],
+                attributes={"email_verified": True, "onboarding_completed": False},
+            ))
+        session.commit()
+    try:
+        for user_id, role, expected in (
+            (customer_id, "operator", False), (staff_id, "platform-admin", True),
+        ):
+            token = AuthRBAC.generate_token(
+                user_id=user_id, username=user_id, tenant_id=tenant_id, roles=[role],
+                email_verified=True, onboarding_completed=False,
+            )
+            response = client.get(
+                "/auth/onboarding/representative/assisted-cases?limit=1",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            assert response.status_code == 200, response.get_data(as_text=True)
+            assert response.get_json()["representative_workspace_access"] is expected
+            assert response.get_json()["items"] == []
+    finally:
+        with SessionLocal() as session:
+            session.query(UserAccount).filter_by(tenant_id=tenant_id).delete(synchronize_session=False)
+            session.commit()
 
 
 def test_assisted_representative_access_is_limited_to_current_assignments():
@@ -5366,6 +5414,7 @@ def test_assisted_representative_access_is_limited_to_current_assignments():
         response, status = list_cases()
     assert status == 200
     result = response.get_json()
+    assert result["representative_workspace_access"] is True
     assert result["total"] == 1
     assert {item["id"] for item in result["items"]} == {assigned_case_id}
     assert result["items"][0]["details"]["organization_name"] == "Assigned Organization"
@@ -5417,6 +5466,19 @@ def test_assisted_representative_access_is_limited_to_current_assignments():
         response, status = list_cases()
     assert status == 200
     assert response.get_json()["total"] == 0
+    assert response.get_json()["representative_workspace_access"] is False
+
+    with SessionLocal() as session:
+        closed_assignment = session.get(AssistedOnboardingCase, unassigned_case_id)
+        closed_assignment.assigned_to_user_id = representative_id
+        closed_assignment.status = "closed"
+        session.commit()
+    with app.test_request_context("/auth/onboarding/representative/assisted-cases"):
+        g.user = representative
+        response, status = list_cases()
+    assert status == 200
+    assert response.get_json()["representative_workspace_access"] is False
+    assert response.get_json()["items"] == []
 
     with app.test_request_context(
         f"/auth/onboarding/admin/assisted-cases/{assigned_case_id}/activities",

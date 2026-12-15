@@ -168,6 +168,10 @@ if getattr(app, "_got_first_request", False):
     app._got_first_request = False
 
 from pesaguard_backend_pipeline.onboarding_workflow_routes import (
+    AssistedHandoffConflict,
+    _ASSISTED_TERMINAL_CASE_STATES,
+    claim_assisted_invited_application,
+    sync_assisted_case_stage,
     _event as _onboarding_event,
     _notify as _onboarding_notify,
     _serialize_information_request,
@@ -1110,7 +1114,7 @@ def _inject_security_headers(response: Response) -> Response:
         for item in os.getenv(
             "PESAGUARD_CORS_ALLOWED_ORIGINS",
             "https://www.pesaguard.co.ke,https://app.pesaguard.co.ke,"
-            "https://docs.pesaguard.co.ke,https://status.pesaguard.co.ke",
+            "https://docs.pesaguard.co.ke,https://status.pesaguard.co.ke,https://admin.pesaguard.co.ke",
         ).split(",")
         if item.strip()
     }
@@ -2067,7 +2071,31 @@ def _signup_invitation(session, token: str, email: str):
         invitation.invitation_type == "team" and not workspace_has_confirmed_activation(session, organization)
     ):
         return None
+    if invitation.invitation_type == "onboarding_admin":
+        if organization.status != "draft" or organization.onboarding_method != "ASSISTED":
+            return None
+        if invitation.assisted_case_id:
+            case = session.query(AssistedOnboardingCase).filter_by(
+                id=invitation.assisted_case_id, tenant_id=organization.tenant_id,
+                organization_id=organization.id, invitation_id=invitation.id,
+            ).first()
+            if case is None or case.status in _ASSISTED_TERMINAL_CASE_STATES:
+                return None
     return invitation
+
+
+def _is_assisted_replacement_invitation(session, previous_id: str, invitation: OrganizationInvitation) -> bool:
+    """Recognize only a verified replacement for the same invitation-bound identity."""
+    if invitation.invitation_type != "onboarding_admin" or not invitation.assisted_case_id:
+        return False
+    previous = session.query(OrganizationInvitation).filter_by(
+        id=previous_id, tenant_id=invitation.tenant_id, organization_id=invitation.organization_id,
+        assisted_case_id=invitation.assisted_case_id, invitation_type="onboarding_admin",
+    ).first()
+    return bool(
+        previous is not None and _normalize_registration_email(previous.email) == _normalize_registration_email(invitation.email)
+        and (previous.status in {"revoked", "expired"} or (previous.status == "pending" and _is_expired(previous.expires_at)))
+    )
 
 
 def _register_local_user(data: Dict[str, Any]) -> Dict[str, Any]:
@@ -2123,7 +2151,10 @@ def _register_local_user(data: Dict[str, Any]) -> Dict[str, Any]:
                     "error": "invitation_account_conflict",
                     "message": "This account already belongs to another workspace. Contact support before accepting the invitation.",
                 }
-            if pending_invitation and invitation is not None and invitation.id != pending_invitation:
+            if (
+                pending_invitation and invitation is not None and invitation.id != pending_invitation
+                and not _is_assisted_replacement_invitation(session, pending_invitation, invitation)
+            ):
                 return {"error": "invalid_invitation", "message": "Open the invitation used to start your registration."}
             tenant_id = existing.tenant_id
             if bool(existing_attributes.get("email_verified", False)):
@@ -4830,11 +4861,17 @@ def _assisted_case_can_collect_evidence(session, case: AssistedOnboardingCase) -
         "rejected", "withdrawn", "closed", "cancelled",
     }:
         return False
-    application_status = session.query(OnboardingSubmission.application_status).filter_by(
+    application = session.query(OnboardingSubmission).filter_by(
         tenant_id=case.tenant_id,
         organization_id=case.organization_id,
-    ).scalar()
-    return application_status is None or application_status == "ACTION_REQUIRED"
+    ).order_by(OnboardingSubmission.created_at.desc(), OnboardingSubmission.id.desc()).first()
+    if application is None:
+        return True
+    return (
+        application.assisted_case_id == case.id
+        and application.onboarding_method == "ASSISTED"
+        and application.application_status in {"DRAFT", "INVITED", "IN_PROGRESS", "ACTION_REQUIRED"}
+    )
 
 
 def _default_onboarding_data(account: UserAccount, display_name: str) -> Dict[str, Any]:
@@ -6868,7 +6905,46 @@ def submit_onboarding_application():
                 existing = session.query(OnboardingSubmission).filter_by(
                     tenant_id=tenant_id,
                     organization_id=organization_id,
-                ).with_for_update().order_by(OnboardingSubmission.created_at.desc()).first()
+                ).with_for_update().order_by(
+                    OnboardingSubmission.created_at.desc(), OnboardingSubmission.id.desc(),
+                ).first()
+                if is_assisted_application:
+                    case_id = str(attributes.get("assisted_case_id") or "").strip()
+                    invitation_id = str(attributes.get("invitation_id") or "").strip()
+                    invitation = session.query(OrganizationInvitation).filter_by(
+                        id=invitation_id, tenant_id=tenant_id, organization_id=organization_id,
+                        assisted_case_id=case_id, invitation_type="onboarding_admin",
+                        accepted_by_user_id=user_id, status="accepted",
+                    ).first() if case_id and invitation_id else None
+                    case = session.query(AssistedOnboardingCase).filter_by(
+                        id=case_id, tenant_id=tenant_id, organization_id=organization_id,
+                        invitation_id=invitation_id,
+                    ).with_for_update().first() if invitation is not None else None
+                    if (
+                        case is None or case.status in _ASSISTED_TERMINAL_CASE_STATES
+                        or (existing is not None and (
+                            existing.assisted_case_id != case.id or existing.invitation_id != invitation.id
+                            or existing.onboarding_method != "ASSISTED"
+                        ))
+                    ):
+                        return _api_error(
+                            "assisted_case_not_editable",
+                            "The application is no longer linked to an editable accepted case. Ask your onboarding representative.",
+                            409,
+                        )
+                    if existing is None or existing.requested_by_user_id != user_id:
+                        # An accepted legacy invite can still claim its exact untouched
+                        # draft. A submitted mismatched application needs staff review.
+                        try:
+                            existing, case = claim_assisted_invited_application(
+                                session, invitation=invitation, organization=organization, applicant_user_id=user_id,
+                            )
+                        except AssistedHandoffConflict:
+                            return _api_error(
+                                "assisted_application_owner_unconfirmed",
+                                "Ask your onboarding representative to confirm the application owner before submitting.",
+                                409,
+                            )
                 was_action_required = bool(
                     existing
                     and (
@@ -7140,15 +7216,21 @@ def submit_onboarding_application():
                         return _api_error("activation_workflow_unavailable", "The application could not be queued. Try again.", 503)
                     workflow.status = "pending"
                     workflow.reviewed_at = None
-                    workflow.reason = "Organization onboarding application resubmitted for review."
+                    workflow.reason = (
+                        "Organization onboarding application resubmitted for review."
+                        if was_action_required else "Organization onboarding application submitted."
+                    )
                     existing.idempotency_key = hashlib.sha256(
                         f"{idempotency_key}\0{uuid.uuid4().hex}".encode("utf-8"),
                     ).hexdigest()
                     existing.status = "queued"
                     existing.application_status = "SUBMITTED"
                     existing.current_step = "review"
-                    existing.review_status = "resubmitted"
-                    existing.customer_status_explanation = "Your corrections were submitted and are being reviewed."
+                    existing.review_status = "resubmitted" if was_action_required else "submitted"
+                    existing.customer_status_explanation = (
+                        "Your corrections were submitted and are being reviewed." if was_action_required
+                        else "Your application was submitted and is awaiting review."
+                    )
                     existing.organization_verification_status = "SUBMITTED"
                     existing.provisioning_status = "NOT_STARTED"
                     existing.queue_job_id = None
@@ -7455,6 +7537,7 @@ def submit_onboarding_application():
                 return _api_error("application_submission_unavailable", "The application revision could not be confirmed. Retry safely.", 503)
             revision.status = "SUBMITTED"
             revision.queued_at = _now_utc()
+            sync_assisted_case_stage(session, submission)
             account = session.query(UserAccount).filter_by(
                 id=user_id,
                 tenant_id=tenant_id,
@@ -7521,6 +7604,10 @@ def submit_onboarding_application():
             "application_reference": application_reference,
             "status": "queued",
         }), 202
+    except AssistedHandoffConflict:
+        return _api_error(
+            "assisted_case_not_editable", "This assisted onboarding case is no longer available.", 409,
+        )
     except SQLAlchemyError:
         logger.exception(
             "Onboarding application persistence failed (user_id=%s, organization_id=%s).",
@@ -9780,7 +9867,10 @@ def accept_organization_invitation():
             if invitation.invitation_type == "team" and not workspace_has_confirmed_activation(session, organization):
                 return _api_error("invitation_workspace_pending", "This workspace is not active yet. Return to the invitation after approval.", 409)
             pending_signup_invitation = attributes.get("pending_signup_invitation_id")
-            if pending_signup_invitation and pending_signup_invitation != invitation.id:
+            if (
+                pending_signup_invitation and pending_signup_invitation != invitation.id
+                and not _is_assisted_replacement_invitation(session, pending_signup_invitation, invitation)
+            ):
                 return _api_error("invalid_invitation", "Open the invitation used to start your registration.", 403)
             rebind_session = bool(switching_tenant or pending_signup_invitation)
             if rebind_session:
@@ -9824,9 +9914,18 @@ def accept_organization_invitation():
                     return _api_error("onboarding_already_started", "This account is already linked to another onboarding workspace.", 409)
                 if organization.owner_user_id not in {None, user_id}:
                     return _api_error("invitation_unavailable", "This invitation is no longer available.", 409)
+                try:
+                    claimed_submission, assisted_case = claim_assisted_invited_application(
+                        session, invitation=invitation, organization=organization, applicant_user_id=user_id,
+                    )
+                except AssistedHandoffConflict:
+                    return _api_error(
+                        "assisted_invitation_unavailable",
+                        "This case or invitation is no longer available. Ask your onboarding representative for help.",
+                        409,
+                    )
                 organization.owner_user_id = user_id
-                if organization.status != "active":
-                    organization.status = "draft"
+                organization.updated_at = _now_utc()
                 attributes["organization_id"] = organization.id
                 attributes["onboarding_method"] = organization.onboarding_method
                 attributes["invitation_id"] = invitation.id
@@ -9835,16 +9934,7 @@ def accept_organization_invitation():
                     "invitation_id": invitation.id,
                     "assisted_case_id": invitation.assisted_case_id,
                 }
-                if invitation.assisted_case_id:
-                    attributes["assisted_case_id"] = invitation.assisted_case_id
-                    assisted_case = session.query(AssistedOnboardingCase).filter_by(
-                        id=invitation.assisted_case_id,
-                        tenant_id=tenant_id,
-                        organization_id=organization.id,
-                    ).with_for_update().first()
-                    if assisted_case is not None:
-                        assisted_case.status = "in_progress"
-                        assisted_case.updated_at = _now_utc()
+                attributes["assisted_case_id"] = assisted_case.id
                 account.attributes = attributes
                 flag_modified(account, "attributes")
             existing = session.query(OrganizationMembership).filter_by(
@@ -9885,13 +9975,13 @@ def accept_organization_invitation():
                     id=f"onboard_event_{uuid.uuid4().hex[:20]}",
                     tenant_id=tenant_id,
                     organization_id=organization.id,
-                    submission_id=None,
+                    submission_id=claimed_submission.id,
                     event_type="invitation_accepted",
                     from_status="INVITED",
                     to_status="IN_PROGRESS",
                     actor_user_id=user_id,
                     visibility="customer",
-                    details={"invitation_id": invitation.id},
+                    details={"invitation_id": invitation.id, "invited_by_user_id": invitation.invited_by_user_id},
                     idempotency_key=f"onboarding-invitation-accepted:{invitation.id}",
                     created_at=_now_utc(),
                 ))

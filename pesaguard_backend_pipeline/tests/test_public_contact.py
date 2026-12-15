@@ -2644,3 +2644,115 @@ def test_assisted_request_can_explicitly_link_only_a_matching_tenant_draft(
         ).count() == 1
     finally:
         session.close()
+
+
+def test_assisted_public_tracking_has_safe_handoff_without_exposing_invitation(
+    public_contact_client, monkeypatch,
+):
+    from models import OrganizationInvitation
+
+    client, session_factory, _provider = public_contact_client
+    principal = User("ops-handoff", "ops-handoff", "ops-tenant", ["platform-admin"], ["manage:all_tenants"])
+    monkeypatch.setattr(AuthRBAC, "verify_token", classmethod(lambda _cls, _token: principal))
+    monkeypatch.setattr(AuthRBAC, "check_permission", classmethod(lambda _cls, user, permission: permission in user.permissions))
+    monkeypatch.delenv("ASSISTED_ONBOARDING_ADMIN_URL", raising=False)
+    customer = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        json=valid_assisted_onboarding_payload(preferred_meeting_date="", preferred_meeting_time=""),
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert customer.status_code == 201, customer.get_json()
+    proof = {k: customer.get_json()[k] for k in ("reference", "tracking_token")}
+    with session_factory() as session:
+        intake = session.query(AssistedOnboardingRequest).filter_by(reference_number=proof["reference"]).one()
+        request_id = intake.id
+        operations = session.query(CommunicationNotification).filter_by(
+            idempotency_key=f"assisted-request:{request_id}:operations",
+        ).one()
+        assert f"https://admin.pesaguard.co.ke/assisted-onboarding?request={request_id}" in operations.message
+        assert proof["tracking_token"] not in operations.message
+
+    staff = {"Authorization": "Bearer mocked-ops-session"}
+    endpoint = f"/auth/onboarding/admin/assisted-requests/{request_id}"
+    for state in ("IN_PROGRESS", "APPROVED"):
+        changed = client.patch(endpoint, json={"status": state, "customer_visible_update": "Operations reviewed the request."},
+                               headers={**staff, "Idempotency-Key": str(uuid.uuid4())})
+        assert changed.status_code == 200, changed.get_json()
+    conversion = client.post(endpoint + "/convert", json={}, headers=staff)
+    assert conversion.status_code == 201, conversion.get_json()
+    detail = client.get(endpoint, headers=staff).get_json()["request"]
+    case_id = conversion.get_json()["case"]["id"]
+    assert detail["case_id"] == case_id
+    listing = client.get("/auth/onboarding/admin/assisted-requests?limit=1&offset=1", headers=staff).get_json()
+    assert listing["total"] == 1 and not listing["items"] and listing["offset"] == 1
+
+    def handoff():
+        response = client.post("/auth/onboarding/public/assisted-requests/status", json=proof)
+        assert response.status_code == 200, response.get_json()
+        data = response.get_json()
+        assert not {"case_id", "organization_id", "invitation_id", "email", "token", "application_reference"}.intersection(data)
+        assert data["status"] == "CONVERTED_TO_CASE"
+        return data["assisted_handoff"]
+
+    assert handoff() == "WAITING_FOR_INVITATION"
+    with session_factory() as session:
+        case = session.get(AssistedOnboardingCase, case_id)
+        invite_id = f"invite-{uuid.uuid4().hex}"
+        session.add(OrganizationInvitation(
+            id=invite_id, tenant_id=case.tenant_id, organization_id=case.organization_id,
+            assisted_case_id=case.id, email="amina.wanjiku@example.com", role="admin", invitation_type="onboarding_admin",
+            token_digest=hashlib.sha256(uuid.uuid4().bytes).hexdigest(), status="pending",
+            provider_status="failed", expires_at=datetime.now(UTC) + timedelta(days=2),
+            invited_by_user_id=principal.user_id,
+        ))
+        case.invitation_id = invite_id
+        session.commit()
+    assert handoff() == "DELIVERY_NEEDS_ATTENTION"
+    with session_factory() as session:
+        session.get(OrganizationInvitation, invite_id).provider_status = "accepted"
+        session.commit()
+    assert handoff() == "INVITATION_ISSUED"
+    with session_factory() as session:
+        invite = session.get(OrganizationInvitation, invite_id)
+        invite.status = "accepted"
+        invite.accepted_at = datetime.now(UTC)
+        session.commit()
+    assert handoff() == "CONTINUE_IN_APP"
+    with session_factory() as session:
+        session.get(AssistedOnboardingCase, case_id).status = "cancelled"
+        session.commit()
+    assert handoff() == "CASE_CLOSED"
+
+
+def test_assisted_conversion_cannot_attach_a_second_request_to_claimed_draft(public_contact_client, monkeypatch):
+    client, session_factory, _provider = public_contact_client
+    principal = User("ops-conversion", "ops-conversion", "ops-tenant", ["platform-admin"], ["manage:all_tenants"])
+    monkeypatch.setattr(AuthRBAC, "verify_token", classmethod(lambda _cls, _token: principal))
+    monkeypatch.setattr(AuthRBAC, "check_permission", classmethod(lambda _cls, user, permission: permission in user.permissions))
+    staff = {"Authorization": "Bearer mocked-ops-session"}
+    ids = []
+    for index, email in enumerate(("first-conversion@example.test", "second-conversion@example.test")):
+        response = client.post(
+            "/auth/onboarding/public/assisted-requests",
+            json=valid_assisted_onboarding_payload(work_email=email, organization_name=f"Example SACCO Division {index}",
+                                                   preferred_meeting_date="", preferred_meeting_time=""),
+            headers={"Idempotency-Key": str(uuid.uuid4())},
+        )
+        assert response.status_code == 201, response.get_json()
+        with session_factory() as session:
+            ids.append(session.query(AssistedOnboardingRequest).filter_by(reference_number=response.get_json()["reference"]).one().id)
+            session.get(AssistedOnboardingRequest, ids[-1]).status = "APPROVED"
+            session.commit()
+    endpoint = "/auth/onboarding/admin/assisted-requests"
+    first = client.post(f"{endpoint}/{ids[0]}/convert", json={}, headers=staff)
+    assert first.status_code == 201, first.get_json()
+    occupied = first.get_json()["case"]["organization_id"]
+    auto = client.post(f"{endpoint}/{ids[1]}/convert", json={}, headers=staff)
+    assert auto.status_code == 409, auto.get_json()
+    explicit = client.post(f"{endpoint}/{ids[1]}/convert", json={"existing_organization_id": occupied}, headers=staff)
+    assert explicit.status_code == 409, explicit.get_json()
+    candidates = client.get("/auth/onboarding/admin/organizations/matches?search=Example%20SACCO", headers=staff)
+    assert candidates.status_code == 200 and not candidates.get_json()["items"]
+    with session_factory() as session:
+        assert session.query(AssistedOnboardingCase).filter_by(organization_id=occupied).count() == 1
+        assert session.get(AssistedOnboardingRequest, ids[1]).status == "APPROVED"
