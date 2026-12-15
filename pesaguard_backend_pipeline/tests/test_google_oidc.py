@@ -37,6 +37,7 @@ def client():
 
 @pytest.fixture
 def google_configuration(monkeypatch):
+    monkeypatch.setenv("PESAGUARD_GOOGLE_SIGN_IN_ENABLED", "true")
     monkeypatch.setenv("GOOGLE_CLIENT_ID", _CLIENT_ID)
     monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "test-google-client-secret")
     monkeypatch.setenv("GOOGLE_REDIRECT_URI", _REDIRECT_URI)
@@ -553,3 +554,61 @@ def test_google_sign_in_reuses_existing_password_account_and_password_signup_can
             session.query(UserIdentity).filter_by(user_id=user_id).delete(synchronize_session=False)
             session.query(UserAccount).filter_by(id=user_id).delete(synchronize_session=False)
             session.commit()
+
+
+@pytest.mark.parametrize("base", ["/auth/google", "/api/auth/google", "/api/v1/auth/google"])
+@pytest.mark.parametrize("suffix", ["", "/callback", "/callback/"])
+def test_google_is_disabled_by_default_even_with_previous_credentials(
+    client, google_configuration, monkeypatch, base, suffix,
+):
+    monkeypatch.delenv("PESAGUARD_GOOGLE_SIGN_IN_ENABLED", raising=False)
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("Disabled Google sign-in must not access OAuth state or contact Google")
+
+    monkeypatch.setattr(advanced, "_consume_google_oauth_state", forbidden)
+    monkeypatch.setattr(advanced.requests, "post", forbidden)
+    response = client.get(base + suffix, query_string={"code": "ignored", "state": "ignored"},
+                          base_url="https://api.pesaguard.co.ke")
+    assert response.status_code == 302
+    destination = urlparse(response.headers["Location"])
+    assert destination.netloc == "app.pesaguard.co.ke"
+    assert destination.path == "/login"
+    assert parse_qs(destination.query) == {"error": ["google_sign_in_disabled"]}
+    assert response.headers["Cache-Control"] == "no-store"
+    cookies = response.headers.getlist("Set-Cookie")
+    assert any(cookie.startswith("pesaguard_google_oauth=;") for cookie in cookies)
+    assert not any(cookie.startswith(("pesaguard_session=", "pesaguard_refresh=")) for cookie in cookies)
+
+
+def test_google_only_account_can_set_password_with_google_disabled(client, monkeypatch):
+    monkeypatch.setenv("PESAGUARD_GOOGLE_SIGN_IN_ENABLED", "false")
+    monkeypatch.setenv("PESAGUARD_APP_URL", "https://app.pesaguard.co.ke")
+    uid = f"user-reset-{uuid.uuid4().hex}"
+    tenant = f"tenant-reset-{uuid.uuid4().hex}"
+    email = f"{uid}@example.test"
+    with SessionLocal() as session:
+        session.add(UserAccount(
+            id=uid, tenant_id=tenant, username=email, email=email, google_sub=uid, status="active",
+            attributes={"email_verified": True, "onboarding_completed": False},
+        ))
+        session.commit()
+    sent = []
+    accepted = SimpleNamespace(ok=True, message_id="mock-password-reset", error_code=None)
+    monkeypatch.setattr(advanced, "send_password_reset_email", lambda **payload: sent.append(payload) or accepted)
+    monkeypatch.setattr(advanced, "send_password_changed_email", lambda **_payload: accepted)
+    monkeypatch.setattr(advanced, "send_new_login_detected_email", lambda **_payload: accepted)
+    assert client.post("/auth/forgot-password", json={"email": email}).status_code == 202
+    assert len(sent) == 1 and sent[0]["to"] == email
+    token = parse_qs(urlparse(sent[0]["reset_url"]).query)["token"][0]
+    password = "Swallow-Redwood-490!Opal"
+    assert client.post("/auth/reset-password", json={"token": token, "new_password": password}).status_code == 200
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(email=email).one()
+        assert (account.id, account.tenant_id, account.google_sub) == (uid, tenant, uid)
+        assert session.query(PasswordCredential).filter_by(
+            user_id=uid, tenant_id=tenant, status="ACTIVE",
+        ).count() == 1
+    signed_in = client.post("/auth/login", json={"email": email, "password": password, "tenant_id": tenant})
+    assert signed_in.status_code == 200
+    assert signed_in.get_json()["user_id"] == uid

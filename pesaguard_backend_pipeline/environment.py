@@ -82,12 +82,16 @@ def required_env(name: str) -> str:
     return value
 
 
+def google_sign_in_enabled() -> bool:
+    """OAuth credentials alone never enable Google sign-in."""
+    return os.getenv("PESAGUARD_GOOGLE_SIGN_IN_ENABLED", "").strip().lower() == "true"
+
+
 def validate_google_oidc_environment(*, required: bool = False) -> None:
-    """Fail fast for incomplete Google OIDC configuration without exposing values."""
-    names = ("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GOOGLE_REDIRECT_URI")
-    configured = [bool(os.getenv(name, "").strip()) for name in names]
-    if not required and not any(configured):
+    """Require complete Google configuration only when sign-in is enabled."""
+    if not google_sign_in_enabled():
         return
+    names = ("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GOOGLE_REDIRECT_URI")
     values = {name: required_env(name).strip() for name in names}
     redirect = urlsplit(values["GOOGLE_REDIRECT_URI"])
     if (

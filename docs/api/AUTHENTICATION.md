@@ -140,7 +140,7 @@ Each URL must use HTTPS on `pesaguard.co.ke` or `www.pesaguard.co.ke`; the backe
 | POST | `/auth/sso/policy/review` |
 | GET, POST | `/auth/sso/providers` |
 
-Google sign-in uses a ten-minute signed, HttpOnly OAuth cookie plus a server-side one-use state record. The callback validates Google RS256 ID tokens against the Google JWKS, normalizes and links verified email identities, and creates a PesaGuard session. Configure `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `GOOGLE_REDIRECT_URI` in the backend secret store; production and staging startup fail when these values are missing or the callback URI is not HTTPS. The dashboard starts the flow at `/api/v1/auth/google`. Successful sign-in redirects incomplete accounts to `/onboarding`, otherwise to a validated internal `next` path or `/dashboard`. OAuth and session responses are marked `Cache-Control: no-store`; session cookies are HttpOnly, SameSite=Lax, and shared across `.pesaguard.co.ke` in production.
+Google sign-in is disabled by default, even if legacy Google credentials are still set. Stale Google sign-in links and callbacks redirect to email/password sign-in. Existing accounts and sessions are not deleted or revoked. If you previously used only Google, choose **Forgot password?** and use the same account email to create a password. This uses the same account and preserves its workspace access. See [Google OAuth setup](../infrastructure/GOOGLE_OAUTH_SETUP.md) for the opt-in configuration.
 
 ## Do not infer request or response schemas
 
