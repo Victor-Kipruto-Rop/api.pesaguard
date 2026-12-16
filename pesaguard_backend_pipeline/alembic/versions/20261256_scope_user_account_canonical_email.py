@@ -30,15 +30,6 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.drop_index(
-        "uq_user_accounts_tenant_canonical_email",
-        table_name="user_accounts",
-        if_exists=True,
-    )
-    op.create_index(
-        "uq_user_accounts_canonical_email",
-        "user_accounts",
-        ["canonical_email"],
-        unique=True,
-        if_not_exists=True,
-    )
+    # Revision 53 now creates this index. Keep it through a downgrade to 55;
+    # restoring a global unique index would reject legitimate tenant accounts.
+    pass
