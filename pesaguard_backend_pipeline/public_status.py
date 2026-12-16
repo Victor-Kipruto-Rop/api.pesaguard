@@ -37,7 +37,7 @@ STATUS_SITE_URL = "https://status.pesaguard.co.ke/"
 EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 TOKEN_TTL = timedelta(hours=24)
 SITE_PROBES = (
-    ("api-performance", "API Performance & Availability", "https://api.pesaguard.co.ke/livez"),
+    ("api-performance", "API Performance & Availability", "https://api.pesaguard.co.ke/auth/sign-in/options"),
     ("public-website", "Public Website", "https://www.pesaguard.co.ke/"),
     ("tenant-dashboard", "Tenant Dashboard", "https://app.pesaguard.co.ke/"),
     ("developer-platform", "Developer Platform", "https://docs.pesaguard.co.ke/"),
@@ -59,6 +59,14 @@ def _probe_site(service_id: str, name: str, url: str) -> dict[str, Any]:
         try:
             if 200 <= response.status_code < 400:
                 status = "degraded" if latency_ms > 1000 else "operational"
+                if service_id == "api-performance":
+                    try:
+                        body = response.json()
+                        if (not isinstance(body, dict) or body.get("password_enabled") is not True
+                                or body.get("mfa") is not True):
+                            status = "degraded"
+                    except ValueError:
+                        status = "degraded"
             elif response.status_code == 429:
                 status = "degraded"
             elif response.status_code >= 500:
@@ -75,7 +83,7 @@ def _probe_site(service_id: str, name: str, url: str) -> dict[str, Any]:
         "status": status,
         "latency": latency_ms,
         "description": (
-            "External API availability and response latency."
+            "Public authentication route availability, response contract, and latency."
             if service_id == "api-performance"
             else "Public HTTP reachability check from the PesaGuard API."
         ),
@@ -191,12 +199,15 @@ def build_public_status_payload(health: dict[str, Any]) -> dict[str, Any]:
     for check_id, (name, description) in check_names.items():
         check = checks.get(check_id)
         check_status = check.get("status") if isinstance(check, dict) else None
-        services.append({
+        service = {
             "id": check_id,
             "name": name,
             "status": status_map.get(check_status, "unknown"),
             "description": description,
-        })
+        }
+        if check_id == "daraja" and isinstance(check, dict) and isinstance(check.get("checkedAt"), str):
+            service["observedAt"] = check["checkedAt"]
+        services.append(service)
     services.extend(_site_services())
     if not any(service.get("id") == "developer-api" for service in services):
         services.append({
@@ -274,6 +285,154 @@ def build_public_status_payload(health: dict[str, Any]) -> dict[str, Any]:
         },
         "services": services,
     }
+
+
+MONITOR_MEASUREMENT_IDS = (
+    "core-api", "api-performance", "database", "redis", "kafka", "daraja",
+    "tenant-dashboard", "authentication-access", "transaction-ingestion",
+    "transaction-processing", "background-processing", "webhooks",
+    "reconciliation", "workflow-scheduler", "notifications-email",
+)
+
+
+def _monitor_measurements(
+    payload: dict[str, Any], *, functional_evidence: dict[str, dict] | None = None
+) -> list[dict[str, Any]]:
+    """Expose bounded, sanitized dependency evidence without changing public categories."""
+    from public_status_operations import EMAIL_DELIVERY_OBSERVATION_SECONDS, EMAIL_DELIVERY_SOURCE, EMAIL_FAILURE_SOURCE
+
+    environment = os.getenv("PESAGUARD_ENVIRONMENT", "development").strip().lower()
+    observed = datetime.now(timezone.utc)
+    services = {item.get("id"): item for item in payload.get("services", []) if isinstance(item, dict)}
+    measurements = []
+    permitted_functional_sources = {
+        "authentication-access": ("production-authenticated-session", "production-auth-response"),
+        **dict.fromkeys(("transaction-ingestion", "transaction-processing", "background-processing", "webhooks"),
+                        "production-payment-receipt"),
+        "reconciliation": "production-reconciliation-run",
+        "workflow-scheduler": "production-scheduler-execution",
+    }
+    for service_id in MONITOR_MEASUREMENT_IDS:
+        service = services.get(service_id, {})
+        evidence = (functional_evidence or {}).get(service_id)
+        if (environment == "production" and evidence and evidence.get("id") == service_id
+                and evidence.get("source") in (
+                    permitted_functional_sources.get(service_id)
+                    if isinstance(permitted_functional_sources.get(service_id), tuple)
+                    else (permitted_functional_sources.get(service_id),)
+                )
+                and evidence.get("environment") == environment and evidence.get("verified") is True):
+            # A recent functional success must never erase a current worker,
+            # queue, or provider failure observed by another direct probe.
+            severity = {"operational": 0, "degraded": 1, "outage": 2}
+            candidate = evidence.get("status")
+            if candidate in severity and severity.get(service.get("status"), -1) <= severity[candidate]:
+                try:
+                    evidence_at = datetime.fromisoformat(evidence["observedAt"].replace("Z", "+00:00"))
+                    expires_at = datetime.fromisoformat(evidence["validUntil"].replace("Z", "+00:00"))
+                    fresh = (evidence_at.tzinfo is not None and expires_at.tzinfo is not None
+                             and evidence_at <= observed + timedelta(seconds=5)
+                             and expires_at > observed)
+                    if service_id in {
+                        "transaction-processing", "background-processing", "webhooks",
+                        "reconciliation", "workflow-scheduler",
+                    }:
+                        heartbeat_at = datetime.fromisoformat(service["lastSeenAt"].replace("Z", "+00:00"))
+                        fresh = (fresh and heartbeat_at.tzinfo is not None
+                                 and timedelta(0) <= observed - heartbeat_at <= timedelta(seconds=120))
+                except (KeyError, TypeError, ValueError, AttributeError):
+                    fresh = False
+                if fresh:
+                    measurements.append(evidence)
+                    continue
+        status = service.get("status", "unknown")
+        if status not in {"operational", "degraded", "outage", "maintenance", "unknown"}:
+            status = "unknown"
+        source = "worker-heartbeat" if service_id in {
+            "transaction-ingestion", "transaction-processing", "background-processing",
+            "webhooks", "reconciliation", "workflow-scheduler", "notifications-email",
+        } else "api-health-check" if service_id in {
+            "core-api", "database", "redis", "kafka", "daraja",
+        } else "http-probe" if service_id in {"api-performance", "tenant-dashboard"} else "unconfigured"
+        if (
+            service_id == "notifications-email"
+            and status == "operational"
+            and service.get("verified") is True
+            and service.get("evidenceSource") == EMAIL_DELIVERY_SOURCE
+        ):
+            source = EMAIL_DELIVERY_SOURCE
+        if (service_id == "notifications-email" and status == "degraded"
+                and service.get("verified") is True
+                and service.get("evidenceSource") == EMAIL_FAILURE_SOURCE):
+            source = EMAIL_FAILURE_SOURCE
+        if service.get("evidenceSource") == "rq-queue" and service_id in {
+            "transaction-processing", "background-processing",
+        }:
+            source = "rq-queue"
+        if service.get("evidenceSource") == "import-outcome" and service_id == "transaction-ingestion":
+            source = "import-outcome"
+        if service.get("evidenceSource") == "workflow-cycle" and service_id == "workflow-scheduler":
+            source = "workflow-cycle"
+        if service.get("evidenceSource") == "reconciliation-progress" and service_id == "reconciliation":
+            source = "reconciliation-progress"
+        if service.get("evidenceSource") == "webhook-progress" and service_id == "webhooks":
+            source = "webhook-progress"
+        observed_at = observed
+        source_observed_at = (
+            service.get("evidenceObservedAt") if source in {EMAIL_DELIVERY_SOURCE, EMAIL_FAILURE_SOURCE}
+            else service.get("observedAt")
+        )
+        if source_observed_at and source in {
+            EMAIL_DELIVERY_SOURCE, EMAIL_FAILURE_SOURCE, "api-health-check", "rq-queue", "workflow-cycle",
+            "import-outcome", "reconciliation-progress", "webhook-progress",
+        }:
+            try:
+                observed_at = datetime.fromisoformat(source_observed_at.replace("Z", "+00:00"))
+                if observed_at.tzinfo is None:
+                    raise ValueError("naive observation")
+            except (TypeError, ValueError, AttributeError):
+                observed_at = observed
+                status = "unknown"
+        if source == "worker-heartbeat":
+            heartbeat_at = service.get("lastSeenAt")
+            try:
+                observed_at = datetime.fromisoformat(heartbeat_at.replace("Z", "+00:00")) if heartbeat_at else observed
+                if observed_at.tzinfo is None:
+                    raise ValueError("naive heartbeat")
+            except (TypeError, ValueError, AttributeError):
+                observed_at = observed
+                status = "unknown"
+        # A process heartbeat is liveness evidence, not evidence of queue progress,
+        # delivery, or successful financial processing.
+        if source in {"unconfigured", "worker-heartbeat"}:
+            status = "unknown"
+        validity = observed_at + timedelta(
+            seconds=EMAIL_DELIVERY_OBSERVATION_SECONDS if source == EMAIL_DELIVERY_SOURCE else 120
+        )
+        if source in {"rq-queue", "workflow-cycle", "import-outcome", "reconciliation-progress", "webhook-progress"} and status == "operational":
+            heartbeat_at = service.get("lastSeenAt")
+            try:
+                heartbeat_time = datetime.fromisoformat(heartbeat_at.replace("Z", "+00:00"))
+                if heartbeat_time.tzinfo is None:
+                    raise ValueError("naive heartbeat")
+                validity = min(validity, heartbeat_time + timedelta(seconds=120))
+            except (TypeError, ValueError, AttributeError):
+                status = "unknown"
+        if validity <= observed_at:
+            validity = observed_at + timedelta(seconds=1)
+            status = "unknown"
+        if validity <= observed or observed_at > observed + timedelta(seconds=5):
+            status = "unknown"
+        measurements.append({
+            "id": service_id,
+            "status": status,
+            "verified": status != "unknown",
+            "observedAt": observed_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "source": source,
+            "environment": environment,
+            "validUntil": validity.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
+        })
+    return measurements
 
 
 def _deliver_email(
@@ -712,14 +871,58 @@ def create_public_status_blueprint(
             event_type=event_type,
         )
 
+    @blueprint.after_app_request
+    def observe_authenticated_dashboard_response(response):
+        if request.path in {"/auth/login", "/api/v1/auth/login"} and response.status_code >= 500:
+            from pesaguard_backend_pipeline.status_dashboard_evidence import record_auth_failure
+            record_auth_failure(
+                environment=os.getenv("PESAGUARD_ENVIRONMENT", "development").strip().lower(),
+                path=request.path, method=request.method, status_code=response.status_code,
+            )
+        if request.endpoint == "tenant_dashboard_overview" and response.status_code == 200:
+            from flask import g
+            from pesaguard_backend_pipeline.status_dashboard_evidence import record_dashboard_response
+            record_dashboard_response(
+                environment=os.getenv("PESAGUARD_ENVIRONMENT", "development").strip().lower(),
+                method=request.method, endpoint=request.endpoint, origin=request.headers.get("Origin"),
+                status_code=response.status_code, is_json=response.is_json, principal=getattr(g, "user", None),
+            )
+        return response
+
     @blueprint.get("/public/status")
     def public_status():
         health = health_payload_provider()
         payload = build_public_status_payload(health)
         from public_status_operations import attach_public_operations, attach_service_heartbeats
-        payload = attach_service_heartbeats(payload, session_factory)
+        from public_status_rq import attach_rq_evidence
+        from public_status_workflow import attach_workflow_cycle_evidence
+        from public_status_reconciliation import attach_reconciliation_evidence
+        from public_status_webhooks import attach_webhook_evidence
+        payload = attach_service_heartbeats(payload, session_factory, include_email_delivery=True)
+        payload = attach_rq_evidence(payload, health)
+        payload = attach_workflow_cycle_evidence(payload, health)
+        payload = attach_reconciliation_evidence(payload, health)
+        payload = attach_webhook_evidence(payload, health)
         payload = attach_public_operations(payload, session_factory)
+        from pesaguard_backend_pipeline.payment_status_evidence import read_payment_evidence
+        from pesaguard_backend_pipeline.reconciliation_status_evidence import read_reconciliation_evidence
+        from pesaguard_backend_pipeline.status_dashboard_evidence import read_dashboard_evidence
+
+        environment = os.getenv("PESAGUARD_ENVIRONMENT", "development").strip().lower()
+        instant = datetime.now(timezone.utc)
+        evidence = {
+            **read_dashboard_evidence(environment=environment, now=instant),
+            **read_payment_evidence(session_factory, environment=environment, now=instant),
+            **read_reconciliation_evidence(session_factory, environment=environment, now=instant),
+        }
+        measurements = _monitor_measurements(payload, functional_evidence=evidence)
+        measured_states = {item["id"]: item["status"] for item in measurements}
+        for service in payload.get("services", []):
+            if service.get("id") in measured_states:
+                service["status"] = measured_states[service["id"]]
         payload = public_status_payload(payload)
+        payload["measurementContractVersion"] = 1
+        payload["measurements"] = measurements
         code = 200 if payload["overall"]["status"] == "operational" else 503
         return jsonify(payload), code
 
@@ -1040,12 +1243,17 @@ def create_public_status_blueprint(
                         subscriber.confirmation_token_hash = None
                         subscriber.confirmation_expires_at = None
             session.commit()
+            if communications_result["status"] == "processed":
+                from pesaguard.workers.status_webhook_evidence import record_webhook_outcome
+                record_webhook_outcome("resend", "success")
             return jsonify({"status": "accepted", "communications": communications_result["status"]}), 200
         except IntegrityError:
             session.rollback()
             return jsonify({"status": "duplicate"}), 200
         except Exception:
             session.rollback()
+            from pesaguard.workers.status_webhook_evidence import record_webhook_outcome
+            record_webhook_outcome("resend", "failure")
             current_app.logger.exception("Unable to process verified Resend status webhook.")
             return jsonify({"error": "webhook_processing_failed"}), 503
         finally:
@@ -1062,9 +1270,18 @@ def create_public_status_blueprint(
             return jsonify({"error": "unauthorized"}), 401
 
         try:
-            payload = build_public_status_payload(health_payload_provider())
+            health = health_payload_provider()
+            payload = build_public_status_payload(health)
             from public_status_operations import attach_public_operations, attach_service_heartbeats, sync_monitor_incident
+            from public_status_rq import attach_rq_evidence
+            from public_status_workflow import attach_workflow_cycle_evidence
+            from public_status_reconciliation import attach_reconciliation_evidence
+            from public_status_webhooks import attach_webhook_evidence
             payload = attach_service_heartbeats(payload, session_factory)
+            payload = attach_rq_evidence(payload, health)
+            payload = attach_workflow_cycle_evidence(payload, health)
+            payload = attach_reconciliation_evidence(payload, health)
+            payload = attach_webhook_evidence(payload, health)
             payload = attach_public_operations(payload, session_factory)
             incident_session = session_factory()
             try:

@@ -1176,6 +1176,7 @@ def process_polled_batch(message_batch: Dict[Any, Any], consumer: Any, producer:
 
 def run():
     """Main execution loop for the reconciliation Kafka consumer service."""
+    from pesaguard.workers.reconciliation.status_evidence import record_batch_outcome
     if not HAS_KAFKA or KafkaConsumer is None or KafkaProducer is None:
         logger.error("Kafka client dependencies unavailable. Reconciliation job exiting.")
         sys.exit(1)
@@ -1218,7 +1219,12 @@ def run():
             message_batch = consumer.poll(timeout_ms=1000)
             if not message_batch:
                 continue
-            batch_result = process_polled_batch(message_batch, consumer, producer, connector_registry)
+            try:
+                batch_result = process_polled_batch(message_batch, consumer, producer, connector_registry)
+            except Exception:
+                record_batch_outcome(0, 1)
+                raise
+            record_batch_outcome(batch_result["processed"], batch_result["failed"])
             if batch_result["failed"]:
                 time.sleep(0.25)
         else:
@@ -1227,6 +1233,9 @@ def run():
                     break
                 if _process_message(message.value, consumer, producer, connector_registry) is not False:
                     _commit_message(consumer, message)
+                    record_batch_outcome(1, 0)
+                else:
+                    record_batch_outcome(0, 1)
 
     logger.info("Cleaning up Kafka consumer resources...")
     try:

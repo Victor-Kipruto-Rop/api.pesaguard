@@ -343,6 +343,7 @@ def verify_mpesa_integration(
 def drain_mpesa_callback_inbox(limit: int = 50) -> dict[str, int | str]:
     """Process a bounded batch of durable Daraja callbacks."""
     import reconciliation_job
+    from pesaguard.workers.status_webhook_evidence import record_webhook_outcome
     from pesaguard.modules.transactions.application.ingestion import IngestionService
     from pesaguard.modules.transactions.application.mpesa_callback_inbox import (
         MpesaCallbackInbox,
@@ -358,6 +359,15 @@ def drain_mpesa_callback_inbox(limit: int = 50) -> dict[str, int | str]:
     result = inbox.drain(limit=limit)
     if result["processed"]:
         enqueue_transaction_outbox_drain()
+    outcome = (
+        "failure" if result["retrying"] or result["dead_letter"]
+        else "success" if result["processed"]
+        else "unknown"
+    )
+    record_webhook_outcome(
+        "mpesa", outcome,
+        saturated=int(result["claimed"]) >= max(1, min(100, int(limit))),
+    )
     return result
 
 
