@@ -13,6 +13,8 @@ The verified RQ validity period ends no later than the worker heartbeat's expiry
 
 `workflow-scheduler` records a short-lived, environment-scoped outcome only after its full dispatcher cycle returns. A clean cycle plus a fresh authenticated scheduler heartbeat verifies dispatcher operation. A cycle with a reported failure is degraded. A saturated batch, unfinished reconciliation run, missing cycle record, or missing heartbeat remains unknown. This does not verify downstream reconciliation, callback, or email delivery.
 
+`transaction-ingestion` combines the registered import RQ worker and queue state with a terminal import result. An empty drain does not count as import progress. A completed import within 120 seconds plus a fresh authenticated worker heartbeat and a clean queue can be verified operational; a recent failed import, failed RQ job, or large backlog is degraded. A smaller pending queue or a missing recent completion remains unknown. Only aggregate outcome timestamps are stored in Redis; import and tenant identifiers are excluded.
+
 Daraja OAuth checks may be cached for at most 60 seconds. The measurement retains the OAuth check's actual observation time, so an expired cached result becomes unknown rather than appearing fresh at each public request. `PESAGUARD_DARAJA_HEALTH_CACHE_SECONDS` may shorten this interval but cannot extend it past 60 seconds.
 
 Worker heartbeat writers use the shared `PESAGUARD_STATUS_HEARTBEAT_TOKEN` through the `Authorization: Bearer` header. The API validates canonical service IDs and isolates records by `PESAGUARD_ENVIRONMENT`; stale heartbeat records become unknown. Production and staging must use different tokens, databases, and environment values.

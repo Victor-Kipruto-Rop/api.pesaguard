@@ -1937,6 +1937,8 @@ def process_queued_imports(database_url: Optional[str] = None, limit: int = 10) 
                 else:
                     job = service.process(session, queued.id)
                 processed.append({"import_id": job.id, "status": job.status})
+        from pesaguard.workers.ingestion.status_evidence import record_import_outcomes
+        record_import_outcomes(processed)
         return {"processed": processed, "count": len(processed)}
     finally:
         if event_store.engine is not None:

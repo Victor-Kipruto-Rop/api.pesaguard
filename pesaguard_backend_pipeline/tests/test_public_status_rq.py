@@ -119,7 +119,7 @@ def test_rq_queue_without_registered_worker_is_outage(monkeypatch):
     monkeypatch.setattr(rq.registry, "StartedJobRegistry", Registry)
     result = public_status_rq._collect()
     assert {key: value["status"] for key, value in result.items()} == {
-        "transaction-processing": "outage", "background-processing": "outage",
+        "transaction-ingestion": "outage", "transaction-processing": "outage", "background-processing": "outage",
     }
 
 

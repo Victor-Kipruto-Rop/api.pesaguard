@@ -308,11 +308,13 @@ def _monitor_measurements(payload: dict[str, Any]) -> list[dict[str, Any]]:
             "transaction-processing", "background-processing",
         }:
             source = "rq-queue"
+        if service.get("evidenceSource") == "import-outcome" and service_id == "transaction-ingestion":
+            source = "import-outcome"
         if service.get("evidenceSource") == "workflow-cycle" and service_id == "workflow-scheduler":
             source = "workflow-cycle"
         observed_at = observed
         source_observed_at = service.get("observedAt")
-        if source_observed_at and source in {"api-health-check", "rq-queue", "workflow-cycle"}:
+        if source_observed_at and source in {"api-health-check", "rq-queue", "workflow-cycle", "import-outcome"}:
             try:
                 observed_at = datetime.fromisoformat(source_observed_at.replace("Z", "+00:00"))
                 if observed_at.tzinfo is None:
@@ -334,7 +336,7 @@ def _monitor_measurements(payload: dict[str, Any]) -> list[dict[str, Any]]:
         if source in {"unconfigured", "worker-heartbeat"}:
             status = "unknown"
         validity = observed_at + timedelta(seconds=120)
-        if source in {"rq-queue", "workflow-cycle"} and status == "operational":
+        if source in {"rq-queue", "workflow-cycle", "import-outcome"} and status == "operational":
             heartbeat_at = service.get("lastSeenAt")
             try:
                 heartbeat_time = datetime.fromisoformat(heartbeat_at.replace("Z", "+00:00"))

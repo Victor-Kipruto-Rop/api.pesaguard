@@ -30,6 +30,7 @@ def _queue_names() -> dict[str, tuple[str, ...]]:
     if any(not _QUEUE_NAME.fullmatch(name) for name in names):
         raise ValueError("invalid RQ queue name")
     return {
+        "transaction-ingestion": (import_queue,),
         "transaction-processing": (transaction,),
         "background-processing": tuple(dict.fromkeys((
             "critical_alerts", transaction, "webhooks", notification,
@@ -43,6 +44,7 @@ def _collect() -> dict[str, dict[str, str]]:
     from rq.registry import FailedJobRegistry, StartedJobRegistry
     from pesaguard.infrastructure.cache.redis import create_redis_client
     from pesaguard.workers.status_reporting_rq import progress_key
+    from pesaguard.workers.ingestion.status_evidence import import_progress_key
 
     connection = create_redis_client(
         os.getenv("REDIS_URL", "redis://localhost:6379/0"),
@@ -93,6 +95,20 @@ def _collect() -> dict[str, dict[str, str]]:
             "operational",
         )
         observed_seconds = min(queue_states[name][1] for name in names) if status == "operational" else redis_now
+        if service_id == "transaction-ingestion":
+            progress = connection.hgetall(import_progress_key())
+            try:
+                last_success = int(progress.get(b"last_success_at", 0))
+                last_failure = int(progress.get(b"last_failure_at", 0))
+            except (TypeError, ValueError):
+                last_success = last_failure = 0
+            if status == "operational":
+                if 0 <= redis_now - last_failure <= 300 and last_failure > 0:
+                    status = "degraded"
+                elif 0 <= redis_now - last_success <= 120 and last_success > 0:
+                    observed_seconds = last_success
+                else:
+                    status = "unknown"
         result[service_id] = {
             "status": status,
             "observedAt": datetime.fromtimestamp(observed_seconds, timezone.utc).isoformat().replace("+00:00", "Z"),
@@ -138,6 +154,6 @@ def attach_rq_evidence(payload: dict[str, Any], health: dict[str, Any]) -> dict[
             elif status == "operational" and heartbeat_status != "operational":
                 status = "unknown"
             service["status"] = status
-            service["evidenceSource"] = "rq-queue"
+            service["evidenceSource"] = "import-outcome" if service_id == "transaction-ingestion" else "rq-queue"
             service["observedAt"] = evidence.get("observedAt", observed_at) if isinstance(evidence, dict) else observed_at
     return payload
