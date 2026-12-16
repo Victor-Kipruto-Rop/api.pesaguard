@@ -22,16 +22,25 @@ def upgrade() -> None:
         "UPDATE user_accounts SET google_issuer = 'https://accounts.google.com' "
         "WHERE google_sub IS NOT NULL"
     ))
+    # Later revisions use tenant-scoped identity. Enforce that policy from
+    # the first canonical-email migration so valid cross-tenant accounts
+    # can reach those revisions without changes to account data.
     duplicate = bind.execute(sa.text(
-        "SELECT count(*) FROM (SELECT canonical_email FROM user_accounts "
-        "WHERE canonical_email IS NOT NULL GROUP BY canonical_email HAVING count(*) > 1) conflicts"
+        "SELECT count(*) FROM (SELECT tenant_id, canonical_email FROM user_accounts "
+        "WHERE canonical_email IS NOT NULL "
+        "GROUP BY tenant_id, canonical_email HAVING count(*) > 1) conflicts"
     )).scalar_one()
     if duplicate:
         raise RuntimeError(
-            "Google-auth migration stopped: duplicate canonical account emails must be "
+            "Google-auth migration stopped: duplicate canonical account emails within a tenant must be "
             "reviewed and resolved before applying the unique index. No account records were changed."
         )
-    op.create_index("uq_user_accounts_canonical_email", "user_accounts", ["canonical_email"], unique=True)
+    op.create_index(
+        "uq_user_accounts_tenant_canonical_email",
+        "user_accounts",
+        ["tenant_id", "canonical_email"],
+        unique=True,
+    )
     op.create_index(
         "uq_user_accounts_google_issuer_sub",
         "user_accounts",
@@ -59,6 +68,8 @@ def downgrade() -> None:
     op.drop_column("google_oauth_states", "intent")
     op.drop_column("google_oauth_states", "pkce_verifier")
     op.drop_index("uq_user_accounts_google_issuer_sub", table_name="user_accounts")
-    op.drop_index("uq_user_accounts_canonical_email", table_name="user_accounts")
+    # Support downgrades from installations that applied the original 53.
+    op.drop_index("uq_user_accounts_canonical_email", table_name="user_accounts", if_exists=True)
+    op.drop_index("uq_user_accounts_tenant_canonical_email", table_name="user_accounts", if_exists=True)
     op.drop_column("user_accounts", "canonical_email")
     op.drop_column("user_accounts", "google_issuer")
