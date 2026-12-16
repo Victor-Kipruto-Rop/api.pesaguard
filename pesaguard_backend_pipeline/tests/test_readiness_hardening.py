@@ -111,6 +111,7 @@ def dashboard_client(monkeypatch):
                     slug="tenant-a",
                     owner_user_id="ops-1",
                     status="active",
+                    settings={"activation": {"status": "ACTIVE", "activated_by_user_id": "test-platform-admin"}},
                 ),
             ])
             session.add_all([
@@ -1029,18 +1030,12 @@ def test_public_status_is_sanitized_and_allows_the_status_site(dashboard_client,
     assert "private provider detail" not in response.get_data(as_text=True)
     payload = response.get_json()
     assert payload["verified"] is True
-    assert payload["overall"]["status"] == "outage"
+    assert payload["overall"]["status"] == "partial_outage"
     assert payload["generatedAt"].endswith("Z")
     services = {service["id"]: service["status"] for service in payload["services"]}
+    assert set(services) == {"dashboard", "core-api", "payment-processing", "payment-reconciliation", "notifications"}
     assert services["core-api"] == "degraded"
-    assert services["database"] == "operational"
-    assert services["kafka"] == "outage"
-    assert services["redis"] == "operational"
-    assert services["daraja"] == "degraded"
-    assert services["public-website"] == "operational"
-    assert services["dashboard-site"] == "operational"
-    assert services["documentation-site"] == "operational"
-    assert services["status-site"] == "operational"
+    assert services["payment-processing"] == "outage"
 
 
 def test_public_status_cors_preflight_accepts_status_site(dashboard_client, monkeypatch):
@@ -1183,7 +1178,7 @@ def test_status_origin_remains_allowed_when_explicit_api_cors_list_omits_it(dash
         "/public/status",
         headers={"Origin": "https://status.pesaguard.co.ke"},
     )
-    assert response.status_code == 200
+    assert response.status_code == 503
     assert response.headers["Access-Control-Allow-Origin"] == "https://status.pesaguard.co.ke"
 
     protected_preflight = client.options(

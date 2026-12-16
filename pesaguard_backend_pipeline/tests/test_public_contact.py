@@ -4364,8 +4364,8 @@ def test_assisted_case_contact_activity_and_session_are_tenant_scoped(
             "/auth/onboarding/admin/assisted-cases/assist_engagement/sessions",
             headers=headers,
             json={
-                "starts_at": "2026-12-08T09:00:00Z",
-                "ends_at": "2026-12-08T10:00:00Z",
+                "starts_at": (datetime.now(UTC) + timedelta(days=1)).isoformat(),
+                "ends_at": (datetime.now(UTC) + timedelta(days=1, hours=1)).isoformat(),
                 "time_zone": "Africa/Nairobi",
                 "session_type": "video_meeting",
                 "location_or_link": "https://meet.example.test/assisted",

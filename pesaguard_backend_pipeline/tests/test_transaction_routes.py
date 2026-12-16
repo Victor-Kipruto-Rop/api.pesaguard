@@ -20,7 +20,7 @@ def _seed_test_organization_membership(dashboard, *, tenant_id, user_id, organiz
             name=organization_id,
             slug=organization_id,
             status="active",
-            settings={},
+            settings={"activation": {"status": "ACTIVE", "activated_by_user_id": "test-platform-admin"}},
         ))
         session.add(dashboard.OrganizationMembership(
             id=f"membership-{organization_id}-{user_id}",
@@ -96,7 +96,7 @@ def dashboard_api(tmp_path, monkeypatch):
                     name=f"Test organization {tenant_id}",
                     slug=f"test-org-{tenant_id}",
                     status="active",
-                    settings={},
+                    settings={"activation": {"status": "ACTIVE", "activated_by_user_id": "test-platform-admin"}},
                 ))
             integration = session.query(dashboard.MpesaIntegration.id).filter_by(
                 tenant_id=tenant_id,
@@ -616,7 +616,7 @@ def test_transaction_review_actions_are_idempotent_audited_and_separate_from_lif
             id="test-org-tenant-review",
             tenant_id="tenant-review",
         ).one()
-        organization.settings = {"activation": {"status": "ACTIVE"}}
+        organization.settings = {"activation": {"status": "ACTIVE", "activated_by_user_id": "test-platform-admin"}}
         session.add(dashboard_api.MpesaIntegration(
             id="review-integration",
             tenant_id="tenant-review",
@@ -763,7 +763,7 @@ def test_transaction_review_requires_permission_and_hides_other_tenants(
                 id=f"test-org-{tenant_id}",
                 tenant_id=tenant_id,
             ).one()
-            organization.settings = {"activation": {"status": "ACTIVE"}}
+            organization.settings = {"activation": {"status": "ACTIVE", "activated_by_user_id": "test-platform-admin"}}
             session.add(dashboard_api.MpesaIntegration(
                 id=f"review-integration-{tenant_id}",
                 tenant_id=tenant_id,

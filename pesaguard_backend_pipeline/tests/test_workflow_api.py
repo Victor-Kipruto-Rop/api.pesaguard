@@ -235,7 +235,10 @@ def test_data_quality_date_filters_use_the_organization_timezone(workflow_client
         organization = session.query(app_module.Organization).filter_by(
             tenant_id="tenant-a",
         ).one()
-        organization.settings = {"time_zone": "America/Los_Angeles"}
+        organization.settings = {
+            **(organization.settings or {}),
+            "time_zone": "America/Los_Angeles",
+        }
         for record_id, created_at in (
             ("finding-before-local-day", datetime(2026, 12, 1, 7, 59, tzinfo=UTC)),
             ("finding-local-day-start", datetime(2026, 12, 1, 8, 0, tzinfo=UTC)),
@@ -452,7 +455,7 @@ def test_organization_scoped_workflow_reads_hide_other_organizations(workflow_cl
                 slug="organization-a",
                 owner_user_id="workflow-admin",
                 status="active",
-                settings={"activation": {"status": "ACTIVE"}},
+                settings={"activation": {"status": "ACTIVE", "activated_by_user_id": "test-platform-admin"}},
             ),
             app_module.Organization(
                 id="organization-b",
@@ -460,7 +463,7 @@ def test_organization_scoped_workflow_reads_hide_other_organizations(workflow_cl
                 name="Organization B",
                 slug="organization-b",
                 status="active",
-                settings={"activation": {"status": "ACTIVE"}},
+                settings={"activation": {"status": "ACTIVE", "activated_by_user_id": "test-platform-admin"}},
             ),
             app_module.OrganizationMembership(
                 id="membership-organization-a-workflow-admin",
@@ -764,7 +767,7 @@ def test_reconciliation_sources_filter_accounts_and_imports_by_organization(work
                 slug=f"reconciliation-organization-{suffix}",
                 owner_user_id="workflow-admin",
                 status="active",
-                settings={"activation": {"status": "ACTIVE"}},
+                settings={"activation": {"status": "ACTIVE", "activated_by_user_id": "test-platform-admin"}},
             ))
             session.flush()
             provider_id = f"reconciliation-provider-{suffix}"
@@ -1754,7 +1757,7 @@ def test_reconciliation_run_pages_are_tenant_scoped_and_versioned(workflow_clien
                 slug=f"{tenant_id}-organization",
                 owner_user_id=user_id,
                 status="active",
-                settings={"activation": {"status": "ACTIVE"}},
+                settings={"activation": {"status": "ACTIVE", "activated_by_user_id": "test-platform-admin"}},
             ))
             session.add(app_module.OrganizationMembership(
                 id=f"{organization_id}-{user_id}-membership",
@@ -2291,7 +2294,7 @@ def test_manual_match_proposals_are_idempotent_tenant_scoped_and_review_only(wor
             slug="organization-a",
             owner_user_id="workflow-admin",
             status="active",
-            settings={},
+            settings={"activation": {"status": "ACTIVE", "activated_by_user_id": "test-platform-admin"}},
         ))
         session.add(app_module.OrganizationMembership(
             id="organization-a-workflow-admin",
@@ -3464,6 +3467,7 @@ def test_risk_rule_filters_versions_and_tenant_scope(workflow_client):
                 slug=slug,
                 status="active",
                 owner_user_id=owner_id,
+                settings={"activation": {"status": "ACTIVE", "activated_by_user_id": "test-platform-admin"}},
             ))
             session.add(app_module.OrganizationMembership(
                 id=f"membership-{organization_id}",
@@ -3487,7 +3491,6 @@ def test_risk_rule_filters_versions_and_tenant_scope(workflow_client):
             attributes={"email_verified": True, "onboarding_completed": True, "organization_id": "risk-org-b"},
         ))
         session.commit()
-    seed_account(app_module.SessionLocal, user_id="workflow-admin-c", tenant_id="tenant-a", roles=["owner"])
     headers = {
         "Authorization": "Bearer " + AuthRBAC.generate_token(
             user_id="workflow-admin",

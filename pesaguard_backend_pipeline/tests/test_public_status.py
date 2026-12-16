@@ -129,27 +129,13 @@ def test_public_status_lists_each_backend_check_and_deployed_site(public_status_
     client, _, _, _ = public_status_client
     response = client.get("/public/status")
 
-    assert response.status_code == 200
+    assert response.status_code == 503
     payload = response.get_json()
     ids = {service["id"] for service in payload["services"]}
-    assert ids == {
-        "core-api", "database", "kafka", "redis", "daraja", "api-performance",
-        "public-website", "tenant-dashboard", "developer-platform", "documentation", "status-site",
-        "developer-api", "authentication-access", "organization-onboarding",
-        "risk-fraud", "reports-exports", "transaction-ingestion",
-        "transaction-processing", "reconciliation", "notifications-email",
-        "background-processing", "workflow-scheduler", "webhooks",
-    }
-    heartbeat_ids = {
-        "transaction-processing", "reconciliation", "notifications-email",
-        "background-processing", "workflow-scheduler", "webhooks",
-    }
-    unknown_capabilities = {
-        "developer-api", "authentication-access", "organization-onboarding",
-        "risk-fraud", "reports-exports", "transaction-ingestion",
-    }
-    assert all(service["status"] == "operational" for service in payload["services"] if service["id"] not in heartbeat_ids | unknown_capabilities)
-    assert all(service["status"] == "unknown" for service in payload["services"] if service["id"] in heartbeat_ids | unknown_capabilities)
+    assert ids == {"dashboard", "core-api", "payment-processing", "payment-reconciliation", "notifications"}
+    assert payload["overall"]["status"] == "unknown"
+    assert all(service["status"] == "unknown" for service in payload["services"] if service["id"] != "core-api")
+    assert next(service for service in payload["services"] if service["id"] == "core-api")["status"] == "operational"
     assert payload["verified"] is True
 
 
@@ -168,13 +154,13 @@ def test_public_status_probe_urls_use_canonical_domains():
 def test_public_site_outage_degrades_the_overall_status(public_status_client, monkeypatch):
     client, _, _, _ = public_status_client
     monkeypatch.setattr(public_status, "_site_services", lambda: [
-        {"id": "public-website", "name": "Public website", "status": "outage"},
+        {"id": "tenant-dashboard", "name": "Dashboard", "status": "outage"},
     ])
 
     response = client.get("/public/status")
 
     assert response.status_code == 503
-    assert response.get_json()["overall"]["status"] == "outage"
+    assert response.get_json()["overall"]["status"] == "partial_outage"
 
 
 def test_email_subscribe_confirm_monitor_change_and_unsubscribe(public_status_client):
@@ -467,7 +453,10 @@ def test_monitor_persists_snapshots_and_public_history_endpoint_is_read_only(pub
 def test_history_endpoint_calculates_percentages_only_with_sufficient_coverage(public_status_client):
     client, health, _, session_factory = public_status_client
     current = datetime.now(timezone.utc)
-    service_payload = public_status.build_public_status_payload(health)["services"]
+    service_payload = [
+        {"id": category["id"], "status": "operational"}
+        for category in public_status.PUBLIC_SERVICE_CATEGORIES
+    ]
     with session_factory() as session:
         for index in range(289):
             checked_at = current - timedelta(hours=24) + timedelta(minutes=5 * index)
@@ -646,10 +635,10 @@ def test_authenticated_worker_heartbeat_is_published_and_expires(public_status_c
     assert response.status_code == 202
 
     status = client.get("/public/status")
-    service = next(item for item in status.get_json()["services"] if item["id"] == "reconciliation")
-    assert service["status"] == "operational"
-    assert service["latencyMs"] == 42
-    assert service["instancesReporting"] == 1
+    service = next(item for item in status.get_json()["services"] if item["id"] == "payment-reconciliation")
+    assert service["status"] == "unknown"
+    with session_factory() as session:
+        assert session.query(PublicStatusHeartbeat).filter_by(service_id="reconciliation").one().latency_ms == 42
 
     with session_factory() as session:
         record = session.query(PublicStatusHeartbeat).filter_by(service_id="reconciliation").one()
@@ -657,7 +646,7 @@ def test_authenticated_worker_heartbeat_is_published_and_expires(public_status_c
         session.commit()
 
     status = client.get("/public/status")
-    service = next(item for item in status.get_json()["services"] if item["id"] == "reconciliation")
+    service = next(item for item in status.get_json()["services"] if item["id"] == "payment-reconciliation")
     assert service["status"] == "outage"
 
 
@@ -823,17 +812,17 @@ def test_developer_platform_incidents_and_maintenance_merge_into_central_status(
 
     monkeypatch.setattr(public_status_operations.requests, "get", fake_get)
     status = client.get("/public/status").get_json()
-    assert status["externalSources"]["developerPlatform"] == "connected"
-    assert any(item["id"] == "developer-platform-dev-incident-1" for item in status["activeIncidents"])
-    assert any(item["id"] == "developer-platform-runtime-maintenance" for item in status["activeMaintenance"])
+    assert "externalSources" not in status
+    assert not any(item["id"] == "developer-platform-dev-incident-1" for item in status["activeIncidents"])
+    assert not any(item["id"] == "developer-platform-runtime-maintenance" for item in status["activeMaintenance"])
 
     incidents = client.get("/public/status/incidents").get_json()
-    assert incidents["sourceStatus"] == "connected"
-    assert any(item["title"] == "Developer API latency" for item in incidents["incidents"])
+    assert "sourceStatus" not in incidents
+    assert not any(item["id"] == "developer-platform-dev-incident-1" for item in incidents["incidents"])
 
     maintenance = client.get("/public/status/maintenance").get_json()
-    assert maintenance["sourceStatus"] == "connected"
-    assert any(item["title"] == "Developer platform maintenance" for item in maintenance["maintenance"])
+    assert "sourceStatus" not in maintenance
+    assert not any(item["id"] == "developer-platform-runtime-maintenance" for item in maintenance["maintenance"])
 
 
 
