@@ -15,6 +15,7 @@ from urllib.parse import quote, urlencode
 from auth_rbac import require_auth
 from communications.application.email_service import EmailService
 from communications.core.enums import CommunicationChannel, CommunicationPriority
+from communications.core.exceptions import CommunicationError
 from communications.core.interfaces import CommunicationProvider, NotificationRequest
 from communications.providers.factory import build_default_provider_for_channel
 from email_branding import render_email_action
@@ -48,6 +49,7 @@ from rate_limiter import RateLimiter, rate_limit
 from security_helpers import get_client_ip
 from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from werkzeug.exceptions import RequestEntityTooLarge
 
 from pesaguard_backend_pipeline.email_cta import EmailCTAConfigurationError, email_origin
 from pesaguard_backend_pipeline.data_protection import decrypt_value, encrypt_value
@@ -100,6 +102,8 @@ ASSISTANCE_OPTIONS = {
 CONTACT_METHODS = {"email", "phone", "whatsapp"}
 EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 PHONE_PATTERN = re.compile(r"^\+[1-9]\d{7,14}$")
+IDEMPOTENCY_UUID_PATTERN = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", re.IGNORECASE)
+CUSTOMER_UPDATE_BLOCKED_STATUSES = {"CLOSED", "DUPLICATE", "SPAM"}
 
 
 def _error(code: str, message: str, status: int, fields: dict[str, str] | None = None):
@@ -626,90 +630,66 @@ def _queue_request_emails(
     return queued
 
 
-def _queue_customer_update_email(
-    session_factory: Callable[[], Any],
+def _enqueue_customer_update_email(
+    session,
     provider: CommunicationProvider,
     *,
-    request_id: str,
-    reference: str,
-    organization_name: str,
+    record: AssistedOnboardingRequest,
     update_id: str,
 ) -> bool:
-    admin_text, admin_html = _assisted_action(
-        "Open the Operations workspace", _staff_request_url(request_id), _STAFF_LINK_FALLBACK,
-    )
+    """Enqueue under the request lock, atomically with the receipt or repair marker."""
     recipient = (
         os.getenv("ASSISTED_ONBOARDING_NOTIFICATION_EMAIL", "").strip()
         or configured_contact_recipient("sales")
     )
-    if not recipient:
-        logger.error(
-            "Assisted onboarding update recipient is not configured (request_id=%s).",
-            request_id,
+    reason = "recipient_not_configured"
+    if recipient:
+        admin_text, admin_html = _assisted_action(
+            "Open the Operations workspace", _staff_request_url(record.id), _STAFF_LINK_FALLBACK,
         )
         try:
-            with session_factory() as session:
-                _record_request_event(
+            # A failed enqueue must not discard the customer's saved response.
+            with session.begin_nested():
+                _enqueue_email(
                     session,
-                    request_id=request_id,
-                    event_type="notification_enqueue_failed",
-                    idempotency_key=f"assisted-request:{request_id}:customer-update:{update_id}:recipient-missing",
-                    details={"purpose": "assisted_onboarding_customer_update"},
+                    provider,
+                    recipient=recipient,
+                    subject=f"Customer added information: {record.reference_number}",
+                    text=(
+                        f"New customer information was added to assisted onboarding request {record.reference_number} "
+                        f"for {record.organization_name}.\n\n{admin_text}"
+                    ),
+                    markup=(
+                        "<h2>Customer added information</h2>"
+                        f"<p>New information was added to request <strong>{html.escape(record.reference_number)}</strong> "
+                        f"for {html.escape(record.organization_name)}.</p>"
+                        + admin_html
+                    ),
+                    purpose="assisted_onboarding_customer_update",
+                    idempotency_key=f"assisted-request:{record.id}:customer-update:{update_id}",
+                    reply_to="support@pesaguard.co.ke",
                 )
-                session.commit()
-        except SQLAlchemyError as error:
+            return True
+        except (SQLAlchemyError, ValueError, CommunicationError) as error:
+            reason = "outbox_unavailable"
             logger.error(
-                "Assisted onboarding notification failure could not be audited (request_id=%s error_type=%s).",
-                request_id,
+                "Assisted onboarding update notification could not be queued (request_id=%s error_type=%s).",
+                record.id,
                 type(error).__name__,
             )
-        return False
-    try:
-        with session_factory() as session:
-            _enqueue_email(
-                session,
-                provider,
-                recipient=recipient,
-                subject=f"Customer added information: {reference}",
-                text=(
-                    f"New customer information was added to assisted onboarding request {reference} "
-                    f"for {organization_name}.\n\n{admin_text}"
-                ),
-                markup=(
-                    "<h2>Customer added information</h2>"
-                    f"<p>New information was added to request <strong>{html.escape(reference)}</strong> "
-                    f"for {html.escape(organization_name)}.</p>"
-                    + admin_html
-                ),
-                purpose="assisted_onboarding_customer_update",
-                idempotency_key=f"assisted-request:{request_id}:customer-update:{update_id}",
-                reply_to="support@pesaguard.co.ke",
-            )
-            session.commit()
-        return True
-    except (SQLAlchemyError, ValueError) as error:
+    else:
         logger.error(
-            "Assisted onboarding update notification could not be queued (request_id=%s error_type=%s).",
-            request_id,
-            type(error).__name__,
+            "Assisted onboarding update recipient is not configured (request_id=%s).",
+            record.id,
         )
-        try:
-            with session_factory() as session:
-                _record_request_event(
-                    session,
-                    request_id=request_id,
-                    event_type="notification_enqueue_failed",
-                    idempotency_key=f"assisted-request:{request_id}:customer-update:{update_id}:failed",
-                    details={"purpose": "assisted_onboarding_customer_update"},
-                )
-                session.commit()
-        except SQLAlchemyError as audit_error:
-            logger.error(
-                "Assisted onboarding notification failure could not be audited (request_id=%s error_type=%s).",
-                request_id,
-                type(audit_error).__name__,
-            )
-        return False
+    _record_request_event(
+        session,
+        request_id=record.id,
+        event_type="notification_enqueue_failed",
+        idempotency_key=f"customer-information-notification-failed:{update_id}",
+        details={"purpose": "assisted_onboarding_customer_update", "reason": reason},
+    )
+    return False
 
 
 def _enqueue_customer_status_email(
@@ -1106,7 +1086,16 @@ def create_assisted_onboarding_blueprint(
     @blueprint.post("/public/assisted-requests/additional-information")
     @rate_limit(max_requests_per_minute=10, endpoint_name="assisted_onboarding_additional_info", fail_closed=True)
     def add_assisted_request_information():
-        payload = request.get_json(silent=True)
+        if not request.is_json:
+            return _error("unsupported_media_type", "Send the form as JSON.", 415)
+        configured_limit = request.max_content_length
+        request.max_content_length = (
+            MAX_BODY_BYTES if configured_limit is None else min(configured_limit, MAX_BODY_BYTES)
+        )
+        try:
+            payload = request.get_json(silent=True)
+        except RequestEntityTooLarge:
+            return _error("request_too_large", "The update is too large.", 413)
         if not isinstance(payload, dict):
             return _error("invalid_request", "Check the information and try again.", 400)
         reference = payload.get("reference")
@@ -1120,65 +1109,115 @@ def create_assisted_onboarding_blueprint(
             or not message
         ):
             return _error("invalid_request", "Check the information and try again.", 400)
+        raw_key = request.headers.get("Idempotency-Key", "")
+        if not IDEMPOTENCY_UUID_PATTERN.fullmatch(raw_key):
+            return _error("invalid_idempotency_key", "Reload the tracking page and try again.", 400)
+        update_id = str(uuid.UUID(raw_key))
+        event_key = f"customer-information:{update_id}"
+        token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        # Bind the normalized message to this authorized request and receipt.
+        # A keyed digest avoids adding plaintext or a guessable message hash to the audit log.
+        message_fingerprint = hmac.new(
+            bytes.fromhex(token),
+            f"assisted-customer-update:{reference}:{update_id}:{message}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
         with session_factory() as session:
-            record = session.query(AssistedOnboardingRequest).filter_by(
-                reference_number=reference,
-            ).with_for_update().one_or_none()
-            token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
-            if record is None or _is_tracking_expired(record) or not hmac.compare_digest(
-                record.tracking_token_hash,
-                token_hash,
-            ):
-                return _error("request_unavailable", "This request could not be found.", 404)
-            if record.status in {"CLOSED", "DUPLICATE", "SPAM"}:
-                return _error("request_closed", "This request is closed. Contact PesaGuard support for help.", 409)
+            request_id = None
             try:
-                details = json.loads(decrypt_value(record.encrypted_details))
-            except (ValueError, TypeError, json.JSONDecodeError):
-                logger.exception("Assisted request details could not be decrypted (request_id=%s).", record.id)
-                return _error("request_unavailable", "This request could not be updated.", 503)
-            additional = list(details.get("additional_information") or [])
-            submitted_at = _now()
-            update_id = uuid.uuid4().hex
-            additional.append({"message": message, "submitted_at": submitted_at.isoformat()})
-            details["additional_information"] = additional[-10:]
-            record.encrypted_details = encrypt_value(json.dumps(details, ensure_ascii=False))
-            record.updated_at = submitted_at
-            _record_request_event(
-                session,
-                request_id=record.id,
-                event_type="customer_information_added",
-                idempotency_key=f"customer-information:{update_id}",
-                details={"message_length": len(message)},
-            )
-            request_id = record.id
-            reference = record.reference_number
-            organization_name = record.organization_name
-            try:
+                record = session.query(AssistedOnboardingRequest).filter_by(
+                    reference_number=reference,
+                    tracking_token_hash=token_hash,
+                ).with_for_update().one_or_none()
+                if record is None or _is_tracking_expired(record) or not hmac.compare_digest(
+                    record.tracking_token_hash,
+                    token_hash,
+                ):
+                    return _error("request_unavailable", "This request could not be found.", 404)
+
+                request_id = record.id
+                receipt = session.query(AssistedOnboardingRequestEvent).filter_by(
+                    request_id=request_id, event_type="customer_information_added", idempotency_key=event_key,
+                ).one_or_none()
+                if receipt is not None:
+                    existing = receipt.details if isinstance(receipt.details, dict) else {}
+                    fingerprint = existing.get("message_fingerprint")
+                    if not isinstance(fingerprint, str) or not hmac.compare_digest(fingerprint, message_fingerprint):
+                        return _error(
+                            "idempotency_key_conflict",
+                            "This update conflicts with an earlier submission. Refresh before sending a different update.",
+                            409,
+                        )
+                    status = receipt.to_status
+                    updated_at = existing["updated_at"]
+                    notification_queued = existing.get("notification_queued") is True
+                    if not notification_queued:
+                        repair_key = f"customer-information-notification-repaired:{update_id}"
+                        notification_queued = session.query(AssistedOnboardingRequestEvent.id).filter_by(
+                            request_id=record.id, idempotency_key=repair_key,
+                        ).first() is not None
+                        if not notification_queued and record.status not in CUSTOMER_UPDATE_BLOCKED_STATUSES:
+                            notification_queued = _enqueue_customer_update_email(
+                                session, provider, record=record, update_id=update_id,
+                            )
+                            if notification_queued:
+                                _record_request_event(
+                                    session,
+                                    request_id=record.id,
+                                    event_type="customer_information_notification_repaired",
+                                    idempotency_key=repair_key,
+                                )
+                            session.commit()
+                    return jsonify({
+                        "status": status,
+                        "updated_at": updated_at,
+                        "notification_queued": notification_queued,
+                        "idempotent_replay": True,
+                    }), 200
+
+                if record.status in CUSTOMER_UPDATE_BLOCKED_STATUSES:
+                    return _error("request_closed", "This request is closed. Contact PesaGuard support for help.", 409)
+                try:
+                    details = json.loads(decrypt_value(record.encrypted_details))
+                except (ValueError, TypeError, json.JSONDecodeError):
+                    logger.exception("Assisted request details could not be decrypted (request_id=%s).", record.id)
+                    return _error("request_unavailable", "This request could not be updated.", 503)
+                additional = list(details.get("additional_information") or [])
+                submitted_at = _now()
+                updated_at = submitted_at.isoformat()
+                status = record.status
+                additional.append({"message": message, "submitted_at": updated_at})
+                details["additional_information"] = additional[-10:]
+                record.encrypted_details = encrypt_value(json.dumps(details, ensure_ascii=False))
+                record.updated_at = submitted_at
+                notification_queued = _enqueue_customer_update_email(session, provider, record=record, update_id=update_id)
+                _record_request_event(
+                    session,
+                    request_id=record.id,
+                    event_type="customer_information_added",
+                    idempotency_key=event_key,
+                    to_status=status,
+                    details={
+                        "message_length": len(message),
+                        "message_fingerprint": message_fingerprint,
+                        "updated_at": updated_at,
+                        "notification_queued": notification_queued,
+                    },
+                )
                 session.commit()
             except SQLAlchemyError as error:
                 session.rollback()
                 logger.error(
                     "Assisted request information could not be saved (request_id=%s error_type=%s).",
-                    record.id,
+                    request_id,
                     type(error).__name__,
                 )
                 return _error("request_unavailable", "This request could not be updated.", 503)
-            status = record.status
-            updated_at = record.updated_at.isoformat()
-
-        notification_queued = _queue_customer_update_email(
-            session_factory,
-            provider,
-            request_id=request_id,
-            reference=reference,
-            organization_name=organization_name,
-            update_id=update_id,
-        )
         return jsonify({
             "status": status,
             "updated_at": updated_at,
             "notification_queued": notification_queued,
+            "idempotent_replay": False,
         }), 200
 
     @blueprint.get("/admin/assisted-requests")

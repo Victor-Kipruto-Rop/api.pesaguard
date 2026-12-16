@@ -12,6 +12,7 @@ class EmailMarkup(HTMLParser):
         super().__init__()
         self.anchors = []
         self.tables = []
+        self.images = []
         self.feed(html)
 
     def handle_starttag(self, tag, attrs):
@@ -20,6 +21,8 @@ class EmailMarkup(HTMLParser):
             self.anchors.append(attrs["href"])
         if tag == "table":
             self.tables.append(attrs)
+        if tag == "img":
+            self.images.append(attrs)
 
 
 def test_shared_shell_works_as_solid_email_markup_without_advanced_css():
@@ -92,3 +95,36 @@ def test_status_email_has_matching_shell_and_original_secure_action():
     assert EmailMarkup(markup).anchors[0] == target
     assert "&lt;PesaGuard API&gt;" in markup
     assert 'bgcolor="#15392d"' in markup and 'bgcolor="#e8f4eb"' in markup
+
+
+def test_brand_icon_is_decorative_and_does_not_replace_wordmark():
+    markup = render_branded_email("Heading", "Preview", "<p>Example body</p>")
+    images = EmailMarkup(markup).images
+    assert len(images) == 1
+    assert images[0]["src"].endswith("/pesaguard-brand-mark-email.png")
+    assert images[0]["alt"] == ""
+    assert ">PesaGuard</td>" in markup
+
+
+def test_saved_onboarding_reminder_uses_shared_forest_action(monkeypatch):
+    recorded = {}
+
+    def capture(**payload):
+        recorded.update(payload)
+        return mailer.MailResult(True)
+
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "test")
+    monkeypatch.setenv("PESAGUARD_APP_URL", "http://localhost:5173")
+    monkeypatch.setattr(mailer, "_send", capture)
+    destination = "http://localhost:5173/onboarding"
+    result = mailer.send_onboarding_saved_reminder_email(
+        to="fixture@example.test", user_id="fixture", event_id="saved",
+        workspace_name="Payments & Finance", dashboard_url=destination,
+    )
+    assert result.ok
+    assert recorded["idempotency_key"] == "onboarding-saved-reminder/fixture/saved"
+    assert f"Continue workspace setup: {destination}" in recorded["text"]
+    assert 'data-pesaguard-email-shell="1"' in recorded["markup"]
+    assert "Payments &amp; Finance" in recorded["markup"]
+    assert render_email_action("Continue workspace setup", destination) in recorded["markup"]
+    assert EmailMarkup(recorded["markup"]).anchors.count(destination) == 1

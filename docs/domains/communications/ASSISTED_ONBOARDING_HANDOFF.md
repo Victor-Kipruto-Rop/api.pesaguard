@@ -9,7 +9,7 @@ assignment, and preparation metadata, not the financial-access gate.
 | Surface | Routes and work |
 |---|---|
 | Public site | `/assisted-onboarding`, `/assisted-onboarding/request`, `/assisted-onboarding/request/confirmation`, `/assisted-onboarding/track`. Intake uses idempotent API submission. Tracking uses the private email link and has public-safe handoff states rather than a duplicate copy of the authenticated application. |
-| Staff console | `/assisted-onboarding`; direct intake link `/assisted-onboarding?request=<id>`. Staff review the request, select a matching unused draft or create one, assign a staff representative, issue/resend/revoke the invitation, open the submitted application and review it, and retry provisioning when applicable. |
+| Staff console | `/assisted-onboarding`; direct intake link `/assisted-onboarding?request=<id>`. Staff review the request, select a matching unused draft or create one, assign a staff representative, issue/resend/revoke the invitation, open the submitted application, review its private current evidence, decide organization verification separately, resolve correction responses, request/review the exact application’s supplemental evidence, independently review the application, and retry provisioning when applicable. |
 | App | `/accept-invite`, `/login`, `/register`, `/verify-email`, the existing authenticated `/onboarding` wizard and `/applications/<reference>`. The assigned representative uses the server-gated `/staff/assisted-onboarding` workspace, not a parallel applicant wizard. An old staff link carrying a case stays inside the staff workspace; a public intake or tracking link goes to the public site. |
 | API | `/api/v1/auth/onboarding/public/assisted-requests...` for public intake/tracking, protected `/api/v1/auth/onboarding/admin/...` for staff, and the same authenticated applicant workflow used by self-service. |
 
@@ -56,9 +56,11 @@ assignment, and preparation metadata, not the financial-access gate.
    the applicant's saved edits. Confirm that the application points to the
    applicant, not the staff inviter.
 5. Exercise consent-gated evidence, agreements, submission with a real test
-   file, a correction request and resubmission. Check that receipts and
+   file, a correction request and resubmission. Request supplemental evidence
+   for a confirmed invitation owner, have the applicant submit it, and confirm
+   only an independent staff reviewer can decide it; do not use a global queue. Check that receipts and
    notices reach the applicant, not the inviter.
-6. In an independent reviewer session, approve and provision. Until then,
+6. Verify a current document and its separate organization-verification decision in Admin. Confirm that an old application reference or mismatched tenant cannot review, download, or resolve a correction. In an independent reviewer session, approve and provision. Until then,
    Back, Forward, direct dashboard access and data calls must stay denied.
    After activation, verify the applicant's CTA and dashboard access. Also
    test a revoked, expired, replaced, or mismatched invitation and verify

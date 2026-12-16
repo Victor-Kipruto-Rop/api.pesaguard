@@ -6188,6 +6188,32 @@ def list_onboarding_evidence_reviews():
         }), 200
 
 
+def _staff_assisted_evidence_matches_application(session, document) -> bool:
+    """Bind a console-selected document to the exact staff tenant and current application."""
+    if request.args.get("method") != "ASSISTED":
+        return True  # Existing platform-wide document review clients retain their authorization.
+    from pesaguard_backend_pipeline.onboarding_workflow_routes import _latest_organization_application
+
+    actor = getattr(g, "user", None)
+    if not getattr(actor, "tenant_id", None) or actor.tenant_id != document.tenant_id:
+        return False
+    submission = _latest_organization_application(session, document.organization_id)
+    if (
+        submission is None or submission.tenant_id != actor.tenant_id
+        or submission.onboarding_method != "ASSISTED"
+        or submission.application_reference != request.args.get("application_reference")
+    ):
+        return False
+    if document.assisted_case_id is None:
+        return document.user_id == submission.requested_by_user_id
+    if document.assisted_case_id != submission.assisted_case_id:
+        return False
+    return session.query(AssistedOnboardingCase.id).filter_by(
+        id=submission.assisted_case_id, tenant_id=submission.tenant_id,
+        organization_id=submission.organization_id,
+    ).first() is not None
+
+
 @_idempotent_route(
     "/auth/onboarding/admin/organizations/<organization_id>/documents/<document_id>/download",
     methods=["GET"],
@@ -6200,7 +6226,7 @@ def download_onboarding_evidence_review_document(organization_id: str, document_
             organization_id=organization_id,
             is_current=True,
         ).first()
-        if document is None:
+        if document is None or not _staff_assisted_evidence_matches_application(session, document):
             return _api_error("document_not_found", "The verification document could not be found.", 404)
         encrypted_payload = document.encrypted_content
         if document.object_key:
@@ -6263,7 +6289,7 @@ def review_onboarding_evidence_document(document_id: str):
                     is_current=True,
                     storage_status="stored",
                 ).with_for_update().first()
-                if document is None:
+                if document is None or not _staff_assisted_evidence_matches_application(session, document):
                     return _api_error("document_not_found", "The verification document could not be found.", 404)
                 if document.storage_status != "stored":
                     return _api_error("document_not_reviewable", "This document is not securely stored.", 409)
@@ -6294,10 +6320,17 @@ def review_onboarding_evidence_document(document_id: str):
                 submission = session.query(OnboardingSubmission).filter_by(
                     tenant_id=document.tenant_id,
                     organization_id=document.organization_id,
+                ).order_by(
+                    OnboardingSubmission.created_at.desc(), OnboardingSubmission.id.desc(),
                 ).with_for_update().first()
-                if submission is not None and submission.application_status not in {
-                    "SUBMITTED", "UNDER_REVIEW", "ACTION_REQUIRED",
-                }:
+                if request.args.get("method") == "ASSISTED" and (
+                    submission is None or submission.application_reference != request.args.get("application_reference")
+                ):
+                    return _api_error("document_not_found", "The verification document could not be found.", 404)
+                reviewable_states = {"SUBMITTED", "UNDER_REVIEW", "ACTION_REQUIRED"}
+                if request.args.get("method") == "ASSISTED":
+                    reviewable_states.add("APPROVED")
+                if submission is not None and submission.application_status not in reviewable_states:
                     return _api_error(
                         "document_review_not_allowed",
                         "Document verification is closed for this application.",
@@ -8774,6 +8807,20 @@ def decide_onboarding_verification_review(job_id: str):
             )
             if account is None:
                 return _api_error("verification_job_not_found", "The verification review could not be found.", 404)
+            if request.args.get("method") == "ASSISTED":
+                from pesaguard_backend_pipeline.onboarding_workflow_routes import _latest_organization_application
+
+                scoped_org_id = _onboarding_organization_id(session, account.id, tenant_id)
+                scoped = _latest_organization_application(session, scoped_org_id, lock=True) if scoped_org_id else None
+                if (
+                    scoped is None or scoped.tenant_id != tenant_id
+                    or scoped.onboarding_method != "ASSISTED"
+                    or scoped.requested_by_user_id != account.id
+                    or scoped.application_reference != request.args.get("application_reference")
+                ):
+                    return _api_error("verification_job_not_found", "The verification review could not be found.", 404)
+                if scoped.application_status not in {"SUBMITTED", "UNDER_REVIEW", "ACTION_REQUIRED", "APPROVED"}:
+                    return _api_error("verification_job_not_reviewable", "This verification review is no longer pending.", 409)
             prior = verification.get("review_decision")
             if isinstance(prior, dict):
                 if prior.get("idempotency_key") != idempotency_key:
@@ -8825,7 +8872,7 @@ def decide_onboarding_verification_review(job_id: str):
                 submission = session.query(OnboardingSubmission).filter_by(
                     tenant_id=tenant_id,
                     organization_id=organization.id,
-                ).order_by(OnboardingSubmission.created_at.desc()).first()
+                ).order_by(OnboardingSubmission.created_at.desc(), OnboardingSubmission.id.desc()).first()
                 if submission is not None:
                     submission.organization_verification_status = status.upper()
                 if status == "verified" and submission is not None and submission.application_status == "APPROVED":

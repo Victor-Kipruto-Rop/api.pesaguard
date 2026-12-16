@@ -1789,7 +1789,6 @@ def send_onboarding_saved_reminder_email(
     workspace_name = _plain_label(workspace_name)
     safe_name = html.escape(workspace_name, quote=True)
     workspace_url = _safe_workspace_url(dashboard_url, fallback_path="/onboarding")
-    safe_url = html.escape(workspace_url, quote=True)
     subject = "Continue setting up your PesaGuard workspace"
     text = (
         f"Your setup progress for {workspace_name} was saved. Sign in to pick up where you left off.\n\n"
@@ -1801,7 +1800,7 @@ def send_onboarding_saved_reminder_email(
         f'<p>Your setup progress for <strong>{safe_name}</strong> is saved.</p>'
         "<p>Sign in to pick up where you left off. You can skip M-Pesa setup and connect it "
         "from your dashboard after activation.</p>"
-        f'<p><a href="{safe_url}" style="color:#145c3d;font-weight:700;">Continue workspace setup</a></p>',
+        + render_email_action("Continue workspace setup", workspace_url),
         preheader="Your PesaGuard onboarding progress is saved.",
         eyebrow="Onboarding Reminder",
     )

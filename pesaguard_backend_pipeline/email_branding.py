@@ -119,7 +119,7 @@ def render_branded_email(
                                         <table role="presentation" cellspacing="0" cellpadding="0" border="0" style="border-collapse:collapse;">
                                             <tr>
                                                 <td width="40" height="40" align="center" valign="middle" style="width:40px;height:40px;">
-                                                    <img src="{escape_email_value(icon_url)}" width="36" height="36" alt="PesaGuard secure payments icon" style="display:block;width:36px;height:36px;border:0;outline:none;text-decoration:none;">
+                                                    <img src="{escape_email_value(icon_url)}" width="36" height="36" alt="" style="display:block;width:36px;height:36px;border:0;outline:none;text-decoration:none;">
                                                 </td>
                                                 <td style="padding-left:11px;color:#12372b;font-size:18px;font-weight:700;letter-spacing:.1px;">PesaGuard</td>
                                             </tr>

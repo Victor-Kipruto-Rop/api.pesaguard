@@ -692,6 +692,35 @@ def _assisted_case_for_submission(session, submission, *, lock=False):
     return query.with_for_update().first() if lock else query.first()
 
 
+def _assisted_case_preparers(session, case) -> set[str]:
+    preparers = {value for value in (case.created_by_user_id, case.assigned_to_user_id) if value}
+    for event in session.query(AuditEvent).filter_by(
+        tenant_id=case.tenant_id, aggregate_type="assisted_onboarding_case", aggregate_id=case.id,
+        event_type="assisted_case_assignment_changed",
+    ):
+        if isinstance(event.details, dict):
+            preparers.update(
+                value for value in (
+                    event.details.get("previous_assignee_user_id"), event.details.get("assigned_to_user_id"),
+                ) if isinstance(value, str) and value
+            )
+    return preparers
+
+
+def _accepted_assisted_owner(session, submission, case, organization, *, include_terminal=False) -> bool:
+    if (
+        case is None or organization is None
+        or (not include_terminal and case.status in _ASSISTED_TERMINAL_CASE_STATES)
+        or not case.invitation_id or organization.owner_user_id != submission.requested_by_user_id
+    ):
+        return False
+    return session.query(OrganizationInvitation.id).filter_by(
+        id=case.invitation_id, tenant_id=submission.tenant_id, organization_id=submission.organization_id,
+        invitation_type="onboarding_admin", status="accepted", accepted_by_user_id=submission.requested_by_user_id,
+        assisted_case_id=case.id, revoked_at=None,
+    ).filter(OrganizationInvitation.accepted_at.is_not(None)).first() is not None
+
+
 def sync_assisted_case_stage(session, submission, *, case=None):
     """Project application-owned stages to the scoped staff case in the caller's transaction."""
     stage = _ASSISTED_CASE_STAGES.get(submission.application_status)
@@ -1660,6 +1689,8 @@ def get_assisted_admin_access():
 @require_auth("manage:all_tenants")
 def get_assisted_admin_application(application_reference: str):
     """Canonical assisted application detail; do not expose uploaded file contents."""
+    from pesaguard_backend_pipeline.app_4_advanced_features import _ONBOARDING_DOCUMENT_TYPES
+
     tenant_id = _tenant_id(_principal())
     if not tenant_id:
         return jsonify({"error": "application_not_found"}), 404
@@ -1683,6 +1714,28 @@ def get_assisted_admin_application(application_reference: str):
             OnboardingInformationRequest.requested_at.asc(),
             OnboardingInformationRequest.id.asc(),
         ).all()
+        evidence = _current_further_verification_evidence(session, submission)
+        owner = session.query(UserAccount).filter_by(
+            tenant_id=tenant_id, id=submission.requested_by_user_id,
+        ).first()
+        attrs = owner.attributes if owner and isinstance(owner.attributes, dict) else {}
+        verification = attrs.get("organization_verification")
+        base_review = None
+        latest = _latest_organization_application(session, organization.id)
+        if (
+            isinstance(verification, dict)
+            and verification.get("status") == "review_required"
+            and isinstance(verification.get("job_id"), str) and verification["job_id"]
+            and organization.owner_user_id == submission.requested_by_user_id
+            and latest is not None and latest.id == submission.id
+            and submission.application_status in {"SUBMITTED", "UNDER_REVIEW", "ACTION_REQUIRED", "APPROVED"}
+        ):
+            base_review = {"job_id": verification["job_id"], "status": "review_required"}
+        staff_case = _assisted_case_for_submission(session, submission)
+        accepted_owner = _accepted_assisted_owner(
+            session, submission, staff_case, organization, include_terminal=True,
+        )
+        supplemental = _latest_further_verification_request(session, submission) if accepted_owner else None
         return jsonify({"application": {
             "application_reference": submission.application_reference,
             "assisted_case_id": submission.assisted_case_id,
@@ -1695,6 +1748,24 @@ def get_assisted_admin_application(application_reference: str):
             "provisioning_status": submission.provisioning_status,
             "submitted_at": submission.submitted_at.isoformat() if submission.submitted_at else None,
             "created_at": submission.created_at.isoformat(),
+            "supplemental_evidence_types": sorted(_ONBOARDING_DOCUMENT_TYPES) if (
+                accepted_owner and staff_case.status not in _ASSISTED_TERMINAL_CASE_STATES
+            ) else [],
+            "supplemental_verification": {
+                "id": supplemental.id, "status": supplemental.status,
+                "requirements": supplemental.requirements, "customer_message": supplemental.customer_message,
+                "submitted_at": _utc_isoformat(supplemental.submitted_at) if supplemental.submitted_at else None,
+            } if supplemental else None,
+            "organization_verification_review": base_review,
+            "evidence_documents": [{
+                "id": document.id,
+                "document_type": document.document_type,
+                "file_name": document.file_name,
+                "version": document.version,
+                "uploaded_at": document.uploaded_at.isoformat(),
+                "verification_status": document.verification_status,
+                "rejection_reason": document.rejection_reason,
+            } for document in evidence if document.organization_id == organization.id],
             "information_requests": [_serialize_information_request(item) for item in requests],
         }}), 200
 
@@ -1819,31 +1890,7 @@ def review_onboarding_application(application_reference: str):
                     ).with_for_update().first()
                     if assisted_case is None or assisted_case.status in _ASSISTED_TERMINAL_CASE_STATES:
                         return jsonify({"error": "assisted_case_unavailable"}), 409
-                    preparer_ids = {
-                        user_id
-                        for user_id in (
-                            assisted_case.created_by_user_id,
-                            assisted_case.assigned_to_user_id,
-                        )
-                        if isinstance(user_id, str) and user_id
-                    }
-                    assignment_events = session.query(AuditEvent).filter_by(
-                        tenant_id=assisted_case.tenant_id,
-                        aggregate_type="assisted_onboarding_case",
-                        aggregate_id=assisted_case.id,
-                        event_type="assisted_case_assignment_changed",
-                    ).all()
-                    for event in assignment_events:
-                        if isinstance(event.details, dict):
-                            preparer_ids.update(
-                                value
-                                for value in (
-                                    event.details.get("previous_assignee_user_id"),
-                                    event.details.get("assigned_to_user_id"),
-                                )
-                                if isinstance(value, str) and value
-                            )
-                    if actor_id in preparer_ids:
+                    if actor_id in _assisted_case_preparers(session, assisted_case):
                         _record_assisted_case_audit(
                             session,
                             case=assisted_case,
@@ -1870,6 +1917,17 @@ def review_onboarding_application(application_reference: str):
                     return jsonify({"error": "application_not_found"}), 404
                 if assisted_case is not None and organization.owner_user_id != submission.requested_by_user_id:
                     return jsonify({"error": "assisted_application_owner_unconfirmed"}), 409
+                if assisted_case is not None and request.args.get("method") == "ASSISTED" and decision == "request_verification":
+                    from pesaguard_backend_pipeline.app_4_advanced_features import _ONBOARDING_DOCUMENT_TYPES
+
+                    if not _accepted_assisted_owner(session, submission, assisted_case, organization):
+                        return jsonify({"error": "assisted_application_owner_unconfirmed"}), 409
+                    if not evidence_required or any(item not in _ONBOARDING_DOCUMENT_TYPES for item in evidence_required):
+                        return jsonify({"error": "invalid_verification_requirements"}), 400
+                    pending = _latest_further_verification_request(session, submission, lock=True)
+                    if pending is not None and pending.status in {"REQUESTED", "SUBMITTED", "UNDER_REVIEW"}:
+                        return jsonify({"error": "further_verification_already_open"}), 409
+                    evidence_required = list(dict.fromkeys(evidence_required))
                 old_status = submission.application_status
                 if decision == "start_review":
                     new_status = "UNDER_REVIEW"
@@ -2093,9 +2151,26 @@ def resolve_onboarding_information_request(request_id: str):
     try:
         with _session_factory()() as session:
             with session.begin():
-                information_request = session.query(OnboardingInformationRequest).filter_by(
-                    id=request_id,
-                ).with_for_update().first()
+                query = session.query(OnboardingInformationRequest).filter_by(id=request_id)
+                if request.args.get("method") == "ASSISTED":
+                    tenant_id = _tenant_id(_principal())
+                    application_reference = request.args.get("application_reference")
+                    submission = session.query(OnboardingSubmission).filter_by(
+                        tenant_id=tenant_id, application_reference=application_reference,
+                        onboarding_method="ASSISTED",
+                    ).with_for_update().first() if tenant_id and application_reference else None
+                    if submission is None:
+                        return jsonify({"error": "information_request_not_found"}), 404
+                    latest = _latest_organization_application(session, submission.organization_id)
+                    if latest is None or latest.id != submission.id or submission.application_status not in {
+                        "SUBMITTED", "UNDER_REVIEW", "ACTION_REQUIRED",
+                    }:
+                        return jsonify({"error": "information_request_not_reviewable"}), 409
+                    query = query.filter_by(
+                        tenant_id=submission.tenant_id, organization_id=submission.organization_id,
+                        submission_id=submission.id,
+                    )
+                information_request = query.with_for_update().first()
                 if information_request is None:
                     return jsonify({"error": "information_request_not_found"}), 404
                 if information_request.status != "responded":
@@ -4105,6 +4180,13 @@ def review_verification_request(request_id: str):
         ).with_for_update().first()
         if submission is None:
             return jsonify({"error": "verification_request_not_found"}), 404
+        scoped_assisted = request.args.get("method") == "ASSISTED"
+        if scoped_assisted and (
+            not _tenant_id(actor) or submission.tenant_id != _tenant_id(actor)
+            or submission.onboarding_method != "ASSISTED"
+            or submission.application_reference != request.args.get("application_reference")
+        ):
+            return jsonify({"error": "verification_request_not_found"}), 404
         application = _latest_organization_application(session, submission.organization_id)
         verification_request = _latest_further_verification_request(session, submission, lock=True)
         if (
@@ -4115,6 +4197,19 @@ def review_verification_request(request_id: str):
             or verification_request.submitted_at is None
         ):
             return jsonify({"error": "verification_request_not_reviewable"}), 409
+        assisted_case = _assisted_case_for_submission(session, submission, lock=True)
+        if submission.onboarding_method == "ASSISTED" and (
+            assisted_case is None or assisted_case.status in _ASSISTED_TERMINAL_CASE_STATES
+        ):
+            return jsonify({"error": "assisted_case_unavailable"}), 409
+        if assisted_case is not None and scoped_assisted:
+            organization = session.query(Organization).filter_by(
+                id=submission.organization_id, tenant_id=submission.tenant_id,
+            ).first()
+            if not _accepted_assisted_owner(session, submission, assisted_case, organization):
+                return jsonify({"error": "assisted_application_owner_unconfirmed"}), 409
+        if assisted_case is not None and actor_id in _assisted_case_preparers(session, assisted_case):
+            return jsonify({"error": "reviewer_separation_of_duties"}), 409
         if decision == "satisfied":
             documents = _current_further_verification_evidence(
                 session, submission, uploaded_by=verification_request.submitted_at, usable_only=True,
@@ -4122,11 +4217,6 @@ def review_verification_request(request_id: str):
             if _missing_further_verification_evidence(verification_request, documents):
                 return jsonify({"error": "verification_evidence_changed"}), 409
 
-        assisted_case = _assisted_case_for_submission(session, submission, lock=True)
-        if submission.onboarding_method == "ASSISTED" and (
-            assisted_case is None or assisted_case.status in _ASSISTED_TERMINAL_CASE_STATES
-        ):
-            return jsonify({"error": "assisted_case_unavailable"}), 409
         old_status = submission.application_status
         cycle = hashlib.sha256(_utc_isoformat(verification_request.submitted_at).encode()).hexdigest()[:16]
         verification_request.reviewer_user_id = actor_id

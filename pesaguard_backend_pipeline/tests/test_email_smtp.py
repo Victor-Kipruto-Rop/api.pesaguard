@@ -44,6 +44,7 @@ def _smtp_environment(monkeypatch):
 
 def test_smtp_provider_sends_multipart_email_over_starttls(monkeypatch):
     _smtp_environment(monkeypatch)
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "production")
     monkeypatch.setenv("SMTP_REPLY_TO", "wrong@example.test")
     calls = {}
 
@@ -105,6 +106,7 @@ def test_smtp_provider_sends_multipart_email_over_starttls(monkeypatch):
 
 def test_smtp_provider_brands_html_fallback_for_plain_text_only_email(monkeypatch):
     _smtp_environment(monkeypatch)
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "production")
     calls = {}
 
     class FakeSMTP:

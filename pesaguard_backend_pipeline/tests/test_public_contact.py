@@ -2,9 +2,12 @@ import base64
 import hashlib
 import hmac
 import json
+import os
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from threading import Event
 from types import SimpleNamespace
 
 import onboarding_workflow_routes
@@ -41,7 +44,7 @@ from public_contact_admin import create_public_contact_admin_blueprint
 from public_contact_webhooks import create_public_contact_webhook_blueprint
 from public_sales_support import create_public_sales_support_blueprint
 from rate_limiter import RateLimiter
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -49,7 +52,15 @@ from workflow_scheduler import queue_contact_sla_breach_notifications
 
 
 @pytest.fixture()
-def public_contact_client(monkeypatch):
+def public_contact_client(monkeypatch, request):
+    postgres_port = None
+    if getattr(request, "param", None) == "local-postgres":
+        configured = os.getenv("ASSISTED_REPLY_SYNTHETIC_PG_PORT")
+        if not configured:
+            pytest.skip("requires a disposable local PostgreSQL fixture")
+        if not configured.isascii() or not configured.isdecimal() or not 1024 < int(configured) < 65536:
+            pytest.fail("expected a loopback fixture port")
+        postgres_port = int(configured)
     monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "test")
     monkeypatch.setenv("PESAGUARD_CONTACT_RECIPIENT", "team@example.com")
     monkeypatch.setenv("PESAGUARD_SALES_RECIPIENT", "sales@example.com")
@@ -85,10 +96,13 @@ def public_contact_client(monkeypatch):
             return None
 
     monkeypatch.setattr(rate_limiter, "_redis_limiter", AllowedRedisLimiter())
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
+    engine = (
+        create_engine(
+            f"postgresql://pgsynthetic@127.0.0.1:{postgres_port}/pesaguard_assisted_reply_isolated",
+            connect_args={"connect_timeout": 5, "options": "-c statement_timeout=10000"},
+        )
+        if postgres_port is not None
+        else create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
     )
     Base.metadata.create_all(engine)
     session_factory = sessionmaker(bind=engine, expire_on_commit=False)
@@ -2281,9 +2295,11 @@ def test_assisted_request_additional_information_is_persisted_and_notifies_opera
             "tracking_token": request_data["tracking_token"],
             "message": "Our registration certificate is ready for review.",
         },
+        headers={"Idempotency-Key": str(uuid.uuid4())},
     )
     assert updated.status_code == 200
     assert updated.get_json()["notification_queued"] is True
+    assert updated.get_json()["idempotent_replay"] is False
 
     session = session_factory()
     try:
@@ -2292,6 +2308,196 @@ def test_assisted_request_additional_information_is_persisted_and_notifies_opera
         assert "registration certificate is ready" not in stored.encrypted_details
     finally:
         session.close()
+
+
+ASSISTED_UPDATE_PATH = "/auth/onboarding/public/assisted-requests/additional-information"
+
+
+def _create_assisted_update_payload(client, **values):
+    response = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        json=valid_assisted_onboarding_payload(**values),
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert response.status_code == 201, response.get_json()
+    receipt = response.get_json()
+    return {
+        "reference": receipt["reference"],
+        "tracking_token": receipt["tracking_token"],
+        "message": "A synthetic certificate is ready.",
+    }
+
+
+def test_assisted_update_replay_does_not_duplicate_and_preserves_original_receipt(public_contact_client):
+    client, session_factory, _provider = public_contact_client
+    payload = _create_assisted_update_payload(client)
+    headers = {"Idempotency-Key": str(uuid.uuid4())}
+    first = client.post(ASSISTED_UPDATE_PATH, json=payload, headers=headers)
+    assert first.status_code == 200
+    receipt = first.get_json()
+    assert receipt["status"] == "RECEIVED"
+    assert receipt["idempotent_replay"] is False
+
+    with session_factory() as session:
+        row = session.query(AssistedOnboardingRequest).one()
+        row.status = "CLOSED"
+        row.updated_at = datetime.now(UTC) + timedelta(minutes=1)
+        session.commit()
+
+    replay = client.post(
+        ASSISTED_UPDATE_PATH,
+        json={**payload, "message": "  A synthetic certificate   is ready. "},
+        headers=headers,
+    )
+    assert replay.status_code == 200
+    assert replay.get_json() == {**receipt, "idempotent_replay": True}
+    conflict = client.post(ASSISTED_UPDATE_PATH, json={**payload, "message": "A different response."}, headers=headers)
+    assert conflict.status_code == 409
+    assert conflict.get_json()["error"] == "idempotency_key_conflict"
+    fresh = client.post(ASSISTED_UPDATE_PATH, json=payload, headers={"Idempotency-Key": str(uuid.uuid4())})
+    assert fresh.status_code == 409
+    assert fresh.get_json()["error"] == "request_closed"
+    with session_factory() as session:
+        event = session.query(AssistedOnboardingRequestEvent).filter_by(event_type="customer_information_added").one()
+        row = session.query(AssistedOnboardingRequest).one()
+        assert json.loads(decrypt_value(row.encrypted_details))["additional_information"] == [
+            {"message": payload["message"], "submitted_at": receipt["updated_at"]},
+        ]
+        assert session.query(CommunicationOutboxEntry).count() == 3
+        assert payload["message"] not in json.dumps(event.details)
+        assert payload["tracking_token"] not in json.dumps(event.details)
+        assert event.details["message_fingerprint"] != hashlib.sha256(payload["message"].encode()).hexdigest()
+
+
+def test_assisted_update_key_is_scoped_and_replay_still_requires_unexpired_proof(public_contact_client):
+    client, session_factory, _provider = public_contact_client
+    headers = {"Idempotency-Key": str(uuid.uuid4())}
+    first = _create_assisted_update_payload(client)
+    second = _create_assisted_update_payload(client, work_email="other@synthetic.example")
+    assert client.post(ASSISTED_UPDATE_PATH, json=first, headers=headers).get_json()["idempotent_replay"] is False
+    wrong_proof = client.post(
+        ASSISTED_UPDATE_PATH,
+        json={**first, "tracking_token": second["tracking_token"]},
+        headers=headers,
+    )
+    assert wrong_proof.status_code == 404
+    assert set(wrong_proof.get_json()) == {"error", "message"}
+    assert client.post(ASSISTED_UPDATE_PATH, json=second, headers=headers).get_json()["idempotent_replay"] is False
+    with session_factory() as session:
+        row = session.query(AssistedOnboardingRequest).filter_by(reference_number=first["reference"]).one()
+        row.tracking_expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        session.commit()
+    expired = client.post(ASSISTED_UPDATE_PATH, json=first, headers=headers)
+    assert expired.status_code == 404
+    assert expired.get_json() == wrong_proof.get_json()
+    with session_factory() as session:
+        assert session.query(AssistedOnboardingRequestEvent).filter_by(event_type="customer_information_added").count() == 2
+        assert session.query(CommunicationOutboxEntry).count() == 6
+
+
+def test_assisted_update_requires_bounded_uuid_and_body(public_contact_client):
+    client, session_factory, _provider = public_contact_client
+    payload = _create_assisted_update_payload(client)
+    for headers in ({}, {"Idempotency-Key": "not-a-uuid"}, {"Idempotency-Key": uuid.uuid4().hex}):
+        invalid = client.post(ASSISTED_UPDATE_PATH, json=payload, headers=headers)
+        assert invalid.status_code == 400
+        assert invalid.get_json()["error"] == "invalid_idempotency_key"
+    oversized = client.post(
+        ASSISTED_UPDATE_PATH,
+        json={**payload, "message": "X" * 32_768},
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert oversized.status_code == 413
+    assert oversized.get_json()["error"] == "request_too_large"
+    with session_factory() as session:
+        assert session.query(CommunicationOutboxEntry).count() == 2
+        assert session.query(AssistedOnboardingRequestEvent).filter_by(event_type="customer_information_added").count() == 0
+
+
+def test_assisted_update_replays_notification_only_after_outbox_failure(public_contact_client, monkeypatch):
+    import assisted_onboarding_intake as route_module
+
+    client, session_factory, _provider = public_contact_client
+    payload = _create_assisted_update_payload(client)
+    headers = {"Idempotency-Key": str(uuid.uuid4())}
+    original = route_module._enqueue_email
+
+    def failed_after_enqueue(*args, **kwargs):
+        original(*args, **kwargs)
+        raise ValueError("Synthetic failure after the outbox row was written.")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(route_module, "_enqueue_email", failed_after_enqueue)
+        failed = client.post(ASSISTED_UPDATE_PATH, json=payload, headers=headers)
+        assert failed.status_code == 200
+        assert failed.get_json()["notification_queued"] is False
+
+    with session_factory() as session:
+        assert session.query(CommunicationOutboxEntry).count() == 2
+
+    replay = client.post(ASSISTED_UPDATE_PATH, json=payload, headers=headers)
+    assert replay.status_code == 200
+    assert replay.get_json() == {**failed.get_json(), "idempotent_replay": True, "notification_queued": True}
+    again = client.post(ASSISTED_UPDATE_PATH, json=payload, headers=headers)
+    assert again.get_json() == replay.get_json()
+    with session_factory() as session:
+        assert session.query(CommunicationOutboxEntry).count() == 3
+        assert session.query(AssistedOnboardingRequestEvent).filter_by(event_type="customer_information_added").count() == 1
+        assert session.query(AssistedOnboardingRequestEvent).filter_by(event_type="customer_information_notification_repaired").count() == 1
+        assert session.query(AssistedOnboardingRequestEvent).filter_by(event_type="notification_enqueue_failed").count() == 1
+
+
+@pytest.mark.parametrize("public_contact_client", ["local-postgres"], indirect=True)
+def test_assisted_update_serializes_concurrent_same_key_in_postgres(public_contact_client, monkeypatch):
+    import assisted_onboarding_intake as route_module
+
+    client, session_factory, _provider = public_contact_client
+    payload = _create_assisted_update_payload(client)
+    headers = {"Idempotency-Key": str(uuid.uuid4())}
+    app = client.application
+    first_holds_lock = Event()
+    second_attempts_lock = Event()
+    original = route_module._enqueue_email
+
+    def pause_while_locked(*args, **kwargs):
+        if kwargs.get("purpose") == "assisted_onboarding_customer_update":
+            first_holds_lock.set()
+            assert second_attempts_lock.wait(8), "second request failed to attempt locking"
+        return original(*args, **kwargs)
+
+    def observe_lock(_conn, _cursor, statement, _params, _context, _many):
+        if first_holds_lock.is_set() and "FOR UPDATE" in statement and "assisted_onboarding_requests" in statement:
+            second_attempts_lock.set()
+
+    def post_update():
+        with app.test_client() as peer:
+            response = peer.post(ASSISTED_UPDATE_PATH, json=payload, headers=headers)
+            return response.status_code, response.get_json()
+
+    monkeypatch.setattr(route_module, "_enqueue_email", pause_while_locked)
+    with session_factory() as session:
+        engine = session.get_bind()
+    event.listen(engine, "before_cursor_execute", observe_lock)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(post_update)
+            assert first_holds_lock.wait(8), "first request failed to acquire the lock"
+            second = pool.submit(post_update)
+            first_status, first_receipt = first.result(timeout=12)
+            second_status, second_receipt = second.result(timeout=12)
+    finally:
+        event.remove(engine, "before_cursor_execute", observe_lock)
+
+    assert first_status == second_status == 200
+    assert first_receipt["idempotent_replay"] is False
+    assert second_receipt == {**first_receipt, "idempotent_replay": True}
+    with session_factory() as session:
+        assert session.query(CommunicationOutboxEntry).count() == 3
+        assert session.query(AssistedOnboardingRequestEvent).filter_by(event_type="customer_information_added").count() == 1
+        stored = session.query(AssistedOnboardingRequest).one()
+        assert json.loads(decrypt_value(stored.encrypted_details))["additional_information"] == [
+            {"message": payload["message"], "submitted_at": first_receipt["updated_at"]},
+        ]
 
 
 def test_assisted_case_conversion_is_authorized_idempotent_and_tenant_scoped(
@@ -2844,7 +3050,8 @@ def test_public_and_staff_ctas_are_environment_bound(public_contact_client, monk
                          headers={"Authorization": "Bearer local-only", "Idempotency-Key": str(uuid.uuid4())})
     assert result.status_code == 200 and result.get_json()["notification_queued"] is True
     assert client.post(base + "/public/assisted-requests/additional-information",
-                       json={**proof, "message": "Synthetic additional information."}).status_code == 200
+                       json={**proof, "message": "Synthetic additional information."},
+                       headers={"Idempotency-Key": str(uuid.uuid4())}).status_code == 200
     assert client.post(base + "/public/assisted-requests/tracking-link",
                        json={"reference": proof["reference"], "email": email}).status_code == 202
     assert client.post(base + "/public/assisted-requests/status", json=proof).status_code == 200
