@@ -1,60 +1,155 @@
-import importlib
+import json
 import os
-import tempfile
-
+from uuid import uuid4
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
+import pytest
+from sqlalchemy import create_engine, func, select, text
+from sqlalchemy.engine import URL
+from sqlalchemy.orm import Session
 
-import pesaguard_backend_pipeline.retention_cleanup as retention_cleanup_mod
-from pesaguard_backend_pipeline.models import Base, Discrepancy, ReconciliationOutbox, Transaction, TransactionOutbox
+from pesaguard_backend_pipeline import retention_cleanup
 from pesaguard_backend_pipeline.action_audit import ActionAuditEntry, AuditLegalHold
+from pesaguard_backend_pipeline.models import Base, DeadLetter, TransactionOutbox
 
 
-def test_cleanup_retention_deletes_older_records(monkeypatch):
-    with tempfile.TemporaryDirectory() as tmpdir:
-        db_path = os.path.join(tmpdir, "retention_test.db")
-        monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_path}")
-        monkeypatch.setenv("PESAGUARD_RETENTION_DAYS_TRANSACTIONS", "1")
-        monkeypatch.setenv("PESAGUARD_RETENTION_DAYS_DISCREPANCIES", "1")
-        monkeypatch.setenv("PESAGUARD_RETENTION_DAYS_AUDIT", "1")
+@pytest.fixture(params=["sqlite", "postgresql"])
+def seeded(monkeypatch, tmp_path, request):
+    admin = schema = None
+    if request.param == "postgresql":
+        port = os.getenv("TEST_RETENTION_POSTGRES_PORT")
+        if not port:
+            pytest.skip("requires a disposable local PostgreSQL cluster")
+        base = URL.create("postgresql", username="pgsynthetic", host="127.0.0.1",
+                          port=int(port), database="pesaguard_retention_synthetic")
+        admin = create_engine(base)
+        schema = f"retention_test_{uuid4().hex}"
+        with admin.begin() as connection:
+            connection.execute(text(f"CREATE SCHEMA {schema}"))
+        url = base.update_query_dict({"options": f"-csearch_path={schema}"}).render_as_string()
+    else:
+        url = f"sqlite:///{tmp_path / 'synthetic.db'}"
+    monkeypatch.setenv("DATABASE_URL", url)
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "test")
+    for alias in ("PESAGUARD_ENV", "ENVIRONMENT", "FLASK_ENV"):
+        monkeypatch.delenv(alias, raising=False)
+    monkeypatch.delenv("PESAGUARD_RETENTION_POLICY_FILE", raising=False)
+    monkeypatch.delenv(retention_cleanup.APPLY_FLAG, raising=False)
+    for name in ("TRANSACTIONS", "DISCREPANCIES", "DEAD_LETTERS", "AUDIT"):
+        monkeypatch.setenv(f"PESAGUARD_RETENTION_DAYS_{name}", "1")
+    monkeypatch.setenv("PESAGUARD_RETENTION_BATCH_SIZE", "1")
+    engine = create_engine(url)
+    Base.metadata.create_all(engine)
+    old = datetime.now(timezone.utc) - timedelta(days=3)
+    recent = datetime.now(timezone.utc)
 
-        engine = create_engine(f"sqlite:///{db_path}")
-        Base.metadata.create_all(engine)
-        Session = sessionmaker(bind=engine, expire_on_commit=False)
+    def outbox(id, tenant, status="published", published_at=old):
+        return TransactionOutbox(id=id, tenant_id=tenant, event_key=id, topic="synthetic",
+                                 status=status, payload={}, created_at=old, published_at=published_at)
 
-        session = Session()
-        try:
-            old_time = datetime.now(timezone.utc) - timedelta(days=2)
-            recent_time = datetime.now(timezone.utc)
-            session.add_all([
-                Transaction(trans_id="old-tx", tenant_id="tenant-a", trans_amount=10.0, msisdn="254700000000", business_short_code="123", trans_time="20240101120000", raw_payload={}, created_at=old_time),
-                Transaction(trans_id="old-unarchived", tenant_id="tenant-a", trans_amount=12.0, msisdn="254700000003", business_short_code="123", trans_time="20240101120000", raw_payload={}, created_at=old_time),
-                Transaction(trans_id="old-delete", tenant_id="tenant-a", trans_amount=11.0, msisdn="254700000002", business_short_code="123", trans_time="20240101120000", raw_payload={}, created_at=old_time, lifecycle_stage="ARCHIVED", archived_at=old_time, archive_object_key="tier=cold/tenant=tenant-a/old-delete.json"),
-                Transaction(trans_id="new-tx", tenant_id="tenant-a", trans_amount=20.0, msisdn="254700000001", business_short_code="123", trans_time="20240101120000", raw_payload={}, created_at=recent_time),
-                Discrepancy(id="old-disc", trans_id="old-tx", tenant_id="tenant-a", anomaly_type="missing_payment", status="needs_review", severity="critical", details="old", detected_at=old_time),
-                Discrepancy(id="new-disc", trans_id="new-tx", tenant_id="tenant-a", anomaly_type="duplicate", status="needs_review", severity="warning", details="new", detected_at=recent_time),
-                ActionAuditEntry(id="old-audit", tenant_id="tenant-a", actor="system", action="cleanup", details={}, created_at=old_time),
-                ActionAuditEntry(id="new-audit", tenant_id="tenant-a", actor="system", action="cleanup", details={}, created_at=recent_time),
-                TransactionOutbox(id="old-published", tenant_id="tenant-a", event_key="old-published", topic="t", payload={}, status="published", created_at=old_time, available_at=old_time),
-                TransactionOutbox(id="old-failed", tenant_id="tenant-a", event_key="old-failed", topic="t", payload={}, status="failed", created_at=old_time, available_at=old_time),
-                ReconciliationOutbox(id="old-recon", tenant_id="tenant-a", event_key="old-recon", topic="t", payload={}, status="published", created_at=old_time, available_at=old_time),
-                AuditLegalHold(id="hold-old-tx", tenant_id="tenant-a", scope_type="transaction", scope_id="old-tx", reason="investigation", placed_by="test"),
-            ])
-            session.commit()
-        finally:
-            session.close()
-
-        retention_cleanup = importlib.reload(retention_cleanup_mod)
-        result = retention_cleanup.cleanup_retention()
-        assert result["deleted_transactions"] == 1
-        assert result["deleted_discrepancies"] == 0
-        assert result["deleted_transaction_outbox"] == 1
-        assert result["deleted_reconciliation_outbox"] == 1
-        assert result["deleted_audit"] == 0
-        assert result["eligible_audit_entries"] == 1
-        assert result["post_delete_counts"]["transaction_outbox"] == 0
-        with Session() as check_session:
-            assert check_session.query(Transaction).filter_by(trans_id="old-unarchived").count() == 1
+    with Session(engine) as session, session.begin():
+        session.add_all([
+            outbox("a", "tenant-a"), outbox("b", "tenant-a"), outbox("other", "tenant-b"),
+            outbox("held", "tenant-hold"), outbox("pending", "tenant-a", "pending", None),
+            outbox("recently-published", "tenant-a", published_at=recent),
+            ActionAuditEntry(id="audit", tenant_id="tenant-a", actor="system", action="synthetic",
+                             details={}, created_at=old),
+            DeadLetter(id="replayed", tenant_id="tenant-a", reason="synthetic", processed=True,
+                       processed_at=old, replay_status="published", created_at=old),
+            DeadLetter(id="unresolved", tenant_id="tenant-a", reason="synthetic", processed=False,
+                       replay_status="failed", created_at=old),
+            AuditLegalHold(id="hold-resource", tenant_id="tenant-hold", scope_type="transaction",
+                           scope_id="possibly-embedded", reason="synthetic", placed_by="system"),
+            AuditLegalHold(id="expired", tenant_id="tenant-a", scope_type="tenant",
+                           reason="synthetic", placed_by="system", expires_at=old),
+        ])
+    try:
+        yield engine
+    finally:
         engine.dispose()
+        if admin is not None:
+            with admin.begin() as connection:
+                connection.execute(text(f"DROP SCHEMA {schema} CASCADE"))
+            admin.dispose()
+
+
+def _approval(tmp_path, plan, *, categories=None, expires=None):
+    approval = tmp_path / "approval.json"
+    approval.write_text(json.dumps({
+        "fingerprint": plan["fingerprint"], "reference": "synthetic-release-evidence",
+        "categories": ["transaction_outbox"] if categories is None else categories,
+        "expires_at": (expires or datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+    }), encoding="utf-8")
+    return str(approval)
+
+
+def test_preview_is_default_and_distinguishes_held_and_review_only(seeded):
+    result = retention_cleanup.cleanup_retention()
+    assert result["mode"] == "preview"
+    assert result["categories"]["transaction_outbox"]["eligible_before_run"] == 3
+    assert result["categories"]["transaction_outbox"]["held"] == 1
+    assert result["categories"]["dead_letters"]["eligible_before_run"] == 1
+    assert result["categories"]["audit"]["eligible_before_run"] == 1
+    assert result["categories"]["audit"]["apply_supported"] is False
+    assert all(row["deleted"] == 0 for row in result["categories"].values())
+    with Session(seeded) as session:
+        assert session.scalar(select(func.count()).select_from(TransactionOutbox)) == 6
+
+
+def test_apply_is_scoped_bounded_and_preserves_unapproved_categories(seeded, monkeypatch, tmp_path):
+    config = retention_cleanup.cleanup_retention("tenant-a")["plan"]
+    path = _approval(tmp_path, config)
+    monkeypatch.setenv(retention_cleanup.APPLY_FLAG, "true")
+    result = retention_cleanup.cleanup_retention("tenant-a", dry_run=False, approval_file=path)
+    assert result["categories"]["transaction_outbox"]["deleted"] == 1
+    assert result["categories"]["transaction_outbox"]["eligible_after_run"] == 1
+    assert result["categories"]["dead_letters"]["deleted"] == 0
+    with Session(seeded) as session:
+        assert set(session.scalars(select(TransactionOutbox.id))) == {
+            "b", "other", "held", "pending", "recently-published",
+        }
+
+
+def test_active_hold_wins_even_after_approval(seeded, monkeypatch, tmp_path):
+    config = retention_cleanup.cleanup_retention("tenant-a")["plan"]
+    path = _approval(tmp_path, config)
+    with Session(seeded) as session, session.begin():
+        session.add(AuditLegalHold(id="late-hold", tenant_id="tenant-a", scope_type="user",
+                                  scope_id="synthetic", reason="synthetic", placed_by="system"))
+    monkeypatch.setenv(retention_cleanup.APPLY_FLAG, "true")
+    result = retention_cleanup.cleanup_retention("tenant-a", dry_run=False, approval_file=path)
+    assert result["categories"]["transaction_outbox"]["deleted"] == 0
+    assert result["categories"]["transaction_outbox"]["held"] == 2
+
+
+@pytest.mark.parametrize("condition", ["disabled", "no_tenant", "implicit_env", "no_approval",
+                                       "expired", "changed_days", "another_tenant", "audit_apply",
+                                       "bad_categories", "negative_window"])
+def test_apply_fails_closed_before_database_access(seeded, monkeypatch, tmp_path, condition):
+    config = retention_cleanup.cleanup_retention("tenant-a")["plan"]
+    tenant = "tenant-a"
+    path = _approval(tmp_path, config)
+    monkeypatch.setenv(retention_cleanup.APPLY_FLAG, "true")
+    if condition == "disabled":
+        monkeypatch.delenv(retention_cleanup.APPLY_FLAG)
+    elif condition == "implicit_env":
+        monkeypatch.delenv("PESAGUARD_ENVIRONMENT")
+    elif condition == "no_tenant":
+        tenant = None
+    elif condition == "no_approval":
+        path = None
+    elif condition == "expired":
+        path = _approval(tmp_path, config, expires=datetime.now(timezone.utc) - timedelta(hours=1))
+    elif condition == "changed_days":
+        monkeypatch.setenv("PESAGUARD_RETENTION_DAYS_TRANSACTIONS", "2")
+    elif condition == "another_tenant":
+        tenant = "tenant-b"
+    elif condition == "audit_apply":
+        path = _approval(tmp_path, config, categories=["audit"])
+    elif condition == "bad_categories":
+        path = _approval(tmp_path, config, categories=[{"category": "transaction_outbox"}])
+    elif condition == "negative_window":
+        monkeypatch.setenv("PESAGUARD_RETENTION_DAYS_TRANSACTIONS", "-1")
+    monkeypatch.setattr(retention_cleanup, "create_engine", lambda *a, **kw: pytest.fail("opened DB"))
+    with pytest.raises(ValueError):
+        retention_cleanup.cleanup_retention(tenant, dry_run=False, approval_file=path)
