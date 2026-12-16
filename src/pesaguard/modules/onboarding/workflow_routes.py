@@ -23,6 +23,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from pesaguard.modules.identity.auth_rbac import (
     AuthenticationUnavailable,
     AuthRBAC,
+    _workspace_approval_code,
     get_current_user,
     require_auth,
 )
@@ -5477,27 +5478,22 @@ def resolve_onboarding_access():
             submission = session.query(OnboardingSubmission).filter_by(
                 tenant_id=tenant_id,
                 organization_id=organization_id,
-            ).order_by(OnboardingSubmission.created_at.desc()).first()
+            ).order_by(OnboardingSubmission.created_at.desc(), OnboardingSubmission.id.desc()).first()
 
         if membership is not None and not membership.active:
             return access_resolution("membership_revoked", "MEMBERSHIP_REVOKED")
         if organization is not None and organization.status in {"suspended", "deactivated", "terminated"}:
             return access_resolution("suspended_tenant", f"TENANT_{organization.status.upper()}")
-        if organization is not None and organization.status == "active" and membership is not None and membership.active:
-            if organization.owner_user_id != user_id:
-                return access_resolution("dashboard", "ACTIVE_MEMBERSHIP")
-            settings = organization.settings if isinstance(organization.settings, dict) else {}
-            activation = settings.get("activation")
-            activation = activation if isinstance(activation, dict) else {}
-            if (
-                str(activation.get("status") or "").upper() == "ACTIVE"
-                and bool(str(activation.get("activated_by_user_id") or "").strip())
-            ):
-                return access_resolution("dashboard", "ACTIVE_LEGACY_APPROVAL")
+        if membership is not None and membership.active and attributes.get("onboarding_completed") is True:
+            approval_code = _workspace_approval_code(organization, submission, user_id)
+            if approval_code is not None:
+                return access_resolution("dashboard", approval_code)
         if submission is not None:
             status = submission.application_status
             if status in {"DRAFT", "INVITED", "IN_PROGRESS"}:
                 return access_resolution("onboarding", "ONBOARDING_INCOMPLETE")
+            if status in {"WITHDRAWN", "CANCELED", "CANCELLED"}:
+                return access_resolution("application_status", status)
             appeal = session.query(OnboardingAppeal).filter_by(
                 tenant_id=tenant_id,
                 original_submission_id=submission.id,
@@ -5548,15 +5544,13 @@ def resolve_onboarding_access():
             if status == "ACTIVE":
                 if membership is None or not membership.active:
                     return access_resolution("membership_revoked", "MEMBERSHIP_REQUIRED")
-                if (
-                    submission.provisioning_status == "ACTIVE"
-                    and organization is not None
-                    and organization.status == "active"
-                ):
-                    return access_resolution("dashboard", "ACTIVE")
                 if submission.provisioning_status != "ACTIVE":
                     return access_resolution("activation_status", "WORKSPACE_NOT_PROVISIONED")
-                return access_resolution("activation_status", "WORKSPACE_NOT_ACTIVE")
+                if submission.organization_verification_status not in {"VERIFIED", "NOT_REQUIRED"}:
+                    return access_resolution("pending_admin_approval", "ADMIN_APPROVAL_REQUIRED")
+                if organization is None or organization.status != "active":
+                    return access_resolution("activation_status", "WORKSPACE_NOT_ACTIVE")
+                return access_resolution("onboarding", "ONBOARDING_INCOMPLETE")
         if not attributes.get("onboarding_completed", False):
             return access_resolution("onboarding", "ONBOARDING_INCOMPLETE")
         if organization is None:
@@ -5565,9 +5559,7 @@ def resolve_onboarding_access():
             return access_resolution("membership_revoked", "MEMBERSHIP_REQUIRED")
         if organization.status != "active":
             return access_resolution("activation_status", "WORKSPACE_NOT_ACTIVE")
-        if organization.owner_user_id == user_id:
-            return access_resolution("pending_admin_approval", "ADMIN_APPROVAL_REQUIRED")
-        return access_resolution("dashboard", "ACTIVE")
+        return access_resolution("pending_admin_approval", "ADMIN_APPROVAL_REQUIRED")
 
 
 @bp.get("/mpesa-status")
