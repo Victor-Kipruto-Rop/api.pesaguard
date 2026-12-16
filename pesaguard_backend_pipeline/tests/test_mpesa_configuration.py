@@ -1151,8 +1151,16 @@ def _configured_ingestion_evidence(mpesa_service, environment):
         row = session.get(PaymentProvider, provider["id"])
         row.status = "active"
         row.connection_status = "connected"
-        row.connection_checked_at = observed_at - timedelta(minutes=1)
-        row.health_details = {"callback_status": "received"}
+        registration_at = observed_at - timedelta(minutes=1)
+        # Deliberately newer: the generic provider health API may update this.
+        row.connection_checked_at = observed_at + timedelta(minutes=1)
+        row.health_details = {
+            "check": "daraja_callback_registration",
+            "environment": environment,
+            "callback_status": "received",
+            "callback_registered_at": registration_at.isoformat(),
+            "checked_at": registration_at.isoformat(),
+        }
         session.commit()
     return integration["id"], observed_at
 
@@ -1171,6 +1179,8 @@ def _configured_ingestion_evidence(mpesa_service, environment):
         "different_callback_environment",
         "different_callback_integration",
         "before_registration",
+        "without_registration",
+        "legacy_registration_marker",
         "transaction_before_callback",
         "failed_transaction",
         "quarantined_transaction",
@@ -1194,6 +1204,13 @@ def test_ingestion_status_requires_current_scoped_callback_and_ledger_evidence(
         if scenario == "transaction_before_callback" else arrival + timedelta(seconds=1)
     )
     with factory() as session:
+        if scenario in {"without_registration", "legacy_registration_marker"}:
+            row = session.query(PaymentProvider).filter_by(tenant_id="tenant-a").one()
+            health = dict(row.health_details)
+            health.pop("callback_registered_at")
+            if scenario == "without_registration":
+                health["check"] = "generic_health_check"
+            row.health_details = health
         session.add(MpesaCallbackInboxEvent(
             tenant_id="tenant-a",
             organization_id="org-a",
@@ -1230,7 +1247,7 @@ def test_ingestion_status_requires_current_scoped_callback_and_ledger_evidence(
         session.commit()
 
     record = service.get("tenant-a", "PAYBILL", environment, organization_id="org-a")
-    expected = "recorded" if scenario == "recorded" else "not_observed"
+    expected = "recorded" if scenario in {"recorded", "legacy_registration_marker"} else "not_observed"
     assert record["callbackStatus"] == "received"
     assert record["transactionIngestionStatus"] == expected
     assert reference not in str(record)
