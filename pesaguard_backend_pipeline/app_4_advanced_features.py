@@ -1288,6 +1288,8 @@ def _password_reset_request_allowed(session, email: str, now: datetime) -> bool:
 
 
 def _password_reset_app_base_url() -> str:
+    if runtime_environment() == "production":
+        return "https://app.pesaguard.co.ke"
     configured = os.getenv("PESAGUARD_APP_URL", "https://app.pesaguard.co.ke").strip().rstrip("/")
     parsed = urlparse(configured)
     if (
@@ -10486,6 +10488,15 @@ def verify_session_step_up():
         session.close()
 
 
+def _local_password_recovery_allowed(session, account: UserAccount) -> bool:
+    """Do not use email recovery to enable passwords for SSO-only or inactive accounts."""
+    return (
+        account.status in {"active", "locked"}
+        and (account.attributes or {}).get("email_verified") is True
+        and bool(account.password_hash or _active_password_credential(session, account.id, account.tenant_id))
+    )
+
+
 @_idempotent_route("/auth/forgot-password", methods=["POST"])
 @rate_limit(max_requests_per_minute=10, tokens_per_request=1, endpoint_name="auth_forgot_password")
 def forgot_password():
@@ -10497,6 +10508,11 @@ def forgot_password():
     if not email:
         return jsonify({"error": "invalid_request", "message": "A valid email address is required."}), 400
 
+    raw_tenant_hint = data.get("tenant_id")
+    tenant_hint = raw_tenant_hint.strip() if isinstance(raw_tenant_hint, str) else ""
+    tenant_hint_valid = raw_tenant_hint is None or (
+        isinstance(raw_tenant_hint, str) and bool(re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", tenant_hint))
+    )
     correlation_id = _password_recovery_correlation_id()
     logger.info(
         "Password recovery request received (correlation_id=%s).",
@@ -10514,11 +10530,12 @@ def forgot_password():
     session = SessionLocal()
     try:
         request_allowed = _password_reset_request_allowed(session, email, now)
-        if request_allowed:
-            accounts = session.query(UserAccount).filter(
-                UserAccount.email == email,
-            ).with_for_update().limit(2).all()
-            if len(accounts) == 1:
+        if request_allowed and tenant_hint_valid:
+            account_query = session.query(UserAccount).filter(UserAccount.email == email)
+            if tenant_hint:
+                account_query = account_query.filter(UserAccount.tenant_id == tenant_hint)
+            accounts = account_query.with_for_update().limit(2).all()
+            if len(accounts) == 1 and _local_password_recovery_allowed(session, accounts[0]):
                 account = accounts[0]
                 user_id = account.id
                 tenant_id = account.tenant_id
@@ -10546,7 +10563,7 @@ def forgot_password():
                     consumed_at=None,
                     attempts=0,
                 ))
-        else:
+        elif not request_allowed:
             token_generation_reason = "request_rate_limited"
         session.commit()
     finally:
@@ -10630,7 +10647,7 @@ def reset_password_link_confirm():
             id=reset_state.user_id,
             tenant_id=reset_state.tenant_id,
         ).with_for_update().first()
-        if account is None:
+        if account is None or not _local_password_recovery_allowed(session, account):
             logger.info(
                 "Password reset link validation outcome (correlation_id=%s, outcome=account_unavailable).",
                 correlation_id,
@@ -10706,7 +10723,12 @@ def reset_password_link_confirm():
         reset_id,
         len(session_ids),
     )
-    response = jsonify({"status": "success", "message": "Password reset successful."})
+    response = jsonify({
+        "status": "success",
+        "message": "Password reset successful.",
+        "email": account_email,
+        "tenant_id": account_tenant_id,
+    })
     response.headers["Cache-Control"] = "no-store"
     return response, 200
 
