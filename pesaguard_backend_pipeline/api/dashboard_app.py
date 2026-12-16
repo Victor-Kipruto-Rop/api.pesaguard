@@ -2951,8 +2951,9 @@ def enforce_api_security():
 
     client_identity = client_ip
     auth_header = request.headers.get("Authorization", "")
-    token = _bearer_token(auth_header)
-    api_key = request.headers.get("X-API-Key", "").strip()
+    is_status_heartbeat = request.method == "POST" and request.path == "/internal/status/heartbeat"
+    token = None if is_status_heartbeat else _bearer_token(auth_header)
+    api_key = "" if is_status_heartbeat else request.headers.get("X-API-Key", "").strip()
     if token and token.startswith("pgk_"):
         if api_key:
             return jsonify({"error": "ambiguous_authentication", "message": "Use either bearer or API-key authentication, not both."}), 400
@@ -3049,6 +3050,7 @@ def enforce_api_security():
         and not internal_key_sync
         and not internal_tenant_resolve
         and not internal_key_lifecycle
+        and not is_status_heartbeat
     ):
         if not token and not api_key:
             record_security_event()

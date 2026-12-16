@@ -811,6 +811,8 @@ def main() -> None:
             due_stats = run_due_workflows(session_factory)
             run_stats = process_queued_reconciliation_runs(session_factory)
             sla_stats = queue_contact_sla_breach_notifications(session_factory)
+            from status_progress import report_progress
+            report_progress("workflow-scheduler", "degraded" if any(s.get("failed", 0) for s in (due_stats, run_stats, sla_stats)) else "operational")
             now = time.monotonic()
             if now - last_status_check >= status_interval:
                 run_public_status_monitor()

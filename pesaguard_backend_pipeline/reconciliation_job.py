@@ -898,21 +898,26 @@ def run():
 
     connector_registry = ConnectorRegistry.from_env(session_factory=AuditSession)
     logger.info("Reconciliation worker active and listening for M-Pesa callbacks...")
+    from status_progress import report_progress
     last_outbox_publish = 0.0
+    outbox_healthy = False
 
     while _RUNNING:
         now = time.monotonic()
         if now - last_outbox_publish >= 5:
             try:
                 publish_reconciliation_outbox_batch(producer, limit=BATCH_SIZE)
+                outbox_healthy = True
             except Exception:
+                outbox_healthy = False
                 logger.exception("Reconciliation outbox recovery pass failed; continuing Kafka consumption")
             last_outbox_publish = now
         if hasattr(consumer, "poll"):
             message_batch = consumer.poll(timeout_ms=1000)
-            if not message_batch:
-                continue
-            process_polled_batch(message_batch, consumer, producer, connector_registry)
+            stats = process_polled_batch(message_batch, consumer, producer, connector_registry)
+            if consumer.assignment() and consumer.bootstrap_connected():
+                state = "degraded" if stats["failed"] or not outbox_healthy else "operational"
+                report_progress("reconciliation", state)
         else:
             for message in consumer:
                 if not _RUNNING:

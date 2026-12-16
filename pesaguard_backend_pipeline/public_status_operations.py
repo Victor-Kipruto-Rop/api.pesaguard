@@ -37,11 +37,11 @@ PUBLIC_SERVICE_IDS = {
 
 HEARTBEAT_SERVICES = {
     "transaction-processing": "Transaction Processing",
+    "background-processing": "Background Processing",
+    "webhooks": "Webhook Ingestion",
     "reconciliation": "Reconciliation Engine",
     "notifications-email": "Notifications & Email Delivery",
-    "background-processing": "Background Processing",
     "workflow-scheduler": "Workflow Scheduler",
-    "webhooks": "Webhook Ingestion",
 }
 HEARTBEAT_TTL_SECONDS = 120
 
@@ -250,7 +250,7 @@ def _developer_platform_operations() -> dict[str, Any]:
     return result
 
 
-def attach_public_operations(payload: dict[str, Any], session_factory: Callable[[], Any]) -> dict[str, Any]:
+def attach_public_operations(payload: dict[str, Any], session_factory: Callable[[], Any], *, include_developer: bool = True) -> dict[str, Any]:
     """Attach verified public incident and maintenance state to the live status payload."""
     now = _now()
     session = session_factory()
@@ -288,7 +288,7 @@ def attach_public_operations(payload: dict[str, Any], session_factory: Callable[
                 maintenance_changed = True
         if maintenance_changed:
             session.commit()
-        developer = _developer_platform_operations()
+        developer = _developer_platform_operations() if include_developer else {}
         developer_incidents = developer.get("incidents") or []
         developer_maintenance = developer.get("maintenance")
         local_incidents = [_incident_json(item) for item in incidents]
@@ -472,8 +472,12 @@ def attach_service_heartbeats(payload: dict[str, Any], session_factory: Callable
     try:
         records = session.query(PublicStatusHeartbeat).all()
         by_service: dict[str, list[PublicStatusHeartbeat]] = {}
+        from environment import runtime_environment
+        environment = runtime_environment()
         for record in records:
-            by_service.setdefault(record.service_id, []).append(record)
+            if (environment not in {"production", "staging"} or
+                    (record.environment == environment and record.instance_id.startswith("progress-v1:"))):
+                by_service.setdefault(record.service_id, []).append(record)
         existing = {item.get("id"): item for item in payload.get("services", []) if isinstance(item, dict)}
         for service_id, service_name in HEARTBEAT_SERVICES.items():
             instances = by_service.get(service_id, [])
@@ -485,7 +489,9 @@ def attach_service_heartbeats(payload: dict[str, Any], session_factory: Callable
                 if seen.tzinfo is None:
                     seen = seen.replace(tzinfo=timezone.utc)
                 age = (now - seen.astimezone(timezone.utc)).total_seconds()
-                states.append("outage" if age > HEARTBEAT_TTL_SECONDS else instance.status)
+                if not 0 <= age <= HEARTBEAT_TTL_SECONDS:
+                    continue
+                states.append(instance.status)
                 if instance.latency_ms is not None:
                     latencies.append(instance.latency_ms)
                 if latest_seen is None or seen > latest_seen:
@@ -510,7 +516,8 @@ def attach_service_heartbeats(payload: dict[str, Any], session_factory: Callable
             service["lastSeenAt"] = _iso(latest_seen)
             service["latency"] = min(latencies) if latencies else None
             service["latencyMs"] = min(latencies) if latencies else None
-            service["instancesReporting"] = len(instances)
+            service["instancesReporting"] = len(states)
+            service["source"] = "authenticated-worker-observation"
         return payload
     finally:
         session.close()
@@ -914,10 +921,12 @@ def create_public_status_operations_blueprint(session_factory: Callable[[], Any]
             supplied[7:].strip(), expected
         ):
             return _unauthorized()
-        body = request.get_json(silent=True) or {}
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return jsonify({"error": "invalid_payload"}), 400
         service_id = body.get("serviceId")
         instance_id = body.get("instanceId", "default")
-        status = body.get("status", "operational")
+        status = body.get("status")
         latency = body.get("latencyMs")
         environment = body.get("environment")
         if service_id not in HEARTBEAT_SERVICES:
@@ -928,7 +937,9 @@ def create_public_status_operations_blueprint(session_factory: Callable[[], Any]
             return jsonify({"error": "invalid_status"}), 400
         if latency is not None and (not isinstance(latency, int) or isinstance(latency, bool) or latency < 0 or latency > 60000):
             return jsonify({"error": "invalid_latency"}), 400
-        if environment is not None and (not isinstance(environment, str) or len(environment) > 32):
+        from environment import runtime_environment
+        if ((runtime_environment() in {"production", "staging"} and environment != runtime_environment())
+                or (environment is not None and (not isinstance(environment, str) or len(environment) > 32))):
             return jsonify({"error": "invalid_environment"}), 400
         now = _now()
         session = session_factory()

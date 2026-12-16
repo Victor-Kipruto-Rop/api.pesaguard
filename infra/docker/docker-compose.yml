@@ -298,6 +298,7 @@ services:
     environment:
       <<: [*residency-env, *observability-env]
       OTEL_SERVICE_NAME: pesaguard-api
+      RQ_QUEUE_NAME: ${RQ_QUEUE_NAME:-transaction_events}
       DATABASE_URL: ${DATABASE_URL_DOCKER:?DATABASE_URL_DOCKER must be set}
       REDIS_URL: ${REDIS_URL_DOCKER:?REDIS_URL_DOCKER must be set}
       PESAGUARD_API_URL: ${PESAGUARD_API_URL:?PESAGUARD_API_URL must be set}
@@ -321,7 +322,7 @@ services:
     build:
       context: ../..
       dockerfile: infra/docker/Dockerfile
-    command: ["python", "scripts/run_status_monitored_worker.py", "--service-id", "workflow-scheduler", "--", "python", "pesaguard_backend_pipeline/workflow_scheduler.py"]
+    command: ["python", "pesaguard_backend_pipeline/workflow_scheduler.py"]
     healthcheck:
       test: ["CMD", "python", "-c", "from health import check_database_connection; import sys; sys.exit(0 if check_database_connection().get('status') == 'ok' else 1)"]
       interval: 30s
@@ -352,7 +353,7 @@ services:
     build:
       context: ../..
       dockerfile: infra/docker/Dockerfile
-    command: ["python", "scripts/run_status_monitored_worker.py", "--service-id", "transaction-processing", "--service-id", "background-processing", "--service-id", "webhooks", "--", "/bin/sh", "pesaguard_backend_pipeline/worker_entrypoint.sh"]
+    command: ["/bin/sh", "pesaguard_backend_pipeline/worker_entrypoint.sh"]
     healthcheck:
       test: ["CMD", "python", "-c", "from health import check_database_connection, check_redis_connectivity; import sys; checks=(check_database_connection(), check_redis_connectivity()); sys.exit(0 if all(c.get('status') == 'ok' for c in checks) else 1)"]
       interval: 30s
@@ -388,7 +389,7 @@ services:
     build:
       context: ../..
       dockerfile: infra/docker/Dockerfile.worker
-    command: ["python", "../scripts/run_status_monitored_worker.py", "--service-id", "notifications-email", "--", "python", "-m", "pesaguard_backend_pipeline.communications.worker"]
+    command: ["python", "-m", "pesaguard_backend_pipeline.communications.worker"]
     healthcheck:
       test: ["CMD", "python", "-c", "from health import check_database_connection, check_redis_connectivity, check_kafka_connectivity; import sys; checks=(check_database_connection(), check_redis_connectivity(), check_kafka_connectivity()); sys.exit(0 if all(c.get('status') == 'ok' for c in checks) else 1)"]
       interval: 30s

@@ -490,10 +490,24 @@ def run_worker(session_factory: Callable[[], Session], *, provider_factory: Call
     worker_id = f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
     interval = max(1, int(os.getenv("PESAGUARD_OUTBOX_POLL_SECONDS", "5")))
     governor = RateGovernor(provider_rates={"africas_talking": default_provider_rate_per_minute()})
+    from status_progress import report_progress
+    from .providers.health import provider_health_snapshot
+    last_provider_check = 0.0
     while True:
         session = session_factory()
         try:
             processed = process_outbox_once(session, provider_factory=provider_factory, worker_id=worker_id)
+            if time.monotonic() - last_provider_check >= 30:
+                last_provider_check = time.monotonic()
+                try:
+                    snapshot = provider_health_snapshot(session, "resend", window_hours=1)
+                    if snapshot["attempts"]:
+                        state = {"HEALTHY": "operational", "DEGRADED": "degraded",
+                                 "CRITICAL": "degraded", "OUTAGE": "outage"}[snapshot["level"]]
+                        report_progress("notifications-email", state)
+                except Exception:
+                    session.rollback()
+                    logger.warning("Email delivery status evidence unavailable")
             if processed:
                 wait = governor.wait_seconds("africas_talking")
                 if wait > 0:

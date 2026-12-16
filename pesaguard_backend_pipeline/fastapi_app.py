@@ -225,5 +225,17 @@ app.mount(
     _RestoreMountPrefix(WSGIMiddleware(_webhook_gateway.app), "/webhook"),
 )
 
+@app.get("/status-probes/webhook", include_in_schema=False)
+def webhook_status_probe():
+    """Non-mutating proof that the actual gateway handlers are registered."""
+    required = {"/webhook/mpesa/confirmation", "/webhook/mpesa/validation"}
+    registered = {rule.rule for rule in _webhook_gateway.app.url_map.iter_rules()
+                  if "POST" in rule.methods}
+    state = required <= registered and _webhook_gateway.ingestion_service is not None
+    return JSONResponse({"status": "ok" if state else "unavailable"},
+                        status_code=200 if state else 503,
+                        headers={"Cache-Control": "no-store"})
+
+
 # The dashboard Flask application owns the remaining dashboard API routes.
 app.mount("/", WSGIMiddleware(create_dashboard_app()))

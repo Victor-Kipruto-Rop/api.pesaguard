@@ -36,6 +36,7 @@ SITE_PROBES = (
     ("developer-platform", "Developer Platform", "https://docs.pesaguard.co.ke/"),
     ("documentation", "Documentation", "https://docs.pesaguard.co.ke/"),
     ("status-site", "Status Website", STATUS_SITE_URL),
+    ("webhook-readiness", "Webhook gateway readiness", "https://api.pesaguard.co.ke/status-probes/webhook"),
 )
 _SITE_CACHE_SECONDS = 30
 _site_cache_lock = Lock()
@@ -50,7 +51,7 @@ def _probe_site(service_id: str, name: str, url: str) -> dict[str, Any]:
         response = requests.get(url, timeout=(1, 2), allow_redirects=False, stream=True)
         latency_ms = round((monotonic() - started) * 1000, 1)
         try:
-            if 200 <= response.status_code < 400:
+            if response.status_code == 200 or (service_id not in {"api-performance", "webhook-readiness"} and 200 <= response.status_code < 400):
                 status = "degraded" if latency_ms > 1000 else "operational"
             elif response.status_code == 429:
                 status = "degraded"
@@ -67,6 +68,9 @@ def _probe_site(service_id: str, name: str, url: str) -> dict[str, Any]:
         "name": name,
         "status": status,
         "latency": latency_ms,
+        "observedAt": datetime.now(timezone.utc).isoformat(),
+        "source": "https-reachability",
+        "validForSeconds": 60,
         "description": (
             "External API availability and response latency."
             if service_id == "api-performance"
@@ -188,6 +192,9 @@ def build_public_status_payload(health: dict[str, Any]) -> dict[str, Any]:
             "id": check_id,
             "name": name,
             "status": status_map.get(check_status, "unknown"),
+            "observedAt": check.get("observedAt", checked_at) if isinstance(check, dict) else checked_at,
+            "validForSeconds": 240 if check_id == "daraja" else 120,
+            "source": "dependency-probe",
             "description": description,
         })
     services.extend(_site_services())
@@ -696,7 +703,11 @@ def create_public_status_blueprint(
         payload = build_public_status_payload(health)
         from public_status_operations import attach_public_operations, attach_service_heartbeats
         payload = attach_service_heartbeats(payload, session_factory)
-        payload = attach_public_operations(payload, session_factory)
+        payload = attach_public_operations(payload, session_factory, include_developer=False)
+        from status_measurements import finalize_measurements
+        from environment import runtime_environment
+        if runtime_environment() in {"production", "staging"}:
+            payload = finalize_measurements(payload, session_factory)
         code = 200 if payload["overall"]["status"] == "operational" else 503
         return jsonify(payload), code
 

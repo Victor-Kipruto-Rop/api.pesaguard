@@ -38,7 +38,7 @@ DARAJA_OAUTH_URL = os.getenv(
     "DARAJA_OAUTH_URL",
     f"{DARAJA_BASE_URL}/oauth/v1/generate?grant_type=client_credentials",
 )
-DARAJA_CHECK_CACHE_SECONDS = int(os.getenv("PESAGUARD_DARAJA_HEALTH_CACHE_SECONDS", "180"))
+DARAJA_CHECK_CACHE_SECONDS = int(os.getenv("PESAGUARD_DARAJA_HEALTH_CACHE_SECONDS", "60"))
 HEALTH_CHECK_TOTAL_TIMEOUT_SECONDS = 8.0
 _health_check_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="health-check")
 
@@ -173,6 +173,8 @@ def check_daraja_connectivity(timeout: int = 5) -> Dict[str, Any]:
                 result = {"status": "failed", "daraja": {"status": "failed", "error": f"unexpected response (status {response.status_code})"}}
         except Exception as exc:
             result = {"status": "failed", "daraja": {"status": "failed", "error": str(exc)}}
+        from datetime import datetime, timezone
+        result["daraja"]["observedAt"] = datetime.now(timezone.utc).isoformat()
         _daraja_check_cache["result"] = result
         _daraja_check_cache["checked_at"] = now
         return result
