@@ -2504,6 +2504,33 @@ def _organization_lifecycle_restricts_access(user: User) -> bool:
         raise AuthenticationUnavailable("Organization lifecycle state is unavailable") from exc
 
 
+def _workspace_approval_code(organization: Any, submission: Any, user_id: str) -> str | None:
+    """Resolve current approval evidence; a legacy marker cannot override a modern application."""
+    if organization is None or organization.status != "active":
+        return None
+    is_owner = organization.owner_user_id == user_id
+    if submission is not None:
+        if (
+            submission.application_status != "ACTIVE"
+            or submission.provisioning_status != "ACTIVE"
+            or submission.organization_verification_status not in {"VERIFIED", "NOT_REQUIRED"}
+        ):
+            return None
+        return "ACTIVE" if is_owner else "ACTIVE_MEMBERSHIP"
+
+    settings = organization.settings if isinstance(organization.settings, dict) else {}
+    activation = settings.get("activation")
+    activation = activation if isinstance(activation, dict) else {}
+    activated_by = activation.get("activated_by_user_id")
+    if (
+        str(activation.get("status") or "").upper() == "ACTIVE"
+        and isinstance(activated_by, str)
+        and activated_by.strip()
+    ):
+        return "ACTIVE_LEGACY_APPROVAL" if is_owner else "ACTIVE_MEMBERSHIP"
+    return None
+
+
 def _organization_workspace_access_allowed(user: User) -> bool:
     """Require an active organization and completed provisioning for workspace APIs."""
     if getattr(user, "principal_type", "user") == "user" and AuthRBAC.check_permission(user, "manage:all_tenants"):
@@ -2578,24 +2605,13 @@ def _organization_workspace_access_allowed(user: User) -> bool:
             ).first()
             if membership is None:
                 return False
-            if organization.owner_user_id != user.user_id:
-                return True
-
-            settings = organization.settings if isinstance(organization.settings, dict) else {}
-            activation = settings.get("activation")
-            activation = activation if isinstance(activation, dict) else {}
-            if (
-                str(activation.get("status") or "").upper() == "ACTIVE"
-                and bool(str(activation.get("activated_by_user_id") or "").strip())
-            ):
-                return True
 
         submission = session.query(OnboardingSubmission).filter_by(
             tenant_id=user.tenant_id,
             organization_id=organization_id,
-        ).order_by(OnboardingSubmission.created_at.desc()).first()
-        if principal_type == "user" and submission is None:
-            return False
+        ).order_by(OnboardingSubmission.created_at.desc(), OnboardingSubmission.id.desc()).first()
+        if principal_type == "user":
+            return _workspace_approval_code(organization, submission, user.user_id) is not None
         if submission is not None and (
             submission.application_status != "ACTIVE"
             or submission.provisioning_status != "ACTIVE"
