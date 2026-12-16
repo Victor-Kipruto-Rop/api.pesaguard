@@ -1,0 +1,295 @@
+name: pesaguard-observability
+
+x-default-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    restart: unless-stopped
+    logging: *default-logging
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+      - --storage.tsdb.retention.size=5GB
+      - --web.enable-remote-write-receiver
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - ./prometheus/targets:/etc/prometheus/targets:ro
+      - prometheus-data:/prometheus
+    networks: [observability]
+    depends_on:
+      node-exporter:
+        condition: service_started
+      cadvisor:
+        condition: service_started
+      blackbox-exporter:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://localhost:9090/-/healthy"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    mem_limit: 512m
+    cpus: 0.6
+
+  alertmanager:
+    image: prom/alertmanager:v0.35.0
+    restart: unless-stopped
+    logging: *default-logging
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+    volumes:
+      - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager-data:/alertmanager
+    networks:
+      observability: {}
+      public-egress:
+        gw_priority: 1
+    mem_limit: 96m
+    cpus: 0.1
+
+  loki:
+    image: grafana/loki:3.7.8
+    restart: unless-stopped
+    logging: *default-logging
+    command: ["-config.file=/etc/loki/config.yml"]
+    volumes:
+      - ./loki/config.yml:/etc/loki/config.yml:ro
+      - loki-data:/loki
+    networks: [observability]
+    mem_limit: 384m
+    cpus: 0.5
+
+  tempo:
+    image: grafana/tempo:3.1.1
+    restart: unless-stopped
+    logging: *default-logging
+    command: ["-config.file=/etc/tempo/config.yml"]
+    volumes:
+      - ./tempo/config.yml:/etc/tempo/config.yml:ro
+      - tempo-data:/var/tempo
+    networks: [observability]
+    mem_limit: 256m
+    cpus: 0.35
+
+  alloy:
+    image: grafana/alloy:v1.21.3
+    restart: unless-stopped
+    logging: *default-logging
+    command:
+      - run
+      - --server.http.listen-addr=0.0.0.0:12345
+      - --storage.path=/var/lib/alloy/data
+      - /etc/alloy/config.alloy
+    volumes:
+      - ./alloy/config.alloy:/etc/alloy/config.alloy:ro
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
+      - alloy-data:/var/lib/alloy/data
+    networks: [observability, telemetry-ingest]
+    ports:
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:4318:4318"
+    depends_on:
+      loki:
+        condition: service_started
+      tempo:
+        condition: service_started
+      prometheus:
+        condition: service_healthy
+    mem_limit: 256m
+    cpus: 0.3
+
+  grafana:
+    image: grafana/grafana:13.3.1
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:?Set GRAFANA_ADMIN_USER in monitoring/.env}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD in monitoring/.env}
+      GF_SECURITY_SECRET_KEY: ${GRAFANA_SECRET_KEY:?Set GRAFANA_SECRET_KEY in monitoring/.env}
+      GF_SECURITY_DISABLE_GRAVATAR: "true"
+      GF_SECURITY_COOKIE_HTTPONLY: "true"
+      GF_SECURITY_STRICT_TRANSPORT_SECURITY: "true"
+      GF_SECURITY_CONTENT_SECURITY_POLICY: "true"
+      GF_SERVER_ENFORCE_DOMAIN: "true"
+      GF_SERVER_ROOT_URL: ${GRAFANA_ROOT_URL:-https://monitoring.pesaguard.co.ke/}
+      GF_SERVER_DOMAIN: ${GRAFANA_DOMAIN:-monitoring.pesaguard.co.ke}
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_AUTH_BASIC_ENABLED: "true"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_USERS_ALLOW_ORG_CREATE: "false"
+      GF_USERS_DEFAULT_THEME: "light"
+      GF_SECURITY_COOKIE_SECURE: "true"
+      GF_SECURITY_COOKIE_SAMESITE: "lax"
+      GF_LOG_MODE: console
+      GF_METRICS_ENABLED: "true"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "127.0.0.1:3000:3000"
+    networks: [observability, pesaguard-edge]
+    depends_on:
+      prometheus:
+        condition: service_healthy
+      loki:
+        condition: service_started
+      tempo:
+        condition: service_started
+      alertmanager:
+        condition: service_started
+    mem_limit: 256m
+    cpus: 0.35
+
+  node-exporter:
+    image: prom/node-exporter:v1.12.1
+    restart: unless-stopped
+    logging: *default-logging
+    command:
+      - --path.rootfs=/host
+      - --path.procfs=/host/proc
+      - --path.sysfs=/host/sys
+      - --collector.filesystem.mount-points-exclude=^/(dev|proc|sys|var/lib/docker/.+|var/lib/kubelet/.+)($|/)
+    volumes:
+      - /:/host:ro,rslave
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+    networks: [observability]
+    mem_limit: 64m
+    cpus: 0.1
+
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:v0.60.6
+    restart: unless-stopped
+    logging: *default-logging
+    privileged: true
+    devices:
+      - /dev/kmsg
+    volumes:
+      - /:/rootfs:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /sys:/sys:ro
+      - /var/lib/docker:/var/lib/docker:ro
+      - /dev/disk:/dev/disk:ro
+    networks: [observability]
+    command:
+      - --docker_only=true
+      - --housekeeping_interval=30s
+      - --event_storage_event_limit=default=0
+      - --event_storage_age_limit=default=0
+    mem_limit: 128m
+    cpus: 0.2
+
+  blackbox-exporter:
+    image: prom/blackbox-exporter:v0.29.1
+    restart: unless-stopped
+    logging: *default-logging
+    command: ["--config.file=/etc/blackbox/blackbox.yml"]
+    volumes:
+      - ./blackbox/blackbox.yml:/etc/blackbox/blackbox.yml:ro
+    networks:
+      observability: {}
+      public-egress:
+        gw_priority: 1
+    mem_limit: 64m
+    cpus: 0.1
+
+  status-metrics-proxy:
+    image: nginxinc/nginx-unprivileged:1.28-alpine
+    profiles: ["status-metrics"]
+    restart: unless-stopped
+    logging: *default-logging
+    volumes:
+      - ./nginx/status-metrics-proxy.conf:/etc/nginx/conf.d/default.conf:ro
+    networks: [observability, status-metrics]
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    mem_limit: 32m
+    cpus: 0.1
+
+  external-heartbeat:
+    image: python:3.12-alpine
+    profiles: ["external-heartbeat"]
+    restart: unless-stopped
+    logging: *default-logging
+    command: ["python", "-u", "/opt/pesaguard/external_heartbeat.py"]
+    environment:
+      MONITORING_EXTERNAL_HEARTBEAT_URL: ${MONITORING_EXTERNAL_HEARTBEAT_URL:-}
+    volumes:
+      - ../scripts/monitoring/external_heartbeat.py:/opt/pesaguard/external_heartbeat.py:ro
+    networks:
+      observability: {}
+      public-egress:
+        gw_priority: 1
+    depends_on:
+      prometheus: {condition: service_healthy}
+      alertmanager: {condition: service_started}
+    read_only: true
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    mem_limit: 32m
+    cpus: 0.1
+
+  postgres-exporter:
+    image: prometheuscommunity/postgres-exporter:v0.20.1
+    restart: unless-stopped
+    logging: *default-logging
+    profiles: ["data-services"]
+    environment:
+      DATA_SOURCE_URI: ${POSTGRES_EXPORTER_DATA_SOURCE_URI:-}
+      DATA_SOURCE_USER: ${POSTGRES_EXPORTER_USER:-}
+      DATA_SOURCE_PASS: ${POSTGRES_EXPORTER_PASSWORD:-}
+    networks: [observability, telemetry-ingest]
+    mem_limit: 96m
+    cpus: 0.1
+
+  redis-exporter:
+    image: oliver006/redis_exporter:v1.93.0
+    restart: unless-stopped
+    logging: *default-logging
+    profiles: ["data-services"]
+    environment:
+      REDIS_ADDR: ${REDIS_EXPORTER_REDIS_ADDR:-redis://redis:6379}
+      REDIS_PASSWORD: ${REDIS_EXPORTER_PASSWORD:-}
+    networks: [observability, telemetry-ingest]
+    mem_limit: 64m
+    cpus: 0.1
+
+networks:
+  # Internal monitoring backplane. Application containers are not attached.
+  observability:
+    driver: bridge
+    internal: true
+  # Only egress-dependent components (Blackbox probes and SMTP alerts) join.
+  public-egress:
+    driver: bridge
+  # Only trusted apps send OTLP here; Alloy is the gateway into observability.
+  telemetry-ingest:
+    name: pesaguard-telemetry
+    external: true
+  # Join the application edge network only for the authenticated Grafana reverse proxy.
+  pesaguard-edge:
+    name: pesaguard_edge
+    external: true
+  # A narrow metrics proxy bridges this network; Prometheus stays on observability.
+  status-metrics:
+    name: pesaguard-status-metrics
+    external: true
+
+volumes:
+  prometheus-data:
+  alertmanager-data:
+  loki-data:
+  tempo-data:
+  alloy-data:
+  grafana-data:

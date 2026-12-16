@@ -23,14 +23,17 @@ from pesaguard_backend_pipeline.action_audit import ActionAuditRecord, persist_a
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from pesaguard_backend_pipeline.models import (
+    MpesaCallbackInboxEvent,
     MpesaIntegration,
     Organization,
     PaymentProvider,
+    Transaction,
     UserAccount,
 )
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
+_MAX_INGESTION_EVIDENCE_EVENTS = 50
 _SECRET_FIELDS = (
     "consumer_key",
     "consumer_secret",
@@ -273,14 +276,15 @@ class MpesaConfigurationService:
         providers = query.order_by(
             PaymentProvider.updated_at.desc(), PaymentProvider.id.desc()
         ).all()
-        if account_type is None:
-            return providers[0] if providers else None
         return next(
             (
                 provider
                 for provider in providers
-                if str((provider.account_configuration or {}).get("account_type") or "PAYBILL")
-                == account_type
+                if (
+                    account_type is None
+                    or str((provider.account_configuration or {}).get("account_type") or "PAYBILL")
+                    == account_type
+                )
                 and (
                     environment is None
                     or str((provider.api_configuration or {}).get("environment") or "sandbox")
@@ -443,6 +447,7 @@ class MpesaConfigurationService:
                 },
                 "callbackUrls": {},
                 "callbackStatus": "not_registered",
+                "transactionIngestionStatus": "not_observed",
                 "status": "not_configured",
                 "environmentCredentialsAvailable": self._has_local_sandbox_credentials(),
                 "draftSaved": False,
@@ -492,6 +497,7 @@ class MpesaConfigurationService:
                 environment, str(account.get("callback_url") or "")
             ),
             "callbackStatus": callback_status,
+            "transactionIngestionStatus": "not_observed",
             "status": status,
             "environmentCredentialsAvailable": (
                 environment == "sandbox" and self._has_local_sandbox_credentials()
@@ -503,6 +509,85 @@ class MpesaConfigurationService:
             "autoReconciliation": account.get("auto_reconciliation", True) is not False,
         }
 
+    @staticmethod
+    def _transaction_ingestion_status(session: Session, provider: PaymentProvider) -> str:
+        """Require current, scope-matched callback and ledger evidence; return no customer data."""
+        health = provider.health_details or {}
+        environment = (provider.api_configuration or {}).get("environment")
+        shortcode = (provider.account_configuration or {}).get("shortcode")
+        if (
+            provider.status != "active"
+            or provider.connection_status != "connected"
+            or health.get("check") != "daraja_callback_registration"
+            or health.get("environment") != environment
+            or health.get("callback_status") != "received"
+            or environment not in {"sandbox", "production"}
+            or not provider.organization_id
+            or not shortcode
+        ):
+            return "not_observed"
+        # The generic provider health API can change connection_checked_at.
+        # Only the successful Daraja registration marker may start this window.
+        registered_at = health.get("callback_registered_at") or health.get("checked_at")
+        if not isinstance(registered_at, str):
+            return "not_observed"
+        try:
+            checked_at = datetime.fromisoformat(registered_at)
+        except ValueError:
+            return "not_observed"
+        if checked_at.utcoffset() is None:
+            return "not_observed"
+
+        integration_id = (
+            session.query(MpesaIntegration.id)
+            .filter_by(
+                provider_id=provider.id,
+                tenant_id=provider.tenant_id,
+                organization_id=provider.organization_id,
+                environment=environment,
+                shortcode=shortcode,
+            )
+            .scalar()
+        )
+        if not integration_id:
+            return "not_observed"
+        # The tenant/status/received_at index supplies recent candidates. Limit
+        # ledger lookups even with a high-volume or historically messy account.
+        evidence = (
+            session.query(
+                MpesaCallbackInboxEvent.provider_transaction_id,
+                MpesaCallbackInboxEvent.received_at,
+            )
+            .filter(
+                MpesaCallbackInboxEvent.tenant_id == provider.tenant_id,
+                MpesaCallbackInboxEvent.organization_id == provider.organization_id,
+                MpesaCallbackInboxEvent.integration_id == integration_id,
+                MpesaCallbackInboxEvent.environment == environment,
+                MpesaCallbackInboxEvent.provider_account_scope == f"{environment}:{integration_id}",
+                MpesaCallbackInboxEvent.status == "processed",
+                MpesaCallbackInboxEvent.received_at >= checked_at,
+            )
+            .order_by(MpesaCallbackInboxEvent.received_at.desc())
+            .limit(_MAX_INGESTION_EVIDENCE_EVENTS)
+            .subquery()
+        )
+        transaction = (
+            session.query(Transaction.id)
+            .join(evidence, evidence.c.provider_transaction_id == Transaction.provider_transaction_id)
+            .filter(
+                Transaction.tenant_id == provider.tenant_id,
+                Transaction.organization_id == provider.organization_id,
+                Transaction.provider == "mpesa",
+                Transaction.provider_account_id == integration_id,
+                Transaction.business_short_code == shortcode,
+                Transaction.created_at >= evidence.c.received_at,
+                Transaction.status.notin_(("FAILED", "REJECTED")),
+                Transaction.lifecycle_stage.notin_(("DELETED", "QUARANTINED")),
+            )
+            .first()
+        )
+        return "recorded" if transaction is not None else "not_observed"
+
     def get(
         self,
         tenant_id: str,
@@ -513,13 +598,29 @@ class MpesaConfigurationService:
     ) -> dict[str, Any]:
         session = self.session_factory()
         try:
-            return self._public(
-                self._find(
-                    session, tenant_id, account_type, environment, organization_id
-                ),
-                tenant_id,
-                account_type,
+            provider = self._find(
+                session, tenant_id, account_type, environment, organization_id
             )
+            result = self._public(provider, tenant_id, account_type)
+            if provider is None:
+                if environment is not None:
+                    result["environment"] = environment
+                    if environment != "sandbox":
+                        result["environmentCredentialsAvailable"] = False
+            else:
+                try:
+                    result["transactionIngestionStatus"] = self._transaction_ingestion_status(
+                        session, provider
+                    )
+                except SQLAlchemyError as error:
+                    # Missing/temporarily unavailable evidence must not break the
+                    # setup screen or be mistaken for a recorded transaction.
+                    logger.warning(
+                        "M-Pesa transaction ingestion evidence unavailable (error_type=%s).",
+                        type(error).__name__,
+                    )
+                    result["transactionIngestionStatus"] = "unavailable"
+            return result
         finally:
             session.close()
 
@@ -833,6 +934,14 @@ class MpesaConfigurationService:
                     "Choose Sandbox or Production before testing the connection.",
                     400,
                 )
+            environment_label = "Sandbox" if environment == "sandbox" else "Production"
+            callback_guidance = (
+                "Check that the callback address is publicly reachable over HTTPS "
+                "(use a secure public HTTPS tunnel for local Sandbox testing) "
+                "and that the shortcode supports C2B in Sandbox."
+                if environment == "sandbox"
+                else "Check your production HTTPS callback address and confirm the live shortcode is approved for C2B."
+            )
             configured_environment = (provider.api_configuration or {}).get("environment")
             if configured_environment != environment:
                 raise MpesaConfigurationError(
@@ -898,7 +1007,12 @@ class MpesaConfigurationService:
             else:
                 raise MpesaConfigurationError(
                     "configuration_incomplete",
-                    "Add the Sandbox Consumer Key and Consumer Secret, or configure them in the local API environment.",
+                    (
+                        "Add the Sandbox Consumer Key and Consumer Secret. "
+                        "Local development may use explicitly configured Sandbox credentials."
+                        if environment == "sandbox"
+                        else "Add the Production Consumer Key and Consumer Secret from your approved Daraja application."
+                    ),
                 )
         finally:
             session.close()
@@ -938,7 +1052,7 @@ class MpesaConfigurationService:
             if not isinstance(registration, dict) or str(registration.get("ResponseCode")) != "0":
                 raise MpesaConfigurationError(
                     "c2b_callback_registration_failed",
-                    "Daraja could not register these payment notifications. Check that the callback address is a public HTTPS tunnel and that this shortcode supports C2B in the selected environment.",
+                    f"Daraja could not register {environment_label} C2B callbacks. {callback_guidance}",
                     502,
                 )
         except MpesaConfigurationError:
@@ -946,28 +1060,31 @@ class MpesaConfigurationService:
         except HTTPError as error:
             if phase == "oauth" and error.code in {401, 403}:
                 code = "daraja_credentials_rejected"
-                message = "Daraja Sandbox did not accept these credentials. Check that the Consumer Key and Consumer Secret are for Sandbox."
+                message = (
+                    f"Daraja {environment_label} did not accept these credentials. "
+                    f"Check that the Consumer Key and Consumer Secret are for {environment_label}."
+                )
             elif phase == "callback_registration":
                 code = "c2b_callback_registration_failed"
-                message = "Daraja could not register these payment notifications. Check that the callback address is a public HTTPS tunnel and that this shortcode supports C2B in the selected environment."
+                message = f"Daraja could not register {environment_label} C2B callbacks. {callback_guidance}"
             else:
                 code = "daraja_unavailable"
-                message = "Daraja Sandbox could not complete the connection check. Check the credentials and try again."
+                message = f"Daraja {environment_label} could not complete the connection check. Try again shortly."
             raise MpesaConfigurationError(code, message, 502) from None
         except (URLError, TimeoutError, OSError):
             code = "daraja_unavailable" if phase == "oauth" else "c2b_callback_registration_failed"
             message = (
-                "Daraja Sandbox could not be reached. Check the credentials and try again."
+                f"Daraja {environment_label} could not be reached. Try again shortly."
                 if phase == "oauth"
-                else "Daraja could not reach the payment notification address. Check that it is a public HTTPS tunnel and try again."
+                else f"Daraja could not register {environment_label} C2B callbacks. {callback_guidance}"
             )
             raise MpesaConfigurationError(code, message, 502) from None
         except (ValueError, TypeError, json.JSONDecodeError):
             code = "daraja_response_invalid" if phase == "oauth" else "c2b_callback_registration_failed"
             message = (
-                "Daraja returned an unexpected response. Check the Sandbox credentials and try again."
+                f"Daraja {environment_label} returned an unexpected response. Try again shortly."
                 if phase == "oauth"
-                else "Daraja could not register these payment notifications. Check the callback address and try again."
+                else f"Daraja could not register {environment_label} C2B callbacks. {callback_guidance}"
             )
             raise MpesaConfigurationError(
                 code,
@@ -1024,6 +1141,7 @@ class MpesaConfigurationService:
                 "environment": environment,
                 "callback_status": "registered",
                 "callback_auth_mode": "token",
+                "callback_registered_at": provider.connection_checked_at.isoformat(),
                 "checked_at": provider.connection_checked_at.isoformat(),
             }
             provider.updated_at = provider.connection_checked_at
@@ -1051,8 +1169,8 @@ class MpesaConfigurationService:
                             "connection_confirmation": "Daraja accepted the credentials and registered C2B callbacks.",
                             "validation_timestamp": provider.connection_checked_at,
                             "successfully_validated_capabilities": "C2B confirmation and validation callbacks.",
-                            "integration_status": "Connected.",
-                            "next_steps": "Monitor callback delivery and complete a test transaction.",
+                            "integration_status": "Callbacks registered; transaction ingestion not yet confirmed.",
+                            "next_steps": "Wait for an authenticated C2B confirmation and verify that it is recorded.",
                         },
                     )
             session.commit()

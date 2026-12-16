@@ -127,6 +127,26 @@ def test_mpesa_encryption_key_is_scoped_to_services_that_decrypt_credentials():
     assert service_values("migrate", values) == {"PESAGUARD_MIGRATION_METADATA_ONLY": "1"}
 
 
+def test_email_delivery_keyring_reaches_only_issuance_and_reminder_services():
+    from infra.service_env import SERVICE_NAMES, service_values
+
+    keyring = {
+        "PESAGUARD_EMAIL_DELIVERY_ENCRYPTION_KEY": "synthetic-current",
+        "PESAGUARD_EMAIL_DELIVERY_KEY_VERSION": "2",
+        "PESAGUARD_EMAIL_DELIVERY_ENCRYPTION_KEY_PREVIOUS": "synthetic-previous",
+        "PESAGUARD_EMAIL_DELIVERY_KEY_PREVIOUS_VERSION": "1",
+    }
+    unrelated_name = "PESAGUARD_EMAIL_DELIVERY_UNRELATED"
+    values = {**keyring, unrelated_name: "must not propagate to workers"}
+    authorized = {"dashboard_api", "workflow_scheduler", "communications_worker"}
+    for service in SERVICE_NAMES:
+        scoped = service_values(service, values)
+        keyring_values = {name: scoped[name] for name in keyring if name in scoped}
+        assert keyring_values == (keyring if service in authorized else {})
+        if service != "dashboard_api":
+            assert unrelated_name not in scoped
+
+
 def test_payload_encryption_keys_reach_only_services_that_encrypt_or_decrypt_payloads():
     sys.path.insert(0, str(ROOT))
     from infra.service_env import service_values
@@ -581,6 +601,37 @@ def test_production_compose_scopes_secrets_authenticates_redis_and_persists_impo
         for name in ("dashboard_api", "rq_worker")
     )
     assert not list((ROOT / "infra/docker/runtime-env").glob("run-*"))
+
+
+@pytest.mark.skipif(not shutil.which("docker"), reason="Docker CLI unavailable")
+def test_opt_in_vps_observability_uses_separate_telemetry_network(deployment):
+    result = invoke(
+        deployment,
+        "compose",
+        "--",
+        "-f",
+        str(COMPOSE / "docker-compose.yml"),
+        "-f",
+        str(COMPOSE / "docker-compose.production.yml"),
+        "-f",
+        str(COMPOSE / "docker-compose.vps.yml"),
+        "-f",
+        str(COMPOSE / "docker-compose.vps-observability.yml"),
+        "--profile",
+        "full-stack",
+        "config",
+        "--format",
+        "json",
+    )
+    assert result.returncode == 0, result.stderr
+    services = json.loads(result.stdout)["services"]
+    for name in ("dashboard_api", "reconciliation_job", "workflow_scheduler",
+                 "rq_worker", "communications_worker"):
+        service = services[name]
+        assert service["environment"]["OTEL_EXPORTER_OTLP_ENDPOINT"] == "http://alloy:4317"
+        assert set(service["networks"]) == {"default", "pesaguard-telemetry"}
+    for name in ("prometheus", "alertmanager", "grafana", "jaeger", "otel_collector"):
+        assert services[name]["profiles"] == ["full-stack"]
 
 
 @pytest.mark.skipif(not shutil.which("docker"), reason="Docker CLI unavailable")

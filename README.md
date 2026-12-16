@@ -6,6 +6,10 @@ Real-time M-Pesa reconciliation and anomaly detection for SACCOs, e-commerce ope
 
 The repository contains the production application, migrations, Docker deployment, readiness checks, backup tooling, and CI/CD workflows. It must still pass the staging deployment gate before live payment traffic is enabled.
 
+## Monitoring and alerts
+
+Application metrics and business alert rules live in [`monitoring/`](monitoring/). The independent VPS Prometheus, Grafana, Loki, Tempo, Alertmanager and Better Stack configuration lives in [`ops/observability/`](ops/observability/README.md). It has its own Compose project and deployment commands, so an API process outage does not stop the monitor. AWS CloudWatch alarms and SNS topics remain with the AWS Terraform state in the infrastructure repository.
+
 ## Technology stack
 
 - Python 3.12

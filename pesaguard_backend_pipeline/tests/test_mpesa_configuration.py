@@ -10,9 +10,11 @@ from action_audit import Base as AuditBase
 from models import (
     Base,
     MpesaCallbackEndpoint,
+    MpesaCallbackInboxEvent,
     MpesaServiceConfiguration,
     Organization,
     PaymentProvider,
+    Transaction,
     UserAccount,
 )
 from mpesa_configuration import MpesaConfigurationError, MpesaConfigurationService
@@ -22,6 +24,7 @@ from pesaguard_backend_pipeline.communications.models import (
     CommunicationOutboxEntry,
 )
 from sqlalchemy import create_engine
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 
 
@@ -467,7 +470,16 @@ def test_local_environment_credentials_do_not_mix_live_endpoint_with_sandbox(
     assert service._local_sandbox_credentials() is None
 
 
-def test_sandbox_authentication_failure_has_safe_actionable_error(mpesa_service):
+@pytest.mark.parametrize(
+    ("environment", "host", "label", "wrong_label"),
+    [
+        ("sandbox", "sandbox.safaricom.co.ke", "Sandbox", "Production"),
+        ("production", "api.safaricom.co.ke", "Production", "Sandbox"),
+    ],
+)
+def test_environment_authentication_failure_has_safe_actionable_error(
+    mpesa_service, environment, host, label, wrong_label
+):
     service, _ = mpesa_service
     _save(
         service,
@@ -477,14 +489,14 @@ def test_sandbox_authentication_failure_has_safe_actionable_error(mpesa_service)
             "account_type": "PAYBILL",
             "shortcode": "600001",
             "business_identifier_name": "Test Merchants",
-            "environment": "sandbox",
+            "environment": environment,
             "consumer_key": "do-not-log-consumer-key",
             "consumer_secret": "do-not-log-consumer-secret",
         },
     )
 
     def rejected_authentication(request, _timeout):
-        assert "sandbox.safaricom.co.ke" in request.full_url
+        assert urlsplit(request.full_url).hostname == host
         raise HTTPError(request.full_url, 401, "provider response must not escape", {}, None)
 
     service.request_url = rejected_authentication
@@ -492,13 +504,14 @@ def test_sandbox_authentication_failure_has_safe_actionable_error(mpesa_service)
         service.test_connection(
             "tenant-a",
             "test-admin",
-            environment="sandbox",
+            environment=environment,
             account_type="PAYBILL",
             organization_id="org-a",
         )
 
     assert error.value.code == "daraja_credentials_rejected"
-    assert "Sandbox" in str(error.value)
+    assert label in str(error.value)
+    assert wrong_label not in str(error.value)
     assert "do-not-log-consumer-key" not in str(error.value)
     assert "do-not-log-consumer-secret" not in str(error.value)
     assert "provider response must not escape" not in str(error.value)
@@ -1114,3 +1127,174 @@ def test_mpesa_connection_test_rejects_environment_mismatch_without_network_call
 
     assert error.value.code == "environment_mismatch"
     assert error.value.status_code == 409
+
+
+def _configured_ingestion_evidence(mpesa_service, environment):
+    service, factory = mpesa_service
+    observed_at = datetime.now(timezone.utc)
+    provider = _save(
+        service, "tenant-a", "test-admin",
+        {
+            "account_type": "PAYBILL",
+            "shortcode": "600001",
+            "business_identifier_name": "Synthetic evidence",
+            "environment": environment,
+            "consumer_key": "test-consumer-key",
+            "consumer_secret": "test-consumer-secret",
+        },
+        draft=True,
+    )
+    integration = MpesaIntegrationService(factory, service).sync_provider(
+        "tenant-a", provider["id"], organization_id="org-a",
+    )
+    with factory() as session:
+        row = session.get(PaymentProvider, provider["id"])
+        row.status = "active"
+        row.connection_status = "connected"
+        registration_at = observed_at - timedelta(minutes=1)
+        # Deliberately newer: the generic provider health API may update this.
+        row.connection_checked_at = observed_at + timedelta(minutes=1)
+        row.health_details = {
+            "check": "daraja_callback_registration",
+            "environment": environment,
+            "callback_status": "received",
+            "callback_registered_at": registration_at.isoformat(),
+            "checked_at": registration_at.isoformat(),
+        }
+        session.commit()
+    return integration["id"], observed_at
+
+
+@pytest.mark.parametrize("environment", ["sandbox", "production"])
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "recorded",
+        "receipt_only",
+        "processed_without_record",
+        "different_receipt",
+        "different_transaction_tenant",
+        "different_transaction_organization",
+        "different_transaction_integration",
+        "different_callback_environment",
+        "different_callback_integration",
+        "before_registration",
+        "without_registration",
+        "legacy_registration_marker",
+        "transaction_before_callback",
+        "failed_transaction",
+        "quarantined_transaction",
+    ],
+)
+def test_ingestion_status_requires_current_scoped_callback_and_ledger_evidence(
+    mpesa_service, environment, scenario
+):
+    service, factory = mpesa_service
+    integration, observed_at = _configured_ingestion_evidence(mpesa_service, environment)
+    reference = "SYNTHETIC-RECEIPT"
+    other_environment = "production" if environment == "sandbox" else "sandbox"
+    event_environment = other_environment if scenario == "different_callback_environment" else environment
+    event_integration = "other-integration" if scenario == "different_callback_integration" else integration
+    arrival = (
+        observed_at - timedelta(minutes=2)
+        if scenario == "before_registration" else observed_at
+    )
+    recorded_at = (
+        arrival - timedelta(seconds=1)
+        if scenario == "transaction_before_callback" else arrival + timedelta(seconds=1)
+    )
+    with factory() as session:
+        if scenario in {"without_registration", "legacy_registration_marker"}:
+            row = session.query(PaymentProvider).filter_by(tenant_id="tenant-a").one()
+            health = dict(row.health_details)
+            health.pop("callback_registered_at")
+            if scenario == "without_registration":
+                health["check"] = "generic_health_check"
+            row.health_details = health
+        session.add(MpesaCallbackInboxEvent(
+            tenant_id="tenant-a",
+            organization_id="org-a",
+            integration_id=event_integration,
+            environment=event_environment,
+            provider_account_scope=f"{event_environment}:{event_integration}",
+            provider_transaction_id=reference,
+            payload_hash="a" * 64,
+            payload_ciphertext="unused-encrypted-evidence",
+            status="pending" if scenario == "receipt_only" else "processed",
+            received_at=arrival,
+        ))
+        if scenario != "processed_without_record":
+            transaction_reference = "OTHER-RECEIPT" if scenario == "different_receipt" else reference
+            session.add(Transaction(
+                tenant_id="tenant-b" if scenario == "different_transaction_tenant" else "tenant-a",
+                organization_id="org-b" if scenario == "different_transaction_organization" else "org-a",
+                provider_account_id=(
+                    "other-integration" if scenario == "different_transaction_integration" else integration
+                ),
+                provider="mpesa",
+                trans_id=transaction_reference,
+                provider_transaction_id=transaction_reference,
+                trans_amount=1,
+                currency="KES",
+                msisdn="synthetic-phone",
+                business_short_code="600001",
+                trans_time="20260101000000",
+                raw_payload={"synthetic": True},
+                status="FAILED" if scenario == "failed_transaction" else "RECEIVED",
+                lifecycle_stage="QUARANTINED" if scenario == "quarantined_transaction" else "STORED",
+                created_at=recorded_at,
+            ))
+        session.commit()
+
+    record = service.get("tenant-a", "PAYBILL", environment, organization_id="org-a")
+    expected = "recorded" if scenario in {"recorded", "legacy_registration_marker"} else "not_observed"
+    assert record["callbackStatus"] == "received"
+    assert record["transactionIngestionStatus"] == expected
+    assert reference not in str(record)
+    assert "synthetic-phone" not in str(record)
+    assert "unused-encrypted-evidence" not in str(record)
+
+
+def test_ingestion_status_unavailable_leaves_the_configuration_readable(mpesa_service, monkeypatch):
+    service, _ = mpesa_service
+    _configured_ingestion_evidence(mpesa_service, "production")
+
+    def failed_query(*_args):
+        raise OperationalError("query", {}, Exception("sensitive database detail"))
+
+    monkeypatch.setattr(service, "_transaction_ingestion_status", failed_query)
+    record = service.get("tenant-a", "PAYBILL", "production", organization_id="org-a")
+    assert record["environment"] == "production"
+    assert record["transactionIngestionStatus"] == "unavailable"
+    assert "sensitive database detail" not in str(record)
+
+
+def test_environment_only_configuration_lookup_never_returns_another_environment(mpesa_service, monkeypatch):
+    service, _ = mpesa_service
+    monkeypatch.setattr(service, "_has_local_sandbox_credentials", lambda: True)
+    empty_live = service.get("tenant-a", environment="production", organization_id="org-a")
+    assert empty_live["environment"] == "production"
+    assert empty_live["id"] == ""
+    assert empty_live["environmentCredentialsAvailable"] is False
+    assert empty_live["transactionIngestionStatus"] == "not_observed"
+
+    saved = _save(
+        service, "tenant-a", "test-admin",
+        {
+            "account_type": "PAYBILL",
+            "shortcode": "600001",
+            "business_identifier_name": "Test Sandbox",
+            "environment": "sandbox",
+            "consumer_key": "sandbox-key",
+            "consumer_secret": "sandbox-secret",
+        },
+        draft=True,
+    )
+    live = service.get("tenant-a", environment="production", organization_id="org-a")
+    assert live["environment"] == "production"
+    assert live["id"] == ""
+    assert live["credentialsConfigured"]["consumerKey"] is False
+    assert live["environmentCredentialsAvailable"] is False
+    sandbox = service.get("tenant-a", environment="sandbox", organization_id="org-a")
+    assert sandbox["id"] == saved["id"]
+    assert sandbox["environment"] == "sandbox"

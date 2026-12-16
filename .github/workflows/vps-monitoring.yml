@@ -1,0 +1,88 @@
+name: VPS monitoring configuration
+
+'on':
+  pull_request:
+    paths:
+      - "ops/observability/**"
+      - ".github/workflows/vps-monitoring.yml"
+  push:
+    branches: [main]
+    paths:
+      - "ops/observability/**"
+      - ".github/workflows/vps-monitoring.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: ops/observability
+
+jobs:
+  validate:
+    name: Validate monitoring configuration
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install monitoring test dependencies
+        run: python3 -m pip install --quiet pytest pyyaml
+      - name: Run heartbeat and provisioning tests
+        run: make test
+      - name: Validate Docker Compose configuration
+        run: docker compose --env-file monitoring/.env.example -f monitoring/compose.yaml config --quiet
+      - name: Validate optional exporter Compose profile
+        run: docker compose --env-file monitoring/.env.example -f monitoring/compose.yaml --profile data-services config --quiet
+      - name: Validate Status metrics proxy isolation
+        run: |
+          docker compose --env-file monitoring/.env.example -f monitoring/compose.yaml --profile status-metrics config --format json | python3 -c '
+          import json, sys
+          services = json.load(sys.stdin)["services"]
+          assert "status-metrics" not in services["prometheus"]["networks"]
+          assert set(services["status-metrics-proxy"]["networks"]) == {"observability", "status-metrics"}
+          '
+          docker run --rm --entrypoint nginx -v "$PWD/monitoring/nginx/status-metrics-proxy.conf:/etc/nginx/conf.d/default.conf:ro" nginxinc/nginx-unprivileged:1.28-alpine -t
+      - name: Render Prometheus file-discovery targets
+        run: python3 scripts/monitoring/render-targets.py
+      - name: Validate Prometheus configuration and alert rules
+        run: |
+          docker run --rm --entrypoint /bin/promtool -v "$PWD/monitoring/prometheus:/etc/prometheus:ro" prom/prometheus:v3.16.0 check config /etc/prometheus/prometheus.yml
+          docker run --rm --entrypoint /bin/promtool -v "$PWD/monitoring/prometheus:/etc/prometheus:ro" prom/prometheus:v3.16.0 check rules /etc/prometheus/alerts.yml
+          docker run --rm --entrypoint /bin/promtool -v "$PWD/monitoring/prometheus:/etc/prometheus:ro" prom/prometheus:v3.16.0 test rules /etc/prometheus/alert-tests.yml
+      - name: Render safe default Alertmanager configuration
+        run: python3 scripts/monitoring/render-alertmanager-config.py
+      - name: Validate Alertmanager configuration
+        run: docker run --rm --user 0:0 --entrypoint /bin/amtool -v "$PWD/monitoring/alertmanager:/etc/alertmanager:ro" prom/alertmanager:v0.35.0 check-config /etc/alertmanager/alertmanager.yml
+      - name: Validate Loki, Tempo and Alloy native configurations
+        run: |
+          docker run --rm --entrypoint /usr/bin/loki -v "$PWD/monitoring/loki/config.yml:/etc/loki/config.yml:ro" grafana/loki:3.7.8 -config.file=/etc/loki/config.yml -verify-config=true
+          docker run --rm --entrypoint /tempo -v "$PWD/monitoring/tempo/config.yml:/etc/tempo/config.yml:ro" grafana/tempo:3.1.1 --config.file=/etc/tempo/config.yml --config.verify --config.verify-errors-only
+          docker run --rm --entrypoint /bin/alloy -v "$PWD/monitoring/alloy/config.alloy:/etc/alloy/config.alloy:ro" grafana/alloy:v1.21.3 validate --stability.level=generally-available /etc/alloy/config.alloy
+      - name: Test production environment validation
+        run: |
+          trap 'rm -f monitoring/.env' EXIT
+          python3 - <<'PY'
+          import secrets
+          from pathlib import Path
+          path = Path("monitoring/.env")
+          path.write_text(
+              "GRAFANA_ADMIN_USER=pesaguard-ci-admin\n"
+              f"GRAFANA_ADMIN_PASSWORD={secrets.token_urlsafe(48)}\n"
+              f"GRAFANA_SECRET_KEY={secrets.token_urlsafe(48)}\n"
+              "ALERT_EMAIL_FROM=\nALERT_EMAIL_TO=\nRESEND_SMTP_PASSWORD=\n",
+              encoding="utf-8",
+          )
+          path.chmod(0o600)
+          PY
+          python3 scripts/monitoring/validate-env.py
+      - name: Validate YAML and JSON files
+        run: |
+          python3 -m pip install --quiet pyyaml
+          python3 scripts/monitoring/validate-yaml.py
+      - name: Validate shell and Python scripts
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes shellcheck
+          bash -n scripts/monitoring/*.sh
+          shellcheck scripts/monitoring/*.sh
+          python3 -m py_compile scripts/monitoring/*.py
