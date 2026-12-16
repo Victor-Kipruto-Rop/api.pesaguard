@@ -7,9 +7,10 @@ export PYTHONPATH="${PYTHONPATH:-}:/app/src:/app:/app/pesaguard_backend_pipeline
 # Resolve Redis URL from environment or default to local service
 REDIS_URL="${REDIS_URL:-redis://redis:6379/0}"
 
-# Configure RQ worker queues (prioritizing critical alerts and webhooks over general events)
-# Format: space-separated list of queues in order of priority
-RQ_QUEUES="${RQ_QUEUE_NAME:-critical_alerts transaction_events webhooks default}"
+# RQ_QUEUE_NAME selects the producer's default queue. The worker must also drain
+# the dedicated notification and import queues, even when that name is set.
+# RQ_QUEUES is a space-separated, priority-ordered worker subscription list.
+RQ_QUEUES="${RQ_QUEUES:-critical_alerts ${RQ_QUEUE_NAME:-transaction_events} webhooks ${NOTIFICATION_RQ_QUEUE_NAME:-notification_events} ${IMPORT_QUEUE_NAME:-batch_imports} default}"
 
 echo "Starting PesaGuard RQ Worker..."
 echo "  - Redis connection configured (URL redacted)"

@@ -304,9 +304,13 @@ def _monitor_measurements(payload: dict[str, Any]) -> list[dict[str, Any]]:
         } else "api-health-check" if service_id in {
             "core-api", "database", "redis", "kafka", "daraja",
         } else "http-probe" if service_id in {"api-performance", "tenant-dashboard"} else "unconfigured"
+        if service.get("evidenceSource") == "rq-queue" and service_id in {
+            "transaction-processing", "background-processing",
+        }:
+            source = "rq-queue"
         observed_at = observed
         source_observed_at = service.get("observedAt")
-        if source_observed_at and source == "api-health-check":
+        if source_observed_at and source in {"api-health-check", "rq-queue"}:
             try:
                 observed_at = datetime.fromisoformat(source_observed_at.replace("Z", "+00:00"))
                 if observed_at.tzinfo is None:
@@ -783,7 +787,9 @@ def create_public_status_blueprint(
         health = health_payload_provider()
         payload = build_public_status_payload(health)
         from public_status_operations import attach_public_operations, attach_service_heartbeats
+        from public_status_rq import attach_rq_evidence
         payload = attach_service_heartbeats(payload, session_factory)
+        payload = attach_rq_evidence(payload, health)
         payload = attach_public_operations(payload, session_factory)
         measurements = _monitor_measurements(payload)
         measured_states = {item["id"]: item["status"] for item in measurements}

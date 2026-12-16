@@ -36,6 +36,7 @@ from models import (
 )
 import public_status
 import public_status_operations
+import public_status_rq
 
 
 @pytest.fixture(autouse=True)
@@ -87,6 +88,7 @@ def public_status_client(monkeypatch):
         {"id": "documentation", "name": "Documentation", "status": "operational"},
         {"id": "status-site", "name": "Status website", "status": "operational"},
     ])
+    monkeypatch.setattr(public_status_rq, "attach_rq_evidence", lambda payload, _health: payload)
     deliveries = []
 
     def send_email(recipient, subject, text, html):

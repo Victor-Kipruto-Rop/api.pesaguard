@@ -1,0 +1,119 @@
+"""RQ evidence must describe queue state without inspecting job payloads."""
+
+from __future__ import annotations
+
+import pytest
+
+import public_status
+import public_status_rq
+
+
+@pytest.mark.parametrize("pending,failed,worker_state,expected", [
+    ({}, {}, "idle", ("operational", "operational")),
+    ({"transaction_events": 1}, {}, "idle", ("unknown", "unknown")),
+    ({"transaction_events": 101}, {}, "idle", ("degraded", "degraded")),
+    ({}, {"notification_events": 1}, "idle", ("operational", "degraded")),
+    ({}, {}, "busy", ("unknown", "unknown")),
+])
+def test_rq_queue_evidence_requires_idle_workers_and_clean_queues(
+    monkeypatch, pending, failed, worker_state, expected
+):
+    import rq
+    import rq.registry
+    from pesaguard.infrastructure.cache import redis as redis_module
+
+    monkeypatch.setenv("RQ_QUEUE_NAME", "transaction_events")
+    monkeypatch.setenv("IMPORT_QUEUE_NAME", "batch_imports")
+    monkeypatch.setenv("NOTIFICATION_RQ_QUEUE_NAME", "notification_events")
+    monkeypatch.setattr(redis_module, "create_redis_client", lambda *_args, **_kwargs: object())
+
+    class Queue:
+        def __init__(self, *, name, connection):
+            self.name = name
+
+        @property
+        def count(self):
+            return pending.get(self.name, 0)
+
+    class Worker:
+        @classmethod
+        def all(cls, *, connection):
+            return [cls()]
+
+        def queue_names(self):
+            return [
+                "critical_alerts", "transaction_events", "webhooks",
+                "notification_events", "batch_imports", "default",
+            ]
+
+        def get_state(self):
+            return worker_state
+
+    class FailedRegistry:
+        def __init__(self, *, queue):
+            self.queue = queue
+
+        @property
+        def count(self):
+            return failed.get(self.queue.name, 0)
+
+    class StartedRegistry:
+        def __init__(self, *, queue):
+            self.queue = queue
+
+        @property
+        def count(self):
+            return 0
+
+    monkeypatch.setattr(rq, "Queue", Queue)
+    monkeypatch.setattr(rq, "Worker", Worker)
+    monkeypatch.setattr(rq.registry, "FailedJobRegistry", FailedRegistry)
+    monkeypatch.setattr(rq.registry, "StartedJobRegistry", StartedRegistry)
+    result = public_status_rq._collect()
+    assert (result["transaction-processing"], result["background-processing"]) == expected
+
+
+def test_rq_queue_without_registered_worker_is_outage(monkeypatch):
+    import rq
+    import rq.registry
+    from pesaguard.infrastructure.cache import redis as redis_module
+
+    monkeypatch.setattr(redis_module, "create_redis_client", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr(rq.Worker, "all", lambda **_kwargs: [])
+
+    class Queue:
+        def __init__(self, *, name, connection):
+            self.name = name
+
+        count = 0
+
+    class Registry:
+        def __init__(self, *, queue):
+            pass
+
+        count = 0
+
+    monkeypatch.setattr(rq, "Queue", Queue)
+    monkeypatch.setattr(rq.registry, "FailedJobRegistry", Registry)
+    monkeypatch.setattr(rq.registry, "StartedJobRegistry", Registry)
+    result = public_status_rq._collect()
+    assert result == {"transaction-processing": "outage", "background-processing": "outage"}
+
+
+def test_rq_evidence_is_timestamped_and_accepted_by_measurement_contract(monkeypatch):
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "test")
+    monkeypatch.setattr(public_status_rq, "_cache", {"checked_at": 0.0, "observed_at": None, "result": None})
+    monkeypatch.setattr(public_status_rq, "_collect", lambda: {
+        "transaction-processing": "operational", "background-processing": "degraded",
+    })
+    payload = {"services": [
+        {"id": "transaction-processing", "status": "unknown"},
+        {"id": "background-processing", "status": "unknown"},
+    ]}
+    health = {"checks": {"redis": {"status": "ok"}}}
+    public_status_rq.attach_rq_evidence(payload, health)
+    measurements = {item["id"]: item for item in public_status._monitor_measurements(payload)}
+    assert measurements["transaction-processing"]["source"] == "rq-queue"
+    assert measurements["transaction-processing"]["status"] == "operational"
+    assert measurements["background-processing"]["status"] == "degraded"
+    assert measurements["transaction-processing"]["observedAt"] == payload["services"][0]["observedAt"]
