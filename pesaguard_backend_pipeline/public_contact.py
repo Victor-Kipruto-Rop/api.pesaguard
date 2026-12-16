@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import html
 import json
+import logging
 import os
 import re
 import unicodedata
@@ -13,6 +14,7 @@ import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import quote
 
 from communications.application.email_service import EmailService
 from communications.core.enums import CommunicationChannel, CommunicationPriority
@@ -21,6 +23,7 @@ from communications.models import CommunicationNotification
 from communications.providers.factory import build_default_provider_for_channel
 from flask import Blueprint, current_app, jsonify, request
 from models import PublicContactEnquiry, PublicContactMessage
+from pesaguard_backend_pipeline.email_cta import EmailCTAConfigurationError, email_origin
 from rate_limiter import RateLimiter, rate_limit
 from security_helpers import get_client_ip
 from public_contact_lifecycle import record_initial_status
@@ -48,7 +51,7 @@ MAX_CONTACT_BODY_BYTES = 32_768
 MAX_MESSAGE_LENGTH = 10_000
 CONTACT_SUBMISSION_LIMIT = 5
 CONTACT_SUBMISSION_WINDOW_SECONDS = 3600
-CONTACT_ADMIN_URL = "https://app.pesaguard.co.ke/contact-inbox"
+logger = logging.getLogger(__name__)
 RECIPIENT_ENV_NAMES = {
     "contact": ("CONTACT_NOTIFICATION_EMAIL", "PESAGUARD_CONTACT_RECIPIENT"),
     "sales": ("SALES_NOTIFICATION_EMAIL", "PESAGUARD_SALES_RECIPIENT"),
@@ -143,6 +146,46 @@ def _validate_payload(payload: dict[str, Any]) -> tuple[dict[str, str], dict[str
     return values, errors
 
 
+def public_tracking_email_origin() -> str:
+    # Dedicated backend origin wins; keep both historical Public aliases.
+    legacy = None
+    if not os.getenv("PESAGUARD_EMAIL_PUBLIC_ORIGIN", "").strip():
+        legacy = (os.getenv("PESAGUARD_PUBLIC_SITE_URL", "").strip()
+                  or os.getenv("NEXT_PUBLIC_SITE_URL", "").strip() or None)
+    return email_origin("public", configured_value=legacy)
+
+
+def _public_mail_action(
+    surface: str, path: str, label: str, fallback: str,
+) -> tuple[str, str]:
+    try:
+        origin = public_tracking_email_origin() if surface == "public" else email_origin(surface)
+        url = f"{origin}{path}"
+    except EmailCTAConfigurationError:
+        logger.error("Public contact email link omitted: %s origin is not trusted.", surface)
+        return fallback, f"<p>{html.escape(fallback)}</p>"
+    return f"{label}: {url}", f'<p><a href="{html.escape(url, quote=True)}">{html.escape(label)}</a></p>'
+
+
+def contact_inbox_email_action() -> tuple[str, str]:
+    # The contact inbox is still an authenticated, platform-only App route.
+    return _public_mail_action(
+        "app", "/contact-inbox", "Open the contact inbox",
+        "Open the contact inbox in your staff workspace and find this enquiry by reference.",
+    )
+
+
+def contact_tracking_email_action(reference: str, *, page: str = "", label: str) -> tuple[str, str]:
+    # Public tracking mints an OTP-authenticated session. Never add an email
+    # address, OTP, or tracker session to these deep links.
+    if page not in {"", "messages", "documents"}:
+        raise ValueError("Unsupported public contact email route.")
+    path = f"/track-request/{quote(reference, safe='')}" + (f"/{page}" if page else "")
+    return _public_mail_action(
+        "public", path, label, "Open PesaGuard request tracking using the reference in this email.",
+    )
+
+
 def _enqueue_contact_email(
     session: Any,
     provider: CommunicationProvider,
@@ -162,6 +205,7 @@ def _enqueue_contact_email(
     }.get(enquiry_type, "enquiry")
     organization = values["organization"] or "Not provided"
     if team_notification:
+        cta_text, cta_html = contact_inbox_email_action()
         message_preview = values["message"].strip()
         if len(message_preview) > 500:
             message_preview = message_preview[:497].rstrip() + "..."
@@ -174,8 +218,7 @@ def _enqueue_contact_email(
             f"Organization: {organization}\n"
             f"Subject: {values['subject']}\n\n"
             f"Submitted: {submitted_at.isoformat()}\n"
-            f"Message preview: {message_preview}\n\n"
-            f"Open the contact inbox: {CONTACT_ADMIN_URL}"
+            f"Message preview: {message_preview}\n\n{cta_text}"
         )
         details = enquiry.details_json or {}
         detail_lines = [
@@ -214,7 +257,7 @@ def _enqueue_contact_email(
             f"<p><strong>Submitted:</strong> {html.escape(submitted_at.isoformat())}</p>"
             f"<p><strong>Message preview:</strong> "
             f"{html.escape(message_preview).replace(chr(10), '<br>')}</p>"
-            f'<p><a href="{html.escape(CONTACT_ADMIN_URL, quote=True)}">Open the contact inbox</a></p>'
+            + cta_html
         )
         reply_to = values["work_email"]
     else:
@@ -230,17 +273,17 @@ def _enqueue_contact_email(
                 "Thank you for contacting PesaGuard. Your enquiry has been received and "
                 "registered. Our team will review your message and respond to you."
             )
+        cta_text, cta_html = contact_tracking_email_action(enquiry.reference_number, label="Track your enquiry")
         text = (
             f"Hello {values['full_name']},\n\n"
             f"{acknowledgement}\n\n"
-            f"Reference: {enquiry.reference_number}\n\n"
-            "PesaGuard"
+            f"Reference: {enquiry.reference_number}\n\n{cta_text}\n\nPesaGuard"
         )
         markup = (
             f"<p>Hello {html.escape(values['full_name'])},</p>"
             f"<p>{html.escape(acknowledgement)}</p>"
             f"<p>Reference: <strong>{html.escape(enquiry.reference_number)}</strong></p>"
-            "<p>PesaGuard</p>"
+            + cta_html + "<p>PesaGuard</p>"
         )
         reply_to = contact_reply_address(enquiry.reference_number)
 

@@ -14,7 +14,10 @@ from typing import TYPE_CHECKING, Literal, TypedDict
 from urllib.parse import parse_qsl, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
-from environment import runtime_environment
+try:
+    from ..email_cta import EmailCTAConfigurationError, default_email_origin, email_origin
+except ImportError:
+    from email_cta import EmailCTAConfigurationError, default_email_origin, email_origin
 
 from .core.enums import CommunicationChannel
 from .core.exceptions import CommunicationError
@@ -462,88 +465,68 @@ def _layout(
     )
 
 
-def _expected_account_app_origin() -> str:
-    if runtime_environment() == "staging":
-        return "https://app.staging.pesaguard.co.ke"
-    return "https://app.pesaguard.co.ke"
+_WORKSPACE_CTA_PATHS = {
+    "/dashboard", "/onboarding", "/onboarding/organization", "/onboarding/documents",
+    "/onboarding/mpesa", "/onboarding/review", "/onboarding/status", "/onboarding/complete",
+    "/reconciliation", "/integrations", "/security", "/security-settings", "/active-sessions",
+    "/team-members", "/reports",
+}
+_APPLICATION_CTA_REFERENCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+
+
+def _nonsensitive_email_origin(surface: str) -> str:
+    try:
+        return email_origin(surface)
+    except EmailCTAConfigurationError:
+        logger.warning("Using the environment default for a non-secret %s email CTA.", surface)
+        return default_email_origin(surface)
 
 
 def one_time_email_app_origin() -> str:
-    """Keep reset/invitation tokens on the first-party App for this environment."""
-    expected = _expected_account_app_origin()
-    configured = os.getenv("PESAGUARD_APP_URL", "").strip().removesuffix("/")
-    if (runtime_environment() == "staging" and not configured) or (configured and configured != expected):
-        raise ValueError("PESAGUARD_APP_URL is not the trusted account-mail origin for this environment.")
-    return expected
+    """Resolve the strict current App origin before issuing or rotating a token."""
+    return email_origin("app")
+
+
+def application_tracking_email_url(reference: str) -> str:
+    """Build a reference-specific protected route, or the safe tracking landing."""
+    base = _nonsensitive_email_origin("app")
+    if _APPLICATION_CTA_REFERENCE.fullmatch(reference):
+        return f"{base}/applications/{reference}"
+    return f"{base}/onboarding/status"
 
 
 def _safe_workspace_url(dashboard_url: str, *, fallback_path: str = "/onboarding") -> str:
-    """Return a known dashboard route; invalid producer URLs use the action's safe landing page."""
-    allowed_paths = {
-        "/dashboard",
-        "/onboarding",
-        "/onboarding/organization",
-        "/onboarding/documents",
-        "/onboarding/mpesa",
-        "/onboarding/review",
-        "/onboarding/status",
-        "/onboarding/complete",
-        "/reconciliation",
-        "/integrations",
-        "/security",
-        "/security-settings",
-        "/active-sessions",
-        "/team-members",
-        "/reports",
-    }
-    if fallback_path not in allowed_paths:
-        fallback_path = "/onboarding"
-    expected = _expected_account_app_origin()
-    fallback = expected + fallback_path
+    """Treat legacy absolute URLs as route hints; never reuse their origin or queries."""
+    base = _nonsensitive_email_origin("app")
+    fallback = base + (fallback_path if fallback_path in _WORKSPACE_CTA_PATHS else "/onboarding")
     if not isinstance(dashboard_url, str):
         return fallback
     try:
-        parsed = urlsplit(dashboard_url.strip())
-        port = parsed.port
-        if (
-            parsed.username is not None
-            or parsed.password is not None
-            or parsed.query
-            or parsed.fragment
-        ):
+        clean = dashboard_url.strip()
+        if "\\" in clean or any(ord(char) <= 32 or ord(char) == 127 for char in clean):
             return fallback
+        parsed = urlsplit(clean)
+        if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
+            return fallback
+        if parsed.netloc or parsed.scheme:
+            legacy = {"app.pesaguard.co.ke", "app.staging.pesaguard.co.ke"}
+            is_first_party_hint = parsed.scheme == "https" and parsed.hostname in legacy and parsed.port in (None, 443)
+            is_local_hint = parsed.scheme in {"http", "https"} and parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+            if not (is_first_party_hint or is_local_hint):
+                return fallback
+        path = parsed.path.rstrip("/") or "/"
+        if path in {"/", "/workspace"}:
+            path = "/dashboard"
+        return base + path if path in _WORKSPACE_CTA_PATHS else fallback
     except ValueError:
         return fallback
 
-    if parsed.scheme == "https" and parsed.hostname == urlsplit(expected).hostname and port in (None, 443):
-        origin = expected
-    else:
-        if (
-            runtime_environment() in {"development", "test"}
-            and parsed.scheme == "http"
-            and parsed.hostname in {"localhost", "127.0.0.1"}
-            and port == 3200
-        ):
-            origin = f"http://{parsed.hostname}:3200"
-        else:
-            return fallback
 
-    path = parsed.path.rstrip("/") or "/"
-    if path == "/":
-        path = "/dashboard"
-    # /workspace was used by older email producers but is not a registered
-    # dashboard route. Preserve the intent by redirecting it to the real home.
-    if path == "/workspace":
-        path = "/dashboard"
-    if path not in allowed_paths:
-        return fallback
-    return f"{origin}{path}"
-
-
-def _account_security_url() -> str:
-    """Build a fixed sign-in handoff to the registered account-security page."""
-    origin = _expected_account_app_origin()
-    return f"{origin}/login?{urlencode({'next': '/security'})}"
+def _account_security_url(path: str = "/security") -> str:
+    """An authenticated browser can follow the same route as a fresh sign-in."""
+    if path not in {"/security", "/active-sessions"}:
+        raise ValueError("Unknown email account security route.")
+    return f"{_nonsensitive_email_origin('app')}/login?{urlencode({'next': path})}"
 
 
 def _email_action_button(label: str, url: str) -> str:
@@ -561,8 +544,9 @@ def _safe_policy_url(value: str) -> str:
         or parsed.username is not None
         or parsed.password is not None
         or parsed.port not in (None, 443)
-        or parsed.fragment
+        or parsed.fragment or parsed.query
         or len(value) > 2048
+        or any(ord(char) <= 32 or ord(char) == 127 for char in value)
     ):
         raise ValueError("Application agreement URL is invalid.")
     return value.strip()
@@ -583,7 +567,7 @@ def render_application_submission_confirmation(
 ) -> RenderedEmail:
     user_name = _plain_label(user_name, limit=120) or "there"
     organization_name = _plain_label(organization_name, limit=200)
-    application_reference = _plain_label(application_reference, limit=40)
+    application_reference = _plain_label(application_reference, limit=64)
     status_label = {
         "submitted": "Submitted",
     }.get(application_status.strip().lower())
@@ -597,9 +581,11 @@ def render_application_submission_confirmation(
         ZoneInfo("Africa/Nairobi"),
     ).strftime("%d %B %Y")
 
-    tracking_url = _safe_workspace_url(tracking_url)
-    if urlsplit(tracking_url).path != "/onboarding/status":
-        raise ValueError("Application tracking route is invalid.")
+    if not _APPLICATION_CTA_REFERENCE.fullmatch(application_reference):
+        raise ValueError("Application tracking reference is invalid.")
+    # The reference is canonical; a legacy generic tracking URL cannot override it.
+    tracking_url = application_tracking_email_url(application_reference)
+    public_url = _nonsensitive_email_origin("public")
     privacy_url = _safe_policy_url(privacy_url)
     terms_url = _safe_policy_url(terms_url)
 
@@ -722,7 +708,7 @@ def render_application_submission_confirmation(
         preheader="Your onboarding application was successfully submitted. Track its progress and receive updates from PesaGuard.",
         eyebrow="Application received",
         footer_links=(
-            ("PesaGuard website", "https://www.pesaguard.co.ke"),
+            ("PesaGuard website", public_url),
             ("Privacy Policy", privacy_url),
             ("Terms of Service", terms_url),
         ),
@@ -742,7 +728,7 @@ def render_application_submission_confirmation(
         "2. Application review: We assess your application and may contact you if additional information is required.\n"
         "3. Workspace preparation: After the required approvals, we prepare your organization's workspace and notify you when it is ready.\n\n"
         "Need assistance? Contact support@pesaguard.co.ke.\n"
-        "Website: https://www.pesaguard.co.ke\n"
+        f"Website: {public_url}\n"
         f"Privacy Policy: {privacy_url}\n"
         f"Terms of Service: {terms_url}\n\n"
         "You do not need to submit another application. Return to your tracking page whenever you need an update."
@@ -755,17 +741,15 @@ def _safe_one_time_url(value: str, *, path: str) -> str | None:
         return None
     try:
         expected = one_time_email_app_origin()
+        if any(ord(char) <= 32 or ord(char) == 127 for char in value.strip()):
+            return None
         parsed = urlsplit(value.strip())
-        port = parsed.port
+        origin = email_origin("app", configured_value=f"{parsed.scheme}://{parsed.netloc}")
         query = parse_qsl(parsed.query, keep_blank_values=True, strict_parsing=True)
     except ValueError:
         return None
     if (
-        parsed.scheme != "https"
-        or parsed.hostname != urlsplit(expected).hostname
-        or parsed.username is not None
-        or parsed.password is not None
-        or port not in (None, 443)
+        origin != expected
         or parsed.path != path
         or parsed.fragment
         or len(query) != 1
@@ -1408,13 +1392,16 @@ def send_new_login_detected_email(
     except Exception:
         nairobi_label = "Unavailable"
     subject = "New sign-in detected on your PesaGuard account"
-    security_url = _account_security_url()
+    security_url = _account_security_url("/active-sessions")
+    recovery_url = _nonsensitive_email_origin("app") + "/forgot-password"
     text = (
         "A new sign-in to your PesaGuard account was completed from a device or location not previously recorded.\n\n"
         f"Device: {device}\nIP address: {ip_address}\nCountry/region code: {country}\n"
         f"Time (East Africa): {nairobi_label}\nTime (UTC): {utc_label}\n\n"
         "If you do not recognize this completed sign-in, review your active sessions, secure your account, "
-        f"and contact support: {security_url}"
+        "and contact support@pesaguard.co.ke.\n\n"
+        f"Review active sessions: {security_url}\n"
+        f"Reset your password (no dashboard access required): {recovery_url}"
     )
     markup = _layout(
         "New sign-in detected",
@@ -1434,7 +1421,8 @@ def send_new_login_detected_email(
         '</table>'
         f"{_email_action_button('Review active sessions', security_url)}"
         '<p style="margin-top:18px;">If you did not complete this sign-in, change your password, revoke unfamiliar sessions, '
-        'and contact <a href="mailto:support@pesaguard.co.ke">PesaGuard support</a>.</p>',
+        'and contact <a href="mailto:support@pesaguard.co.ke">PesaGuard support</a>.</p>'
+        f'<p><a href="{html.escape(recovery_url, quote=True)}">Reset your password without opening the dashboard</a></p>',
         preheader="A new device or location completed a sign-in to your PesaGuard account.",
         eyebrow="Account security",
     )
@@ -1513,11 +1501,13 @@ def send_password_changed_email(*, to: str, user_id: str, event_id: str) -> Mail
         "reset your password and contact support@pesaguard.co.ke immediately."
     )
     security_url = _account_security_url()
-    text += f" Review account security: {security_url}"
+    recovery_url = _nonsensitive_email_origin("app") + "/forgot-password"
+    text += f"\n\nReview account security: {security_url}\nReset your password: {recovery_url}"
     markup = _layout(
         "Password changed",
         '<p>Your PesaGuard password was changed.</p>'
         f"{_email_action_button('Review account security', security_url)}"
+        f'<p><a href="{html.escape(recovery_url, quote=True)}">Reset your password without opening the dashboard</a></p>'
         '<p style="margin-top:18px;">If you did not make this change, reset your password and contact '
         '<a href="mailto:support@pesaguard.co.ke">PesaGuard support</a> immediately.</p>',
     )
@@ -1542,11 +1532,13 @@ def send_credentials_changed_email(
         "If you did not make this change, contact support@pesaguard.co.ke."
     )
     security_url = _account_security_url()
-    text += f" Review account security: {security_url}"
+    recovery_url = _nonsensitive_email_origin("app") + "/forgot-password"
+    text += f"\n\nReview account security: {security_url}\nReset your password: {recovery_url}"
     markup = _layout(
         "Credential changed",
         f"<p>{safe_label} was created, rotated, or revoked on your PesaGuard account.</p>"
         f"{_email_action_button('Review account security', security_url)}"
+        f'<p><a href="{html.escape(recovery_url, quote=True)}">Reset your password without opening the dashboard</a></p>'
         '<p style="margin-top:18px;">If you did not make this change, contact '
         '<a href="mailto:support@pesaguard.co.ke">PesaGuard support</a>.</p>',
     )
@@ -1730,11 +1722,13 @@ def send_security_alert_email(
         "and contact support@pesaguard.co.ke immediately."
     )
     security_url = _account_security_url()
-    text += f" Review account security: {security_url}"
+    recovery_url = _nonsensitive_email_origin("app") + "/forgot-password"
+    text += f"\n\nReview account security: {security_url}\nReset your password: {recovery_url}"
     markup = _layout(
         title,
         f"<p>{html.escape(description)}</p>"
         f"{_email_action_button('Review account security', security_url)}"
+        f'<p><a href="{html.escape(recovery_url, quote=True)}">Reset your password without opening the dashboard</a></p>'
         '<p style="margin-top:18px;">If you do not recognize this activity, change your password and contact '
         '<a href="mailto:support@pesaguard.co.ke" style="color:#145c3d;font-weight:700;">'
         "support@pesaguard.co.ke</a> immediately.</p>",
@@ -1898,6 +1892,18 @@ def send_access_updated_email(
     )
 
 
+def _operational_action_or_failed(key: str):
+    # Delay resolution until the mail is built. A misconfigured host must not
+    # interrupt a payment-source check, scheduled report, or webhook outcome.
+    from operational_email_ctas import EmailCTAConfigurationError, operational_email_action
+
+    try:
+        return operational_email_action(key)
+    except EmailCTAConfigurationError:
+        logger.warning("Operational email action unavailable (action=%s).", key)
+        return MailResult(ok=False, error_code="EMAIL_CTA_CONFIGURATION_ERROR")
+
+
 def send_mpesa_source_alert_email(
     *,
     to: str,
@@ -1906,7 +1912,7 @@ def send_mpesa_source_alert_email(
     workspace_name: str,
     source_type: str,
     issue: str,
-    dashboard_url: str,
+    dashboard_url: str = "",
 ) -> MailResult:
     issue_copy = {
         "credentials": "The connection details for your M-Pesa source need to be reviewed.",
@@ -1918,18 +1924,20 @@ def send_mpesa_source_alert_email(
     workspace_name = _plain_label(workspace_name)
     safe_name = html.escape(workspace_name, quote=True)
     safe_source = html.escape(source_type, quote=True)
-    workspace_url = _safe_workspace_url(dashboard_url or "https://app.pesaguard.co.ke/integrations", fallback_path="/integrations")
-    safe_url = html.escape(workspace_url, quote=True)
+    del dashboard_url  # Historical payload field cannot choose the CTA target.
+    action = _operational_action_or_failed("mpesa_source")
+    if isinstance(action, MailResult):
+        return action
     subject = "Your PesaGuard M-Pesa source needs attention"
     text = (
-        f"{issue_copy} Review the {source_type} source for {workspace_name} in your workspace: "
-        f"{workspace_url}"
+        f"{issue_copy} Review the {source_type} source for {workspace_name} in your workspace.\n\n"
+        f"{action.text}"
     )
     markup = _layout(
         "Your M-Pesa source needs attention",
         f"<p>{html.escape(issue_copy)} Review the <strong>{safe_source}</strong> source for "
         f"<strong>{safe_name}</strong> in your workspace.</p>"
-        f'<p><a href="{safe_url}" style="color:#145c3d;font-weight:700;">Review your M-Pesa source</a></p>',
+        f"{action.html}",
         preheader="Review an M-Pesa source in your PesaGuard workspace.",
         eyebrow="M-Pesa Source",
     )
@@ -1964,14 +1972,16 @@ def send_reconciliation_digest_email(
     workspace_name = _plain_label(workspace_name)
     safe_name = html.escape(workspace_name, quote=True)
     safe_period = html.escape(period_label, quote=True)
-    workspace_url = _safe_workspace_url(dashboard_url, fallback_path="/reconciliation")
-    safe_url = html.escape(workspace_url, quote=True)
+    del dashboard_url  # Includes old scheduled payloads pointing at /workspace.
+    action = _operational_action_or_failed("reconciliation_digest")
+    if isinstance(action, MailResult):
+        return action
     subject = f"Your PesaGuard reconciliation summary for {period_label}"
     text = (
         f"Reconciliation summary for {workspace_name}, {period_label}:\n"
         f"Matched: {matched_count}\nUnmatched: {unmatched_count}\nExceptions: {exception_count}\n"
-        f"The workspace uses KES, and payment times are shown in Africa/Nairobi. "
-        f"Review the workspace: {workspace_url}"
+        f"The workspace uses KES, and payment times are shown in Africa/Nairobi.\n\n"
+        f"{action.text}"
     )
     markup = _layout(
         "Reconciliation summary",
@@ -1986,7 +1996,7 @@ def send_reconciliation_digest_email(
         f'<td align="right" style="padding:10px 12px;color:#173a2a;font-weight:700;">{exception_count}</td></tr></table>'
         '<p style="margin:16px 0 0;color:#40584b;font-size:14px;line-height:1.6;">'
         "The workspace uses KES, and payment times are shown in Africa/Nairobi.</p>"
-        f'<p><a href="{safe_url}" style="color:#145c3d;font-weight:700;">Review reconciliation</a></p>',
+        f"{action.html}",
         preheader=f"Reconciliation summary for {period_label}.",
         eyebrow="Reconciliation Summary",
     )
@@ -2011,17 +2021,19 @@ def send_reconciliation_mismatch_email(
     transaction_reference = _plain_label(transaction_reference, limit=120)
     safe_reference = html.escape(transaction_reference, quote=True)
     subject = "PesaGuard reconciliation mismatch detected"
-    review_url = _safe_workspace_url("https://app.pesaguard.co.ke/reconciliation")
+    action = _operational_action_or_failed("exceptions")
+    if isinstance(action, MailResult):
+        return action
     text = (
         f"A payment needs review before reconciliation can be completed. "
-        f"Payment reference: {transaction_reference}. Review reconciliation: {review_url}. "
+        f"Payment reference: {transaction_reference}.\n\n{action.text}\n\n"
         "Contact support if you need assistance."
     )
     markup = _layout(
         "A payment needs review",
         f"<p>A payment needs review before reconciliation can be completed. "
         f"Payment reference: <strong>{safe_reference}</strong>.</p>"
-        f"{_email_action_button('Review reconciliation', review_url)}"
+        f"{action.html}"
         '<p style="margin-top:18px;">If you need help, contact '
         '<a href="mailto:support@pesaguard.co.ke" style="color:#145c3d;font-weight:700;">'
         "support@pesaguard.co.ke</a>.</p>",
@@ -2048,19 +2060,18 @@ def send_webhook_failure_email(
     error_summary: str,
 ) -> MailResult:
     subject = "A PesaGuard connection needs attention"
-    integrations_url = _safe_workspace_url(
-        "https://app.pesaguard.co.ke/integrations",
-        fallback_path="/integrations",
-    )
+    action = _operational_action_or_failed("webhook_failure")
+    if isinstance(action, MailResult):
+        return action
     text = (
-        "One of your connected services could not receive an update. Review the connection "
-        f"in your PesaGuard integrations: {integrations_url}. "
+        "One of your configured webhooks could not receive an update.\n\n"
+        f"{action.text}\n\n"
         "Contact support@pesaguard.co.ke if you need help."
     )
     markup = _layout(
         "A connection needs attention",
-        "<p>One of your connected services could not receive an update.</p>"
-        f"{_email_action_button('Review integrations', integrations_url)}"
+        "<p>One of your configured webhooks could not receive an update.</p>"
+        f"{action.html}"
         '<p style="margin-top:18px;">If you need help, contact '
         '<a href="mailto:support@pesaguard.co.ke" style="color:#145c3d;font-weight:700;">'
         "support@pesaguard.co.ke</a>.</p>",
@@ -2086,12 +2097,14 @@ def send_billing_event_email(
     summary: str,
 ) -> MailResult:
     subject = "A billing update from PesaGuard"
-    text = "There is a billing update for your PesaGuard account. Contact support if you have questions."
+    action = _operational_action_or_failed("billing_support")
+    if isinstance(action, MailResult):
+        return action
+    text = f"There is a billing update for your PesaGuard account.\n\n{action.text}"
     markup = _layout(
         "Billing update",
         '<p>There is a billing update for your PesaGuard account.</p>'
-        '<p>Contact <a href="mailto:support@pesaguard.co.ke" '
-        'style="color:#145c3d;font-weight:700;">support@pesaguard.co.ke</a> if you have questions.</p>',
+        f"{action.html}",
         eyebrow="Billing Update",
     )
     del event_name, summary

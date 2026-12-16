@@ -126,3 +126,26 @@ def test_session_signing_rejects_a_stale_authorization_snapshot():
         AuthRBAC.generate_token(**fields)
     with pytest.raises(AuthenticationUnavailable, match="Authorization changed"):
         AuthRBAC.generate_refresh_token(**fields)
+
+
+@pytest.mark.parametrize("state", ["valid", "expired", "revoked", "accepted", "unapproved"])
+def test_invitation_email_landing_preview_only_shows_current_invites(client, state):
+    email, _, _, token = seed_invitation(approved=state != "unapproved")
+    with api.SessionLocal() as session:
+        invite = session.query(OrganizationInvitation).filter_by(email=email).one()
+        if state == "expired":
+            invite.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        if state == "revoked":
+            invite.revoked_at = datetime.now(UTC)
+        if state == "accepted":
+            invite.accepted_at = datetime.now(UTC)
+        session.commit()
+    result = client.get(f"/auth/onboarding/invitations/validate/{token}")
+    if state == "valid":
+        assert result.status_code == 200
+        assert result.json["type"] == "team"
+    else:
+        assert result.status_code == 404
+        assert result.json["error"] == "invitation_unavailable"
+    assert email not in result.get_data(as_text=True)
+    assert token not in result.get_data(as_text=True)

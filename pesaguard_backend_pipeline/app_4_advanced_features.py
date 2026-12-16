@@ -2074,6 +2074,7 @@ def _signup_invitation(session, token: str, email: str):
     invitation = session.query(OrganizationInvitation).filter_by(token_digest=digest).with_for_update().one_or_none()
     if (
         invitation is None or invitation.status != "pending" or _is_expired(invitation.expires_at)
+        or invitation.accepted_at is not None or invitation.revoked_at is not None
         or _normalize_registration_email(invitation.email) != email
         or invitation.invitation_type not in {"team", "onboarding_admin"}
         or (invitation.invitation_type == "team" and invitation.role not in _INVITED_TEAM_AUTH_ROLES)
@@ -9886,6 +9887,8 @@ def accept_organization_invitation():
                 invited_email.encode("utf-8"), normalized_email.encode("utf-8"),
             ):
                 return _api_error("invitation_email_mismatch", "Sign in with the email address that received this invitation.", 403)
+            if invitation.accepted_at is not None or invitation.revoked_at is not None:
+                return _api_error("invitation_expired", "This invitation is no longer available. Ask the workspace owner for a new one.", 410)
             expires_at = invitation.expires_at
             if expires_at.tzinfo is None:
                 expires_at = expires_at.replace(tzinfo=timezone.utc)

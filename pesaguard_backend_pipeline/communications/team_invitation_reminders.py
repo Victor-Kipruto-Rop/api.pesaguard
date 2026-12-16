@@ -60,10 +60,9 @@ def _active_organization_join():
     )
 
 
-def _render_reminder(workspace_name: str) -> RenderedEmail:
+def _render_reminder(workspace_name: str, invitation_url: str) -> RenderedEmail:
     name = _plain_label(workspace_name, limit=160) or "a PesaGuard workspace"
     heading = "Your workspace invitation is still open"
-    invitation_url = lifecycle_cta(_INVITATION_PATH)
     instruction = (
         "Open the original PesaGuard invitation email for its secure link. "
         "If you copied the code, you can enter it on the invitation page. "
@@ -95,7 +94,8 @@ def enqueue_due_team_invitation_reminders(
     session: Session, *, now: datetime | None = None, limit: int = 50,
 ) -> int:
     """Queue at most one reminder per invitation; caller owns commit/rollback."""
-    if limit <= 0:
+    invitation_url = lifecycle_cta(_INVITATION_PATH)
+    if limit <= 0 or not invitation_url:
         return 0
     cutoff = _utc(now) if now is not None else datetime.now(timezone.utc)
     previously_enqueued = (
@@ -135,7 +135,7 @@ def enqueue_due_team_invitation_reminders(
         except PermanentCommunicationError:
             logger.warning("Skipping team reminder with invalid recipient (invitation_id=%s).", invitation.id)
             continue
-        rendered = _render_reminder(workspace_name)
+        rendered = _render_reminder(workspace_name, invitation_url)
         digest = hashlib.sha256(f"{invitation.tenant_id}\0{invitation.id}".encode()).hexdigest()
         service.enqueue(NotificationRequest(
             tenant_id=invitation.tenant_id,
@@ -152,6 +152,7 @@ def enqueue_due_team_invitation_reminders(
                 "text": rendered.text,
                 "html": rendered.html,
                 "organization_id": invitation.organization_id,
+                "lifecycle_cta": invitation_url,
                 "invitation_last_sent_at": _last_sent_at(invitation).isoformat(),
             },
             correlation_id=invitation.id,
@@ -172,6 +173,9 @@ def team_invitation_reminder_is_current(
         return False
     metadata = notification.metadata_json
     if not isinstance(metadata, dict) or not isinstance(metadata.get("organization_id"), str):
+        return False
+    invitation_url = lifecycle_cta(_INVITATION_PATH)
+    if not invitation_url or metadata.get("lifecycle_cta") != invitation_url:
         return False
     lock_time = _utc(now) if now is not None else datetime.now(timezone.utc)
     invitation = (

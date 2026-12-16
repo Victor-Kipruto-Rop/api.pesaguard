@@ -36,6 +36,11 @@ RUNTIME_PREFIXES = (
     "INTERNAL_LEDGER_",
 )
 
+EMAIL_CTA_ORIGINS = {
+    f"PESAGUARD_EMAIL_{surface}_ORIGIN"
+    for surface in ("APP", "API", "PUBLIC", "ADMIN", "DOCS", "STATUS")
+}
+
 LEDGER_CONNECTOR_NAMES = {
     "PESAGUARD_LEDGER_CONNECTORS_JSON",
     "INTERNAL_LEDGER_DATABASE_URL",
@@ -176,18 +181,18 @@ def service_values(service: str, values: dict[str, str | None]) -> dict[str, str
             "PESAGUARD_ALERTMANAGER_WEBHOOK_SECRET",
         }
     elif service == "reconciliation_job":
-        allowed = BASE_NAMES | LEDGER_CONNECTOR_NAMES | {
+        allowed = BASE_NAMES | LEDGER_CONNECTOR_NAMES | EMAIL_CTA_ORIGINS | {
             "PESAGUARD_PAYLOAD_ENCRYPTION_KEY",
             "PESAGUARD_PAYLOAD_ENCRYPTION_KEY_PREVIOUS",
         }
     elif service == "workflow_scheduler":
-        allowed = BASE_NAMES | LEDGER_CONNECTOR_NAMES | {
+        allowed = BASE_NAMES | LEDGER_CONNECTOR_NAMES | EMAIL_CTA_ORIGINS | {
             "PESAGUARD_WORKFLOW_SCHEDULER_INTERVAL_SECONDS",
             "PESAGUARD_WORKFLOW_SCHEDULER_BATCH",
             "PESAGUARD_STATUS_MONITOR_INTERVAL_SECONDS",
         }
     elif service == "communications_worker":
-        allowed = BASE_NAMES | {
+        allowed = BASE_NAMES | EMAIL_CTA_ORIGINS | {
             name for name in selected
             if name.startswith(("RESEND_", "SMTP_", "PESAGUARD_FLAG_"))
         } | {
@@ -199,7 +204,7 @@ def service_values(service: str, values: dict[str, str | None]) -> dict[str, str
             "PESAGUARD_LIFECYCLE_API_ORIGIN",
         }
     elif service == "rq_worker":
-        allowed = BASE_NAMES | LEDGER_CONNECTOR_NAMES | {
+        allowed = BASE_NAMES | LEDGER_CONNECTOR_NAMES | EMAIL_CTA_ORIGINS | {
             "JWT_SECRET_KEY",
             "WEBHOOK_SECRET_KEY",
             "PESAGUARD_IMPORT_STORAGE_BACKEND",

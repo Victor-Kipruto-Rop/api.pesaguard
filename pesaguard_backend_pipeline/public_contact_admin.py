@@ -7,7 +7,6 @@ import os
 import uuid
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
-from urllib.parse import quote, urlsplit
 
 from action_audit import ActionAuditRecord, persist_audit_event
 from communications.application.email_service import EmailService
@@ -28,7 +27,8 @@ from models import (
     UserAccount,
 )
 from public_contact import (
-    CONTACT_ADMIN_URL,
+    contact_inbox_email_action,
+    contact_tracking_email_action,
     EMAIL_PATTERN,
     configured_contact_recipient,
     contact_reply_address,
@@ -120,20 +120,6 @@ def _admin_attachment_payload(attachment: RequestAttachment) -> dict[str, Any]:
         "created_at": _iso(attachment.created_at),
         "reviewed_at": _iso(attachment.reviewed_at),
     }
-
-
-def _customer_tracking_link(reference: str, page: str) -> str | None:
-    base_url = (
-        os.getenv("PESAGUARD_PUBLIC_SITE_URL", "").strip()
-        or os.getenv("NEXT_PUBLIC_SITE_URL", "").strip()
-    ).rstrip("/")
-    parsed = urlsplit(base_url)
-    if parsed.scheme != "https" or not parsed.netloc:
-        return None
-    return (
-        f"{base_url}/track-request/{quote(reference, safe='')}"
-        f"/{quote(page, safe='')}"
-    )
 
 
 def _enquiry_payload(enquiry: PublicContactEnquiry) -> dict[str, Any]:
@@ -858,12 +844,13 @@ def create_public_contact_admin_blueprint(
                 f"{escaped_when} (UTC).</p>"
                 f"<p>Reference: <strong>{escaped_reference}</strong></p><p>PesaGuard</p>"
             )
+            cta_text, cta_html = contact_inbox_email_action()
             sales_message = (
                 f"PesaGuard demo {action}\n\nReference: {enquiry.reference_number}\n"
                 f"Customer: {enquiry.full_name} <{enquiry.work_email}>\n"
                 f"Organization: {enquiry.organization or 'Not provided'}\n"
                 f"Scheduled for: {when} (UTC)\n"
-                f"Open the contact inbox: {CONTACT_ADMIN_URL}"
+                f"{cta_text}"
             )
             sales_html = (
                 f"<p>PesaGuard demo {action}</p>"
@@ -872,7 +859,7 @@ def create_public_contact_admin_blueprint(
                 f"&lt;{html.escape(enquiry.work_email)}&gt;</p>"
                 f"<p><strong>Organization:</strong> {html.escape(enquiry.organization or 'Not provided')}</p>"
                 f"<p><strong>Scheduled for:</strong> {escaped_when} (UTC)</p>"
-                f'<p><a href="{html.escape(CONTACT_ADMIN_URL, quote=True)}">Open the contact inbox</a></p>'
+                + cta_html
             )
             service = EmailService(session)
             service.enqueue(NotificationRequest(
@@ -1087,14 +1074,14 @@ def create_public_contact_admin_blueprint(
             ))
             escaped_reason = html.escape(summary).replace("\n", "<br>")
             escaped_reference = html.escape(enquiry.reference_number)
-            escaped_url = html.escape(CONTACT_ADMIN_URL, quote=True)
+            cta_text, cta_html = contact_inbox_email_action()
             notification_request = NotificationRequest(
                 tenant_id=CONTACT_TENANT_ID,
                 recipient=recipient,
                 message=(
                     f"Support ticket {enquiry.reference_number} was escalated to "
                     f"level {enquiry.escalation_level}.\n\nReason: {summary}\n\n"
-                    f"Open the contact inbox: {CONTACT_ADMIN_URL}"
+                    f"{cta_text}"
                 ),
                 channel=CommunicationChannel.EMAIL,
                 priority=(
@@ -1113,7 +1100,7 @@ def create_public_contact_admin_blueprint(
                         f"<p>Support ticket <strong>{escaped_reference}</strong> was escalated "
                         f"to level {enquiry.escalation_level}.</p>"
                         f"<p><strong>Reason:</strong><br>{escaped_reason}</p>"
-                        f'<p><a href="{escaped_url}">Open the contact inbox</a></p>'
+                        + cta_html
                     ),
                 },
             )
@@ -1395,10 +1382,13 @@ def create_public_contact_admin_blueprint(
                 email_delivery_status="queued",
             )
             session.add(message)
+            cta_text, cta_html = contact_tracking_email_action(
+                enquiry.reference_number, page="messages", label="View your conversation",
+            )
             notification_request = NotificationRequest(
                 tenant_id=CONTACT_TENANT_ID,
                 recipient=enquiry.work_email,
-                message=message_text,
+                message=f"{message_text}\n\nReference: {enquiry.reference_number}\n{cta_text}",
                 channel=CommunicationChannel.EMAIL,
                 priority=CommunicationPriority.HIGH,
                 idempotency_key=f"contact-reply:{enquiry.id}:{request_key}",
@@ -1408,6 +1398,7 @@ def create_public_contact_admin_blueprint(
                         f"<p>Hello {html.escape(enquiry.full_name)},</p>"
                         f"<p>{html.escape(message_text).replace(chr(10), '<br>')}</p>"
                         f"<p>Reference: {html.escape(enquiry.reference_number)}</p>"
+                        + cta_html
                     ),
                     "purpose": "public_contact_reply",
                     "contact_enquiry_id": enquiry.id,
@@ -1596,16 +1587,13 @@ def create_public_contact_admin_blueprint(
             )
             session.add(requirement)
             session.add(message)
-            link = _customer_tracking_link(enquiry.reference_number, "documents")
-            link_html = (
-                f'<p><a href="{html.escape(link, quote=True)}">Review document requests</a></p>'
-                if link
-                else "<p>Open PesaGuard request tracking and enter the reference shown below.</p>"
+            cta_text, link_html = contact_tracking_email_action(
+                enquiry.reference_number, page="documents", label="Review document requests",
             )
             EmailService(session).enqueue(NotificationRequest(
                 tenant_id=CONTACT_TENANT_ID,
                 recipient=enquiry.work_email,
-                message=message_text,
+                message=f"{message_text}\n\nReference: {enquiry.reference_number}\n{cta_text}",
                 channel=CommunicationChannel.EMAIL,
                 priority=CommunicationPriority.HIGH,
                 idempotency_key=f"customer-document-requirement:{enquiry.id}:{idempotency_key}",
@@ -1733,16 +1721,13 @@ def create_public_contact_admin_blueprint(
                 email_delivery_status="queued",
             )
             session.add(message)
-            link = _customer_tracking_link(enquiry.reference_number, "documents")
-            link_html = (
-                f'<p><a href="{html.escape(link, quote=True)}">View your documents</a></p>'
-                if link
-                else "<p>Open PesaGuard request tracking and enter the reference shown below.</p>"
+            cta_text, link_html = contact_tracking_email_action(
+                enquiry.reference_number, page="documents", label="View your documents",
             )
             EmailService(session).enqueue(NotificationRequest(
                 tenant_id=CONTACT_TENANT_ID,
                 recipient=enquiry.work_email,
-                message=message_text,
+                message=f"{message_text}\n\nReference: {enquiry.reference_number}\n{cta_text}",
                 channel=CommunicationChannel.EMAIL,
                 priority=CommunicationPriority.HIGH,
                 idempotency_key=f"customer-document-review:{enquiry.id}:{attachment.id}:{idempotency_key}",

@@ -56,7 +56,7 @@ def _reset_token(reset_url):
 
 
 def test_forgot_password_is_generic_normalizes_email_and_throttles_per_email(client, monkeypatch):
-    monkeypatch.setenv("PESAGUARD_APP_URL", "https://app.pesaguard.co.ke")
+    monkeypatch.setenv("PESAGUARD_APP_URL", "http://localhost:5173")
     email, _tenant_id = _register_verified_user(client, monkeypatch)
     delivered = []
     monkeypatch.setattr(
@@ -76,7 +76,7 @@ def test_forgot_password_is_generic_normalizes_email_and_throttles_per_email(cli
     assert delivered[0]["to"] == email
     reset_url = delivered[0]["reset_url"]
     parsed_reset_url = urlparse(reset_url)
-    assert f"{parsed_reset_url.scheme}://{parsed_reset_url.netloc}" == "https://app.pesaguard.co.ke"
+    assert f"{parsed_reset_url.scheme}://{parsed_reset_url.netloc}" == "http://localhost:5173"
     assert parsed_reset_url.path == "/reset-password"
     assert set(parse_qs(parsed_reset_url.query)) == {"token"}
     assert _reset_token(reset_url)
@@ -399,7 +399,7 @@ def test_reset_email_payload_uses_security_sender_and_sequential_resend_smtp_fal
     )
     accepted = mailer.send_password_reset_email(
         to="person@example.com",
-        reset_url="https://app.pesaguard.co.ke/reset-password?token=sample-secret-token-0123456789-abcdefgh",
+        reset_url="http://localhost:5173/reset-password?token=sample-secret-token-0123456789-abcdefgh",
         user_id="user-1",
         reset_id="reset-1",
     )
@@ -420,7 +420,7 @@ def test_reset_email_payload_uses_security_sender_and_sequential_resend_smtp_fal
     assert 'data-pesaguard-email-shell="1"' in payload["html"]
     assert 'background-color:#0B0F14' not in payload["html"]
     assert 'background-color:#121212' not in payload["html"]
-    assert 'href="https://app.pesaguard.co.ke/reset-password?token=sample-secret-token-0123456789-abcdefgh"' in payload["html"]
+    assert 'href="http://localhost:5173/reset-password?token=sample-secret-token-0123456789-abcdefgh"' in payload["html"]
     assert "can only be used once" in payload["html"]
 
     order = []
@@ -445,7 +445,7 @@ def test_reset_email_payload_uses_security_sender_and_sequential_resend_smtp_fal
     )
     fallback = mailer.send_password_reset_email(
         to="person@example.com",
-        reset_url="https://app.pesaguard.co.ke/reset-password?token=sample-secret-token-0123456789-abcdefgh",
+        reset_url="http://localhost:5173/reset-password?token=sample-secret-token-0123456789-abcdefgh",
         user_id="user-1",
         reset_id="reset-2",
     )

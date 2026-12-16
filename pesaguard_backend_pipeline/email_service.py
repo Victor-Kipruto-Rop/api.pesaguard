@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional
 from email_branding import escape_email_value, render_branded_email
 from environment import load_backend_env
 from localization_utils import format_ke_currency, format_ke_datetime, normalise_locale
+from operational_email_ctas import EmailCTAConfigurationError, operational_email_action
 from models import EmailNotification
 from sqlalchemy.orm import Session
 
@@ -54,9 +55,6 @@ class EmailService:
         else:
             subject = f"PesaGuard Reconciliation Report - {date_str}"
 
-        html_content = self._build_reconciliation_html(report_data, locale=locale_code)
-        text_content = self._build_reconciliation_text(report_data, locale=locale_code)
-
         email_record = EmailNotification(
             id=f"email_{uuid.uuid4().hex[:12]}",
             tenant_id=tenant_id,
@@ -67,11 +65,9 @@ class EmailService:
             created_at=datetime.now(timezone.utc),
         )
 
-        success, error_msg = self._send_email(
-            recipient_email,
-            subject,
-            html_content,
-            text_content,
+        success, error_msg = self._send_operational_report(
+            recipient_email, subject, self._build_reconciliation_html,
+            self._build_reconciliation_text, report_data, locale_code,
             template_type="RECONCILIATION_REPORT",
         )
 
@@ -113,9 +109,6 @@ class EmailService:
         else:
             subject = f"PesaGuard Alert: Incident Escalated - {anomaly}"
 
-        html_content = self._build_escalation_html(incident_data, locale=locale_code)
-        text_content = self._build_escalation_text(incident_data, locale=locale_code)
-
         email_record = EmailNotification(
             id=f"email_{uuid.uuid4().hex[:12]}",
             tenant_id=tenant_id,
@@ -126,11 +119,9 @@ class EmailService:
             created_at=datetime.now(timezone.utc),
         )
 
-        success, error_msg = self._send_email(
-            recipient_email,
-            subject,
-            html_content,
-            text_content,
+        success, error_msg = self._send_operational_report(
+            recipient_email, subject, self._build_escalation_html,
+            self._build_escalation_text, incident_data, locale_code,
             template_type="SYSTEM_ALERT",
         )
 
@@ -170,9 +161,6 @@ class EmailService:
         else:
             subject = f"PesaGuard Daily Summary - {date_str}"
 
-        html_content = self._build_summary_html(summary_data, locale=locale_code)
-        text_content = self._build_summary_text(summary_data, locale=locale_code)
-
         email_record = EmailNotification(
             id=f"email_{uuid.uuid4().hex[:12]}",
             tenant_id=tenant_id,
@@ -183,11 +171,9 @@ class EmailService:
             created_at=datetime.now(timezone.utc),
         )
 
-        success, error_msg = self._send_email(
-            recipient_email,
-            subject,
-            html_content,
-            text_content,
+        success, error_msg = self._send_operational_report(
+            recipient_email, subject, self._build_summary_html,
+            self._build_summary_text, summary_data, locale_code,
             template_type="SYSTEM_ALERT",
         )
 
@@ -269,6 +255,13 @@ class EmailService:
 
     def _branded_email(self, title: str, preheader: str, content: str, locale: str) -> str:
         return render_branded_email(title, preheader, content, locale)
+
+    def _send_operational_report(self, recipient, subject, build_html, build_text, data, locale, *, template_type):
+        try:
+            markup, text = build_html(data, locale), build_text(data, locale)
+        except EmailCTAConfigurationError:
+            return False, "EMAIL_CTA_CONFIGURATION_ERROR"
+        return self._send_email(recipient, subject, markup, text, template_type=template_type)
 
     def _send_email(
         self,
@@ -369,12 +362,13 @@ class EmailService:
                 </tr>
             </table>
             <p style="margin:12px 0 0;color:#849087;font-size:11px;line-height:1.5;">{"Imetayarishwa" if locale == "sw" else "Prepared"} {datetime.now(timezone.utc).strftime("%d %b %Y, %H:%M UTC")}</p>"""
-        return self._branded_email(title, preheader, content, locale)
+        return self._branded_email(title, preheader, content + operational_email_action("report", locale).html, locale)
 
     def _build_reconciliation_text(self, data: Dict[str, Any], locale: str) -> str:
+        action = operational_email_action("report", locale).text
         if locale == "sw":
-            return f"RIPOTI YA UPATANISHI\nTofauti Zote: {data.get('total_discrepancies', 0)}\nZilizotatuliwa: {data.get('resolved', 0)}\nZinazosubiri: {data.get('pending', 0)}"
-        return f"RECONCILIATION REPORT\nTotal Discrepancies: {data.get('total_discrepancies', 0)}\nResolved: {data.get('resolved', 0)}\nPending: {data.get('pending', 0)}"
+            return f"RIPOTI YA UPATANISHI\nTofauti Zote: {data.get('total_discrepancies', 0)}\nZilizotatuliwa: {data.get('resolved', 0)}\nZinazosubiri: {data.get('pending', 0)}\n\n{action}"
+        return f"RECONCILIATION REPORT\nTotal Discrepancies: {data.get('total_discrepancies', 0)}\nResolved: {data.get('resolved', 0)}\nPending: {data.get('pending', 0)}\n\n{action}"
 
     def _build_escalation_html(self, incident_data: Dict[str, Any], locale: str) -> str:
         if locale == "sw":
@@ -432,10 +426,11 @@ class EmailService:
                 </tr>
                 {detail_rows}
             </table>"""
-        return self._branded_email(title, preheader, content, locale)
+        return self._branded_email(title, preheader, content + operational_email_action("exceptions", locale).html, locale)
 
     def _build_escalation_text(self, incident_data: Dict[str, Any], locale: str) -> str:
-        return f"INCIDENT ESCALATED\nType: {incident_data.get('anomaly_type')}\nSeverity: {incident_data.get('severity')}\nTransID: {incident_data.get('trans_id')}"
+        action = operational_email_action("exceptions", locale).text
+        return f"INCIDENT ESCALATED\nType: {incident_data.get('anomaly_type')}\nSeverity: {incident_data.get('severity')}\nTransID: {incident_data.get('trans_id')}\n\n{action}"
 
     def _build_summary_html(self, summary_data: Dict[str, Any], locale: str) -> str:
         if locale == "sw":
@@ -472,10 +467,11 @@ class EmailService:
                 <tr>{metric_cards}</tr>
             </table>
             <p style="margin:22px 0 0;color:#849087;font-size:11px;line-height:1.5;">{"Tarehe" if locale == "sw" else "Report date"}: {datetime.now(timezone.utc).strftime("%d %b %Y, %H:%M UTC")}</p>"""
-        return self._branded_email(title, preheader, content, locale)
+        return self._branded_email(title, preheader, content + operational_email_action("daily_summary", locale).html, locale)
 
     def _build_summary_text(self, summary_data: Dict[str, Any], locale: str) -> str:
-        return f"DAILY SUMMARY\nTotal: {summary_data.get('total_incidents', 0)}\nResolved Today: {summary_data.get('resolved_today', 0)}\nPending: {summary_data.get('pending', 0)}"
+        action = operational_email_action("daily_summary", locale).text
+        return f"DAILY SUMMARY\nTotal: {summary_data.get('total_incidents', 0)}\nResolved Today: {summary_data.get('resolved_today', 0)}\nPending: {summary_data.get('pending', 0)}\n\n{action}"
 
     def get_email_history(
         self,

@@ -6,9 +6,39 @@ plain-text alternative. These are operational messages, not marketing emails.
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import urlencode, urlsplit
 from email_branding import escape_email_value, render_branded_email, render_email_action
 
-STATUS_URL = "https://status.pesaguard.co.ke/"
+from email_cta import email_origin
+
+_STATUS_SECTIONS = {"incidents": "incident-history", "maintenance": "maintenance-list"}
+_STATUS_ACTIONS = {"confirm", "manage", "unsubscribe"}
+
+
+def status_email_url(*, section: str | None = None, action: str | None = None, token: str | None = None) -> str:
+    base = email_origin("status").rstrip("/") + "/"
+    if section is not None:
+        return base + "#" + _STATUS_SECTIONS[section]
+    if action is not None:
+        if action not in _STATUS_ACTIONS or not token:
+            raise ValueError("Invalid status email action.")
+        return base + "#" + urlencode({action: token})
+    return base
+
+
+def _status_action_url(value: Any) -> str:
+    """Only allow links to this environment's fixed public Status entry point."""
+    default = status_email_url()
+    if not isinstance(value, str):
+        return default
+    try:
+        parsed = urlsplit(value)
+        expected = urlsplit(default)
+        if (parsed.scheme, parsed.netloc, parsed.path) == (expected.scheme, expected.netloc, expected.path) and not parsed.query:
+            return value
+    except ValueError:
+        pass
+    return default
 
 
 def render_status_email(event_type: str, payload: dict[str, Any]) -> tuple[str, str, str]:
@@ -40,7 +70,7 @@ def render_status_email(event_type: str, payload: dict[str, Any]) -> tuple[str, 
                 + escape_email_value(value)
                 + "</td></tr>"
             )
-    action_url = payload.get("action_url") or STATUS_URL
+    action_url = _status_action_url(payload.get("action_url"))
     action_label = payload.get("action_label") or "View PesaGuard status"
     button = render_email_action(action_label, action_url)
     content = (

@@ -142,8 +142,8 @@ def test_application_submission_email_renders_responsive_secure_tracking_and_esc
     assert "22 November 2026" in email.html
     assert "Current status" in email.html and ">Submitted<" in email.html
     assert "Track Application Progress" in email.html
-    assert 'href="https://app.pesaguard.co.ke/onboarding/status"' in email.html
-    assert "Track Application Progress: https://app.pesaguard.co.ke/onboarding/status" in email.text
+    assert 'href="http://localhost:5173/applications/PG-ORG-2026-00125"' in email.html
+    assert "Track Application Progress: http://localhost:5173/applications/PG-ORG-2026-00125" in email.text
     assert "Organization verification" in email.text
     assert "Application review" in email.text
     assert "Workspace preparation" in email.text
@@ -172,17 +172,14 @@ def test_application_submission_email_conditional_mpesa_status_and_resubmission_
     assert "must-not-be-rendered" not in email.text
 
 
-def test_application_submission_email_allows_local_tracking_only_outside_production(monkeypatch):
+def test_application_receipt_uses_own_environment_not_the_legacy_url_hint(monkeypatch):
     monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "development")
-    email = _application_confirmation(
-        tracking_url="http://localhost:3200/onboarding/status",
-    )
-    assert 'href="http://localhost:3200/onboarding/status"' in email.html
+    monkeypatch.setenv("PESAGUARD_EMAIL_APP_ORIGIN", "http://localhost:3200")
+    email = _application_confirmation(tracking_url="http://localhost:3200/onboarding/status")
+    assert 'href="http://localhost:3200/applications/PG-ORG-2026-00125"' in email.html
 
+    monkeypatch.delenv("PESAGUARD_EMAIL_APP_ORIGIN")
     monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "production")
-    try:
-        _application_confirmation(tracking_url="http://localhost:3200/onboarding/status")
-    except ValueError as error:
-        assert str(error) == "Application tracking route is invalid."
-    else:
-        raise AssertionError("production must reject local tracking URLs")
+    email = _application_confirmation(tracking_url="http://localhost:3200/onboarding/status")
+    assert 'href="https://app.pesaguard.co.ke/applications/PG-ORG-2026-00125"' in email.html
+    assert "localhost" not in email.html and "localhost" not in email.text

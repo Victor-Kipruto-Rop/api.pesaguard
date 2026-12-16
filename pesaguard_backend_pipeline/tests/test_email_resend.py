@@ -124,8 +124,8 @@ def test_new_verification_code_email_has_high_contrast_html_and_plain_text_safet
     assert "#145c3d" in markup
     assert "TextBee" not in markup + text
     assert "SMS" not in markup + text
-    icon_reference = 'src="https://app.pesaguard.co.ke/pesaguard-brand-mark-email.png"'
-    assert "http://" not in markup + text
+    icon_reference = 'src="http://localhost:5173/pesaguard-brand-mark-email.png"'
+    assert "http://" not in markup.replace(icon_reference, "") + text
     assert "https://" not in markup.replace(icon_reference, "") + text
     assert request.variables["reply_to"] == "support@pesaguard.co.ke"
     assert "739204" not in caplog.text
@@ -147,7 +147,7 @@ def test_welcome_and_new_login_mailers_use_deterministic_keys_and_context(monkey
     welcome = mailer.send_welcome_onboarding_email(
         to="alex@example.test",
         full_name="Alex Example",
-        dashboard_url="https://app.pesaguard.co.ke/onboarding",
+        dashboard_url="http://localhost:5173/onboarding",
         user_id="user-7",
     )
     login = mailer.send_new_login_detected_email(
@@ -189,7 +189,7 @@ def test_welcome_email_renders_safe_actionable_html_and_plain_text(monkeypatch, 
     result = mailer.send_welcome_onboarding_email(
         to="alex@example.test",
         full_name='Alex <img src=x onerror="alert(1)">',
-        dashboard_url="https://app.pesaguard.co.ke/onboarding?access_token=welcome-private-token",
+        dashboard_url="http://localhost:5173/onboarding?access_token=welcome-private-token",
         user_id="user-7",
     )
 
@@ -207,7 +207,7 @@ def test_welcome_email_renders_safe_actionable_html_and_plain_text(monkeypatch, 
         "Submission",
         "track your application in PesaGuard",
         "approved and your workspace is activated",
-        "https://app.pesaguard.co.ke/onboarding",
+        "http://localhost:5173/onboarding",
         "support@pesaguard.co.ke",
     )
     for version in (markup, text):
@@ -218,20 +218,20 @@ def test_welcome_email_renders_safe_actionable_html_and_plain_text(monkeypatch, 
         assert "welcome-private-token" not in version
     assert "Welcome to PesaGuard" in markup
     assert "Continue workspace setup" in markup
-    assert 'href="https://app.pesaguard.co.ke/onboarding"' in markup
-    assert "Continue workspace setup: https://app.pesaguard.co.ke/onboarding" in text
+    assert 'href="http://localhost:5173/onboarding"' in markup
+    assert "Continue workspace setup: http://localhost:5173/onboarding" in text
     assert "Hello Alex &lt;img src=x onerror=&quot;alert(1)&quot;&gt;" in markup
     assert "<img src=x" not in markup
     assert markup.replace(
-        'src="https://app.pesaguard.co.ke/pesaguard-brand-mark-email.png"',
+        'src="http://localhost:5173/pesaguard-brand-mark-email.png"',
         "",
-    ).count("https://") == 1
-    assert text.count("https://") == 1
+    ).count("http://") == 1
+    assert text.count("http://") == 1
     assert request.variables["reply_to"] == "support@pesaguard.co.ke"
     assert "welcome-private-token" not in caplog.text
     assert "private-app-password" not in caplog.text
     assert mailer._safe_workspace_url("https://evil.example/onboarding") == (
-        "https://app.pesaguard.co.ke/onboarding"
+        "http://localhost:5173/onboarding"
     )
 
 
@@ -255,7 +255,7 @@ def test_sender_accounts_are_configurable_by_event(monkeypatch):
         user_id="user-7", otp_window_id="window-2",
     )
     mailer.send_welcome_onboarding_email(
-        to="alex@example.test", full_name="Alex", dashboard_url="https://app.pesaguard.co.ke/onboarding",
+        to="alex@example.test", full_name="Alex", dashboard_url="http://localhost:5173/onboarding",
         user_id="user-7",
     )
     mailer.send_account_notice_email(
@@ -366,7 +366,7 @@ def test_resend_provider_sends_configured_sender_and_idempotency(monkeypatch):
         "reply_to": "support@pesaguard.co.ke",
     }
     assert 'data-pesaguard-email-shell="1"' in payload["html"]
-    assert 'src="https://app.pesaguard.co.ke/pesaguard-brand-mark-email.png"' in payload["html"]
+    assert 'src="http://localhost:5173/pesaguard-brand-mark-email.png"' in payload["html"]
     assert "<p>Verification message</p>" in payload["html"]
 
 
@@ -376,7 +376,7 @@ def test_resend_fallback_renderer_uses_the_shared_pesaguard_icon():
     markup = ResendEmailProvider._render_html("Account update", "Message body", {})
 
     assert 'data-pesaguard-email-shell="1"' in markup
-    assert 'src="https://app.pesaguard.co.ke/pesaguard-brand-mark-email.png"' in markup
+    assert 'src="http://localhost:5173/pesaguard-brand-mark-email.png"' in markup
     assert ">P</td>" not in markup
 
 
@@ -708,7 +708,7 @@ def test_last_auth_delivery_errors_preserve_sanitized_provider_details(monkeypat
             "send_password_reset_email",
             {
                 "to": "alex@example.test",
-                "reset_url": "https://app.pesaguard.co.ke/reset-password?token=sample-reset-token-0123456789-abcdefgh",
+                "reset_url": "http://localhost:5173/reset-password?token=sample-reset-token-0123456789-abcdefgh",
                 "user_id": "user-7",
                 "reset_id": "reset-7",
             },
@@ -770,7 +770,7 @@ def test_invitation_resends_have_distinct_keys_without_changing_initial_send(mon
             organization_id="org-1",
             workspace_name="Workspace",
             invited_by="Admin",
-            invite_url=f"https://app.pesaguard.co.ke/accept-invite?token={token}",
+            invite_url=f"http://localhost:5173/accept-invite?token={token}",
             delivery_event_id=event_id,
         ).ok
 
@@ -799,26 +799,26 @@ def test_email_action_buttons_use_registered_dashboard_routes_and_match_plain_te
 
     mailer.send_welcome_onboarding_email(
         to="person@example.test", full_name="Person",
-        dashboard_url="https://app.pesaguard.co.ke/onboarding", user_id="user-1",
+        dashboard_url="http://localhost:5173/onboarding", user_id="user-1",
     )
     mailer.send_password_reset_email(
         to="person@example.test",
-        reset_url=f"https://app.pesaguard.co.ke/reset-password?token={token}",
+        reset_url=f"http://localhost:5173/reset-password?token={token}",
         user_id="user-1", reset_id="reset-1",
     )
     mailer.send_team_invite_email(
         to="person@example.test", invitation_id="invite-1",
         workspace_name="Workspace", invited_by="Admin",
-        invite_url=f"https://app.pesaguard.co.ke/accept-invite?token={token}",
+        invite_url=f"http://localhost:5173/accept-invite?token={token}",
     )
     mailer.send_org_verification_status_email(
         to="person@example.test", organization_id="org-1", event_id="event-1",
         organization_name="Workspace", status="NEEDS_ATTENTION", details="",
-        dashboard_url="https://app.pesaguard.co.ke/onboarding",
+        dashboard_url="http://localhost:5173/onboarding",
     )
     mailer.send_workspace_activated_email(
         to="person@example.test", user_id="user-1", event_id="event-2",
-        workspace_name="Workspace", dashboard_url="https://app.pesaguard.co.ke/workspace",
+        workspace_name="Workspace", dashboard_url="http://localhost:5173/workspace",
     )
     mailer.send_new_login_detected_email(
         to="person@example.test", user_id="user-1", login_event_id="event-3",
@@ -835,18 +835,18 @@ def test_email_action_buttons_use_registered_dashboard_routes_and_match_plain_te
     )
     mailer.send_onboarding_saved_reminder_email(
         to="person@example.test", user_id="user-1", event_id="event-7",
-        workspace_name="Workspace", dashboard_url="https://app.pesaguard.co.ke/onboarding",
+        workspace_name="Workspace", dashboard_url="http://localhost:5173/onboarding",
     )
     mailer.send_mpesa_source_alert_email(
         to="person@example.test", tenant_id="tenant-1", event_id="event-8",
         workspace_name="Workspace", source_type="Paybill", issue="credentials",
-        dashboard_url="https://app.pesaguard.co.ke/integrations",
+        dashboard_url="http://localhost:5173/integrations",
     )
     mailer.send_reconciliation_digest_email(
         to="person@example.test", tenant_id="tenant-1", event_id="event-9",
         workspace_name="Workspace", period_label="2026-11",
         matched_count=4, unmatched_count=1, exception_count=1,
-        dashboard_url="https://app.pesaguard.co.ke/reconciliation",
+        dashboard_url="http://localhost:5173/reconciliation",
     )
     mailer.send_reconciliation_mismatch_email(
         to="person@example.test", tenant_id="tenant-1", event_id="event-10",
@@ -861,11 +861,14 @@ def test_email_action_buttons_use_registered_dashboard_routes_and_match_plain_te
     expected = {
         "/onboarding",
         "/reset-password",
+        "/forgot-password",
         "/accept-invite",
         "/onboarding/documents",
         "/dashboard",
         "/login",
-        "/integrations",
+        "/data-sources",
+        "/exceptions",
+        "/webhooks",
         "/reconciliation",
     }
     observed = set()
@@ -873,18 +876,20 @@ def test_email_action_buttons_use_registered_dashboard_routes_and_match_plain_te
         markup = request.variables["html"]
         text = request.message
         for href in re.findall(r'href="([^"]+)"', markup):
-            if not href.startswith("https://app.pesaguard.co.ke"):
+            if not href.startswith("http://localhost:5173"):
                 continue
             parsed = urlsplit(href)
-            assert parsed.scheme == "https"
-            assert parsed.netloc == "app.pesaguard.co.ke"
+            assert parsed.scheme == "http"
+            assert parsed.netloc == "localhost:5173"
             assert parsed.fragment == ""
             query = parse_qs(parsed.query)
             if parsed.path in {"/reset-password", "/accept-invite"}:
                 assert set(query) == {"token"}
                 assert len(query["token"]) == 1
             elif parsed.path == "/login":
-                assert query == {"next": ["/security"]}
+                assert query in ({"next": ["/security"]}, {"next": ["/active-sessions"]})
+            elif parsed.path == "/data-sources":
+                assert query == {"setup": ["mpesa"]}
             else:
                 assert query == {}
             observed.add(parsed.path)
@@ -895,17 +900,17 @@ def test_email_action_buttons_use_registered_dashboard_routes_and_match_plain_te
         request for request in captured
         if request.variables.get("subject") == "A PesaGuard connection needs attention"
     )
-    assert 'href="https://app.pesaguard.co.ke/integrations"' in webhook_request.variables["html"]
-    assert "https://app.pesaguard.co.ke/integrations" in webhook_request.message
+    assert 'href="http://localhost:5173/webhooks"' in webhook_request.variables["html"]
+    assert "http://localhost:5173/webhooks" in webhook_request.message
 
     security_handoffs = [
         urlsplit(href)
         for request in captured
         for href in re.findall(r'href="([^"]+)"', request.variables["html"])
-        if href.startswith("https://app.pesaguard.co.ke/login?")
+        if href.startswith("http://localhost:5173/login?")
     ]
     assert security_handoffs
-    assert all(parse_qs(url.query).get("next") == ["/security"] for url in security_handoffs)
+    assert {parse_qs(url.query)["next"][0] for url in security_handoffs} == {"/security", "/active-sessions"}
 
 
 
@@ -914,11 +919,11 @@ def test_workspace_activation_email_opens_dashboard_without_claiming_mpesa_conne
 
     rendered = mailer.render_workspace_activated_email(
         workspace_name="Example <SACCO>",
-        dashboard_url="https://app.pesaguard.co.ke/onboarding/status",
+        dashboard_url="http://localhost:5173/onboarding/status",
     )
     assert rendered.subject == "Your PesaGuard workspace is active"
-    assert 'href="https://app.pesaguard.co.ke/dashboard"' in rendered.html
-    assert "Open dashboard: https://app.pesaguard.co.ke/dashboard" in rendered.text
+    assert 'href="http://localhost:5173/dashboard"' in rendered.html
+    assert "Open dashboard: http://localhost:5173/dashboard" in rendered.text
     assert "Example &lt;SACCO&gt;" in rendered.html
     for content in (rendered.html, rendered.text):
         assert "Connect M-Pesa if you skipped setup." in content
@@ -931,7 +936,7 @@ def test_workspace_activation_email_opens_dashboard_without_claiming_mpesa_conne
         workspace_name="Example",
         dashboard_url="https://evil.example/dashboard?token=must-not-leak",
     )
-    assert "https://app.pesaguard.co.ke/dashboard" in unsafe.text
+    assert "http://localhost:5173/dashboard" in unsafe.text
     assert "must-not-leak" not in unsafe.text + unsafe.html
 
 
@@ -950,43 +955,43 @@ def test_saved_onboarding_reminder_links_to_resume_and_keeps_mpesa_optional(monk
         user_id="user-1",
         event_id="draft-1",
         workspace_name="Workspace",
-        dashboard_url="https://app.pesaguard.co.ke/onboarding",
+        dashboard_url="http://localhost:5173/onboarding",
     )
     assert result.ok
     for content in (captured[0].message, captured[0].variables["html"]):
         assert "pick up where you left off" in content
         assert "You can skip M-Pesa setup" in content
-        assert "https://app.pesaguard.co.ke/onboarding" in content
+        assert "http://localhost:5173/onboarding" in content
         assert "reconciliation rules, and access settings" not in content
 
 
 def test_workspace_email_url_maps_legacy_workspace_to_registered_dashboard_route(monkeypatch):
     from communications import mailer
 
-    assert mailer._safe_workspace_url("https://app.pesaguard.co.ke/workspace") == (
-        "https://app.pesaguard.co.ke/dashboard"
+    assert mailer._safe_workspace_url("http://localhost:5173/workspace") == (
+        "http://localhost:5173/dashboard"
     )
-    assert mailer._safe_workspace_url("https://app.pesaguard.co.ke/integrations") == (
-        "https://app.pesaguard.co.ke/integrations"
+    assert mailer._safe_workspace_url("http://localhost:5173/integrations") == (
+        "http://localhost:5173/integrations"
     )
-    assert mailer._safe_workspace_url("https://app.pesaguard.co.ke/reconciliation") == (
-        "https://app.pesaguard.co.ke/reconciliation"
+    assert mailer._safe_workspace_url("http://localhost:5173/reconciliation") == (
+        "http://localhost:5173/reconciliation"
     )
     assert mailer._safe_workspace_url(
-        "https://app.pesaguard.co.ke/onboarding?access_token=should-not-leak"
-    ) == "https://app.pesaguard.co.ke/onboarding"
+        "http://localhost:5173/onboarding?access_token=should-not-leak"
+    ) == "http://localhost:5173/onboarding"
     assert mailer._safe_workspace_url(
-        "https://app.pesaguard.co.ke/not-a-real-route",
+        "http://localhost:5173/not-a-real-route",
         fallback_path="/integrations",
-    ) == "https://app.pesaguard.co.ke/integrations"
+    ) == "http://localhost:5173/integrations"
     assert mailer._safe_workspace_url(
         "https://attacker.example/integrations",
         fallback_path="/reconciliation",
-    ) == "https://app.pesaguard.co.ke/reconciliation"
+    ) == "http://localhost:5173/reconciliation"
     assert mailer._safe_workspace_url(
-        "https://app.pesaguard.co.ke/reconciliation?token=private",
+        "http://localhost:5173/reconciliation?token=private",
         fallback_path="/reconciliation",
-    ) == "https://app.pesaguard.co.ke/reconciliation"
+    ) == "http://localhost:5173/reconciliation"
 
 
 def test_organization_verification_email_uses_the_requested_dashboard_origin(monkeypatch):
@@ -1006,12 +1011,12 @@ def test_organization_verification_email_uses_the_requested_dashboard_origin(mon
         organization_name="Workspace",
         status="NEEDS_ATTENTION",
         details="",
-        dashboard_url="https://app.pesaguard.co.ke/onboarding",
+        dashboard_url="http://localhost:5173/onboarding",
     )
 
     markup = captured[0].variables["html"]
-    assert 'href="https://app.pesaguard.co.ke/onboarding/documents"' in markup
-    assert "https://app.pesaguard.co.ke/onboarding/documents" in captured[0].message
+    assert 'href="http://localhost:5173/onboarding/documents"' in markup
+    assert "http://localhost:5173/onboarding/documents" in captured[0].message
 
 def test_onboarding_completed_email_links_to_review_status_not_dashboard(monkeypatch):
     from communications import mailer
@@ -1028,14 +1033,14 @@ def test_onboarding_completed_email_links_to_review_status_not_dashboard(monkeyp
         user_id="user-review-1",
         event_id="event-review-1",
         workspace_name="Pending Workspace",
-        dashboard_url="https://app.pesaguard.co.ke/dashboard",
+        dashboard_url="http://localhost:5173/dashboard",
     )
 
     assert result.ok is True
     assert len(captured) == 1
     html = captured[0].variables["html"]
     text = captured[0].message
-    expected_url = "https://app.pesaguard.co.ke/onboarding/status"
+    expected_url = "http://localhost:5173/onboarding/status"
     assert expected_url in html
     assert expected_url in text
     assert "administrator approval" in text.lower()
@@ -1053,7 +1058,7 @@ def test_one_time_mail_uses_only_the_matching_first_party_environment(monkeypatc
     production = "https://app.pesaguard.co.ke"
     monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "staging")
     monkeypatch.delenv("PESAGUARD_APP_URL", raising=False)
-    assert mailer._safe_one_time_url(f"{stage}{path}?token={token}", path=path) is None
+    assert mailer._safe_one_time_url(f"{stage}{path}?token={token}", path=path) == f"{stage}{path}?token={token}"
     monkeypatch.setenv("PESAGUARD_APP_URL", stage)
     expected = f"{stage}{path}?token={token}"
     assert mailer._safe_one_time_url(expected, path=path) == expected

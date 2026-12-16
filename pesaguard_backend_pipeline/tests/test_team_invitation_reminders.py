@@ -19,7 +19,10 @@ NOW = datetime(2026, 12, 16, 12, tzinfo=timezone.utc)
 
 
 @pytest.fixture
-def session():
+def session(monkeypatch):
+    for key in ("PESAGUARD_ENV", "ENVIRONMENT", "FLASK_ENV", "PESAGUARD_LIFECYCLE_APP_ORIGIN", "PESAGUARD_APP_URL", "PESAGUARD_EMAIL_APP_ORIGIN"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "test")
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine)
     with Session(engine) as db:
@@ -98,7 +101,7 @@ def test_only_eligible_team_invite_is_durably_queued_once_without_rotation(sessi
     assert notification.status == "queued"
     assert session.query(CommunicationOutboxEntry).one().notification_id == notification.id
     assert (invited.token_digest, invited.expires_at, invited.last_sent_at, invited.resend_count, invited.status) == previous
-    assert "https://app.pesaguard.co.ke/accept-invite" in notification.message
+    assert "http://localhost:5173/accept-invite" in notification.message
     assert "original PesaGuard invitation email" in notification.message
     assert "&lt;North &amp; Partners&gt;" in notification.metadata_json["html"]
     assert "token=" not in notification.metadata_json["html"]
@@ -228,3 +231,27 @@ def test_inactive_canonical_workspace_cannot_queue_or_send_an_invitation_reminde
                      status="SUBMITTED", created_at=NOW + timedelta(seconds=1))
     session.flush()
     assert not team_invitation_reminder_is_current(session, note, now=NOW)
+
+
+@pytest.mark.parametrize("runtime,app_origin,foreign_origin", [
+    ("development", "http://localhost:5173", "https://app.pesaguard.co.ke"),
+    ("test", "http://localhost:5173", "https://app.pesaguard.co.ke"),
+    ("staging", "https://app.staging.pesaguard.co.ke", "https://app.pesaguard.co.ke"),
+    ("production", "https://app.pesaguard.co.ke", "https://app.staging.pesaguard.co.ke"),
+])
+def test_team_reminder_is_tokenless_and_rejects_cross_environment_send(
+    session, monkeypatch, runtime, app_origin, foreign_origin,
+):
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", runtime)
+    invite = _seed_invitation(session, "staging")
+    assert enqueue_due_team_invitation_reminders(session, now=NOW) == 1
+    note = _one_notification(session)
+    expected = app_origin + "/accept-invite"
+    assert expected in note.message and f'href="{expected}"' in note.metadata_json["html"]
+    assert invite.token_digest not in note.message
+    assert "?token=" not in note.metadata_json["html"]
+    assert team_invitation_reminder_is_current(session, note, now=NOW)
+    monkeypatch.setenv("PESAGUARD_LIFECYCLE_APP_ORIGIN", foreign_origin)
+    assert not team_invitation_reminder_is_current(session, note, now=NOW)
+    _seed_invitation(session, "staging-second")
+    assert enqueue_due_team_invitation_reminders(session, now=NOW) == 0

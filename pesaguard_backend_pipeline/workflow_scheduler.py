@@ -38,7 +38,7 @@ from pesaguard_backend_pipeline.communications.mailer import (
     dispatch_email_template,
 )
 from public_contact import (
-    CONTACT_ADMIN_URL,
+    contact_inbox_email_action,
     EMAIL_PATTERN,
     configured_contact_recipient,
 )
@@ -293,7 +293,7 @@ def run_due_workflows(session_factory, *, now: datetime | None = None, limit: in
                                 "matched_count": result["matched_count"],
                                 "unmatched_count": result["unmatched_count"],
                                 "exception_count": result["exception_count"],
-                                "dashboard_url": "https://app.pesaguard.co.ke/workspace",
+                                "dashboard_url": "/reconciliation",  # Compatibility field; delivery resolves the trusted origin.
                             }
                             report_run_payload["email_digest"] = {"status": "pending"}
                         else:
@@ -699,7 +699,7 @@ def queue_contact_sla_breach_notifications(
                 stats["unconfigured"] += 1
                 continue
 
-            dashboard_url = html.escape(CONTACT_ADMIN_URL, quote=True)
+            cta_text, cta_html = contact_inbox_email_action()
             reference = html.escape(enquiry.reference_number)
             enquiry_label = html.escape(enquiry.enquiry_type.title())
             priority = html.escape(enquiry.priority)
@@ -709,7 +709,7 @@ def queue_contact_sla_breach_notifications(
                 f"The first-response target has been exceeded for {enquiry.enquiry_type} "
                 f"enquiry {enquiry.reference_number}.\n"
                 f"Priority: {enquiry.priority}\nDue: {due_at.isoformat()}\n"
-                f"Open the contact inbox: {CONTACT_ADMIN_URL}"
+                f"{cta_text}"
             )
             notification_id = "contact-sla-" + hashlib.sha256(
                 idempotency_key.encode("utf-8"),
@@ -734,7 +734,7 @@ def queue_contact_sla_breach_notifications(
                             f"{enquiry_label} enquiry <strong>{reference}</strong>.</p>"
                             f"<p><strong>Priority:</strong> {priority}<br>"
                             f"<strong>Due:</strong> {due_label}</p>"
-                            f'<p><a href="{dashboard_url}">Open the contact inbox</a></p>'
+                            + cta_html
                         ),
                         "purpose": "public_contact_sla_breach",
                         "contact_enquiry_id": enquiry.id,

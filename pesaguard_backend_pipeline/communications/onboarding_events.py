@@ -4,8 +4,6 @@ from __future__ import annotations
 import hashlib
 import html
 import logging
-import os
-import re
 from dataclasses import dataclass
 
 from sqlalchemy.orm import Session
@@ -15,13 +13,13 @@ from .application.notification_service import NotificationService
 from .core.enums import CommunicationChannel, CommunicationPriority
 from .core.exceptions import PermanentCommunicationError
 from .core.interfaces import NotificationRequest
-from .mailer import EmailEvent, RenderedEmail, _email_action_button, _layout, _plain_label, _safe_workspace_url
+from .mailer import (
+    EmailEvent, RenderedEmail, _email_action_button, _layout, _plain_label, application_tracking_email_url,
+)
 from .providers.email import CentralizedTransactionalEmailProvider
 
 logger = logging.getLogger(__name__)
 
-_PORTAL_PATH = "/onboarding/status"
-_REFERENCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 
 
 @dataclass(frozen=True)
@@ -100,19 +98,12 @@ _UPDATES = {
 }
 
 
-def _portal_url(app_origin: str, reference: str) -> str:
-    landing = _safe_workspace_url(app_origin.rstrip("/") + _PORTAL_PATH, fallback_path=_PORTAL_PATH)
-    if _REFERENCE.fullmatch(reference):
-        return landing.removesuffix(_PORTAL_PATH) + f"/applications/{reference}"
-    return landing
-
-
 def _render_application_update(
-    update: _Update, *, workspace_name: str, reference: str, app_origin: str,
+    update: _Update, *, workspace_name: str, reference: str,
 ) -> RenderedEmail:
     name = _plain_label(workspace_name, limit=160) or "Your organization"
     reference = _plain_label(reference, limit=64)
-    portal_url = _portal_url(app_origin, reference)
+    portal_url = application_tracking_email_url(reference)
     safe_name = html.escape(name, quote=True)
     safe_reference = html.escape(reference, quote=True)
     safe_url = html.escape(portal_url, quote=True)
@@ -192,18 +183,17 @@ def enqueue_onboarding_event_email(
         logger.warning("Onboarding email skipped: invalid recipient (event=%s, submission_id=%s).", event_type, submission.id)
         return False
 
-    app_origin = os.getenv("PESAGUARD_APP_URL", "https://app.pesaguard.co.ke")
     if activation:
         from .mailer import render_workspace_activated_email
 
         rendered = render_workspace_activated_email(
-            workspace_name=organization.name, dashboard_url=f"{app_origin.rstrip('/')}/dashboard",
+            workspace_name=organization.name,
         )
         purpose = EmailEvent.WORKSPACE_ACTIVATED.value
     else:
         assert update is not None
         rendered = _render_application_update(
-            update, workspace_name=organization.name, reference=application_reference, app_origin=app_origin,
+            update, workspace_name=organization.name, reference=application_reference,
         )
         purpose = EmailEvent.ONBOARDING_APPLICATION_UPDATED.value
     digest = hashlib.sha256(f"{tenant_id}\0{event_type}\0{event_key}".encode("utf-8")).hexdigest()
@@ -250,9 +240,8 @@ def enqueue_document_verification_email(
     except PermanentCommunicationError:
         logger.warning("Document verification email skipped: invalid recipient (review_id=%s).", review_id)
         return False
-    origin = os.getenv("PESAGUARD_APP_URL", "https://app.pesaguard.co.ke").rstrip("/")
     rendered = render_org_verification_status_email(
-        organization_name=organization.name, status=status, dashboard_url=f"{origin}/onboarding",
+        organization_name=organization.name, status=status,
     )
     digest = hashlib.sha256(f"{tenant_id}\0{organization_id}\0{review_id}".encode("utf-8")).hexdigest()
     NotificationService(session, provider).enqueue(NotificationRequest(

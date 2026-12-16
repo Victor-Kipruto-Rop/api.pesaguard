@@ -957,7 +957,7 @@ def test_google_is_disabled_by_default_even_with_previous_credentials(
 
 def test_google_only_account_can_set_password_with_google_disabled(client, monkeypatch):
     monkeypatch.setenv("PESAGUARD_GOOGLE_SIGN_IN_ENABLED", "false")
-    monkeypatch.setenv("PESAGUARD_APP_URL", "https://app.pesaguard.co.ke")
+    monkeypatch.setenv("PESAGUARD_APP_URL", "http://localhost:5173")
     uid = f"user-reset-{uuid.uuid4().hex}"
     tenant = f"tenant-reset-{uuid.uuid4().hex}"
     email = f"{uid}@example.test"

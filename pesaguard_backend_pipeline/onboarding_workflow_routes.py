@@ -1037,13 +1037,16 @@ def _activate_workspace(session, submission: OnboardingSubmission, actor_user_id
 @bp.get("/invitations/validate/<token>")
 @rate_limit(max_requests_per_minute=20, endpoint_name="onboarding_invitation_preview")
 def validate_onboarding_invitation(token: str):
-    if not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", token):
+    def unavailable():
         return jsonify({"error": "invitation_unavailable", "message": "This invitation is invalid or expired."}), 404
+
+    if not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", token):
+        return unavailable()
     digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
     with _session_factory()() as session:
         invitation = session.query(OrganizationInvitation).filter_by(token_digest=digest).first()
         if invitation is None:
-            return jsonify({"error": "invitation_unavailable", "message": "This invitation is invalid or expired."}), 404
+            return unavailable()
         organization = session.query(Organization).filter_by(
             id=invitation.organization_id,
             tenant_id=invitation.tenant_id,
@@ -1051,8 +1054,26 @@ def validate_onboarding_invitation(token: str):
         expires_at = invitation.expires_at
         if expires_at.tzinfo is None:
             expires_at = expires_at.replace(tzinfo=timezone.utc)
-        if organization is None or invitation.status != "pending" or expires_at <= _now():
-            return jsonify({"error": "invitation_unavailable", "message": "This invitation is invalid or expired."}), 404
+        if (
+            organization is None or invitation.status != "pending" or expires_at <= _now()
+            or invitation.accepted_at is not None or invitation.revoked_at is not None
+        ):
+            return unavailable()
+        if invitation.invitation_type == "team":
+            if not workspace_has_confirmed_activation(session, organization):
+                return unavailable()
+        elif invitation.invitation_type == "onboarding_admin":
+            if organization.status != "draft" or organization.onboarding_method != "ASSISTED":
+                return unavailable()
+            if invitation.assisted_case_id:
+                case = session.query(AssistedOnboardingCase).filter_by(
+                    id=invitation.assisted_case_id, tenant_id=invitation.tenant_id,
+                    organization_id=invitation.organization_id, invitation_id=invitation.id,
+                ).one_or_none()
+                if case is None or case.status in _ASSISTED_TERMINAL_CASE_STATES:
+                    return unavailable()
+        else:
+            return unavailable()
         return jsonify({
             "organization_name": organization.name,
             "role": invitation.role,

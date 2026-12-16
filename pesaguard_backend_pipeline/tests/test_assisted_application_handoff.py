@@ -311,7 +311,7 @@ def test_misconfigured_invite_email_does_not_create_or_rotate_an_invitation(setu
         assert case.organization_id is None and case.invitation_id is None
         assert session.query(OrganizationInvitation).filter_by(assisted_case_id=case_id).count() == 0
 
-    monkeypatch.setenv("PESAGUARD_APP_URL", "https://app.pesaguard.co.ke")
+    monkeypatch.setenv("PESAGUARD_APP_URL", "http://localhost:5173")
     created = client.post(path, headers=staff)
     assert created.status_code == 201
     invitation_id = created.get_json()["invitation"]["id"]

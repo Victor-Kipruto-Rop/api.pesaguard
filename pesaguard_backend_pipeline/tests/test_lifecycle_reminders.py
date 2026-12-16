@@ -20,9 +20,14 @@ NOW = datetime.now(timezone.utc)
 
 @pytest.fixture
 def sessions(monkeypatch):
+    for key in ("PESAGUARD_ENV", "ENVIRONMENT", "FLASK_ENV",
+                "PESAGUARD_LIFECYCLE_API_ORIGIN", "PESAGUARD_LIFECYCLE_APP_ORIGIN",
+                "PESAGUARD_APP_URL", "PESAGUARD_EMAIL_APP_ORIGIN", "PESAGUARD_EMAIL_API_ORIGIN"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "test")
     monkeypatch.setenv("PESAGUARD_LIFECYCLE_UNSUBSCRIBE_KEY", "test-secret-only-" * 4)
     from sqlalchemy.pool import StaticPool
-    engine = create_engine("sqlite://", poolclass=StaticPool)
+    engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
     Base.metadata.create_all(engine)
     yield sessionmaker(bind=engine)
     engine.dispose()
@@ -82,7 +87,7 @@ def test_unconsented_users_never_get_marketing_and_getting_started_requires_acti
         assert notifications(db)[0].template_id == "lifecycle.getting_started"
 
 
-@pytest.mark.parametrize("stop", ["new_activity", "unsubscribe", "changed_email", "workspace_suspended"])
+@pytest.mark.parametrize("stop", ["new_activity", "unsubscribe", "changed_email", "workspace_suspended", "changed_link", "legacy_link"])
 def test_worker_rechecks_marketing_before_provider_dispatch(sessions, monkeypatch, stop):
     monkeypatch.setenv("PESAGUARD_LIFECYCLE_REMINDERS_ENABLED", "true")
     calls = []
@@ -105,6 +110,11 @@ def test_worker_rechecks_marketing_before_provider_dispatch(sessions, monkeypatc
             account.email = "new@example.test"
         if stop == "workspace_suspended":
             org.status = "suspended"
+        if stop == "changed_link":
+            monkeypatch.setenv("PESAGUARD_LIFECYCLE_APP_ORIGIN", "http://127.0.0.1:5173")
+        if stop == "legacy_link":
+            note, = notifications(db)
+            note.metadata_json = {k: v for k, v in note.metadata_json.items() if k != "lifecycle_cta"}
         db.commit()
         assert worker.process_outbox_once(db, provider_factory=Provider, publish_events=False) == 1
         assert notifications(db)[0].status == "cancelled"
@@ -147,7 +157,7 @@ def test_action_reminder_only_for_outstanding_applicant_requests(sessions):
         note, = notifications(db)
         assert note.template_id == "lifecycle.application_action"
         assert "secret" not in note.message
-        assert "https://app.pesaguard.co.ke/onboarding/status" in note.message
+        assert "http://localhost:5173/onboarding/status" in note.message
         correction.status = "responded"
         db.flush()
         assert not lifecycle.lifecycle_reminder_is_current(db, note, now=NOW)
@@ -219,9 +229,9 @@ def test_marketing_needs_confirmed_activation_and_only_the_dedicated_key(session
         assert lifecycle.unsubscribe_token(user)
         assert lifecycle.enqueue_due_lifecycle_reminders(db, now=NOW)[0] == 1
         note, = notifications(db)
-        assert "https://app.pesaguard.co.ke/dashboard" in note.message
+        assert "http://localhost:5173/dashboard" in note.message
         assert 'data-pesaguard-email-shell="1"' in note.metadata_json["html"]
-        assert "https://api.pesaguard.co.ke/auth/email/marketing/unsubscribe?" in note.message
+        assert "http://localhost:5001/auth/email/marketing/unsubscribe?" in note.message
         seed_application(db, org.tenant_id, org.id, user.id, status="SUBMITTED",
                          created_at=NOW + timedelta(seconds=1))
         db.flush()
@@ -268,3 +278,94 @@ assert "pesaguard_backend_pipeline.auth_rbac" not in sys.modules
 """
     result = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=20)
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("runtime,app_origin,api_origin", [
+    ("development", "http://localhost:5173", "http://localhost:5001"),
+    ("test", "http://localhost:5173", "http://localhost:5001"),
+    ("staging", "https://app.staging.pesaguard.co.ke", "https://api.staging.pesaguard.co.ke"),
+    ("production", "https://app.pesaguard.co.ke", "https://api.pesaguard.co.ke"),
+])
+def test_all_lifecycle_message_links_are_runtime_scoped(sessions, monkeypatch, runtime, app_origin, api_origin):
+    from html.parser import HTMLParser
+    from urllib.parse import urlsplit
+
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", runtime)
+    with sessions() as session:
+        account, _ = seed(session, consent=90)
+        for name, rule in lifecycle._RULES.items():
+            assert lifecycle._enqueue(session, account, name, "matrix")
+        session.flush()
+        assert len(notifications(session)) == len(lifecycle._RULES)
+
+        class Links(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.links = []
+
+            def handle_starttag(self, tag, attrs):
+                if tag == "a":
+                    self.links.append(dict(attrs)["href"])
+
+        for note in notifications(session):
+            rule = lifecycle._RULES[lifecycle.TEMPLATES[note.template_id]]
+            collector = Links()
+            collector.feed(note.metadata_json["html"])
+            expected = app_origin + rule.path
+            assert collector.links[0] == expected
+            assert expected in note.message
+            if rule.marketing:
+                unsubscribe = note.metadata_json["lifecycle_unsubscribe"]
+                assert unsubscribe in collector.links and unsubscribe in note.message
+                assert unsubscribe.startswith(api_origin + lifecycle.UNSUBSCRIBE_PATH + "?")
+                # GET remains a preview even for a token actually issued by the planner.
+                assert urlsplit(unsubscribe).path == lifecycle.UNSUBSCRIBE_PATH
+            else:
+                assert "lifecycle_unsubscribe" not in note.metadata_json
+
+
+@pytest.mark.parametrize("surface,wrong", [
+    ("APP", "https://app.pesaguard.co.ke"),
+    ("APP", "https://docs.staging.pesaguard.co.ke"),
+    ("API", "https://api.pesaguard.co.ke"),
+    ("API", "https://admin.staging.pesaguard.co.ke"),
+])
+def test_invalid_staging_override_does_not_enqueue_cross_environment_mail(sessions, monkeypatch, surface, wrong):
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "staging")
+    monkeypatch.setenv(f"PESAGUARD_LIFECYCLE_{surface}_ORIGIN", wrong)
+    with sessions() as session:
+        seed(session, consent=90)
+        assert lifecycle.enqueue_due_lifecycle_reminders(session, now=NOW)[0] == 0
+        assert notifications(session) == []
+
+
+def test_staged_unsubscribe_url_hits_actual_asgi_route_without_login(sessions, monkeypatch, caplog):
+    import inspect
+    from urllib.parse import urlsplit
+
+    from fastapi.testclient import TestClient
+    from pesaguard_backend_pipeline import fastapi_app
+
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "staging")
+    caplog.set_level("WARNING", logger="httpx")
+    # Flask may have been registered through the top-level compatibility module
+    # first; inject the test DB into the actual mounted endpoint's factory.
+    endpoint = fastapi_app._advanced_features.app.view_functions["lifecycle_email.unsubscribe"]
+    factory = inspect.getclosurevars(endpoint).nonlocals["session_factory"]
+    monkeypatch.setitem(factory.__globals__, "SessionLocal", sessions)
+    with sessions() as session:
+        user, _ = seed(session, consent=90)
+        destination = urlsplit(lifecycle.unsubscribe_url(user))
+        assert destination.netloc == "api.staging.pesaguard.co.ke"
+    with TestClient(fastapi_app.app, base_url="https://api.staging.pesaguard.co.ke") as client:
+        url = destination.path + "?" + destination.query
+        preview = client.get(url)
+        assert preview.status_code == 200
+        assert preview.headers["cache-control"] == "no-store"
+        assert preview.headers["referrer-policy"] == "no-referrer"
+        with sessions() as session:
+            assert lifecycle.subscribed(session.get(UserAccount, "user"))
+        response = client.post(url, data={"List-Unsubscribe": "One-Click"})
+        assert response.status_code == 200
+    with sessions() as session:
+        assert not lifecycle.subscribed(session.get(UserAccount, "user"))

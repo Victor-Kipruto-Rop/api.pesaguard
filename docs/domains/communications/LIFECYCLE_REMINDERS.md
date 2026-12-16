@@ -14,10 +14,23 @@ Missing activity is not treated as inactivity. Dormancy alone does not lock an a
 
 Optional email is off by default. Users opt in under **General settings → Personal email preferences**. Authenticated GET/PATCH at `/api/v1/auth/email/preferences` accepts only a boolean `marketing_email`; workspace roles/API keys cannot set preferences for someone else. Marketing emails include a signed, account- and consent-version-bound link and List-Unsubscribe headers. Clicking the link opens a confirmation page without changing state; the POST works without signing in. Re-enrolling creates a new consent version. Marketing uses Resend only, so it cannot bypass suppression by falling back to SMTP.
 
+### Destination contracts
+
+If not overridden, development and test point to the locally served app
+(http://localhost:5173) and API (http://localhost:5001); staging points
+only to the staging app and API; production points only to the production
+app and API. Explicit lifecycle origin overrides are checked against the
+same environment-specific origin policy as other email CTAs. Wrong-origin
+configuration suppresses affected reminders instead of silently linking
+to another environment. Before dispatch, the worker also checks the
+recorded CTA against current configuration. A queued legacy reminder
+without destination metadata, or a reminder whose destination no longer
+matches, is cancelled rather than forwarded or automatically resent.
+
 ## Rollout
 
 1. Keep `PESAGUARD_LIFECYCLE_REMINDERS_ENABLED=false` in production until staging checks pass. Enable it only for the existing communications worker in an environment backed by a staging database with test inboxes, not a copy containing real recipients.
-2. Provide the same environment-specific `PESAGUARD_LIFECYCLE_UNSUBSCRIBE_KEY` (at least 32 random bytes) only to the API and communications worker. Never share the API's JWT signing key with the communications worker. No key means optional marketing remains inactive; existing security and transactional messages are unaffected. Key rotation invalidates old links; account preferences remain available. Set `PESAGUARD_LIFECYCLE_API_ORIGIN` and `PESAGUARD_LIFECYCLE_APP_ORIGIN` on the worker to the trusted HTTPS staging hosts under `pesaguard.co.ke`. Use the correct account and matching staged auth/API routes. Configure Resend test delivery; monitor the outbox and delivery webhook.
+2. Provide the same environment-specific `PESAGUARD_LIFECYCLE_UNSUBSCRIBE_KEY` (at least 32 random bytes) only to the API and communications worker. Never share the API's JWT signing key with the communications worker. No key means optional marketing remains inactive; existing security and transactional messages are unaffected. Key rotation invalidates old links; account preferences remain available. The staging hosts are selected by runtime; if you set explicit origin overrides, they must match the same staging surfaces. Use the correct account and matching staged auth/API routes. Configure Resend test delivery; monitor the outbox and delivery webhook.
 3. Exercise opt-in and unsubscribe, pending and accepted invites, fresh and returning Google logins, required second factor, active and inactive accounts, and one application from draft to activation. Verify that both plain text and HTML point to the correct environment. Do not point a staging planner at production recipient data.
 4. Turn the worker flag off to stop planning and cancel pending automatic reminders on their next dispatch. Already accepted provider deliveries cannot be recalled. No database migration is required.
 

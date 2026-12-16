@@ -5,7 +5,17 @@ import re
 from urllib.parse import urlsplit
 
 
-EMAIL_BRAND_ICON_URL = "https://app.pesaguard.co.ke/pesaguard-brand-mark-email.png"
+try:
+    from .email_cta import EmailCTAConfigurationError, default_email_origin, email_origin
+except ImportError:
+    from email_cta import EmailCTAConfigurationError, default_email_origin, email_origin
+
+
+def _brand_surface(surface: str) -> str:
+    try:
+        return email_origin(surface)
+    except EmailCTAConfigurationError:
+        return default_email_origin(surface)
 _BODY_CONTENT = re.compile(r"<body\b[^>]*>(.*?)</body\s*>", re.IGNORECASE | re.DOTALL)
 
 
@@ -48,20 +58,30 @@ def render_branded_email(
     language = "sw" if locale == "sw" else "en"
     support_label = "Wasiliana na usaidizi" if locale == "sw" else "Questions? Contact"
     copyright = "&copy; PesaGuard. All rights reserved."
+    app_origin = _brand_surface("app")
+    public_origin = _brand_surface("public")
+    icon_url = app_origin + "/pesaguard-brand-mark-email.png"
     safe_footer_links = []
     for label, url in footer_links:
         try:
+            if any(ord(char) <= 32 or ord(char) == 127 for char in url):
+                continue
             parsed_url = urlsplit(url)
-        except ValueError:
-            continue
-        if (
-            parsed_url.scheme != "https"
-            or parsed_url.hostname not in {"pesaguard.co.ke", "www.pesaguard.co.ke", "app.pesaguard.co.ke"}
-            or parsed_url.username is not None
-            or parsed_url.password is not None
-            or parsed_url.port not in (None, 443)
-            or parsed_url.fragment
-        ):
+            origin = f"{parsed_url.scheme}://{parsed_url.netloc}"
+            # A receipt may reference the actual approved production policy.
+            # Do not rewrite agreed legal text to a staging copy.
+            is_approved_policy_origin = (
+                parsed_url.scheme == "https"
+                and parsed_url.hostname in {"pesaguard.co.ke", "www.pesaguard.co.ke"}
+                and parsed_url.port in (None, 443)
+            )
+            if (
+                (origin not in {app_origin, public_origin} and not is_approved_policy_origin)
+                or parsed_url.username is not None or parsed_url.password is not None
+                or parsed_url.query or parsed_url.fragment or "\\" in url
+            ):
+                continue
+        except (TypeError, ValueError):
             continue
         safe_footer_links.append(
             f'<a href="{escape_email_value(url)}" style="color:#145c3d;text-decoration:underline;">'
@@ -99,7 +119,7 @@ def render_branded_email(
                                         <table role="presentation" cellspacing="0" cellpadding="0" border="0" style="border-collapse:collapse;">
                                             <tr>
                                                 <td width="40" height="40" align="center" valign="middle" style="width:40px;height:40px;">
-                                                    <img src="{EMAIL_BRAND_ICON_URL}" width="36" height="36" alt="PesaGuard secure payments icon" style="display:block;width:36px;height:36px;border:0;outline:none;text-decoration:none;">
+                                                    <img src="{escape_email_value(icon_url)}" width="36" height="36" alt="PesaGuard secure payments icon" style="display:block;width:36px;height:36px;border:0;outline:none;text-decoration:none;">
                                                 </td>
                                                 <td style="padding-left:11px;color:#12372b;font-size:18px;font-weight:700;letter-spacing:.1px;">PesaGuard</td>
                                             </tr>

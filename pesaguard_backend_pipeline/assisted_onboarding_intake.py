@@ -10,7 +10,7 @@ import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import quote, urlencode
 
 from auth_rbac import require_auth
 from communications.application.email_service import EmailService
@@ -42,13 +42,14 @@ from onboarding_workflow_routes import (
 from public_contact import (
     _release_hourly_reservations,
     _reserve_hourly_submission,
-    configured_contact_recipient,
+    configured_contact_recipient, public_tracking_email_origin,
 )
 from rate_limiter import RateLimiter, rate_limit
 from security_helpers import get_client_ip
 from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
+from pesaguard_backend_pipeline.email_cta import EmailCTAConfigurationError, email_origin
 from pesaguard_backend_pipeline.data_protection import decrypt_value, encrypt_value
 
 logger = logging.getLogger("pesaguard.assisted_onboarding")
@@ -408,22 +409,45 @@ def _request_summary_fields(values: dict[str, Any]) -> list[tuple[str, str]]:
     ]
 
 
-def _staff_request_url(request_id: str) -> str:
+def _staff_request_url(request_id: str) -> str | None:
     """Send staff to the protected console, never to the applicant's tracker."""
-    default = "https://admin.pesaguard.co.ke"
-    configured = os.getenv("ASSISTED_ONBOARDING_ADMIN_URL", default).strip()
+    # Legacy deployments supplied the full route rather than the bare origin.
+    configured = (
+        "" if os.getenv("PESAGUARD_EMAIL_ADMIN_ORIGIN", "").strip()
+        else os.getenv("ASSISTED_ONBOARDING_ADMIN_URL", "").strip()
+    )
+    if configured.endswith(("/assisted-onboarding", "/assisted-onboarding/")):
+        configured = configured.removesuffix("/").removesuffix("/assisted-onboarding")
     try:
-        parsed = urlsplit(configured)
-        if (
-            parsed.scheme != "https"
-            or parsed.hostname not in {"admin.pesaguard.co.ke", "admin.staging.pesaguard.co.ke"}
-            or parsed.username or parsed.password or parsed.query or parsed.fragment
-            or parsed.port not in (None, 443)
-        ):
-            parsed = urlsplit(default)
-    except ValueError:
-        parsed = urlsplit(default)
-    return f"https://{parsed.hostname}/assisted-onboarding?" + urlencode({"request": request_id})
+        origin = email_origin("admin", configured_value=configured or None)
+    except EmailCTAConfigurationError:
+        logger.error("Assisted onboarding staff link omitted: admin email origin is not trusted.")
+        return None
+    return f"{origin}/assisted-onboarding?" + urlencode({"request": request_id})
+
+
+def _assisted_tracking_url(reference: str, tracking_token: str) -> str | None:
+    try:
+        origin = public_tracking_email_origin()
+    except EmailCTAConfigurationError:
+        # Do not include the tracking secret in a fallback or in the log.
+        logger.error("Assisted onboarding tracking link omitted: public email origin is not trusted.")
+        return None
+    return (
+        f"{origin}/assisted-onboarding/track?"
+        + urlencode({"reference": reference})
+        + "#token=" + quote(tracking_token, safe="")
+    )
+
+
+def _assisted_action(label: str, url: str | None, fallback: str) -> tuple[str, str]:
+    if url is None:
+        return fallback, f"<p>{html.escape(fallback)}</p>"
+    return f"{label}: {url}", render_email_action(label, url)
+
+
+_STAFF_LINK_FALLBACK = "Open the Operations workspace and find this request using its reference."
+_TRACK_LINK_FALLBACK = "Keep the reference above and contact PesaGuard to request a secure tracking link."
 
 
 def _organization_available_for_conversion(session, organization) -> bool:
@@ -482,16 +506,12 @@ def _queue_request_emails(
     tracking_token: str,
     request_values: dict[str, Any],
 ) -> bool:
-    base_url = (
-        os.getenv("NEXT_PUBLIC_SITE_URL")
-        or os.getenv("PESAGUARD_PUBLIC_SITE_URL")
-        or "https://www.pesaguard.co.ke"
-    ).rstrip("/")
-    track_url = (
-        f"{base_url}/assisted-onboarding/track"
-        f"?reference={quote(record.reference_number, safe='')}#token={quote(tracking_token, safe='')}"
+    track_text, track_html = _assisted_action(
+        "Track My Request", _assisted_tracking_url(record.reference_number, tracking_token), _TRACK_LINK_FALLBACK,
     )
-    admin_url = _staff_request_url(record.id)
+    admin_text, admin_html = _assisted_action(
+        "Open the Operations workspace", _staff_request_url(record.id), _STAFF_LINK_FALLBACK,
+    )
     recipient = (
         os.getenv("ASSISTED_ONBOARDING_NOTIFICATION_EMAIL", "").strip()
         or configured_contact_recipient("sales")
@@ -509,7 +529,7 @@ def _queue_request_emails(
             (
                 f"New PesaGuard assisted onboarding request\n\nReference: {record.reference_number}\n"
                 f"Organization: {record.organization_name}\nContact: {record.full_name}\n"
-                f"Email: {record.work_email}\n\nOpen the Operations workspace: {admin_url}"
+                f"Email: {record.work_email}\n\n{admin_text}"
             ),
             (
                 "<h2>New assisted onboarding request</h2>"
@@ -517,7 +537,7 @@ def _queue_request_emails(
                 f"<p><strong>Organization:</strong> {html.escape(record.organization_name)}</p>"
                 f"<p><strong>Contact:</strong> {html.escape(record.full_name)}</p>"
                 f"<p><strong>Email:</strong> {html.escape(record.work_email)}</p>"
-                + render_email_action("Open the Operations workspace", admin_url)
+                + admin_html
             ),
             "assisted_onboarding_operations_request",
             f"assisted-request:{record.id}:operations",
@@ -531,7 +551,7 @@ def _queue_request_emails(
                 "Your request has been received. The PesaGuard team will review your request and contact you using your preferred contact method.\n\n"
                 f"Reference: {record.reference_number}\n\n"
                 f"Request summary:\n{summary_text}\n\n"
-                f"Track My Request: {track_url}\n\n"
+                f"{track_text}\n\n"
                 "Approval is required before tenant dashboard access is available.\n\nPesaGuard"
             ),
             (
@@ -539,7 +559,7 @@ def _queue_request_emails(
                 "<p>Your request has been received. The PesaGuard team will review your request and contact you using your preferred contact method.</p>"
                 f"<p>Reference: <strong>{html.escape(record.reference_number)}</strong></p>"
                 f"<h3>Request summary</h3><ul>{summary_markup}</ul>"
-                + render_email_action("Track My Request", track_url)
+                + track_html
                 + "<p>Approval is required before tenant dashboard access is available.</p><p>PesaGuard</p>"
             ),
             "assisted_onboarding_request_acknowledgement",
@@ -615,7 +635,9 @@ def _queue_customer_update_email(
     organization_name: str,
     update_id: str,
 ) -> bool:
-    admin_url = _staff_request_url(request_id)
+    admin_text, admin_html = _assisted_action(
+        "Open the Operations workspace", _staff_request_url(request_id), _STAFF_LINK_FALLBACK,
+    )
     recipient = (
         os.getenv("ASSISTED_ONBOARDING_NOTIFICATION_EMAIL", "").strip()
         or configured_contact_recipient("sales")
@@ -651,13 +673,13 @@ def _queue_customer_update_email(
                 subject=f"Customer added information: {reference}",
                 text=(
                     f"New customer information was added to assisted onboarding request {reference} "
-                    f"for {organization_name}.\n\nOpen the Operations workspace: {admin_url}"
+                    f"for {organization_name}.\n\n{admin_text}"
                 ),
                 markup=(
                     "<h2>Customer added information</h2>"
                     f"<p>New information was added to request <strong>{html.escape(reference)}</strong> "
                     f"for {html.escape(organization_name)}.</p>"
-                    + render_email_action("Open the Operations workspace", admin_url)
+                    + admin_html
                 ),
                 purpose="assisted_onboarding_customer_update",
                 idempotency_key=f"assisted-request:{request_id}:customer-update:{update_id}",
@@ -708,14 +730,8 @@ def _enqueue_customer_status_email(
             type(error).__name__,
         )
         return False
-    base_url = (
-        os.getenv("NEXT_PUBLIC_SITE_URL")
-        or os.getenv("PESAGUARD_PUBLIC_SITE_URL")
-        or "https://www.pesaguard.co.ke"
-    ).rstrip("/")
-    track_url = (
-        f"{base_url}/assisted-onboarding/track"
-        f"?reference={quote(item.reference_number, safe='')}#token={quote(token, safe='')}"
+    track_text, track_html = _assisted_action(
+        "Track your request securely", _assisted_tracking_url(item.reference_number, token), _TRACK_LINK_FALLBACK,
     )
     update = item.customer_visible_update or _status_next_action(item.status)
     status_label = item.status.replace("_", " ")
@@ -727,15 +743,16 @@ def _enqueue_customer_status_email(
         text=(
             f"Hello {item.full_name},\n\n"
             "PesaGuard Operations updated your assisted onboarding request.\n"
-            f"Status: {status_label}\n\n{update}\n\n"
-            f"Track your request securely: {track_url}\n\nPesaGuard"
+            f"Reference: {item.reference_number}\nStatus: {status_label}\n\n{update}\n\n"
+            f"{track_text}\n\nPesaGuard"
         ),
         markup=(
             f"<p>Hello {html.escape(item.full_name)},</p>"
             "<p>PesaGuard Operations updated your assisted onboarding request.</p>"
+            f"<p><strong>Reference:</strong> {html.escape(item.reference_number)}</p>"
             f"<p><strong>Status:</strong> {html.escape(status_label)}</p>"
             f"<p>{html.escape(update)}</p>"
-            + render_email_action("Track your request securely", track_url)
+            + track_html
             + "<p>PesaGuard</p>"
         ),
         purpose="assisted_onboarding_request_status_update",
@@ -751,15 +768,9 @@ def _queue_tracking_link_email(
     item: AssistedOnboardingRequest,
     tracking_token: str,
 ) -> bool:
-    base_url = (
-        os.getenv("NEXT_PUBLIC_SITE_URL")
-        or os.getenv("PESAGUARD_PUBLIC_SITE_URL")
-        or "https://www.pesaguard.co.ke"
-    ).rstrip("/")
-    track_url = (
-        f"{base_url}/assisted-onboarding/track"
-        f"?reference={quote(item.reference_number, safe='')}#token={quote(tracking_token, safe='')}"
-    )
+    track_url = _assisted_tracking_url(item.reference_number, tracking_token)
+    if track_url is None:
+        return False
     minute_key = _now().strftime("%Y%m%d%H%M")
     try:
         with session_factory() as session:

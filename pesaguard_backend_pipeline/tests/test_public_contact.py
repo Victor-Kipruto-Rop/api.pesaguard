@@ -36,7 +36,7 @@ from models import (
     RequestDocumentRequirement,
     UserAccount,
 )
-from public_contact import create_public_contact_blueprint
+from public_contact import contact_reply_address, create_public_contact_blueprint
 from public_contact_admin import create_public_contact_admin_blueprint
 from public_contact_webhooks import create_public_contact_webhook_blueprint
 from public_sales_support import create_public_sales_support_blueprint
@@ -223,7 +223,7 @@ def test_contact_submission_is_persisted_and_idempotent(public_contact_client):
         assert team_notification.idempotency_key == f"{key}:team"
         assert team_notification.metadata_json["reply_to"] == "contact@example.com"
         assert team_notification.metadata_json["purpose"] == "public_contact_team"
-        assert "https://app.pesaguard.co.ke/contact-inbox" in team_notification.metadata_json["html"]
+        assert "http://localhost:5173/contact-inbox" in team_notification.metadata_json["html"]
         assert "Submitted:" in team_notification.message
         assert "Message preview: I would like to learn more about PesaGuard." in team_notification.message
         assert acknowledgement.idempotency_key == f"{key}:ack"
@@ -828,7 +828,7 @@ def test_admin_document_requests_and_reviews_are_customer_visible_and_idempotent
     monkeypatch,
 ):
     client, session_factory, _provider = public_contact_client
-    monkeypatch.setenv("PESAGUARD_PUBLIC_SITE_URL", "https://public.pesaguard.co.ke")
+    monkeypatch.setenv("PESAGUARD_PUBLIC_SITE_URL", "http://127.0.0.1:4390")
     assert post_contact(client, str(uuid.uuid4()), valid_payload()).status_code == 201
     with session_factory() as session:
         enquiry_id = session.query(PublicContactEnquiry).one().id
@@ -942,8 +942,18 @@ def test_admin_document_requests_and_reviews_are_customer_visible_and_idempotent
         )
         queued_emails = session.query(CommunicationNotification).filter_by(
             tenant_id="pesaguard-public-contact",
-        ).count()
-        assert queued_emails >= 3
+        ).all()
+        assert len(queued_emails) >= 3
+        reference = session.get(PublicContactEnquiry, enquiry_id).reference_number
+        link = f"http://127.0.0.1:4390/track-request/{reference}/documents"
+        document_emails = [
+            row for row in queued_emails
+            if "/documents" in (row.metadata_json or {}).get("html", "")
+        ]
+        assert len(document_emails) == 2
+        for notification in document_emails:
+            assert link in notification.message
+            assert f'href="{link}"' in notification.metadata_json["html"]
 
 
 def test_admin_can_filter_typed_enquiries_and_manage_sales_stage(public_contact_client):
@@ -1346,6 +1356,10 @@ def test_admin_reply_counts_as_first_response_only_after_delivery(
                 f"contact-reply:{enquiry_id}:%",
             ),
         ).one()
+        link = f"http://localhost:3000/track-request/{enquiry.reference_number}/messages"
+        assert link in notification.message
+        assert f'href="{link}"' in notification.metadata_json["html"]
+        assert notification.metadata_json["reply_to"] == contact_reply_address(enquiry.reference_number)
         notification.provider = "resend"
         notification.provider_message_id = "admin-reply-provider-id"
         session.commit()
@@ -1880,7 +1894,7 @@ def test_assisted_request_is_idempotent_and_tracking_is_authorized(
         email_markup = acknowledgement.metadata_json["html"]
         assert "Track My Request" in email_markup
         track_url = (
-            f"https://www.pesaguard.co.ke/assisted-onboarding/track"
+            f"http://localhost:3000/assisted-onboarding/track"
             f"?reference={result['reference']}#token={result['tracking_token']}"
         )
         assert f'href="{track_url}"' in email_markup
@@ -2669,7 +2683,7 @@ def test_assisted_public_tracking_has_safe_handoff_without_exposing_invitation(
         operations = session.query(CommunicationNotification).filter_by(
             idempotency_key=f"assisted-request:{request_id}:operations",
         ).one()
-        assert f"https://admin.pesaguard.co.ke/assisted-onboarding?request={request_id}" in operations.message
+        assert f"http://localhost:4174/assisted-onboarding?request={request_id}" in operations.message
         assert proof["tracking_token"] not in operations.message
 
     staff = {"Authorization": "Bearer mocked-ops-session"}
@@ -2756,3 +2770,92 @@ def test_assisted_conversion_cannot_attach_a_second_request_to_claimed_draft(pub
     with session_factory() as session:
         assert session.query(AssistedOnboardingCase).filter_by(organization_id=occupied).count() == 1
         assert session.get(AssistedOnboardingRequest, ids[1]).status == "APPROVED"
+
+
+@pytest.mark.parametrize(("env", "public", "admin", "app"), [
+    ("development", "http://localhost:3000", "http://localhost:4174", "http://localhost:5173"),
+    ("test", "http://localhost:3000", "http://localhost:4174", "http://localhost:5173"),
+    ("staging", "https://www.staging.pesaguard.co.ke", "https://admin.staging.pesaguard.co.ke", "https://app.staging.pesaguard.co.ke"),
+    ("production", "https://www.pesaguard.co.ke", "https://admin.pesaguard.co.ke", "https://app.pesaguard.co.ke"),
+])
+def test_public_and_staff_ctas_are_environment_bound(public_contact_client, monkeypatch, env, public, admin, app):
+    client, session_factory, _provider = public_contact_client
+    monkeypatch.setenv("PESAGUARD_PAYLOAD_ENCRYPTION_KEY", uuid.uuid4().hex + uuid.uuid4().hex)
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", env)
+    for name in ("NEXT_PUBLIC_SITE_URL", "PESAGUARD_PUBLIC_SITE_URL", "PESAGUARD_APP_URL",
+                 "PESAGUARD_EMAIL_PUBLIC_ORIGIN", "PESAGUARD_EMAIL_ADMIN_ORIGIN", "PESAGUARD_EMAIL_APP_ORIGIN"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("ASSISTED_ONBOARDING_ADMIN_URL", admin + "/assisted-onboarding")
+    principal = User("ops-test", "ops-test", "ops-test", ["platform-admin"], ["manage:all_tenants"])
+    monkeypatch.setattr(AuthRBAC, "verify_token", classmethod(lambda _cls, _token: principal))
+    monkeypatch.setattr(AuthRBAC, "check_permission", classmethod(lambda _cls, user, permission: permission in user.permissions))
+    base = "/auth/onboarding"
+    intake = client.post(base + "/public/assisted-requests",
+                         json=valid_assisted_onboarding_payload(
+                             request_type="access_application", terms_acknowledgement=True, authorized_submission=True,
+                         ),
+                         headers={"Idempotency-Key": str(uuid.uuid4())})
+    assert intake.status_code == 201, intake.get_json()
+    receipt = intake.get_json()
+    proof = {key: receipt[key] for key in ("reference", "tracking_token")}
+    with session_factory() as session:
+        row = session.query(AssistedOnboardingRequest).one()
+        request_id, email = row.id, row.work_email
+    staff_path = base + f"/admin/assisted-requests/{request_id}"
+    assert client.get(staff_path).status_code == 401
+    result = client.patch(staff_path, json={"status": "IN_PROGRESS", "customer_visible_update": "Synthetic review started."},
+                         headers={"Authorization": "Bearer local-only", "Idempotency-Key": str(uuid.uuid4())})
+    assert result.status_code == 200 and result.get_json()["notification_queued"] is True
+    assert client.post(base + "/public/assisted-requests/additional-information",
+                       json={**proof, "message": "Synthetic additional information."}).status_code == 200
+    assert client.post(base + "/public/assisted-requests/tracking-link",
+                       json={"reference": proof["reference"], "email": email}).status_code == 202
+    assert client.post(base + "/public/assisted-requests/status", json=proof).status_code == 200
+    assert client.post(base + "/public/assisted-requests/status",
+                       json={**proof, "tracking_token": "0" * 64}).status_code == 404
+    contact = post_contact(client, str(uuid.uuid4()), valid_payload())
+    assert contact.status_code == 201
+    tracking_url = f"{public}/assisted-onboarding/track?reference={proof['reference']}#token={proof['tracking_token']}"
+    operations_url = f"{admin}/assisted-onboarding?request={request_id}"
+    with session_factory() as session:
+        emails = {(row.metadata_json or {}).get("purpose"): row for row in session.query(CommunicationNotification)}
+        for purpose in ("assisted_onboarding_request_acknowledgement",
+                        "assisted_onboarding_request_status_update", "assisted_onboarding_tracking_link"):
+            assert tracking_url in emails[purpose].message
+            assert f'href="{tracking_url}"' in emails[purpose].metadata_json["html"]
+        for purpose in ("assisted_onboarding_operations_request", "assisted_onboarding_customer_update"):
+            assert operations_url in emails[purpose].message
+            assert f'href="{operations_url}"' in emails[purpose].metadata_json["html"]
+            assert proof["tracking_token"] not in emails[purpose].message + emails[purpose].metadata_json["html"]
+        ack_url = f"{public}/track-request/{contact.get_json()['reference']}"
+        assert ack_url in emails["public_contact_acknowledgement"].message
+        assert f'href="{ack_url}"' in emails["public_contact_acknowledgement"].metadata_json["html"]
+        assert f'href="{app}/contact-inbox"' in emails["public_contact_team"].metadata_json["html"]
+
+
+def test_invalid_public_and_staff_ctas_never_leak_tracking_token_or_link_cross_environment(public_contact_client, monkeypatch):
+    client, session_factory, _provider = public_contact_client
+    monkeypatch.setenv("PESAGUARD_PAYLOAD_ENCRYPTION_KEY", uuid.uuid4().hex + uuid.uuid4().hex)
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "staging")
+    monkeypatch.setenv("PESAGUARD_EMAIL_PUBLIC_ORIGIN", "https://www.staging.pesaguard.co.ke@invalid.example")
+    monkeypatch.setenv("ASSISTED_ONBOARDING_ADMIN_URL", "https://admin.pesaguard.co.ke/assisted-onboarding")
+    monkeypatch.setenv("PESAGUARD_EMAIL_APP_ORIGIN", "https://app.pesaguard.co.ke")
+    base = "/auth/onboarding/public/assisted-requests"
+    intake = client.post(base, json=valid_assisted_onboarding_payload(), headers={"Idempotency-Key": str(uuid.uuid4())})
+    assert intake.status_code == 201
+    details = intake.get_json()
+    assert post_contact(client, str(uuid.uuid4()), valid_payload()).status_code == 201
+    request = {"reference": details["reference"], "email": "amina.wanjiku@example.com"}
+    matching = client.post(base + "/tracking-link", json=request)
+    missing = client.post(base + "/tracking-link", json={**request, "email": "nonmatching@example.test"})
+    assert matching.status_code == missing.status_code == 202
+    assert matching.get_json() == missing.get_json()
+    with session_factory() as session:
+        emails = {(row.metadata_json or {}).get("purpose"): row for row in session.query(CommunicationNotification)}
+        assert "assisted_onboarding_tracking_link" not in emails
+        for purpose in ("assisted_onboarding_request_acknowledgement", "assisted_onboarding_operations_request",
+                        "public_contact_acknowledgement", "public_contact_team"):
+            email = emails[purpose]
+            combined = email.message + email.metadata_json["html"]
+            assert "href=" not in combined
+            assert all(val not in combined for val in (details["tracking_token"], "https://admin.pesaguard.co.ke", "invalid.example"))

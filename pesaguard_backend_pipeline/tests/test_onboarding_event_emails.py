@@ -77,7 +77,7 @@ def test_application_event_email_is_safe_status_scoped_and_idempotent(
     assert session.query(CommunicationOutboxEntry).count() == 1
     markup = notification.metadata_json["html"]
     assert cta in markup
-    assert "https://app.pesaguard.co.ke/applications/PG-20261215-ABCD" in markup
+    assert "http://localhost:5173/applications/PG-20261215-ABCD" in markup
     assert "unsafe.example" not in markup
     assert "&lt;North &amp; Partners&gt;" in markup
     assert "INTERNAL REASON" not in markup
@@ -132,7 +132,7 @@ def test_activation_email_waits_for_real_workspace_and_reaches_outbox_worker(app
     assert len(sent) == 1
     assert sent[0]["to"] == "owner@example.test"
     assert sent[0]["template_type"] == "WORKSPACE_ACTIVATED"
-    assert 'href="https://app.pesaguard.co.ke/dashboard"' in sent[0]["markup"]
+    assert 'href="http://localhost:5173/dashboard"' in sent[0]["markup"]
     assert "Connect M-Pesa" in sent[0]["text"]
     assert "import" in sent[0]["text"].lower()
     assert session.query(CommunicationNotification).one().status == "accepted"

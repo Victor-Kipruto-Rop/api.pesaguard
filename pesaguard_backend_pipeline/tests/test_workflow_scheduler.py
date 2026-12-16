@@ -240,6 +240,7 @@ def test_reconciliation_digest_requires_opt_in_and_uses_verified_tenant_recipien
     assert sent[0]["matched_count"] == 1
     assert sent[0]["unmatched_count"] == 1
     assert sent[0]["exception_count"] == 1
+    assert sent[0]["dashboard_url"] == "/reconciliation"
     with factory() as session:
         report = session.query(TenantWorkflowRecord).filter_by(
             tenant_id="tenant-a",

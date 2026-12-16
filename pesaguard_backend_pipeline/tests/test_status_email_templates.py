@@ -37,3 +37,15 @@ def test_status_email_template_escapes_untrusted_event_content():
     assert "<img src=x" not in html
     assert "&lt;script&gt;" in html
     assert "<script>" in text
+
+
+def test_status_template_rejects_mixed_environment_action_urls(monkeypatch):
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "test")
+    monkeypatch.delenv("PESAGUARD_EMAIL_STATUS_ORIGIN", raising=False)
+    for alias in ("PESAGUARD_ENV", "ENVIRONMENT", "FLASK_ENV"):
+        monkeypatch.delenv(alias, raising=False)
+    for wrong in ("javascript:alert(1)", "https://status.pesaguard.co.ke/#confirm=prod", "http://unapproved.example.test/"):
+        _, text, html = render_status_email("subscription_confirmation", {"message": "Synthetic", "action_url": wrong})
+        assert wrong not in text
+        assert wrong not in html
+        assert "http://localhost:4175/" in text and "http://localhost:4175/" in html

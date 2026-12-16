@@ -71,7 +71,7 @@ def test_otp_and_password_reset_keep_text_security_copy_and_exact_link(monkeypat
     assert "045671" in otp_text and "045671" in otp_html
     assert "expires in 5 minutes" in otp_text and "expires in 5 minutes" in otp_html
     assert 'bgcolor="#e8f4eb"' in otp_html
-    target = "https://app.pesaguard.co.ke/reset-password?token=FixtureOnly0123456789abcdefghijklmnop"
+    target = "http://localhost:5173/reset-password?token=FixtureOnly0123456789abcdefghijklmnop"
     mailer.send_password_reset_email(to="fixture@example.test", reset_url=target, expires_in_minutes=10, user_id="fixture", reset_id="test")
     assert target in recorded["text"]
     assert "can be used once" in recorded["text"]
@@ -80,7 +80,7 @@ def test_otp_and_password_reset_keep_text_security_copy_and_exact_link(monkeypat
 
 
 def test_status_email_has_matching_shell_and_original_secure_action():
-    target = "https://status.pesaguard.co.ke/confirm?token=example&channel=email"
+    target = "http://localhost:4175/#confirm=synthetic-confirmation-token"
     subject, plain, markup = render_status_email("subscription_confirmation", {
         "message": "Confirm your email.",
         "details": {"service_name": "<PesaGuard API>"},

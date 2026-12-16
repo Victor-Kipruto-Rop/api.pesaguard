@@ -24,7 +24,8 @@ from sqlalchemy.exc import IntegrityError
 
 from email_service import EmailService
 from models import PublicStatusEmailWebhookEvent, PublicStatusSnapshot, PublicStatusSubscription
-from status_email_templates import render_status_email
+from status_email_templates import render_status_email, status_email_url
+from email_cta import email_origin
 
 STATUS_SITE_URL = "https://status.pesaguard.co.ke/"
 EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -290,7 +291,7 @@ def _deliver_email(
             parsed_unsubscribe = urlparse(unsubscribe_url)
             token = parse_qs(parsed_unsubscribe.query).get("unsubscribe", []) or parse_qs(parsed_unsubscribe.fragment).get("unsubscribe", [])
             if token:
-                one_click_url = "https://api.pesaguard.co.ke/public/status/subscriptions/unsubscribe?token=" + quote(token[0], safe="")
+                one_click_url = email_origin("api").rstrip("/") + "/public/status/subscriptions/unsubscribe?token=" + quote(token[0], safe="")
                 headers["List-Unsubscribe"] = f"<{one_click_url}>"
                 headers["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click"
         return mailer.send_email(
@@ -745,8 +746,8 @@ def create_public_status_blueprint(
             subscription.confirmation_expires_at = datetime.now(timezone.utc) + TOKEN_TTL
             subscription.email = address
             session.commit()
-            confirm_url = f"{STATUS_SITE_URL}#confirm={token}"
-            unsubscribe_url = f"{STATUS_SITE_URL}#unsubscribe={_unsubscribe_token(subscription.id)}"
+            confirm_url = status_email_url(action="confirm", token=token)
+            unsubscribe_url = status_email_url(action="unsubscribe", token=_unsubscribe_token(subscription.id))
             subject, text, html = render_status_email(
                 "subscription_confirmation",
                 {
@@ -760,8 +761,8 @@ def create_public_status_blueprint(
                     },
                 },
             )
-            text += f"\\n\\nManage preferences: {unsubscribe_url}\\nUnsubscribe: {unsubscribe_url}"
-            html = html.replace("</body>", f'<p style="margin-top:16px;font-size:12px;color:#69776e;"><a href="{html_lib.escape(unsubscribe_url, quote=True)}">Manage preferences or unsubscribe</a></p></body>')
+            text += f"\n\nUnsubscribe: {unsubscribe_url}"
+            html = html.replace("</body>", f'<p style="margin-top:16px;font-size:12px;color:#69776e;"><a href="{html_lib.escape(unsubscribe_url, quote=True)}">Unsubscribe</a></p></body>')
             sent, error = deliver_email(
                 address, subject, text, html,
                 idempotency_key=f"status-confirm-{subscription.id}-{_digest(token)}",
@@ -822,8 +823,12 @@ def create_public_status_blueprint(
             session.close()
 
     @blueprint.get("/public/status/subscriptions/preferences")
+    @blueprint.post("/public/status/subscriptions/preferences/read")
     def get_subscription_preferences():
-        token = request.args.get("token", "")
+        # The browser uses the JSON POST: avoid placing bearer-like links in
+        # request URLs while keeping existing non-browser GET clients working.
+        payload = request.get_json(silent=True) if request.method == "POST" else None
+        token = payload.get("token") if isinstance(payload, dict) else request.args.get("token", "")
         subscription_id = _valid_unsubscribe_token(token) if isinstance(token, str) and len(token) <= 128 else None
         if subscription_id is None:
             return jsonify({"error": "invalid_subscription_token"}), 400
@@ -851,7 +856,7 @@ def create_public_status_blueprint(
                 return jsonify({"error": "subscription_not_found"}), 404
             subscription.notification_preferences = preferences
             session.commit()
-            manage_url = f"{STATUS_SITE_URL}#manage={_unsubscribe_token(subscription.id)}"
+            manage_url = status_email_url(action="manage", token=_unsubscribe_token(subscription.id))
             subject, text, html = render_status_email(
                 "subscription_preferences",
                 {
@@ -865,8 +870,8 @@ def create_public_status_blueprint(
                     },
                 },
             )
-            unsubscribe_url = f"{STATUS_SITE_URL}#unsubscribe={_unsubscribe_token(subscription.id)}"
-            text += f"\\n\\nManage preferences: {manage_url}\\nUnsubscribe: {unsubscribe_url}"
+            unsubscribe_url = status_email_url(action="unsubscribe", token=_unsubscribe_token(subscription.id))
+            text += f"\n\nManage preferences: {manage_url}\nUnsubscribe: {unsubscribe_url}"
             html = html.replace("</body>", f'<p style="margin-top:16px;font-size:12px;color:#69776e;"><a href="{html_lib.escape(unsubscribe_url, quote=True)}">Unsubscribe</a></p></body>')
             try:
                 sent, provider_id = deliver_email(
@@ -1095,7 +1100,7 @@ def create_public_status_blueprint(
                             "Updated": payload["lastUpdated"],
                         }
                         message = f"{event_type.replace('_', ' ').capitalize()}. {payload['overall']['label']}."
-                        action_url = STATUS_SITE_URL
+                        action_url = status_email_url()
                         if category == "incidents":
                             details.update({
                                 "Incident": record.get("title") or "PesaGuard service incident",
@@ -1104,7 +1109,7 @@ def create_public_status_blueprint(
                                 "Affected services": ", ".join(affected_services) or "See incident details",
                             })
                             message = str(record.get("description") or record.get("title") or message)
-                            action_url += "incidents.html"
+                            action_url = status_email_url(section="incidents")
                         elif category == "maintenance":
                             details.update({
                                 "Maintenance": record.get("title") or "PesaGuard maintenance",
@@ -1114,7 +1119,7 @@ def create_public_status_blueprint(
                                 "Affected services": ", ".join(affected_services) or "See maintenance details",
                             })
                             message = str(record.get("description") or record.get("title") or message)
-                            action_url += "maintenance.html"
+                            action_url = status_email_url(section="maintenance")
                         else:
                             details["Affected services"] = ", ".join(
                                 f"{item.get('name', item.get('id', ''))}: {item.get('status')}"
@@ -1128,9 +1133,9 @@ def create_public_status_blueprint(
                             "action_label": "View update",
                             "details": details,
                         })
-                        unsubscribe_url = f"{STATUS_SITE_URL}#unsubscribe={_unsubscribe_token(subscriber.id)}"
-                        manage_url = f"{STATUS_SITE_URL}#manage={_unsubscribe_token(subscriber.id)}"
-                        text += f"\\n\\nManage preferences: {manage_url}\\nUnsubscribe: {unsubscribe_url}"
+                        unsubscribe_url = status_email_url(action="unsubscribe", token=_unsubscribe_token(subscriber.id))
+                        manage_url = status_email_url(action="manage", token=_unsubscribe_token(subscriber.id))
+                        text += f"\n\nManage preferences: {manage_url}\nUnsubscribe: {unsubscribe_url}"
                         html = html.replace("</body>", f'<p style="margin-top:16px;font-size:12px;color:#69776e;"><a href="{html_lib.escape(manage_url, quote=True)}">Manage notification preferences</a> · <a href="{html_lib.escape(unsubscribe_url, quote=True)}">Unsubscribe</a></p></body>')
                         event_key = _digest(f"{fingerprint}:{event_type}:{record.get('id', '')}")
                         sent, provider_id = deliver_email(

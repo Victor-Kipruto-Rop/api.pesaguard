@@ -14,6 +14,8 @@ from sqlalchemy import create_engine
 from sqlalchemy.schema import CreateTable
 from sqlalchemy.orm import sessionmaker
 from datetime import datetime, timedelta, timezone
+from html.parser import HTMLParser
+from urllib.parse import parse_qs, urlsplit
 from sqlalchemy.pool import StaticPool
 
 from pesaguard_backend_pipeline.communications.models import (
@@ -457,6 +459,7 @@ def test_incident_and_maintenance_changes_notify_confirmed_status_subscribers(pu
     assert client.post("/public/status/monitor", headers=monitor_headers).status_code == 200
     assert len(deliveries) == baseline_email_count + 1
     assert "Developer portal incident" in deliveries[-1]["text"]
+    assert "/#incident-history" in deliveries[-1]["text"]
 
     resolved = client.patch(f"/internal/status/incidents/{incident_id}", headers=headers, json={
         "status": "resolved",
@@ -749,7 +752,16 @@ def test_rfc8058_one_click_unsubscribe_uses_api_query_token(public_status_client
         assert session.get(PublicStatusSubscription, "b" * 32) is None
 
 
-def test_status_email_uses_api_one_click_unsubscribe_header(monkeypatch):
+@pytest.mark.parametrize(
+    "stage, api_origin", [
+        ("development", "http://localhost:5001"),
+        ("test", "http://localhost:5001"),
+        ("staging", "https://api.staging.pesaguard.co.ke"),
+        ("production", "https://api.pesaguard.co.ke"),
+    ],
+)
+def test_status_email_uses_api_one_click_unsubscribe_header(monkeypatch, stage, api_origin):
+    _status_test_env(monkeypatch, stage)
     captured = {}
 
     class FakeMailer:
@@ -776,7 +788,7 @@ def test_status_email_uses_api_one_click_unsubscribe_header(monkeypatch):
     assert success is True
     assert provider_id == "provider-message-id"
     assert captured["headers"]["List-Unsubscribe"] == (
-        "<https://api.pesaguard.co.ke/public/status/subscriptions/unsubscribe?token=abc123.def456>"
+        f"<{api_origin}/public/status/subscriptions/unsubscribe?token=abc123.def456>"
     )
     assert captured["headers"]["List-Unsubscribe-Post"] == "List-Unsubscribe=One-Click"
 
@@ -848,3 +860,69 @@ def test_status_event_detection_notifies_new_timeline_updates_without_state_chan
     assert {(event, category) for event, category, _ in events} == {
         ("incident_update", "incidents"), ("maintenance_update", "maintenance"),
     }
+
+
+def _status_test_env(monkeypatch, stage):
+    for alias in ("PESAGUARD_ENV", "ENVIRONMENT", "FLASK_ENV"):
+        monkeypatch.delenv(alias, raising=False)
+    for surface in ("API", "STATUS"):
+        monkeypatch.delenv(f"PESAGUARD_EMAIL_{surface}_ORIGIN", raising=False)
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", stage)
+
+
+class _LinkCollector(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.links = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "a" and (href := dict(attrs).get("href")):
+            self.links.append(href)
+
+
+@pytest.mark.parametrize("stage, expected", [
+    ("development", "http://localhost:4175"),
+    ("test", "http://localhost:4175"),
+    ("staging", "https://status.staging.pesaguard.co.ke"),
+    ("production", "https://status.pesaguard.co.ke"),
+])
+def test_rendered_status_subscription_ctas_reach_actual_receivers(public_status_client, monkeypatch, stage, expected):
+    _status_test_env(monkeypatch, stage)
+    client, _, deliveries, session_factory = public_status_client
+
+    def actions_for(message):
+        parsed = _LinkCollector()
+        parsed.feed(message["html"])
+        actions = {}
+        for href in parsed.links:
+            if not href.startswith(expected + "/#"):
+                continue
+            parsed_url = urlsplit(href)
+            assert not parsed_url.query
+            assert href in message["text"]
+            actions.update({key: values[0] for key, values in parse_qs(parsed_url.fragment).items()})
+        return actions
+
+    assert client.post("/public/status/subscriptions", json={"email": "cta-fixture@example.test"}).status_code == 202
+    first = deliveries[-1]
+    assert "Manage preferences" not in first["text"]
+    assert "Manage preferences or unsubscribe" not in first["html"]
+    action = actions_for(first)
+    assert set(action) == {"confirm", "unsubscribe"}
+    assert client.post("/public/status/subscriptions/confirm", json={"token": action["confirm"]}).status_code == 200
+    initial = client.post("/public/status/subscriptions/preferences/read", json={"token": action["unsubscribe"]})
+    assert initial.status_code == 200
+    assert initial.get_json()["preferences"]["incidents"]
+    assert "no-store" in initial.headers["Cache-Control"]
+
+    preferences = {"service_status": True, "incidents": False, "maintenance": True}
+    assert client.post("/public/status/subscriptions/preferences", json={
+        "token": action["unsubscribe"], "preferences": preferences
+    }).status_code == 200
+    receipt = actions_for(deliveries[-1])
+    assert set(receipt) == {"manage", "unsubscribe"}
+    lookup = client.post("/public/status/subscriptions/preferences/read", json={"token": receipt["manage"]})
+    assert lookup.get_json()["preferences"] == preferences
+    assert client.post("/public/status/subscriptions/unsubscribe", json={"token": receipt["unsubscribe"]}).status_code == 200
+    with session_factory() as session:
+        assert session.query(PublicStatusSubscription).count() == 0

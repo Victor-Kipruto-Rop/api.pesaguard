@@ -20,6 +20,7 @@ from typing import Any, Dict
 from alert_template_loader import load_alert_fields, render_message_template
 from email_branding import escape_email_value, render_branded_email
 from localization_utils import format_ke_currency, format_ke_datetime, normalise_locale
+from operational_email_ctas import EmailCTAConfigurationError, operational_email_action
 from communications.mailer import send_transactional_email
 
 logger = logging.getLogger("pesaguard.alerting")
@@ -126,7 +127,12 @@ def send_email_alert(discrepancy: Dict[str, Any], locale: str = "en", max_retrie
 
     message_text = _format_alert_text(discrepancy, locale=locale)
     subject = f"PesaGuard Alert: {str(discrepancy.get('severity', 'alert')).upper()} - {trans_id}"
-    body_html = _format_alert_html(discrepancy, locale=locale)
+    try:
+        action = operational_email_action("exceptions", normalise_locale(locale))
+        body_html = _format_alert_html(discrepancy, locale=locale, action_html=action.html)
+    except EmailCTAConfigurationError:
+        logger.warning("Discrepancy email action unavailable.")
+        return False
     recipients_list = [address.strip() for address in recipients.split(",") if address.strip()]
     fingerprint = hashlib.sha256(
         f"{tenant_id}:{trans_id}:{subject}:{message_text}".encode("utf-8")
@@ -136,7 +142,7 @@ def send_email_alert(discrepancy: Dict[str, Any], locale: str = "en", max_retrie
         result = send_transactional_email(
             to=recipient,
             subject=subject,
-            text=message_text,
+            text=f"{message_text}\n\n{action.text}",
             markup=body_html,
             template_type="discrepancy_alert",
             idempotency_key=f"discrepancy-alert-{fingerprint}-{hashlib.sha256(recipient.lower().encode()).hexdigest()[:12]}",
@@ -210,7 +216,7 @@ def _format_alert_text(discrepancy: Dict[str, Any], locale: str = "en") -> str:
     )
 
 
-def _format_alert_html(discrepancy: Dict[str, Any], locale: str = "en") -> str:
+def _format_alert_html(discrepancy: Dict[str, Any], locale: str = "en", *, action_html: str | None = None) -> str:
     """Render discrepancy alerts with the shared premium PesaGuard email styling."""
     locale_code = normalise_locale(locale)
     fields = load_alert_fields(locale_code)
@@ -264,10 +270,11 @@ def _format_alert_html(discrepancy: Dict[str, Any], locale: str = "en") -> str:
             </tr>
             {rows}
         </table>"""
+    action_html = action_html if action_html is not None else operational_email_action("exceptions", locale_code).html
     return render_branded_email(
         str(title),
         subtitle,
-        content,
+        content + action_html,
         locale_code,
         eyebrow="PESAGUARD ALERT",
     )

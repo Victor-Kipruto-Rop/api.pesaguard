@@ -9,11 +9,12 @@ import re
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode
 
 from sqlalchemy import and_, func
 from sqlalchemy.orm import Session
 
+from pesaguard_backend_pipeline.email_cta import EmailCTAConfigurationError, email_origin
 from pesaguard_backend_pipeline.models import (
     OnboardingInformationRequest, OnboardingSubmission, OnboardingVerificationRequest,
     Organization, OrganizationMembership, UserAccount, UserSession,
@@ -49,9 +50,9 @@ _RULES = {
     "application_action": Rule(3, 21, "Your application still needs an update",
         "Sign in to see the outstanding requests and respond securely. Don’t send documents or credentials by email.",
         "View requested updates", "/onboarding/status"),
-    "getting_started": Rule(7, 21, "Start with one reconciliation",
-        "Try matching one batch of transactions against your ledger. Check your matching rules and review exceptions before relying on the results.",
-        "Open reconciliation", "/reconciliation", True),
+    "getting_started": Rule(7, 21, "Review reconciliation activity",
+        "Check your recent matching activity and review exceptions before relying on your reconciliation results.",
+        "Review reconciliation", "/reconciliation", True),
     "inactive_30": Rule(30, 45, "Ready to get back to PesaGuard?",
         "Sign in to check your reconciliation activity and pick up where you left off.",
         "Open dashboard", "/dashboard", True),
@@ -60,6 +61,7 @@ _RULES = {
         "Open dashboard", "/dashboard", True),
 }
 TEMPLATES = {f"lifecycle.{name}": name for name in _RULES}
+_CTA_PATHS = {"/accept-invite", *(rule.path for rule in _RULES.values())}
 
 
 def enabled() -> bool:
@@ -128,33 +130,29 @@ def unsubscribe_matches(account, token: str) -> bool:
     return bool(expected and re.fullmatch(r"[0-9a-f]{64}", token) and hmac.compare_digest(expected, token))
 
 
-def _trusted_origin(variable: str, default: str) -> str:
+def _trusted_origin(service: str) -> str:
+    """Resolve only this runtime's canonical App or API origin."""
+    configured = os.getenv(f"PESAGUARD_LIFECYCLE_{service.upper()}_ORIGIN")
     try:
-        origin = urlsplit(os.getenv(variable, default).strip())
-        if (
-            origin.scheme != "https" or not origin.hostname or not origin.hostname.endswith(".pesaguard.co.ke")
-            or origin.username is not None or origin.password is not None or origin.port not in (None, 443)
-            or origin.path not in ("", "/") or origin.query or origin.fragment
-        ):
-            return ""
-    except ValueError:
+        if configured is None:
+            return email_origin(service)
+        return email_origin(service, configured_value=configured)
+    except (EmailCTAConfigurationError, RuntimeError):
         return ""
-    return f"https://{origin.hostname}"
 
 
 def lifecycle_cta(path: str) -> str:
-    origin = _trusted_origin("PESAGUARD_LIFECYCLE_APP_ORIGIN", "https://app.pesaguard.co.ke")
-    if origin:
-        return origin + path
-    return "https://app.pesaguard.co.ke" + path
+    origin = _trusted_origin("app")
+    if path not in _CTA_PATHS:
+        return ""
+    return origin + path if origin else ""
 
 
 def unsubscribe_url(account) -> str:
     token = unsubscribe_token(account)
     if not token or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", account.id):
         return ""
-    # Keep signed URLs on a trusted API host, including isolated staging.
-    origin = _trusted_origin("PESAGUARD_LIFECYCLE_API_ORIGIN", "https://api.pesaguard.co.ke")
+    origin = _trusted_origin("api")
     return origin + UNSUBSCRIBE_PATH + "?" + urlencode({"account": account.id, "token": token}) if origin else ""
 
 
@@ -292,6 +290,8 @@ def _enqueue(session, account, name: str, episode: str) -> bool:
     if session.get(CommunicationNotification, notice_id):
         return False
     cta = lifecycle_cta(rule.path)
+    if not cta:
+        return False
     unsub = unsubscribe_url(account) if rule.marketing else ""
     if rule.marketing and not unsub:
         return False
@@ -305,6 +305,7 @@ def _enqueue(session, account, name: str, episode: str) -> bool:
         "purpose": "LIFECYCLE_MARKETING" if rule.marketing else EmailEvent.ONBOARDING_SAVED_REMINDER.value,
         "subject": f"PesaGuard | {rule.heading}", "html": markup, "text": text,
         "lifecycle_episode": episode,
+        "lifecycle_cta": cta,
     }
     if unsub:
         variables["lifecycle_unsubscribe"] = unsub
@@ -353,6 +354,9 @@ def lifecycle_reminder_is_current(session: Session, notification, *, now: dateti
     if not account or (account.email or "").strip().lower() != notification.recipient:
         return False
     metadata = notification.metadata_json or {}
+    cta = lifecycle_cta(_RULES[name].path)
+    if not cta or metadata.get("lifecycle_cta") != cta:
+        return False
     if not metadata.get("lifecycle_episode") or _eligible(session, account, name, now) != metadata["lifecycle_episode"]:
         return False
     return not _RULES[name].marketing or (
