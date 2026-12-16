@@ -1,0 +1,277 @@
+groups:
+  - name: pesaguard-availability
+    rules:
+      - alert: PesaGuardProbeScrapeFailed
+        expr: up{job="pesaguard-public-endpoints"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: "PesaGuard synthetic probe collection is failing"
+          description: "Prometheus cannot scrape the Blackbox Exporter for {{ $labels.instance }}."
+
+      - alert: PesaGuardServiceUnavailable
+        expr: probe_success{job="pesaguard-public-endpoints"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: "PesaGuard {{ $labels.service }} endpoint is unavailable"
+          description: "Synthetic HTTPS probe failed for {{ $labels.instance }} for at least 2 minutes."
+
+      - alert: PesaGuardEndpointSlow
+        expr: probe_duration_seconds{job="pesaguard-public-endpoints"} > 2
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "PesaGuard {{ $labels.service }} endpoint is responding slowly"
+          description: "{{ $labels.instance }} has exceeded 2 seconds for 5 minutes."
+
+      - alert: PesaGuardCertificateExpiring
+        expr: (probe_ssl_earliest_cert_expiry{job="pesaguard-public-endpoints"} - time()) < 1209600
+        for: 15m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "TLS certificate expires within 14 days"
+          description: "Check the certificate presented by {{ $labels.instance }}."
+
+  - name: pesaguard-application-slos
+    rules:
+      - alert: ApplicationHTTP5xxRateHigh
+        expr: (sum by (service) (rate(http_server_request_duration_seconds_count{http_response_status_code=~"5.."}[5m])) / clamp_min(sum by (service) (rate(http_server_request_duration_seconds_count[5m])), 1e-9)) > 0.02
+        for: 5m
+        labels:
+          severity: critical
+          team: application
+        annotations:
+          summary: "{{ $labels.service }} HTTP 5xx rate is above 2%"
+          description: "More than 2% of instrumented HTTP server requests returned 5xx for 5 minutes."
+
+      - alert: ApplicationHTTPP95LatencyHigh
+        expr: histogram_quantile(0.95, sum by (le, service) (rate(http_server_request_duration_seconds_bucket[5m]))) > 1
+        for: 10m
+        labels:
+          severity: warning
+          team: application
+        annotations:
+          summary: "{{ $labels.service }} HTTP p95 latency is above one second"
+          description: "The p95 HTTP server request duration exceeded one second for 10 minutes."
+
+  - name: pesaguard-data-services
+    rules:
+      - alert: PostgreSQLExporterUnhealthy
+        expr: pg_up == 0
+        for: 3m
+        labels:
+          severity: critical
+          team: database
+        annotations:
+          summary: "PostgreSQL metrics exporter cannot reach its database"
+          description: "Check the configured exporter DSN, network path and database availability."
+
+      - alert: PostgreSQLExporterTargetDown
+        expr: up{job="postgres"} == 0
+        for: 3m
+        labels:
+          severity: critical
+          team: database
+        annotations:
+          summary: "PostgreSQL exporter target is unreachable"
+          description: "Prometheus cannot scrape the configured PostgreSQL exporter target."
+
+      - alert: RedisExporterUnhealthy
+        expr: redis_up == 0
+        for: 3m
+        labels:
+          severity: critical
+          team: database
+        annotations:
+          summary: "Redis metrics exporter cannot reach Redis"
+          description: "Check the configured Redis address, credentials and network path."
+
+      - alert: RedisExporterTargetDown
+        expr: up{job="redis"} == 0
+        for: 3m
+        labels:
+          severity: critical
+          team: database
+        annotations:
+          summary: "Redis exporter target is unreachable"
+          description: "Prometheus cannot scrape the configured Redis exporter target."
+
+  - name: pesaguard-infrastructure
+    rules:
+      - alert: StatusMetricsUnavailable
+        expr: up{job="pesaguard-status"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: "Status backend metrics are unavailable"
+          description: "Prometheus cannot scrape the Status backend over its private metrics network."
+
+      - alert: StatusMetricsTargetMissing
+        expr: absent(up{job="pesaguard-status"}) and on() (up{job="status-metrics-proxy"} == 1)
+        for: 2m
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: "Status backend metrics target is missing"
+          description: "The Status metrics proxy is active, but Prometheus has no configured Status backend target."
+
+      - alert: StatusMonitorWorkerMissing
+        expr: pesaguard_status_worker_up{service="status"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: "Status monitor worker heartbeat is stale"
+          description: "The Status worker has not persisted a fresh heartbeat. Check the monitor container and database."
+
+      - alert: StatusMonitorWorkerMetricMissing
+        expr: absent(pesaguard_status_worker_up{service="status"}) and on() (up{job="pesaguard-status"} == 1)
+        for: 2m
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: "Status worker evidence is missing"
+          description: "The Status metrics endpoint is reachable, but it no longer reports worker liveness."
+
+      - alert: StatusMonitorCycleMetricMissing
+        expr: absent(pesaguard_status_worker_last_success_timestamp_seconds{service="status"}) and on() (up{job="pesaguard-status"} == 1)
+        for: 2m
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: "Status monitor progress evidence is missing"
+          description: "The Status metrics endpoint is reachable, but it no longer reports the last successful monitor cycle."
+
+      - alert: StatusMonitorCycleStalled
+        expr: time() - pesaguard_status_worker_last_success_timestamp_seconds{service="status"} > 180
+        for: 2m
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: "Status monitor has not completed a successful cycle"
+          description: "The latest successful Core API status check is older than three minutes."
+
+      - alert: StatusNotificationDeliveryFailed
+        expr: pesaguard_status_notifications_dead_lettered{service="status"} > 0
+        for: 2m
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: "Status notification delivery has dead letters"
+          description: "Investigate the failed notification outbox and provider result."
+
+      - alert: StatusNotificationBacklogOld
+        expr: pesaguard_status_notifications_oldest_pending_seconds{service="status"} > 300
+        for: 2m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "Status email notification backlog is older than five minutes"
+          description: "Check the notification dispatcher and mail provider."
+
+      - alert: AlertmanagerNotificationFailures
+        expr: increase(alertmanager_notifications_failed_total[5m]) > 0
+        for: 2m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "Alertmanager email notification delivery is failing"
+          description: "Alertmanager recorded failed notification attempts in the last five minutes."
+
+      - alert: MonitoringTargetDown
+        expr: up{job=~"prometheus|alertmanager|grafana|loki|tempo|alloy|node|cadvisor|blackbox-exporter|pesaguard-applications"} == 0
+        for: 3m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "Monitoring target {{ $labels.job }} is down"
+          description: "Prometheus cannot scrape {{ $labels.instance }}."
+
+      - alert: HostCPUHigh
+        expr: (100 * (1 - avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[5m])))) > 85
+        for: 10m
+        labels:
+          severity: warning
+          team: infrastructure
+        annotations:
+          summary: "VPS CPU usage is above 85%"
+          description: "Sustained host CPU saturation detected for 10 minutes."
+
+      - alert: HostMemoryHigh
+        expr: (100 * (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) > 90
+        for: 10m
+        labels:
+          severity: warning
+          team: infrastructure
+        annotations:
+          summary: "VPS memory usage is above 90%"
+          description: "Available host memory has remained below 10% for 10 minutes."
+
+      - alert: HostDiskSpaceLow
+        expr: (100 * node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs",mountpoint!~"/(proc|sys|dev|run).*"} / node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs",mountpoint!~"/(proc|sys|dev|run).*"}) < 15
+        for: 10m
+        labels:
+          severity: critical
+          team: infrastructure
+        annotations:
+          summary: "Host filesystem {{ $labels.mountpoint }} has less than 15% free space"
+          description: "Free space is low on {{ $labels.device }} ({{ $labels.mountpoint }}). Review Docker images, volumes and logs."
+
+      - alert: HostDiskInodesLow
+        expr: (100 * node_filesystem_files_free{fstype!~"tmpfs|overlay|squashfs",mountpoint!~"/(proc|sys|dev|run).*"} / node_filesystem_files{fstype!~"tmpfs|overlay|squashfs",mountpoint!~"/(proc|sys|dev|run).*"}) < 10
+        for: 10m
+        labels:
+          severity: critical
+          team: infrastructure
+        annotations:
+          summary: "Host filesystem {{ $labels.mountpoint }} has less than 10% free inodes"
+          description: "Inode exhaustion can prevent writes even when disk space remains."
+
+      - alert: ContainerOOMEvents
+        expr: increase(container_oom_events_total{name!=""}[5m]) > 0
+        labels:
+          severity: critical
+          team: infrastructure
+        annotations:
+          summary: "Container {{ $labels.name }} experienced an OOM event"
+          description: "A container was killed or experienced an out-of-memory event during the last five minutes."
+
+      - alert: ContainerCPUThrottlingHigh
+        expr: (100 * sum by (name) (rate(container_cpu_cfs_throttled_periods_total{name!=""}[5m])) / sum by (name) (rate(container_cpu_cfs_periods_total{name!=""}[5m]))) > 25
+        for: 10m
+        labels:
+          severity: warning
+          team: infrastructure
+        annotations:
+          summary: "Container {{ $labels.name }} is being CPU throttled"
+          description: "More than 25% of CPU periods were throttled for 10 minutes."
+
+      - alert: ContainerMemoryHigh
+        expr: ((100 * container_memory_working_set_bytes{name!=""} / container_spec_memory_limit_bytes{name!=""}) > 90) and (container_spec_memory_limit_bytes{name!=""} > 0)
+        for: 10m
+        labels:
+          severity: warning
+          team: infrastructure
+        annotations:
+          summary: "A container is near its memory limit"
+          description: "Container {{ $labels.name }} has exceeded 90% of its configured memory limit."
