@@ -57,6 +57,8 @@ from models import (
 )
 from werkzeug.exceptions import BadRequest
 
+_REAL_WELCOME_QUEUE = advanced_features._queue_verification_welcome_email
+
 TEST_PASSWORD = "Tamarind-Cobalt-451!Quartz"
 
 
@@ -74,6 +76,8 @@ def mock_transactional_email_delivery(monkeypatch):
 
     for limiter in advanced_features._LOGIN_PROTECTION_LIMITERS.values():
         monkeypatch.setattr(limiter, "fail_closed", False)
+
+    monkeypatch.setattr(advanced_features, "_queue_verification_welcome_email", lambda *_args: None)
 
     for mailer_name in (
         "send_verification_otp_email",
@@ -3470,7 +3474,8 @@ def test_registration_delivery_failure_is_reported_and_can_be_retried_immediatel
     _clean_user_email(email, tenant_id)
 
 
-def test_verification_sends_welcome_once_and_login_alert_failure_does_not_block(client, monkeypatch):
+def test_verification_queues_welcome_once_and_login_alert_failure_does_not_block(client, monkeypatch):
+    monkeypatch.setattr(advanced_features, "_queue_verification_welcome_email", _REAL_WELCOME_QUEUE)
     email = f"login-alert-{uuid.uuid4().hex}@example.com"
     username = f"login-alert-{uuid.uuid4().hex[:10]}"
     tenant_id = f"login-alert-tenant-{uuid.uuid4().hex[:8]}"
@@ -3521,11 +3526,27 @@ def test_verification_sends_welcome_once_and_login_alert_failure_does_not_block(
     assert verified.status_code == 200
     with SessionLocal() as session:
         account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
-        assert account.attributes["welcome_email_sent_at"]
+        assert account.attributes["welcome_email_queued_at"]
+        assert not account.attributes.get("welcome_email_sent_at")
+        notifications = session.query(CommunicationNotification).filter_by(
+            tenant_id=tenant_id, idempotency_key=f"welcome-email/{account.id}",
+        ).all()
+        assert len(notifications) == 1
+        queued = notifications[0]
+        assert queued.status == "queued"
+        assert queued.recipient == email
+        assert "Alex Example" in queued.message
+        assert session.query(CommunicationOutboxEntry).filter_by(
+            notification_id=queued.id, status="pending",
+        ).count() == 1
         advanced_features._send_welcome_email_once(account)
-    assert len(welcome_calls) == 1
-    assert welcome_calls[0]["full_name"] == "Alex Example"
-    assert welcome_calls[0]["user_id"] == registration.get_json()["user"]["id"]
+        advanced_features._queue_verification_welcome_email(account, "Alex Example")
+    assert welcome_calls == []
+    assert verified.get_json()["onboarding_completed"] is False
+    assert verified.get_json()["redirectTo"] == "/onboarding"
+    assert verified.get_json()["access_token"]
+    assert any("pesaguard_refresh_token=" in cookie for cookie in verified.headers.getlist("Set-Cookie"))
+    assert client.post("/auth/verify-email", json={"email": email, "token": token, "tenant_id": tenant_id}).status_code == 400
 
     login = client.post(
         "/auth/login",
@@ -3537,6 +3558,15 @@ def test_verification_sends_welcome_once_and_login_alert_failure_does_not_block(
         json={"email": email, "password": TEST_PASSWORD, "tenant_id": tenant_id},
     )
     assert login.status_code == 200
+    assert login.get_json()["onboarding_completed"] is False
+    app_headers = {
+        "Origin": "https://app.pesaguard.co.ke",
+        "Authorization": f'Bearer {login.get_json()["access_token"]}',
+    }
+    onboarding = client.get("/auth/onboarding", headers=app_headers)
+    assert onboarding.status_code == 200
+    assert onboarding.get_json()["current_step"] == "welcome"
+
     assert len(login_alert_calls) == 1
     assert login_alert_calls[0]["ip_address"] == "203.0.113.17"
     assert login_alert_calls[0]["country"] == "KE"

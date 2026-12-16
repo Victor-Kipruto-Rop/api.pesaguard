@@ -134,9 +134,13 @@ from pesaguard_backend_pipeline.models import (
 from pesaguard_backend_pipeline.tenant_settings import TenantSettingsStore
 from pesaguard_backend_pipeline.data_protection import encrypt_value, decrypt_value
 from pesaguard_backend_pipeline.communications.domain import issue_otp, verify_otp, OtpRateLimited
-from pesaguard_backend_pipeline.communications.models import CommunicationOtpChallenge
+from pesaguard_backend_pipeline.communications.models import CommunicationNotification, CommunicationOtpChallenge
+from pesaguard_backend_pipeline.communications.outbox import enqueue_notification
 from pesaguard_backend_pipeline.communications.mailer import (
     AccessUpdatedEmail,
+    EmailEvent,
+    render_welcome_onboarding_email,
+    sender_address,
     MailResult,
     OnboardingSavedReminderEmail,
     VerificationStatusEmail,
@@ -1707,6 +1711,60 @@ def _deliver_verification_email(
     return result
 
 
+def _queue_verification_welcome_email(user_record: UserAccount, full_name: Optional[str]) -> None:
+    """Queue the welcome email locally so a provider outage cannot delay verification."""
+    session = SessionLocal()
+    try:
+        if session.get_bind().dialect.name == "postgresql":
+            session.execute(text("SET LOCAL statement_timeout = '1500ms'"))
+            session.execute(text("SET LOCAL lock_timeout = '750ms'"))
+        account = session.query(UserAccount).filter_by(
+            id=user_record.id, tenant_id=user_record.tenant_id,
+        ).with_for_update().one_or_none()
+        if account is None or not account.email:
+            return
+        attrs = dict(account.attributes or {})
+        if any(attrs.get(key) for key in (
+            "welcome_email_sent_at", "welcomeEmailSentAt", "welcome_email_queued_at",
+        )):
+            return
+        event = EmailEvent.FIRST_TIME_EMAIL_VERIFIED
+        subject, body, markup = render_welcome_onboarding_email(
+            dashboard_url=os.getenv("PESAGUARD_APP_URL", "https://app.pesaguard.co.ke") + "/onboarding",
+            full_name=full_name or account.username,
+        )
+        notification = CommunicationNotification(
+            id=f"notification_{uuid.uuid4().hex}",
+            tenant_id=account.tenant_id,
+            channel="email",
+            recipient=account.email,
+            message=body,
+            template_id="welcome_onboarding",
+            priority="normal",
+            status="created",
+            idempotency_key=f"welcome-email/{account.id}",
+            metadata_json={
+                "purpose": event.value,
+                "event": event.value,
+                "subject": subject,
+                "html": markup,
+                "from_email": sender_address(event),
+                "tags": [{"name": "event", "value": event.value}],
+            },
+        )
+        session.add(notification)
+        session.flush()
+        enqueue_notification(session, notification)
+        attrs["welcome_email_queued_at"] = _now_utc().isoformat()
+        account.attributes = attrs
+        session.commit()
+    except Exception:
+        session.rollback()
+        logger.exception("Could not queue welcome email after verification (user_id=%s).", user_record.id)
+    finally:
+        session.close()
+
+
 def _send_welcome_email_once(user_record: UserAccount) -> None:
     """Record the welcome email after provider acceptance, not inbox delivery."""
     session = SessionLocal()
@@ -1716,7 +1774,7 @@ def _send_welcome_email_once(user_record: UserAccount) -> None:
             logger.error("Welcome email skipped because the account disappeared (user_id=%s).", user_record.id)
             return
         attributes = dict(stored.attributes or {})
-        if attributes.get("welcome_email_sent_at") or attributes.get("welcomeEmailSentAt"):
+        if any(attributes.get(key) for key in ("welcome_email_sent_at", "welcomeEmailSentAt", "welcome_email_queued_at")):
             return
         identity = session.get(UserIdentity, stored.id)
         full_name = (
@@ -4562,7 +4620,6 @@ def verify_email():
 
     if verified_account is None:
         return _api_error("user_not_found", "User account could not be activated.", 404)
-    _send_welcome_email_once(verified_account)
     access_token, refresh_token, session_id = _issue_refresh_and_access_tokens(
         verified_account,
         device_id=data.get("device_id"),
@@ -4606,6 +4663,7 @@ def verify_email():
             "The verified account session could not be completed.",
             500,
         )
+    _queue_verification_welcome_email(verified_account, verified_full_name)
     return jsonify({
         "ok": True,
         "status": "VERIFIED",

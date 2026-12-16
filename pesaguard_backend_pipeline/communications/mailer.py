@@ -1315,14 +1315,9 @@ def send_transactional_email(
     )
 
 
-def send_welcome_onboarding_email(
-    *,
-    to: str,
-    dashboard_url: str,
-    user_id: str,
-    full_name: str | None = None,
-    first_name: str | None = None,
-) -> MailResult:
+def render_welcome_onboarding_email(
+    *, dashboard_url: str, full_name: str | None = None, first_name: str | None = None
+) -> tuple[str, str, str]:
     recipient_name = _plain_label(full_name or first_name or "there") or "there"
     safe_name = html.escape(recipient_name, quote=True)
     workspace_url = _safe_workspace_url(dashboard_url)
@@ -1381,6 +1376,20 @@ def send_welcome_onboarding_email(
         "For your security, never share your password or verification code with anyone.</p>",
         preheader="Your PesaGuard workspace is ready for setup.",
         eyebrow="Welcome to PesaGuard",
+    )
+    return subject, text, markup
+
+
+def send_welcome_onboarding_email(
+    *,
+    to: str,
+    dashboard_url: str,
+    user_id: str,
+    full_name: str | None = None,
+    first_name: str | None = None,
+) -> MailResult:
+    subject, text, markup = render_welcome_onboarding_email(
+        dashboard_url=dashboard_url, full_name=full_name, first_name=first_name
     )
     return _send(
         to=to, subject=subject, text=text, markup=markup, purpose=EmailEvent.FIRST_TIME_EMAIL_VERIFIED,
