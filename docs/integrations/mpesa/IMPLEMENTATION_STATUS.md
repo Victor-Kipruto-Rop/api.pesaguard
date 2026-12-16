@@ -22,6 +22,16 @@ Credential material, including the generated callback token, is encrypted at res
 6. Accepted transactions and their transaction-outbox records are committed atomically. The outbox worker publishes downstream events; expired processing leases and lost queue wake-ups are recovered by the outbox claimer and periodic scheduler.
 7. Callback registration and callback receipt are separate statuses. A received, authenticated callback demonstrates that the callback path was exercised; it does not by itself prove a financial transaction was ingested. Verify the transaction record separately.
 
+The configuration read endpoint also returns `transactionIngestionStatus`. It reports
+`recorded` only when a recent, processed C2B inbox event received after successful
+registration is matched to a persisted transaction for the exact tenant, organization,
+integration, environment and shortcode. It reports `not_observed` when it finds no
+such evidence and `unavailable` when the evidence lookup fails. This is evidence of
+transaction ingestion, not reconciliation or evidence of ongoing availability. The
+status does not disclose transaction references, amounts, or recipient data. Use a
+separate Sandbox workspace when verifying report totals: tenant/organization reports
+are not universally filtered by payment environment.
+
 The callback inbox preserves encrypted provider evidence before acknowledgement and supports idempotent replay, bounded retries, lease recovery, quarantine, and queue recovery. Local tests exercise the intake-to-worker path; they do not establish production delivery or provider connectivity.
 
 ## Historical execution records
