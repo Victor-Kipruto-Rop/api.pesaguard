@@ -8,6 +8,8 @@ The fifteen IDs are `core-api`, `api-performance`, `database`, `redis`, `kafka`,
 
 The current API directly checks SQL, Redis, Kafka, Daraja OAuth, and HTTP reachability. The worker heartbeat registry proves only that a process reported; it does not prove successful processing or provider delivery. Do not promote worker heartbeat alone to verified transaction, reconciliation, webhook, or email health. Those services remain unknown until real progress, backlog, and failure signals are wired and tested. Authentication access has no dedicated readiness probe yet and remains unknown.
 
+Daraja OAuth checks may be cached for at most 60 seconds. The measurement retains the OAuth check's actual observation time, so an expired cached result becomes unknown rather than appearing fresh at each public request. `PESAGUARD_DARAJA_HEALTH_CACHE_SECONDS` may shorten this interval but cannot extend it past 60 seconds.
+
 Worker heartbeat writers use the shared `PESAGUARD_STATUS_HEARTBEAT_TOKEN` through the `Authorization: Bearer` header. The API validates canonical service IDs and isolates records by `PESAGUARD_ENVIRONMENT`; stale heartbeat records become unknown. Production and staging must use different tokens, databases, and environment values.
 
 The Status repository owns its own database and incidents. It must not query the Core API's customer or transaction tables.

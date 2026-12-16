@@ -191,12 +191,15 @@ def build_public_status_payload(health: dict[str, Any]) -> dict[str, Any]:
     for check_id, (name, description) in check_names.items():
         check = checks.get(check_id)
         check_status = check.get("status") if isinstance(check, dict) else None
-        services.append({
+        service = {
             "id": check_id,
             "name": name,
             "status": status_map.get(check_status, "unknown"),
             "description": description,
-        })
+        }
+        if check_id == "daraja" and isinstance(check, dict) and isinstance(check.get("checkedAt"), str):
+            service["observedAt"] = check["checkedAt"]
+        services.append(service)
     services.extend(_site_services())
     if not any(service.get("id") == "developer-api" for service in services):
         services.append({
@@ -302,6 +305,15 @@ def _monitor_measurements(payload: dict[str, Any]) -> list[dict[str, Any]]:
             "core-api", "database", "redis", "kafka", "daraja",
         } else "http-probe" if service_id in {"api-performance", "tenant-dashboard"} else "unconfigured"
         observed_at = observed
+        source_observed_at = service.get("observedAt")
+        if source_observed_at and source == "api-health-check":
+            try:
+                observed_at = datetime.fromisoformat(source_observed_at.replace("Z", "+00:00"))
+                if observed_at.tzinfo is None:
+                    raise ValueError("naive observation")
+            except (TypeError, ValueError, AttributeError):
+                observed_at = observed
+                status = "unknown"
         if source == "worker-heartbeat":
             heartbeat_at = service.get("lastSeenAt")
             try:

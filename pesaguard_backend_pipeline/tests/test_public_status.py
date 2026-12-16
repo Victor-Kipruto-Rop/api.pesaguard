@@ -147,6 +147,20 @@ def test_public_status_lists_each_backend_check_and_deployed_site(public_status_
     assert all(measurement["observedAt"] and measurement["validUntil"] and measurement["source"] for measurement in measurements.values())
 
 
+def test_cached_daraja_evidence_keeps_its_actual_observation_time(public_status_client):
+    client, health, _, _ = public_status_client
+    observed = datetime.now(timezone.utc) - timedelta(seconds=45)
+    health["checks"]["daraja"]["checkedAt"] = observed.isoformat().replace("+00:00", "Z")
+    measurement = next(item for item in client.get("/public/status").get_json()["measurements"] if item["id"] == "daraja")
+    assert measurement["observedAt"] == observed.isoformat().replace("+00:00", "Z")
+    assert measurement["status"] == "operational"
+
+    health["checks"]["daraja"]["checkedAt"] = (observed - timedelta(minutes=2)).isoformat().replace("+00:00", "Z")
+    measurement = next(item for item in client.get("/public/status").get_json()["measurements"] if item["id"] == "daraja")
+    assert measurement["status"] == "unknown"
+    assert measurement["verified"] is False
+
+
 def test_public_status_probe_urls_use_canonical_domains():
     assert public_status.STATUS_SITE_URL == "https://status.pesaguard.co.ke/"
     probe_urls = {url for _, _, url in public_status.SITE_PROBES}
