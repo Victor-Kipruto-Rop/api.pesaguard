@@ -82,7 +82,12 @@ observability stack are also disabled.
    ```
 
    The systemd unit repeats this step before every start so environment
-   rotations propagate to containers.
+   rotations propagate to containers. Invitation issuance and secure reminders
+   use the same dedicated email-delivery keyring in the API, workflow scheduler,
+   and communications worker. Follow the [secure reminder keyring and rotation
+   guidance](../integrations/communications/SECURE_REMINDER_DELIVERY.md); do not
+   paste secret values into diagnostics. Roll out the matching API and workers
+   only after the release's database migrations have completed successfully.
 6. Install `infra/systemd/pesaguard-api.service`, then enable it. The unit
    validates and starts the base, production and VPS Compose files together;
    migrations run through the one-shot Compose migration service. It does not
