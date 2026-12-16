@@ -14,12 +14,10 @@ logger = logging.getLogger("pesaguard.daraja_validator")
 
 # Flat C2B Callback standard required keys
 REQUIRED_C2B_FIELDS = [
-    "TransactionType",
     "TransID",
     "TransTime",
     "TransAmount",
     "BusinessShortCode",
-    "MSISDN",
 ]
 
 
@@ -52,6 +50,12 @@ def validate_daraja_payload(payload: Dict[str, Any]) -> Tuple[bool, str]:
     if missing:
         return False, f"Missing required C2B fields: {', '.join(missing)}"
 
+    transaction_type = payload.get("TransactionType")
+    if transaction_type is not None and (
+        not isinstance(transaction_type, str) or len(transaction_type) > 64
+    ):
+        return False, "TransactionType must be a string no longer than 64 characters"
+
     # Validate TransAmount numerics
     try:
         normalize_amount(payload["TransAmount"])
@@ -63,10 +67,16 @@ def validate_daraja_payload(payload: Dict[str, Any]) -> Tuple[bool, str]:
     if not trans_id:
         return False, "TransID cannot be empty"
 
-    # Validate MSISDN format (12-digit Kenyan phone 2547XXXXXXXX / 2541XXXXXXXX)
-    msisdn = str(payload.get("MSISDN", "")).strip()
-    if not re.match(r"^254[17]\d{8}$", msisdn):
-        return False, f"MSISDN '{msisdn}' must be a valid 12-digit string starting with 254"
+    # Daraja may omit or mask MSISDN depending on the transaction configuration.
+    msisdn_value = payload.get("MSISDN")
+    if msisdn_value is not None:
+        if not isinstance(msisdn_value, str) or len(msisdn_value) > 32:
+            return False, "MSISDN must be a string no longer than 32 characters"
+        msisdn = msisdn_value.strip()
+        if msisdn and not re.fullmatch(r"[+0-9* ()-]+", msisdn):
+            return False, "MSISDN contains unsupported characters"
+        if msisdn and "*" not in msisdn and not re.fullmatch(r"254[17]\d{8}", msisdn):
+            return False, "MSISDN must be a valid Kenyan mobile number or a masked value"
 
     return True, ""
 
@@ -123,7 +133,7 @@ def extract_canonical_event(payload: Dict[str, Any], tenant_id: str = "default")
         "tenant_id": tenant_id,
         "TransID": str(payload.get("TransID", "")).strip(),
         "TransAmount": normalize_amount(payload["TransAmount"]),
-        "MSISDN": str(payload.get("MSISDN", "")).strip(),
+        "MSISDN": str(payload.get("MSISDN") or "").strip(),
         "TransTime": str(payload.get("TransTime", "")).strip(),
         "BusinessShortCode": str(payload.get("BusinessShortCode", "")).strip(),
         "TransactionType": str(payload.get("TransactionType", "C2B")),

@@ -15,8 +15,9 @@ This matrix is the source of truth for wiring `app.pesaguard.co.ke` to `api.pesa
 
 | Dashboard capability | Candidate route | Notes |
 |---|---|---|
-| Transactions | `GET /api/v1/transactions/search` | Tenant-scoped pagination, text search, sorting and validated comma-separated lifecycle-state filtering; tests cover status filters and tenant isolation. |
-| Tenant dashboard overview | `GET /api/v1/dashboard/overview` | Newly implemented tenant-scoped persisted transaction/discrepancy KPIs; tests verify cross-tenant records are excluded. |
+| Transactions | `GET /api/v1/transactions/search` | Tenant/organization-scoped pagination, text search, validated lifecycle-state filters, timezone-aware date bounds, exact-decimal amount bounds, and created-at/amount sorting; returns safe provider and separate review-state fields and excludes customer PII and raw payloads. |
+| Transaction review | `POST /api/v1/transactions/{transaction_id}/review` | Requires `write:discrepancies` and `Idempotency-Key`; accepts `mark_reviewed`, `flag_disputed`, `mark_matched`, or `mark_unmatched`. Persists review state and audit events without mutating provider lifecycle status; transaction visibility remains tenant-, organization-, and M-Pesa-account-scoped. |
+| Tenant dashboard overview | `GET /api/v1/dashboard/overview` | Tenant/organization-scoped persisted metrics with validated reporting periods, transaction trends, safe payment-method aggregates, and recent activity; tests verify cross-tenant records are excluded. |
 | Import history | `GET /api/v1/imports` | Newly implemented tenant-scoped paginated import-job listing with validated status filtering; regression test seeds two tenants. |
 | Transaction detail | `GET /transactions/{transaction_id}` | Tenant-scoped transaction route; validate mounted prefix and identifier semantics. |
 | Transaction status | `GET /transactions/{transaction_id}/status` | Tenant-scoped status route. |
@@ -99,9 +100,11 @@ The workflow API deliberately does not claim that scheduled jobs ran, report fil
 
 ## Dashboard overview contract
 
-`GET /api/v1/dashboard/overview` requires `read:analytics` and a verified authenticated tenant context. The endpoint aggregates persisted `transactions` and `discrepancies` using the current tenant ID, reports lifecycle counts, recorded transaction amount, open/resolved discrepancy counts, recent 30-day activity, and a generation timestamp. It deliberately does not infer match rates, fraud probabilities, revenue, settlement state, or other metrics not directly supported by persisted source records.
+`GET /api/v1/dashboard/overview` requires `read:analytics` and a verified authenticated tenant context. Optional `from`, `to`, `timezone`, and `interval` parameters define a validated reporting window. The endpoint derives tenant scope from the principal, further scopes transactions to the active organization’s configured account shortcodes when organization context exists, and returns persisted transaction totals, period/status aggregates, decimal-string amounts, trends, recognized payment-method counts, recent activity, discrepancy summaries, reconciliation outcomes, risk summaries, M-Pesa callback summaries, processing counts, alerts, and a generation timestamp. Payment-method labels are derived only from recognized transaction-type values; raw payloads and phone numbers are not returned. Unsupported or unknown transaction types are not guessed.
 
-The route test `test_dashboard_overview_returns_persisted_metrics_for_current_tenant_only` seeds records for two tenants and asserts that only the active tenant's data contributes to the response.
+The tenant frontend sends the selected reporting window and renders transaction KPIs, transaction trends, payment-method aggregates, recent activity, and a provider-health status. M-Pesa integration status and sanitized source-health summaries are loaded from their dedicated tenant-scoped endpoints.
+
+The route tests `test_dashboard_overview_returns_persisted_metrics_for_current_tenant_only` and `test_dashboard_overview_validates_period_and_returns_period_sections` cover tenant isolation and reporting-window validation. Staging and production verification remain separate release checks.
 
 
 ## Reconciliation results collection
@@ -109,3 +112,7 @@ The route test `test_dashboard_overview_returns_persisted_metrics_for_current_te
 `GET /api/v1/reconciliation/results` requires `read:transactions` and authenticated tenant context. It supports `page`, `per_page` (1–100), comma-separated `status` values from `MATCHED`, `UNMATCHED`, `PARTIAL`, `MISMATCH`, `DUPLICATE`, `PENDING`, and `EXCEPTION`, plus an optional exact `transaction_id`. Results are filtered by tenant before counting and pagination. Response fields exclude the raw `matched_record` payload and expose only a boolean indicating whether a matched record exists. Regression tests cover tenant isolation, status validation, pagination, and payload minimization.
 
 - Risk assessment collection: `GET /api/v1/fraud/assessments` requires `read:transactions`, filters to the authenticated tenant, validates risk-level filters (`LOW`, `MEDIUM`, `HIGH`, `CRITICAL`), and returns paginated persisted assessment summaries without raw feature payloads.
+
+## Transaction review contract
+
+`POST /api/v1/transactions/{transaction_id}/review` requires an authenticated tenant context, `write:discrepancies`, a valid `Idempotency-Key`, and a JSON body containing exactly one supported `action`. Review state is stored separately from provider lifecycle status. State changes and their transaction audit events are committed together; replaying the same key and request returns the original response, while using that key for a different request returns `409 idempotency_conflict`. The search and detail endpoints include `review_state`, `reviewed`, `reviewed_at`, and `review_updated_at`; missing review records are represented as `open`. Timestamps are serialized as UTC. Regression tests cover permission denial, tenant isolation, duplicate replay, key/body conflicts, audit events, and unchanged provider status. Apply migration `20261254_transaction_review_states` before deploying the endpoint.

@@ -1,10 +1,19 @@
 import os
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from event_store import EventStore, ProcessResult
-from models import Base, DeadLetter, ProcessedTransaction, ReconciliationOutbox, Transaction, TransactionOutbox
+from models import (
+    Base,
+    DeadLetter,
+    ProcessedTransaction,
+    ReconciliationOutbox,
+    Organization,
+    Transaction,
+    TransactionOutbox,
+)
 
 
 def _payload(trans_id="tx-1"):
@@ -14,16 +23,38 @@ def _payload(trans_id="tx-1"):
         "MSISDN": "254700000000",
         "BusinessShortCode": "123456",
         "TransTime": "20240101120000",
+        "provider": "bank",
     }
+
+
+def _create_schema(engine):
+    Base.metadata.create_all(engine)
+    with sessionmaker(bind=engine)() as session:
+        session.add(Organization(
+            id="org-a",
+            tenant_id="tenant-a",
+            name="Test organization",
+            slug="test-organization",
+            status="active",
+        ))
+        session.commit()
+
+
+def _persist(store, payload=None):
+    return store.mark_processed(
+        payload or _payload(),
+        tenant_id="tenant-a",
+        organization_id="org-a",
+    )
 
 
 def test_accepted_transaction_and_outbox_are_committed_together(tmp_path):
     database_url = f"sqlite:///{tmp_path / 'outbox.db'}"
     engine = create_engine(database_url)
-    Base.metadata.create_all(engine)
+    _create_schema(engine)
 
     store = EventStore(database_url=database_url)
-    assert store.mark_processed(_payload(), tenant_id="tenant-a") is ProcessResult.STORED
+    assert _persist(store) is ProcessResult.STORED
 
     Session = sessionmaker(bind=engine)
     with Session() as session:
@@ -40,11 +71,11 @@ def test_accepted_transaction_and_outbox_are_committed_together(tmp_path):
 def test_duplicate_transaction_does_not_create_second_outbox_row(tmp_path):
     database_url = f"sqlite:///{tmp_path / 'duplicate.db'}"
     engine = create_engine(database_url)
-    Base.metadata.create_all(engine)
+    _create_schema(engine)
 
     store = EventStore(database_url=database_url)
-    assert store.mark_processed(_payload(), tenant_id="tenant-a") is ProcessResult.STORED
-    assert store.mark_processed(_payload(), tenant_id="tenant-a") is ProcessResult.DUPLICATE
+    assert _persist(store) is ProcessResult.STORED
+    assert _persist(store) is ProcessResult.DUPLICATE
 
     Session = sessionmaker(bind=engine)
     with Session() as session:
@@ -54,10 +85,10 @@ def test_duplicate_transaction_does_not_create_second_outbox_row(tmp_path):
 def test_outbox_claim_and_failure_release_are_replayable(tmp_path):
     database_url = f"sqlite:///{tmp_path / 'retry.db'}"
     engine = create_engine(database_url)
-    Base.metadata.create_all(engine)
+    _create_schema(engine)
 
     store = EventStore(database_url=database_url)
-    assert store.mark_processed(_payload(), tenant_id="tenant-a") is ProcessResult.STORED
+    assert _persist(store) is ProcessResult.STORED
 
     claimed = store.claim_outbox_batch(limit=10, lease_seconds=30)
     assert len(claimed) == 1
@@ -71,13 +102,37 @@ def test_outbox_claim_and_failure_release_are_replayable(tmp_path):
         assert row.last_error == "kafka unavailable"
 
 
+def test_outbox_reclaims_expired_processing_lease(tmp_path):
+    database_url = f"sqlite:///{tmp_path / 'expired_lease.db'}"
+    engine = create_engine(database_url)
+    _create_schema(engine)
+    store = EventStore(database_url=database_url)
+    assert _persist(store) is ProcessResult.STORED
+
+    with sessionmaker(bind=engine)() as session:
+        row = session.query(TransactionOutbox).one()
+        row.status = "processing"
+        row.attempts = 1
+        row.locked_until = datetime.now(timezone.utc) - timedelta(seconds=1)
+        session.commit()
+
+    claimed = store.claim_outbox_batch(limit=1)
+
+    assert len(claimed) == 1
+    assert claimed[0]["attempts"] == 2
+    with sessionmaker(bind=engine)() as session:
+        row = session.query(TransactionOutbox).one()
+        assert row.status == "processing"
+        assert row.locked_until.replace(tzinfo=timezone.utc) > datetime.now(timezone.utc)
+
+
 def test_exhausted_outbox_is_atomically_dead_lettered(tmp_path):
     database_url = f"sqlite:///{tmp_path / 'dead_letter.db'}"
     engine = create_engine(database_url)
-    Base.metadata.create_all(engine)
+    _create_schema(engine)
 
     store = EventStore(database_url=database_url)
-    assert store.mark_processed(_payload(), tenant_id="tenant-a") is ProcessResult.STORED
+    assert _persist(store) is ProcessResult.STORED
     claimed = store.claim_outbox_batch(limit=1)
 
     store.mark_outbox_dead_lettered(claimed[0]["id"], "payload is corrupted")
@@ -126,9 +181,9 @@ def test_reconciliation_outbox_claim_publish_and_retry_are_durable(tmp_path):
 def test_outbox_drain_releases_claims_when_producer_initialization_fails(tmp_path, monkeypatch):
     database_url = f"sqlite:///{tmp_path / 'producer_failure.db'}"
     engine = create_engine(database_url)
-    Base.metadata.create_all(engine)
+    _create_schema(engine)
     store = EventStore(database_url=database_url)
-    assert store.mark_processed(_payload(), tenant_id="tenant-a") is ProcessResult.STORED
+    assert _persist(store) is ProcessResult.STORED
 
     import background_tasks
     import producer
@@ -147,4 +202,4 @@ def test_outbox_drain_releases_claims_when_producer_initialization_fails(tmp_pat
         row = session.query(TransactionOutbox).one()
         assert row.status == "failed"
         assert row.locked_until is None
-        assert row.last_error == "producer unavailable"
+        assert row.last_error == "outbox_runtimeerror_failed"

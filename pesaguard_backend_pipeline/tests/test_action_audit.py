@@ -9,6 +9,7 @@ from pesaguard_backend_pipeline.action_audit import (
     ActionAuditEntry,
     ActionAuditRecord,
     AuditDeliveryStatus,
+    AuditOutboxEntry,
     AuditPrivacySettings,
     AuditRetentionPolicy,
     AuditSigner,
@@ -41,6 +42,31 @@ def test_action_audit_record_is_frozen():
     record = ActionAuditRecord("tenant-a", "system", "created")
     with pytest.raises(AttributeError):
         record.action = "changed"
+
+
+def test_production_audit_writes_require_ed25519_signing(monkeypatch):
+    for name in ("PESAGUARD_ENV", "APP_ENV", "ENVIRONMENT", "FLASK_ENV"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "production")
+    monkeypatch.delenv("PESAGUARD_AUDIT_SIGNING_KEY", raising=False)
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine)()
+
+    with pytest.raises(RuntimeError, match="PESAGUARD_AUDIT_SIGNING_KEY is required"):
+        persist_audit_event(
+            session,
+            ActionAuditRecord("tenant-a", "owner-1", "organization.updated"),
+        )
+
+    session.add(ActionAuditEntry(
+        tenant_id="tenant-a",
+        actor="owner-1",
+        action="organization.updated",
+    ))
+    with pytest.raises(RuntimeError, match="PESAGUARD_AUDIT_SIGNING_KEY is required"):
+        session.flush()
+    session.rollback()
 
 
 def test_detail_values_are_redacted_and_bounded():
@@ -108,6 +134,29 @@ def test_audit_entries_are_append_only_at_database_boundary():
         session.commit()
 
 
+def test_legacy_direct_audit_insert_is_hashed_and_published_atomically():
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine)()
+    entry = ActionAuditEntry(
+        tenant_id="tenant-a",
+        actor="owner-1",
+        action="organization.membership.role_changed",
+        resource_type="organization_membership",
+        resource_id="member-1",
+        details={"reason": "access role updated"},
+    )
+    session.add(entry)
+    session.commit()
+
+    persisted = session.get(ActionAuditEntry, entry.id)
+    outbox = session.query(AuditOutboxEntry).filter_by(audit_id=entry.id).one()
+    assert persisted.event_hash
+    assert persisted.tenant_sequence == 1
+    assert outbox.payload["action"] == "organization.membership.role_changed"
+    assert outbox.tenant_id == "tenant-a"
+
+
 def test_structured_audit_fields_and_canonical_actions():
     entry = build_audit_entry(ActionAuditRecord(
         "tenant-a",
@@ -172,6 +221,75 @@ def test_audit_write_is_idempotent_and_creates_outbox_atomically():
     assert first.id == second.id
     assert first_outbox.id == second_outbox.id
     assert session.query(ActionAuditEntry).count() == 1
+
+
+def test_audit_idempotency_key_conflict_fails_closed_instead_of_dropping_event():
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine)()
+    persist_audit_event(
+        session,
+        ActionAuditRecord(
+            "tenant-a",
+            "owner-1",
+            "organization.membership.role_changed",
+            details={"reason": "Role changed", "role": "analyst"},
+            idempotency_key="membership-change-1",
+            resource_type="organization_membership",
+            resource_id="member-1",
+        ),
+    )
+    session.commit()
+
+    with pytest.raises(ValueError, match="audit idempotency key conflicts"):
+        persist_audit_event(
+            session,
+            ActionAuditRecord(
+                "tenant-a",
+                "owner-1",
+                "organization.membership.role_changed",
+                details={"reason": "Role changed", "role": "auditor"},
+                idempotency_key="membership-change-1",
+                resource_type="organization_membership",
+                resource_id="member-1",
+            ),
+        )
+    assert session.query(ActionAuditEntry).count() == 1
+
+
+def test_distinct_audit_actions_without_idempotency_keys_are_not_collapsed():
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine)()
+    first, _, first_created = persist_audit_event(
+        session,
+        ActionAuditRecord(
+            "tenant-a",
+            "owner-1",
+            "organization.membership.role_changed",
+            resource_type="organization_membership",
+            resource_id="member-1",
+            details={"role": "analyst"},
+        ),
+    )
+    second, _, second_created = persist_audit_event(
+        session,
+        ActionAuditRecord(
+            "tenant-a",
+            "owner-1",
+            "organization.membership.role_changed",
+            resource_type="organization_membership",
+            resource_id="member-1",
+            details={"role": "auditor"},
+        ),
+    )
+    session.commit()
+
+    assert first_created is True
+    assert second_created is True
+    assert first.id != second.id
+    assert session.query(ActionAuditEntry).count() == 2
+    assert second.previous_hash == first.event_hash
 
 
 def test_audit_delivery_retries_then_dead_letters_and_recovers_claims():
@@ -263,6 +381,12 @@ def test_signed_chain_detects_tampering_and_exports_immutably(tmp_path: Path):
         session, principal, "tenant-a", store, "tenant-a-audit.jsonl", public_key=public_key
     )
     assert exported["record_count"] == 2
+    assert {
+        entry.action
+        for entry in session.query(ActionAuditEntry).filter(
+            ActionAuditEntry.resource_type == "audit_export"
+        )
+    } == {"audit.log.export_requested", "audit.log.exported"}
     with pytest.raises(FileExistsError):
         export_audit_to_immutable_storage(
             session, principal, "tenant-a", store, "tenant-a-audit.jsonl", public_key=public_key
@@ -276,7 +400,7 @@ def test_signed_chain_detects_tampering_and_exports_immutably(tmp_path: Path):
         "tenant-a",
         delivered_events.append,
     )
-    assert result["delivered"] == 2
+    assert result["delivered"] == 5
     assert all(event["service"]["tenant_id"] == "tenant-a" for event in delivered_events)
 
 
@@ -324,4 +448,4 @@ def test_retention_holds_privacy_and_access_auditing():
     dashboard = get_audit_operations_dashboard(session, principal, "tenant-a")
     assert dashboard.tenant_id == "tenant-a"
     assert dashboard.active_legal_holds == 0
-    assert any(alert["code"] == "audit_unprotected_legacy_rows" for alert in dashboard.alerts)
+    assert not any(alert["code"] == "audit_unprotected_legacy_rows" for alert in dashboard.alerts)

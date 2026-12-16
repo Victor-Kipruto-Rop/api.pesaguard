@@ -41,6 +41,7 @@ from models import (
     Base,
     IdempotencyRecord,
     ProcessedTransaction,
+    Organization,
     Transaction,
     TransactionEvent,
     TransactionOutbox,
@@ -59,6 +60,7 @@ def _payload(trans_id="phase-1-tx", **overrides):
         "MSISDN": "254700000000",
         "BusinessShortCode": "123456",
         "TransTime": "20260913120000",
+        "provider": "bank",
     }
     payload.update(overrides)
     return payload
@@ -68,7 +70,25 @@ def _store(tmp_path, name="phase1.db"):
     url = f"sqlite:///{tmp_path / name}"
     engine = create_engine(url)
     Base.metadata.create_all(engine)
+    with sessionmaker(bind=engine)() as session:
+        session.add(Organization(
+            id="org-a",
+            tenant_id="tenant-a",
+            name="Test organization",
+            slug="test-organization",
+            status="active",
+        ))
+        session.commit()
     return url, engine
+
+
+def _mark(store, payload, *, tenant_id="tenant-a", **kwargs):
+    return store.mark_processed(
+        payload,
+        tenant_id=tenant_id,
+        organization_id="org-a",
+        **kwargs,
+    )
 
 
 def _count(session, model):
@@ -155,8 +175,8 @@ def test_duplicate_webhook_is_safe_noop(tmp_path):
     url, engine = _store(tmp_path)
     store = EventStore(database_url=url)
 
-    assert store.mark_processed(_payload("webhook-dupe"), tenant_id="tenant-a") is ProcessResult.STORED
-    assert store.mark_processed(_payload("webhook-dupe"), tenant_id="tenant-a") is ProcessResult.DUPLICATE
+    assert _mark(store, _payload("webhook-dupe")) is ProcessResult.STORED
+    assert _mark(store, _payload("webhook-dupe")) is ProcessResult.DUPLICATE
 
     with sessionmaker(bind=engine)() as session:
         assert _count(session, Transaction) == 1
@@ -185,8 +205,8 @@ def test_duplicate_api_request_with_same_idempotency_key(tmp_path):
     # For this test we use the payload-based TransID path, which derive_idempotency_key()
     # maps to transid:... deterministically for duplicate detection.
 
-    assert store.mark_processed(pl, tenant_id="tenant-a") is ProcessResult.STORED
-    assert store.mark_processed(pl, tenant_id="tenant-a") is ProcessResult.DUPLICATE
+    assert _mark(store, pl) is ProcessResult.STORED
+    assert _mark(store, pl) is ProcessResult.DUPLICATE
 
     with sessionmaker(bind=engine)() as session:
         txns = session.query(Transaction).all()
@@ -213,7 +233,7 @@ def test_concurrent_duplicate_requests_produce_one_transaction(tmp_path):
     def attempt():
         store = EventStore(database_url=url)
         barrier.wait()
-        result = store.mark_processed(_payload(trans_id), tenant_id="tenant-a")
+        result = _mark(store, _payload(trans_id))
         with lock:
             outcomes.append(result)
 
@@ -245,11 +265,11 @@ def test_retry_after_timeout_does_not_duplicate(tmp_path):
 
     # First attempt likely times out after DB commit but before client receives response.
     # We model that by directly persisting the transaction, then simulating the retry.
-    first = store.mark_processed(_payload(trans_id), tenant_id="tenant-a")
+    first = _mark(store, _payload(trans_id))
     assert first is ProcessResult.STORED
 
     # Retry after client-side timeout.
-    retry = store.mark_processed(_payload(trans_id, retry_count=2), tenant_id="tenant-a")
+    retry = _mark(store, _payload(trans_id, retry_count=2))
     assert retry is ProcessResult.DUPLICATE
 
     with sessionmaker(bind=engine)() as session:
@@ -274,7 +294,7 @@ def test_worker_crash_leaves_outbox_leasable_and_no_duplicate(tmp_path):
     store = EventStore(database_url=url)
     trans_id = f"crash-{uuid.uuid4().hex[:8]}"
 
-    store.mark_processed(_payload(trans_id), tenant_id="tenant-a")
+    _mark(store, _payload(trans_id))
 
     # The outbox is pending.
     with sessionmaker(bind=engine)() as session:
@@ -323,7 +343,7 @@ def test_db_failure_during_transaction_rolls_back_no_partial_write(tmp_path):
     broken_url = f"sqlite:///{tmp_path / 'no-such.db'}/dne.db"
     broken_store = EventStore(database_url=broken_url)
 
-    result = broken_store.mark_processed(_payload("db-fail"), tenant_id="tenant-a")
+    result = _mark(broken_store, _payload("db-fail"))
     assert result is ProcessResult.ERROR
 
     # The good DB must have no partial rows.
@@ -345,9 +365,8 @@ def test_invalid_amount_is_rejected(tmp_path):
 
     bad_amounts = ["not-money", "", "0", "-5", "abc.12"]
     for bad in bad_amounts:
-        assert store.mark_processed(
+        assert _mark(store,
             _payload(f"bad-amount-{hashlib.sha256(str(bad).encode()).hexdigest()[:8]}", TransAmount=bad),
-            tenant_id="tenant-a",
         ) is ProcessResult.ERROR, f"Expected rejection for amount {bad!r}"
 
     with sessionmaker(bind=engine)() as session:
@@ -364,9 +383,9 @@ def test_invalid_currency_is_rejected(tmp_path):
     store = EventStore(database_url=url)
 
     for bad_curr in ("KE", "KES!", "12", "a", ""):
-        result = store.mark_processed(
+        result = _mark(
+            store,
             _payload(f"bad-curr-{hashlib.sha256(str(bad_curr).encode()).hexdigest()[:8]}", Currency=bad_curr),
-            tenant_id="tenant-a",
         )
         assert result is ProcessResult.ERROR, f"Expected rejection for currency {bad_curr!r}"
 
@@ -383,9 +402,9 @@ def test_missing_tenant_is_rejected(tmp_path):
     url, engine = _store(tmp_path)
     store = EventStore(database_url=url)
 
-    assert store.mark_processed(_payload("no-tenant"), tenant_id=None) is ProcessResult.ERROR
-    assert store.mark_processed(_payload("empty-tenant"), tenant_id="") is ProcessResult.ERROR
-    assert store.mark_processed(_payload("tenspace"), tenant_id="   ") is ProcessResult.ERROR
+    assert _mark(store, _payload("no-tenant"), tenant_id=None) is ProcessResult.ERROR
+    assert _mark(store, _payload("empty-tenant"), tenant_id="") is ProcessResult.ERROR
+    assert _mark(store, _payload("tenspace"), tenant_id="   ") is ProcessResult.ERROR
 
     with sessionmaker(bind=engine)() as session:
         assert _count(session, Transaction) == 0
@@ -404,14 +423,14 @@ def test_invalid_provider_reference_is_rejected(tmp_path):
     store = EventStore(database_url=url)
 
     for bad_provider in ("not-a-provider", "PAYPAL", "mpesa-v2", "unknown", "stripe"):
-        result = store.mark_processed(
+        result = _mark(
+            store,
             _payload(f"bad-prov-{hashlib.sha256(str(bad_provider).encode()).hexdigest()[:8]}", provider=bad_provider),
-            tenant_id="tenant-a",
         )
         assert result is ProcessResult.ERROR, f"Expected rejection for provider {bad_provider!r}"
 
     # Valid providers still accepted.
-    assert store.mark_processed(_payload("valid-prov", provider="airtel-money"), tenant_id="tenant-a") is ProcessResult.STORED
+    assert _mark(store, _payload("valid-prov", provider="airtel-money")) is ProcessResult.STORED
 
     with sessionmaker(bind=engine)() as session:
         assert _count(session, Transaction) == 1
@@ -435,7 +454,7 @@ def test_one_hundred_identical_requests_create_one_transaction(tmp_path):
     def submit(_):
         store = EventStore(database_url=url)
         barrier.wait()
-        result = store.mark_processed(_payload(trans_id), tenant_id="tenant-a")
+        result = _mark(store, _payload(trans_id))
         with lock:
             outcomes.append(result)
         return result
@@ -468,17 +487,17 @@ def test_exit_gate_full_pipeline(tmp_path):
 
     # Mix of unique, duplicate, invalid, and concurrent transactions.
     for i in range(20):
-        assert store.mark_processed(_payload(f"mixed-{i}"), tenant_id="tenant-a") is ProcessResult.STORED
+        assert _mark(store, _payload(f"mixed-{i}")) is ProcessResult.STORED
 
     # Duplicates of the first 10.
     for i in range(10):
-        assert store.mark_processed(_payload(f"mixed-{i}"), tenant_id="tenant-a") is ProcessResult.DUPLICATE
+        assert _mark(store, _payload(f"mixed-{i}")) is ProcessResult.DUPLICATE
 
     # Rejected variants.
-    assert store.mark_processed(_payload("bad-amount", TransAmount="zero"), tenant_id="tenant-a") is ProcessResult.ERROR
-    assert store.mark_processed(_payload("bad-currency", Currency="XX"), tenant_id="tenant-a") is ProcessResult.ERROR
-    assert store.mark_processed(_payload("no-tenant"), tenant_id=None) is ProcessResult.ERROR
-    assert store.mark_processed(_payload("bad-provider", provider="bitcoin"), tenant_id="tenant-a") is ProcessResult.ERROR
+    assert _mark(store, _payload("bad-amount", TransAmount="zero")) is ProcessResult.ERROR
+    assert _mark(store, _payload("bad-currency", Currency="XX")) is ProcessResult.ERROR
+    assert _mark(store, _payload("no-tenant"), tenant_id=None) is ProcessResult.ERROR
+    assert _mark(store, _payload("bad-provider", provider="bitcoin")) is ProcessResult.ERROR
 
     # Lifecycle transitions on a few transactions.
     assert store.transition_transaction("mixed-1", "VALIDATED", "tenant-a", expected_version=1)

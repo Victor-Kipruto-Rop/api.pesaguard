@@ -11,12 +11,20 @@ import hashlib
 import logging
 import os
 import socket
+import sys
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Callable
 
 from sqlalchemy import CheckConstraint, Column, DateTime, Index, Integer, String, UniqueConstraint
 from sqlalchemy.orm import Session
+
+_bare_name = "communications.fcm_outbox"
+_qualified_name = "pesaguard_backend_pipeline.communications.fcm_outbox"
+if __name__ == _bare_name:
+    sys.modules[_qualified_name] = sys.modules[__name__]
+else:
+    sys.modules[_bare_name] = sys.modules[__name__]
 
 from pesaguard_backend_pipeline.models import Base
 from .firebase_push import SUPPORTED_EVENTS, send_user_push

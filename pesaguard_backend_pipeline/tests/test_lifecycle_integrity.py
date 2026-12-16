@@ -3,7 +3,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from lifecycle import InvalidLifecycleTransition, transition_data_lifecycle, transition_discrepancy, transition_reconciliation
-from models import Base, DiscrepancyEvent
+from models import Base, DiscrepancyEvent, Organization, TenantLifecycleEvent
 
 
 def test_reconciliation_lifecycle_allows_forward_progression():
@@ -60,6 +60,50 @@ def test_discrepancy_event_records_cannot_be_updated_or_deleted():
         record = session.get(DiscrepancyEvent, "event-1")
         session.delete(record)
         with pytest.raises(ValueError, match="append-only"):
+            session.flush()
+        session.rollback()
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def test_organization_records_cannot_be_deleted_and_lifecycle_events_are_append_only():
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine)()
+    try:
+        organization = Organization(
+            id="org-governance",
+            tenant_id="tenant-governance",
+            name="Governance Test",
+            slug="governance-test",
+            status="suspended",
+        )
+        event = TenantLifecycleEvent(
+            id="lifecycle-governance",
+            tenant_id="tenant-governance",
+            organization_id="org-governance",
+            event_type="suspended",
+            reason="Requested maintenance",
+            actor_user_id="platform-admin",
+        )
+        session.add_all([organization, event])
+        session.commit()
+
+        event.reason = "changed"
+        with pytest.raises(ValueError, match="append-only"):
+            session.commit()
+        session.rollback()
+
+        event = session.get(TenantLifecycleEvent, "lifecycle-governance")
+        session.delete(event)
+        with pytest.raises(ValueError, match="append-only"):
+            session.flush()
+        session.rollback()
+
+        organization = session.get(Organization, "org-governance")
+        session.delete(organization)
+        with pytest.raises(ValueError, match="non-destructible"):
             session.flush()
         session.rollback()
     finally:

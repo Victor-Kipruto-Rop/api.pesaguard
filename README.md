@@ -17,6 +17,40 @@ The repository contains the production application, migrations, Docker deploymen
 - Docker and GitHub Actions
 - Safaricom Daraja integrations
 
+## Backend architecture
+
+The canonical ASGI composition root is `src/pesaguard/main.py`; framework
+composition and WSGI mounting live in `src/pesaguard/bootstrap.py`. The existing
+`pesaguard_backend_pipeline.fastapi_app:app` import remains a compatibility
+entry point used by Docker and deployment configuration. Flask business routes
+and several domain modules are still in `pesaguard_backend_pipeline/`; this is
+an incremental migration, not a rewrite or a claim that every domain has moved.
+
+The production Compose topology still runs a standalone webhook receiver and a
+FastAPI dashboard/API process. Preserve both until deployment routing and
+callback behavior have been deliberately migrated. New domain code should live
+with its owning module under `src/pesaguard/modules/` as that domain is
+extracted; add only directories containing implemented, owned code. Keep
+cross-module calls behind small interfaces, reuse existing models and
+application logic, and retain old import paths as compatibility adapters while
+callers are migrated. Extracted modules currently include transaction-owned
+M-Pesa operation orchestration and callback routes plus platform-administration
+routes; legacy Flask registrations and module imports remain available through
+compatibility imports.
+
+Canonical migration namespaces now include `pesaguard.data_platform` for
+quality, lineage, provenance, transformation and storage compatibility
+surface, and `pesaguard.infrastructure.messaging` for event contracts and
+event persistence compatibility. These namespaces do not change database,
+migration or provider behavior. Legacy modules remain compatibility owners
+until every runtime, script and test caller is migrated.
+
+See [the API architecture audit](docs/architecture/API_ARCHITECTURE_AUDIT.md)
+for the current inventory, production-entrypoint evidence, restructuring map,
+test baseline, deployment compatibility, rollback procedure, and outstanding
+work. Validate imports and focused contracts after each module migration; do
+not infer production readiness from a passing unit suite alone.
+
 ## Expected-ledger CSV workflow
 
 The authenticated API provides a tenant-scoped CSV preview, idempotent import,
@@ -37,7 +71,7 @@ source .venv/bin/activate
 pip install -r pesaguard_backend_pipeline/requirements-dev.txt
 cp .env.example .env
 
-export PYTHONPATH=.
+export PYTHONPATH=.:src
 pytest -v --tb=short --durations=10
 python -m compileall -q pesaguard_backend_pipeline
 ```
@@ -146,13 +180,16 @@ Operational, security, database, testing, and recovery procedures are under [doc
 - The exact `https://www.pesaguard.co.ke` origin is allowed only on public enquiry submission routes, even when `PESAGUARD_CORS_ALLOWED_ORIGINS` is explicitly set. Other origins remain subject to the configured allowlist.
 - A confirmed contact response includes a stable `PG-<year>-<reference>` value. Sales and Support receive type-prefixed references. Apply all migrations through `20261122_sales_support_workflows` before deploying these routes.
 - Messages are limited to 10,000 characters and JSON request bodies to 32 KiB. Server-side validation enforces the required fields, email format, and allowed subject values.
-- Configure `PESAGUARD_CONTACT_RECIPIENT` with the contact-team inbox, `PESAGUARD_SALES_RECIPIENT` with the sales-team inbox, and `PESAGUARD_SUPPORT_RECIPIENT` with the support-team inbox. Their `CONTACT_NOTIFICATION_EMAIL`, `SALES_NOTIFICATION_EMAIL`, `SUPPORT_NOTIFICATION_EMAIL`, and `SECURITY_NOTIFICATION_EMAIL` aliases are also supported. Security-related Contact selections require a separately configured security recipient. Configure the existing `RESEND_API_KEY` and a verified `@pesaguard.co.ke` sender; team notifications link to the authenticated PesaGuard contact inbox. Never expose email credentials to the website.
+- Configure `PESAGUARD_CONTACT_RECIPIENT` with the contact-team inbox, `PESAGUARD_SALES_RECIPIENT` with the sales-team inbox, and `PESAGUARD_SUPPORT_RECIPIENT` with the support-team inbox. Their `CONTACT_NOTIFICATION_EMAIL`, `SALES_NOTIFICATION_EMAIL`, `SUPPORT_NOTIFICATION_EMAIL`, and `SECURITY_NOTIFICATION_EMAIL` aliases are also supported. On general Contact, Partnership is routed to Sales; Technical question, Technical support, and M-Pesa integration are routed to Support; security-related subjects require the dedicated security recipient. Other general inquiries go to Contact. A missing destination fails closed. Configure the existing `RESEND_API_KEY` and a verified `@pesaguard.co.ke` sender; team notifications link to `/contact-inbox` in the separate platform-admin portal at `admin.pesaguard.co.ke`, not the tenant dashboard. Never expose email credentials to the website.
+- `/contact`, `/sales/enquiries`, `/sales/demo-requests`, `/support/tickets`, and `/security/reports` validate and persist public requests, require `privacy_consent: true`, fingerprint idempotency keys, apply per-IP and normalized-email hourly limits, and enqueue team plus requester notifications transactionally. Security reports are stored as `security` enquiries, routed to the dedicated security recipient, and visible through the platform-admin contact inbox with the shared assignment, status, escalation, note, reply, and resolution workflow. Legacy enquiries retain null consent evidence; new submissions record the accepted notice version and UTC timestamp. Apply the public contact security/consent migration with `python -m alembic upgrade head`.
+- The request API's `received` response confirms database persistence and notification queueing only. Provider acceptance, subsequent delivery events, and staff inbox receipt are not verified by local code/tests and must be checked in the deployed environment.
 - Configure `PESAGUARD_TRUSTED_PROXY_COUNT` to match the trusted ingress chain so the visitor-IP allowance uses the real client address. Do not trust forwarded headers from untrusted proxies. The hourly and burst limits fail closed if shared Redis is unavailable, including in staging.
-- `POST /api/v1/webhooks/resend` verifies Resend/Svix signatures, rejects stale events, stores delivery events idempotently, and updates notification status. Configure `RESEND_WEBHOOK_SECRET` from a Resend webhook subscribed to delivery events.
-- Administrative routes under `/api/v1/admin/contact` require both `manage:all_tenants` and a `platform-admin` user principal.
+- `POST /webhooks/resend` is the shared endpoint for public-status and communications-outbox delivery events, including assisted-onboarding notifications. Configure its endpoint-specific signing secret as `RESEND_WEBHOOK_SECRET`.
+- `POST /api/v1/webhooks/resend` handles public-contact delivery events and inbound replies. Configure its endpoint-specific signing secret as `RESEND_CONTACT_WEBHOOK_SECRET`; it falls back to `RESEND_WEBHOOK_SECRET` for existing single-endpoint deployments. Resend signing secrets are unique per webhook endpoint, so configure separate values when registering both URLs.
+- Administrative routes under `/api/v1/admin/contact` require both `manage:all_tenants` and a `platform-admin` user principal. Authorized staff use `/contact-inbox` in the separate platform-admin portal; this workflow is intentionally not exposed in the tenant dashboard.
 - The authenticated enquiry list supports `page`, `page_size`, `type`, `status`, `priority`, `assigned_to` (including `unassigned`), `unread`, `search`, `date_from`, `date_to`, `email_status`, `sort`, and `order`. Supported sort fields are `created_at`, `updated_at`, `priority`, `status`, and `reference`.
 - Resend `email.received` events are fetched using the server-side `RESEND_API_KEY`, threaded by the per-enquiry `Reply-To` alias or a matching `In-Reply-To` header, and persisted in the existing conversation tables. Customer senders must match the email address on the enquiry. Unmatched messages are quarantined in the communications webhook inbox; matched replies notify the assigned active platform administrator when configured, otherwise the relevant contact, Sales, Support, or Security recipient.
-- To enable inbound replies, configure a Resend receiving domain (including its MX records), set `PESAGUARD_CONTACT_INBOUND_DOMAIN` to that domain, and subscribe the authenticated `POST /api/v1/webhooks/resend` endpoint to both `email.received` and outbound delivery events. Reply routing is inactive until the receiving domain and webhook events are configured.
+- To enable inbound replies, configure a Resend receiving domain (including its MX records), set `PESAGUARD_CONTACT_INBOUND_DOMAIN` to that domain, and subscribe `POST /api/v1/webhooks/resend` to `email.received` and public-contact delivery events. Set `RESEND_CONTACT_WEBHOOK_SECRET` to that endpoint's signing secret. Reply routing is inactive until the receiving domain and webhook events are configured.
 - Run `python -m alembic upgrade head` before deploying this endpoint so the contact reference, conversation, and idempotency-fingerprint schema is present. The release workflow validates migrations but does not apply them to production.
 - Contact records currently have no automated retention/deletion rule; agree and implement an approved retention period before treating the personal-data lifecycle as complete. Support-role-specific inbox permissions are also not configured; access remains limited to platform administrators.
 

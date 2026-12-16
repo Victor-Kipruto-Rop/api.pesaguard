@@ -24,9 +24,22 @@ _DEPLOYMENT_ENV_NAMES = {
     "FLASK_ENV",
     "ENABLE_REDIS_RATE_LIMITING",
 }
+_INTEGRATION_SETTINGS = {
+    "PESAGUARD_RUN_POSTGRES_INTEGRATION": ("PESAGUARD_POSTGRES_TEST_URL",),
+    "PESAGUARD_RUN_REDIS_INTEGRATION": ("REDIS_URL",),
+    "PESAGUARD_RUN_KAFKA_INTEGRATION": ("PESAGUARD_LIVE_KAFKA_BOOTSTRAP",),
+}
+_integration_env = {
+    name: os.environ[name]
+    for opt_in, settings in _INTEGRATION_SETTINGS.items()
+    if os.environ.get(opt_in) == "1"
+    for name in (opt_in, *settings)
+    if name in os.environ
+}
 for name in tuple(os.environ):
     if name in _DEPLOYMENT_ENV_NAMES or name.startswith(_DEPLOYMENT_ENV_PREFIXES):
         os.environ.pop(name, None)
+os.environ.update(_integration_env)
 
 os.environ["PYTHON_DOTENV_DISABLED"] = "1"
 os.environ["ENABLE_REDIS_RATE_LIMITING"] = "0"
@@ -38,6 +51,17 @@ os.environ["OTP_HMAC_SECRET"] = "test-only-otp-hmac-secret"
 os.environ["RESEND_API_KEY"] = "re_test_pesaguard_unit_suite"
 os.environ["RESEND_FROM_EMAIL"] = "PesaGuard <support@pesaguard.co.ke>"
 os.environ["RESEND_REPLY_TO"] = "support@pesaguard.co.ke"
+
+
+def pytest_addoption(parser):
+    parser.addoption("--require-integration-tests", action="store_true", help="Fail on skipped selected tests.")
+
+
+def pytest_sessionfinish(session, exitstatus):
+    if exitstatus == pytest.ExitCode.OK and session.config.getoption("--require-integration-tests"):
+        reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+        if reporter.stats.get("skipped"):
+            session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
 @pytest.fixture(autouse=True)

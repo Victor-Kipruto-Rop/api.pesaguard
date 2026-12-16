@@ -13,7 +13,9 @@ from typing import Any
 
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
-from sqlalchemy import create_engine, text
+from sqlalchemy import text
+
+from pesaguard.infrastructure.database import create_database_engine
 
 
 _MIGRATION_PATH = Path(__file__).resolve().parents[1] / "alembic" / "versions" / "20261001_add_user_devices.py"
@@ -44,7 +46,7 @@ def run(
 
     schema = f"pesaguard_device_bench_{uuid.uuid4().hex[:16]}"
     group_count = users * devices_per_user
-    engine = create_engine(database_url, pool_pre_ping=True)
+    engine = create_database_engine(database_url, pool_pre_ping=True)
     result: dict[str, Any] = {"schema": schema, "session_rows_requested": session_rows, "users": users, "devices_per_user": devices_per_user}
     schema_created = False
     try:

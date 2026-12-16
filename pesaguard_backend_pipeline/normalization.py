@@ -13,6 +13,21 @@ class NormalizationError(ValueError):
     """Raised when a provider value cannot be normalized safely."""
 
 
+ISO_4217_CURRENCY_CODES = frozenset(
+    """
+    AED AFN ALL AMD ANG AOA ARS AUD AWG AZN BAM BBD BDT BGN BHD BIF BMD BND
+    BOB BOV BRL BSD BTN BWP BYN BZD CAD CDF CHE CHF CHW CLP CNY COP COU CRC
+    CUP CVE CZK DJF DKK DOP DZD EGP ERN ETB EUR FJD FKP GBP GEL GHS GIP GMD
+    GNF GTQ GYD HKD HNL HTG HUF IDR ILS INR IQD IRR ISK JMD JOD JPY KES KGS
+    KHR KMF KPW KRW KWD KYD KZT LAK LBP LKR LRD LSL LYD MAD MDL MGA MKD MMK
+    MNT MOP MRU MUR MVR MWK MXN MXV MYR MZN NAD NGN NIO NOK NPR NZD OMR PAB
+    PEN PGK PHP PKR PLN PYG QAR RON RSD RUB RWF SAR SBD SCR SDG SEK SGD SHP
+    SLE SOS SRD SSP STN SVC SYP SZL THB TJS TMT TND TOP TRY TTD TWD TZS UAH
+    UGX USD UYU UZS VES VND VUV WST XAF XCD XOF XPF YER ZAR ZMW ZWG
+    """.split()
+)
+
+
 def normalize_amount(value: Any) -> str:
     try:
         amount = Decimal(str(value).replace(",", "").strip())
@@ -71,6 +86,8 @@ def normalize_currency(value: Any, *, default: str = "KES") -> str:
     currency = aliases.get(currency, currency)
     if len(currency) != 3 or not currency.isalpha():
         raise NormalizationError("currency must be a three-letter ISO code")
+    if currency not in ISO_4217_CURRENCY_CODES:
+        raise NormalizationError("currency must be a recognized ISO 4217 code")
     return currency
 
 
@@ -105,7 +122,10 @@ def normalize_provider(value: Any) -> str:
 
 
 def normalize_transaction_type(value: Any) -> str:
-    text = re.sub(r"[^a-z0-9]+", "_", str(value or "PAYMENT").strip().lower()).strip("_")
+    raw = str(value or "PAYMENT").strip()
+    text = re.sub(r"[^a-z0-9]+", "_", raw.lower()).strip("_")
+    if not text or len(text) > 64:
+        raise NormalizationError("transaction type must be a non-empty value of at most 64 characters")
     aliases = {"pay_bill": "PAYMENT", "c2b": "PAYMENT", "stk_push": "PAYMENT", "credit": "PAYMENT", "debit": "PAYOUT"}
     return aliases.get(text, text.upper() or "PAYMENT")
 

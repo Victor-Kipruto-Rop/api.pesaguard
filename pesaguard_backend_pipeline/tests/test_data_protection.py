@@ -2,12 +2,21 @@ from data_protection import protect_payload, tokenize_identifier, unprotect_payl
 
 
 def test_sensitive_payload_values_are_encrypted_and_round_trip():
-    payload = {"TransID": "tx-1", "MSISDN": "254700000000", "nested": {"account_number": "1234"}}
+    payload = {
+        "TransID": "tx-1",
+        "MSISDN": "254700000000",
+        "FirstName": "Ada",
+        "BillRefNumber": "account-123",
+        "nested": {"account_number": "1234"},
+    }
     protected = protect_payload(payload)
 
     assert protected["MSISDN"].startswith("enc:v1:")
+    assert protected["FirstName"].startswith("enc:v1:")
+    assert protected["BillRefNumber"].startswith("enc:v1:")
     assert protected["nested"]["account_number"].startswith("enc:v1:")
     assert "254700000000" not in str(protected)
+    assert "Ada" not in str(protected)
     assert unprotect_payload(protected) == payload
 
 

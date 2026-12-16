@@ -1,6 +1,6 @@
 """Compatibility entry point for the scheduled report worker."""
 
-from operations.scheduled_reports import (  # noqa: F401
+from pesaguard.modules.reporting.scheduled_reports import (
     generate_report_for_tenant,
     get_all_active_tenants,
 )

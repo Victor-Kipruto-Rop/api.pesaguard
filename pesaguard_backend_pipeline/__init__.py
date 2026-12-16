@@ -8,6 +8,7 @@ PACKAGE_ROOT = os.path.dirname(__file__)
 if PACKAGE_ROOT not in sys.path:
     sys.path.insert(0, PACKAGE_ROOT)
 
+
 # Load deployment values before compatibility imports read configuration.
 from . import environment as _environment
 
@@ -19,11 +20,13 @@ for module_name in [
     "models",
     "action_audit",
     "auth_rbac",
+    "data_protection",
     "event_store",
     "export_routes",
     "health",
     "init_db",
     "logging_utils",
+    "normalization",
     "observability",
     "producer",
     "rate_limiter",
@@ -33,16 +36,32 @@ for module_name in [
     "tenant_org_routes",
     "tenant_settings",
     "validators",
+    "workflow_models",
 ]:
     if (
         os.getenv("PESAGUARD_MIGRATION_METADATA_ONLY") == "1"
         and module_name not in {"models", "action_audit"}
     ):
         continue
-    try:
-        module = importlib.import_module(f"pesaguard_backend_pipeline.{module_name}")
-    except ImportError:
-        continue
+    legacy_module = sys.modules.get(module_name)
+    expected_module_path = os.path.join(PACKAGE_ROOT, f"{module_name}.py")
+    if (
+        legacy_module is not None
+        and os.path.realpath(getattr(legacy_module, "__file__", ""))
+        == os.path.realpath(expected_module_path)
+    ):
+        module = legacy_module
+        sys.modules.setdefault(
+            f"pesaguard_backend_pipeline.{module_name}",
+            legacy_module,
+        )
+    else:
+        try:
+            module = importlib.import_module(
+                f"pesaguard_backend_pipeline.{module_name}"
+            )
+        except ImportError:
+            continue
     sys.modules.setdefault(module_name, module)
 
 try:

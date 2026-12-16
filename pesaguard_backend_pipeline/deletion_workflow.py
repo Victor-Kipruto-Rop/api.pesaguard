@@ -1,4 +1,4 @@
-"""Controlled transaction deletion and anonymization workflow."""
+"""Controlled requests for transaction erasure while retaining financial evidence."""
 
 from __future__ import annotations
 
@@ -92,42 +92,22 @@ class DeletionWorkflow:
         report = self.dependency_report(session, tenant_id=request.tenant_id, transaction_id=request.transaction_id)
         request.dependency_report = report
         current = now or datetime.now(timezone.utc)
-        created_at = transaction.created_at.astimezone(timezone.utc) if transaction.created_at.tzinfo else transaction.created_at.replace(tzinfo=timezone.utc)
-        retained_until = created_at + __import__("datetime").timedelta(days=self.policy.retention_days("transactions"))
         hold = session.query(AuditLegalHold).filter(
             AuditLegalHold.tenant_id == request.tenant_id,
             AuditLegalHold.active.is_(True),
             (AuditLegalHold.expires_at.is_(None) | (AuditLegalHold.expires_at > current)),
             ((AuditLegalHold.scope_type == "tenant") | ((AuditLegalHold.scope_type == "transaction") & (AuditLegalHold.scope_id.in_([request.transaction_id, transaction.trans_id])))),
         ).first()
-        retained = current < retained_until or hold is not None
-        if retained:
-            transaction.msisdn = "redacted:" + hashlib.sha256(str(transaction.msisdn).encode()).hexdigest()[:16]
-            transaction.raw_payload = {"redacted": True, "payload_hash": hashlib.sha256(json.dumps(transaction.raw_payload, sort_keys=True, default=str).encode()).hexdigest()}
-            request.status = "anonymized"
-            request.decision = "retention_or_legal_hold"
-        else:
-            for model, column in (
-                (TransactionEvent, TransactionEvent.transaction_id),
-                (ProcessedTransaction, ProcessedTransaction.daraja_trans_id),
-                (IdempotencyRecord, IdempotencyRecord.provider_transaction_id),
-                (ReconciliationMatch, ReconciliationMatch.transaction_id),
-                (FraudRiskAssessment, FraudRiskAssessment.transaction_id),
-                (Discrepancy, Discrepancy.trans_id),
-                (TransformationRecord, TransformationRecord.transaction_id),
-            ):
-                session.query(model).filter(model.tenant_id == request.tenant_id, column == request.transaction_id).delete(synchronize_session=False)
-            session.query(TransactionOutbox).filter(
-                TransactionOutbox.tenant_id == request.tenant_id,
-                TransactionOutbox.payload.contains({"TransID": request.transaction_id}),
-            ).delete(synchronize_session=False)
-            session.query(ReconciliationOutbox).filter(
-                ReconciliationOutbox.tenant_id == request.tenant_id,
-                ReconciliationOutbox.payload.contains({"trans_id": request.transaction_id}),
-            ).delete(synchronize_session=False)
-            session.delete(transaction)
-            request.status = "deleted"
-            request.decision = "policy_eligible"
+        # A retention window expiring does not authorize destructive mutation
+        # of a financial fact. Keep the original and its lineage intact; any
+        # privacy redaction must be represented as a separate access overlay.
+        # The decision and authorization are still fully audited here.
+        request.status = "rejected"
+        request.decision = (
+            "legal_hold_financial_record_preserved"
+            if hold is not None
+            else "financial_record_and_history_are_immutable"
+        )
         request.authorization_reference = authorization_reference
         request.completed_at = current
         session.add(AuditEvent(

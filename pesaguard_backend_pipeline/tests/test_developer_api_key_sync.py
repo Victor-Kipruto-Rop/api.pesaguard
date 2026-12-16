@@ -911,7 +911,7 @@ def test_developer_platform_key_authenticates_scoped_pipeline_requests(pipeline_
         "/api/v1/lineage/transactions/test-transaction",
         headers={"Authorization": f"Bearer {raw_key}"},
     )
-    assert response.status_code == 200
+    assert response.status_code == 200, response.get_json()
     assert response.get_json()["tenant_id"] == payload["tenant_id"]
     assert client.get(
         "/api/v1/lineage/transactions/test-transaction",

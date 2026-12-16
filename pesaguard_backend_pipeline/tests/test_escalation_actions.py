@@ -1,5 +1,7 @@
 import sys
+from types import SimpleNamespace
 
+import requests
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -7,6 +9,7 @@ sys.path.insert(0, "pesaguard_backend_pipeline")
 
 from escalation_engine import EscalationEngine
 from models import Base, Discrepancy
+from on_call_service import OnCallService
 
 
 def build_session():
@@ -30,6 +33,7 @@ def test_webhook_action_triggers_http_post(monkeypatch):
         id="inc-1",
         trans_id="txn-1",
         tenant_id="tenant-a",
+        source_type="operational",
         anomaly_type="double_charge",
         severity="critical",
         details="Possible duplicate transfer",
@@ -76,12 +80,74 @@ def test_webhook_action_triggers_http_post(monkeypatch):
     assert calls[0]["allow_redirects"] is False
 
 
+def test_webhook_failure_does_not_expose_provider_error(monkeypatch, caplog):
+    monkeypatch.setenv("WEBHOOK_SECRET_KEY", "test-webhook-secret-key")
+    monkeypatch.setattr("escalation_engine._validate_webhook_url", lambda url: None)
+
+    def fail_post(*args, **kwargs):
+        raise requests.ConnectionError("provider response leaked-secret-value")
+
+    monkeypatch.setattr("escalation_engine.requests.post", fail_post)
+    engine = EscalationEngine(None)
+    incident = SimpleNamespace(
+        id="incident-1",
+        trans_id="transaction-1",
+        severity="critical",
+        anomaly_type="risk",
+        assignee=None,
+    )
+
+    result = engine._trigger_webhook(
+        {"name": "Sensitive webhook", "webhook_url": "https://example.test/hook"},
+        incident,
+    )
+
+    assert result == {"status": "webhook_error", "reason": "delivery_failed"}
+    assert "leaked-secret-value" not in caplog.text
+
+
+def test_bulk_rotation_failure_does_not_echo_input_or_exception(monkeypatch, caplog):
+    session = build_session()
+    service = OnCallService(session)
+
+    def fail_rotation(**kwargs):
+        raise ValueError("database detail leaked-secret-value")
+
+    monkeypatch.setattr(service, "create_rotation", fail_rotation)
+    result = service.bulk_create_rotations(
+        "tenant-a",
+        [{"operator_id": "operator-1", "operator_email": "private@example.test"}],
+    )
+
+    assert result["failed"] == [{"index": 0, "error": "rotation_entry_failed"}]
+    assert "private@example.test" not in str(result)
+    assert "leaked-secret-value" not in str(result)
+    assert "leaked-secret-value" not in caplog.text
+
+
+def test_invalid_on_call_datetime_is_not_logged_or_echoed(caplog):
+    session = build_session()
+    result = OnCallService(session).bulk_create_rotations(
+        "tenant-a",
+        [{
+            "operator_id": "operator-1",
+            "shift_start": "untrusted-secret-value",
+            "shift_end": "2030-01-01T00:00:00+00:00",
+        }],
+    )
+
+    assert result["failed"] == [{"index": 0, "error": "rotation_entry_failed"}]
+    assert "untrusted-secret-value" not in str(result)
+    assert "untrusted-secret-value" not in caplog.text
+
+
 def test_notify_action_sends_email(monkeypatch, tmp_path):
     session = build_session()
     incident = Discrepancy(
         id="inc-2",
         trans_id="txn-2",
         tenant_id="tenant-a",
+        source_type="operational",
         anomaly_type="suspicious_amount",
         severity="critical",
         details="Large transfer above threshold",

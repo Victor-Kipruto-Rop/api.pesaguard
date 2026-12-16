@@ -75,7 +75,7 @@ jobs:
           PESAGUARD_RUN_POSTGRES_INTEGRATION: "1"
           PYTHON_DOTENV_DISABLED: "1"
           PYTHONPATH: .
-        run: pytest -q pesaguard_backend_pipeline/tests/test_postgres_concurrency.py
+        run: pytest -q --require-integration-tests pesaguard_backend_pipeline/tests/test_postgres_concurrency.py
 
       - name: Verify shared Redis rate-limit state
         env:
@@ -84,7 +84,7 @@ jobs:
           PYTHONPATH: .
           REDIS_URL: redis://localhost:6379/15
         run: >-
-          pytest -q
+          pytest -q --require-integration-tests
           pesaguard_backend_pipeline/tests/test_security_event_instrumentation.py
           -k redis_rate_limit_state_is_shared_across_instances
 
@@ -94,4 +94,4 @@ jobs:
           PESAGUARD_LIVE_KAFKA_BOOTSTRAP: localhost:9092
           PYTHON_DOTENV_DISABLED: "1"
           PYTHONPATH: .
-        run: pytest -q pesaguard_backend_pipeline/tests/test_kafka_lag_live.py
+        run: pytest -q --require-integration-tests pesaguard_backend_pipeline/tests/test_kafka_lag_live.py

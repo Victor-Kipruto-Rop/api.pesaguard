@@ -14,6 +14,7 @@ def _payload(**overrides):
         "TransAmount": "100.00",
         "Currency": "KES",
         "BillRefNumber": "member-1",
+        "TransTime": "20261102123000",
         "schema_version": "1.0",
     }
     payload.update(overrides)
@@ -41,6 +42,31 @@ def test_data_quality_report_scores_all_dimensions():
         "timeliness": "not_measured",
     }
     assert dq_report(result)["dimension_scores"] == result.dimension_scores
+    assert result.quality_rule_version == "transaction-v2"
+
+
+def test_data_quality_rejects_missing_malformed_and_future_timestamps():
+    for timestamp in (None, "not-a-date", "2027-01-01T12:00:00Z"):
+        result = run_data_quality(_payload(TransTime=timestamp))
+        assert result.status == DataQualityStatus.FAIL
+        assert any(failure.rule.code == "transaction_timestamp_valid" for failure in result.failures)
+
+
+def test_data_quality_rejects_malformed_references_and_amount_scale():
+    for reference in (None, "null", "x" * 129, "\x00bad"):
+        result = run_data_quality(_payload(BillRefNumber=reference))
+        assert result.status == DataQualityStatus.FAIL
+        assert any(failure.rule.code == "reference_valid" for failure in result.failures)
+    result = run_data_quality(_payload(TransAmount="1.001"))
+    assert result.status == DataQualityStatus.FAIL
+    assert any(failure.rule.code == "amount_positive" for failure in result.failures)
+
+
+def test_data_quality_rejects_conflicting_amount_and_timestamp_aliases():
+    result = run_data_quality(_payload(TransAmount="10.00", amount="11.00"))
+    assert any(failure.rule.code == "transaction_amount_consistent" for failure in result.failures)
+    result = run_data_quality(_payload(TransTime="20261102123000", timestamp="2026-11-02T13:30:00Z"))
+    assert any(failure.rule.code == "transaction_timestamp_valid" for failure in result.failures)
 
 
 def test_invalid_data_is_quarantined_with_dimension_scores(tmp_path):

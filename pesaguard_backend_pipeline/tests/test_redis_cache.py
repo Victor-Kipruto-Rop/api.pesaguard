@@ -25,7 +25,7 @@ def webhook_client(monkeypatch):
         import app_2
         app_2 = importlib.reload(app_2)
         Base.metadata.create_all(app_2.primary_engine)
-        from models import Organization, PaymentProvider
+        from models import MpesaIntegration, MpesaServiceConfiguration, Organization, PaymentProvider
 
         app.event_store._ensure_ready()
         with app.event_store.Session() as session:
@@ -42,6 +42,7 @@ def webhook_client(monkeypatch):
                 name="M-Pesa",
                 provider_type="mpesa",
                 status="active",
+                connection_status="connected",
                 account_configuration={"shortcode": "123456"},
                 credentials={},
                 api_configuration={},
@@ -50,6 +51,16 @@ def webhook_client(monkeypatch):
                 capabilities=["c2b"],
                 webhook_configuration={},
                 health_details={},
+            ))
+            session.add(MpesaIntegration(
+                id="redis-c2b", tenant_id="tenant-test", organization_id="org-tenant-test",
+                provider_id="provider-tenant-test-123456", account_type="PAYBILL",
+                environment="sandbox", shortcode="123456",
+            ))
+            session.add(MpesaServiceConfiguration(
+                id="redis-c2b-service", tenant_id="tenant-test", organization_id="org-tenant-test",
+                integration_id="redis-c2b", service_code="C2B", enabled=True,
+                operational_status="ENABLED", authorization_status="VERIFIED", verification_status="VERIFIED",
             ))
             session.commit()
         
@@ -74,8 +85,8 @@ def webhook_client(monkeypatch):
             if nested_store is not None and hasattr(nested_store, "engine") and nested_store.engine is not None:
                 nested_store.engine.dispose()
 
-def test_redis_cache_used(webhook_client, monkeypatch):
-    """Test that Redis cache is used for duplicate detection."""
+def test_redis_cache_warmed_after_durable_callback_processing(webhook_client, monkeypatch):
+    """Cache transaction identities only after the worker persists them."""
     # Mock redis connection
     class FakeRedis:
         def __init__(self, *args, **kwargs):
@@ -119,13 +130,16 @@ def test_redis_cache_used(webhook_client, monkeypatch):
     )
     assert r1.status_code == 200
 
+    import app as webhook_app
+
+    drain_result = webhook_app.mpesa_callback_inbox.drain(limit=10)
+    assert drain_result["processed"] == 1
     assert "processed_trans_id:REDIS-123" in fake_redis_instance.store
 
-    # Second request should hit redis and return duplicate accepted
     r2 = webhook_client.post(
         "/webhook/mpesa/confirmation",
         json=payload,
         headers={"X-Daraja-Shared-Secret": "test-secret"}
     )
     assert r2.status_code == 200
-    assert "duplicate ignored" in r2.json["ResultDesc"].lower()
+    assert "duplicate callback ignored" in r2.json["ResultDesc"].lower()

@@ -15,6 +15,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     Column,
+    Date,
     DateTime,
     Float,
     ForeignKey,
@@ -25,13 +26,15 @@ from sqlalchemy import (
     Numeric,
     String,
     Text,
+    and_,
     event,
+    inspect,
+    or_,
+    select,
     text,
     UniqueConstraint,
 )
-from sqlalchemy.orm import declarative_base
-
-Base = declarative_base()
+from pesaguard.infrastructure.database.base import Base
 
 
 def _transaction_id_default(context):
@@ -49,26 +52,51 @@ class Transaction(Base):
 
     __tablename__ = "transactions"
     __table_args__ = (
-        UniqueConstraint("tenant_id", "provider_account_id", "trans_id", name="uq_transaction_scope_trans_id"),
-        Index("ix_transaction_scope_trans_id", "tenant_id", "provider_account_id", "trans_id"),
+        UniqueConstraint(
+            "tenant_id",
+            "organization_id",
+            "provider",
+            "provider_account_id",
+            "provider_transaction_id",
+            name="uq_transaction_org_source_reference",
+        ),
+        ForeignKeyConstraint(
+            ["organization_id", "tenant_id"],
+            ["organizations.id", "organizations.tenant_id"],
+            name="fk_transactions_organization_tenant",
+        ),
+        Index(
+            "ix_transaction_scope_trans_id",
+            "tenant_id",
+            "organization_id",
+            "provider_account_id",
+            "trans_id",
+        ),
         Index("ix_transaction_trans_id", "trans_id"),
         Index("ix_transaction_created_at", "created_at"),
         Index("ix_transaction_msisdn", "msisdn"),
         UniqueConstraint("tenant_id", "id", name="uq_transaction_tenant_id"),
+        UniqueConstraint(
+            "tenant_id",
+            "organization_id",
+            "id",
+            name="uq_transaction_org_tenant_id",
+        ),
         CheckConstraint("tenant_id IS NOT NULL AND tenant_id <> ''", name="ck_transactions_tenant_id_nonempty"),
+        CheckConstraint("organization_id IS NOT NULL AND organization_id <> ''", name="ck_transactions_organization_id_nonempty"),
+        CheckConstraint("provider_account_id IS NOT NULL AND provider_account_id <> ''", name="ck_transactions_provider_account_nonempty"),
         CheckConstraint("trans_amount > 0", name="ck_transactions_trans_amount_positive"),
         CheckConstraint("length(currency) = 3 AND currency = upper(currency)", name="ck_transactions_currency_iso"),
         CheckConstraint("status IN ('RECEIVED', 'VALIDATED', 'PROCESSING', 'RECONCILING', 'RECONCILED', 'FAILED', 'REJECTED')", name="ck_transactions_status"),
         CheckConstraint("lifecycle_stage IN ('CREATED', 'INGESTED', 'VALIDATED', 'PROCESSED', 'STORED', 'CONSUMED', 'ARCHIVED', 'DELETED', 'QUARANTINED')", name="ck_transactions_lifecycle_stage"),
         CheckConstraint("version >= 1", name="ck_transactions_version_positive"),
-        UniqueConstraint("tenant_id", "provider", "provider_transaction_id", name="uq_transaction_provider_reference"),
-        UniqueConstraint("tenant_id", "provider", "external_reference", name="uq_transaction_external_reference"),
     )
 
     id = Column(String, primary_key=True, default=lambda: f"txn_{uuid.uuid4().hex}")
     trans_id = Column(String, nullable=False)
     tenant_id = Column(String, nullable=False)
-    provider_account_id = Column(String, nullable=False, default="legacy-default", server_default="legacy-default")
+    organization_id = Column(String(128), nullable=False)
+    provider_account_id = Column(String, nullable=False)
     provider = Column(String(64), nullable=False, default="mpesa", server_default="mpesa")
     idempotency_key = Column(String(255), nullable=False, default=_transaction_key_default)
     external_reference = Column(String(255), nullable=True)
@@ -196,15 +224,96 @@ class IdempotencyRecord(Base):
 
     __tablename__ = "idempotency_records"
     __table_args__ = (
-        UniqueConstraint("tenant_id", "provider", "idempotency_key", name="uq_idempotency_request"),
-        UniqueConstraint("tenant_id", "provider", "provider_transaction_id", name="uq_idempotency_provider_reference"),
+        UniqueConstraint(
+            "tenant_id",
+            "organization_id",
+            "provider",
+            "provider_account_id",
+            "idempotency_key",
+            name="uq_idempotency_request",
+        ),
+        UniqueConstraint(
+            "tenant_id",
+            "organization_id",
+            "provider",
+            "provider_account_id",
+            "provider_transaction_id",
+            name="uq_idempotency_provider_reference",
+        ),
+        Index(
+            "uq_idempotency_unscoped_request",
+            "tenant_id",
+            "provider",
+            "idempotency_key",
+            unique=True,
+            sqlite_where=text(
+                "organization_id IS NULL AND provider_account_id IS NULL"
+            ),
+            postgresql_where=text(
+                "organization_id IS NULL AND provider_account_id IS NULL"
+            ),
+        ),
+        Index(
+            "uq_idempotency_unscoped_provider_reference",
+            "tenant_id",
+            "provider",
+            "provider_transaction_id",
+            unique=True,
+            sqlite_where=text(
+                "organization_id IS NULL AND provider_account_id IS NULL"
+            ),
+            postgresql_where=text(
+                "organization_id IS NULL AND provider_account_id IS NULL"
+            ),
+        ),
+        Index(
+            "uq_idempotency_org_request",
+            "tenant_id",
+            "organization_id",
+            "provider",
+            "idempotency_key",
+            unique=True,
+            sqlite_where=text(
+                "organization_id IS NOT NULL AND provider_account_id IS NULL"
+            ),
+            postgresql_where=text(
+                "organization_id IS NOT NULL AND provider_account_id IS NULL"
+            ),
+        ),
+        Index(
+            "uq_idempotency_org_provider_reference",
+            "tenant_id",
+            "organization_id",
+            "provider",
+            "provider_transaction_id",
+            unique=True,
+            sqlite_where=text(
+                "organization_id IS NOT NULL AND provider_account_id IS NULL"
+            ),
+            postgresql_where=text(
+                "organization_id IS NOT NULL AND provider_account_id IS NULL"
+            ),
+        ),
         Index("ix_idempotency_tenant_key", "tenant_id", "idempotency_key"),
+        ForeignKeyConstraint(
+            ["organization_id", "tenant_id"],
+            ["organizations.id", "organizations.tenant_id"],
+            name="fk_idempotency_organization_tenant",
+        ),
         CheckConstraint("tenant_id IS NOT NULL AND tenant_id <> ''", name="ck_idempotency_tenant_id_nonempty"),
+        CheckConstraint(
+            "(organization_id IS NULL AND provider_account_id IS NULL) OR "
+            "(organization_id IS NOT NULL AND organization_id <> '' AND "
+            "(provider_account_id IS NULL OR provider_account_id <> ''))",
+            name="ck_idempotency_scope_valid",
+        ),
     )
 
     id = Column(String, primary_key=True)
     tenant_id = Column(String, nullable=False)
+    organization_id = Column(String(128), nullable=True)
     provider = Column(String(64), nullable=False)
+    provider_account_id = Column(String, nullable=True)
     idempotency_key = Column(String(255), nullable=False)
     external_reference = Column(String(255), nullable=True)
     provider_transaction_id = Column(String(255), nullable=False)
@@ -240,16 +349,60 @@ class ReconciliationMatch(Base):
 
     __tablename__ = "reconciliation_matches"
     __table_args__ = (
-        UniqueConstraint("tenant_id", "transaction_id", name="uq_reconciliation_matches_transaction"),
+        ForeignKeyConstraint(
+            ["tenant_id", "reconciliation_run_id"],
+            ["tenant_workflow_records.tenant_id", "tenant_workflow_records.id"],
+            name="fk_reconciliation_match_run_tenant",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "transaction_record_id"],
+            ["transactions.tenant_id", "transactions.id"],
+            name="fk_reconciliation_match_transaction_tenant",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "reconciliation_run_id", "transaction_record_id"],
+            ["reconciliation_batch_run_items.tenant_id", "reconciliation_batch_run_items.run_id",
+             "reconciliation_batch_run_items.transaction_id"],
+            name="fk_reconciliation_match_run_item",
+            ondelete="RESTRICT",
+        ),
+        Index(
+            "uq_reconciliation_matches_run_transaction",
+            "tenant_id", "reconciliation_run_id", "transaction_id", unique=True,
+            postgresql_where=text("reconciliation_run_id IS NOT NULL AND transaction_record_id IS NULL"),
+            sqlite_where=text("reconciliation_run_id IS NOT NULL AND transaction_record_id IS NULL"),
+        ),
+        Index(
+            "uq_reconciliation_matches_run_record",
+            "tenant_id", "reconciliation_run_id", "transaction_record_id", unique=True,
+            postgresql_where=text("reconciliation_run_id IS NOT NULL AND transaction_record_id IS NOT NULL"),
+            sqlite_where=text("reconciliation_run_id IS NOT NULL AND transaction_record_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_reconciliation_matches_global_transaction",
+            "tenant_id", "transaction_id", unique=True,
+            postgresql_where=text("reconciliation_run_id IS NULL AND transaction_record_id IS NULL"),
+            sqlite_where=text("reconciliation_run_id IS NULL AND transaction_record_id IS NULL"),
+        ),
+        Index(
+            "uq_reconciliation_matches_global_record",
+            "tenant_id", "transaction_record_id", unique=True,
+            postgresql_where=text("reconciliation_run_id IS NULL AND transaction_record_id IS NOT NULL"),
+            sqlite_where=text("reconciliation_run_id IS NULL AND transaction_record_id IS NOT NULL"),
+        ),
         Index("ix_reconciliation_matches_tenant_status", "tenant_id", "status", "created_at"),
         CheckConstraint("tenant_id IS NOT NULL AND tenant_id <> ''", name="ck_reconciliation_matches_tenant_nonempty"),
-        CheckConstraint("status IN ('MATCHED', 'UNMATCHED', 'PARTIAL', 'MISMATCH', 'DUPLICATE', 'PENDING', 'EXCEPTION')", name="ck_reconciliation_matches_status"),
+        CheckConstraint("status IN ('MATCHED', 'UNMATCHED', 'PARTIAL', 'MISMATCH', 'DUPLICATE', 'PENDING', 'EXCEPTION', 'AMBIGUOUS')", name="ck_reconciliation_matches_status"),
         CheckConstraint("match_score >= 0 AND match_score <= 1", name="ck_reconciliation_matches_score"),
     )
 
     id = Column(String, primary_key=True)
     tenant_id = Column(String, nullable=False)
+    reconciliation_run_id = Column(String(64), nullable=True)
     transaction_id = Column(String, nullable=False)
+    transaction_record_id = Column(String, nullable=True)
     matched_record = Column(JSON, nullable=True)
     matching_rules = Column(JSON, nullable=False, default=list, server_default="[]")
     match_score = Column(Numeric(5, 4), nullable=False)
@@ -260,6 +413,27 @@ class ReconciliationMatch(Base):
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
 
 
+def reconciliation_match_source():
+    """Join reconciliations to their stored source, with a safe legacy fallback."""
+    other = Transaction.__table__.alias()
+    ambiguous = select(other.c.id).where(
+        other.c.tenant_id == Transaction.tenant_id,
+        other.c.trans_id == Transaction.trans_id,
+        other.c.id != Transaction.id,
+    ).correlate(Transaction).exists()
+    return and_(
+        ReconciliationMatch.tenant_id == Transaction.tenant_id,
+        or_(
+            ReconciliationMatch.transaction_record_id == Transaction.id,
+            and_(
+                ReconciliationMatch.transaction_record_id.is_(None),
+                ReconciliationMatch.transaction_id == Transaction.trans_id,
+                ~ambiguous,
+            ),
+        ),
+    )
+
+
 class ReconciliationGroundTruth(Base):
     """Validated expected outcomes used to calculate certification metrics."""
 
@@ -268,8 +442,8 @@ class ReconciliationGroundTruth(Base):
         UniqueConstraint("tenant_id", "transaction_id", name="uq_reconciliation_ground_truth_transaction"),
         Index("ix_reconciliation_ground_truth_validation", "tenant_id", "validated_at"),
         CheckConstraint("tenant_id IS NOT NULL AND tenant_id <> ''", name="ck_reconciliation_ground_truth_tenant_nonempty"),
-        CheckConstraint("expected_status IN ('MATCHED', 'UNMATCHED', 'PARTIAL', 'MISMATCH', 'DUPLICATE', 'PENDING', 'EXCEPTION')", name="ck_ground_truth_expected_status"),
-        CheckConstraint("actual_status IS NULL OR actual_status IN ('MATCHED', 'UNMATCHED', 'PARTIAL', 'MISMATCH', 'DUPLICATE', 'PENDING', 'EXCEPTION')", name="ck_ground_truth_actual_status"),
+        CheckConstraint("expected_status IN ('MATCHED', 'UNMATCHED', 'PARTIAL', 'MISMATCH', 'DUPLICATE', 'PENDING', 'EXCEPTION', 'AMBIGUOUS')", name="ck_ground_truth_expected_status"),
+        CheckConstraint("actual_status IS NULL OR actual_status IN ('MATCHED', 'UNMATCHED', 'PARTIAL', 'MISMATCH', 'DUPLICATE', 'PENDING', 'EXCEPTION', 'AMBIGUOUS')", name="ck_ground_truth_actual_status"),
     )
 
     id = Column(String, primary_key=True)
@@ -319,6 +493,38 @@ class TransactionEvent(Base):
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
 
 
+class TransactionReviewState(Base):
+    """Tenant-owned operator review state kept separate from provider lifecycle status."""
+
+    __tablename__ = "transaction_review_states"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "transaction_id", name="uq_transaction_review_scope_transaction"),
+        Index("ix_transaction_review_scope_state", "tenant_id", "review_state"),
+        CheckConstraint(
+            "review_state IN ('open', 'reviewed', 'disputed', 'matched', 'unmatched')",
+            name="ck_transaction_review_state",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "transaction_id"],
+            ["transactions.tenant_id", "transactions.id"],
+            name="fk_transaction_review_scope_transaction",
+        ),
+    )
+
+    id = Column(String, primary_key=True, default=lambda: f"trv_{uuid.uuid4().hex}")
+    tenant_id = Column(String, nullable=False)
+    transaction_id = Column(String, nullable=False)
+    review_state = Column(String(16), nullable=False, default="open", server_default="open")
+    reviewed_by_user_id = Column(String(128), nullable=True)
+    reviewed_at = Column(DateTime(timezone=True), nullable=True)
+    updated_by_user_id = Column(String(128), nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    version = Column(Integer, nullable=False, default=1, server_default="1")
+
+    __mapper_args__ = {"version_id_col": version}
+
+
 class ProcessedTransaction(Base):
     """
     Explicit Idempotency Ledger: Tracks which webhook callbacks have been received.
@@ -356,30 +562,6 @@ class ProcessedTransaction(Base):
     reconciliation_error = Column(Text, nullable=True)
 
 
-class FraudRiskAssessment(Base):
-    """Explainable fraud decision persisted independently from reconciliation state."""
-
-    __tablename__ = "fraud_risk_assessments"
-    __table_args__ = (
-        UniqueConstraint("tenant_id", "transaction_id", name="uq_fraud_risk_tenant_transaction"),
-        Index("ix_fraud_risk_tenant_level", "tenant_id", "risk_level", "created_at"),
-        CheckConstraint("risk_score >= 0 AND risk_score <= 1", name="ck_fraud_risk_score_range"),
-        CheckConstraint("risk_level IN ('LOW', 'MEDIUM', 'HIGH', 'CRITICAL')", name="ck_fraud_risk_level"),
-    )
-
-    id = Column(String, primary_key=True, default=lambda: f"fraud_{uuid.uuid4().hex}")
-    tenant_id = Column(String, nullable=False)
-    transaction_id = Column(String, nullable=False)
-    risk_score = Column(Numeric(6, 4), nullable=False)
-    risk_level = Column(String(16), nullable=False)
-    action = Column(String(16), nullable=False)
-    reason_codes = Column(JSON, nullable=False, default=list, server_default="[]")
-    model_version = Column(String(64), nullable=False)
-    rules_triggered = Column(JSON, nullable=False, default=list, server_default="[]")
-    features = Column(JSON, nullable=False, default=dict, server_default="{}")
-    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
-
-
 class TransactionOutbox(Base):
     """Durable downstream publication intent for an accepted transaction."""
 
@@ -405,50 +587,187 @@ class TransactionOutbox(Base):
     published_at = Column(DateTime(timezone=True), nullable=True)
 
 
+class MpesaCallbackInboxEvent(Base):
+    """Encrypted, tenant-scoped C2B callback accepted for asynchronous processing."""
+
+    __tablename__ = "mpesa_callback_inbox_events"
+    __table_args__ = (
+        UniqueConstraint(
+            "tenant_id",
+            "provider_account_scope",
+            "provider_transaction_id",
+            "payload_hash",
+            name="uq_mpesa_callback_inbox_event_identity",
+        ),
+        CheckConstraint(
+            "tenant_id IS NOT NULL AND tenant_id <> ''",
+            name="ck_mpesa_callback_inbox_tenant_id_nonempty",
+        ),
+        CheckConstraint(
+            "environment IN ('sandbox', 'production', 'legacy')",
+            name="ck_mpesa_callback_inbox_environment",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'processing', 'retrying', 'processed', 'quarantined', 'dead_letter')",
+            name="ck_mpesa_callback_inbox_status",
+        ),
+        CheckConstraint(
+            "attempt_count >= 0 AND max_attempts > 0",
+            name="ck_mpesa_callback_inbox_attempt_counts",
+        ),
+        Index(
+            "ix_mpesa_callback_inbox_due",
+            "status",
+            "available_at",
+            "received_at",
+        ),
+        Index(
+            "ix_mpesa_callback_inbox_lease",
+            "status",
+            "lease_expires_at",
+        ),
+        Index(
+            "ix_mpesa_callback_inbox_tenant_status",
+            "tenant_id",
+            "status",
+            "received_at",
+        ),
+    )
+
+    id = Column(String(64), primary_key=True, default=lambda: f"mpesa-callback-{uuid.uuid4().hex}")
+    tenant_id = Column(String(128), nullable=False)
+    organization_id = Column(String(128), nullable=True)
+    integration_id = Column(String(128), nullable=True)
+    environment = Column(String(16), nullable=False)
+    provider_account_scope = Column(String(255), nullable=False)
+    provider_transaction_id = Column(String(255), nullable=False)
+    payload_hash = Column(String(64), nullable=False)
+    payload_ciphertext = Column(Text, nullable=False)
+    status = Column(String(24), nullable=False, default="pending", server_default="pending")
+    attempt_count = Column(Integer, nullable=False, default=0, server_default="0")
+    max_attempts = Column(Integer, nullable=False, default=5, server_default="5")
+    available_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+        server_default=text("CURRENT_TIMESTAMP"),
+    )
+    lease_owner = Column(String(128), nullable=True)
+    lease_expires_at = Column(DateTime(timezone=True), nullable=True)
+    last_error_code = Column(String(64), nullable=True)
+    received_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+        server_default=text("CURRENT_TIMESTAMP"),
+    )
+    processed_at = Column(DateTime(timezone=True), nullable=True)
+    updated_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+        server_default=text("CURRENT_TIMESTAMP"),
+    )
+
+
 class ImportJob(Base):
     """Durable lifecycle and counters for one tenant-scoped file import."""
 
     __tablename__ = "import_jobs"
     __table_args__ = (
         UniqueConstraint("id", "tenant_id", name="uq_import_jobs_id_tenant"),
+        ForeignKeyConstraint(
+            ["organization_id", "tenant_id"],
+            ["organizations.id", "organizations.tenant_id"],
+            name="fk_import_jobs_organization_tenant",
+        ),
         UniqueConstraint(
             "tenant_id",
             "source",
             "idempotency_key",
             name="uq_import_jobs_tenant_source_idempotency",
         ),
+        UniqueConstraint(
+            "tenant_id",
+            "source",
+            "dedupe_key",
+            name="uq_import_jobs_tenant_source_dedupe",
+        ),
         Index("ix_import_jobs_tenant_status", "tenant_id", "status", "created_at"),
+        Index("ix_import_jobs_org_source_created", "organization_id", "tenant_id", "source", "created_at"),
         Index("ix_import_jobs_status_created", "status", "created_at"),
+        Index("ix_import_jobs_status_heartbeat", "status", "last_heartbeat_at"),
         CheckConstraint("tenant_id IS NOT NULL AND tenant_id <> ''", name="ck_import_jobs_tenant_id_nonempty"),
         CheckConstraint("status IN ('queued', 'running', 'completed', 'failed')", name="ck_import_jobs_status"),
         CheckConstraint("records_received >= 0", name="ck_import_jobs_received_nonnegative"),
         CheckConstraint("records_valid >= 0", name="ck_import_jobs_valid_nonnegative"),
         CheckConstraint("records_failed >= 0", name="ck_import_jobs_failed_nonnegative"),
+        CheckConstraint("records_duplicates >= 0", name="ck_import_jobs_duplicates_nonnegative"),
+        CheckConstraint("records_review_required >= 0", name="ck_import_jobs_review_nonnegative"),
+        CheckConstraint("retry_count >= 0", name="ck_import_jobs_retry_nonnegative"),
     )
 
     id = Column(String, primary_key=True)
     tenant_id = Column(String, nullable=False)
+    organization_id = Column(String(128), nullable=True)
     source = Column(String(64), nullable=False)
     filename = Column(String(255), nullable=False)
     file_format = Column(String(16), nullable=False)
     object_key = Column(String(512), nullable=False, unique=True)
     idempotency_key = Column(String(64), nullable=True)
     content_sha256 = Column(String(64), nullable=True)
+    dedupe_key = Column(String(64), nullable=True)
+    uploader_user_id = Column(String, nullable=True)
     records_received = Column(Integer, nullable=False, default=0, server_default="0")
     records_valid = Column(Integer, nullable=False, default=0, server_default="0")
     records_failed = Column(Integer, nullable=False, default=0, server_default="0")
+    records_duplicates = Column(Integer, nullable=False, default=0, server_default="0")
+    records_review_required = Column(Integer, nullable=False, default=0, server_default="0")
     started_at = Column(DateTime(timezone=True), nullable=True)
     completed_at = Column(DateTime(timezone=True), nullable=True)
+    current_stage = Column(String(32), nullable=True)
+    pipeline_stage_history = Column(JSON, nullable=False, default=list, server_default="[]")
+    submission_correlation_id = Column(String(128), nullable=True)
+    column_mapping_id = Column(String(200), nullable=True)
+    column_mapping_version = Column(Integer, nullable=True)
+    column_mapping_snapshot = Column(JSON, nullable=True)
+    expected_at_timezone = Column(String(64), nullable=True)
+    validation_rule_snapshots = Column(JSON, nullable=True)
+    retryable = Column(Boolean, nullable=False, default=False, server_default=text("false"))
+    retry_of_import_id = Column(
+        String,
+        ForeignKey("import_jobs.id", name="fk_import_jobs_retry_parent", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    retry_count = Column(Integer, nullable=False, default=0, server_default="0")
     status = Column(String(16), nullable=False, default="queued", server_default="queued")
     error_summary = Column(JSON, nullable=False, default=list, server_default="[]")
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    last_heartbeat_at = Column(DateTime(timezone=True), nullable=True)
+    worker_id = Column(String(128), nullable=True)
 
 
 class ExpectedLedgerEntry(Base):
-    """Tenant-scoped expected payment evidence, separate from provider transactions."""
+    """Organization-owned expected payment record, separate from provider transactions."""
 
     __tablename__ = "expected_ledger_entries"
     __table_args__ = (
+        UniqueConstraint(
+            "tenant_id",
+            "id",
+            name="uq_expected_ledger_tenant_id",
+        ),
+        UniqueConstraint(
+            "tenant_id",
+            "organization_id",
+            "id",
+            name="uq_expected_payment_org_tenant_id",
+        ),
+        ForeignKeyConstraint(
+            ["organization_id", "tenant_id"],
+            ["organizations.id", "organizations.tenant_id"],
+            name="fk_expected_payment_organization_tenant",
+        ),
         ForeignKeyConstraint(
             ["import_id", "tenant_id"],
             ["import_jobs.id", "import_jobs.tenant_id"],
@@ -467,11 +786,27 @@ class ExpectedLedgerEntry(Base):
             "expected_reference",
             name="uq_expected_ledger_import_reference",
         ),
+        UniqueConstraint(
+            "organization_id",
+            "expected_reference_normalized",
+            name="uq_expected_payment_org_reference",
+        ),
         Index("ix_expected_ledger_tenant_timestamp", "tenant_id", "expected_at"),
         Index("ix_expected_ledger_tenant_reference", "tenant_id", "expected_reference"),
+        Index(
+            "ix_expected_payment_org_due",
+            "tenant_id",
+            "organization_id",
+            "due_at",
+        ),
         CheckConstraint("tenant_id IS NOT NULL AND tenant_id <> ''", name="ck_expected_ledger_tenant_nonempty"),
         CheckConstraint("row_number > 0", name="ck_expected_ledger_row_number_positive"),
         CheckConstraint("expected_amount > 0", name="ck_expected_ledger_amount_positive"),
+        CheckConstraint(
+            "source_type IN ('manual', 'import')",
+            name="ck_expected_payment_source_type",
+        ),
+        CheckConstraint("version >= 1", name="ck_expected_payment_version_positive"),
         CheckConstraint(
             "length(currency) = 3 AND currency = upper(currency)",
             name="ck_expected_ledger_currency_iso",
@@ -480,14 +815,151 @@ class ExpectedLedgerEntry(Base):
 
     id = Column(String(64), primary_key=True)
     tenant_id = Column(String(128), nullable=False)
-    import_id = Column(String, nullable=False)
+    organization_id = Column(String(128), nullable=False)
+    import_id = Column(String, nullable=True)
     row_number = Column(Integer, nullable=False)
     expected_reference = Column(String(128), nullable=False)
+    expected_reference_normalized = Column(String(128), nullable=False)
     expected_amount = Column(Numeric(18, 2), nullable=False)
     currency = Column(String(3), nullable=False)
-    payer_phone = Column(String(16), nullable=False)
+    payment_method = Column(String(32), nullable=True)
+    payer_phone = Column(String(16), nullable=True)
     expected_at = Column(DateTime(timezone=True), nullable=False)
+    due_at = Column(Date, nullable=False)
+    customer_name = Column(String(200), nullable=True)
+    customer_account_id = Column(String(128), nullable=True)
+    description = Column(String(500), nullable=True)
+    internal_notes = Column(Text, nullable=True)
+    expected_account_reference = Column(String(128), nullable=True)
+    expected_bill_reference = Column(String(128), nullable=True)
+    expected_transaction_reference = Column(String(128), nullable=True)
+    source_type = Column(String(16), nullable=False, default="import", server_default="import")
+    source_reference = Column(String(255), nullable=True)
+    cancelled_at = Column(DateTime(timezone=True), nullable=True)
+    cancel_reason = Column(String(500), nullable=True)
+    version = Column(Integer, nullable=False, default=1, server_default="1")
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    updated_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+        server_default=text("CURRENT_TIMESTAMP"),
+    )
+
+    __mapper_args__ = {"version_id_col": version}
+
+
+class ExpectedPaymentAllocation(Base):
+    """Immutable evidence-backed allocation from one transaction to one expected payment."""
+
+    __tablename__ = "expected_payment_allocations"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["tenant_id", "organization_id", "expected_payment_id"],
+            [
+                "expected_ledger_entries.tenant_id",
+                "expected_ledger_entries.organization_id",
+                "expected_ledger_entries.id",
+            ],
+            ondelete="RESTRICT",
+            name="fk_expected_payment_allocation_payment_scope",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "organization_id", "transaction_id"],
+            ["transactions.tenant_id", "transactions.organization_id", "transactions.id"],
+            ondelete="RESTRICT",
+            name="fk_expected_payment_allocation_transaction_scope",
+        ),
+        UniqueConstraint(
+            "tenant_id",
+            "transaction_id",
+            name="uq_expected_payment_allocation_transaction",
+        ),
+        Index(
+            "ix_expected_payment_allocation_payment",
+            "tenant_id",
+            "organization_id",
+            "expected_payment_id",
+            "created_at",
+        ),
+        CheckConstraint("allocated_amount > 0", name="ck_expected_payment_allocation_amount_positive"),
+        CheckConstraint(
+            "length(currency) = 3 AND currency = upper(currency)",
+            name="ck_expected_payment_allocation_currency",
+        ),
+    )
+
+    id = Column(String(64), primary_key=True, default=lambda: f"epa_{uuid.uuid4().hex}")
+    tenant_id = Column(String(128), nullable=False)
+    organization_id = Column(String(128), nullable=False)
+    expected_payment_id = Column(String(64), nullable=False)
+    transaction_id = Column(String, nullable=False)
+    transaction_reference = Column(String(255), nullable=False)
+    allocated_amount = Column(Numeric(18, 2), nullable=False)
+    currency = Column(String(3), nullable=False)
+    created_by = Column(String(128), nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+
+
+@event.listens_for(ExpectedPaymentAllocation, "before_update")
+def _reject_expected_payment_allocation_update(_mapper, _connection, _target) -> None:
+    raise ValueError("Expected payment allocations are immutable")
+
+
+@event.listens_for(ExpectedPaymentAllocation, "before_delete")
+def _reject_expected_payment_allocation_delete(_mapper, _connection, _target) -> None:
+    raise ValueError("Expected payment allocations are immutable")
+
+
+class ExpectedPaymentChange(Base):
+    """Append-only changes to an expected payment and its allocation history."""
+
+    __tablename__ = "expected_payment_changes"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["tenant_id", "organization_id", "expected_payment_id"],
+            [
+                "expected_ledger_entries.tenant_id",
+                "expected_ledger_entries.organization_id",
+                "expected_ledger_entries.id",
+            ],
+            ondelete="RESTRICT",
+            name="fk_expected_payment_change_payment_scope",
+        ),
+        Index(
+            "ix_expected_payment_change_history",
+            "tenant_id",
+            "organization_id",
+            "expected_payment_id",
+            "created_at",
+        ),
+        CheckConstraint(
+            "action IN ('created', 'updated', 'cancelled', 'reopened', 'allocation_recorded')",
+            name="ck_expected_payment_change_action",
+        ),
+    )
+
+    id = Column(String(64), primary_key=True, default=lambda: f"epc_{uuid.uuid4().hex}")
+    tenant_id = Column(String(128), nullable=False)
+    organization_id = Column(String(128), nullable=False)
+    expected_payment_id = Column(String(64), nullable=False)
+    actor_id = Column(String(128), nullable=False)
+    action = Column(String(32), nullable=False)
+    reason = Column(String(500), nullable=True)
+    previous_values = Column(JSON, nullable=True)
+    new_values = Column(JSON, nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+
+
+@event.listens_for(ExpectedPaymentChange, "before_update")
+def _reject_expected_payment_change_update(_mapper, _connection, _target) -> None:
+    raise ValueError("Expected payment history is append-only")
+
+
+@event.listens_for(ExpectedPaymentChange, "before_delete")
+def _reject_expected_payment_change_delete(_mapper, _connection, _target) -> None:
+    raise ValueError("Expected payment history is append-only")
 
 
 class ReconciliationOutbox(Base):
@@ -527,11 +999,23 @@ class Discrepancy(Base):
         CheckConstraint("tenant_id IS NOT NULL AND tenant_id <> ''", name="ck_discrepancy_tenant_id_nonempty"),
         CheckConstraint("status IN ('needs_review', 'reviewed', 'resolved', 'escalated')", name="ck_discrepancy_status"),
         CheckConstraint("severity IN ('info', 'warning', 'critical')", name="ck_discrepancy_severity"),
+        CheckConstraint(
+            "source_type = 'transaction' AND source_transaction_id IS NOT NULL "
+            "AND source_reconciliation_run_id IS NULL OR "
+            "source_type = 'reconciliation' AND source_transaction_id IS NULL "
+            "AND source_reconciliation_run_id IS NOT NULL OR "
+            "source_type = 'operational' AND source_transaction_id IS NULL "
+            "AND source_reconciliation_run_id IS NULL",
+            name="ck_discrepancy_source_association",
+        ),
     )
 
     id = Column(String, primary_key=True)  # Format: f"{trans_id}-{anomaly_type}"
     trans_id = Column(String, nullable=False)
     tenant_id = Column(String, nullable=False, default="default", server_default="default")
+    source_type = Column(String(16), nullable=False, default="transaction")
+    source_transaction_id = Column(String(64), nullable=True)
+    source_reconciliation_run_id = Column(String(64), nullable=True)
     anomaly_type = Column(String, nullable=False)
     status = Column(String, nullable=False, default="needs_review")
     severity = Column(String, nullable=False, default="warning")
@@ -932,13 +1416,27 @@ class UserAccount(Base):
     __tablename__ = "user_accounts"
     __table_args__ = (
         CheckConstraint("tenant_id IS NOT NULL AND tenant_id <> ''", name="ck_user_accounts_tenant_id_nonempty"),
+        CheckConstraint(
+            "status IN ('pending_verification', 'active', 'locked', 'suspended', "
+            "'disabled', 'deactivated', 'deletion_pending', 'deleted')",
+            name="ck_user_accounts_status",
+        ),
         Index("uq_user_accounts_google_sub", "google_sub", unique=True),
+        Index("uq_user_accounts_google_issuer_sub", "google_issuer", "google_sub", unique=True),
+        Index(
+            "uq_user_accounts_tenant_canonical_email",
+            "tenant_id",
+            "canonical_email",
+            unique=True,
+        ),
     )
 
     id = Column(String, primary_key=True)
     tenant_id = Column(String, nullable=False, default="default")
     username = Column(String, nullable=False)
     email = Column(String, nullable=True)
+    canonical_email = Column(String(320), nullable=True)
+    google_issuer = Column(String(255), nullable=True)
     google_sub = Column(String(255), nullable=True)
     password_hash = Column(String, nullable=True)
     password_salt = Column(String, nullable=True)
@@ -952,6 +1450,28 @@ class UserAccount(Base):
     updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc), nullable=False)
 
 
+@event.listens_for(UserAccount, "before_insert")
+@event.listens_for(UserAccount, "before_update")
+def _normalize_user_account_email(_mapper, _connection, target: UserAccount) -> None:
+    """Keep account email and persisted role/permission snapshots canonical."""
+    if target.email is None:
+        target.canonical_email = None
+    else:
+        normalized = target.email.strip().lower()
+        target.email = normalized
+        target.canonical_email = normalized or None
+
+    from pesaguard.modules.identity.auth_rbac import AuthRBAC
+
+    raw_roles = target.roles if isinstance(target.roles, list) and target.roles else ["auditor"]
+    normalized_roles = AuthRBAC._normalize_roles_for_token(raw_roles)
+    state = inspect(target)
+    if state.persistent and state.attrs.roles.history.has_changes():
+        target.authorization_version = int(target.authorization_version or 0) + 1
+    target.roles = normalized_roles
+    target.permissions = AuthRBAC._get_permissions_for_roles(normalized_roles)
+
+
 class GoogleOAuthState(Base):
     """One-use server-side state for Google OAuth browser handshakes."""
 
@@ -962,6 +1482,35 @@ class GoogleOAuthState(Base):
 
     id = Column(String(64), primary_key=True)
     nonce_hash = Column(String(64), nullable=False)
+    pkce_verifier = Column(Text, nullable=False, default="")
+    intent = Column(String(16), nullable=False, default="login")
+    link_user_id = Column(String, nullable=True)
+    link_tenant_id = Column(String, nullable=True)
+    invitation_token_digest = Column(String(64), nullable=True)
+    next_path = Column(String(2048), nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    consumed_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+
+
+class OIDCLoginState(Base):
+    """One-use state for tenant-scoped external OIDC sign-in."""
+
+    __tablename__ = "oidc_login_states"
+    __table_args__ = (
+        Index("ix_oidc_login_states_provider_expiry", "provider_id", "expires_at"),
+        Index("ix_oidc_login_states_expires_at", "expires_at"),
+        CheckConstraint(
+            "tenant_id IS NOT NULL AND tenant_id <> ''",
+            name="ck_oidc_login_states_tenant_id_nonempty",
+        ),
+    )
+
+    id = Column(String(64), primary_key=True)
+    tenant_id = Column(String, nullable=False)
+    provider_id = Column(String, ForeignKey("oidc_providers.id", ondelete="CASCADE"), nullable=False)
+    nonce_hash = Column(String(64), nullable=False)
+    pkce_verifier_encrypted = Column(Text, nullable=False)
     next_path = Column(String(2048), nullable=False)
     expires_at = Column(DateTime(timezone=True), nullable=False)
     consumed_at = Column(DateTime(timezone=True), nullable=True)
@@ -977,7 +1526,8 @@ class UserIdentity(Base):
         UniqueConstraint("tenant_id", "email", name="uq_iam_user_identity_email"),
         Index("ix_iam_user_identity_tenant_status", "tenant_id", "status"),
         CheckConstraint(
-            "status IN ('INVITED', 'PENDING_VERIFICATION', 'ACTIVE', 'SUSPENDED', 'LOCKED', 'DEACTIVATED', 'DELETED')",
+            "status IN ('INVITED', 'PENDING_VERIFICATION', 'ACTIVE', 'SUSPENDED', "
+            "'LOCKED', 'DISABLED', 'DEACTIVATED', 'DELETION_PENDING', 'DELETED')",
             name="ck_iam_user_identity_status",
         ),
         CheckConstraint("tenant_id IS NOT NULL AND tenant_id <> ''", name="ck_iam_user_identity_tenant_nonempty"),
@@ -1002,6 +1552,52 @@ class UserIdentity(Base):
     last_activity_at = Column(DateTime(timezone=True), nullable=True)
     deactivated_at = Column(DateTime(timezone=True), nullable=True)
     deleted_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class AccountLifecycleRequest(Base):
+    """A user's audited request to deactivate or delete their account."""
+
+    __tablename__ = "account_lifecycle_requests"
+    __table_args__ = (
+        CheckConstraint(
+            "request_type IN ('deactivation', 'deletion')",
+            name="ck_account_lifecycle_request_type",
+        ),
+        CheckConstraint(
+            "status IN ('pending_review', 'approved', 'rejected', 'cancelled', 'completed')",
+            name="ck_account_lifecycle_request_status",
+        ),
+        CheckConstraint(
+            "tenant_id IS NOT NULL AND tenant_id <> ''",
+            name="ck_account_lifecycle_request_tenant_nonempty",
+        ),
+        Index(
+            "uq_account_lifecycle_pending_request",
+            "tenant_id",
+            "user_id",
+            unique=True,
+            postgresql_where=text("status = 'pending_review'"),
+            sqlite_where=text("status = 'pending_review'"),
+        ),
+        Index(
+            "ix_account_lifecycle_user_created",
+            "tenant_id",
+            "user_id",
+            "created_at",
+        ),
+    )
+
+    id = Column(String(64), primary_key=True)
+    tenant_id = Column(String(128), nullable=False)
+    user_id = Column(String(255), nullable=False)
+    request_type = Column(String(24), nullable=False)
+    status = Column(String(24), nullable=False, default="pending_review", server_default="pending_review")
+    reason = Column(Text, nullable=False)
+    reviewed_by = Column(String(255), nullable=True)
+    review_reason = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc), nullable=False)
+    resolved_at = Column(DateTime(timezone=True), nullable=True)
 
 
 class OnboardingEvidenceDocument(Base):
@@ -1312,11 +1908,12 @@ class OrganizationInvitation(Base):
             postgresql_where=text("status = 'pending'"),
             sqlite_where=text("status = 'pending'"),
         ),
+        Index("ix_org_invitations_access_request", "source_access_request_id"),
         UniqueConstraint("token_digest", name="uq_org_invitations_token_digest"),
         CheckConstraint("length(trim(tenant_id)) > 0", name="ck_org_invitations_tenant_nonempty"),
         CheckConstraint("length(trim(organization_id)) > 0", name="ck_org_invitations_org_nonempty"),
         CheckConstraint("length(trim(email)) > 0", name="ck_org_invitations_email_nonempty"),
-        CheckConstraint("role IN ('admin', 'finance', 'read-only')", name="ck_org_invitations_role"),
+        CheckConstraint("role IN ('owner', 'analyst', 'auditor')", name="ck_org_invitations_role"),
         CheckConstraint("status IN ('pending', 'accepted', 'revoked', 'expired')", name="ck_org_invitations_status"),
         CheckConstraint("provider_status IN ('unknown', 'accepted', 'failed')", name="ck_org_invitations_provider_status"),
         CheckConstraint(
@@ -1336,8 +1933,10 @@ class OrganizationInvitation(Base):
     organization_id = Column(String(128), nullable=False)
     email = Column(String(254), nullable=False)
     role = Column(String(32), nullable=False)
+    invitee_name = Column(String(160), nullable=True)
     invitation_type = Column(String(32), nullable=False, default="team", server_default="team")
     assisted_case_id = Column(String(64), nullable=True)
+    source_access_request_id = Column(String(64), nullable=True)
     purpose = Column(String(64), nullable=False, default="ASSISTED_ONBOARDING_ADMIN", server_default="ASSISTED_ONBOARDING_ADMIN")
     intended_administrator_name = Column(String(160), nullable=True)
     last_sent_at = Column(DateTime(timezone=True), nullable=True)
@@ -1683,6 +2282,11 @@ class Organization(Base):
     updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc), nullable=False)
 
 
+@event.listens_for(Organization, "before_delete")
+def _reject_organization_delete(_mapper, _connection, _target) -> None:
+    raise ValueError("Organization records are non-destructible; use lifecycle transitions")
+
+
 class Team(Base):
     """Functional team within an organization."""
 
@@ -1729,7 +2333,14 @@ class OrganizationMembership(Base):
     __table_args__ = (
         Index("ix_org_membership_user_tenant", "tenant_id", "user_id"),
         Index("ix_org_membership_org", "organization_id"),
+        UniqueConstraint(
+            "tenant_id",
+            "organization_id",
+            "user_id",
+            name="uq_organization_membership_user_org",
+        ),
         CheckConstraint("tenant_id IS NOT NULL AND tenant_id <> ''", name="ck_organization_memberships_tenant_id_nonempty"),
+        CheckConstraint("role IN ('owner', 'analyst', 'auditor')", name="ck_organization_memberships_role"),
     )
 
     id = Column(String, primary_key=True)
@@ -1738,7 +2349,7 @@ class OrganizationMembership(Base):
     organization_id = Column(String, nullable=False)
     team_id = Column(String, nullable=True)
     department_id = Column(String, nullable=True)
-    role = Column(String, nullable=False, default="member")
+    role = Column(String, nullable=False, default="auditor", server_default="auditor")
     active = Column(Boolean, nullable=False, default=True)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
 
@@ -1809,14 +2420,36 @@ class AssistedOnboardingRequest(Base):
         UniqueConstraint("reference_number", name="uq_assisted_request_reference"),
         UniqueConstraint("idempotency_key", name="uq_assisted_request_idempotency"),
         Index("ix_assisted_request_status_created", "status", "created_at"),
+        Index("ix_assisted_request_status_updated", "status", "updated_at"),
+        Index("ix_assisted_request_type_created", "request_type", "created_at"),
+        Index("ix_assisted_request_duplicate_created", "possible_duplicate", "created_at"),
+        Index("ix_assisted_request_work_email", "work_email"),
+        Index(
+            "uq_assisted_membership_request_pending",
+            "requested_organization_id",
+            "work_email",
+            unique=True,
+            postgresql_where=text(
+                "request_type = 'membership_access' AND status IN "
+                "('RECEIVED', 'CONTACT_PENDING', 'CONTACTED', 'IN_PROGRESS', 'ON_HOLD', 'APPROVED')"
+            ),
+            sqlite_where=text(
+                "request_type = 'membership_access' AND status IN "
+                "('RECEIVED', 'CONTACT_PENDING', 'CONTACTED', 'IN_PROGRESS', 'ON_HOLD', 'APPROVED')"
+            ),
+        ),
+        Index("ix_assisted_request_membership_org", "requested_organization_id", "request_type", "status"),
+        Index("ix_assisted_request_organization_fingerprint", "organization_name_fingerprint"),
+        Index("ix_assisted_request_registration_fingerprint", "registration_number_fingerprint"),
         CheckConstraint(
             "status IN ('RECEIVED', 'CONTACT_PENDING', 'CONTACTED', 'IN_PROGRESS', "
-            "'ON_HOLD', 'APPROVED', 'REJECTED', 'CONVERTED_TO_CASE', "
-            "'CLOSED', 'DUPLICATE', 'SPAM')",
+            "'ON_HOLD', 'APPROVED', 'REJECTED', 'CONVERTED_TO_CASE', 'FULFILLED', "
+            "'CLOSED', 'CANCELLED', 'EXPIRED', 'DUPLICATE', 'SPAM')",
             name="ck_assisted_request_status",
         ),
         CheckConstraint("length(trim(full_name)) > 0", name="ck_assisted_request_name"),
         CheckConstraint("length(trim(work_email)) > 0", name="ck_assisted_request_email"),
+        CheckConstraint("requested_role IN ('owner', 'analyst', 'auditor')", name="ck_assisted_request_requested_role"),
         CheckConstraint("consent_at IS NOT NULL", name="ck_assisted_request_consent"),
     )
 
@@ -1828,11 +2461,22 @@ class AssistedOnboardingRequest(Base):
     full_name = Column(String(150), nullable=False)
     work_email = Column(String(254), nullable=False)
     organization_name = Column(String(200), nullable=False)
+    request_type = Column(String(32), nullable=True)
+    requested_role = Column(String(24), nullable=False, default="owner", server_default="owner")
+    requested_organization_id = Column(String(128), nullable=True)
+    requester_user_id = Column(String(128), nullable=True)
+    resubmission_allowed = Column(Boolean, nullable=False, default=False, server_default=text("false"))
+    possible_duplicate = Column(Boolean, nullable=False, default=False, server_default=text("false"))
+    duplicate_reference = Column(String(40), nullable=True)
+    duplicate_match_reasons = Column(JSON, nullable=False, default=list, server_default="[]")
+    organization_name_fingerprint = Column(String(64), nullable=True)
+    registration_number_fingerprint = Column(String(64), nullable=True)
     status = Column(String(32), nullable=False, default="RECEIVED", server_default="RECEIVED")
     customer_visible_update = Column(String(1000), nullable=True)
     encrypted_details = Column(Text, nullable=False)
     tracking_token_hash = Column(String(64), nullable=False)
     tracking_expires_at = Column(DateTime(timezone=True), nullable=False)
+    expired_at = Column(DateTime(timezone=True), nullable=True)
     consent_at = Column(DateTime(timezone=True), nullable=False)
     converted_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
@@ -2127,10 +2771,11 @@ class OnboardingProvisioningJob(Base):
         UniqueConstraint("tenant_id", "organization_id", name="uq_onboarding_provisioning_org"),
         Index("ix_onboarding_provisioning_tenant_status", "tenant_id", "status", "created_at"),
         CheckConstraint(
-            "status IN ('queued', 'processing', 'completed', 'failed')",
+            "status IN ('queued', 'processing', 'completed', 'failed', 'cancelled')",
             name="ck_onboarding_provisioning_status",
         ),
         CheckConstraint("attempt_count >= 0", name="ck_onboarding_provisioning_attempts"),
+        CheckConstraint("cycle_number > 0", name="ck_onboarding_provisioning_cycle"),
     )
 
     id = Column(String(64), primary_key=True)
@@ -2139,10 +2784,12 @@ class OnboardingProvisioningJob(Base):
     submission_id = Column(String(64), nullable=False)
     status = Column(String(16), nullable=False, default="queued", server_default="queued")
     attempt_count = Column(Integer, nullable=False, default=0, server_default="0")
+    cycle_number = Column(Integer, nullable=False, default=1, server_default="1")
     last_error_code = Column(String(64), nullable=True)
     idempotency_key = Column(String(128), nullable=False)
     created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
     updated_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    started_at = Column(DateTime(timezone=True), nullable=True)
     completed_at = Column(DateTime(timezone=True), nullable=True)
 
 
@@ -2361,7 +3008,7 @@ class OnboardingVerificationRequest(Base):
             "requested_at",
         ),
         CheckConstraint(
-            "status IN ('REQUESTED', 'SUBMITTED', 'UNDER_REVIEW', 'SATISFIED', 'REJECTED')",
+            "status IN ('REQUESTED', 'SUBMITTED', 'UNDER_REVIEW', 'SATISFIED', 'REJECTED', 'CANCELLED')",
             name="ck_onboarding_verification_request_status",
         ),
     )
@@ -2388,7 +3035,8 @@ class TenantLifecycleEvent(Base):
     __table_args__ = (
         Index("ix_tenant_lifecycle_event_tenant_created", "tenant_id", "created_at"),
         CheckConstraint(
-            "event_type IN ('approved', 'activated', 'rejected', 'suspended', 'deactivated', 'terminated', 'reactivated')",
+            "event_type IN ('approved', 'approval_required', 'activated', 'rejected', "
+            "'suspended', 'deactivated', 'terminated', 'reactivated')",
             name="ck_tenant_lifecycle_event_type",
         ),
     )
@@ -2401,6 +3049,16 @@ class TenantLifecycleEvent(Base):
     reason = Column(Text, nullable=True)
     actor_user_id = Column(String(128), nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+
+
+@event.listens_for(TenantLifecycleEvent, "before_update")
+def _reject_tenant_lifecycle_event_update(_mapper, _connection, _target) -> None:
+    raise ValueError("Tenant lifecycle history is append-only")
+
+
+@event.listens_for(TenantLifecycleEvent, "before_delete")
+def _reject_tenant_lifecycle_event_delete(_mapper, _connection, _target) -> None:
+    raise ValueError("Tenant lifecycle history is append-only")
 
 
 class OnboardingInAppNotification(Base):
@@ -2489,6 +3147,7 @@ class TransactionProvenance(Base):
     event_id = Column(String, nullable=False)
     schema_version = Column(String(64), nullable=False, default="1.0")
     pipeline_version = Column(String(64), nullable=False, default="1.0")
+    quality_rule_version = Column(String(64), nullable=False, default="transaction-v2", server_default="transaction-v2")
     raw_payload_sha256 = Column(String(64), nullable=False)
     provider_payload_sha256 = Column(String(64), nullable=True)
     provider_source_ip = Column(String, nullable=True)
@@ -2526,11 +3185,20 @@ class QuarantineRecord(Base):
     __tablename__ = "quarantine_records"
     __table_args__ = (
         Index("ix_quarantine_tenant_reason", "tenant_id", "reason"),
+        Index("ix_quarantine_tenant_org_status", "tenant_id", "organization_id", "status", "created_at"),
+        Index("ix_quarantine_import_record", "tenant_id", "source_import_id", "source_record_number"),
         CheckConstraint("tenant_id IS NOT NULL AND tenant_id <> ''", name="ck_quarantine_tenant_id_nonempty"),
+        CheckConstraint("status IN ('quarantined', 'rejected', 'corrected', 'reprocessing', 'reprocessed', 'reprocess_failed')", name="ck_quarantine_status"),
     )
 
     id = Column(String, primary_key=True, default=lambda: f"q_{uuid.uuid4().hex}")
     tenant_id = Column(String, nullable=False)
+    organization_id = Column(String(128), nullable=True)
+    source_type = Column(String(64), nullable=True)
+    source_import_id = Column(String, nullable=True)
+    source_record_number = Column(Integer, nullable=True)
+    quality_rule_version = Column(String(64), nullable=False, default="transaction-v2", server_default="transaction-v2")
+    normalized_payload = Column(JSON, nullable=True)
     transaction_id = Column(String, nullable=True)
     provider_id = Column(String, nullable=False)
     lineage_id = Column(String, nullable=True)
@@ -2539,6 +3207,14 @@ class QuarantineRecord(Base):
     payload = Column(JSON, nullable=False)
     payload_sha256 = Column(String(64), nullable=False)
     rejection_context = Column(JSON, nullable=True)
+    status = Column(String(24), nullable=False, default="quarantined", server_default="quarantined")
+    reviewed_by = Column(String, nullable=True)
+    reviewed_at = Column(DateTime(timezone=True), nullable=True)
+    review_reason = Column(String(512), nullable=True)
+    review_action = Column(String(32), nullable=True)
+    correction_payload = Column(JSON, nullable=True)
+    reprocessed_at = Column(DateTime(timezone=True), nullable=True)
+    reprocessed_transaction_id = Column(String(128), nullable=True)
     source_ip = Column(String, nullable=True)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
 
@@ -3030,13 +3706,14 @@ class ApiKeyRecord(Base):
     __tablename__ = "api_key_records"
     __table_args__ = (
         CheckConstraint("tenant_id IS NOT NULL AND tenant_id <> ''", name="ck_api_key_records_tenant_id_nonempty"),
+        CheckConstraint("role IN ('owner', 'analyst', 'auditor')", name="ck_api_key_records_role"),
     )
 
     id = Column(String, primary_key=True)
     tenant_id = Column(String, nullable=False, default="default")
     key_hash = Column(String(128), nullable=False, unique=True, index=True)
     key_prefix = Column(String(32), nullable=False)
-    role = Column(String, nullable=False, default="read-only")
+    role = Column(String, nullable=False, default="auditor")
     scopes = Column(JSON, nullable=False, default=list, server_default="[]")
     expires_at = Column(DateTime(timezone=True), nullable=True)
     revoked_at = Column(DateTime(timezone=True), nullable=True)
@@ -3239,583 +3916,25 @@ class PasswordlessChallenge(Base):
     expires_at = Column(DateTime(timezone=True), nullable=False)
     attempts = Column(Integer, nullable=False, default=0)
 
+from pesaguard.modules.support.models import (
+    PublicContactEnquiry,
+    PublicContactMessage,
+    PublicRequestTrackingSession,
+    PublicRequestNotificationRead,
+    PublicContactStatusHistory,
+    RequestCategory,
+    RequestType,
+    RequestAssignment,
+    RequestDocumentRequirement,
+    RequestAttachment,
+    RequestApproval,
+    RequestEscalation,
+    RequestSlaPolicy,
+    RequestSlaEvent,
+    RequestResolutionRecord,
+    PublicContactInternalNote,
+    PublicContactActivity,
+    PublicContactEmailEvent,
+)
 
-class PublicContactEnquiry(Base):
-    """Public website contact requests and their delivery state."""
-
-    __tablename__ = "public_contact_enquiries"
-    __table_args__ = (
-        UniqueConstraint("idempotency_key", name="uq_public_contact_idempotency"),
-        CheckConstraint("length(full_name) > 0", name="ck_public_contact_full_name_nonempty"),
-        CheckConstraint("length(work_email) > 0", name="ck_public_contact_email_nonempty"),
-        CheckConstraint("length(message) >= 10", name="ck_public_contact_message_min_length"),
-        CheckConstraint(
-            "enquiry_type IN ('contact', 'sales', 'support')",
-            name="ck_public_contact_enquiry_type",
-        ),
-        CheckConstraint(
-            "status IN ('new', 'open', 'under_review', 'assigned', 'in_progress', "
-            "'waiting_for_customer', 'escalated', 'resolved', 'closed', 'reopened', "
-            "'rejected', 'cancelled')",
-            name="ck_public_contact_status",
-        ),
-        CheckConstraint(
-            "priority IN ('low', 'normal', 'high', 'urgent', 'critical')",
-            name="ck_public_contact_priority",
-        ),
-        CheckConstraint(
-            "sales_stage IS NULL OR sales_stage IN "
-            "('new_lead', 'qualified', 'demo_scheduled', 'proposal_sent', 'negotiation', 'won', 'lost')",
-            name="ck_public_contact_sales_stage",
-        ),
-        CheckConstraint("escalation_level >= 0", name="ck_public_contact_escalation_level"),
-        Index("ix_public_contact_created_at", "created_at"),
-        Index("ix_public_contact_type_created", "enquiry_type", "created_at"),
-        Index("ix_public_contact_sales_stage_created", "sales_stage", "created_at"),
-        Index("ix_public_contact_support_sla", "status", "sla_due_at"),
-    )
-
-    id = Column(String(36), primary_key=True)
-    reference_number = Column(String(32), nullable=False, unique=True)
-    idempotency_key = Column(String(36), nullable=False)
-    payload_fingerprint = Column(String(64), nullable=False)
-    idempotency_client_fingerprint = Column(String(64), nullable=True)
-    tenant_id = Column(String(128), nullable=True)
-    requester_id = Column(String(128), nullable=True)
-    category_id = Column(String(64), nullable=True)
-    request_type_id = Column(String(64), nullable=True)
-    department_id = Column(String(128), nullable=True)
-    enquiry_type = Column(String(16), nullable=False, default="contact", server_default="contact")
-    source = Column(String(32), nullable=False, default="website", server_default="website")
-    sales_stage = Column(String(32), nullable=True)
-    details_json = Column(JSON, nullable=False, default=dict)
-    full_name = Column(String(150), nullable=False)
-    work_email = Column(String(254), nullable=False)
-    organization = Column(String(200), nullable=True)
-    subject = Column(String(160), nullable=False)
-    message = Column(Text, nullable=False)
-    status = Column(String(32), nullable=False, default="new", server_default="new")
-    priority = Column(String(16), nullable=False, default="normal", server_default="normal")
-    assigned_to = Column(String(128), nullable=True)
-    is_read = Column(Boolean, nullable=False, default=False, server_default="false")
-    notification_sent = Column(Boolean, nullable=False, default=False, server_default="false")
-    acknowledgement_sent = Column(Boolean, nullable=False, default=False, server_default="false")
-    first_response_at = Column(DateTime(timezone=True), nullable=True)
-    resolved_at = Column(DateTime(timezone=True), nullable=True)
-    closed_at = Column(DateTime(timezone=True), nullable=True)
-    sla_due_at = Column(DateTime(timezone=True), nullable=True)
-    escalation_level = Column(Integer, nullable=False, default=0, server_default="0")
-    next_follow_up_at = Column(DateTime(timezone=True), nullable=True)
-    demo_scheduled_at = Column(DateTime(timezone=True), nullable=True)
-    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
-    updated_at = Column(
-        DateTime(timezone=True),
-        default=lambda: datetime.now(timezone.utc),
-        onupdate=lambda: datetime.now(timezone.utc),
-        nullable=False,
-    )
-
-
-class PublicContactMessage(Base):
-    """Immutable customer-facing messages belonging to a public enquiry."""
-
-    __tablename__ = "public_contact_messages"
-    __table_args__ = (
-        ForeignKeyConstraint(
-            ["enquiry_id"],
-            ["public_contact_enquiries.id"],
-            ondelete="CASCADE",
-            name="fk_public_contact_message_enquiry",
-        ),
-        UniqueConstraint(
-            "enquiry_id",
-            "idempotency_key",
-            name="uq_public_contact_message_idempotency",
-        ),
-        CheckConstraint(
-            "sender_type IN ('customer', 'administrator', 'system')",
-            name="ck_public_contact_message_sender_type",
-        ),
-        CheckConstraint(
-            "direction IN ('inbound', 'outbound')",
-            name="ck_public_contact_message_direction",
-        ),
-        Index(
-            "ix_public_contact_messages_enquiry_created",
-            "enquiry_id",
-            "created_at",
-        ),
-    )
-
-    id = Column(String(36), primary_key=True)
-    enquiry_id = Column(String(36), nullable=False)
-    idempotency_key = Column(String(255), nullable=False)
-    sender_type = Column(String(20), nullable=False)
-    sender_id = Column(String(128), nullable=True)
-    message = Column(Text, nullable=False)
-    direction = Column(String(16), nullable=False)
-    message_type = Column(String(32), nullable=False, default="reply", server_default="reply")
-    email_delivery_status = Column(
-        String(24),
-        nullable=False,
-        default="not_applicable",
-        server_default="not_applicable",
-    )
-    email_provider = Column(String(64), nullable=True)
-    email_message_id = Column(String(255), nullable=True)
-    in_reply_to = Column(String(255), nullable=True)
-    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
-    updated_at = Column(
-        DateTime(timezone=True),
-        default=lambda: datetime.now(timezone.utc),
-        onupdate=lambda: datetime.now(timezone.utc),
-        nullable=False,
-    )
-
-
-class PublicRequestTrackingSession(Base):
-    """Short-lived guest access to one public contact request."""
-
-    __tablename__ = "public_request_tracking_sessions"
-    __table_args__ = (
-        ForeignKeyConstraint(
-            ["enquiry_id"],
-            ["public_contact_enquiries.id"],
-            ondelete="CASCADE",
-            name="fk_public_request_tracking_session_enquiry",
-        ),
-        UniqueConstraint("token_hash", name="uq_public_request_tracking_session_token_hash"),
-        Index(
-            "ix_public_request_tracking_session_enquiry_expiry",
-            "enquiry_id",
-            "expires_at",
-        ),
-        Index("ix_public_request_tracking_session_expiry", "expires_at"),
-    )
-
-    id = Column(String(36), primary_key=True)
-    enquiry_id = Column(String(36), nullable=False)
-    token_hash = Column(String(64), nullable=False)
-    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
-    expires_at = Column(DateTime(timezone=True), nullable=False)
-    last_used_at = Column(DateTime(timezone=True), nullable=True)
-    revoked_at = Column(DateTime(timezone=True), nullable=True)
-
-
-class PublicRequestNotificationRead(Base):
-    """Read receipts for customer-visible events in a verified public request session."""
-
-    __tablename__ = "public_request_notification_reads"
-    __table_args__ = (
-        ForeignKeyConstraint(
-            ["enquiry_id"],
-            ["public_contact_enquiries.id"],
-            ondelete="CASCADE",
-            name="fk_public_request_notification_read_enquiry",
-        ),
-        UniqueConstraint(
-            "enquiry_id",
-            "event_key",
-            name="uq_public_request_notification_read_event",
-        ),
-        Index(
-            "ix_public_request_notification_read_request",
-            "enquiry_id",
-            "read_at",
-        ),
-    )
-
-    id = Column(String(36), primary_key=True)
-    enquiry_id = Column(String(36), nullable=False)
-    event_key = Column(String(128), nullable=False)
-    read_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
-
-
-class PublicContactStatusHistory(Base):
-    """Append-only customer-visible lifecycle transitions for a public request."""
-
-    __tablename__ = "public_contact_status_history"
-    __table_args__ = (
-        ForeignKeyConstraint(
-            ["enquiry_id"],
-            ["public_contact_enquiries.id"],
-            name="fk_public_contact_status_history_enquiry",
-        ),
-        CheckConstraint(
-            "actor_type IN ('customer', 'administrator', 'system')",
-            name="ck_public_contact_status_history_actor_type",
-        ),
-        CheckConstraint(
-            "to_status IN ('new', 'open', 'under_review', 'assigned', "
-            "'in_progress', 'waiting_for_customer', 'escalated', 'resolved', "
-            "'closed', 'reopened', 'rejected', 'cancelled')",
-            name="ck_public_contact_status_history_to_status",
-        ),
-        Index(
-            "ix_public_contact_status_history_enquiry_created",
-            "enquiry_id",
-            "created_at",
-        ),
-    )
-
-    id = Column(String(36), primary_key=True)
-    enquiry_id = Column(String(36), nullable=False)
-    from_status = Column(String(32), nullable=True)
-    to_status = Column(String(32), nullable=False)
-    actor_type = Column(String(20), nullable=False)
-    actor_id = Column(String(128), nullable=True)
-    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
-
-
-class RequestCategory(Base):
-    __tablename__ = "request_categories"
-    __table_args__ = (
-        UniqueConstraint("slug", name="uq_request_category_slug"),
-        Index("ix_request_category_active", "active", "name"),
-    )
-
-    id = Column(String(64), primary_key=True)
-    name = Column(String(120), nullable=False)
-    slug = Column(String(120), nullable=False)
-    description = Column(Text, nullable=False)
-    default_priority = Column(String(16), nullable=False, default="normal", server_default="normal")
-    approval_required = Column(Boolean, nullable=False, default=False, server_default="false")
-    active = Column(Boolean, nullable=False, default=True, server_default="true")
-    sla_policy_id = Column(String(64), nullable=True)
-    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
-    updated_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
-
-
-class RequestType(Base):
-    __tablename__ = "request_types"
-    __table_args__ = (
-        ForeignKeyConstraint(
-            ["category_id"],
-            ["request_categories.id"],
-            ondelete="CASCADE",
-            name="fk_request_type_category",
-        ),
-        UniqueConstraint("category_id", "slug", name="uq_request_type_category_slug"),
-        Index("ix_request_type_category", "category_id", "active"),
-    )
-
-    id = Column(String(64), primary_key=True)
-    category_id = Column(String(64), nullable=False)
-    name = Column(String(120), nullable=False)
-    slug = Column(String(120), nullable=False)
-    description = Column(Text, nullable=False)
-    required_attachments = Column(Boolean, nullable=False, default=False, server_default="false")
-    approval_required = Column(Boolean, nullable=True)
-    active = Column(Boolean, nullable=False, default=True, server_default="true")
-    form_fields = Column(JSON, nullable=False, default=dict, server_default="{}")
-    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
-
-
-class RequestAssignment(Base):
-    __tablename__ = "request_assignments"
-    __table_args__ = (
-        ForeignKeyConstraint(
-            ["request_id"],
-            ["public_contact_enquiries.id"],
-            ondelete="CASCADE",
-            name="fk_request_assignment_request",
-        ),
-        Index("ix_request_assignment_request", "request_id", "created_at"),
-        Index("ix_request_assignment_staff", "assigned_to", "released_at"),
-    )
-
-    id = Column(String(64), primary_key=True)
-    request_id = Column(String(36), nullable=False)
-    tenant_id = Column(String(128), nullable=True)
-    assigned_to = Column(String(128), nullable=False)
-    assigned_by = Column(String(128), nullable=False)
-    reason = Column(Text, nullable=True)
-    accepted_at = Column(DateTime(timezone=True), nullable=True)
-    released_at = Column(DateTime(timezone=True), nullable=True)
-    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
-
-
-class RequestDocumentRequirement(Base):
-    __tablename__ = "request_document_requirements"
-    __table_args__ = (
-        ForeignKeyConstraint(
-            ["request_id"],
-            ["public_contact_enquiries.id"],
-            ondelete="CASCADE",
-            name="fk_request_document_requirement_request",
-        ),
-        CheckConstraint(
-            "status IN ('requested', 'submitted', 'accepted', 'rejected', "
-            "'replacement_required', 'fulfilled', 'cancelled')",
-            name="ck_request_document_requirement_status",
-        ),
-        Index(
-            "ix_request_document_requirement_request",
-            "request_id",
-            "status",
-            "created_at",
-        ),
-        UniqueConstraint(
-            "request_id",
-            "idempotency_key",
-            name="uq_request_document_requirement_idempotency",
-        ),
-    )
-
-    id = Column(String(64), primary_key=True)
-    request_id = Column(String(36), nullable=False)
-    idempotency_key = Column(String(255), nullable=False)
-    tenant_id = Column(String(128), nullable=True)
-    title = Column(String(200), nullable=False)
-    description = Column(String(1000), nullable=False)
-    required = Column(Boolean, nullable=False, default=True, server_default="true")
-    status = Column(String(32), nullable=False, default="requested", server_default="requested")
-    requested_by = Column(String(128), nullable=False)
-    due_at = Column(DateTime(timezone=True), nullable=True)
-    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
-    updated_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
-
-
-class RequestAttachment(Base):
-    __tablename__ = "request_attachments"
-    __table_args__ = (
-        ForeignKeyConstraint(
-            ["request_id"],
-            ["public_contact_enquiries.id"],
-            ondelete="CASCADE",
-            name="fk_request_attachment_request",
-        ),
-        ForeignKeyConstraint(
-            ["requirement_id"],
-            ["request_document_requirements.id"],
-            ondelete="SET NULL",
-            name="fk_request_attachment_requirement",
-        ),
-        Index("ix_request_attachment_request", "request_id", "created_at"),
-        CheckConstraint(
-            "review_status IN ('pending_review', 'accepted', 'rejected', 'replacement_required')",
-            name="ck_request_attachment_review_status",
-        ),
-    )
-
-    id = Column(String(64), primary_key=True)
-    request_id = Column(String(36), nullable=False)
-    requirement_id = Column(String(64), nullable=True)
-    tenant_id = Column(String(128), nullable=True)
-    uploaded_by = Column(String(128), nullable=False)
-    file_name = Column(String(255), nullable=False)
-    content_type = Column(String(100), nullable=False)
-    size_bytes = Column(Integer, nullable=False)
-    content_sha256 = Column(String(64), nullable=False)
-    object_key = Column(String(1024), nullable=True)
-    visibility = Column(String(16), nullable=False, default="customer", server_default="customer")
-    storage_status = Column(String(16), nullable=False, default="stored", server_default="stored")
-    review_status = Column(String(32), nullable=False, default="pending_review", server_default="pending_review")
-    review_message = Column(String(1000), nullable=True)
-    reviewed_at = Column(DateTime(timezone=True), nullable=True)
-    replaces_attachment_id = Column(
-        String(64),
-        ForeignKey("request_attachments.id", ondelete="SET NULL"),
-        nullable=True,
-    )
-    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
-
-
-class RequestApproval(Base):
-    __tablename__ = "request_approvals"
-    __table_args__ = (
-        ForeignKeyConstraint(
-            ["request_id"],
-            ["public_contact_enquiries.id"],
-            ondelete="CASCADE",
-            name="fk_request_approval_request",
-        ),
-        Index("ix_request_approval_pending", "request_id", "status", "due_at"),
-    )
-
-    id = Column(String(64), primary_key=True)
-    request_id = Column(String(36), nullable=False)
-    tenant_id = Column(String(128), nullable=True)
-    approval_level = Column(Integer, nullable=False, default=1, server_default="1")
-    approver_id = Column(String(128), nullable=True)
-    status = Column(String(24), nullable=False, default="pending", server_default="pending")
-    decision_note = Column(Text, nullable=True)
-    decided_at = Column(DateTime(timezone=True), nullable=True)
-    due_at = Column(DateTime(timezone=True), nullable=True)
-    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
-
-
-class RequestEscalation(Base):
-    __tablename__ = "request_escalations"
-    __table_args__ = (
-        ForeignKeyConstraint(
-            ["request_id"],
-            ["public_contact_enquiries.id"],
-            ondelete="CASCADE",
-            name="fk_request_escalation_request",
-        ),
-        Index("ix_request_escalation_open", "request_id", "status", "deadline_at"),
-    )
-
-    id = Column(String(64), primary_key=True)
-    request_id = Column(String(36), nullable=False)
-    tenant_id = Column(String(128), nullable=True)
-    level = Column(Integer, nullable=False, default=1, server_default="1")
-    reason = Column(Text, nullable=False)
-    responsible_id = Column(String(128), nullable=True)
-    status = Column(String(16), nullable=False, default="open", server_default="open")
-    deadline_at = Column(DateTime(timezone=True), nullable=True)
-    resolved_at = Column(DateTime(timezone=True), nullable=True)
-    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
-
-
-class RequestSlaPolicy(Base):
-    __tablename__ = "request_sla_policies"
-    __table_args__ = (
-        Index("ix_request_sla_policy_priority", "priority", "active"),
-    )
-
-    id = Column(String(64), primary_key=True)
-    name = Column(String(120), nullable=False)
-    priority = Column(String(16), nullable=False)
-    response_target_minutes = Column(Integer, nullable=False)
-    resolution_target_minutes = Column(Integer, nullable=False)
-    warning_50_enabled = Column(Boolean, nullable=False, default=True, server_default="true")
-    warning_75_enabled = Column(Boolean, nullable=False, default=True, server_default="true")
-    warning_90_enabled = Column(Boolean, nullable=False, default=True, server_default="true")
-    pause_statuses = Column(JSON, nullable=False, default=list, server_default="[]")
-    business_days = Column(JSON, nullable=False, default=list, server_default='["mon","tue","wed","thu","fri"]')
-    holidays = Column(JSON, nullable=False, default=list, server_default="[]")
-    timezone = Column(String(64), nullable=False, default="Africa/Nairobi", server_default="Africa/Nairobi")
-    active = Column(Boolean, nullable=False, default=True, server_default="true")
-    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
-
-
-class RequestSlaEvent(Base):
-    __tablename__ = "request_sla_events"
-    __table_args__ = (
-        ForeignKeyConstraint(
-            ["request_id"],
-            ["public_contact_enquiries.id"],
-            ondelete="CASCADE",
-            name="fk_request_sla_event_request",
-        ),
-        Index("ix_request_sla_event_request", "request_id", "created_at"),
-    )
-
-    id = Column(String(64), primary_key=True)
-    request_id = Column(String(36), nullable=False)
-    tenant_id = Column(String(128), nullable=True)
-    event_type = Column(String(24), nullable=False)
-    paused = Column(Boolean, nullable=False, default=False, server_default="false")
-    details = Column(JSON, nullable=False, default=dict, server_default="{}")
-    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
-
-
-class RequestResolutionRecord(Base):
-    __tablename__ = "request_resolution_records"
-
-    request_id = Column(String(36), primary_key=True)
-    tenant_id = Column(String(128), nullable=True)
-    resolved_by = Column(String(128), nullable=True)
-    summary = Column(Text, nullable=False)
-    customer_confirmation = Column(String(24), nullable=True)
-    confirmed_at = Column(DateTime(timezone=True), nullable=True)
-    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
-
-
-class PublicContactInternalNote(Base):
-    """Private administrator-only notes for a public enquiry."""
-
-    __tablename__ = "public_contact_internal_notes"
-    __table_args__ = (
-        ForeignKeyConstraint(
-            ["enquiry_id"],
-            ["public_contact_enquiries.id"],
-            ondelete="CASCADE",
-            name="fk_public_contact_note_enquiry",
-        ),
-        Index(
-            "ix_public_contact_notes_enquiry_created",
-            "enquiry_id",
-            "created_at",
-        ),
-    )
-
-    id = Column(String(36), primary_key=True)
-    enquiry_id = Column(String(36), nullable=False)
-    administrator_id = Column(String(128), nullable=False)
-    note = Column(Text, nullable=False)
-    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
-
-
-class PublicContactActivity(Base):
-    """Durable administrative activity for Sales leads and Support tickets."""
-
-    __tablename__ = "public_contact_activities"
-    __table_args__ = (
-        ForeignKeyConstraint(
-            ["enquiry_id"],
-            ["public_contact_enquiries.id"],
-            ondelete="CASCADE",
-            name="fk_public_contact_activity_enquiry",
-        ),
-        CheckConstraint(
-            "activity_type IN ('call', 'email', 'meeting', 'note', 'follow_up', "
-            "'demo_scheduled', 'support_escalated', 'support_resolved')",
-            name="ck_public_contact_activity_type",
-        ),
-        Index(
-            "ix_public_contact_activities_enquiry_created",
-            "enquiry_id",
-            "created_at",
-        ),
-    )
-
-    id = Column(String(36), primary_key=True)
-    enquiry_id = Column(String(36), nullable=False)
-    administrator_id = Column(String(128), nullable=False)
-    activity_type = Column(String(32), nullable=False)
-    summary = Column(String(2000), nullable=False)
-    scheduled_at = Column(DateTime(timezone=True), nullable=True)
-    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
-
-
-class PublicContactEmailEvent(Base):
-    """Verified provider delivery events associated with a contact conversation."""
-
-    __tablename__ = "public_contact_email_events"
-    __table_args__ = (
-        ForeignKeyConstraint(
-            ["enquiry_id"],
-            ["public_contact_enquiries.id"],
-            ondelete="CASCADE",
-            name="fk_public_contact_email_event_enquiry",
-        ),
-        ForeignKeyConstraint(
-            ["message_id"],
-            ["public_contact_messages.id"],
-            ondelete="SET NULL",
-            name="fk_public_contact_email_event_message",
-        ),
-        UniqueConstraint(
-            "provider",
-            "provider_event_id",
-            name="uq_public_contact_email_event_provider_id",
-        ),
-        Index(
-            "ix_public_contact_email_events_enquiry_time",
-            "enquiry_id",
-            "event_timestamp",
-        ),
-    )
-
-    id = Column(String(36), primary_key=True)
-    enquiry_id = Column(String(36), nullable=False)
-    message_id = Column(String(36), nullable=True)
-    provider = Column(String(64), nullable=False)
-    provider_event_id = Column(String(255), nullable=False)
-    event_type = Column(String(32), nullable=False)
-    event_timestamp = Column(DateTime(timezone=True), nullable=False)
-    event_metadata = Column(JSON, nullable=False, default=dict, server_default="{}")
-    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+from pesaguard.modules.risk.models import FraudRiskAssessment

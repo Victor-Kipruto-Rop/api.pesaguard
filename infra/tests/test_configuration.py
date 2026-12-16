@@ -122,8 +122,9 @@ def test_mpesa_encryption_key_is_scoped_to_services_that_decrypt_credentials():
     assert set(service_values("dashboard_api", values)) == set(values)
     assert set(service_values("webhook_receiver", values)) == set(values)
     assert set(service_values("rq_worker", values)) == set(values)
-    for service in ("reconciliation_job", "workflow_scheduler", "communications_worker", "migrate"):
+    for service in ("reconciliation_job", "workflow_scheduler", "communications_worker"):
         assert not service_values(service, values)
+    assert service_values("migrate", values) == {"PESAGUARD_MIGRATION_METADATA_ONLY": "1"}
 
 
 def test_payload_encryption_keys_reach_only_services_that_encrypt_or_decrypt_payloads():
@@ -144,6 +145,7 @@ def test_payload_encryption_keys_reach_only_services_that_encrypt_or_decrypt_pay
         assert service_values(service, values) == values
     assert service_values("migrate", values) == {
         "PESAGUARD_PAYLOAD_ENCRYPTION_KEY": "payload-encryption-test-key",
+        "PESAGUARD_MIGRATION_METADATA_ONLY": "1",
     }
     for service in ("workflow_scheduler", "communications_worker"):
         assert not service_values(service, values)
@@ -167,6 +169,7 @@ def test_provider_encryption_keys_reach_only_api_and_migration_services():
         "PESAGUARD_ENVIRONMENT": "production",
         "PESAGUARD_PAYLOAD_ENCRYPTION_KEY": "payload-encryption-test-key",
         "PROVIDER_ENCRYPTION_KEY": "provider-encryption-test-key",
+        "PESAGUARD_MIGRATION_METADATA_ONLY": "1",
     }
     for service in (
         "webhook_receiver",
@@ -196,8 +199,9 @@ def test_trusted_proxy_settings_reach_only_request_runtimes():
     assert set(service_values("dashboard_api", values)) == set(values)
     assert not service_values("webhook_receiver", legacy_uvicorn_setting)
     assert not service_values("dashboard_api", legacy_uvicorn_setting)
-    for service in ("reconciliation_job", "workflow_scheduler", "communications_worker", "migrate"):
+    for service in ("reconciliation_job", "workflow_scheduler", "communications_worker"):
         assert not service_values(service, values)
+    assert service_values("migrate", values) == {"PESAGUARD_MIGRATION_METADATA_ONLY": "1"}
 
 
 def test_runtime_tuning_and_provenance_settings_are_available_to_workers():
@@ -236,8 +240,9 @@ def test_tenant_ledger_connector_credentials_reach_only_reconciliation_workers()
 
     for service in ("reconciliation_job", "workflow_scheduler", "rq_worker"):
         assert service_values(service, values) == values
-    for service in ("migrate", "webhook_receiver", "dashboard_api", "communications_worker"):
+    for service in ("webhook_receiver", "dashboard_api", "communications_worker"):
         assert not service_values(service, values)
+    assert service_values("migrate", values) == {"PESAGUARD_MIGRATION_METADATA_ONLY": "1"}
 
 
 def test_import_storage_credentials_reach_only_api_and_import_worker():
@@ -255,8 +260,9 @@ def test_import_storage_credentials_reach_only_api_and_import_worker():
 
     assert service_values("dashboard_api", values) == values
     assert service_values("rq_worker", values) == values
-    for service in ("migrate", "webhook_receiver", "reconciliation_job", "workflow_scheduler", "communications_worker"):
+    for service in ("webhook_receiver", "reconciliation_job", "workflow_scheduler", "communications_worker"):
         assert not service_values(service, values)
+    assert service_values("migrate", values) == {"PESAGUARD_MIGRATION_METADATA_ONLY": "1"}
 
 
 def test_generated_service_environment_files_are_private_and_scoped(tmp_path):
@@ -414,6 +420,7 @@ def deployment(tmp_path):
     }
     path = tmp_path / ".env"
     path.write_text("".join(f"{key}={value}\n" for key, value in values.items()))
+    path.chmod(0o600)
     return path
 
 
@@ -588,6 +595,8 @@ def test_lean_vps_compose_disables_local_broker_and_observability(deployment):
         str(COMPOSE / "docker-compose.production.yml"),
         "-f",
         str(COMPOSE / "docker-compose.vps.yml"),
+        "--profile",
+        "full-stack",
         "config",
         "--format",
         "json",

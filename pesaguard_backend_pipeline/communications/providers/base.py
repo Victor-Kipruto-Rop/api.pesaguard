@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 
@@ -36,4 +37,5 @@ class ProviderAdapter(ABC):
             raise UnsupportedChannelError(channel, self.name)
         if not isinstance(recipient, str) or not recipient.strip():
             raise ValueError("recipient must be a non-empty string")
-        return recipient.strip()
+        override = os.getenv("PESAGUARD_EMAIL_RECIPIENT_OVERRIDE", "").strip().lower()
+        return override or recipient.strip().lower()

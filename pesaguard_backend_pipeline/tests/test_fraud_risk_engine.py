@@ -47,6 +47,35 @@ def test_high_value_legitimate_transaction_can_use_tenant_baseline():
     assert "amount_threshold" in decision.rules_triggered
 
 
+def test_configured_rule_severity_is_a_minimum_review_level():
+    decision = assess_transaction(
+        tx("configured-medium", amount="1000"),
+        [tx("prior", amount="1000", when="20260913090000")],
+        rule_configs=[{
+            "rule_code": "amount_threshold",
+            "amount_threshold": "500",
+            "severity": "HIGH",
+        }],
+    )
+    assert decision.rules_triggered == ("amount_threshold",)
+    assert decision.risk_level == "HIGH"
+    assert decision.action == "review"
+    assert "fraud" not in decision.action
+
+
+def test_rule_priority_orders_evaluations_and_empty_configuration_disables_rules():
+    current = tx("priority-current", amount="200000")
+    configs = [
+        {"rule_code": "amount_threshold", "amount_threshold": "100000", "priority": 10, "_rule_id": "low", "_rule_version": 1},
+        {"rule_code": "velocity", "velocity_limit": 1, "priority": 90, "_rule_id": "high", "_rule_version": 2},
+    ]
+    decision = assess_transaction(current, [tx(f"old-{i}") for i in range(5)], rule_configs=configs)
+    assert [(rule.rule_id, rule.priority) for rule in decision.rule_evaluations] == [("high", 90), ("low", 10)]
+    disabled = assess_transaction(current, [tx(f"old-{i}") for i in range(5)], rule_configs=[])
+    assert disabled.rules_triggered == ()
+    assert disabled.rule_evaluations == ()
+
+
 def test_high_frequency_merchant_is_not_automatically_fraud():
     history = [tx(f"merchant-{index}", customer=f"254700{index:06d}", merchant="busy") for index in range(20)]
     decision = assess_transaction(tx("merchant-current", merchant="busy"), history)
@@ -152,6 +181,19 @@ def test_cumulative_activity_requires_valid_identity_and_subthreshold_amount():
     assert large["triggered"] is False
     assert missing_identity["evaluated"] is False
     assert missing_identity["triggered"] is False
+
+
+def test_cumulative_activity_matches_the_exact_monetary_threshold():
+    result = detect_cumulative_subthreshold_activity(
+        tx("current", amount="0.10", when="20261014120000"),
+        [
+            tx("prior-1", amount="0.70", when="20261014115000"),
+            tx("prior-2", amount="0.10", when="20261014115500"),
+        ],
+        threshold=0.90,
+    )
+    assert result["triggered"] is True
+    assert result["total_amount"] == 0.90
 
 
 def test_cumulative_activity_signal_is_explainable_and_non_blocking():

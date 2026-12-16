@@ -16,6 +16,7 @@ _TRANSITIONS: dict[NotificationStatus, frozenset[NotificationStatus]] = {
         NotificationStatus.FAILED,
         NotificationStatus.REJECTED,
         NotificationStatus.RETRYING,
+        NotificationStatus.DEAD_LETTER,
         NotificationStatus.CANCELLED,
         NotificationStatus.EXPIRED,
     }),

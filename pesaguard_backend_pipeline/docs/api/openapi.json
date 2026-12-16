@@ -208,6 +208,77 @@
           },
           {
             "$ref": "#/components/parameters/Filter"
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "maxLength": 64
+            }
+          },
+          {
+            "name": "transaction_type",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "maxLength": 64
+            }
+          },
+          {
+            "name": "reconciliation_status",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "matched",
+                "partial",
+                "mismatch",
+                "unmatched",
+                "pending",
+                "processing",
+                "failed"
+              ]
+            }
+          },
+          {
+            "name": "start_at",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "end_at",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "min_amount",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "pattern": "^\\d{1,16}(?:\\.\\d{1,2})?$"
+            }
+          },
+          {
+            "name": "max_amount",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "pattern": "^\\d{1,16}(?:\\.\\d{1,2})?$"
+            }
           }
         ],
         "responses": {
@@ -217,6 +288,121 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/PaginatedTransactions"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/transactions/export": {
+      "get": {
+        "tags": [
+          "Transactions"
+        ],
+        "summary": "Export all matching tenant-scoped transactions as CSV",
+        "x-required-permission": "read:transactions",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "apiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantHeader"
+          },
+          {
+            "$ref": "#/components/parameters/Sort"
+          },
+          {
+            "$ref": "#/components/parameters/Filter"
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "maxLength": 64
+            }
+          },
+          {
+            "name": "transaction_type",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "maxLength": 64
+            }
+          },
+          {
+            "name": "reconciliation_status",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "matched",
+                "partial",
+                "mismatch",
+                "unmatched",
+                "pending",
+                "processing",
+                "failed"
+              ]
+            }
+          },
+          {
+            "name": "start_at",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "end_at",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "min_amount",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "pattern": "^\\d{1,16}(?:\\.\\d{1,2})?$"
+            }
+          },
+          {
+            "name": "max_amount",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "pattern": "^\\d{1,16}(?:\\.\\d{1,2})?$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "CSV export of all matching transactions",
+            "content": {
+              "text/csv": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
                 }
               }
             }

@@ -7,7 +7,7 @@ from sqlalchemy import create_engine
 from event_bus import EVENT_TYPES, EventContractError, build_event, validate_event
 from event_consumer import ConsumerGroup, EventConsumer
 from event_store import EventStore, ProcessResult
-from models import Base, Transaction
+from models import Base, Organization, Transaction
 from producer import publish_versioned_event
 from topics import ALL_TOPICS, EVENT_TYPE_TOPICS, TOPIC_SPECIFICATIONS
 
@@ -33,7 +33,7 @@ def _transaction_payload():
         "MSISDN": "254700000000",
         "BusinessShortCode": "123456",
         "TransTime": "20260923120000",
-        "provider": "mpesa",
+        "provider": "bank",
         "tenant_id": "tenant-a",
     }
 
@@ -92,17 +92,35 @@ def test_consumer_to_postgres_contract_is_idempotent(tmp_path):
     database_url = f"sqlite:///{tmp_path / 'contract.db'}"
     engine = create_engine(database_url)
     Base.metadata.create_all(engine)
+    from sqlalchemy.orm import sessionmaker
+
+    with sessionmaker(bind=engine)() as session:
+        session.add(Organization(
+            id="org-a",
+            tenant_id="tenant-a",
+            name="Test organization",
+            slug="test-organization",
+            status="active",
+        ))
+        session.commit()
     store = EventStore(database_url=database_url)
     consumer = EventConsumer(ConsumerGroup("transaction", frozenset({"transaction.received"})))
     consumer.register(
         "transaction.received",
-        lambda event: store.mark_processed(event.payload, tenant_id=event.tenant_id),
+        lambda event: store.mark_processed(
+            event.payload,
+            tenant_id=event.tenant_id,
+            organization_id="org-a",
+        ),
     )
     event = build_event("transaction.received", "tenant-a", "contract-tx-3", _transaction_payload(), event_id="contract-event-3")
 
     assert consumer.consume(event).status == "processed"
-    assert store.mark_processed(event.payload, tenant_id=event.tenant_id) is ProcessResult.DUPLICATE
-    from sqlalchemy.orm import sessionmaker
+    assert store.mark_processed(
+        event.payload,
+        tenant_id=event.tenant_id,
+        organization_id="org-a",
+    ) is ProcessResult.DUPLICATE
     with sessionmaker(bind=engine)() as session:
         assert session.query(Transaction).count() == 1
 

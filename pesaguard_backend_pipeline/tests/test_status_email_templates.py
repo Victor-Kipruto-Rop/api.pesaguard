@@ -1,4 +1,11 @@
+import pytest
+
 from status_email_templates import render_status_email
+
+
+@pytest.fixture(autouse=True)
+def _production_email_urls(monkeypatch):
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "production")
 
 
 def test_all_status_lifecycle_templates_render_html_and_plain_text():

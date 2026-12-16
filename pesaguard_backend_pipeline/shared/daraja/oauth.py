@@ -10,6 +10,7 @@ from typing import Any, Dict, Optional
 
 import requests
 
+from pesaguard.infrastructure.cache.redis import create_redis_client
 from utils.retries import retry_with_backoff
 
 logger = logging.getLogger("pesaguard.daraja_oauth")
@@ -98,9 +99,11 @@ class DarajaOAuth:
             return None
 
         try:
-            import redis
-
-            self._redis_client = redis.from_url(redis_url, socket_connect_timeout=2, socket_timeout=2)
+            self._redis_client = create_redis_client(
+                redis_url,
+                socket_connect_timeout=2,
+                socket_timeout=2,
+            )
             return self._redis_client
         except Exception as exc:
             logger.warning("Redis unavailable for OAuth durable cache: %s", exc)

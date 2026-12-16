@@ -4,6 +4,11 @@ import smtplib
 
 import pytest
 
+
+@pytest.fixture(autouse=True)
+def _production_email_urls(monkeypatch):
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "production")
+
 from pesaguard_backend_pipeline.communications.core.enums import CommunicationChannel
 from pesaguard_backend_pipeline.communications.core.exceptions import (
     PermanentCommunicationError,

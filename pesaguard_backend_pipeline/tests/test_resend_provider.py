@@ -87,6 +87,26 @@ def test_resend_provider_treats_auth_and_validation_errors_as_permanent():
         assert error.value.code == expected
 
 
+def test_resend_provider_reconciles_by_provider_message_id():
+    response = Mock(status_code=200)
+    response.json.return_value = {
+        "id": "re-email-lookup",
+        "last_event": "delivered",
+    }
+    http = Mock()
+    http.get.return_value = response
+    provider = ResendEmailProvider(
+        api_key="re_test_key",
+        from_email="notifications@pesaguard.co.ke",
+        http=http,
+    )
+    result = provider.get_email("re-email-lookup")
+    assert result["found"] is True
+    assert result["last_event"] == "delivered"
+    assert http.get.call_args.args[0] == "https://api.resend.com/emails/re-email-lookup"
+    assert http.get.call_args.kwargs["headers"]["Authorization"] == "Bearer re_test_key"
+
+
 def test_resend_provider_requires_api_key_and_verified_sender():
     with pytest.raises(PermanentCommunicationError):
         ResendEmailProvider(api_key="", from_email="notifications@pesaguard.co.ke")

@@ -31,3 +31,12 @@ def test_amount_normalization_rejects_rounding_and_unsupported_precision():
         normalize_amount("1.005")
     with pytest.raises(NormalizationError, match="precision"):
         normalize_amount("10000000000000000.00")
+
+
+def test_currency_and_transaction_type_reject_invalid_values():
+    with pytest.raises(NormalizationError, match="recognized ISO 4217"):
+        normalize_currency("ZZZ")
+    with pytest.raises(NormalizationError, match="transaction type"):
+        normalize_transaction_type("!!!")
+    with pytest.raises(NormalizationError, match="transaction type"):
+        normalize_transaction_type("A" * 65)

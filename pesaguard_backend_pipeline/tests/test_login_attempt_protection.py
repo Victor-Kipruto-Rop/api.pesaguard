@@ -11,7 +11,15 @@ import rate_limiter as rate_limiter_module
 from action_audit import ActionAuditEntry
 from app_4_advanced_features import SessionLocal, app
 from auth_rbac import AuthRBAC
-from models import UserAccount, UserIdentity, UserSession
+from communications.models import CommunicationNotification
+from models import (
+    Organization,
+    OrganizationMembership,
+    PasswordCredential,
+    UserAccount,
+    UserIdentity,
+    UserSession,
+)
 from rate_limiter import RateLimiter
 
 
@@ -27,9 +35,48 @@ def _clean(email: str, tenant_id: str = "login-protect-tenant"):
         account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).first()
         if account is not None:
             session.query(UserSession).filter_by(user_id=account.id, tenant_id=tenant_id).delete(synchronize_session=False)
+            session.query(PasswordCredential).filter_by(user_id=account.id, tenant_id=tenant_id).delete(synchronize_session=False)
             session.query(UserIdentity).filter_by(user_id=account.id, tenant_id=tenant_id).delete(synchronize_session=False)
             session.query(UserAccount).filter_by(id=account.id).delete(synchronize_session=False)
         session.commit()
+
+
+def _create_login_account(
+    email: str,
+    tenant_id: str,
+    *,
+    username: str | None = None,
+    roles: list[str] | None = None,
+) -> str:
+    user_id = f"user_{uuid4().hex}"
+    now = datetime.now(UTC)
+    account_roles = roles or ["operator"]
+    with SessionLocal() as session:
+        session.add(UserAccount(
+            id=user_id,
+            tenant_id=tenant_id,
+            username=username or email,
+            email=email,
+            roles=account_roles,
+            permissions=AuthRBAC._get_permissions_for_roles(account_roles),
+            attributes={"email_verified": True, "onboarding_completed": True},
+            status="active",
+        ))
+        session.add(PasswordCredential(
+            credential_id=f"cred_{uuid4().hex}",
+            user_id=user_id,
+            tenant_id=tenant_id,
+            password_hash=advanced_features._argon2_hash_password("StrongPass123!"),
+            algorithm="argon2id",
+            parameters=advanced_features._ARGON2_PARAMETERS,
+            version=1,
+            status="ACTIVE",
+            created_at=now,
+            changed_at=now,
+            expires_at=now + timedelta(days=90),
+        ))
+        session.commit()
+    return user_id
 
 
 def test_per_account_lockout_and_admin_unlock(client, monkeypatch):
@@ -39,31 +86,43 @@ def test_per_account_lockout_and_admin_unlock(client, monkeypatch):
     tenant_id = "login-protect-tenant"
     _clean(email, tenant_id)
     _clean(admin_email, tenant_id)
-    registration = client.post(
-        "/auth/register",
-        json={"username": "login-protect-user", "email": email, "password": "StrongPass123!", "tenant_id": tenant_id},
+    user_id = _create_login_account(email, tenant_id, username="login-protect-user")
+    admin_id = _create_login_account(
+        admin_email,
+        tenant_id,
+        username="login-protect-admin",
+        roles=["admin"],
     )
-    assert registration.status_code == 201
-    admin_registration = client.post(
-        "/auth/register",
-        json={"username": "login-protect-admin", "email": admin_email, "password": "StrongPass123!", "tenant_id": tenant_id, "roles": ["admin"]},
-    )
-    assert admin_registration.status_code == 201
-    verify = client.post(
-        "/auth/verify-email",
-        json={"email": email, "token": registration.get_json()["verification_token"], "tenant_id": tenant_id},
-    )
-    assert verify.status_code == 200
-    admin_verify = client.post(
-        "/auth/verify-email",
-        json={"email": admin_email, "token": admin_registration.get_json()["verification_token"], "tenant_id": tenant_id},
-    )
-    assert admin_verify.status_code == 200
     with SessionLocal() as session:
-        user = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
-        admin_user = session.query(UserAccount).filter_by(email=admin_email, tenant_id=tenant_id).one()
-        user.attributes = {**(user.attributes or {}), "onboarding_completed": True}
-        admin_user.attributes = {**(admin_user.attributes or {}), "onboarding_completed": True}
+        user = session.get(UserAccount, user_id)
+        admin_user = session.get(UserAccount, admin_id)
+        session.merge(Organization(
+            id=f"org-{tenant_id}",
+            tenant_id=tenant_id,
+            name="Login Protection Tenant",
+            slug="login-protection",
+            status="active",
+        ))
+        user.attributes = {
+            **(user.attributes or {}),
+            "email_verified": True,
+            "onboarding_completed": True,
+            "organization_id": f"org-{tenant_id}",
+        }
+        admin_user.attributes = {
+            **(admin_user.attributes or {}),
+            "email_verified": True,
+            "onboarding_completed": True,
+            "organization_id": f"org-{tenant_id}",
+        }
+        session.merge(OrganizationMembership(
+            id=f"membership-{tenant_id}-{admin_user.id}",
+            tenant_id=tenant_id,
+            organization_id=f"org-{tenant_id}",
+            user_id=admin_user.id,
+            role="owner",
+            active=True,
+        ))
         session.commit()
         admin_token = AuthRBAC.generate_token(
             admin_user.id,
@@ -111,16 +170,58 @@ def test_per_account_lockout_and_admin_unlock(client, monkeypatch):
     assert visible.status_code == 200, visible.get_data(as_text=True)
     assert any(item["user_id"] == user.id for item in visible.get_json()["items"])
 
+    stale_session_id = f"locked-session-{uuid4().hex[:12]}"
+    with SessionLocal() as session:
+        session.add(UserSession(
+            id=stale_session_id,
+            tenant_id=tenant_id,
+            user_id=user.id,
+            active=True,
+            state="ACTIVE",
+            issued_at=datetime.now(UTC),
+            last_activity_at=datetime.now(UTC),
+            session_metadata={},
+        ))
+        session.commit()
+    revoked_sessions = []
+    monkeypatch.setattr(
+        AuthRBAC,
+        "revoke_session_tokens",
+        classmethod(
+            lambda _cls, session_id, reason: revoked_sessions.append((session_id, reason))
+        ),
+    )
+
+    missing_reason = client.post(
+        "/auth/account/unlock",
+        json={"user_id": user.id, "tenant_id": tenant_id},
+        headers={"Authorization": f"Bearer {admin_token}"},
+    )
+    assert missing_reason.status_code == 400
+    assert missing_reason.get_json()["error"]["code"] == "reason_required"
+
     unlock = client.post(
         "/auth/account/unlock",
         json={"user_id": user.id, "tenant_id": tenant_id, "reason": "manual review complete"},
         headers={"Authorization": f"Bearer {admin_token}"},
     )
     assert unlock.status_code == 200
+    assert unlock.get_json()["data"]["email_status"] == "queued"
     with SessionLocal() as session:
         account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()
         assert account.status == "active"
         assert account.attributes.get("lockout_count") is None
+        assert account.authorization_version > 0
+        assert session.get(UserSession, stale_session_id).active is False
+        assert session.get(UserSession, stale_session_id).state == "REVOKED"
+        unlock_notification = session.query(CommunicationNotification).filter_by(
+            tenant_id=tenant_id,
+            recipient=email,
+            template_id="email.catalog.account_restored",
+        ).order_by(CommunicationNotification.created_at.desc()).first()
+        assert unlock_notification is not None
+        assert unlock_notification.status == "queued"
+        assert revoked_sessions == [(stale_session_id, "account unlocked")]
         unlock_event = session.query(ActionAuditEntry).filter_by(
             tenant_id=tenant_id,
             action="login.account_unlocked",
@@ -134,6 +235,11 @@ def test_per_account_lockout_and_admin_unlock(client, monkeypatch):
             resource_id=user.id,
         ).first() is not None
 
+    monkeypatch.setattr(
+        advanced_features,
+        "_reserve_login_attempt",
+        lambda *_args, **_kwargs: {"allowed": True, "unavailable": False, "retry_after": 0, "scope": None},
+    )
     ok = client.post(
         "/auth/login",
         json={"email": email, "password": "StrongPass123!", "tenant_id": tenant_id},
@@ -154,15 +260,7 @@ def test_account_lockout_progresses_and_automatically_unlocks(client, monkeypatc
     monkeypatch.setenv("PESAGUARD_LOGIN_IP_RATE_LIMIT", "100")
     monkeypatch.setenv("PESAGUARD_LOGIN_DEVICE_RATE_LIMIT", "100")
     _clean(email, tenant_id)
-    registration = client.post(
-        "/auth/register",
-        json={"username": "progressive-lockout", "email": email, "password": "StrongPass123!", "tenant_id": tenant_id},
-    )
-    assert registration.status_code == 201
-    assert client.post(
-        "/auth/verify-email",
-        json={"email": email, "token": registration.get_json()["verification_token"], "tenant_id": tenant_id},
-    ).status_code == 200
+    _create_login_account(email, tenant_id, username="progressive-lockout")
 
     first_failure = client.post(
         "/auth/login",
@@ -217,16 +315,7 @@ def test_per_ip_and_device_throttling(client, monkeypatch):
     _clean(email_b, tenant_id)
 
     for email in (email_a, email_b):
-        registration = client.post(
-            "/auth/register",
-            json={"username": email.split("@")[0], "email": email, "password": "StrongPass123!", "tenant_id": tenant_id},
-        )
-        assert registration.status_code == 201
-        verify = client.post(
-            "/auth/verify-email",
-            json={"email": email, "token": registration.get_json()["verification_token"], "tenant_id": tenant_id},
-        )
-        assert verify.status_code == 200
+        _create_login_account(email, tenant_id, username=email.split("@")[0])
 
     attempts = [
         client.post(

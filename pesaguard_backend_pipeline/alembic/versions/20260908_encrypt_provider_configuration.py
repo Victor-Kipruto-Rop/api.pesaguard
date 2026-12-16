@@ -6,10 +6,9 @@ import hashlib
 import json
 import os
 
-from alembic import context, op
 import sqlalchemy as sa
+from alembic import context, op
 from cryptography.fernet import Fernet
-
 
 revision = "20260908_encrypt_provider_configuration"
 down_revision = "20260908_add_revoked_tokens"
@@ -54,6 +53,8 @@ def _encrypt_credentials(cipher: Fernet, value):
 
 
 def _encrypt_scalar(cipher: Fernet, value):
+    if isinstance(value, dict) and value.get("algorithm") in {"AES-256-GCM", "AESGCM"}:
+        return value
     if isinstance(value, dict):
         return {key: _encrypt_scalar(cipher, item) for key, item in value.items()}
     if isinstance(value, list):

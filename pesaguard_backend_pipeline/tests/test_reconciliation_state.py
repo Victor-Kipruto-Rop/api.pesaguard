@@ -8,9 +8,16 @@ from models import (
     Discrepancy,
     DiscrepancyEvent,
     FraudRiskAssessment,
+    Organization,
+    OrganizationMembership,
     ProcessedTransaction,
     ReconciliationOutbox,
+    Transaction,
+    UserAccount,
 )
+from communications.models import CommunicationNotification
+from models import OnboardingInAppNotification
+from pesaguard.modules.risk.models import RiskRuleExecution
 from reconciliation_job import _persist_atomically
 from workflow_models import TenantWorkflowRecord
 
@@ -22,7 +29,20 @@ def _event():
         "MSISDN": "254700000000",
         "BusinessShortCode": "123456",
         "TransTime": "20260912120000",
+        "provider": "bank",
     }
+
+
+def _add_organization(engine):
+    with sessionmaker(bind=engine)() as session:
+        session.add(Organization(
+            id="org-a",
+            tenant_id="tenant-a",
+            name="Test organization",
+            slug="test-organization",
+            status="active",
+        ))
+        session.commit()
 
 
 def test_reconciliation_is_separate_from_ingestion_and_replay_safe(tmp_path, monkeypatch):
@@ -34,10 +54,34 @@ def test_reconciliation_is_separate_from_ingestion_and_replay_safe(tmp_path, mon
 
     Base.metadata.create_all(engine)
     AuditBase.metadata.create_all(engine)
+    _add_organization(engine)
     monkeypatch.setattr(reconciliation_job, "AuditSession", sessionmaker(bind=engine, expire_on_commit=False))
     store = EventStore(database_url=database_url)
     event = _event()
-    assert store.mark_processed(event, tenant_id="tenant-a") is ProcessResult.STORED
+    assert store.mark_processed(
+        event,
+        tenant_id="tenant-a",
+        organization_id="org-a",
+    ) is ProcessResult.STORED
+    with sessionmaker(bind=engine)() as session:
+        session.add(TenantWorkflowRecord(
+            id="risk-rule-live-test", tenant_id="tenant-a", organization_id="org-a",
+            domain="risk_rule", status="open", title="Threshold rule",
+            description="Persist live evaluations", payload={
+                "rule_code": "amount_threshold", "amount_threshold": "5",
+                "severity": "HIGH", "priority": 80, "notifications_enabled": True,
+            }, created_by="test", updated_by="test", version=1,
+        ))
+        session.add(UserAccount(
+            id="risk-owner", tenant_id="tenant-a", username="risk-owner",
+            email="owner@example.test", roles=["owner"], permissions=[], status="active",
+            authorization_version=1, attributes={"email_verified": True, "organization_id": "org-a"},
+        ))
+        session.add(OrganizationMembership(
+            id="risk-owner-membership", tenant_id="tenant-a", user_id="risk-owner",
+            organization_id="org-a", role="owner", active=True,
+        ))
+        session.commit()
 
     evaluation = {
         "status": "missing_payment",
@@ -71,8 +115,24 @@ def test_reconciliation_is_separate_from_ingestion_and_replay_safe(tmp_path, mon
         assert len(findings) == 1
         assert findings[0].payload["finding_code"] == "missing_ledger_reference"
         assert findings[0].payload["transaction_id"] == event["TransID"]
+        assert findings[0].payload["transaction_record_id"] == session.query(Transaction.id).scalar()
+        assert findings[0].organization_id == "org-a"
         assessment = session.query(FraudRiskAssessment).one()
         assert "duplicate_activity" not in assessment.rules_triggered
+        executions = session.query(RiskRuleExecution).filter_by(rule_id="risk-rule-live-test").all()
+        assert len(executions) == 1
+        assert executions[0].execution_type == "live"
+        assert executions[0].result == "matched"
+        assert executions[0].priority == 80
+        notification = session.query(CommunicationNotification).filter_by(
+            tenant_id="tenant-a", template_id="email.catalog.high_priority_risk_alert",
+        ).one()
+        assert notification.status == "queued"
+        in_app = session.query(OnboardingInAppNotification).filter_by(
+            tenant_id="tenant-a", user_id="risk-owner", organization_id="org-a",
+            notification_type="risk_alert",
+        ).one()
+        assert "/app/risk/alerts" in in_app.href
 
 
 def test_reconciliation_uses_tenant_anomaly_settings(monkeypatch):
@@ -109,7 +169,7 @@ def test_reconciliation_uses_tenant_anomaly_settings(monkeypatch):
             },
         )(),
     )
-    monkeypatch.setattr(reconciliation_job, "_persist_atomically", lambda *args: ProcessResult.STORED)
+    monkeypatch.setattr(reconciliation_job, "_persist_atomically", lambda *args, **kwargs: ProcessResult.STORED)
     monkeypatch.setattr(reconciliation_job, "_publish_downstream", lambda *args: None)
     registry = type(
         "Registry",
@@ -143,7 +203,7 @@ def test_missing_ledger_connector_is_an_exception_not_a_missing_payment(monkeypa
     monkeypatch.setattr(
         reconciliation_job,
         "_persist_atomically",
-        lambda event, evaluation, trans_id, tenant_id: captured.update(evaluation=evaluation)
+        lambda event, evaluation, trans_id, tenant_id, **kwargs: captured.update(evaluation=evaluation)
         or ProcessResult.STORED,
     )
     monkeypatch.setattr(reconciliation_job, "_publish_downstream", lambda *args: None)
@@ -178,20 +238,26 @@ def test_high_risk_match_is_persisted_and_published_as_a_discrepancy(tmp_path, m
     engine = create_engine(database_url)
     Base.metadata.create_all(engine)
     AuditBase.metadata.create_all(engine)
+    _add_organization(engine)
     monkeypatch.setattr(reconciliation_job, "AuditSession", sessionmaker(bind=engine, expire_on_commit=False))
     monkeypatch.setattr(
         reconciliation_job,
         "assess_transaction",
-        lambda event, history: SimpleNamespace(
+        lambda event, history, *, rule_configs: SimpleNamespace(
             risk_level="CRITICAL",
             reason_codes=("amount_threshold",),
+            rule_evaluations=(),
             as_dict=lambda: {"risk_level": "CRITICAL", "reason_codes": ["amount_threshold"]},
         ),
     )
     monkeypatch.setattr(reconciliation_job, "persist_assessment", lambda *args: None)
 
     event = _event()
-    assert EventStore(database_url=database_url).mark_processed(event, tenant_id="tenant-a") is ProcessResult.STORED
+    assert EventStore(database_url=database_url).mark_processed(
+        event,
+        tenant_id="tenant-a",
+        organization_id="org-a",
+    ) is ProcessResult.STORED
     evaluation = {
         "trans_id": event["TransID"],
         "tenant_id": "tenant-a",
@@ -316,7 +382,7 @@ def test_active_tenant_matching_rule_is_applied_and_version_snapshotted(tmp_path
     monkeypatch.setattr(
         reconciliation_job,
         "_persist_atomically",
-        lambda event, evaluation, trans_id, tenant_id: captured.update(evaluation=evaluation) or ProcessResult.STORED,
+        lambda event, evaluation, trans_id, tenant_id, **kwargs: captured.update(evaluation=evaluation) or ProcessResult.STORED,
     )
     monkeypatch.setattr(reconciliation_job, "_publish_downstream", lambda *args: None)
 

@@ -53,6 +53,54 @@ PesaGuard currently runs a Flask and SQLAlchemy backend with PostgreSQL as the p
 - A successful response must not claim durable processing when the required persistence step failed.
 - Audit entries are append-only and must not contain secret material.
 
+## Implemented action ledger
+
+The canonical action ledger is `ActionAuditEntry`, with a corresponding
+`AuditOutboxEntry` written in the same SQLAlchemy transaction. Entries are
+tenant-scoped, sequenced, hash-chained, and append-only. PostgreSQL migrations
+install database guards against update and delete; SQLite test databases use
+equivalent triggers. Direct ORM inserts are normalized, hashed, signed when
+configured, and paired with an outbox entry by the session flush hook.
+
+Ed25519 signatures are required for audit writes in staging and production.
+Configure `PESAGUARD_AUDIT_SIGNING_KEY` (PEM or base64 Ed25519 private key) and
+`PESAGUARD_AUDIT_SIGNING_KEY_ID` before enabling audit writes in those
+environments. Development and test may use unsigned entries. A missing or
+invalid production/staging signing key fails the audit write, so the enclosing
+business transaction must not report success.
+
+Sensitive action records include actor, action, resource, timestamp, outcome,
+reason, and request/correlation identifiers when available. Details are
+bounded and sanitized; callers must record changed-field summaries rather than
+raw credentials, webhook URLs, email addresses, or business payloads. When a
+caller has no specific rationale, the ledger supplies a descriptive
+action-based reason; that fallback is not a substitute for an operator's
+documented justification on a true override.
+
+The `/api/v1/action-audit` endpoint provides tenant-scoped, paginated filters
+for action, reason, category, outcome, severity, actor, resource, request,
+trace, correlation, and time range. Successful searches themselves generate
+an access event. The legacy `/api/v1/audit-events` endpoint reads the separate
+business-event table and logs its own access to the action ledger; it is not a
+substitute for the action ledger. Immutable audit-ledger exports record both
+the export request and its successful completion, including the record count
+and content hash.
+
+Audited mutation paths include organization creation/profile/approval and
+membership changes, IAM/onboarding role and invitation changes, webhook and
+provider configuration, transaction review, reconciliation requests, import
+creation/retry/processing outcomes, report and transaction exports, evidence
+access and workflow review, Super Admin request-management decisions, and
+email test-send requests. Super Admin organization lifecycle changes require a
+reason and explicit confirmation phrase, and their action-ledger row is
+committed in the same transaction as the lifecycle change. The Super Admin
+activity feed merges this action ledger with legacy business audit events so
+administrative actions are not omitted. Rationale text in public-support
+requests is hashed in audit metadata rather than copied there. These records
+are committed with their database mutation where the operation uses a database transaction;
+external queue or object-store work must still be verified against its durable
+outbox and failure behavior.
+
 ## Security and privacy
 
 Use least privilege, short-lived credentials, hashed API keys, explicit scopes, expiry, revocation, rotation, and last-used metadata. Redact sensitive fields at logging boundaries. Apply retention and archival policies by tenant, legal hold, and residency requirements.
@@ -67,6 +115,10 @@ At minimum, validate syntax and imports, focused unit behavior, cross-tenant iso
 
 ## Open work
 
-- Replace this design baseline with implementation-specific diagrams, schemas, examples, and measured SLOs as the capability matures.
-- Link the final implementation, migration revision, tests, dashboards, and runbook from this document.
-- Review this document whenever the public contract, ownership boundary, or recovery behavior changes.
+- Verify PostgreSQL append-only behavior, concurrent tenant sequencing, signing
+  key provisioning/rotation, and immutable archive delivery in the deployed
+  environment; repository tests do not establish production readiness.
+- Continue mapping every administrative write path and confirm its audit row is
+  committed atomically before claiming complete coverage.
+- Review this document whenever the public contract, ownership boundary, or
+  recovery behavior changes.

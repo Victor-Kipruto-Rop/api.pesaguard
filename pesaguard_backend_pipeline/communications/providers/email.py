@@ -33,7 +33,7 @@ class CentralizedTransactionalEmailProvider:
     def validate_recipient(self, channel: CommunicationChannel, recipient: str) -> str:
         normalized = str(recipient or "").strip().lower()
         if (
-            channel is not CommunicationChannel.EMAIL
+            getattr(channel, "value", channel) != CommunicationChannel.EMAIL.value
             or len(normalized) > 254
             or not _EMAIL_PATTERN.fullmatch(normalized)
         ):
@@ -55,27 +55,77 @@ class CentralizedTransactionalEmailProvider:
                 code="INVALID_IDEMPOTENCY_KEY",
             )
         variables = dict(request.variables or {})
-        subject = variables.get("subject")
-        markup = variables.get("html")
-        text = variables.get("text") or request.message
-        purpose = variables.get("purpose", "transactional")
-        if not all(isinstance(value, str) and value.strip() for value in (subject, markup, text, purpose)):
-            raise PermanentCommunicationError(
-                "transactional email content is incomplete",
-                code="VALIDATION_ERROR",
+        recipient = self.validate_recipient(request.channel, request.recipient)
+        if request.template_id == "onboarding.workspace_activated":
+            user_id = variables.get("user_id")
+            event_id = variables.get("event_id")
+            workspace_name = variables.get("workspace_name")
+            dashboard_url = variables.get("dashboard_url")
+            if not all(
+                isinstance(value, str) and value.strip()
+                for value in (user_id, event_id, workspace_name, dashboard_url)
+            ):
+                raise PermanentCommunicationError(
+                    "workspace activation email variables are incomplete",
+                    code="VALIDATION_ERROR",
+                )
+            if request.idempotency_key != f"workspace-activated/{user_id}/{event_id}":
+                raise PermanentCommunicationError(
+                    "workspace activation email idempotency key is invalid",
+                    code="INVALID_IDEMPOTENCY_KEY",
+                )
+            from ..mailer import dispatch_email_template
+
+            result = dispatch_email_template({
+                "template": "workspace_activated",
+                "to": recipient,
+                "user_id": user_id,
+                "event_id": event_id,
+                "workspace_name": workspace_name,
+                "dashboard_url": dashboard_url,
+            })
+        else:
+            subject = variables.get("subject")
+            markup = variables.get("html")
+            text = variables.get("text") or request.message
+            purpose = variables.get("purpose", "transactional")
+            if not all(isinstance(value, str) and value.strip() for value in (subject, markup, text, purpose)):
+                raise PermanentCommunicationError(
+                    "transactional email content is incomplete",
+                    code="VALIDATION_ERROR",
+                )
+
+            from ..mailer import send_transactional_email
+
+            send_email = self._send_email or send_transactional_email
+            email_arguments: dict[str, Any] = dict(
+                to=recipient,
+                subject=subject,
+                text=text,
+                markup=markup,
+                template_type=purpose,
+                idempotency_key=request.idempotency_key,
             )
-
-        from ..mailer import send_transactional_email
-
-        send_email = self._send_email or send_transactional_email
-        result = send_email(
-            to=self.validate_recipient(request.channel, request.recipient),
-            subject=subject,
-            text=text,
-            markup=markup,
-            template_type=purpose,
-            idempotency_key=request.idempotency_key,
-        )
+            headers = variables.get("headers")
+            if headers is not None:
+                if (
+                    not isinstance(headers, dict)
+                    or any(
+                        not isinstance(name, str)
+                        or not isinstance(value, str)
+                        or "\r" in name
+                        or "\n" in name
+                        or "\r" in value
+                        or "\n" in value
+                        for name, value in headers.items()
+                    )
+                ):
+                    raise PermanentCommunicationError(
+                        "transactional email headers are invalid",
+                        code="VALIDATION_ERROR",
+                    )
+                email_arguments["headers"] = headers
+            result = send_email(**email_arguments)
         if result.ok and result.message_id and result.provider in {"resend", "smtp"}:
             return ProviderMessage(
                 provider=result.provider,

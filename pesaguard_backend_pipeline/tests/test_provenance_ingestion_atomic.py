@@ -2,6 +2,9 @@ from event_store import EventStore, ProcessResult
 from models import (
     ProcessedTransaction,
     QuarantineRecord,
+    MpesaIntegration,
+    Organization,
+    PaymentProvider,
     Transaction,
     TransactionProvenance,
 )
@@ -32,6 +35,32 @@ def _store(tmp_path):
     database = tmp_path / "provenance-atomicity.sqlite"
     store = EventStore(f"sqlite:///{database}")
     store._ensure_ready()
+    with store.Session() as session:
+        session.add(Organization(
+            id="org-a",
+            tenant_id="tenant-a",
+            name="Test organization",
+            slug="test-organization",
+            status="active",
+        ))
+        session.add(PaymentProvider(
+            id="provider-a",
+            tenant_id="tenant-a",
+            organization_id="org-a",
+            name="M-Pesa source",
+            provider_type="mpesa",
+            status="active",
+        ))
+        session.add(MpesaIntegration(
+            id="integration-a",
+            tenant_id="tenant-a",
+            organization_id="org-a",
+            provider_id="provider-a",
+            account_type="PAYBILL",
+            environment="production",
+            shortcode="600001",
+        ))
+        session.commit()
     return store
 
 
@@ -41,6 +70,7 @@ def test_m_pesa_ingestion_persists_transaction_and_provenance_together(tmp_path)
     result = store.mark_processed(
         _payload(),
         tenant_id="tenant-a",
+        organization_id="org-a",
         provenance_required=True,
     )
 
@@ -65,6 +95,7 @@ def test_quality_failure_commits_quarantine_without_accepting_transaction(tmp_pa
     result = store.mark_processed(
         _payload(include_reference=False),
         tenant_id="tenant-a",
+        organization_id="org-a",
         provenance_required=True,
     )
 
@@ -89,6 +120,7 @@ def test_provenance_failure_rolls_back_transaction_write(tmp_path, monkeypatch):
     result = store.mark_processed(
         _payload(),
         tenant_id="tenant-a",
+        organization_id="org-a",
         provenance_required=True,
     )
 
@@ -107,6 +139,7 @@ def test_callback_tenant_spoofing_fails_before_transaction_acceptance(tmp_path):
     result = store.mark_processed(
         payload,
         tenant_id="tenant-a",
+        organization_id="org-a",
         provenance_required=True,
     )
 
@@ -120,8 +153,18 @@ def test_retried_quality_failure_reuses_existing_quarantine_record(tmp_path):
     store = _store(tmp_path)
     payload = _payload(include_reference=False)
 
-    first = store.mark_processed(payload, tenant_id="tenant-a", provenance_required=True)
-    second = store.mark_processed(payload, tenant_id="tenant-a", provenance_required=True)
+    first = store.mark_processed(
+        payload,
+        tenant_id="tenant-a",
+        organization_id="org-a",
+        provenance_required=True,
+    )
+    second = store.mark_processed(
+        payload,
+        tenant_id="tenant-a",
+        organization_id="org-a",
+        provenance_required=True,
+    )
 
     assert first == ProcessResult.QUARANTINED
     assert second == ProcessResult.QUARANTINED

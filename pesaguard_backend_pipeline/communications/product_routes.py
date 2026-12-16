@@ -2,14 +2,27 @@ from __future__ import annotations
 
 import csv
 import io
+import re
 import uuid
 from datetime import datetime, timezone
 
 from flask import Blueprint, jsonify, request, Response
 
 from .core.enums import CommunicationChannel
-from .domain import approve_template, create_template, issue_otp, set_consent, verify_otp
-from .models import CommunicationCampaign, CommunicationConsent, CommunicationNotification, CommunicationOtpChallenge, CommunicationPreference, CommunicationTemplate
+from .email_catalog import EMAIL_CATALOG, queue_catalog_email
+from .email_studio import (
+    email_studio_catalog,
+    email_studio_recipient_verified,
+    email_studio_sample_content,
+    email_studio_test_event_id,
+    render_email_studio_preview,
+)
+from .models import CommunicationPreference, CommunicationTemplate, CommunicationCampaign, CommunicationConsent, CommunicationNotification, CommunicationOtpChallenge
+from pesaguard_backend_pipeline.models import UserIdentity
+from pesaguard.modules.identity.otp import issue_otp, verify_otp
+
+from .domain import approve_template, create_template, set_consent
+from pesaguard_backend_pipeline.action_audit import ActionAuditRecord, persist_audit_event
 
 # Mirrors CommunicationNotification.ck_communication_notification_status so the
 # API rejects unknown filter/export values instead of leaking query behavior.
@@ -18,6 +31,8 @@ NOTIFICATION_STATUSES = frozenset({
     "delivered", "opened", "clicked", "bounced", "complained", "failed",
     "rejected", "expired", "cancelled", "retrying", "dead_letter",
 })
+_EMAIL_STUDIO_IDEMPOTENCY_KEY = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
+MAX_COMMUNICATION_EXPORT_ROWS = 5000
 
 
 def create_product_blueprint(session_factory, require_auth_fn, current_user_fn):
@@ -26,6 +41,107 @@ def create_product_blueprint(session_factory, require_auth_fn, current_user_fn):
     def tenant_id():
         user = current_user_fn()
         return getattr(user, "tenant_id", None)
+
+    @blueprint.get("/email-studio/catalog")
+    @require_auth_fn("read:communications")
+    def email_studio_catalog_route():
+        user = current_user_fn()
+        session = session_factory()
+        try:
+            response = email_studio_catalog()
+            response["recipient_verified"] = email_studio_recipient_verified(
+                session,
+                tenant_id=tenant_id(),
+                user_id=getattr(user, "user_id", ""),
+            )
+            return jsonify(response), 200, {"Cache-Control": "no-store"}
+        finally:
+            session.close()
+
+    @blueprint.post("/email-studio/preview")
+    @require_auth_fn("read:communications")
+    def email_studio_preview_route():
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict) or set(payload) != {"key"} or not isinstance(payload["key"], str):
+            return jsonify({"error": "invalid_email_studio_request"}), 400
+        user = current_user_fn()
+        try:
+            rendered = render_email_studio_preview(
+                payload["key"],
+                recipient_name=getattr(user, "username", None) or "PesaGuard user",
+            )
+        except ValueError as exc:
+            error = str(exc)
+            status = 404 if payload["key"] not in EMAIL_CATALOG else 400
+            return jsonify({"error": "email_preview_unavailable", "message": error}), status
+        return jsonify(rendered), 200, {"Cache-Control": "no-store"}
+
+    @blueprint.post("/email-studio/test-send")
+    @require_auth_fn("send:communications")
+    def email_studio_test_send_route():
+        user = current_user_fn()
+        payload = request.get_json(silent=True)
+        idempotency_key = request.headers.get("Idempotency-Key", "").strip()
+        if (
+            not isinstance(payload, dict)
+            or set(payload) != {"key"}
+            or not isinstance(payload["key"], str)
+            or not _EMAIL_STUDIO_IDEMPOTENCY_KEY.fullmatch(idempotency_key)
+        ):
+            return jsonify({"error": "invalid_email_studio_request"}), 400
+        if getattr(user, "principal_type", "user") != "user":
+            return jsonify({"error": "verified_user_session_required"}), 403
+        template = EMAIL_CATALOG.get(payload["key"])
+        if template is None:
+            return jsonify({"error": "email_template_not_found"}), 404
+        if template.secure_existing_flow or template.feature_gate is not None:
+            return jsonify({"error": "email_template_cannot_be_test_sent"}), 409
+
+        session = session_factory()
+        try:
+            identity = session.query(UserIdentity).filter_by(
+                tenant_id=tenant_id(),
+                user_id=getattr(user, "user_id", None),
+            ).one_or_none()
+            if (
+                identity is None
+                or identity.email_verified is not True
+                or not isinstance(identity.email, str)
+                or identity.status in {"DELETED", "DEACTIVATED", "SUSPENDED", "LOCKED"}
+            ):
+                return jsonify({"error": "verified_account_email_required"}), 403
+            details, template_variables = email_studio_sample_content(payload["key"])
+            event_id = email_studio_test_event_id(
+                tenant_id(),
+                getattr(user, "user_id", ""),
+                idempotency_key,
+            )
+            queued = queue_catalog_email(
+                session,
+                key=payload["key"],
+                tenant_id=tenant_id(),
+                recipient_user_id=getattr(user, "user_id", ""),
+                event_id=event_id,
+                details=details,
+                template_variables=template_variables,
+                event_timestamp=datetime.now(timezone.utc),
+                test_mode=True,
+            )
+            if queued is None:
+                session.rollback()
+                return jsonify({"error": "email_preference_blocks_test_send"}), 409
+            session.commit()
+            return jsonify(
+                {
+                    "status": "queued",
+                    "message": "Test email queued for delivery. Queue acceptance does not confirm delivery.",
+                }
+            ), 202, {"Cache-Control": "no-store"}
+        except ValueError:
+            session.rollback()
+            return jsonify({"error": "email_test_send_unavailable"}), 409
+        finally:
+            session.close()
 
     @blueprint.get("/templates")
     @require_auth_fn("read:communications")
@@ -73,15 +189,32 @@ def create_product_blueprint(session_factory, require_auth_fn, current_user_fn):
         session = session_factory()
         try:
             payload = request.get_json(silent=True) or {}
-            preference = session.query(CommunicationPreference).filter_by(tenant_id=tenant_id(), recipient=recipient).one_or_none()
+            normalized_recipient = recipient.strip()
+            if "@" in normalized_recipient:
+                normalized_recipient = normalized_recipient.lower()
+            if "channels" in payload:
+                channels = payload["channels"]
+                if (
+                    not isinstance(channels, list)
+                    or any(channel not in {"email", "push"} for channel in channels)
+                ):
+                    return jsonify({"error": "channels must contain only email or push"}), 400
+            preference = session.query(CommunicationPreference).filter_by(
+                tenant_id=tenant_id(),
+                recipient=normalized_recipient,
+            ).one_or_none()
             if preference is None:
-                preference = CommunicationPreference(id=f"preference_{uuid.uuid4().hex}", tenant_id=tenant_id(), recipient=recipient)
+                preference = CommunicationPreference(
+                    id=f"preference_{uuid.uuid4().hex}",
+                    tenant_id=tenant_id(),
+                    recipient=normalized_recipient,
+                )
                 session.add(preference)
             for key in ("channels", "quiet_hours_start", "quiet_hours_end", "timezone", "marketing_opt_in"):
                 if key in payload:
                     setattr(preference, key, payload[key])
             session.commit()
-            return jsonify({"recipient": recipient, "channels": preference.channels, "quiet_hours_start": preference.quiet_hours_start, "quiet_hours_end": preference.quiet_hours_end, "timezone": preference.timezone, "marketing_opt_in": bool(preference.marketing_opt_in)})
+            return jsonify({"recipient": normalized_recipient, "channels": preference.channels, "quiet_hours_start": preference.quiet_hours_start, "quiet_hours_end": preference.quiet_hours_end, "timezone": preference.timezone, "marketing_opt_in": bool(preference.marketing_opt_in)})
         finally:
             session.close()
 
@@ -182,15 +315,89 @@ def create_product_blueprint(session_factory, require_auth_fn, current_user_fn):
     @blueprint.get("/export")
     @require_auth_fn("export:communications")
     def export_route():
+        organization_tenant_id = tenant_id()
+        if not organization_tenant_id:
+            return jsonify({"error": "tenant_context_required"}), 400
         session = session_factory()
         try:
-            rows = session.query(CommunicationNotification).filter_by(tenant_id=tenant_id()).order_by(CommunicationNotification.created_at.desc()).limit(5000).all()
+            rows = session.query(CommunicationNotification).filter_by(
+                tenant_id=organization_tenant_id
+            ).order_by(
+                CommunicationNotification.created_at.desc(),
+                CommunicationNotification.id.desc(),
+            ).limit(MAX_COMMUNICATION_EXPORT_ROWS + 1).all()
+            if len(rows) > MAX_COMMUNICATION_EXPORT_ROWS:
+                return jsonify({
+                    "error": "export_row_limit_exceeded",
+                    "message": f"Narrow the export to at most {MAX_COMMUNICATION_EXPORT_ROWS} communications.",
+                }), 413
             stream = io.StringIO()
             writer = csv.writer(stream)
             writer.writerow(["id", "channel", "recipient", "status", "created_at"])
             for row in rows:
                 writer.writerow([_csv_cell(row.id), _csv_cell(row.channel), _csv_cell(row.recipient), _csv_cell(row.status), _csv_cell(row.created_at.isoformat())])
-            return Response(stream.getvalue(), mimetype="text/csv", headers={"Content-Disposition": "attachment; filename=communications.csv"})
+            csv_content = stream.getvalue()
+            if len(csv_content.encode("utf-8")) > 20 * 1024 * 1024:
+                return jsonify({
+                    "error": "export_size_limit_exceeded",
+                    "message": "The generated CSV exceeds the maximum permitted size.",
+                }), 413
+            generated_at = datetime.now(timezone.utc)
+            data_period = [
+                row.created_at for row in rows if row.created_at is not None
+            ]
+            user = current_user_fn()
+            user_id = str(
+                getattr(user, "user_id", None)
+                or getattr(user, "id", None)
+                or getattr(user, "client_id", None)
+                or ""
+            ).strip()
+            if not user_id:
+                return jsonify({
+                    "error": "authenticated_actor_required",
+                    "message": "A verified export requester could not be identified.",
+                }), 403
+            persist_audit_event(
+                session,
+                ActionAuditRecord(
+                    tenant_id=organization_tenant_id,
+                    actor=user_id,
+                    actor_id=user_id,
+                    actor_type="user",
+                    action="report.export_generated",
+                    category="operations",
+                    outcome="success",
+                    resource_type="communications_export",
+                    resource_id=f"export_{uuid.uuid4().hex}",
+                    idempotency_key=f"communications-export:{uuid.uuid4().hex}",
+                    details={
+                        "filters": {},
+                        "period_start": (
+                            min(data_period).isoformat() if data_period else None
+                        ),
+                        "period_end": (
+                            max(data_period).isoformat() if data_period else None
+                        ),
+                        "generated_at": generated_at.isoformat(),
+                        "row_count": len(rows),
+                        "format": "csv",
+                    },
+                ),
+                event_type="report.export_generated",
+            )
+            session.commit()
+            return Response(
+                csv_content,
+                mimetype="text/csv",
+                headers={
+                    "Content-Disposition": (
+                        f"attachment; filename=communications-{generated_at:%Y%m%dT%H%M%SZ}.csv"
+                    ),
+                    "Cache-Control": "private, no-store",
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
         finally:
             session.close()
 

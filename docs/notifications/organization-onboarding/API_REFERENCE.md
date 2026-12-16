@@ -1,0 +1,3 @@
+# API reference
+
+Routes are mounted under `/auth/onboarding`. Relevant existing operations include application review, authenticated provisioning status (`GET /admin/organizations/{organization_id}/provisioning`), email replay operations, and admin retry (`POST /admin/organizations/{organization_id}/provisioning/retry`). Review and retry require `manage:all_tenants`. Approval with verified organization state returns `202` and provisioning job state is reported independently. Retry returns `202` for a queued cycle, `200` for completed/already completed, and conflict for ineligible applications. Responses contain safe error codes, not provider diagnostics.

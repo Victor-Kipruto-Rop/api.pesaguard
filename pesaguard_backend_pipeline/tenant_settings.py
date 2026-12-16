@@ -13,7 +13,8 @@ from typing import Any, Dict
 from flask import Blueprint, jsonify, request, g
 
 from pesaguard_backend_pipeline.alerting_service import AlertingService
-from pesaguard_backend_pipeline.rbac import PERM_MANAGE_SETTINGS, PERM_VIEW_SETTINGS, enforce_permission, has_permission
+from pesaguard.modules.identity.auth_rbac import AuthRBAC, AuthenticationUnavailable
+from pesaguard_backend_pipeline.rbac import PERM_MANAGE_SETTINGS, PERM_VIEW_SETTINGS
 from pesaguard_backend_pipeline.security_helpers import is_payload_within_limit, sanitize_error_message
 from pesaguard_backend_pipeline.tenant_settings_store import TenantSettingsStore
 
@@ -23,21 +24,29 @@ settings_bp = Blueprint("settings_api", __name__, url_prefix="/api/v1/settings")
 settings_store = TenantSettingsStore()
 
 
-def _get_current_context() -> tuple[str, str]:
-    """Helper to extract tenant_id and role from request context or fallback."""
+def _get_current_context(required_permission: str):
+    """Return authenticated tenant context after checking canonical RBAC."""
     user = getattr(g, "user", None)
-    tenant_id = getattr(g, "tenant_id", None) or request.headers.get("X-Tenant-ID") or "default"
-    role = getattr(user, "role", "viewer") if user else "admin"
-    return tenant_id, role
+    if user is None:
+        return None, (jsonify({"error": "unauthorized", "message": "Authentication is required."}), 401)
+    tenant_id = getattr(user, "tenant_id", None)
+    if not isinstance(tenant_id, str) or not tenant_id.strip():
+        return None, (jsonify({"error": "unauthorized", "message": "Authenticated tenant context is required."}), 401)
+    try:
+        if not AuthRBAC.check_permission(user, required_permission):
+            return None, (jsonify({"error": "forbidden", "message": "Insufficient permissions for this action."}), 403)
+    except AuthenticationUnavailable:
+        return None, (jsonify({"error": "authorization_unavailable", "message": "Authorization is temporarily unavailable."}), 503)
+    return (tenant_id, user), None
 
 
 @settings_bp.route("", methods=["GET"])
 def get_tenant_settings():
     """Retrieve full merged settings configuration for the active tenant."""
-    tenant_id, role = _get_current_context()
-
-    if not has_permission(role, PERM_VIEW_SETTINGS):
-        return jsonify({"error": "forbidden", "message": "Insufficient permissions to view settings."}), 403
+    context, error = _get_current_context(PERM_VIEW_SETTINGS)
+    if error:
+        return error
+    tenant_id, _user = context
 
     try:
         cfg = settings_store.get(tenant_id)
@@ -60,12 +69,11 @@ def update_tenant_settings():
     if not is_payload_within_limit(request):
         return jsonify({"error": "payload_too_large", "message": "Request payload exceeds size limit."}), 413
 
-    tenant_id, role = _get_current_context()
-
-    try:
-        enforce_permission(role, PERM_MANAGE_SETTINGS, tenant_id=tenant_id)
-    except PermissionError as exc:
-        return jsonify({"error": "forbidden", "message": str(exc)}), 403
+    context, error = _get_current_context(PERM_MANAGE_SETTINGS)
+    if error:
+        return error
+    tenant_id, user = context
+    role = ",".join(getattr(user, "roles", []) or [])
 
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict):
@@ -89,12 +97,10 @@ def update_tenant_settings():
 @settings_bp.route("/test-alert", methods=["POST"])
 def trigger_test_alert():
     """Send a test verification notification to tenant's configured alert channels."""
-    tenant_id, role = _get_current_context()
-
-    try:
-        enforce_permission(role, PERM_MANAGE_SETTINGS, tenant_id=tenant_id)
-    except PermissionError as exc:
-        return jsonify({"error": "forbidden", "message": str(exc)}), 403
+    context, error = _get_current_context(PERM_MANAGE_SETTINGS)
+    if error:
+        return error
+    tenant_id, _user = context
 
     payload = request.get_json(silent=True) or {}
     target_channel = payload.get("channel")  # Optional override: 'slack', 'sms', 'email'

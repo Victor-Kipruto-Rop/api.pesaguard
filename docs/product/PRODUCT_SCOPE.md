@@ -6,14 +6,16 @@ This document satisfies requirements **SCOPE-1** through **SCOPE-4** from Addend
 
 ## Current scope (SCOPE-1)
 
-**PesaGuard reconciles M-Pesa transactions via the Safaricom Daraja API only.**
+**PesaGuard records and reconciles inbound M-Pesa C2B transaction data. It does not initiate, authorize, or control payments.**
 
 | In scope | Out of scope (pilot) |
 |---|---|
-| M-Pesa C2B/B2C webhook ingestion | Airtel Money |
-| Daraja transaction status queries | Bank transfer / RTGS reconciliation |
-| Internal-ledger matching (Postgres, Sheets, REST) against M-Pesa records | Card payments, PayPal, other rails |
-| Anomaly detection on M-Pesa reconciliation gaps | Multi-rail unified payment inbox |
+| Tenant-scoped C2B callback configuration and transaction ingestion | STK Push, B2C, B2B, or reversal initiation |
+| Matching ingested M-Pesa records against a tenant's internal ledger | Daraja Transaction Status queries until the official contract and account permissions are verified |
+| Reconciliation exceptions and anomaly detection based on ingested records | Airtel Money, bank transfer / RTGS, cards, PayPal, and other rails |
+| Historical evidence and callback replay protection | Multi-rail unified payment inbox |
+
+Existing STK Push and operation correlation records are retained for historical evidence. Their legacy callbacks do not enable execution services or make a provider connection eligible for payment initiation. New customer setup accepts only the credentials needed for C2B ingestion and callback registration.
 
 **Timeline for expansion:** No committed date. Expansion is a **separate phase** triggered only by a concrete pilot requirement and re-scoping exercise — not mid-build scope creep (**SCOPE-4**).
 
@@ -30,6 +32,8 @@ This document satisfies requirements **SCOPE-1** through **SCOPE-4** from Addend
 ## Customer-facing statement (SCOPE-2)
 
 > PesaGuard currently monitors and reconciles **M-Pesa (Daraja) transactions only**. If your business also accepts Airtel Money, bank transfers, or other payment methods, those transactions are **not** included in reconciliation or alerting until a future release. Contact us if multi-rail support is a hard requirement — that becomes a separate scoping conversation.
+
+PesaGuard records and reconciles transaction data; it does not initiate payments. Daraja callback registration or a successful connection check does not prove that a live callback was delivered or that a transaction was ingested.
 
 This statement appears in:
 
@@ -64,7 +68,7 @@ class PaymentSourceConnector(ABC):
 |---|---|---|---|
 | Airtel Money | Partner API / file export | Medium–High | Not started |
 | Bank transfers | Statement import / open banking | High | Not started |
-| Additional M-Pesa products | Daraja APIs already partially integrated | Low–Medium | In scope via Daraja |
+| Additional M-Pesa products | Evaluate each official Daraja contract and account permission independently | Unestimated | Not in scope without a separately approved product decision |
 
 ---
 
@@ -81,6 +85,13 @@ class PaymentSourceConnector(ABC):
 ## Validation
 
 Kiswahili scope statements and customer docs should be reviewed by a Kiswahili-speaking user or pilot candidate before being treated as final (*pending real-world input*).
+
+### Integration verification boundary
+
+- Automated tests can verify local configuration, tenant isolation, callback validation, replay behavior, and transaction ingestion logic.
+- A Daraja sandbox callback, provider delivery, and production readiness are **not verified** unless they are exercised in the corresponding authorized environment.
+- Transaction Status remains blocked until its official request/response/callback contract and the PesaGuard account's permissions are confirmed.
+- Connection and service status must distinguish saved credentials, accepted callback registration, and an actually received/processed C2B callback.
 
 ---
 

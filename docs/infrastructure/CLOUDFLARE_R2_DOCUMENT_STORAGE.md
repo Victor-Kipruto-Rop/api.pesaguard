@@ -4,11 +4,25 @@ PesaGuard stores organization onboarding evidence in a private Cloudflare R2 buc
 `PESAGUARD_DOCUMENT_STORAGE=r2`. Documents remain application-encrypted before upload.
 Expected-ledger CSV imports use the same R2 account credentials through the separate
 `PESAGUARD_IMPORT_STORAGE_BACKEND=r2` setting and tenant/source-specific object keys.
-Support-request attachments also use the private bucket under
-`support-case-attachments/<tenant>/<request>/<attachment>` object keys. Every API instance
+Public request-tracker attachments also use the private bucket under
+`public-requests/<tenant>/<request>/<attachment>/<sha256>` object keys. Every API instance
 serving these uploads or downloads must receive the same bucket configuration. The bucket
 must be durable and shared across production instances; local filesystem storage is not a
 production substitute.
+
+Request-tracker uploads are limited to 10 MB and must pass ClamAV scanning before they are
+written to R2. Configure a private ClamAV daemon reachable only from the API network:
+
+```dotenv
+PESAGUARD_CLAMD_HOST=<private ClamAV service hostname>
+PESAGUARD_CLAMD_PORT=3310
+PESAGUARD_CLAMD_TIMEOUT_SECONDS=30
+```
+
+The API uses ClamAV's `INSTREAM` protocol and fails closed: unavailable, invalid, or
+non-clean scanner results are rejected without creating an attachment record or R2 object.
+Do not expose an unauthenticated ClamAV listener to the public internet. Scanner configuration
+is required in every environment where customer uploads are enabled.
 
 Create an R2 API token restricted to the document bucket with object read/write/delete permission.
 For the API-specific systemd deployment profile, configure these server-only

@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterable, Optional
 
 from contract_versioning import validate_contract_version
+from pesaguard.infrastructure.cache.redis import create_redis_client
 
 EVENT_TYPES = frozenset({
     "transaction.created",
@@ -104,15 +105,21 @@ def query_broker_lag(
     """
     from kafka import KafkaConsumer, TopicPartition
 
-    consumer = KafkaConsumer(
-        bootstrap_servers=str(bootstrap_servers).split(","),
-        enable_auto_commit=False,
-        request_timeout_ms=int(timeout_ms),
-        consumer_timeout_ms=int(timeout_ms),
-    )
+    topics = tuple(topics)
     result: Dict[str, Dict[str, int]] = {}
-    try:
-        for group in groups:
+    request_timeout = max(1000, int(timeout_ms))
+    session_timeout = min(10_000, request_timeout - 1)
+    for group in groups:
+        consumer = KafkaConsumer(
+            bootstrap_servers=str(bootstrap_servers).split(","),
+            group_id=group,
+            enable_auto_commit=False,
+            request_timeout_ms=request_timeout,
+            session_timeout_ms=session_timeout,
+            heartbeat_interval_ms=min(3000, session_timeout // 3),
+            consumer_timeout_ms=request_timeout,
+        )
+        try:
             group_lags: Dict[str, int] = {}
             for topic in topics:
                 partitions = consumer.partitions_for_topic(topic) or set()
@@ -127,9 +134,9 @@ def query_broker_lag(
                     )
             if group_lags:
                 result[group] = group_lags
-        return result
-    finally:
-        consumer.close()
+        finally:
+            consumer.close()
+    return result
 
 
 def admin_client_lag(
@@ -158,6 +165,7 @@ def admin_client_lag(
         consumer_timeout_ms=int(timeout_ms),
     )
     result: Dict[str, Dict[str, int]] = {}
+    topics = tuple(topics)
     try:
         admin = KafkaAdminClient(
             bootstrap_servers=str(bootstrap_servers).split(","),
@@ -180,8 +188,6 @@ def admin_client_lag(
                             committed = int(offset_meta.offset or 0)
                         elif isinstance(offset_meta, dict):
                             committed = int(offset_meta.get("offset", 0) or 0)
-                        elif offset_meta is None:
-                            committed = consumer.committed(partition) or 0
                         else:
                             committed = 0
                         group_lags[_partition_lag_key(topic, partition.partition)] = max(
@@ -226,7 +232,7 @@ def queue_depth(
             if not topic_partitions:
                 continue
             end_offsets = consumer.end_offsets(topic_partitions)
-            start_offsets = consumer.start_offsets(topic_partitions)
+            start_offsets = consumer.beginning_offsets(topic_partitions)
             depth = 0
             for partition in topic_partitions:
                 start = int(start_offsets.get(partition, 0))
@@ -485,7 +491,12 @@ class EventDeliveryController:
         if state_url:
             try:
                 import redis
-                self._state_client = redis.from_url(state_url, decode_responses=True, socket_connect_timeout=2, socket_timeout=2)
+                self._state_client = create_redis_client(
+                    state_url,
+                    decode_responses=True,
+                    socket_connect_timeout=2,
+                    socket_timeout=2,
+                )
                 self._state_client.ping()
                 self._load_durable_state()
             except Exception as exc:

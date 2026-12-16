@@ -64,6 +64,9 @@ financial traffic on the basis of this tracker.
 
 ## Phase 3 — API, callbacks, and transaction integrity
 
+- [x] Run focused API boundary/security, authorization, idempotency, webhook,
+  and M-Pesa tests: 85 passed, 1 Redis-dependent test skipped; external Redis
+  verification remains outstanding.
 - [ ] Verify API-key entropy, one-time display, hashing, scopes, expiry, rotation,
   and revocation.
 - [ ] Verify per-tenant/per-key rate limits and production fail-closed behavior.
@@ -127,6 +130,20 @@ financial traffic on the basis of this tracker.
 
 ## Current evidence and blockers
 
+- Infrastructure/DR focused verification on 2026-12-05: production startup
+  validation now rejects PostgreSQL URLs without `sslmode=require`,
+  `verify-ca`, or `verify-full`; backup/restore and WAL/restore drills pass
+  hermetic suites (7 disaster-recovery tests and 20 backup/DR tests), and
+  monitoring exposes memory, disk, pool, Redpanda lag, and backup metrics.
+  Enabling live PostgreSQL TLS certificates, managed database/Redis/Redpanda,
+  off-site encrypted backups, timed restoration, regional failover, and
+  rollback evidence remain environment tasks, not code assumptions.
+- A focused API/integration security pass added bounded handling for unknown-length
+  request bodies, staging fail-closed rate limiting, strict transaction-create
+  field allowlisting, trusted organization binding for machine identities, and
+  sanitized webhook/on-call error reporting. The focused security and OpenAPI
+  contract tests passed; the broader route authorization, distributed-service,
+  provider, and deployment verification items below remain incomplete.
 - Repository's existing production certification document reports production
   status as NOT VERIFIED and lists CI billing, staging configuration, secret
   management, and integration/recovery verification as gates.
@@ -149,3 +166,24 @@ financial traffic on the basis of this tracker.
   blocked by a malformed `SENTRY_DSN`.
 - A production release requires resolving those environment blockers and running
   the required deployment and integration checks.
+- Audit-trail focused verification on 2026-12-05: `test_action_audit.py`,
+  transaction route tests, and targeted dashboard tests for legacy audit-feed
+  access, Super Admin request-management actions, action-ledger access, and
+  export privacy passed (70 tests); Ruff passed for the changed Python files.
+  A wider combined run also exposed an existing dashboard setup-status fixture failure
+  caused by duplicate organization membership data; this is outside the audit
+  changes and remains unresolved. PostgreSQL migration behavior, production
+  signing-key provisioning, immutable storage durability, and deployment
+  verification remain unverified.
+- Global enforcement regression pass on 2026-12-05: default-deny/authorization
+  (27 tests), tenant/financial/lifecycle/migration integrity (31 tests), audit
+  and traceability (16 passed, 1 skipped), idempotency/concurrency (5 passed,
+  6 skipped), scheduled workflows (15 tests), workflow APIs (35 tests),
+  fail-closed/release controls (19 tests), and tenant-scoped exports and
+  reconciliation (6 tests) passed. This found and fixed duplicate conflicting
+  audit entries for scheduled reconciliation, aligned investigation notifications
+  with initial assignment state, and brought fixtures in line with organization
+  ownership and MFA requirements. PostgreSQL concurrency cases were skipped
+  because `PESAGUARD_POSTGRES_TEST_URL` is not configured. This focused pass
+  does not complete the route-by-route object-authorization inventory or
+  production verification.

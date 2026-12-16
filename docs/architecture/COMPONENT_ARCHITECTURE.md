@@ -58,7 +58,9 @@ Responsibilities:
 
 ### 5. Policy, security, and tenant governance
 
-Implemented by `auth_rbac.py`, `rbac.py`, `security_helpers.py`, `tenant_settings.py`, and related modules.
+Implemented by canonical `core/security/request_security.py`, identity/RBAC,
+`tenant_settings.py`, and related modules; `security_helpers.py` remains a
+legacy compatibility import.
 
 Responsibilities:
 - authenticate callers and validate permissions
@@ -77,7 +79,10 @@ Responsibilities:
 
 ### 7. Observability and operations
 
-Implemented by `logging_utils.py`, `metrics.py`, `observability.py`, `health.py`, and tracing helpers.
+Health, metrics, and structured logging are implemented under
+`src/pesaguard/infrastructure/observability/`; prior pipeline paths remain
+compatibility imports. Trace initialization remains in the existing
+per-process observability setup.
 
 Responsibilities:
 - emit structured logs, metrics, and traces

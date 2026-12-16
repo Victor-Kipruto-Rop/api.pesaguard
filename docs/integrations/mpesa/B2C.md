@@ -1,6 +1,8 @@
 # B2C
 
 > Design and operating reference for **Integrations / Mpesa / B2C**.
+>
+> **Status: out of product scope.** PesaGuard does not initiate B2C disbursements. This document is retained as historical design context only; it is not an enablement or deployment guide. Existing callbacks are accepted only when they match a previously persisted, tenant-scoped legacy correlation. See [PRODUCT_SCOPE.md](../../product/PRODUCT_SCOPE.md).
 
 ## Purpose
 
@@ -8,7 +10,7 @@ This document defines the role of **B2C** within PesaGuard. It provides a durabl
 
 ## Current position
 
-PesaGuard currently runs a Flask and SQLAlchemy backend with PostgreSQL as the production store, Redis and RQ for asynchronous work, Kafka for event transport, and Alembic for schema migration. M-Pesa/Daraja is the active payment scope. Capabilities described here must be marked as implemented, in progress, or planned rather than implied.
+PesaGuard's active Daraja product scope is inbound C2B transaction ingestion and reconciliation. B2C initiation, credentials, service activation, and new request creation are not supported.
 
 ## Design principles
 

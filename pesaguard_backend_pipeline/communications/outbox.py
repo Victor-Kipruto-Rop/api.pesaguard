@@ -59,6 +59,26 @@ def claim_entries(session: Session, *, worker_id: str, limit: int = 50, lease_se
     entries = query.all()
     expiry = now + timedelta(seconds=lease_seconds)
     for entry in entries:
+        if entry.status == "leased":
+            notification = session.query(CommunicationNotification).filter_by(
+                id=entry.notification_id,
+                tenant_id=entry.tenant_id,
+            ).one()
+            secure_reminder = notification.template_id in {
+                "email.secure.verification_reminder",
+                "email.secure.invitation_expiring",
+            }
+            if secure_reminder:
+                notification.provider_outcome = "outcome_unknown"
+                notification.provider_outcome_at = now
+                notification.provider_reconciliation_due_at = now
+                notification.last_provider_error_code = "WORKER_LEASE_EXPIRED"
+                notification.updated_at = now
+            entry.last_error = (
+                "worker lease expired; provider submission outcome is unknown"
+                if secure_reminder
+                else "worker lease expired; notification will be retried"
+            )
         entry.status = "leased"
         entry.leased_by = worker_id
         entry.lease_expires_at = expiry

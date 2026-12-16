@@ -7,7 +7,7 @@ so seeds represent assignment through ``assignee`` rather than ``status``.
 
 All endpoints under test require authentication
 (``PESAGUARD_API_AUTH_REQUIRED`` defaults to on), so every request carries a
-Bearer token for an ``operations``-role user scoped to the seeded tenant.
+Bearer token for an owner scoped to the seeded tenant.
 """
 
 import importlib
@@ -52,7 +52,7 @@ def test_client(monkeypatch):
                         id="features-admin",
                         tenant_id="default",
                         username="features-admin",
-                        roles=["operations"],
+                        roles=["owner"],
                         permissions=[],
                         status="active",
                         authorization_version=1,
@@ -62,6 +62,7 @@ def test_client(monkeypatch):
                         id="test-1",
                         trans_id="txn-001",
                         tenant_id="default",
+                        source_type="operational",
                         anomaly_type="duplicate",
                         severity="critical",
                         status="needs_review",
@@ -73,6 +74,7 @@ def test_client(monkeypatch):
                         id="test-2",
                         trans_id="txn-002",
                         tenant_id="default",
+                        source_type="operational",
                         anomaly_type="amount_mismatch",
                         severity="warning",
                         status="needs_review",
@@ -85,6 +87,7 @@ def test_client(monkeypatch):
                         id="test-3",
                         trans_id="txn-003",
                         tenant_id="default",
+                        source_type="operational",
                         anomaly_type="missing_transaction",
                         severity="critical",
                         status="resolved",
@@ -102,13 +105,13 @@ def test_client(monkeypatch):
             user_id="features-admin",
             username="features-admin",
             tenant_id="default",
-            roles=["operations"],
+            roles=["owner"],
         )
         seed_account(
             app_2.SessionLocal,
             user_id="features-admin",
             tenant_id="default",
-            roles=["operations"],
+            roles=["owner"],
         )
         auth_headers = {"Authorization": f"Bearer {token}"}
 
@@ -243,6 +246,46 @@ def test_bulk_assign(test_client):
         assert entry.details["assignee"] == "john_doe"
     finally:
         session.close()
+
+
+def test_bulk_assign_skips_other_tenants(test_client):
+    client, auth_headers = test_client
+    import app_2
+
+    session = app_2.SessionLocal()
+    try:
+        session.add(app_2.Discrepancy(
+            id="other-tenant-incident",
+            trans_id="txn-other",
+            tenant_id="tenant-other",
+            source_type="operational",
+            anomaly_type="duplicate",
+            severity="critical",
+            status="needs_review",
+            resolved=False,
+            detected_at=datetime.now(timezone.utc),
+        ))
+        session.commit()
+    finally:
+        session.close()
+
+    response = client.post(
+        "/incidents/bulk-assign",
+        json={
+            "ids": ["test-1", "other-tenant-incident"],
+            "assignee": "authorized-operator",
+        },
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()["updated"] == 1
+    assert response.get_json()["skipped_ids"] == ["other-tenant-incident"]
+    with app_2.SessionLocal() as session:
+        other_tenant_incident = session.query(app_2.Discrepancy).filter_by(
+            id="other-tenant-incident"
+        ).one()
+        assert other_tenant_incident.assignee is None
 
 
 def test_search_incidents(test_client):

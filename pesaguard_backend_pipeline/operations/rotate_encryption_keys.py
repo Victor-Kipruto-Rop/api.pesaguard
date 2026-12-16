@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from pesaguard_backend_pipeline.app_4_advanced_features import SessionLocal
-from pesaguard_backend_pipeline.data_protection import encrypt_value, rotate_encrypted_value, rotate_encrypted_values
-from pesaguard_backend_pipeline.models import OIDCProvider, PaymentProvider, UserAccount
+from pesaguard_backend_pipeline.data_protection import rotate_encrypted_values
+from pesaguard_backend_pipeline.models import PaymentProvider, UserAccount
 from pesaguard_backend_pipeline.provider_management_service import ProviderManagementService
 
 
@@ -38,38 +38,14 @@ def rotate_encryption_keys() -> dict[str, int]:
         for tenant_id, provider_id in provider_ids
     )
 
-    oidc_session = SessionLocal()
-    rotated_oidc_providers = 0
-    try:
-        for provider in oidc_session.query(OIDCProvider).yield_per(100):
-            secret = provider.client_secret
-            if not secret:
-                continue
-            rotated_secret = (
-                rotate_encrypted_value(secret)
-                if secret.startswith("enc:v1:")
-                else encrypt_value(secret)
-            )
-            if rotated_secret != secret:
-                provider.client_secret = rotated_secret
-                rotated_oidc_providers += 1
-        oidc_session.commit()
-    except Exception:
-        oidc_session.rollback()
-        raise
-    finally:
-        oidc_session.close()
-
     return {
         "users": rotated_users,
         "providers": rotated_providers,
-        "oidc_providers": rotated_oidc_providers,
     }
 
 
 if __name__ == "__main__":
     result = rotate_encryption_keys()
     print(
-        f"Re-encrypted {result['users']} user records, {result['providers']} payment providers, "
-        f"and {result['oidc_providers']} OIDC providers."
+        f"Re-encrypted {result['users']} user records and {result['providers']} payment providers."
     )

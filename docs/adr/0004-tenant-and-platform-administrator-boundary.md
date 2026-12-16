@@ -1,0 +1,5 @@
+# Keep tenant and platform administration separate
+
+PesaGuard assigns every standalone account a unique tenant at signup and grants its creator the tenant `owner` role; invitation signups use the tenant and role from the validated invitation. The canonical roles are `owner`, `super-admin`, `analyst`, and `auditor`. Owner administers one tenant, Super Admin manages platform-wide resources and multiple tenants, Analyst reads operational and financial data for analysis, and Auditor has read-only access including audit evidence.
+
+Cross-tenant administration belongs only to explicitly provisioned `super-admin` principals with the canonical `manage:all_tenants` permission. Tenant invitations and tenant-scoped IAM bindings cannot grant Super Admin. Custom roles are disabled so database-defined permissions cannot broaden this role model. Legacy role names map to the closest canonical role; unknown account, membership, invitation, or API-key role values map to Auditor. The canonical-role migration increments account authorization versions and clears stored permission snapshots so stale claims cannot survive the change. Shared-tenant records are not split automatically.

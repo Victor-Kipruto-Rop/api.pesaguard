@@ -8,7 +8,7 @@ This document defines the role of **Overview** within PesaGuard. It provides a d
 
 ## Current position
 
-PesaGuard currently runs a Flask and SQLAlchemy backend with PostgreSQL as the production store, Redis and RQ for asynchronous work, Kafka for event transport, and Alembic for schema migration. M-Pesa/Daraja is the active payment scope. Capabilities described here must be marked as implemented, in progress, or planned rather than implied.
+The supported Daraja capability is tenant-scoped C2B transaction ingestion and reconciliation. PesaGuard does not initiate payments. Setup, local verification evidence, current blockers, and verification limits are tracked in [IMPLEMENTATION_STATUS.md](./IMPLEMENTATION_STATUS.md).
 
 ## Design principles
 

@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional
 # implementations (dq_rules) and the orchestrator so there is one allowlist.
 DQ_CURRENCY_CODES = frozenset({"KES", "USD"})
 DQ_PROVIDER_ALLOWLIST = frozenset({"mpesa", "safaricom", "daraja"})
+QUALITY_RULE_VERSION = "transaction-v2"
 
 LINEAGE_KEYS = ("lineage_id", "tenant_id", "event_id", "transaction_id", "provider_id")
 
@@ -46,6 +47,7 @@ class DataQualityResult:
     lineage_id: str
     schema_version: Optional[str] = None
     pipeline_version: Optional[str] = None
+    quality_rule_version: str = QUALITY_RULE_VERSION
     failures: List[DataQualityFailure] = field(default_factory=list)
     raw_payload_hash: Optional[str] = None
     profile: Optional[Dict[str, Any]] = None
@@ -108,6 +110,7 @@ class DataQualityResult:
             "lineage_id": self.lineage_id,
             "schema_version": self.schema_version,
             "pipeline_version": self.pipeline_version,
+            "quality_rule_version": self.quality_rule_version,
             "failures": [self._failure_dict(f) for f in self.failures],
             "dimension_scores": self.dimension_scores,
             "dimension_status": self.dimension_status,
@@ -191,12 +194,15 @@ def run_data_quality(
     lineage_id = lineage.lineage_id
 
     from dq_rules import (
+        _rule_amount_consistent,
         _rule_amount_positive,
         _rule_currency_valid,
         _rule_provider_valid,
         _rule_reference_valid,
+        _rule_timestamp_valid,
         _rule_schema_version_present,
         _rule_tenant_context_present,
+        _rule_transaction_type_valid,
         _rule_transaction_id_not_null,
     )
 
@@ -204,9 +210,12 @@ def run_data_quality(
     rules = [
         _rule_transaction_id_not_null,
         _rule_amount_positive,
+        _rule_amount_consistent,
         _rule_currency_valid,
         _rule_provider_valid,
+        _rule_transaction_type_valid,
         _rule_reference_valid,
+        _rule_timestamp_valid,
         _rule_tenant_context_present,
         _rule_schema_version_present,
     ]
@@ -230,6 +239,7 @@ def run_data_quality(
         lineage_id=lineage_id,
         schema_version=schema_version,
         pipeline_version=pipeline_version,
+        quality_rule_version=QUALITY_RULE_VERSION,
         failures=failures,
         raw_payload_hash=raw_payload_hash,
         profile=profile,
@@ -250,6 +260,7 @@ def dq_report(result: DataQualityResult) -> Dict[str, Any]:
         "provider_id": result.provider_id,
         "schema_version": result.schema_version,
         "pipeline_version": result.pipeline_version,
+        "quality_rule_version": result.quality_rule_version,
     }
 
 

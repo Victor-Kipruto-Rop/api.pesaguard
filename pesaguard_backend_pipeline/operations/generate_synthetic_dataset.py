@@ -16,8 +16,7 @@ BACKEND = Path(__file__).resolve().parents[1]
 if str(BACKEND) not in sys.path:
     sys.path.insert(0, str(BACKEND))
 
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
+from pesaguard.infrastructure.database import create_database_engine, create_session_factory
 
 from environment import runtime_environment
 from models import (
@@ -64,7 +63,7 @@ def build_dataset(session_factory):
                 tenant_id=TENANT_ID,
                 username="synthetic-admin",
                 email="synthetic-admin@example.test",
-                roles=["admin"],
+                roles=["owner"],
                 permissions=[],
                 attributes={"synthetic": True},
                 status="active",
@@ -85,6 +84,7 @@ def build_dataset(session_factory):
                 id=f"txn_synthetic_{index:04d}",
                 trans_id=transaction_id,
                 tenant_id=TENANT_ID,
+                organization_id=ORGANIZATION_ID,
                 provider_account_id=SHORTCODE,
                 provider="mpesa",
                 idempotency_key=f"synthetic:transid:{transaction_id}",
@@ -153,6 +153,8 @@ def build_dataset(session_factory):
                     id=f"synthetic-discrepancy-{index:04d}",
                     trans_id=transaction_id,
                     tenant_id=TENANT_ID,
+                    source_type="transaction",
+                    source_transaction_id=transaction.id,
                     anomaly_type=anomaly[0],
                     status=anomaly[2],
                     severity=anomaly[1],
@@ -179,6 +181,7 @@ def build_dataset(session_factory):
             ImportJob(
                 id="imp-synthetic-001",
                 tenant_id=TENANT_ID,
+                organization_id=ORGANIZATION_ID,
                 source="expected_ledger",
                 filename="synthetic-ledger.csv",
                 file_format="csv",
@@ -209,13 +212,16 @@ def build_dataset(session_factory):
                 ExpectedLedgerEntry(
                     id=f"expected_synthetic_{index:04d}",
                     tenant_id=TENANT_ID,
+                    organization_id=ORGANIZATION_ID,
                     import_id="imp-synthetic-001",
                     row_number=index,
                     expected_reference=f"ledger-synthetic-{index:04d}",
+                    expected_reference_normalized=f"LEDGER-SYNTHETIC-{index:04d}",
                     expected_amount=amount,
                     currency="KES",
                     payer_phone=f"254700{index:06d}",
                     expected_at=now - timedelta(minutes=index * 3),
+                    due_at=(now - timedelta(minutes=index * 3)).date(),
                 )
             )
 
@@ -300,10 +306,14 @@ def main() -> int:
     if not database_url:
         raise RuntimeError("DATABASE_URL must explicitly target the disposable test database")
 
-    engine = create_engine(database_url, pool_pre_ping=True)
+    engine = create_database_engine(
+        database_url,
+        pool_pre_ping=True,
+        sqlite_pool_mode="sqlalchemy_default",
+    )
     try:
         Base.metadata.create_all(engine)
-        build_dataset(sessionmaker(bind=engine, expire_on_commit=False))
+        build_dataset(create_session_factory(engine, expire_on_commit=False))
         print(json.dumps({
             "tenant_id": TENANT_ID,
             "transactions": 50,

@@ -21,6 +21,36 @@ def test_flat_callback_preserves_amount_as_exact_decimal_text():
     assert extract_canonical_event(payload)["TransAmount"] == "90071992547409.93"
 
 
+def test_flat_callback_accepts_unavailable_or_masked_customer_fields():
+    payload = _flat_payload()
+    payload.pop("MSISDN")
+    payload.pop("TransactionType")
+    payload.update({
+        "FirstName": "Ada",
+        "InvoiceNumber": "INV-42",
+        "ThirdPartyTransID": "external-42",
+        "OrgAccountBalance": "1000.25",
+    })
+
+    assert validate_daraja_payload(payload) == (True, "")
+    canonical = extract_canonical_event(payload)
+    assert canonical["MSISDN"] == ""
+    assert canonical["TransactionType"] == "C2B"
+
+    payload["MSISDN"] = "2547****0000"
+    assert validate_daraja_payload(payload) == (True, "")
+
+
+def test_flat_callback_rejects_malformed_unmasked_phone():
+    payload = _flat_payload()
+    payload["MSISDN"] = "0700000000"
+
+    assert validate_daraja_payload(payload) == (
+        False,
+        "MSISDN must be a valid Kenyan mobile number or a masked value",
+    )
+
+
 def test_malformed_nested_callbacks_return_validation_errors_not_exceptions():
     for payload in (
         {"Body": {"stkCallback": None}},

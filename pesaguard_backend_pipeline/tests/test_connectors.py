@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import requests
 import pytest
 
+import base_connector
 from base_connector import (
     ConnectorConfigurationError,
     ConnectorUnavailableError,
@@ -25,6 +26,7 @@ class FakeEventStore:
         payload,
         *,
         tenant_id,
+        organization_id,
         idempotency_key_override,
         provenance_required=False,
     ):
@@ -35,8 +37,14 @@ def test_connectors_share_the_same_lifecycle_and_emit_contract():
     service = IngestionService(FakeEventStore())
     connector = get_connector("safaricom-api", service, {"enabled": True})
     results = connector.ingest(
-        {"data": {"transactionId": "SF-1", "amount": "12.50", "accountId": "acct-1"}},
+        {"data": {
+            "transactionId": "SF-1",
+            "amount": "12.50",
+            "accountId": "acct-1",
+            "transactionTime": "2026-09-23T18:29:54Z",
+        }},
         tenant_id="tenant-a",
+        organization_id="org-a",
     )
     assert len(results) == 1
     assert results[0].result is ProcessResult.STORED
@@ -137,6 +145,33 @@ def test_postgres_connector_returns_decimal_records_and_bounds_candidates(monkey
     assert observed["parameters"]["limit"] == 5000
     assert "LIMIT :limit" in observed["query"]
     assert observed["parameters"]["lower_amount"] == Decimal("12.20")
+
+
+def test_postgres_connector_builds_one_engine_through_shared_database_seam(monkeypatch):
+    observed = {}
+    engine = object()
+
+    def build_engine(database_url, **kwargs):
+        observed["database_url"] = database_url
+        observed["kwargs"] = kwargs
+        return engine
+
+    monkeypatch.setattr(base_connector, "create_database_engine", build_engine)
+    monkeypatch.setenv("CONNECTOR_DB_POOL_SIZE", "3")
+    monkeypatch.setenv("CONNECTOR_DB_MAX_OVERFLOW", "4")
+    connector = PostgresConnector("postgresql://ledger.invalid/test")
+
+    assert connector._get_engine() is engine
+    assert connector._get_engine() is engine
+    assert observed == {
+        "database_url": "postgresql://ledger.invalid/test",
+        "kwargs": {
+            "pool_size": 3,
+            "max_overflow": 4,
+            "connect_timeout": None,
+            "sqlite_pool_mode": "sqlalchemy_default",
+        },
+    }
 
 
 def test_missing_postgres_connection_is_not_a_successful_empty_result():

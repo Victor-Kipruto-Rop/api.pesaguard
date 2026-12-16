@@ -48,6 +48,61 @@ class ResendEmailProvider(ProviderAdapter):
             raise PermanentCommunicationError("recipient is not a valid email address", code="INVALID_RECIPIENT")
         return normalized
 
+    def get_email(self, provider_message_id: str) -> dict[str, Any]:
+        """Retrieve a sent email by its provider ID using the official Resend API."""
+        if not isinstance(provider_message_id, str) or not re.fullmatch(
+            r"[A-Za-z0-9-]{1,128}",
+            provider_message_id,
+        ):
+            raise PermanentCommunicationError(
+                "provider message ID is invalid",
+                code="INVALID_PROVIDER_MESSAGE_ID",
+            )
+        try:
+            response = self.http.get(
+                f"https://api.resend.com/emails/{provider_message_id}",
+                headers={
+                    "Authorization": "Bearer " + self.api_key,
+                    "Accept": "application/json",
+                },
+                timeout=self.timeout,
+            )
+        except requests.Timeout as exc:
+            raise TransientCommunicationError(
+                "Resend reconciliation timed out",
+                code="PROVIDER_RECONCILIATION_TIMEOUT",
+            ) from exc
+        except requests.RequestException as exc:
+            raise TransientCommunicationError(
+                "Resend reconciliation request failed",
+                code="PROVIDER_RECONCILIATION_REQUEST_ERROR",
+            ) from exc
+        if response.status_code == 404:
+            return {"found": False, "id": provider_message_id}
+        if not 200 <= response.status_code < 300:
+            code = "PROVIDER_RECONCILIATION_UNAVAILABLE"
+            if response.status_code in {401, 403}:
+                code = "PROVIDER_NOT_CONFIGURED"
+            elif response.status_code == 429:
+                code = "PROVIDER_RATE_LIMITED"
+            raise TransientCommunicationError(
+                "Resend reconciliation was rejected",
+                code=code,
+            )
+        try:
+            body = response.json()
+        except ValueError as exc:
+            raise TransientCommunicationError(
+                "Resend reconciliation returned invalid JSON",
+                code="PROVIDER_RECONCILIATION_INVALID_RESPONSE",
+            ) from exc
+        if not isinstance(body, dict):
+            raise TransientCommunicationError(
+                "Resend reconciliation returned an invalid response",
+                code="PROVIDER_RECONCILIATION_INVALID_RESPONSE",
+            )
+        return {"found": True, **body}
+
     @staticmethod
     def _render_html(subject: str, message: str, variables: dict[str, Any]) -> str:
         explicit_html = variables.get("html")

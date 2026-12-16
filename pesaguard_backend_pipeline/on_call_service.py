@@ -7,6 +7,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from models import OnCallRotation
@@ -38,7 +39,10 @@ def _parse_iso_datetime(val: Any) -> Optional[datetime]:
         dt = datetime.fromisoformat(text)
         return _ensure_utc(dt)
     except ValueError as exc:
-        logger.warning("Failed to parse ISO datetime string '%s': %s", val, exc)
+        logger.warning(
+            "Failed to parse on-call datetime (error_type=%s)",
+            type(exc).__name__,
+        )
         return None
 
 
@@ -233,7 +237,7 @@ class OnCallService:
         created = []
         errors = []
 
-        for data in rotations_data:
+        for index, data in enumerate(rotations_data):
             try:
                 result = self.create_rotation(
                     tenant_id=tenant_id,
@@ -246,13 +250,21 @@ class OnCallService:
                     escalation_level=data.get("escalation_level", 1),
                 )
                 created.append(result)
-            except Exception as exc:
+            except (KeyError, TypeError, ValueError, SQLAlchemyError) as error:
                 try:
                     self.session.rollback()
-                except Exception:
-                    pass
-                logger.error("Failed creating bulk rotation entry: %s", exc)
-                errors.append({"data": data, "error": str(exc)})
+                except SQLAlchemyError as rollback_error:
+                    logger.error(
+                        "Bulk rotation rollback failed (error_type=%s)",
+                        type(rollback_error).__name__,
+                    )
+                    raise
+                logger.error(
+                    "Failed creating bulk rotation entry (index=%s, error_type=%s)",
+                    index,
+                    type(error).__name__,
+                )
+                errors.append({"index": index, "error": "rotation_entry_failed"})
 
         return {
             "created": len(created),
@@ -309,16 +321,16 @@ class OnCallService:
                 sms_ok = send_sms_alert(discrepancy_payload)
                 notifications_sent.append({"channel": "sms", "status": "sent" if sms_ok else "failed"})
             except Exception as exc:
-                logger.error("SMS dispatch exception for %s: %s", operator_phone, exc)
-                notifications_sent.append({"channel": "sms", "status": "error", "error": str(exc)})
+                logger.error("SMS dispatch failed (error_type=%s)", type(exc).__name__)
+                notifications_sent.append({"channel": "sms", "status": "error", "error": "delivery_failed"})
 
         if operator_email:
             try:
                 email_ok = send_email_alert(discrepancy_payload)
                 notifications_sent.append({"channel": "email", "status": "sent" if email_ok else "failed"})
             except Exception as exc:
-                logger.error("Email dispatch exception for %s: %s", operator_email, exc)
-                notifications_sent.append({"channel": "email", "status": "error", "error": str(exc)})
+                logger.error("Email dispatch failed (error_type=%s)", type(exc).__name__)
+                notifications_sent.append({"channel": "email", "status": "error", "error": "delivery_failed"})
 
         logger.info(
             "Escalation notification dispatched to %s (level %d) for incident_id=%s",

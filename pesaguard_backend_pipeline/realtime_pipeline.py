@@ -95,8 +95,12 @@ class RealtimeTransactionPipeline:
 
 def _canonical_from_event(event: EventEnvelope) -> CanonicalTransaction:
     payload = event.payload
+    organization_id = payload.get("organization_id")
+    if not isinstance(organization_id, str) or not organization_id.strip():
+        raise ValueError("Transaction event requires an organization scope")
     return CanonicalTransaction(
         tenant_id=event.tenant_id,
+        organization_id=organization_id.strip(),
         provider=str(payload.get("provider") or "unknown"),
         provider_account_id=str(payload.get("provider_account_id") or payload.get("BusinessShortCode") or "unknown"),
         transaction_id=str(payload.get("transaction_id") or event.aggregate_id),

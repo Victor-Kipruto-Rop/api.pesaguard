@@ -326,6 +326,156 @@
     }
   },
   "paths": {
+    "/transactions/export": {
+      "get": {
+        "operationId": "transactions_export",
+        "tags": [
+          "Transactions"
+        ],
+        "summary": "Export all matching tenant-scoped transactions as CSV",
+        "description": "Returns all matching transaction records, not only the current table page. Customer phones are masked and raw callback payloads are never exported.",
+        "x-required-permission": "read:transactions",
+        "parameters": [
+          {
+            "name": "X-Tenant-ID",
+            "in": "header",
+            "required": false,
+            "description": "Optional when authenticated credentials already establish tenant context.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "filter",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 200
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 200
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "created_at:desc"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 64
+            }
+          },
+          {
+            "name": "transaction_type",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 64
+            }
+          },
+          {
+            "name": "reconciliation_status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "matched",
+                "partial",
+                "mismatch",
+                "unmatched",
+                "pending",
+                "processing",
+                "failed"
+              ]
+            }
+          },
+          {
+            "name": "start_at",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "end_at",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "min_amount",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "max_amount",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "CSV export of all matching transaction records",
+            "content": {
+              "text/csv": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "description": "Transaction export could not be completed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/activity-feed": {
       "get": {
         "operationId": "activity_feed",
@@ -3650,6 +3800,322 @@
         }
       }
     },
+    "/api/v1/action-audit": {
+      "get": {
+        "operationId": "tenant_action_audit",
+        "tags": [
+          "Audit"
+        ],
+        "summary": "Search the authenticated tenant's append-only action audit ledger",
+        "description": "Returns privacy-filtered audit entries scoped to the authenticated tenant. Every successful search is itself written to the ledger. The legacy /api/v1/audit-events endpoint remains a separate business-event feed.",
+        "x-required-permission": "read:audit_logs",
+        "parameters": [
+          {
+            "name": "X-Tenant-ID",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 1
+            }
+          },
+          {
+            "name": "per_page",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 25
+            }
+          },
+          {
+            "name": "action",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "reason",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "maxLength": 4096
+            }
+          },
+          {
+            "name": "category",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "maxLength": 64
+            }
+          },
+          {
+            "name": "outcome",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "maxLength": 32
+            }
+          },
+          {
+            "name": "severity",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "maxLength": 32
+            }
+          },
+          {
+            "name": "actor",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "maxLength": 255
+            }
+          },
+          {
+            "name": "resource_type",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "resource_id",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "maxLength": 255
+            }
+          },
+          {
+            "name": "request_id",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "trace_id",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "correlation_id",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "created_after",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "created_before",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Tenant-scoped audit entries and pagination state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "items",
+                    "page",
+                    "per_page",
+                    "has_more"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "id",
+                          "actor",
+                          "action",
+                          "category",
+                          "outcome",
+                          "severity",
+                          "resource_type",
+                          "resource_id",
+                          "event_hash",
+                          "created_at"
+                        ],
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "actor": {
+                            "type": "string"
+                          },
+                          "action": {
+                            "type": "string"
+                          },
+                          "category": {
+                            "type": "string"
+                          },
+                          "outcome": {
+                            "type": "string"
+                          },
+                          "severity": {
+                            "type": "string"
+                          },
+                          "resource_type": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "resource_id": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "reason": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "event_hash": {
+                            "type": "string"
+                          },
+                          "created_at": {
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          "details": {
+                            "type": "object",
+                            "additionalProperties": true
+                          }
+                        }
+                      }
+                    },
+                    "page": {
+                      "type": "integer"
+                    },
+                    "per_page": {
+                      "type": "integer"
+                    },
+                    "has_more": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "The caller lacks read:audit_logs permission."
+          },
+          "503": {
+            "description": "The audit ledger is unavailable; the query is not treated as successful."
+          }
+        }
+      }
+    },
+    "/api/v1/operations/jobs": {
+      "get": {
+        "operationId": "operations_jobs",
+        "tags": [
+          "Operations"
+        ],
+        "summary": "Return tenant-scoped background job health",
+        "x-required-permission": "read:analytics",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "tenant_id": {
+                      "type": "string"
+                    },
+                    "imports": {
+                      "type": "object"
+                    },
+                    "onboarding_provisioning": {
+                      "type": "object"
+                    },
+                    "reconciliation_and_reports": {
+                      "type": "object"
+                    },
+                    "mpesa_callbacks": {
+                      "type": "object"
+                    },
+                    "transaction_outbox": {
+                      "type": "object"
+                    },
+                    "communications": {
+                      "type": "object"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Error: `insufficient_permissions`.",
+            "x-error-codes": [
+              "insufficient_permissions"
+            ],
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          }
+        }
+      }
+    },
     "/api/v1/organizations": {
       "post": {
         "operationId": "tenant_org_routes_create_organization",
@@ -4407,8 +4873,20 @@
             "name": "q",
             "in": "query",
             "required": false,
+            "description": "Case-insensitive search across discrepancy ID, transaction ID, and anomaly type.",
             "schema": {
-              "type": "string"
+              "type": "string",
+              "maxLength": 200
+            }
+          },
+          {
+            "name": "anomaly_type",
+            "in": "query",
+            "required": false,
+            "description": "Exact anomaly type filter.",
+            "schema": {
+              "type": "string",
+              "maxLength": 100
             }
           },
           {
@@ -4452,7 +4930,9 @@
                 "needs_review",
                 "open",
                 "pending",
-                "resolved"
+                "resolved",
+                "reviewed",
+                "escalated"
               ]
             }
           },
@@ -4582,6 +5062,64 @@
         }
       }
     },
+    "/discrepancies/{discrepancy_id}/escalate": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/DiscrepancyId"
+        }
+      ],
+      "post": {
+        "operationId": "escalate_discrepancy",
+        "tags": [
+          "Discrepancies"
+        ],
+        "summary": "Escalate a discrepancy for further review",
+        "x-required-permission": "write:discrepancies",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "reason"
+                ],
+                "properties": {
+                  "reason": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 1000
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Discrepancy escalated; a repeated escalation is returned as an idempotent replay."
+          },
+          "400": {
+            "description": "Invalid request"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Tenant context or permission is required"
+          },
+          "404": {
+            "description": "Discrepancy not found in the authenticated tenant"
+          },
+          "409": {
+            "description": "Discrepancy is not in an escalatable state"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          }
+        }
+      }
+    },
     "/discrepancies/bulk-resolve": {
       "post": {
         "summary": "Bulk resolve discrepancies",
@@ -4700,6 +5238,26 @@
             }
           },
           {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "description": "Case-insensitive search across discrepancy ID, transaction ID, and anomaly type.",
+            "schema": {
+              "type": "string",
+              "maxLength": 200
+            }
+          },
+          {
+            "name": "anomaly_type",
+            "in": "query",
+            "required": false,
+            "description": "Exact anomaly type filter.",
+            "schema": {
+              "type": "string",
+              "maxLength": 100
+            }
+          },
+          {
             "name": "severity",
             "in": "query",
             "required": false,
@@ -4728,7 +5286,9 @@
                 "needs_review",
                 "open",
                 "pending",
-                "resolved"
+                "resolved",
+                "reviewed",
+                "escalated"
               ]
             }
           }

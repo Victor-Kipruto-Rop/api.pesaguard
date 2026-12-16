@@ -16,7 +16,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    PYTHONPATH=/app:/app/pesaguard_backend_pipeline \
+    PYTHONPATH=/app/src:/app:/app/pesaguard_backend_pipeline \
     PESAGUARD_ENVIRONMENT=production \
     PESAGUARD_BUILD_REVISION=${PESAGUARD_BUILD_REVISION} \
     PESAGUARD_SHARED_METRICS=1 \
@@ -37,7 +37,11 @@ RUN groupadd --system --gid 10001 pesaguard \
     && mkdir -p /var/lib/pesaguard/imports \
     && chown pesaguard:pesaguard /tmp/pesaguard-prometheus /var/lib/pesaguard/imports
 
-COPY --chown=pesaguard:pesaguard . .
+COPY --chown=pesaguard:pesaguard src/ ./src/
+COPY --chown=pesaguard:pesaguard pesaguard_backend_pipeline/ ./pesaguard_backend_pipeline/
+COPY --chown=pesaguard:pesaguard docs/api/ ./docs/api/
+COPY --chown=pesaguard:pesaguard scripts/run_status_monitored_worker.py ./scripts/
+COPY --chown=pesaguard:pesaguard alembic.ini ./
 RUN sed -i 's/\r$//' pesaguard_backend_pipeline/worker_entrypoint.sh
 
 USER pesaguard

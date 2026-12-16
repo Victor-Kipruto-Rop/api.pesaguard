@@ -3,14 +3,17 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from communications import domain as otp_domain
-from communications.domain import (
+from pesaguard.modules.identity import otp as otp_domain
+from pesaguard.modules.identity.otp import (
     OtpRateLimited,
     _hash_otp,
     issue_otp,
     verify_otp,
 )
-from communications.models import CommunicationOtpChallenge
+from communications.models import (
+    CommunicationEmailDeliveryCapability,
+    CommunicationOtpChallenge,
+)
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.schema import CreateTable
@@ -25,6 +28,9 @@ def db():
     engine = create_engine("sqlite://")
     with engine.begin() as connection:
         connection.execute(CreateTable(CommunicationOtpChallenge.__table__))
+        connection.execute(
+            CreateTable(CommunicationEmailDeliveryCapability.__table__)
+        )
     session = sessionmaker(bind=engine)()
     try:
         yield session

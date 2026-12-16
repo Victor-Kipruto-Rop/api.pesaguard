@@ -19,7 +19,8 @@ from typing import Any, Dict, Iterable, List, Optional
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
-from sqlalchemy import create_engine, text
+from sqlalchemy import text
+from pesaguard.infrastructure.database import create_database_engine
 
 logger = logging.getLogger("pesaguard.connectors")
 
@@ -128,11 +129,12 @@ class PostgresConnector(BaseConnector):
         if self._engine is None:
             if not self.connection_string:
                 raise ValueError("PostgresConnector requires a valid database connection string.")
-            self._engine = create_engine(
+            self._engine = create_database_engine(
                 self.connection_string,
-                pool_pre_ping=True,
                 pool_size=int(os.getenv("CONNECTOR_DB_POOL_SIZE", "5")),
                 max_overflow=int(os.getenv("CONNECTOR_DB_MAX_OVERFLOW", "10")),
+                connect_timeout=None,
+                sqlite_pool_mode="sqlalchemy_default",
             )
         return self._engine
 

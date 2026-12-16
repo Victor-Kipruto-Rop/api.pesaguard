@@ -1,0 +1,37 @@
+services:
+  webhook_receiver:
+    environment:
+      PESAGUARD_API_URL: http://dashboard_api:5001
+      PESAGUARD_DEV_AUTH_BYPASS: "false"
+
+  reconciliation_job:
+    environment:
+      PESAGUARD_DEV_AUTH_BYPASS: "false"
+
+  workflow_scheduler:
+    environment:
+      PESAGUARD_DEV_AUTH_BYPASS: "false"
+
+  rq_worker:
+    environment:
+      PESAGUARD_DEV_AUTH_BYPASS: "false"
+
+  communications_worker:
+    environment:
+      PESAGUARD_DEV_AUTH_BYPASS: "false"
+
+  dashboard_api:
+    ports: !override
+      - "127.0.0.1:5001:5001"
+    environment:
+      APP_ENV: development
+      PESAGUARD_ENVIRONMENT: development
+      PESAGUARD_API_AUTH_REQUIRED: "1"
+      PESAGUARD_DEV_AUTH_BYPASS: ${PESAGUARD_DEV_AUTH_BYPASS:-false}
+      PESAGUARD_API_URL: http://127.0.0.1:5001
+      PESAGUARD_PUBLIC_API_BASE_URL: http://127.0.0.1:5001
+      PESAGUARD_APP_URL: http://127.0.0.1:5173
+      PESAGUARD_WEBAUTHN_ORIGIN: http://127.0.0.1:5173
+      PESAGUARD_WEBAUTHN_RP_ID: 127.0.0.1
+      PESAGUARD_ALLOWED_ORIGIN: http://127.0.0.1:5173
+      PESAGUARD_COOKIE_DOMAIN: ""

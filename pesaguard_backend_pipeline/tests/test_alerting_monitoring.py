@@ -77,6 +77,9 @@ def test_metrics_payload_exposes_channel_and_connector_metrics():
     assert "pesaguard_connector_last_success_timestamp_seconds" in payload
     assert "pesaguard_connector_errors_total" in payload
     assert "pesaguard_kafka_consumer_lag" in payload
+    assert "pesaguard_ram_percent" in payload
+    assert "pesaguard_disk_percent" in payload
+    assert "pesaguard_backup_last_success" in payload
 
 
 def test_alerting_consumer_processes_discrepancy_messages():
@@ -103,8 +106,17 @@ def test_alerting_consumer_processes_discrepancy_messages():
     assert results[0]["status"] == "queued"
 
 
-def test_reconciliation_job_publishes_discrepancies_to_topic(monkeypatch):
+def test_reconciliation_job_publishes_discrepancies_to_topic(monkeypatch, tmp_path):
     published = []
+    event = {
+        "TransID": "TX-100",
+        "TransAmount": "100.00",
+        "MSISDN": "254700000000",
+        "TransTime": "20260704120000",
+        "provider_account_id": "alerting-account",
+        "organization_id": "alerting-org",
+        "provider": "bank",
+    }
 
     class DummyProducer:
         def send(self, topic, key=None, value=None):
@@ -132,7 +144,7 @@ def test_reconciliation_job_publishes_discrepancies_to_topic(monkeypatch):
             self._polls += 1
             if self._polls == 1:
                 message = SimpleNamespace(
-                    value={"TransID": "TX-100", "TransAmount": "100.00", "MSISDN": "254700000000", "TransTime": "20260704120000"},
+                    value=event,
                     topic="mpesa.transactions.raw",
                     partition=0,
                     offset=0,
@@ -157,20 +169,23 @@ def test_reconciliation_job_publishes_discrepancies_to_topic(monkeypatch):
 
     # Persist reconciliation outcomes into an isolated database so the audit
     # tables always exist regardless of test collection order.
-    import tempfile
-    import uuid as uuid_module
-
     from action_audit import Base as AuditBase
-    from models import Base as ModelsBase
-    from sqlalchemy import create_engine
-    from sqlalchemy.orm import sessionmaker
+    from event_store import EventStore, ProcessResult
+    from models import Organization
 
-    engine = create_engine(
-        f"sqlite:///{os.path.join(tempfile.gettempdir(), f'alerting-recon-{uuid_module.uuid4().hex}.db')}"
-    )
-    ModelsBase.metadata.create_all(engine)
+    database_url = f"sqlite:///{tmp_path / 'alerting-recon.db'}"
+    engine = create_engine(database_url)
+    Base.metadata.create_all(engine)
     AuditBase.metadata.create_all(engine)
     monkeypatch.setattr(reconciliation_job, "AuditSession", sessionmaker(bind=engine, expire_on_commit=False))
+    with reconciliation_job.AuditSession() as session:
+        session.add(Organization(
+            id="alerting-org", tenant_id="default", name="Alerting test",
+            slug="alerting-test", status="active",
+        ))
+        session.commit()
+    store = EventStore(database_url=database_url)
+    assert store.mark_processed(event, tenant_id="default", organization_id="alerting-org") is ProcessResult.STORED
 
     reconciliation_job.run()
 

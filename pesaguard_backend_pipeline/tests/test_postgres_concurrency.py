@@ -22,6 +22,15 @@ psycopg2 = pytest.importorskip("psycopg2")
 def test_concurrent_same_transaction_has_one_winner():
     database_url = os.environ["PESAGUARD_POSTGRES_TEST_URL"]
     trans_id = f"concurrency-{uuid.uuid4().hex}"
+    organization_id = f"org-{trans_id}"
+    with psycopg2.connect(database_url) as seed:
+        with seed.cursor() as cursor:
+            cursor.execute(
+                "INSERT INTO organizations (id, tenant_id, name, slug, status, settings, created_at, updated_at)"
+                " VALUES (%s, 'tenant-race', %s, %s, 'active', '{}', now(), now())",
+                (organization_id, organization_id, organization_id),
+            )
+    seed.close()
     barrier = threading.Barrier(2)
     outcomes: list[str] = []
     errors: list[str] = []
@@ -35,14 +44,15 @@ def test_concurrent_same_transaction_has_one_winner():
                     barrier.wait(timeout=10)
                     cursor.execute(
                         "INSERT INTO transactions "
-                        "(id, trans_id, tenant_id, provider_account_id, idempotency_key, "
+                        "(id, trans_id, tenant_id, organization_id, provider_account_id, idempotency_key, "
                         "provider_transaction_id, trans_amount, msisdn, business_short_code, "
                         "trans_time, raw_payload) "
-                        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
                         (
                             f"txn_{uuid.uuid4().hex}",
                             trans_id,
                             "tenant-race",
+                            organization_id,
                             "provider-race",
                             f"transid:{trans_id.upper()}",
                             trans_id,
@@ -71,14 +81,6 @@ def test_concurrent_same_transaction_has_one_winner():
         worker.start()
     for worker in workers:
         worker.join(timeout=20)
-
-    cleanup = psycopg2.connect(database_url)
-    try:
-        with cleanup:
-            with cleanup.cursor() as cursor:
-                cursor.execute("DELETE FROM transactions WHERE trans_id = %s", (trans_id,))
-    finally:
-        cleanup.close()
 
     assert not errors, errors
     assert sorted(outcomes) == ["duplicate", "stored"]
@@ -123,13 +125,24 @@ def test_concurrent_reconciliation_persistence_leaves_one_consistent_exception(m
     import reconciliation_job
     from action_audit import ActionAuditEntry
     from event_store import ProcessResult
-    from models import Discrepancy, DiscrepancyEvent, ProcessedTransaction, ReconciliationOutbox
+    from models import Discrepancy, DiscrepancyEvent, Organization, ProcessedTransaction, ReconciliationOutbox, Transaction
 
     database_url = os.environ["PESAGUARD_POSTGRES_TEST_URL"]
     engine = create_engine(database_url, pool_pre_ping=True, pool_size=5)
     sessions = sessionmaker(bind=engine, expire_on_commit=False)
     monkeypatch.setattr(reconciliation_job, "AuditSession", sessions)
     event, evaluation, transaction_id, tenant_id = _reconciliation_case()
+    with sessions.begin() as session:
+        organization = Organization(
+            id=f"org-{tenant_id}", tenant_id=tenant_id, name="Reconciliation race", slug="race",
+        )
+        session.add(organization)
+        session.flush()
+        session.add(Transaction(
+            trans_id=transaction_id, tenant_id=tenant_id, organization_id=organization.id,
+            provider_account_id="600000", trans_amount="10.00", msisdn="tok:v1:synthetic",
+            business_short_code="600000", trans_time="20260913120000", raw_payload={},
+        ))
     barrier = threading.Barrier(2)
     outcomes = []
     errors = []
@@ -299,7 +312,7 @@ def test_concurrent_expected_ledger_import_claim_processes_one_job_once(tmp_path
 
     from batch_ingestion import ObjectStorage
     from expected_ledger import ExpectedLedgerImportService
-    from models import ExpectedLedgerEntry, ImportJob
+    from models import ExpectedLedgerEntry, ImportJob, Organization
 
     database_url = os.environ["PESAGUARD_POSTGRES_TEST_URL"]
     engine = create_engine(database_url, pool_pre_ping=True, pool_size=5)
@@ -314,9 +327,20 @@ def test_concurrent_expected_ledger_import_claim_processes_one_job_once(tmp_path
     )
     try:
         with sessions() as session:
+            organization_id = f"organization-{tenant_id}"
+            session.add(Organization(
+                id=organization_id,
+                tenant_id=tenant_id,
+                name="Expected-ledger concurrency test",
+                slug=organization_id,
+                status="active",
+                settings={},
+            ))
+            session.commit()
             job, _ = service.submit(
                 session,
                 tenant_id=tenant_id,
+                organization_id=organization_id,
                 filename="ledger.csv",
                 content=io.BytesIO(csv_content),
                 idempotency_key=f"request-{uuid.uuid4().hex}",
@@ -447,4 +471,73 @@ def test_concurrent_first_device_sessions_upsert_once_and_count_both():
                 device_id=device_id,
             ).delete(synchronize_session=False)
             session.commit()
+        engine.dispose()
+
+
+@pytest.mark.skipif(
+    os.getenv("PESAGUARD_RUN_POSTGRES_INTEGRATION") != "1"
+    or not os.getenv("PESAGUARD_POSTGRES_TEST_URL", "").startswith(("postgresql://", "postgres://")),
+    reason="set PESAGUARD_RUN_POSTGRES_INTEGRATION=1 and PESAGUARD_POSTGRES_TEST_URL",
+)
+def test_run_preserves_distinct_transactions_with_the_same_source_reference(monkeypatch):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    import reconciliation_job
+    from event_store import ProcessResult
+    from models import Organization, ReconciliationMatch, Transaction, reconciliation_match_source
+    from workflow_models import ReconciliationBatchRunItem, TenantWorkflowRecord
+
+    engine = create_engine(os.environ["PESAGUARD_POSTGRES_TEST_URL"])
+    sessions = sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr(reconciliation_job, "AuditSession", sessions)
+    tenant_id = f"tenant-run-{uuid.uuid4().hex}"
+    reference = "SHARED-RECEIPT"
+    run_id = f"run-{uuid.uuid4().hex}"
+    records = []
+    try:
+        with sessions.begin() as session:
+            organization = Organization(
+                id=f"org-{tenant_id}", tenant_id=tenant_id, name="Run identity test", slug="test",
+            )
+            session.add(organization)
+            session.flush()
+            session.add(TenantWorkflowRecord(
+                id=run_id, tenant_id=tenant_id, organization_id=organization.id,
+                domain="reconciliation_run", status="running", title="Run identity test",
+                payload={}, created_by="test", updated_by="test",
+            ))
+            for shortcode, amount in (("600001", "10.00"), ("600002", "20.00")):
+                transaction = Transaction(
+                    tenant_id=tenant_id, organization_id=organization.id, provider_account_id=shortcode,
+                    trans_id=reference, trans_amount=amount, msisdn="tok:v1:synthetic",
+                    business_short_code=shortcode, trans_time="20260913120000", raw_payload={},
+                )
+                session.add(transaction)
+                session.flush()
+                records.append((transaction.id, shortcode, amount))
+                session.add(ReconciliationBatchRunItem(
+                    id=f"rri-{uuid.uuid4().hex}", tenant_id=tenant_id, run_id=run_id,
+                    transaction_id=transaction.id,
+                ))
+
+        for (record_id, shortcode, amount), status in zip(records, ("MATCHED", "UNMATCHED")):
+            event = {
+                "TransID": reference, "TransAmount": amount, "MSISDN": "tok:v1:synthetic",
+                "BusinessShortCode": shortcode, "provider_account_id": shortcode,
+            }
+            evaluation = {
+                "event": event, "status": "matched" if status == "MATCHED" else "needs_review",
+                "phase3_status": status, "evidence": {"match_timestamp": datetime.now(timezone.utc).isoformat()},
+            }
+            args = (event, evaluation, reference, tenant_id, run_id, record_id)
+            assert reconciliation_job._persist_atomically(*args) is ProcessResult.STORED
+            assert reconciliation_job._persist_atomically(*args) is ProcessResult.DUPLICATE
+
+        with sessions() as session:
+            matches = dict(session.query(ReconciliationMatch.transaction_record_id, ReconciliationMatch.status)
+                .join(Transaction, reconciliation_match_source())
+                .filter(ReconciliationMatch.reconciliation_run_id == run_id).all())
+            assert matches == {records[0][0]: "MATCHED", records[1][0]: "UNMATCHED"}
+    finally:
         engine.dispose()

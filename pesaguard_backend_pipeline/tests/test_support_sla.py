@@ -1,6 +1,17 @@
 from datetime import UTC, datetime
 
 from support_sla import support_sla_deadline
+from pesaguard.modules.support.sla import (
+    support_sla_deadline as canonical_support_sla_deadline,
+)
+
+
+def test_canonical_support_sla_alias_matches_legacy():
+    now = datetime(2026, 12, 7, 6, 30, tzinfo=UTC)
+    assert (
+        canonical_support_sla_deadline("normal", now=now)
+        == support_sla_deadline("normal", now=now)
+    )
 
 
 def test_sla_deadline_respects_business_hours_weekends_and_holidays(monkeypatch):

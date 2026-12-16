@@ -20,7 +20,12 @@ PesaGuard depends on a small set of critical runtime services and provider integ
 - `reconciliation_engine.py` performs raw-to-ledger comparison
 - `alerting_service.py` and `notifier.py` deliver operational notifications
 - `tenant_settings.py` and `auth_rbac.py` enforce environment and tenancy policy
-- `metrics.py` and `health.py` provide observability interfaces
+- `src/pesaguard/infrastructure/observability/` owns health, metrics,
+  structured logging, and tracing; legacy import paths are compatibility
+  adapters
+- `src/pesaguard/infrastructure/cache/redis.py` owns Redis client construction;
+  process/capability client caches and RQ queue ownership remain at current
+  call sites
 
 ## External dependencies
 

@@ -11,8 +11,7 @@ import argparse
 import os
 import sys
 
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
+from pesaguard.infrastructure.database import create_database_engine, create_session_factory
 
 from data_protection import encrypt_value, protect_payload
 from models import WebhookConfig, WebhookDelivery
@@ -38,8 +37,8 @@ def main() -> int:
             "Set PESAGUARD_PAYLOAD_ENCRYPTION_KEY before migrating webhook secrets"
         )
 
-    engine = create_engine(database_url, pool_pre_ping=True)
-    Session = sessionmaker(bind=engine, expire_on_commit=False)
+    engine = create_database_engine(database_url, pool_pre_ping=True)
+    Session = create_session_factory(engine, expire_on_commit=False)
     session = Session()
     try:
         records = session.query(WebhookConfig).filter(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import html
+import hashlib
 import logging
 import os
 import re
@@ -18,6 +19,7 @@ from .core.enums import CommunicationChannel
 from .core.exceptions import CommunicationError
 from .core.interfaces import NotificationRequest
 from .providers.factory import build_resend_email_provider, build_smtp_email_provider
+from .urls import app_url, is_url_for, public_url
 
 if TYPE_CHECKING:
     from pesaguard_backend_pipeline.email_branding import render_branded_email
@@ -28,6 +30,12 @@ else:
         from email_branding import render_branded_email
 
 logger = logging.getLogger("pesaguard.communications.mailer")
+
+
+def delivery_recipient(to: str) -> str:
+    override = os.getenv("PESAGUARD_EMAIL_RECIPIENT_OVERRIDE", "").strip().lower()
+    return override or str(to).strip().lower()
+
 
 class EmailEvent(str, Enum):
     EMAIL_VERIFY = "EMAIL_VERIFY"
@@ -152,7 +160,7 @@ class WorkspaceActivatedEmail(TypedDict):
     dashboard_url: str
 
 
-class TeamInviteEmail(TypedDict):
+class _TeamInviteEmailRequired(TypedDict):
     template: Literal["team_invite"]
     to: str
     invitation_id: str
@@ -162,6 +170,10 @@ class TeamInviteEmail(TypedDict):
     role: str
     invite_url: str
     expires_in_days: int
+
+
+class TeamInviteEmail(_TeamInviteEmailRequired, total=False):
+    invitee_name: str
 
 
 class AccessUpdatedEmail(TypedDict):
@@ -457,8 +469,8 @@ def _layout(
     )
 
 
-def _safe_workspace_url(dashboard_url: str, *, fallback_path: str = "/onboarding") -> str:
-    """Return a known dashboard route; invalid producer URLs use the action's safe landing page."""
+def _safe_workspace_url(dashboard_url: str, *, fallback_path: str | None = None) -> str:
+    """Keep email actions on a configured application route without leaking URL parameters."""
     allowed_paths = {
         "/dashboard",
         "/onboarding",
@@ -476,57 +488,24 @@ def _safe_workspace_url(dashboard_url: str, *, fallback_path: str = "/onboarding
         "/team-members",
         "/reports",
     }
-    if fallback_path not in allowed_paths:
-        fallback_path = "/onboarding"
-    fallback = f"https://app.pesaguard.co.ke{fallback_path}"
-    if not isinstance(dashboard_url, str):
-        return fallback
-    try:
-        parsed = urlsplit(dashboard_url.strip())
-        port = parsed.port
-        if (
-            parsed.username is not None
-            or parsed.password is not None
-            or parsed.query
-            or parsed.fragment
-        ):
-            return fallback
-    except ValueError:
-        return fallback
-
-    if parsed.scheme == "https" and parsed.hostname == "app.pesaguard.co.ke" and port in (None, 443):
-        origin = "https://app.pesaguard.co.ke"
-    else:
-        deployment_environment = os.getenv(
-            "PESAGUARD_ENVIRONMENT",
-            os.getenv("PESAGUARD_ENV", "development"),
-        ).strip().lower()
-        is_development = deployment_environment not in {"prod", "production"}
-        if (
-            is_development
-            and parsed.scheme == "http"
-            and parsed.hostname in {"localhost", "127.0.0.1"}
-            and port == 3200
-        ):
-            origin = f"http://{parsed.hostname}:3200"
-        else:
-            return fallback
-
+    if not is_url_for("app", dashboard_url):
+        if fallback_path is None:
+            raise ValueError("Workspace email URL must be a configured PesaGuard application route.")
+        return app_url(fallback_path if fallback_path in allowed_paths else "/onboarding")
+    parsed = urlsplit(dashboard_url.strip())
     path = parsed.path.rstrip("/") or "/"
     if path == "/":
-        path = "/dashboard"
-    # /workspace was used by older email producers but is not a registered
-    # dashboard route. Preserve the intent by redirecting it to the real home.
+        path = fallback_path if fallback_path in allowed_paths else "/onboarding"
     if path == "/workspace":
         path = "/dashboard"
     if path not in allowed_paths:
-        return fallback
-    return f"{origin}{path}"
+        return app_url(fallback_path if fallback_path in allowed_paths else "/onboarding")
+    return app_url(path)
 
 
 def _account_security_url() -> str:
     """Build a fixed sign-in handoff to the registered account-security page."""
-    origin = _safe_workspace_url("https://app.pesaguard.co.ke/dashboard").removesuffix("/dashboard")
+    origin = app_url("/dashboard").removesuffix("/dashboard")
     return f"{origin}/login?{urlencode({'next': '/security'})}"
 
 
@@ -549,13 +528,12 @@ def _safe_policy_url(value: str) -> str:
     except (AttributeError, ValueError):
         raise ValueError("Application agreement URL is invalid.") from None
     if (
-        parsed.scheme != "https"
-        or parsed.hostname not in {"pesaguard.co.ke", "www.pesaguard.co.ke"}
+        not is_url_for("public", value, allow_query=False, allow_fragment=False)
         or parsed.username is not None
         or parsed.password is not None
-        or parsed.port not in (None, 443)
         or parsed.fragment
         or len(value) > 2048
+        or parsed.path not in {"/privacy", "/terms"}
     ):
         raise ValueError("Application agreement URL is invalid.")
     return value.strip()
@@ -715,7 +693,7 @@ def render_application_submission_confirmation(
         preheader="Your onboarding application was successfully submitted. Track its progress and receive updates from PesaGuard.",
         eyebrow="Application received",
         footer_links=(
-            ("PesaGuard website", "https://www.pesaguard.co.ke"),
+            ("PesaGuard website", public_url("/")),
             ("Privacy Policy", privacy_url),
             ("Terms of Service", terms_url),
         ),
@@ -735,7 +713,7 @@ def render_application_submission_confirmation(
         "2. Application review: We assess your application and may contact you if additional information is required.\n"
         "3. Workspace preparation: After the required approvals, we prepare your organization's workspace and notify you when it is ready.\n\n"
         "Need assistance? Contact support@pesaguard.co.ke.\n"
-        "Website: https://www.pesaguard.co.ke\n"
+        f"Website: {public_url('/')}\n"
         f"Privacy Policy: {privacy_url}\n"
         f"Terms of Service: {terms_url}\n\n"
         "You do not need to submit another application. Return to your tracking page whenever you need an update."
@@ -752,11 +730,9 @@ def _safe_one_time_url(value: str, *, path: str) -> str | None:
     except ValueError:
         return None
     if (
-        parsed.scheme != "https"
-        or parsed.hostname != "app.pesaguard.co.ke"
+        not is_url_for("app", value, allow_fragment=False)
         or parsed.username is not None
         or parsed.password is not None
-        or parsed.port not in (None, 443)
         or parsed.path != path
         or parsed.fragment
         or len(query) != 1
@@ -764,15 +740,26 @@ def _safe_one_time_url(value: str, *, path: str) -> str | None:
         or not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", query[0][1])
     ):
         return None
-    return f"https://app.pesaguard.co.ke{path}?{urlencode(query)}"
+    return app_url(path, query={"token": query[0][1]})
 
 
 def _with_standard_email_footer(text: str) -> str:
+    current_year = datetime.now(UTC).year
+    if (
+        "This is an automated notification from PesaGuard." in text
+        and f"© {current_year} PesaGuard. All rights reserved." in text
+    ):
+        return text
     additions = (
         "Questions? Contact support@pesaguard.co.ke.",
         "PesaGuard will never ask you to share your password or verification code by email. "
         "Ignore messages you did not request.",
-        "© PesaGuard. All rights reserved.",
+        "This is an automated notification from PesaGuard.",
+        "PesaGuard",
+        "M-Pesa Reconciliation and Data Intelligence Infrastructure",
+        f"Support: {public_url('/support')}",
+        f"Website: {public_url('/')}",
+        f"© {current_year} PesaGuard. All rights reserved.",
     )
     footer = [line for line in additions if line not in text]
     return text if not footer else f"{text.rstrip()}\n\n" + "\n".join(footer)
@@ -797,6 +784,7 @@ def _send(
     correlation_id: str | None = None,
     provider_send: Callable | None = None,
 ) -> MailResult:
+    to = delivery_recipient(to)
     sender = from_email or sender_address(purpose)
     purpose_name = purpose.value if isinstance(purpose, EmailEvent) else str(purpose)
     reply_to = DEFAULT_REPLY_TO
@@ -917,9 +905,29 @@ def _send(
                     correlation_id or "unavailable",
                 )
                 return MailResult(True, message_id=message_id, provider="resend")
-        except Exception as exc:  # noqa: BLE001 - any Resend exception must trigger logged SMTP failover
+        except Exception as exc:  # noqa: BLE001 - provider errors need sanitized classification
             resend_error = exc
             _log_delivery_failure(purpose_name, "resend_primary", "resend", to, exc)
+
+    uncertain_resend_codes = {
+        "PROVIDER_TIMEOUT",
+        "PROVIDER_REQUEST_ERROR",
+        "PROVIDER_UNAVAILABLE",
+        "PROVIDER_RESPONSE_INVALID",
+    }
+    resend_error_code = getattr(resend_error, "code", None)
+    if resend_error_code in uncertain_resend_codes:
+        return MailResult(
+            False,
+            error_code=resend_error_code,
+            retryable=True,
+            error_reason=(
+                "Resend acceptance is unconfirmed; retry with the same idempotency key "
+                "instead of sending through a second provider."
+            ),
+            provider="resend",
+            fallback_used=False,
+        )
 
     if diagnostic_provider == "resend":
         failure = resend_error or CommunicationError(
@@ -1175,6 +1183,66 @@ def send_resend_otp_email(
     return _send(
         to=to, subject=subject, text=text, markup=markup, purpose=EmailEvent.RESEND_OTP,
         idempotency_key=f"otp-email-verify-{user_id}-{otp_window_id}",
+    )
+
+
+def send_verification_reminder_email(
+    *, to: str, code: str, user_id: str, challenge_id: str,
+    idempotency_key: str | None = None,
+) -> MailResult:
+    if not re.fullmatch(r"[0-9]{6}", code):
+        raise ValueError("Verification reminder codes must contain six digits.")
+    subject = "Complete your PesaGuard email verification"
+    text = (
+        f"Your PesaGuard account is still waiting for email verification. Use this code "
+        f"within five minutes: {code}\n\n"
+        "If you did not create this account, you can safely ignore this email."
+    )
+    markup = _layout(
+        "Complete email verification",
+        '<p>Your PesaGuard account is still waiting for email verification.</p>'
+        f'<p style="font-size:32px;font-weight:700;letter-spacing:8px">{html.escape(code)}</p>'
+        '<p>This code expires in five minutes. If you did not create this account, '
+        "you can safely ignore this email.</p>",
+        preheader="Your PesaGuard email is still unverified.",
+        eyebrow="Email Verification Reminder",
+    )
+    return _send(
+        to=to,
+        subject=subject,
+        text=text,
+        markup=markup,
+        purpose=EmailEvent.EMAIL_VERIFY,
+        idempotency_key=idempotency_key or f"verification-reminder/{user_id}/{challenge_id}",
+    )
+
+
+def send_email_change_verification_email(
+    *, to: str, code: str, user_id: str, challenge_id: str,
+) -> MailResult:
+    if not re.fullmatch(r"[0-9]{6}", code):
+        raise ValueError("Email change codes must contain six digits.")
+    subject = "Confirm your new PesaGuard email address"
+    text = (
+        f"Use this code within five minutes to confirm your new PesaGuard email address: {code}\n\n"
+        "If you did not request this change, do not share the code and contact PesaGuard support."
+    )
+    markup = _layout(
+        "Confirm your new email address",
+        '<p>Use this code to confirm your new PesaGuard email address:</p>'
+        f'<p style="font-size:32px;font-weight:700;letter-spacing:8px">{html.escape(code)}</p>'
+        '<p>This code expires in five minutes and can only be used once. '
+        "If you did not request this change, do not share the code and contact support.</p>",
+        preheader="Confirm the email address for your PesaGuard account.",
+        eyebrow="Account Security",
+    )
+    return _send(
+        to=to,
+        subject=subject,
+        text=text,
+        markup=markup,
+        purpose=EmailEvent.CREDENTIALS_CHANGED,
+        idempotency_key=f"email-change-verification/{user_id}/{challenge_id}",
     )
 
 
@@ -1534,6 +1602,104 @@ def send_password_changed_email(*, to: str, user_id: str, event_id: str) -> Mail
     )
 
 
+def queue_account_email_changed_email(
+    session,
+    *,
+    tenant_id: str,
+    user_id: str,
+    organization_id: str | None = None,
+    recipient: str,
+    recipient_name: str,
+    event_id: str,
+    changed_at: datetime,
+    recipient_role: Literal["new", "previous"] = "new",
+) -> object:
+    """Queue the post-verification confirmation or prior-address security notice."""
+    normalized_recipient = str(recipient or "").strip().lower()
+    if not normalized_recipient or not user_id or not event_id or recipient_role not in {"new", "previous"}:
+        raise ValueError("A verified recipient and stable email-change event are required.")
+    name = _plain_label(recipient_name) or "PesaGuard account holder"
+    changed_at_text = changed_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
+    if recipient_role == "previous":
+        subject = "Your PesaGuard account email was changed"
+        text = (
+            f"Hello {name},\n\nThe verified sign-in email for your PesaGuard account was changed "
+            f"at {changed_at_text}. This address is no longer the account's sign-in email.\n\n"
+            "If you did not make this change, reset your password and contact "
+            "support@pesaguard.co.ke immediately."
+        )
+        heading = "Account email changed"
+        body = (
+            f"<p>Hello {html.escape(name)},</p>"
+            f"<p>The verified sign-in email for your PesaGuard account was changed at "
+            f"<strong>{html.escape(changed_at_text)}</strong>. This address is no longer the "
+            "account's sign-in email.</p>"
+        )
+        idempotency_key = f"account-email-changed/{user_id}/{event_id}/previous"
+    else:
+        subject = "Your PesaGuard account email has changed"
+        text = (
+            f"Hello {name},\n\nYour PesaGuard account email was changed to {normalized_recipient} "
+            f"and verified at {changed_at_text}.\n\n"
+            "If you did not make this change, reset your password and contact "
+            "support@pesaguard.co.ke immediately."
+        )
+        heading = "Account email changed"
+        body = (
+            f"<p>Hello {html.escape(name)},</p>"
+            f"<p>Your PesaGuard account email was changed to "
+            f"<strong>{html.escape(normalized_recipient)}</strong> and verified at "
+            f"<strong>{html.escape(changed_at_text)}</strong>.</p>"
+        )
+        idempotency_key = f"account-email-changed/{user_id}/{event_id}"
+    markup = _layout(
+        heading,
+        body
+        + f'<p>If you did not make this change, <a href="{html.escape(app_url("/forgot-password"), quote=True)}">'
+        "reset your password</a> and contact "
+        '<a href="mailto:support@pesaguard.co.ke">PesaGuard support</a> immediately.</p>',
+        preheader="Your PesaGuard account email was changed.",
+        eyebrow="Account Security",
+    )
+    from .application.notification_service import NotificationService
+    from .core.enums import CommunicationPriority
+    from .providers.email import CentralizedTransactionalEmailProvider
+
+    notification = NotificationService(
+        session,
+        CentralizedTransactionalEmailProvider(),
+    ).enqueue(NotificationRequest(
+        tenant_id=tenant_id,
+        recipient=normalized_recipient,
+        message=text,
+        channel=CommunicationChannel.EMAIL,
+        priority=CommunicationPriority.HIGH,
+        template_id="email.catalog.account_email_changed",
+        idempotency_key=idempotency_key,
+        variables={
+            "purpose": EmailEvent.CREDENTIALS_CHANGED.value,
+            "subject": subject,
+            "text": text,
+            "html": markup,
+            "catalog_key": "account_email_changed",
+            "event_reference": event_id,
+            "notification_recipient_role": recipient_role,
+        },
+        correlation_id=event_id[:128],
+    ))
+    from .email_catalog import queue_security_in_app_notification
+
+    queue_security_in_app_notification(
+        session,
+        key="account_email_changed",
+        tenant_id=tenant_id,
+        user_id=user_id,
+        organization_id=organization_id,
+        event_id=event_id,
+    )
+    return notification
+
+
 def send_credentials_changed_email(
     *, to: str, user_id: str, event_id: str, credential_label: str,
 ) -> MailResult:
@@ -1596,7 +1762,7 @@ def send_org_verification_status_email(
     organization_name: str,
     status: str,
     details: str,
-    dashboard_url: str = "https://app.pesaguard.co.ke/onboarding",
+    dashboard_url: str | None = None,
 ) -> MailResult:
     status_key = _plain_label(status, limit=40).upper()
     status_copy = {
@@ -1619,13 +1785,9 @@ def send_org_verification_status_email(
     display_status, next_step = status_copy
     organization_name = _plain_label(organization_name)
     safe_name = html.escape(organization_name, quote=True)
-    action_path = "/onboarding/status" if status_key == "VERIFIED" else "/onboarding/documents"
-    safe_base = _safe_workspace_url(dashboard_url, fallback_path=action_path)
-    safe_origin = urlsplit(safe_base)
-    workspace_url = _safe_workspace_url(
-        f"{safe_origin.scheme}://{safe_origin.netloc}{action_path}",
-        fallback_path=action_path,
-    )
+    _safe_workspace_url(dashboard_url or app_url("/onboarding"))
+    workspace_url = app_url("/onboarding/status" if status_key == "VERIFIED" else "/onboarding/documents")
+    safe_url = html.escape(workspace_url, quote=True)
     subject = f"PesaGuard organization verification: {display_status}"
     text = f"Verification for {organization_name} {display_status}. {next_step} Open your workspace: {workspace_url}"
     markup = _layout(
@@ -1655,42 +1817,83 @@ def send_team_invite_email(
     invited_by: str,
     invite_url: str,
     organization_id: str | None = None,
-    role: str = "member",
+    role: str = "auditor",
     expires_in_days: int = 7,
+    invitee_name: str | None = None,
 ) -> MailResult:
     safe_invite_url = _safe_one_time_url(invite_url, path="/accept-invite")
     if safe_invite_url is None:
         raise ValueError("Invitation URL must be a one-time PesaGuard app link.")
     if not isinstance(expires_in_days, int) or isinstance(expires_in_days, bool) or expires_in_days < 1:
         raise ValueError("Invitation expiry must be a positive number of days.")
+    if invitee_name is not None and (not isinstance(invitee_name, str) or len(invitee_name) > 160):
+        raise ValueError("Invitation recipient name must be 160 characters or fewer.")
     workspace_name = _plain_label(workspace_name)
     invited_by = _plain_label(invited_by)
+    invitee_name = _plain_label(invitee_name, limit=160)
     role = _plain_label(role, limit=60)
+    role_key = role.lower()
+    role_label = {
+        "owner": "Owner",
+        "super-admin": "Super Admin",
+        "analyst": "Analyst",
+        "auditor": "Auditor",
+    }.get(role_key, role.replace("-", " ").title())
+    role_description = {
+        "analyst": "Analyze transactions and reconciliation, investigate discrepancies, and access permitted reporting.",
+        "auditor": "Read-only access to transaction records, reconciliation history, reports, and audit trails.",
+        "owner": "Administration of this tenant workspace, its members, integrations, and settings.",
+        "super-admin": "Platform-wide administration across PesaGuard tenants.",
+    }.get(role_key, "Workspace access follows the permissions assigned to this role.")
+    invited_email = _plain_label(to, limit=254).lower()
     safe_workspace = html.escape(workspace_name, quote=True)
     safe_inviter = html.escape(invited_by, quote=True)
-    safe_role = html.escape(role, quote=True)
+    safe_invitee_name = html.escape(invitee_name, quote=True)
+    safe_role = html.escape(role_label, quote=True)
+    safe_role_description = html.escape(role_description, quote=True)
+    safe_email = html.escape(invited_email, quote=True)
     safe_url = html.escape(safe_invite_url, quote=True)
-    subject = f"You're invited to {workspace_name} on PesaGuard"
+    subject = f"You're invited to join {workspace_name} on PesaGuard"
     text = (
-        f"{invited_by} invited you to join {workspace_name} on PesaGuard as {role}. "
-        f"Accept the invitation within {expires_in_days} days: {safe_invite_url}"
+        (f"Hi {invitee_name},\n\n" if invitee_name else "")
+        + f"{invited_by} invited you to join {workspace_name} on PesaGuard as {role_label}.\n"
+        + f"Invited email: {invited_email}\n"
+        + f"Role access: {role_description}\n\n"
+        + "Next steps:\n"
+        + f"1. Open your secure invitation link within {expires_in_days} days: {safe_invite_url}\n"
+        + f"2. Sign in or create a PesaGuard account using {invited_email}.\n"
+        + "3. Review the invitation and select Accept Invitation. Your workspace access starts after you accept.\n\n"
+        + "Security: If you were not expecting this invitation, do not use the link. "
+        + "Contact the person who invited you or PesaGuard support."
+    )
+    markup_content = (
+        (f"<p>Hi <strong>{safe_invitee_name}</strong>,</p>" if invitee_name else "")
+        + f"<p>{safe_inviter} invited you to join <strong>{safe_workspace}</strong> on PesaGuard "
+        + f"as <strong>{safe_role}</strong>.</p>"
+        + f"<p><strong>Invited email:</strong> {safe_email}</p>"
+        + f"<p><strong>Role access:</strong> {safe_role_description}</p>"
+        + '<table role="presentation" cellspacing="0" cellpadding="0" border="0" '
+        + 'style="border-collapse:collapse;"><tr><td align="center" bgcolor="#145c3d" '
+        + 'style="background-color:#145c3d;border-radius:7px;">'
+        + f'<a href="{safe_url}" style="display:inline-block;padding:13px 20px;color:#ffffff;'
+        + 'font-family:Arial,Helvetica,sans-serif;font-size:14px;font-weight:700;'
+        + 'text-decoration:none;">Accept invitation</a></td></tr></table>'
+        + f'<p style="margin:18px 0 0;color:#40584b;font-size:14px;line-height:1.6;">'
+        + f"<strong>What to do next</strong><br>"
+        + f"1. Accept this invitation within {expires_in_days} days.<br>"
+        + f"2. Sign in or create your PesaGuard account with {safe_email}.<br>"
+        + "3. Review the invitation and select Accept Invitation to activate your access.</p>"
+        + '<p style="margin:12px 0 0;color:#52635a;font-size:12px;line-height:1.6;">'
+        + f"If the button does not work, copy and paste this link: <a href=\"{safe_url}\" "
+        + f'style="color:#145c3d;word-break:break-all;">{safe_url}</a></p>'
+        + '<p style="margin:16px 0 0;color:#52635a;font-size:12px;line-height:1.6;">'
+        + "If you were not expecting this invitation, do not use the link. "
+        + "Contact the person who invited you or PesaGuard support.</p>"
     )
     markup = _layout(
         "You've been invited",
-        f"<p>{safe_inviter} invited you to join <strong>{safe_workspace}</strong> on PesaGuard "
-        f"as <strong>{safe_role}</strong>.</p>"
-        '<table role="presentation" cellspacing="0" cellpadding="0" border="0" '
-        'style="border-collapse:collapse;"><tr><td align="center" bgcolor="#145c3d" '
-        'style="background-color:#145c3d;border-radius:7px;">'
-        f'<a href="{safe_url}" style="display:inline-block;padding:13px 20px;color:#ffffff;'
-        'font-family:Arial,Helvetica,sans-serif;font-size:14px;font-weight:700;'
-        'text-decoration:none;">Accept invitation</a></td></tr></table>'
-        f'<p style="margin:18px 0 0;color:#40584b;font-size:14px;line-height:1.6;">'
-        f"This invitation expires in {expires_in_days} days.</p>"
-        '<p style="margin:12px 0 0;color:#52635a;font-size:12px;line-height:1.6;">'
-        f"If the button does not work, copy and paste this link: <a href=\"{safe_url}\" "
-        f'style="color:#145c3d;word-break:break-all;">{safe_url}</a></p>',
-        preheader=f"Join {workspace_name} on PesaGuard.",
+        markup_content,
+        preheader=f"Join {workspace_name} on PesaGuard as {role_label}.",
         eyebrow="Team Invitation",
     )
     scope = organization_id or workspace_name
@@ -1701,6 +1904,58 @@ def send_team_invite_email(
         text=text,
         markup=markup,
         idempotency_key=f"team-invite/{scope}/{invitation_id}",
+    )
+
+
+def send_team_invitation_expiring_email(
+    *,
+    to: str,
+    invitation_id: str,
+    organization_id: str,
+    workspace_name: str,
+    inviter_name: str,
+    role: str,
+    invite_url: str,
+    expires_at: datetime,
+    idempotency_key: str | None = None,
+) -> MailResult:
+    safe_invite_url = _safe_one_time_url(invite_url, path="/accept-invite")
+    if safe_invite_url is None:
+        raise ValueError("Invitation URL must be a one-time PesaGuard app link.")
+    workspace_name = _plain_label(workspace_name)
+    inviter_name = _plain_label(inviter_name)
+    role = _plain_label(role, limit=60)
+    expiry = expires_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
+    safe_workspace = html.escape(workspace_name, quote=True)
+    safe_inviter = html.escape(inviter_name, quote=True)
+    safe_role = html.escape(role, quote=True)
+    safe_url = html.escape(safe_invite_url, quote=True)
+    safe_expiry = html.escape(expiry)
+    subject = f"Reminder: your invitation to {workspace_name} is expiring"
+    text = (
+        f"{inviter_name} invited you to join {workspace_name} on PesaGuard as {role}. "
+        f"Accept before {expiry}: {safe_invite_url}"
+    )
+    markup = _layout(
+        "Your organization invitation is expiring",
+        f"<p>{safe_inviter} invited you to join <strong>{safe_workspace}</strong> "
+        f"on PesaGuard as <strong>{safe_role}</strong>.</p>"
+        f"<p>This invitation expires at {safe_expiry}.</p>"
+        '<p><a href="' + safe_url + '" style="color:#145c3d;font-weight:700;">Accept invitation</a></p>',
+        preheader=f"Your invitation to {workspace_name} is expiring soon.",
+        eyebrow="Team Invitation",
+    )
+    recipient_digest = hashlib.sha256(to.strip().lower().encode("utf-8")).hexdigest()[:16]
+    return send_event_email(
+        event=EmailEvent.TEAM_INVITE_SENT,
+        to=to,
+        subject=subject,
+        text=text,
+        markup=markup,
+        idempotency_key=idempotency_key or (
+            f"team-invite-expiring/{organization_id}/{invitation_id}/"
+            f"{expires_at.astimezone(UTC).strftime('%Y%m%dT%H%M%SZ')}/{recipient_digest}"
+        ),
     )
 
 
@@ -1791,18 +2046,24 @@ def send_workspace_activated_email(
     subject = "Your PesaGuard workspace is active"
     text = (
         f"{workspace_name} is active and ready for M-Pesa reconciliation in KES, with payment times "
-        f"shown in Africa/Nairobi. Open your workspace: {workspace_url}"
+        "shown in Africa/Nairobi.\n\n"
+        "Use the dashboard's Get set up checklist to track organization profile, preferences, team "
+        "access, integration, imports, and first reconciliation. These setup steps do not block "
+        f"workspace access.\n\nOpen your workspace: {workspace_url}"
     )
     markup = _layout(
         "Your workspace is active",
         f'<p><strong>{safe_name}</strong> is ready for M-Pesa reconciliation in KES, with payment '
         "times shown in Africa/Nairobi.</p>"
+        "<p>The dashboard's <strong>Get set up</strong> checklist tracks your organization profile, "
+        "preferences, team access, integration, imports, and first reconciliation. These setup "
+        "steps do not block workspace access.</p>"
         '<table role="presentation" cellspacing="0" cellpadding="0" border="0" '
         'style="border-collapse:collapse;"><tr><td align="center" bgcolor="#145c3d" '
         'style="background-color:#145c3d;border-radius:7px;">'
         f'<a href="{safe_url}" style="display:inline-block;padding:13px 20px;color:#ffffff;'
         'font-family:Arial,Helvetica,sans-serif;font-size:14px;font-weight:700;'
-        'text-decoration:none;">Open your workspace</a></td></tr></table>',
+        'text-decoration:none;">Open your workspace progress</a></td></tr></table>',
         preheader="Your workspace is active and ready for M-Pesa reconciliation.",
         eyebrow="Workspace Activated",
     )
@@ -1831,10 +2092,9 @@ def send_access_updated_email(
     safe_name = html.escape(workspace_name, quote=True)
     role_names = {
         "owner": "Owner",
-        "admin": "Admin",
-        "finance": "Finance",
-        "read-only": "Read-only",
-        "member": "Member",
+        "analyst": "Analyst",
+        "auditor": "Auditor",
+        "super-admin": "Super Admin",
     }
     if change == "role_changed":
         if not new_role or new_role not in role_names:
@@ -2207,6 +2467,7 @@ def dispatch_email_template(payload: EmailTemplatePayload) -> MailResult:
             role=_template_string(payload, "role"),
             invite_url=_template_string(payload, "invite_url"),
             expires_in_days=_template_integer(payload, "expires_in_days", minimum=1),
+            invitee_name=payload.get("invitee_name") or None,
         )
     if key is EmailTemplateKey.ACCESS_UPDATED:
         return send_access_updated_email(
