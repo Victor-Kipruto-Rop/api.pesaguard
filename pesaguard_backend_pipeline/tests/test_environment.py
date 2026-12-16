@@ -101,6 +101,7 @@ def test_required_value_unchanged(monkeypatch):
 
 
 def test_google_oidc_configuration_is_required_in_production(monkeypatch):
+    monkeypatch.setenv("PESAGUARD_GOOGLE_SIGN_IN_ENABLED", "true")
     for name in ("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GOOGLE_REDIRECT_URI"):
         monkeypatch.delenv(name, raising=False)
 
@@ -109,6 +110,7 @@ def test_google_oidc_configuration_is_required_in_production(monkeypatch):
 
 
 def test_google_oidc_redirect_uri_must_be_https_callback(monkeypatch):
+    monkeypatch.setenv("PESAGUARD_GOOGLE_SIGN_IN_ENABLED", "true")
     monkeypatch.setenv("GOOGLE_CLIENT_ID", "client-id")
     monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "client-secret")
     monkeypatch.setenv("GOOGLE_REDIRECT_URI", "https://attacker.example/callback")

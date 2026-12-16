@@ -194,6 +194,8 @@ The Terms and Privacy values can be overridden with `PESAGUARD_ONBOARDING_TERMS_
 
 ### Google sign-in and login email OTP
 
+Google sign-in is disabled by default, even when legacy Google credentials remain configured. Stale Google links redirect to email/password sign-in. Existing accounts and sessions remain available; a Google-only account can use password reset with the same email. Enable the flow only through `PESAGUARD_GOOGLE_SIGN_IN_ENABLED=true` with complete provider configuration.
+
 | Method | Route |
 |---|---|
 | GET | `/auth/google` |

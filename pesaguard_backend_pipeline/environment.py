@@ -19,6 +19,7 @@ runtime_environment = _environment.runtime_environment
 validate_cloudflare_r2_environment = _environment.validate_cloudflare_r2_environment
 validate_daraja_callback_environment = _environment.validate_daraja_callback_environment
 validate_google_oidc_environment = _environment.validate_google_oidc_environment
+google_sign_in_enabled = _environment.google_sign_in_enabled
 validate_ip_network_environment = _environment.validate_ip_network_environment
 validate_mpesa_credentials_environment = _environment.validate_mpesa_credentials_environment
 validate_payload_encryption_environment = _environment.validate_payload_encryption_environment
@@ -44,6 +45,7 @@ __all__ = [
     "validate_cloudflare_r2_environment",
     "validate_daraja_callback_environment",
     "validate_google_oidc_environment",
+    "google_sign_in_enabled",
     "validate_ip_network_environment",
     "validate_mpesa_credentials_environment",
     "validate_payload_encryption_environment",

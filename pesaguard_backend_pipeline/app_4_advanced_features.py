@@ -7,6 +7,7 @@ on-call schedules, advanced search, rate limiting, and audit logging.
 from __future__ import annotations
 
 from environment import (
+    google_sign_in_enabled,
     required_env,
     runtime_environment,
     validate_cloudflare_r2_environment,
@@ -15049,6 +15050,28 @@ def _google_email_mfa_redirect(
     return _clear_google_oauth_cookie(
         redirect(app_url("/mfa-challenge", query=params), code=302)
     )
+
+
+def _deny_disabled_google_sign_in():
+    """Apply the same default-off rule to all Google routes and aliases."""
+    path = request.path.rstrip("/")
+    if request.method == "OPTIONS" or google_sign_in_enabled():
+        return None
+    for base in ("/auth/google", "/api/auth/google", "/api/v1/auth/google"):
+        if path in {base, f"{base}/callback"}:
+            return _clear_google_oauth_cookie(_google_login_redirect("google_sign_in_disabled"))
+        if path == f"{base}/mfa" or path.startswith(f"{base}/mfa/"):
+            return _google_no_store_response(jsonify({
+                "error": "google_sign_in_disabled",
+                "message": "Google sign-in is disabled. Sign in with your email and password.",
+            })), 403
+    return None
+
+
+if not any(
+    hook.__name__ == "_deny_disabled_google_sign_in" for hook in app.before_request_funcs.get(None, ())
+):
+    app.before_request(_deny_disabled_google_sign_in)
 
 
 def _google_error_response(code: str, status_code: int) -> Response:
