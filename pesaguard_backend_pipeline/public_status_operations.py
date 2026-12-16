@@ -111,12 +111,24 @@ def _incident_json(item: PublicStatusIncident) -> dict[str, Any]:
     }
 
 
-def _maintenance_json(item: PublicStatusMaintenance) -> dict[str, Any]:
+def _effective_maintenance_status(item: PublicStatusMaintenance, now: datetime) -> str:
+    """Project a published window's clock-based state without changing its record."""
+    if item.status in ACTIVE_MAINTENANCE_STATES:
+        if _as_utc(item.scheduled_end) <= now:
+            return "completed"
+        if _as_utc(item.scheduled_start) <= now:
+            return "in-progress"
+    return item.status
+
+
+def _maintenance_json(
+    item: PublicStatusMaintenance, *, view_at: datetime | None = None,
+) -> dict[str, Any]:
     return {
         "id": item.id,
         "title": item.title,
         "description": item.description,
-        "status": item.status,
+        "status": _effective_maintenance_status(item, view_at) if view_at is not None else item.status,
         "services": item.services or [],
         "timeline": item.timeline or [],
         "scheduledStart": _iso(item.scheduled_start),
@@ -261,38 +273,11 @@ def attach_public_operations(payload: dict[str, Any], session_factory: Callable[
         maintenance = session.query(PublicStatusMaintenance).filter(
             PublicStatusMaintenance.is_public.is_(True),
         ).order_by(PublicStatusMaintenance.updated_at.desc()).limit(100).all()
-        maintenance_changed = False
-        for item in maintenance:
-            next_status = item.status
-            if item.status in {"scheduled", "in-progress"}:
-                scheduled_end = _as_utc(item.scheduled_end)
-                scheduled_start = _as_utc(item.scheduled_start)
-                if scheduled_end <= now:
-                    next_status = "completed"
-                elif scheduled_start <= now:
-                    next_status = "in-progress"
-            if next_status != item.status:
-                item.status = next_status
-                item.updated_at = now
-                item.timeline = list(item.timeline or []) + _timeline(
-                    next_status,
-                    "Maintenance window automatically transitioned based on its scheduled start and end times.",
-                    now,
-                )
-                item.audit_log = list(item.audit_log or []) + [{
-                    "action": "maintenance.auto_transition",
-                    "actor": "status-monitor",
-                    "reason": "Maintenance lifecycle advanced from the configured schedule.",
-                    "timestamp": _iso(now),
-                }]
-                maintenance_changed = True
-        if maintenance_changed:
-            session.commit()
         developer = _developer_platform_operations()
         developer_incidents = developer.get("incidents") or []
         developer_maintenance = developer.get("maintenance")
         local_incidents = [_incident_json(item) for item in incidents]
-        local_maintenance = [_maintenance_json(item) for item in maintenance]
+        local_maintenance = [_maintenance_json(item, view_at=now) for item in maintenance]
         active_incidents = [
             item for item in local_incidents + developer_incidents
             if item.get("status") in ACTIVE_INCIDENT_STATES
@@ -376,6 +361,33 @@ def attach_public_operations(payload: dict[str, Any], session_factory: Callable[
         return payload
     finally:
         session.close()
+
+
+def advance_public_maintenance(session: Any, *, now: datetime | None = None) -> None:
+    """Persist due changes within the authenticated monitor's write transaction."""
+    now = _as_utc(now) if now is not None else _now()
+    model = PublicStatusMaintenance
+    due = session.query(model).filter(
+        model.is_public.is_(True),
+        model.status.in_(ACTIVE_MAINTENANCE_STATES),
+        (model.scheduled_end <= now) | (
+            (model.status == "scheduled") & (model.scheduled_start <= now)
+        ),
+    ).order_by(model.scheduled_end, model.id).limit(100).with_for_update().all()
+    for item in due:
+        next_status = _effective_maintenance_status(item, now)
+        if next_status == item.status:
+            continue
+        description = "Maintenance window automatically transitioned based on its scheduled start and end times."
+        item.status = next_status
+        item.updated_at = now
+        item.timeline = list(item.timeline or []) + _timeline(next_status, description, now)
+        item.audit_log = list(item.audit_log or []) + [{
+            "action": "maintenance.auto_transition",
+            "actor": "status-monitor",
+            "reason": "Maintenance lifecycle advanced from the configured schedule.",
+            "timestamp": _iso(now),
+        }]
 
 
 def sync_monitor_incident(session: Any, payload: dict[str, Any]) -> None:
@@ -577,41 +589,14 @@ def create_public_status_operations_blueprint(session_factory: Callable[[], Any]
                 PublicStatusMaintenance.is_public.is_(True)
             ).order_by(PublicStatusMaintenance.scheduled_start.desc()).limit(100).all()
             now = _now()
-            changed = False
-            for record in records:
-                next_status = record.status
-                if record.status in {"scheduled", "in-progress"}:
-                    scheduled_end = _as_utc(record.scheduled_end)
-                    scheduled_start = _as_utc(record.scheduled_start)
-                    if scheduled_end <= now:
-                        next_status = "completed"
-                    elif scheduled_start <= now:
-                        next_status = "in-progress"
-                if next_status != record.status:
-                    record.status = next_status
-                    record.updated_at = now
-                    record.timeline = list(record.timeline or []) + _timeline(
-                        next_status,
-                        "Maintenance window automatically transitioned based on its scheduled start and end times.",
-                        now,
-                    )
-                    record.audit_log = list(record.audit_log or []) + [{
-                        "action": "maintenance.auto_transition",
-                        "actor": "status-monitor",
-                        "reason": "Maintenance lifecycle advanced from the configured schedule.",
-                        "timestamp": _iso(now),
-                    }]
-                    changed = True
-            if changed:
-                session.commit()
             developer = _developer_platform_operations()
-            maintenance = [_maintenance_json(item) for item in records]
+            maintenance = [_maintenance_json(item, view_at=now) for item in records]
             if developer.get("maintenance"):
                 maintenance.append(developer["maintenance"])
             maintenance.sort(key=lambda item: item.get("scheduledStart") or "", reverse=True)
             return jsonify({
                 "verified": True,
-                "generatedAt": _iso(_now()),
+                "generatedAt": _iso(now),
                 "sourceStatus": developer.get("status", "not_configured"),
                 "maintenance": maintenance[:100],
             })

@@ -1039,11 +1039,17 @@ def create_public_status_blueprint(
 
         try:
             payload = build_public_status_payload(health_payload_provider())
-            from public_status_operations import attach_public_operations, attach_service_heartbeats, sync_monitor_incident
+            from public_status_operations import (
+                advance_public_maintenance,
+                attach_public_operations,
+                attach_service_heartbeats,
+                sync_monitor_incident,
+            )
             payload = attach_service_heartbeats(payload, session_factory)
             payload = attach_public_operations(payload, session_factory)
             incident_session = session_factory()
             try:
+                advance_public_maintenance(incident_session)
                 sync_monitor_incident(incident_session, payload)
                 incident_session.commit()
             except Exception:

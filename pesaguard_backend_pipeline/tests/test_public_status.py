@@ -10,7 +10,7 @@ from concurrent.futures import TimeoutError as FutureTimeoutError
 
 import pytest
 from flask import Flask
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.schema import CreateTable
 from sqlalchemy.orm import sessionmaker
 from datetime import datetime, timedelta, timezone
@@ -491,34 +491,104 @@ def test_incident_and_maintenance_changes_notify_confirmed_status_subscribers(pu
     assert "cancelled" in deliveries[-1]["text"]
 
 
-def test_maintenance_window_auto_completes_after_scheduled_end(public_status_client, monkeypatch):
-    client, _, _, session_factory = public_status_client
+@pytest.mark.parametrize(
+    "initial,start_minutes,end_minutes,published,effective",
+    [
+        ("scheduled", 0, 20, True, "in-progress"),
+        ("scheduled", -20, 0, True, "completed"),
+        ("in-progress", -20, -1, True, "completed"),
+        ("scheduled", 10, 20, True, "scheduled"),
+        ("cancelled", -20, -1, True, "cancelled"),
+        ("scheduled", -20, -1, False, "scheduled"),
+    ],
+)
+def test_public_reads_project_maintenance_but_only_monitor_persists_transitions(
+    public_status_client, monkeypatch, initial, start_minutes, end_minutes, published, effective,
+):
+    client, _, deliveries, session_factory = public_status_client
     monkeypatch.setenv("PESAGUARD_STATUS_OPERATIONS_TOKEN", "status-operations-secret-that-is-long-enough")
+    monkeypatch.delenv("PESAGUARD_STATUS_DEVELOPER_API_BASE_URL", raising=False)
+    initial_clock = datetime(2026, 11, 5, 10, 0, tzinfo=timezone.utc)
+    now = initial_clock + timedelta(hours=1)
+    monkeypatch.setattr(public_status_operations, "_now", lambda: initial_clock)
     headers = {
         "Authorization": "Bearer status-operations-secret-that-is-long-enough",
         "X-Operator-Id": "test-operator",
         "X-Operator-Reason": "Validate status notifications in automated tests.",
     }
     response = client.post("/internal/status/maintenance", headers=headers, json={
-        "title": "Past database maintenance",
-        "description": "This window is already over.",
+        "title": "Test database maintenance",
+        "description": "Test maintenance history is preserved.",
         "services": ["database"],
-        "scheduledStart": "2026-11-05T01:00:00Z",
-        "scheduledEnd": "2026-11-05T02:00:00Z",
+        "scheduledStart": (now + timedelta(minutes=start_minutes)).isoformat(),
+        "scheduledEnd": (now + timedelta(minutes=end_minutes)).isoformat(),
+        "status": initial,
+        "isPublic": published,
     })
     assert response.status_code == 201
-    maintenance_id = response.get_json()["maintenance"]["id"]
+    created = response.get_json()["maintenance"]
+    maintenance_id = created["id"]
 
-    response = client.get("/public/status/maintenance")
-    assert response.status_code == 200
-    item = next(value for value in response.get_json()["maintenance"] if value["id"] == maintenance_id)
-    assert item["status"] == "completed"
-    with session_factory() as session:
-        record = session.get(PublicStatusMaintenance, maintenance_id)
-        assert record.status == "completed"
-        assert record.timeline[-1]["status"] == "completed"
+    def saved_state():
+        with session_factory() as session:
+            row = session.get(PublicStatusMaintenance, maintenance_id)
+            return row.status, row.updated_at, row.timeline, row.audit_log
 
+    original = saved_state()
+    monkeypatch.setattr(public_status_operations, "_now", lambda: now)
+    sql_writes = []
 
+    def observe_sql(conn, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().split(None, 1)[0].upper() in {"INSERT", "UPDATE", "DELETE"}:
+            sql_writes.append(statement)
+
+    engine = session_factory.kw["bind"]
+    event.listen(engine, "before_cursor_execute", observe_sql)
+    try:
+        for _ in range(2):
+            detail = client.get("/public/status/maintenance")
+            current = client.get("/public/status")
+            assert detail.status_code == 200 and current.status_code in {200, 503}
+            payload = current.get_json()
+            detail_rows = {item["id"]: item for item in detail.get_json()["maintenance"]}
+            recent = {item["id"]: item for item in payload["recentMaintenance"]}
+            active = {item["id"] for item in payload["activeMaintenance"]}
+            if published:
+                assert detail_rows[maintenance_id] == recent[maintenance_id]
+                item = recent[maintenance_id]
+                assert item["status"] == effective
+                assert item["timeline"] == created["timeline"]
+                assert item["updated"] == created["updated"]
+                assert (maintenance_id in active) is (effective in {"scheduled", "in-progress"})
+            else:
+                assert maintenance_id not in detail_rows and maintenance_id not in recent and maintenance_id not in active
+            database = next(service for service in payload["services"] if service["id"] == "database")
+            assert (database["status"] == "maintenance") is (published and effective == "in-progress")
+            assert saved_state() == original
+        assert client.post("/public/status/monitor").status_code == 401
+        assert not sql_writes
+        assert not deliveries
+    finally:
+        event.remove(engine, "before_cursor_execute", observe_sql)
+
+    monitor_headers = {"Authorization": "Bearer monitor-token-that-is-long-enough"}
+    assert client.post("/public/status/monitor", headers=monitor_headers).status_code == 200
+    saved = saved_state()
+    if effective == initial:
+        assert saved == original
+    else:
+        status, updated_at, timeline, audit = saved
+        assert status == effective
+        assert public_status_operations._as_utc(updated_at) == now
+        assert timeline[:-1] == original[2]
+        assert timeline[-1]["status"] == effective
+        assert audit[:-1] == original[3]
+        assert audit[-1]["action"] == "maintenance.auto_transition"
+        assert audit[-1]["actor"] == "status-monitor"
+
+    assert client.post("/public/status/monitor", headers=monitor_headers).status_code == 200
+    assert saved_state() == saved
+    assert not deliveries
 
 
 def test_developer_platform_incidents_and_maintenance_merge_into_central_status(public_status_client, monkeypatch):
