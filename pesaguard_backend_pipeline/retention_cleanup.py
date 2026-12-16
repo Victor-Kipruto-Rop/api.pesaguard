@@ -27,6 +27,7 @@ except ImportError:  # Direct script / container module entry point.
 
 PLAN_VERSION = 1
 APPLY_FLAG = "PESAGUARD_RETENTION_APPLY_ENABLED"
+APPLY_ENVIRONMENTS = frozenset({"development", "test", "staging"})
 
 
 @dataclass(frozen=True)
@@ -71,7 +72,16 @@ def _bounded_int(name: str, default: int, maximum: int) -> int:
     return value
 
 
-def _configuration(tenant_id: str | None, url: str) -> dict:
+def _resolve_environment(*, dry_run: bool) -> str:
+    if not dry_run and not os.getenv("PESAGUARD_ENVIRONMENT", "").strip():
+        raise ValueError("apply requires an explicit PESAGUARD_ENVIRONMENT")
+    environment = runtime_environment()  # Also rejects invalid or conflicting aliases.
+    if not dry_run and environment not in APPLY_ENVIRONMENTS:
+        raise ValueError("retention apply is unavailable in production; use read-only preview")
+    return environment
+
+
+def _configuration(tenant_id: str | None, url: str, *, environment: str) -> dict:
     policy = load_retention_policy()
     windows = {}
     for name, basis in {
@@ -81,7 +91,6 @@ def _configuration(tenant_id: str | None, url: str) -> dict:
         windows[name] = _bounded_int(f"PESAGUARD_RETENTION_DAYS_{name.upper()}",
                                      policy.rule(basis).retention_days, 36_500)
     database = make_url(url)
-    environment = runtime_environment()
     # Bind approval to the endpoint, database, role and routing settings, not to passwords.
     identity = (
         database.get_backend_name(), database.host, database.port, database.database, database.username,
@@ -102,8 +111,8 @@ def _configuration(tenant_id: str | None, url: str) -> dict:
 def _approval(path: str | None, config: dict, now: datetime) -> tuple[tuple[str, ...], str]:
     if os.getenv(APPLY_FLAG) != "true":
         raise ValueError(f"apply is disabled; {APPLY_FLAG} must be explicitly true")
-    if not config["tenant_id"] or not os.getenv("PESAGUARD_ENVIRONMENT", "").strip():
-        raise ValueError("apply requires one tenant and an explicit PESAGUARD_ENVIRONMENT")
+    if not config["tenant_id"]:
+        raise ValueError("apply requires one tenant")
     if not path:
         raise ValueError("apply requires an approval file")
     try:
@@ -161,13 +170,14 @@ def cleanup_retention(tenant_id: str | None = None, dry_run: bool = True, *,
     """Preview aggregate counts by default; apply only one approved batch per category."""
     if tenant_id is not None and (not tenant_id.strip() or tenant_id != tenant_id.strip()):
         raise ValueError("tenant must be nonempty and have no outer whitespace")
+    environment = _resolve_environment(dry_run=dry_run)
     now = datetime.now(timezone.utc)
     url = required_env("DATABASE_URL")
-    config = _configuration(tenant_id, url)
+    config = _configuration(tenant_id, url, environment=environment)
     approved, reference = ((), None) if dry_run else _approval(approval_file, config, now)
     is_postgres = make_url(url).get_backend_name() == "postgresql"
-    if not dry_run and not is_postgres and config["environment"] not in {"test", "development"}:
-        raise ValueError("staging and production retention apply require PostgreSQL")
+    if not dry_run and environment == "staging" and not is_postgres:
+        raise ValueError("staging retention apply requires PostgreSQL")
 
     engine = create_engine(url, pool_pre_ping=True, hide_parameters=True,
                            connect_args={"connect_timeout": 10} if is_postgres else {})

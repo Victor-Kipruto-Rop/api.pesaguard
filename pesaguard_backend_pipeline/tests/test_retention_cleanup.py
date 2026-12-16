@@ -153,3 +153,42 @@ def test_apply_fails_closed_before_database_access(seeded, monkeypatch, tmp_path
     monkeypatch.setattr(retention_cleanup, "create_engine", lambda *a, **kw: pytest.fail("opened DB"))
     with pytest.raises(ValueError):
         retention_cleanup.cleanup_retention(tenant, dry_run=False, approval_file=path)
+
+
+@pytest.mark.parametrize("production", ["production", "prod"])
+def test_production_preview_works_but_apply_rejects_valid_approval(seeded, monkeypatch, tmp_path, production):
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", production)
+    monkeypatch.setenv(retention_cleanup.APPLY_FLAG, "true")
+    result = retention_cleanup.cleanup_retention("tenant-a")
+    assert result["mode"] == "preview"
+    assert result["plan"]["environment"] == "production"
+    assert result["categories"]["transaction_outbox"]["deleted"] == 0
+    path = _approval(tmp_path, result["plan"])
+    allowed, reference = retention_cleanup._approval(path, result["plan"], datetime.now(timezone.utc))
+    assert allowed == ("transaction_outbox",)
+    assert reference == "synthetic-release-evidence"
+
+    # Don't open a database for a rejected apply, even with a valid matching approval.
+    monkeypatch.setattr(retention_cleanup, "create_engine", lambda *a, **kw: pytest.fail("opened DB"))
+    with pytest.raises(ValueError, match="retention apply is unavailable in production"):
+        retention_cleanup.cleanup_retention("tenant-a", dry_run=False, approval_file=path)
+
+
+@pytest.mark.parametrize(("primary", "legacy", "error", "message"), [
+    (None, None, ValueError, "explicit PESAGUARD_ENVIRONMENT"),
+    (" ", "test", ValueError, "explicit PESAGUARD_ENVIRONMENT"),
+    ("staging", "production", RuntimeError, "Conflicting application environment"),
+    ("production", "test", RuntimeError, "Conflicting application environment"),
+    ("unrecognized", None, RuntimeError, "Application environment must be"),
+])
+def test_apply_rejects_unsafe_runtime_before_reading_database_url(monkeypatch, primary, legacy, error, message):
+    for name in ("PESAGUARD_ENVIRONMENT", "PESAGUARD_ENV", "ENVIRONMENT", "FLASK_ENV"):
+        monkeypatch.delenv(name, raising=False)
+    if primary is not None:
+        monkeypatch.setenv("PESAGUARD_ENVIRONMENT", primary)
+    if legacy is not None:
+        monkeypatch.setenv("PESAGUARD_ENV", legacy)
+    monkeypatch.setenv(retention_cleanup.APPLY_FLAG, "true")
+    monkeypatch.setattr(retention_cleanup, "required_env", lambda *a: pytest.fail("read database URL"))
+    with pytest.raises(error, match=message):
+        retention_cleanup.cleanup_retention("tenant-a", dry_run=False)

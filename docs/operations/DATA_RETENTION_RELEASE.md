@@ -20,7 +20,9 @@ python pesaguard_backend_pipeline/retention_cleanup.py --dry-run --tenant-id syn
 
 The JSON contains the plan fingerprint, windows, UTC cutoffs, and per-category counts, not individual personal records. `aged` counts rows with the relevant timestamp before the cutoff; missing completion timestamps never qualify. Review held and eligible counts separately. The report covers only the named SQL tables. It does not inventory object storage, logs, attachments, archives, backups, analytics, or external systems.
 
-## Apply only after verified approvals
+## Non-production apply only after verified approvals
+
+Production supports read-only preview only. The utility rejects apply in production even if the flag and approval file are present. Apply requires an explicit, consistent `PESAGUARD_ENVIRONMENT` of `development`, `test`, or `staging` (PostgreSQL required in staging). Use only fresh isolated synthetic fixtures for QA. Enabling any real production deletion would require a separately reviewed implementation and policy approval.
 
 1. Approve the tenant, endpoint, database role, reviewed windows, eligible categories, batch cap and expiry in the release record. Use the same role/endpoint/configuration for a fresh scoped preview, while keeping apply disabled; store the report privately. Confirm an approved restore path before enabling apply.
 2. The release operator can create a protected JSON file outside source control. Set `fingerprint` to the exact fresh preview value, `reference` to the internal approval record ID, `expires_at` to an approved UTC ISO-8601 instant no more than seven days ahead, and `categories` to the approved subset of `dead_letters`, `transaction_outbox`, and `reconciliation_outbox`. A file is a guardrail, not a signature or an authorization system. Restrict access to it and to the separate database credentials.
