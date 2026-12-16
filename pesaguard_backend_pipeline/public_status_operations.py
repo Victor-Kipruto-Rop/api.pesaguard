@@ -13,10 +13,12 @@ import threading
 import time
 import requests
 from urllib.parse import urlparse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from flask import Blueprint, jsonify, request
+from sqlalchemy import and_, select
+from sqlalchemy.exc import SQLAlchemyError
 
 from models import PublicStatusHeartbeat, PublicStatusIncident, PublicStatusMaintenance
 from public_status_catalog import sanitize_public_record
@@ -46,6 +48,12 @@ HEARTBEAT_SERVICES = {
     "webhooks": "Webhook Ingestion",
 }
 HEARTBEAT_TTL_SECONDS = 120
+EMAIL_DELIVERY_EVIDENCE_MAX_RECEIPTS = 64
+EMAIL_DELIVERY_OBSERVATION_SECONDS = 120
+# Any delivery confirmation must age out within an hour, even if the last
+# measurement is still used during a missed poll. Reserve its full validity.
+EMAIL_DELIVERY_EVIDENCE_TTL = timedelta(hours=1, seconds=-EMAIL_DELIVERY_OBSERVATION_SECONDS)
+EMAIL_DELIVERY_SOURCE = "provider-delivery-receipt"
 
 
 def _now() -> datetime:
@@ -471,7 +479,49 @@ def sync_monitor_incident(session: Any, payload: dict[str, Any]) -> None:
         }]
 
 
-def attach_service_heartbeats(payload: dict[str, Any], session_factory: Callable[[], Any]) -> dict[str, Any]:
+def _has_recent_email_delivery(session, now: datetime) -> bool:
+    """Read only event timestamps, never message or recipient data."""
+    from pesaguard_backend_pipeline.communications.models import (
+        CommunicationDeliveryReport as Report,
+        CommunicationWebhookEvent as Event,
+    )
+
+    cutoff = now - EMAIL_DELIVERY_EVIDENCE_TTL
+    # Top-level created_at is when Resend created the event. data.created_at is
+    # the message creation time; receipt time alone could bless an old replay.
+    timestamps = (
+        select(Event.payload["created_at"].as_string(), Event.received_at)
+        .join(Report, and_(
+            Report.provider == Event.provider,
+            Report.provider_event_id == Event.provider_event_id,
+        ))
+        .where(
+            Event.provider == "resend",
+            Event.event_type == "email.delivered",
+            Event.processing_status == "processed",
+            Event.signature_valid == 1,
+            Event.received_at >= cutoff,
+            Event.received_at <= now,
+            Report.status == "delivered",
+        )
+        .order_by(Event.received_at.desc(), Event.id)
+        .limit(EMAIL_DELIVERY_EVIDENCE_MAX_RECEIPTS)
+    )
+    try:
+        return any(
+            cutoff <= occurred <= now and occurred <= _as_utc(received_at) + timedelta(seconds=5)
+            for value, received_at in session.execute(timestamps)
+            if (occurred := _parse_time(value)) is not None
+        )
+    except SQLAlchemyError:
+        # Optional delivery evidence must not turn off the status feed.
+        return False
+
+
+def attach_service_heartbeats(
+    payload: dict[str, Any], session_factory: Callable[[], Any], *,
+    include_email_delivery: bool = False,
+) -> dict[str, Any]:
     """Merge worker heartbeats into the public service registry; stale signals fail closed."""
     now = _now()
     session = session_factory()
@@ -522,6 +572,16 @@ def attach_service_heartbeats(payload: dict[str, Any], session_factory: Callable
             service["latency"] = min(latencies) if latencies else None
             service["latencyMs"] = min(latencies) if latencies else None
             service["instancesReporting"] = len(instances)
+        if include_email_delivery:
+            # The public observation path only: this must not change the
+            # internal legacy monitor, notifications, or scheduled mail.
+            delivered = _has_recent_email_delivery(session, now)
+            email_service = next(item for item in payload["services"] if item["id"] == "notifications-email")
+            email_service["status"] = "operational" if delivered else "unknown"
+            email_service["verified"] = delivered
+            if delivered:
+                email_service["evidenceSource"] = EMAIL_DELIVERY_SOURCE
+                email_service["evidenceObservedAt"] = _iso(now)
         return payload
     finally:
         session.close()
