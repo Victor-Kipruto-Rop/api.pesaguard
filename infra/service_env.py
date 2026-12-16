@@ -46,6 +46,13 @@ LEDGER_CONNECTOR_NAMES = {
 
 AUDIT_SIGNING_NAMES = {"PESAGUARD_AUDIT_SIGNING_KEY", "PESAGUARD_AUDIT_SIGNING_KEY_ID"}
 
+EMAIL_DELIVERY_KEYRING_NAMES = {
+    "PESAGUARD_EMAIL_DELIVERY_ENCRYPTION_KEY",
+    "PESAGUARD_EMAIL_DELIVERY_KEY_VERSION",
+    "PESAGUARD_EMAIL_DELIVERY_ENCRYPTION_KEY_PREVIOUS",
+    "PESAGUARD_EMAIL_DELIVERY_KEY_PREVIOUS_VERSION",
+}
+
 EXCLUDED_NAMES = {
     "DATABASE_URL",
     "DATABASE_URL_DOCKER",
@@ -183,13 +190,13 @@ def service_values(service: str, values: dict[str, str | None]) -> dict[str, str
             "PESAGUARD_PAYLOAD_ENCRYPTION_KEY_PREVIOUS",
         }
     elif service == "workflow_scheduler":
-        allowed = BASE_NAMES | LEDGER_CONNECTOR_NAMES | {
+        allowed = BASE_NAMES | LEDGER_CONNECTOR_NAMES | EMAIL_DELIVERY_KEYRING_NAMES | {
             "PESAGUARD_WORKFLOW_SCHEDULER_INTERVAL_SECONDS",
             "PESAGUARD_WORKFLOW_SCHEDULER_BATCH",
             "PESAGUARD_STATUS_MONITOR_INTERVAL_SECONDS",
         }
     elif service == "communications_worker":
-        allowed = BASE_NAMES | {
+        allowed = BASE_NAMES | EMAIL_DELIVERY_KEYRING_NAMES | {
             name for name in selected
             if name.startswith(("RESEND_", "SMTP_", "PESAGUARD_FLAG_"))
         } | {
