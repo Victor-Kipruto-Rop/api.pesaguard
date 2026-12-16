@@ -455,3 +455,49 @@ def test_reset_email_payload_uses_security_sender_and_sequential_resend_smtp_fal
     assert [provider for provider, _request in order] == ["resend", "smtp"]
     assert order[0][1] is order[1][1]
     assert order[0][1].idempotency_key == "password-reset-link/user-1/reset-2"
+
+
+def test_scoped_reset_keeps_other_workspace_unchanged(client, monkeypatch):
+    email, first_tenant = _register_verified_user(client, monkeypatch)
+    other_email, second_tenant = _register_verified_user(client, monkeypatch)
+    with SessionLocal() as session:
+        other = session.query(UserAccount).filter_by(tenant_id=second_tenant, email=other_email).one()
+        other.email = email
+        session.commit()
+    sent = []
+    monkeypatch.setattr(
+        advanced_features, "send_password_reset_email",
+        lambda **kwargs: sent.append(kwargs) or _accepted_email(),
+    )
+    clock = [datetime.now(UTC)]
+    monkeypatch.setattr(advanced_features, "_now_utc", lambda: clock[0])
+    monkeypatch.setattr(advanced_features, "runtime_environment", lambda: "production")
+    monkeypatch.setenv("PESAGUARD_APP_URL", "https://www.pesaguard.co.ke")
+
+    ambiguous = client.post("/auth/forgot-password", json={"email": email})
+    assert ambiguous.status_code == 202
+    assert ambiguous.get_json() == {"status": "accepted"}
+    assert sent == []
+
+    clock[0] += timedelta(seconds=61)
+    scoped = client.post("/auth/forgot-password", json={"email": email, "tenant_id": first_tenant})
+    assert scoped.status_code == 202
+    assert scoped.get_json() == ambiguous.get_json()
+    assert len(sent) == 1 and sent[0]["to"] == email
+    url = urlparse(sent[0]["reset_url"])
+    assert (url.scheme, url.netloc, url.path) == ("https", "app.pesaguard.co.ke", "/reset-password")
+
+    with SessionLocal() as session:
+        assert session.query(PasswordResetState).filter_by(tenant_id=second_tenant).count() == 0
+        assert session.query(PasswordResetState).filter_by(tenant_id=first_tenant).count() == 1
+    completed = client.post("/auth/reset-password", json={
+        "token": _reset_token(sent[0]["reset_url"]),
+        "new_password": "Pine-Quartz-641!Trail",
+    })
+    assert completed.status_code == 200
+    assert completed.get_json()["tenant_id"] == first_tenant
+    assert completed.get_json()["email"] == email
+    with SessionLocal() as session:
+        other = session.query(UserAccount).filter_by(tenant_id=second_tenant, email=email).one()
+        assert advanced_features._password_matches(other, "Cedar-River-135!Orchid")[0]
+        assert not advanced_features._password_matches(other, "Pine-Quartz-641!Trail")[0]
