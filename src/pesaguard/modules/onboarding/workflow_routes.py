@@ -5936,12 +5936,13 @@ def withdraw_self_service_application(application_reference: str):
                     submission.id,
                 )
                 return jsonify({"error": "application_restart_unavailable"}), 503
-            if restarted_submission.application_status == "DRAFT":
-                return jsonify({
-                    "application_reference": submission.application_reference,
-                    "status": "WITHDRAWN",
-                    "new_application_reference": restarted_submission.application_reference,
-                }), 200
+            # An acknowledged withdrawal is immutable even if the replacement
+            # application has progressed. Never create another draft on replay.
+            return jsonify({
+                "application_reference": submission.application_reference,
+                "status": "WITHDRAWN",
+                "new_application_reference": restarted_submission.application_reference,
+            }), 200
 
         if submission.application_status not in {
             "DRAFT",
@@ -5960,6 +5961,7 @@ def withdraw_self_service_application(application_reference: str):
         if owner is None:
             return jsonify({"error": "application_not_found"}), 404
 
+        submission_id = submission.id
         previous_status = submission.application_status
         if previous_status != "WITHDRAWN":
             submission.application_status = "WITHDRAWN"
@@ -6099,22 +6101,28 @@ def withdraw_self_service_application(application_reference: str):
                 },
             )
             if notified_admins < 1:
-                raise ValueError("No verified Super Admin recipient is available.")
+                logger.warning(
+                    "Application withdrawal has no eligible platform admin email recipient (submission_id=%s).",
+                    submission_id,
+                )
+            response = jsonify({
+                "application_reference": submission.application_reference,
+                "status": "WITHDRAWN",
+                "new_application_reference": new_submission.application_reference,
+            })
+            # Prepare the acknowledgement before commit: ORM objects may be
+            # expired after commit, and reloading them must not turn success into an error.
             session.commit()
         except (SQLAlchemyError, ValueError) as error:
             session.rollback()
             logger.error(
                 "Application withdrawal could not be completed (submission_id=%s error_type=%s).",
-                submission.id,
+                submission_id,
                 type(error).__name__,
             )
             return jsonify({"error": "application_withdrawal_unavailable"}), 503
 
-        return jsonify({
-            "application_reference": submission.application_reference,
-            "status": "WITHDRAWN",
-            "new_application_reference": new_submission.application_reference,
-        }), 200
+        return response, 200
 
 
 @bp.post("/admin/applications/<application_reference>/reopen")
