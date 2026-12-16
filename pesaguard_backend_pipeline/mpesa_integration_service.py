@@ -19,6 +19,7 @@ from models import (
     PaymentProvider,
 )
 from mpesa_configuration import MpesaConfigurationError, MpesaConfigurationService
+from mpesa_initiation_policy import mpesa_initiation_policy
 
 
 SERVICE_CODES = ("C2B", "STK_PUSH", "B2C", "B2B", "REVERSAL")
@@ -589,6 +590,7 @@ class MpesaIntegrationService:
         return {
             "id": integration.id,
             "environment": integration.environment,
+            "outboundInitiation": mpesa_initiation_policy(integration.environment),
             "accountType": integration.account_type,
             "shortcodeMasked": f"••••{integration.shortcode[-2:]}",
             "businessName": integration.business_name,

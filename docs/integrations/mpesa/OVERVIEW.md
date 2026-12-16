@@ -1,5 +1,23 @@
 # Overview
 
+## Production scope
+
+PesaGuard can receive and reconcile existing M-Pesa transactions. It does not
+initiate B2C disbursements, B2B transfers, provider reversals, or STK Push
+payment requests in production. These writes return HTTP 403 with
+`mpesa_initiation_disabled`; C2B ingestion, existing provider callbacks, and
+read-only request status continue to work. The refund/reversal review
+workflow records decisions only and does not send instructions to Daraja.
+
+M-Pesa integration responses expose `outboundInitiation` as `disabled` or
+`sandbox_only`. This is the release policy, not user authorization, service
+readiness, or an indication that a transaction is approved. Development and
+test runtimes can opt in to requests for a saved Daraja sandbox integration
+via `PESAGUARD_ENABLE_SANDBOX_MPESA_INITIATION=true`. No setting enables
+production initiation. Any future release enabling it requires a separate
+review of applicable requirements, provider authorization, and platform
+controls.
+
 > Design and operating reference for **Integrations / Mpesa / Overview**.
 
 ## Purpose

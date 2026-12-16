@@ -31,6 +31,7 @@ from models import (
     Transaction,
 )
 from mpesa_configuration import MpesaConfigurationError, MpesaConfigurationService
+from mpesa_initiation_policy import require_mpesa_initiation
 
 
 _IDEMPOTENCY_KEY = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
@@ -191,6 +192,7 @@ class MpesaOperationService:
         remarks: object = "PesaGuard transaction",
         occasion: object = "",
     ) -> dict[str, Any]:
+        require_mpesa_initiation()
         if service_code not in _COMMANDS:
             raise MpesaConfigurationError("invalid_request", "Choose a supported M-Pesa service.")
         if confirmed is not True:
@@ -246,6 +248,7 @@ class MpesaOperationService:
                 raise MpesaConfigurationError(
                     "configuration_not_found", "M-Pesa integration not found.", 404
                 )
+            require_mpesa_initiation(integration.environment)
             service = session.query(MpesaServiceConfiguration).filter_by(
                 tenant_id=tenant_id,
                 organization_id=organization_id,

@@ -2220,3 +2220,31 @@ def test_dashboard_returns_503_not_429_when_distributed_limiter_is_unavailable(
     assert response.status_code == 503
     assert response.get_json()["error"] == "rate_limiter_unavailable"
     assert response.headers["Retry-After"] == "1"
+
+
+def test_outbound_mpesa_initiation_is_disabled_for_authorized_admin(
+    dashboard_app, dashboard_auth_token, monkeypatch,
+):
+    client, app_module = dashboard_app
+    seed_account(app_module.SessionLocal, user_id="fixture-owner", tenant_id="tenant-a", roles=["org-admin"])
+    with app_module.SessionLocal() as session:
+        organization = session.query(app_module.Organization).filter_by(id="org-a", tenant_id="tenant-a").one()
+        organization.owner_user_id = "fixture-owner"
+        organization.status = "active"
+        session.add(app_module.OrganizationMembership(
+            id="fixture-member", tenant_id="tenant-a", organization_id="org-a",
+            user_id="test-admin", role="admin", active=True,
+        ))
+        session.commit()
+    monkeypatch.delenv("PESAGUARD_ENABLE_SANDBOX_MPESA_INITIATION", raising=False)
+    headers = {"Authorization": f"Bearer {dashboard_auth_token}", "Idempotency-Key": "fixture-key"}
+    base = "/api/v1/integrations/mpesa"
+    for path in ("operations/B2C", "operations/B2B", "operations/REVERSAL", "stk-push"):
+        fields = {"integrationId": "fixture-integration", "amount": 1}
+        fields.update({"phoneNumber": "0700000000"} if path == "stk-push" else {"confirmed": True})
+        response = client.post(f"{base}/{path}", headers=headers, json=fields)
+        assert response.status_code == 403, response.get_json()
+        assert response.get_json()["error"] == "mpesa_initiation_disabled"
+    for path in ("operations/B2C", "operations/B2B", "operations/REVERSAL", "stk-push"):
+        response = client.get(f"{base}/{path}/fixture-request", headers=headers)
+        assert response.status_code == 404, response.get_json()

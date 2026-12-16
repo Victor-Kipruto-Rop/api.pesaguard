@@ -30,6 +30,7 @@ from models import (
     PaymentProvider,
 )
 from mpesa_configuration import MpesaConfigurationError, MpesaConfigurationService
+from mpesa_initiation_policy import require_mpesa_initiation
 from validators import validate_daraja_payload
 
 
@@ -153,6 +154,7 @@ class MpesaStkService:
         account_reference: object = "PESAGUARD",
         transaction_description: object = "Payment",
     ) -> dict[str, Any]:
+        require_mpesa_initiation()
         if not isinstance(idempotency_key, str) or not _IDEMPOTENCY_KEY.fullmatch(idempotency_key):
             raise MpesaConfigurationError(
                 "invalid_request", "A valid idempotency key is required."
@@ -186,6 +188,7 @@ class MpesaStkService:
                 raise MpesaConfigurationError(
                     "configuration_not_found", "M-Pesa integration not found.", 404
                 )
+            require_mpesa_initiation(integration.environment)
             service = session.query(MpesaServiceConfiguration).filter_by(
                 tenant_id=tenant_id,
                 organization_id=organization_id,

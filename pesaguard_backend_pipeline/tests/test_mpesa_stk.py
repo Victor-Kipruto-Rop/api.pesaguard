@@ -30,6 +30,7 @@ def stk_context(monkeypatch):
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     monkeypatch.setenv("MPESA_CREDENTIALS_ENCRYPTION_KEY", "31" * 32)
     monkeypatch.setenv("MPESA_CREDENTIALS_ENCRYPTION_KEY_VERSION", "1")
+    monkeypatch.setenv("PESAGUARD_ENABLE_SANDBOX_MPESA_INITIATION", "true")
     monkeypatch.setenv("PESAGUARD_PUBLIC_API_BASE_URL", "https://api.pesaguard.co.ke")
     with factory() as session:
         session.add(Organization(
