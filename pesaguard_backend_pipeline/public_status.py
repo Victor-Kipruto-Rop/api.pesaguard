@@ -332,6 +332,18 @@ def _monitor_measurements(payload: dict[str, Any]) -> list[dict[str, Any]]:
         if source in {"unconfigured", "worker-heartbeat"}:
             status = "unknown"
         validity = observed_at + timedelta(seconds=120)
+        if source == "rq-queue" and status == "operational":
+            heartbeat_at = service.get("lastSeenAt")
+            try:
+                heartbeat_time = datetime.fromisoformat(heartbeat_at.replace("Z", "+00:00"))
+                if heartbeat_time.tzinfo is None:
+                    raise ValueError("naive heartbeat")
+                validity = min(validity, heartbeat_time + timedelta(seconds=120))
+            except (TypeError, ValueError, AttributeError):
+                status = "unknown"
+        if validity <= observed_at:
+            validity = observed_at + timedelta(seconds=1)
+            status = "unknown"
         if validity <= observed or observed_at > observed + timedelta(seconds=5):
             status = "unknown"
         measurements.append({

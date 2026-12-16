@@ -109,6 +109,13 @@ def attach_rq_evidence(payload: dict[str, Any], health: dict[str, Any]) -> dict[
     for service_id, status in result.items():
         service = by_id.get(service_id)
         if service is not None:
+            heartbeat_status = service.get("status")
+            if heartbeat_status == "outage":
+                status = "outage"
+            elif heartbeat_status == "degraded" and status == "operational":
+                status = "degraded"
+            elif status == "operational" and heartbeat_status != "operational":
+                status = "unknown"
             service["status"] = status
             service["evidenceSource"] = "rq-queue"
             service["observedAt"] = observed_at

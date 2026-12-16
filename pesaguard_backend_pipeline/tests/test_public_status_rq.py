@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+
 import pytest
 
 import public_status
@@ -106,9 +108,10 @@ def test_rq_evidence_is_timestamped_and_accepted_by_measurement_contract(monkeyp
     monkeypatch.setattr(public_status_rq, "_collect", lambda: {
         "transaction-processing": "operational", "background-processing": "degraded",
     })
+    heartbeat_seen = datetime.now(timezone.utc) - timedelta(seconds=30)
     payload = {"services": [
-        {"id": "transaction-processing", "status": "unknown"},
-        {"id": "background-processing", "status": "unknown"},
+        {"id": "transaction-processing", "status": "operational", "lastSeenAt": heartbeat_seen.isoformat()},
+        {"id": "background-processing", "status": "operational"},
     ]}
     health = {"checks": {"redis": {"status": "ok"}}}
     public_status_rq.attach_rq_evidence(payload, health)
@@ -117,3 +120,20 @@ def test_rq_evidence_is_timestamped_and_accepted_by_measurement_contract(monkeyp
     assert measurements["transaction-processing"]["status"] == "operational"
     assert measurements["background-processing"]["status"] == "degraded"
     assert measurements["transaction-processing"]["observedAt"] == payload["services"][0]["observedAt"]
+    assert datetime.fromisoformat(measurements["transaction-processing"]["validUntil"].replace("Z", "+00:00")) == heartbeat_seen + timedelta(seconds=120)
+
+
+def test_idle_rq_registration_without_fresh_process_heartbeat_stays_unknown(monkeypatch):
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "test")
+    monkeypatch.setattr(public_status_rq, "_cache", {"checked_at": 0.0, "observed_at": None, "result": None})
+    monkeypatch.setattr(public_status_rq, "_collect", lambda: {
+        "transaction-processing": "operational", "background-processing": "operational",
+    })
+    payload = {"services": [
+        {"id": "transaction-processing", "status": "unknown"},
+        {"id": "background-processing", "status": "unknown"},
+    ]}
+    public_status_rq.attach_rq_evidence(payload, {"checks": {"redis": {"status": "ok"}}})
+    measurements = {item["id"]: item for item in public_status._monitor_measurements(payload)}
+    assert measurements["transaction-processing"]["status"] == "unknown"
+    assert measurements["background-processing"]["verified"] is False
