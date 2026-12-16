@@ -1250,3 +1250,34 @@ def test_ingestion_status_unavailable_leaves_the_configuration_readable(mpesa_se
     assert record["environment"] == "production"
     assert record["transactionIngestionStatus"] == "unavailable"
     assert "sensitive database detail" not in str(record)
+
+
+def test_environment_only_configuration_lookup_never_returns_another_environment(mpesa_service, monkeypatch):
+    service, _ = mpesa_service
+    monkeypatch.setattr(service, "_has_local_sandbox_credentials", lambda: True)
+    empty_live = service.get("tenant-a", environment="production", organization_id="org-a")
+    assert empty_live["environment"] == "production"
+    assert empty_live["id"] == ""
+    assert empty_live["environmentCredentialsAvailable"] is False
+    assert empty_live["transactionIngestionStatus"] == "not_observed"
+
+    saved = _save(
+        service, "tenant-a", "test-admin",
+        {
+            "account_type": "PAYBILL",
+            "shortcode": "600001",
+            "business_identifier_name": "Test Sandbox",
+            "environment": "sandbox",
+            "consumer_key": "sandbox-key",
+            "consumer_secret": "sandbox-secret",
+        },
+        draft=True,
+    )
+    live = service.get("tenant-a", environment="production", organization_id="org-a")
+    assert live["environment"] == "production"
+    assert live["id"] == ""
+    assert live["credentialsConfigured"]["consumerKey"] is False
+    assert live["environmentCredentialsAvailable"] is False
+    sandbox = service.get("tenant-a", environment="sandbox", organization_id="org-a")
+    assert sandbox["id"] == saved["id"]
+    assert sandbox["environment"] == "sandbox"
