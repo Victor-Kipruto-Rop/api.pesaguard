@@ -287,13 +287,30 @@ MONITOR_MEASUREMENT_IDS = (
 )
 
 
-def _monitor_measurements(payload: dict[str, Any]) -> list[dict[str, Any]]:
+def _monitor_measurements(
+    payload: dict[str, Any], *, functional_evidence: dict[str, dict] | None = None
+) -> list[dict[str, Any]]:
     """Expose bounded, sanitized dependency evidence without changing public categories."""
+    from public_status_operations import EMAIL_DELIVERY_OBSERVATION_SECONDS, EMAIL_DELIVERY_SOURCE
+
     environment = os.getenv("PESAGUARD_ENVIRONMENT", "development").strip().lower()
     observed = datetime.now(timezone.utc)
     services = {item.get("id"): item for item in payload.get("services", []) if isinstance(item, dict)}
     measurements = []
+    permitted_functional_sources = {
+        "authentication-access": "production-authenticated-session",
+        **dict.fromkeys(("transaction-ingestion", "transaction-processing", "background-processing", "webhooks"),
+                        "production-payment-receipt"),
+        "reconciliation": "production-reconciliation-run",
+        "workflow-scheduler": "production-scheduler-execution",
+    }
     for service_id in MONITOR_MEASUREMENT_IDS:
+        evidence = (functional_evidence or {}).get(service_id)
+        if (environment == "production" and evidence and evidence.get("id") == service_id
+                and evidence.get("source") == permitted_functional_sources.get(service_id)
+                and evidence.get("environment") == environment and evidence.get("verified") is True):
+            measurements.append(evidence)
+            continue
         service = services.get(service_id, {})
         status = service.get("status", "unknown")
         if status not in {"operational", "degraded", "outage", "maintenance", "unknown"}:
@@ -304,13 +321,22 @@ def _monitor_measurements(payload: dict[str, Any]) -> list[dict[str, Any]]:
         } else "api-health-check" if service_id in {
             "core-api", "database", "redis", "kafka", "daraja",
         } else "http-probe" if service_id in {"api-performance", "tenant-dashboard"} else "unconfigured"
+        if (
+            service_id == "notifications-email"
+            and status == "operational"
+            and service.get("verified") is True
+            and service.get("evidenceSource") == EMAIL_DELIVERY_SOURCE
+        ):
+            source = EMAIL_DELIVERY_SOURCE
         if service.get("evidenceSource") == "rq-queue" and service_id in {
             "transaction-processing", "background-processing",
         }:
             source = "rq-queue"
         observed_at = observed
-        source_observed_at = service.get("observedAt")
-        if source_observed_at and source in {"api-health-check", "rq-queue"}:
+        source_observed_at = (
+            service.get("evidenceObservedAt") if source == EMAIL_DELIVERY_SOURCE else service.get("observedAt")
+        )
+        if source == EMAIL_DELIVERY_SOURCE or (source_observed_at and source in {"api-health-check", "rq-queue"}):
             try:
                 observed_at = datetime.fromisoformat(source_observed_at.replace("Z", "+00:00"))
                 if observed_at.tzinfo is None:
@@ -331,7 +357,9 @@ def _monitor_measurements(payload: dict[str, Any]) -> list[dict[str, Any]]:
         # delivery, or successful financial processing.
         if source in {"unconfigured", "worker-heartbeat"}:
             status = "unknown"
-        validity = observed_at + timedelta(seconds=120)
+        validity = observed_at + timedelta(
+            seconds=EMAIL_DELIVERY_OBSERVATION_SECONDS if source == EMAIL_DELIVERY_SOURCE else 120
+        )
         if source == "rq-queue" and status == "operational":
             heartbeat_at = service.get("lastSeenAt")
             try:
@@ -794,16 +822,39 @@ def create_public_status_blueprint(
             event_type=event_type,
         )
 
+    @blueprint.after_app_request
+    def observe_authenticated_dashboard_response(response):
+        if request.endpoint == "tenant_dashboard_overview" and response.status_code == 200:
+            from flask import g
+            from pesaguard_backend_pipeline.status_dashboard_evidence import record_dashboard_response
+            record_dashboard_response(
+                environment=os.getenv("PESAGUARD_ENVIRONMENT", "development").strip().lower(),
+                method=request.method, endpoint=request.endpoint, origin=request.headers.get("Origin"),
+                status_code=response.status_code, is_json=response.is_json, principal=getattr(g, "user", None),
+            )
+        return response
+
     @blueprint.get("/public/status")
     def public_status():
         health = health_payload_provider()
         payload = build_public_status_payload(health)
         from public_status_operations import attach_public_operations, attach_service_heartbeats
         from public_status_rq import attach_rq_evidence
-        payload = attach_service_heartbeats(payload, session_factory)
+        payload = attach_service_heartbeats(payload, session_factory, include_email_delivery=True)
         payload = attach_rq_evidence(payload, health)
         payload = attach_public_operations(payload, session_factory)
-        measurements = _monitor_measurements(payload)
+        from pesaguard_backend_pipeline.payment_status_evidence import read_payment_evidence
+        from pesaguard_backend_pipeline.reconciliation_status_evidence import read_reconciliation_evidence
+        from pesaguard_backend_pipeline.status_dashboard_evidence import read_dashboard_evidence
+
+        environment = os.getenv("PESAGUARD_ENVIRONMENT", "development").strip().lower()
+        instant = datetime.now(timezone.utc)
+        evidence = {
+            **read_dashboard_evidence(environment=environment, now=instant),
+            **read_payment_evidence(session_factory, environment=environment, now=instant),
+            **read_reconciliation_evidence(session_factory, environment=environment, now=instant),
+        }
+        measurements = _monitor_measurements(payload, functional_evidence=evidence)
         measured_states = {item["id"]: item["status"] for item in measurements}
         for service in payload.get("services", []):
             if service.get("id") in measured_states:

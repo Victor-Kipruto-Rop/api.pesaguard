@@ -16,3 +16,15 @@ Daraja OAuth checks may be cached for at most 60 seconds. The measurement retain
 Worker heartbeat writers use the shared `PESAGUARD_STATUS_HEARTBEAT_TOKEN` through the `Authorization: Bearer` header. The API validates canonical service IDs and isolates records by `PESAGUARD_ENVIRONMENT`; stale heartbeat records become unknown. Production and staging must use different tokens, databases, and environment values.
 
 The Status repository owns its own database and incidents. It must not query the Core API's customer or transaction tables.
+
+## Production functional evidence
+
+Separate, narrowly scoped sources confirm recent production behavior: a
+successful authenticated dashboard overview response, authenticated C2B receipt
+and completion with backlog screening, durable reconciliation completion and
+scheduler dispatch with scope checks, and a signed matched email delivery
+receipt. No request payload, recipient, transaction identifier, or work item is
+included. Observations are bounded and expire; no real transaction, message, or
+workflow is forced to create healthy status. Idle RQ evidence remains useful for
+queue readiness, but cannot substitute for the Status collector's verified
+payment evidence.
