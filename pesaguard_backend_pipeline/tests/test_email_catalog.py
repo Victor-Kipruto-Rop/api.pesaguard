@@ -9,7 +9,7 @@ _TOKEN = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG"
 _INJECTION = '<img src=x onerror="alert(1)">'
 
 
-def _payloads():
+def _payloads(app_origin="http://localhost:5173"):
     return [
         {
             "template": "verification_code",
@@ -24,13 +24,13 @@ def _payloads():
             "to": "person@example.com",
             "user_id": "user-1",
             "display_name": _INJECTION,
-            "dashboard_url": "https://app.pesaguard.co.ke/onboarding",
+            "dashboard_url": f"{app_origin}/onboarding",
         },
         {
             "template": "password_reset",
             "method": "link",
             "to": "person@example.com",
-            "reset_url": f"https://app.pesaguard.co.ke/reset-password?token={_TOKEN}",
+            "reset_url": f"{app_origin}/reset-password?token={_TOKEN}",
             "user_id": "user-1",
             "reset_id": "reset-1",
             "expires_in_minutes": 15,
@@ -58,7 +58,7 @@ def _payloads():
             "user_id": "user-1",
             "event_id": "event-3",
             "workspace_name": _INJECTION,
-            "dashboard_url": "https://app.pesaguard.co.ke/onboarding",
+            "dashboard_url": f"{app_origin}/onboarding",
         },
         {
             "template": "verification_status",
@@ -67,7 +67,7 @@ def _payloads():
             "event_id": "event-4",
             "organization_name": _INJECTION,
             "status": "NEEDS_ATTENTION",
-            "dashboard_url": "https://app.pesaguard.co.ke/onboarding",
+            "dashboard_url": f"{app_origin}/onboarding",
         },
         {
             "template": "workspace_activated",
@@ -75,7 +75,7 @@ def _payloads():
             "user_id": "user-1",
             "event_id": "event-5",
             "workspace_name": _INJECTION,
-            "dashboard_url": "https://app.pesaguard.co.ke/dashboard",
+            "dashboard_url": f"{app_origin}/dashboard",
         },
         {
             "template": "team_invite",
@@ -85,7 +85,7 @@ def _payloads():
             "workspace_name": _INJECTION,
             "invited_by": "Workspace admin",
             "role": "finance",
-            "invite_url": f"https://app.pesaguard.co.ke/accept-invite?token={_TOKEN}",
+            "invite_url": f"{app_origin}/accept-invite?token={_TOKEN}",
             "expires_in_days": 7,
         },
         {
@@ -107,7 +107,7 @@ def _payloads():
             "workspace_name": _INJECTION,
             "source_type": "Paybill",
             "issue": "credentials",
-            "dashboard_url": "https://app.pesaguard.co.ke/integrations",
+            "dashboard_url": f"{app_origin}/integrations",
         },
         {
             "template": "reconciliation_digest",
@@ -119,14 +119,28 @@ def _payloads():
             "matched_count": 8,
             "unmatched_count": 2,
             "exception_count": 1,
-            "dashboard_url": "https://app.pesaguard.co.ke/reconciliation",
+            "dashboard_url": f"{app_origin}/reconciliation",
         },
     ]
 
 
-@pytest.mark.parametrize("payload", _payloads())
-def test_catalog_templates_render_light_html_plain_text_and_support_reply_to(monkeypatch, payload):
+@pytest.mark.parametrize(
+    ("runtime", "app_origin", "payload"),
+    [
+        pytest.param(runtime, app_origin, payload, id=f"{runtime}-{payload['template']}-{payload.get('method', 'default')}")
+        for runtime, app_origin in (
+            ("development", "http://localhost:5173"),
+            ("test", "http://localhost:5173"),
+            ("staging", "https://app.staging.pesaguard.co.ke"),
+            ("production", "https://app.pesaguard.co.ke"),
+        )
+        for payload in _payloads(app_origin)
+    ],
+)
+def test_catalog_templates_render_light_html_plain_text_and_support_reply_to(monkeypatch, runtime, app_origin, payload):
     sent = []
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", runtime)
+    monkeypatch.delenv("PESAGUARD_APP_URL", raising=False)
     monkeypatch.setenv("RESEND_API_KEY", "catalog-test-key")
     monkeypatch.delenv("PESAGUARD_EMAIL_DIAGNOSTIC_PROVIDER", raising=False)
     monkeypatch.setattr(
@@ -152,7 +166,7 @@ def test_catalog_templates_render_light_html_plain_text_and_support_reply_to(mon
     assert request.variables["reply_to"] == "support@pesaguard.co.ke"
     assert "<!doctype html>" in markup
     assert 'data-pesaguard-email-shell="1"' in markup
-    assert 'src="https://app.pesaguard.co.ke/pesaguard-brand-mark-email.png"' in markup
+    assert f'src="{app_origin}/pesaguard-brand-mark-email.png"' in markup
     assert ">P</td>" not in markup
     assert "support@pesaguard.co.ke" in markup
     assert "support@pesaguard.co.ke" in text

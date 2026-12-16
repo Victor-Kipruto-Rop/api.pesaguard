@@ -54,10 +54,15 @@ the worker-only bootstrap, which does not require a JWT key.
    and its scoped username/password when SMTP fallback is tested. The
    listener's port/TLS settings must match the catch-all. Set
    `PESAGUARD_STATUS_HEARTBEAT_TOKEN` to the token used by the staging API
-   heartbeat receiver. The dedicated unsubscribe key is needed only for
-   optional lifecycle mail: put the same staging-only key on the staging
-   API and worker, never on unrelated services. Do not re-enter JWT, OTP,
-   admin, payment keys or copy secret files.
+   heartbeat receiver. The Blueprint generates the dedicated unsubscribe
+   key on the staging API only if absent. The worker references that exact
+   API variable, not the broad runtime group. No raw key is in the Blueprint.
+   Do not enter or retain a separate worker-local copy; after approved sync,
+   verify the reference is effective. If a worker previously used a different
+   manual key, existing staging links can become invalid at cutover. Keep
+   reminders off and use a new synthetic email to verify signing and redemption.
+   Do not share the key across environments or re-enter JWT, OTP, admin,
+   payment keys or copy secret files.
 3. **Keep the worker paused through the configuration check.** Have an
    operator sync the approved configuration, verify the old
    `pesaguard-staging-runtime` group is **unlinked** from the worker, and
@@ -69,9 +74,11 @@ the worker-only bootstrap, which does not require a JWT key.
    group as a shortcut.
 4. **Verify before enabling anything.** Start only the staging worker,
    observe heartbeats and the isolated email sink, verify no permissions or
-   config changed on other services, and verify the API/worker sign and
-   accept the same test unsubscribe URL if optional mail is separately
-   enabled. To roll back, pause the worker and preserve the isolated key
+   config changed on unrelated services, and verify the API/worker sign
+   and accept the same test unsubscribe URL if optional mail is separately
+   enabled. Render refreshes the worker's referenced value on Blueprint sync;
+   if the key is ever rotated, coordinate API and worker sync/restart with
+   reminders off. Do not compare or print secret values. To roll back, pause the worker and preserve the isolated key
    set with a compatible worker-only image. Leave it paused if a compatible
    image or safe credentials are unavailable. Production configuration is
    outside this cutover.

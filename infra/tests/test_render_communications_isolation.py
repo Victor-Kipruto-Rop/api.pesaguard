@@ -22,7 +22,7 @@ def test_render_communications_worker_only_has_allowed_delivery_and_runtime_valu
     assert len(env) == len(entries)
     sensitive_delivery = {
         "RESEND_API_KEY", "SMTP_HOST", "SMTP_USERNAME", "SMTP_PASSWORD",
-        "PESAGUARD_STATUS_HEARTBEAT_TOKEN", "PESAGUARD_LIFECYCLE_UNSUBSCRIBE_KEY",
+        "PESAGUARD_STATUS_HEARTBEAT_TOKEN",
     }
     allowed_settings = {
         "PESAGUARD_ENVIRONMENT", "PYTHON_DOTENV_DISABLED", "PESAGUARD_SHARED_METRICS",
@@ -42,6 +42,9 @@ def test_render_communications_worker_only_has_allowed_delivery_and_runtime_valu
         "REDIS_URL": ("fromService", "pesaguard-staging-redis", "property", "connectionString"),
         "PESAGUARD_EVENT_STATE_REDIS_URL": ("fromService", "pesaguard-staging-redis", "property", "connectionString"),
         "KAFKA_BOOTSTRAP_SERVERS": ("fromService", "pesaguard-staging-redpanda", "property", "hostport"),
+        "PESAGUARD_LIFECYCLE_UNSUBSCRIBE_KEY": (
+            "fromService", "pesaguard-staging-api", "envVarKey", "PESAGUARD_LIFECYCLE_UNSUBSCRIBE_KEY",
+        ),
         "PESAGUARD_API_URL": ("fromService", "pesaguard-staging-api", "envVarKey", "PESAGUARD_API_URL"),
     }
     assert set(env) == sensitive_delivery | allowed_settings | set(dependencies)
@@ -63,4 +66,23 @@ def test_render_api_keeps_its_existing_auth_group():
     assert {"fromGroup": runtime["name"]} in api["envVars"]
     assert {"JWT_SECRET_KEY", "OTP_HMAC_SECRET", "PESAGUARD_ADMIN_API_TOKEN"} <= {
         entry["key"] for entry in runtime["envVars"]
+    }
+
+
+def test_render_unsubscribe_key_is_shared_only_by_two_staging_services():
+    key = "PESAGUARD_LIFECYCLE_UNSUBSCRIBE_KEY"
+    staging = _staging()
+    assert not any(key == item.get("key") for group in staging["envVarGroups"] for item in group["envVars"])
+    direct = {
+        service["name"]: variable
+        for service in staging["services"]
+        for variable in service.get("envVars", [])
+        if variable.get("key") == key
+    }
+    assert direct == {
+        "pesaguard-staging-api": {"key": key, "generateValue": True},
+        "pesaguard-staging-communications": {
+            "key": key,
+            "fromService": {"type": "web", "name": "pesaguard-staging-api", "envVarKey": key},
+        },
     }

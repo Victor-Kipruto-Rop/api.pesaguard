@@ -1,10 +1,13 @@
 # Onboarding and authentication release checks
 
-These changes are layered on the onboarding and lifecycle reminder drafts.
-The dashboard hides the Google buttons on sign-in and registration; this is
-not an API-level OAuth kill switch. Do not merge older variants that restore
-those buttons as-is. Scheduled optional mail is still disabled until a
-staging pass confirms the behavior and delivery.
+The App hides the Google buttons on sign-in and registration. The API also
+disables the Google sign-in, callback and Google MFA paths by default, even
+when legacy Google client credentials are present. Keep
+`PESAGUARD_GOOGLE_SIGN_IN_ENABLED=false` in staging and production for this
+release; verify the effective deployment value as well as the App buttons.
+Existing accounts can sign in with email and password or set a password
+through account recovery. Do not substitute older OAuth-enablement drafts.
+Scheduled optional mail stays off until staging confirms behavior and delivery.
 
 ## Expected behavior
 
@@ -15,9 +18,13 @@ staging pass confirms the behavior and delivery.
   role, revokes the provisional session, and starts a fresh workspace session.
   An existing account connected to another tenant is not silently moved.
 - **Workspace approval:** All workspace roles use the same activation check.
-  Modern onboarding requires an active application and provisioning record.
-  A genuine legacy staff activation is accepted for compatible legacy records,
-  but self-activation does not grant access. Audit old records before rollout.
+  The latest canonical application must have verification recorded as verified
+  or not required, active provisioning, and a latest staff approval by
+  someone other than the workspace owner. An active label, completion flag,
+  or old staff marker is not a substitute. Audit historical active workspaces
+  before rollout and route records without canonical evidence to staff
+  reconciliation; keep those workspaces closed until independently approved
+  and provisioned.
 - **Further verification:** Every replacement belongs to the correct applicant,
   application and current verification request. The status page shows
   requested and received documents. A rejection goes back to Action required;
@@ -51,8 +58,15 @@ staging pass confirms the behavior and delivery.
    reapplication and roll back the test data.
 4. Repeat selected checks on two worker replicas using staging Redis and
    PostgreSQL. Observe 429, 503 during a Redis outage, and recovery.
-5. Review any old workspaces marked active without approval and reconcile
-   them before rollout. Never automatically grant access from a status label.
+5. Inventory historical active workspaces before rollout. For each affected
+   workspace, confirm a canonical application, qualifying staff decision and
+   finished provisioning using the approved staff workflow. Record unresolved
+   cases for staff follow-up; never fabricate, bulk-approve or infer evidence
+   from a status label. Confirm legacy accounts without canonical review are
+   denied access, then test a separately reconciled synthetic record.
+6. With Google disabled, verify legacy Google links and callbacks cannot open
+   a session, the App does not offer the Google button, and a synthetic
+   Google-only account can set a password and recover access to the same account.
 
 This work improves the current five-screen wizard. It does not create separate
 Reconciliation Configuration or Security & Access steps, or set an automatic
