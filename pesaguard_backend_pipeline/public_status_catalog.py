@@ -156,14 +156,21 @@ def sanitize_public_record(item: Any, record_type: str) -> dict[str, Any] | None
     return result
 
 
-def aggregate_service_statuses(services: Any) -> list[dict[str, str]]:
+def aggregate_service_statuses(services: Any) -> list[dict[str, Any]]:
     """Collapse dependency measurements without upgrading unknown data."""
-    by_id = {
-        str(service.get("id")): str(service.get("status", "unknown")).lower()
-        for service in services or []
+    rows = {
+        str(service.get("id")): service for service in services or []
         if isinstance(service, dict) and service.get("id")
     }
+    by_id = {service_id: str(row.get("status", "unknown")).lower() for service_id, row in rows.items()}
     is_projected_feed = bool(PUBLIC_SERVICE_IDS.intersection(by_id) - {"core-api"})
+    email_id = "notifications" if is_projected_feed else "notifications-email"
+    email_confirmed = rows.get(email_id, {}).get("verified") is True
+    if not is_projected_feed and rows.get(email_id, {}).get("verified") is False:
+        # Explicitly unverified observations must not be advertised as delivered.
+        by_id["notifications-email"] = "unknown"
+    elif is_projected_feed and rows.get(email_id, {}).get("verified") is False and by_id.get("notifications") == "operational":
+        by_id["notifications"] = "unknown"
     result = []
     for category in PUBLIC_SERVICE_CATEGORIES:
         statuses = (
@@ -189,16 +196,19 @@ def aggregate_service_statuses(services: Any) -> list[dict[str, str]]:
             status = "unknown"
         else:
             status = "operational"
-        result.append({
+        projected = {
             "id": category["id"],
             "name": category["name"],
             "description": category["description"],
             "status": status,
-        })
+        }
+        if category["id"] == "notifications":
+            projected["verified"] = email_confirmed and status != "unknown"
+        result.append(projected)
     return result
 
 
-def overall_status(services: list[dict[str, str]]) -> str:
+def overall_status(services: list[dict[str, Any]]) -> str:
     """Return a conservative aggregate; all five categories must be measured for all-clear."""
     statuses = [service["status"] for service in services]
     if "major_outage" in statuses:
