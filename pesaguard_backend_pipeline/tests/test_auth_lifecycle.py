@@ -27,6 +27,7 @@ from communications.models import (
     CommunicationOutboxEntry,
 )
 from flask import g
+from sqlalchemy.exc import IntegrityError
 from models import (
     AuditEvent,
     AssistedOnboardingCase,
@@ -7500,6 +7501,44 @@ def test_application_withdrawal_queues_email_and_creates_one_restart_draft(monke
     assert retry_response.get_json()["new_application_reference"] == new_reference
     assert len(queued_emails) == 1
     assert len(queued_admin_emails) == 1
+
+    with SessionLocal() as session:
+        restarted = session.query(OnboardingSubmission).filter_by(
+            tenant_id=tenant_id,
+            application_reference=new_reference,
+        ).one()
+        restarted.application_status = "IN_PROGRESS"
+        session.commit()
+    progressed_response, progressed_status = withdraw()
+    assert progressed_status == 200
+    assert progressed_response.get_json()["new_application_reference"] == new_reference
+    with SessionLocal() as session:
+        assert session.query(OnboardingReapplication).filter_by(
+            tenant_id=tenant_id,
+            previous_submission_id=submission_id,
+        ).count() == 1
+        restarted = session.query(OnboardingSubmission).filter_by(
+            tenant_id=tenant_id,
+            application_reference=new_reference,
+        ).one()
+        restarted.application_status = "DRAFT"
+        session.commit()
+    assert len(queued_emails) == 1
+    assert len(queued_admin_emails) == 1
+
+    with SessionLocal() as session:
+        session.add(OnboardingReapplication(
+            id=f"onboard_reapplication_{uuid.uuid4().hex[:20]}",
+            tenant_id=tenant_id,
+            organization_id=organization_id,
+            previous_submission_id=submission_id,
+            new_submission_id=f"different_submission_{uuid.uuid4().hex[:12]}",
+            requested_by_user_id=user_id,
+            policy_snapshot='{"restart_reason":"duplicate_test"}',
+            created_at=datetime.now(UTC),
+        ))
+        with pytest.raises(IntegrityError):
+            session.flush()
 
     administrator = User(
         user_id="withdrawal-reviewer",
