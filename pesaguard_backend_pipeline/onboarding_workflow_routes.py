@@ -17,6 +17,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from auth_rbac import AuthenticationUnavailable, AuthRBAC, get_current_user, require_auth, workspace_has_confirmed_activation, workspace_has_staff_approval
 from rate_limiter import rate_limit
+from pesaguard_backend_pipeline.communications.mailer import one_time_email_app_origin
 from pesaguard_backend_pipeline.communications.onboarding_events import enqueue_onboarding_event_email
 from pesaguard_backend_pipeline.data_protection import decrypt_value, encrypt_value
 from onboarding_roles import ASSISTED_ONBOARDING_REPRESENTATIVE_ROLES
@@ -452,12 +453,10 @@ def _invitation_email(
     organization_id: str,
     organization_name: str,
     inviter: str,
+    app_url: str,
     delivery_event_id: str | None = None,
 ) -> Any:
     from pesaguard_backend_pipeline.communications.mailer import send_team_invite_email
-    import os
-
-    app_url = os.getenv("PESAGUARD_APP_URL", "https://app.pesaguard.co.ke").rstrip("/")
     return send_team_invite_email(
         to=email,
         invitation_id=invitation_id,
@@ -1078,6 +1077,10 @@ def create_onboarding_invitation():
         return jsonify({"error": "invalid_invitation"}), 400
     if not administrator_email or role not in {"admin", "finance", "read-only"}:
         return jsonify({"error": "invalid_invitation"}), 400
+    try:
+        app_url = one_time_email_app_origin()
+    except ValueError:
+        return jsonify({"error": "invitation_email_unavailable"}), 503
     actor = _principal()
     try:
         with _session_factory()() as session:
@@ -1119,6 +1122,7 @@ def create_onboarding_invitation():
             organization_id=organization.id,
             organization_name=organization_name,
             inviter=_user_id(actor),
+            app_url=app_url,
         )
         with _session_factory()() as session:
             with session.begin():
@@ -1342,6 +1346,10 @@ def revoke_onboarding_invitation(invitation_id: str):
 @bp.post("/admin/invitations/<invitation_id>/resend")
 @require_auth("manage:all_tenants")
 def resend_onboarding_invitation(invitation_id: str):
+    try:
+        app_url = one_time_email_app_origin()
+    except ValueError:
+        return jsonify({"error": "invitation_email_unavailable"}), 503
     actor = _principal()
     token = secrets.token_urlsafe(32)
     token_digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
@@ -1399,6 +1407,7 @@ def resend_onboarding_invitation(invitation_id: str):
             organization_id=organization_snapshot["id"],
             organization_name=organization_snapshot["name"],
             inviter=_user_id(actor),
+            app_url=app_url,
             # A rotated link is a different email from the original invite.
             # Reuse the key only for retries of this exact delivery.
             delivery_event_id=f"resend-{token_digest[:24]}",
@@ -3581,6 +3590,10 @@ def cancel_assisted_onboarding_case(case_id: str):
 @bp.post("/admin/assisted-cases/<case_id>/invite-administrator")
 @require_auth("manage:all_tenants")
 def invite_assisted_onboarding_administrator(case_id: str):
+    try:
+        app_url = one_time_email_app_origin()
+    except ValueError:
+        return jsonify({"error": "invitation_email_unavailable"}), 503
     actor = _principal()
     actor_id = _user_id(actor)
     tenant_id = _tenant_id(actor)
@@ -3685,6 +3698,7 @@ def invite_assisted_onboarding_administrator(case_id: str):
             organization_id=organization.id,
             organization_name=organization.name,
             inviter=actor_id,
+            app_url=app_url,
         )
         with _session_factory()() as session:
             with session.begin():

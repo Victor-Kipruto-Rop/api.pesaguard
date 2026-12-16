@@ -3931,7 +3931,11 @@ def test_password_reset_and_lockout(client, monkeypatch):
         json={"email": email, "token": registration["verification_token"], "tenant_id": tenant_id},
     ).status_code == 200
 
+    import rate_limiter
+
     clock = [datetime.now(UTC)]
+    # Advance the same synthetic clock for login throttling and credential lockout.
+    monkeypatch.setattr(rate_limiter, "time", SimpleNamespace(time=lambda: clock[0].timestamp()))
     monkeypatch.setattr(advanced_features, "_now_utc", lambda: clock[0])
     failed_attempts = 0
     while failed_attempts < 5:
@@ -3948,6 +3952,8 @@ def test_password_reset_and_lockout(client, monkeypatch):
         failed_attempts += 1
         clock[0] += timedelta(seconds=int(response.headers.get("Retry-After", "1")))
     assert response.status_code == 423
+    # Let the per-minute request bucket refill without lifting the account lock.
+    clock[0] += timedelta(seconds=61)
     assert client.post(
         "/auth/login",
         json={"username": email, "password": "OriginalPass123!", "tenant_id": tenant_id},
@@ -3964,6 +3970,7 @@ def test_password_reset_and_lockout(client, monkeypatch):
         assert account.status == "active"
         assert account.attributes["failed_login_count"] == 0
         assert "locked_until" not in account.attributes
+    clock[0] += timedelta(seconds=61)
     assert client.post(
         "/auth/login",
         json={"username": email, "password": "NewPass45678!", "tenant_id": tenant_id},
@@ -4884,19 +4891,23 @@ def test_rejected_application_reapplication_appeal_and_tenant_lifecycle():
             appeal_review, appeal_review_status = response
         else:
             appeal_review, appeal_review_status = response, response.status_code
-    assert appeal_review_status == 200
-    assert appeal_review.get_json()["status"] == "OVERTURNED"
+    # A newer application must not be overwritten by overturning its predecessor.
+    assert appeal_review_status == 409
+    assert appeal_review.get_json()["error"] == "application_not_reviewable"
 
     with SessionLocal() as session:
         appeal = session.query(OnboardingAppeal).filter_by(id=appeal_id).one()
-        assert appeal.status == "OVERTURNED"
+        assert appeal.status == "SUBMITTED"
+        assert session.get(OnboardingSubmission, submission_id).application_status == "REJECTED"
+        assert session.query(OnboardingSubmission).filter_by(
+            tenant_id=tenant_id, application_reference=new_reference,
+        ).one().application_status == "DRAFT"
 
 
 def test_tenant_lifecycle_preserves_membership_state_and_blocks_suspended_access(monkeypatch):
     tenant_id = f"lifecycle-guard-{uuid.uuid4().hex[:10]}"
     owner_id = f"owner-{uuid.uuid4().hex[:10]}"
     organization_id = f"org-{uuid.uuid4().hex[:10]}"
-    now = datetime.now(UTC)
     owner = User(
         user_id=owner_id,
         username="lifecycle-owner",
@@ -4957,26 +4968,8 @@ def test_tenant_lifecycle_preserves_membership_state_and_blocks_suspended_access
                 role="member",
                 active=False,
             ),
-            OnboardingSubmission(
-                id=f"submission-{uuid.uuid4().hex[:8]}",
-                tenant_id=tenant_id,
-                organization_id=organization_id,
-                requested_by_user_id=owner_id,
-                application_reference=f"PG-{uuid.uuid4().hex[:12].upper()}",
-                onboarding_method="SELF_SERVICE",
-                application_status="ACTIVE",
-                current_step="complete",
-                organization_verification_status="VERIFIED",
-                provisioning_status="ACTIVE",
-                integration_status="NOT_CONFIGURED",
-                review_status="approved",
-                activation_workflow_id=f"workflow-{uuid.uuid4().hex[:8]}",
-                idempotency_key=f"idempotency-{uuid.uuid4().hex}",
-                status="approved",
-                created_at=now,
-                updated_at=now,
-            ),
         ])
+        seed_provisioned_application(session, tenant_id, organization_id, owner_id)
         session.commit()
 
     revoked_users = []

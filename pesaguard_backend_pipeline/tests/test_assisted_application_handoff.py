@@ -294,3 +294,32 @@ def test_conflicting_assisted_link_leaves_pending_invite_and_session_unmodified(
         submission = session.query(OnboardingSubmission).filter_by(tenant_id=tenant, organization_id=org_id).one()
         assert submission.requested_by_user_id == starter
         assert session.get(OrganizationApproval, submission.activation_workflow_id).requested_by == starter
+
+
+def test_misconfigured_invite_email_does_not_create_or_rotate_an_invitation(setup, monkeypatch):
+    client, invites, tenant, _starter, staff, _reviewer = setup
+    case_id, _case = _create_case(client, staff)
+    path = f"/auth/onboarding/admin/assisted-cases/{case_id}/invite-administrator"
+
+    monkeypatch.setenv("PESAGUARD_APP_URL", "https://wrong-origin.example.test")
+    denied = client.post(path, headers=staff)
+    assert denied.status_code == 503
+    assert denied.get_json()["error"] == "invitation_email_unavailable"
+    assert not invites
+    with api.SessionLocal() as session:
+        case = session.query(AssistedOnboardingCase).filter_by(tenant_id=tenant, id=case_id).one()
+        assert case.organization_id is None and case.invitation_id is None
+        assert session.query(OrganizationInvitation).filter_by(assisted_case_id=case_id).count() == 0
+
+    monkeypatch.setenv("PESAGUARD_APP_URL", "https://app.pesaguard.co.ke")
+    created = client.post(path, headers=staff)
+    assert created.status_code == 201
+    invitation_id = created.get_json()["invitation"]["id"]
+    with api.SessionLocal() as session:
+        digest = session.get(OrganizationInvitation, invitation_id).token_digest
+    monkeypatch.setenv("PESAGUARD_APP_URL", "https://wrong-origin.example.test")
+    result = client.post(f"/auth/onboarding/admin/invitations/{invitation_id}/resend", headers=staff)
+    assert result.status_code == 503
+    assert len(invites) == 1
+    with api.SessionLocal() as session:
+        assert session.get(OrganizationInvitation, invitation_id).token_digest == digest

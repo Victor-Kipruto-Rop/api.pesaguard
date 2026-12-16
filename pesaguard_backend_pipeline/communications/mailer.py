@@ -14,6 +14,8 @@ from typing import TYPE_CHECKING, Literal, TypedDict
 from urllib.parse import parse_qsl, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
+from environment import runtime_environment
+
 from .core.enums import CommunicationChannel
 from .core.exceptions import CommunicationError
 from .core.interfaces import NotificationRequest
@@ -460,6 +462,21 @@ def _layout(
     )
 
 
+def _expected_account_app_origin() -> str:
+    if runtime_environment() == "staging":
+        return "https://app.staging.pesaguard.co.ke"
+    return "https://app.pesaguard.co.ke"
+
+
+def one_time_email_app_origin() -> str:
+    """Keep reset/invitation tokens on the first-party App for this environment."""
+    expected = _expected_account_app_origin()
+    configured = os.getenv("PESAGUARD_APP_URL", "").strip().removesuffix("/")
+    if (runtime_environment() == "staging" and not configured) or (configured and configured != expected):
+        raise ValueError("PESAGUARD_APP_URL is not the trusted account-mail origin for this environment.")
+    return expected
+
+
 def _safe_workspace_url(dashboard_url: str, *, fallback_path: str = "/onboarding") -> str:
     """Return a known dashboard route; invalid producer URLs use the action's safe landing page."""
     allowed_paths = {
@@ -481,7 +498,8 @@ def _safe_workspace_url(dashboard_url: str, *, fallback_path: str = "/onboarding
     }
     if fallback_path not in allowed_paths:
         fallback_path = "/onboarding"
-    fallback = f"https://app.pesaguard.co.ke{fallback_path}"
+    expected = _expected_account_app_origin()
+    fallback = expected + fallback_path
     if not isinstance(dashboard_url, str):
         return fallback
     try:
@@ -497,16 +515,11 @@ def _safe_workspace_url(dashboard_url: str, *, fallback_path: str = "/onboarding
     except ValueError:
         return fallback
 
-    if parsed.scheme == "https" and parsed.hostname == "app.pesaguard.co.ke" and port in (None, 443):
-        origin = "https://app.pesaguard.co.ke"
+    if parsed.scheme == "https" and parsed.hostname == urlsplit(expected).hostname and port in (None, 443):
+        origin = expected
     else:
-        deployment_environment = os.getenv(
-            "PESAGUARD_ENVIRONMENT",
-            os.getenv("PESAGUARD_ENV", "development"),
-        ).strip().lower()
-        is_development = deployment_environment not in {"prod", "production"}
         if (
-            is_development
+            runtime_environment() in {"development", "test"}
             and parsed.scheme == "http"
             and parsed.hostname in {"localhost", "127.0.0.1"}
             and port == 3200
@@ -529,7 +542,7 @@ def _safe_workspace_url(dashboard_url: str, *, fallback_path: str = "/onboarding
 
 def _account_security_url() -> str:
     """Build a fixed sign-in handoff to the registered account-security page."""
-    origin = _safe_workspace_url("https://app.pesaguard.co.ke/dashboard").removesuffix("/dashboard")
+    origin = _expected_account_app_origin()
     return f"{origin}/login?{urlencode({'next': '/security'})}"
 
 
@@ -741,16 +754,18 @@ def _safe_one_time_url(value: str, *, path: str) -> str | None:
     if not isinstance(value, str):
         return None
     try:
+        expected = one_time_email_app_origin()
         parsed = urlsplit(value.strip())
+        port = parsed.port
         query = parse_qsl(parsed.query, keep_blank_values=True, strict_parsing=True)
     except ValueError:
         return None
     if (
         parsed.scheme != "https"
-        or parsed.hostname != "app.pesaguard.co.ke"
+        or parsed.hostname != urlsplit(expected).hostname
         or parsed.username is not None
         or parsed.password is not None
-        or parsed.port not in (None, 443)
+        or port not in (None, 443)
         or parsed.path != path
         or parsed.fragment
         or len(query) != 1
@@ -758,7 +773,7 @@ def _safe_one_time_url(value: str, *, path: str) -> str | None:
         or not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", query[0][1])
     ):
         return None
-    return f"https://app.pesaguard.co.ke{path}?{urlencode(query)}"
+    return f"{expected}{path}?{urlencode(query)}"
 
 
 def _with_standard_email_footer(text: str) -> str:

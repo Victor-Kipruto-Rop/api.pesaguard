@@ -416,7 +416,8 @@ def test_reset_email_payload_uses_security_sender_and_sequential_resend_smtp_fal
     assert "15 minutes" in email_request.message
     assert "ignore this email" in email_request.message
     assert "Reset your password" in payload["html"]
-    assert 'background-color:#145c3d' in payload["html"]
+    assert 'bgcolor="#15392d"' in payload["html"]
+    assert 'data-pesaguard-email-shell="1"' in payload["html"]
     assert 'background-color:#0B0F14' not in payload["html"]
     assert 'background-color:#121212' not in payload["html"]
     assert 'href="https://app.pesaguard.co.ke/reset-password?token=sample-secret-token-0123456789-abcdefgh"' in payload["html"]

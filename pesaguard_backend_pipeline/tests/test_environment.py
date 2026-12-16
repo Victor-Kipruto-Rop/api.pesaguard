@@ -99,7 +99,8 @@ def test_required_value_unchanged(monkeypatch):
     assert environment.required_env("ENV_LOADER_TEST") == "literal-value"
 
 
-def test_google_oidc_configuration_is_required_in_production(monkeypatch):
+def test_google_oidc_configuration_is_required_when_explicitly_enabled(monkeypatch):
+    monkeypatch.setenv("PESAGUARD_GOOGLE_SIGN_IN_ENABLED", "true")
     for name in ("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GOOGLE_REDIRECT_URI"):
         monkeypatch.delenv(name, raising=False)
 
@@ -107,7 +108,20 @@ def test_google_oidc_configuration_is_required_in_production(monkeypatch):
         environment.validate_google_oidc_environment(required=True)
 
 
+@pytest.mark.parametrize("flag", [None, "false", "1", "typo"])
+def test_google_oidc_credentials_do_not_enable_the_provider(monkeypatch, flag):
+    monkeypatch.delenv("PESAGUARD_GOOGLE_SIGN_IN_ENABLED", raising=False)
+    if flag is not None:
+        monkeypatch.setenv("PESAGUARD_GOOGLE_SIGN_IN_ENABLED", flag)
+    monkeypatch.delenv("GOOGLE_CLIENT_ID", raising=False)
+    monkeypatch.delenv("GOOGLE_CLIENT_SECRET", raising=False)
+    monkeypatch.setenv("GOOGLE_REDIRECT_URI", "invalid-legacy-setting")
+    assert environment.google_sign_in_enabled() is False
+    environment.validate_google_oidc_environment(required=True)
+
+
 def test_google_oidc_redirect_uri_must_be_https_callback(monkeypatch):
+    monkeypatch.setenv("PESAGUARD_GOOGLE_SIGN_IN_ENABLED", "true")
     monkeypatch.setenv("GOOGLE_CLIENT_ID", "client-id")
     monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "client-secret")
     monkeypatch.setenv("GOOGLE_REDIRECT_URI", "https://attacker.example/callback")
@@ -538,6 +552,7 @@ def test_api_production_template_has_required_keys_and_no_sms_settings():
         "KAFKA_BOOTSTRAP_SERVERS_DOCKER",
         "JWT_SECRET_KEY",
         "OTP_HMAC_SECRET",
+        "PESAGUARD_GOOGLE_SIGN_IN_ENABLED",
         "GOOGLE_CLIENT_ID",
         "GOOGLE_CLIENT_SECRET",
         "GOOGLE_REDIRECT_URI",
@@ -556,6 +571,7 @@ def test_api_production_template_has_required_keys_and_no_sms_settings():
         "SMTP_PASSWORD",
     }
     assert required <= keys
+    assert values["PESAGUARD_GOOGLE_SIGN_IN_ENABLED"] == "false"
     assert not any("SMS" in key or "TEXTBEE" in key for key in keys)
     assert values["DARAJA_BASE_URL"] == "https://api.safaricom.co.ke"
     assert values["DARAJA_OAUTH_URL"].startswith(

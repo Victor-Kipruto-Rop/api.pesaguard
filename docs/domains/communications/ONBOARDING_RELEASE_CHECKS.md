@@ -57,3 +57,13 @@ staging pass confirms the behavior and delivery.
 This work improves the current five-screen wizard. It does not create separate
 Reconciliation Configuration or Security & Access steps, or set an automatic
 expiry policy for applications.
+
+### Environment-specific email links
+
+Provision the isolated App origin `https://app.staging.pesaguard.co.ke` before enabling
+staging account emails, and set the API's `PESAGUARD_APP_URL` to exactly that HTTPS
+origin. It is a release requirement, not confirmation that DNS or hosting is live.
+Staging invites and resets reject a production or unknown origin, before token
+creation or rotation. Production accepts only `https://app.pesaguard.co.ke`.
+Set the staging lifecycle App and API origins if exercising reminders; use approved
+synthetic recipients and a staging-only catch-all, never a production mailbox.

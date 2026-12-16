@@ -1042,3 +1042,28 @@ def test_onboarding_completed_email_links_to_review_status_not_dashboard(monkeyp
     assert "workspace is active and ready" not in text.lower()
     assert "/dashboard" not in html
 
+
+
+@pytest.mark.parametrize("path", ["/accept-invite", "/reset-password"])
+def test_one_time_mail_uses_only_the_matching_first_party_environment(monkeypatch, path):
+    import communications.mailer as mailer
+
+    token = "synthetic-" + "x" * 36
+    stage = "https://app.staging.pesaguard.co.ke"
+    production = "https://app.pesaguard.co.ke"
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "staging")
+    monkeypatch.delenv("PESAGUARD_APP_URL", raising=False)
+    assert mailer._safe_one_time_url(f"{stage}{path}?token={token}", path=path) is None
+    monkeypatch.setenv("PESAGUARD_APP_URL", stage)
+    expected = f"{stage}{path}?token={token}"
+    assert mailer._safe_one_time_url(expected, path=path) == expected
+    assert mailer._safe_one_time_url(f"{production}{path}?token={token}", path=path) is None
+    assert mailer._safe_one_time_url(f"{stage}:bad{path}?token={token}", path=path) is None
+    assert mailer._safe_one_time_url(expected + "&redirect=elsewhere", path=path) is None
+    assert mailer._safe_workspace_url(production + "/dashboard", fallback_path="/dashboard") == stage + "/dashboard"
+    assert mailer._safe_workspace_url(stage + "/dashboard") == stage + "/dashboard"
+
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "production")
+    monkeypatch.setenv("PESAGUARD_APP_URL", production)
+    assert mailer._safe_one_time_url(expected, path=path) is None
+    assert mailer._safe_one_time_url(f"{production}{path}?token={token}", path=path) == f"{production}{path}?token={token}"

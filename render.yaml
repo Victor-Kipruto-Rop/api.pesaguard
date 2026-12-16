@@ -388,7 +388,92 @@ projects:
             envVars:
               - key: PESAGUARD_COMMUNICATIONS_WORKER_ONLY
                 value: "1"
-              - fromGroup: pesaguard-staging-runtime
+              # Deliberately no shared group: this worker needs delivery and heartbeat
+              # credentials, not JWT/OTP, admin, or payment secrets. See the cutover runbook.
+              - key: PESAGUARD_LIFECYCLE_REMINDERS_ENABLED
+                value: "false"
+              - key: PESAGUARD_ENVIRONMENT
+                value: staging
+              - key: PYTHON_DOTENV_DISABLED
+                value: "1"
+              - key: PESAGUARD_SHARED_METRICS
+                value: "1"
+              - key: PESAGUARD_HEALTH_REQUIRE_KAFKA
+                value: "1"
+              - key: PESAGUARD_HEALTH_REQUIRE_REDIS
+                value: "1"
+              - key: PESAGUARD_EMAIL_PROVIDER
+                value: resend
+              - key: RESEND_FROM_EMAIL
+                value: "PesaGuard Support <support@pesaguard.co.ke>"
+              - key: RESEND_FROM_OTP
+                value: "PesaGuard Verification <otp@pesaguard.co.ke>"
+              - key: RESEND_FROM_WELCOME
+                value: "PesaGuard Welcome <welcome@pesaguard.co.ke>"
+              - key: RESEND_FROM_SECURITY
+                value: "PesaGuard Security <security@pesaguard.co.ke>"
+              - key: RESEND_FROM_ONBOARDING
+                value: "PesaGuard Compliance <onboarding@pesaguard.co.ke>"
+              - key: RESEND_FROM_ALERTS
+                value: "PesaGuard Alerts <alerts@pesaguard.co.ke>"
+              - key: RESEND_FROM_BILLING
+                value: "PesaGuard Billing <billing@pesaguard.co.ke>"
+              - key: RESEND_FROM_SUPPORT
+                value: "PesaGuard Support <support@pesaguard.co.ke>"
+              - key: RESEND_REPLY_TO
+                value: support@pesaguard.co.ke
+              - key: SMTP_PORT
+                value: "587"
+              - key: SMTP_FROM_NAME
+                value: PesaGuard
+              - key: SMTP_FROM_EMAIL
+                value: support@pesaguard.co.ke
+              - key: SMTP_USE_TLS
+                value: "true"
+              - key: SMTP_USE_SSL
+                value: "false"
+              - key: SMTP_REPLY_TO
+                value: support@pesaguard.co.ke
+              - key: SMTP_TIMEOUT_SECONDS
+                value: "10"
+              - key: PESAGUARD_EVENT_STATE_PREFIX
+                value: pesaguard:event-delivery
+              - key: PESAGUARD_NOTIFICATION_TOPIC
+                value: pesaguard.notifications.requested
+              - key: OTEL_SERVICE_VERSION
+                value: "1.0.0"
+              - key: OTEL_DEPLOYMENT_ENVIRONMENT
+                value: staging
+              - key: OTEL_EXPORTER_OTLP_PROTOCOL
+                value: grpc
+              - key: OTEL_EXPORTER_OTLP_TIMEOUT
+                value: "5"
+              - key: OTEL_TRACES_SAMPLER
+                value: parentbased_traceidratio
+              - key: OTEL_TRACES_SAMPLER_ARG
+                value: "0.10"
+              - key: SENTRY_ENVIRONMENT
+                value: staging
+              - key: SENTRY_SEND_DEFAULT_PII
+                value: "false"
+              - key: DEPLOYMENT_REGION
+                value: oregon
+              - key: BACKUP_REGION
+                value: oregon
+              - key: LOG_REGION
+                value: oregon
+              - key: RESEND_API_KEY
+                sync: false
+              - key: SMTP_HOST
+                sync: false
+              - key: SMTP_USERNAME
+                sync: false
+              - key: SMTP_PASSWORD
+                sync: false
+              - key: PESAGUARD_STATUS_HEARTBEAT_TOKEN
+                sync: false
+              - key: PESAGUARD_LIFECYCLE_UNSUBSCRIBE_KEY
+                sync: false
               - key: DATABASE_URL
                 fromDatabase:
                   name: pesaguard-staging-postgres

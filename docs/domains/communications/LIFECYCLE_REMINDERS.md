@@ -20,3 +20,48 @@ Optional email is off by default. Users opt in under **General settings → Pers
 2. Provide the same environment-specific `PESAGUARD_LIFECYCLE_UNSUBSCRIBE_KEY` (at least 32 random bytes) only to the API and communications worker. Never share the API's JWT signing key with the communications worker. No key means optional marketing remains inactive; existing security and transactional messages are unaffected. Key rotation invalidates old links; account preferences remain available. Set `PESAGUARD_LIFECYCLE_API_ORIGIN` and `PESAGUARD_LIFECYCLE_APP_ORIGIN` on the worker to the trusted HTTPS staging hosts under `pesaguard.co.ke`. Use the correct account and matching staged auth/API routes. Configure Resend test delivery; monitor the outbox and delivery webhook.
 3. Exercise opt-in and unsubscribe, pending and accepted invites, fresh and returning Google logins, required second factor, active and inactive accounts, and one application from draft to activation. Verify that both plain text and HTML point to the correct environment. Do not point a staging planner at production recipient data.
 4. Turn the worker flag off to stop planning and cancel pending automatic reminders on their next dispatch. Already accepted provider deliveries cannot be recalled. No database migration is required.
+
+### Render staging worker cutover
+
+The staging communications worker has its own allowlisted configuration and
+must not inherit the shared staging runtime group. No other service's group
+or database/Redis/Kafka/API reference changes. Use the API image containing
+the worker-only bootstrap, which does not require a JWT key.
+
+1. **Stop before sync.** Obtain explicit approval for a staging maintenance
+   window. Pause or suspend only the communications worker, and verify the
+   staging database and its outbox use fictional recipients. Do not drain or
+   process any existing queue until this is confirmed. Keep automatic
+   reminders off.
+2. **Prepare worker-local values before restart.** For an existing Render
+   service, Blueprint `sync: false` does not provision missing values. Enter
+   staging-only delivery credentials from the secure operator store into the
+   worker, not the shared group. Supply `RESEND_API_KEY` only for an approved
+   staging delivery setup; use a controlled SMTP catch-all for `SMTP_HOST`
+   and its scoped username/password when SMTP fallback is tested. The
+   listener's port/TLS settings must match the catch-all. Set
+   `PESAGUARD_STATUS_HEARTBEAT_TOKEN` to the token used by the staging API
+   heartbeat receiver. The dedicated unsubscribe key is needed only for
+   optional lifecycle mail: put the same staging-only key on the staging
+   API and worker, never on unrelated services. Do not re-enter JWT, OTP,
+   admin, payment keys or copy secret files.
+3. **Keep the worker paused through the configuration check.** Have an
+   operator sync the approved configuration, verify the old
+   `pesaguard-staging-runtime` group is **unlinked** from the worker, and
+   remove any manually set legacy sensitive variables or secret files from
+   the worker's Environment page. Render preserves omitted service
+   variables; removing entries from YAML is not a cleanup guarantee. Check
+   names only, never reveal values. If inherited keys, unrelated receivers,
+   or unseeded credentials remain, stop; do not restart or reattach the broad
+   group as a shortcut.
+4. **Verify before enabling anything.** Start only the staging worker,
+   observe heartbeats and the isolated email sink, verify no permissions or
+   config changed on other services, and verify the API/worker sign and
+   accept the same test unsubscribe URL if optional mail is separately
+   enabled. To roll back, pause the worker and preserve the isolated key
+   set with a compatible worker-only image. Leave it paused if a compatible
+   image or safe credentials are unavailable. Production configuration is
+   outside this cutover.
+
+See Render's [Blueprint YAML reference](https://render.com/docs/blueprint-spec#setting-environment-variables)
+and [Environment Variables and Secrets](https://render.com/docs/configure-environment-variables).

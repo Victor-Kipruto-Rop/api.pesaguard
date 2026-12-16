@@ -7,6 +7,7 @@ on-call schedules, advanced search, rate limiting, and audit logging.
 from __future__ import annotations
 
 from environment import (
+    google_sign_in_enabled,
     required_env,
     runtime_environment,
     validate_cloudflare_r2_environment,
@@ -150,6 +151,7 @@ from pesaguard_backend_pipeline.communications.mailer import (
     MailResult,
     OnboardingSavedReminderEmail,
     dispatch_email_template,
+    one_time_email_app_origin,
     send_account_notice_email,
     send_credentials_changed_email,
     send_excess_otp_attempts_email,
@@ -1326,24 +1328,6 @@ def _password_reset_request_allowed(session, email: str, now: datetime) -> bool:
     rate_limit_row.last_requested_at = now
     rate_limit_row.updated_at = now
     return True
-
-
-def _password_reset_app_base_url() -> str:
-    configured = os.getenv("PESAGUARD_APP_URL", "https://app.pesaguard.co.ke").strip().rstrip("/")
-    parsed = urlparse(configured)
-    if (
-        parsed.scheme not in {"https", "http"}
-        or not parsed.netloc
-        or parsed.path
-        or parsed.query
-        or parsed.fragment
-        or parsed.username
-        or parsed.password
-    ):
-        raise RuntimeError("PESAGUARD_APP_URL must be an application origin.")
-    if runtime_environment() == "production" and parsed.scheme != "https":
-        raise RuntimeError("PESAGUARD_APP_URL must use HTTPS in production.")
-    return configured
 
 
 def _password_recovery_correlation_id() -> str:
@@ -9560,6 +9544,10 @@ def create_onboarding_team_invitation():
     if not email or role not in {"admin", "finance", "read-only"}:
         return _api_error("invalid_invitation", "Enter a valid email address and choose a supported access role.", 400)
 
+    try:
+        app_url = one_time_email_app_origin()
+    except ValueError:
+        return _api_error("invitation_email_unavailable", "The invitation email could not be sent. Please try again.", 503)
     invitation_id = f"invite_{uuid.uuid4().hex[:16]}"
     invitation_token = secrets.token_urlsafe(32)
     token_digest = hashlib.sha256(invitation_token.encode("utf-8")).hexdigest()
@@ -9635,7 +9623,6 @@ def create_onboarding_team_invitation():
         logger.exception("Onboarding team invitation could not be saved (user_id=%s).", user_id)
         return _api_error("invitation_save_failed", "The invitation could not be created. Try again.", 503)
 
-    app_url = os.getenv("PESAGUARD_APP_URL", "https://app.pesaguard.co.ke").rstrip("/")
     invite_url = f"{app_url}/accept-invite?token={quote(invitation_token, safe='')}"
     result = send_team_invite_email(
         to=email,
@@ -10633,7 +10620,10 @@ def forgot_password():
         "Password recovery request received (correlation_id=%s).",
         correlation_id,
     )
-    app_base_url = _password_reset_app_base_url()
+    try:
+        app_base_url = one_time_email_app_origin()
+    except ValueError:
+        return _api_error("password_recovery_unavailable", "Password recovery is temporarily unavailable.", 503)
     now = _now_utc()
     reset_id = ""
     reset_token = ""
@@ -12158,6 +12148,28 @@ def _clear_google_oauth_cookie(response: Response) -> Response:
 def _google_login_redirect(error_code: str) -> Response:
     app_url = os.getenv("PESAGUARD_APP_URL", "https://app.pesaguard.co.ke").rstrip("/")
     return redirect(f"{app_url}/login?{urlencode({'error': error_code})}", code=302)
+
+
+def _deny_disabled_google_sign_in():
+    """Apply the same default-off rule to all Google routes and aliases."""
+    path = request.path.rstrip("/")
+    if request.method == "OPTIONS" or google_sign_in_enabled():
+        return None
+    for base in ("/auth/google", "/api/auth/google", "/api/v1/auth/google"):
+        if path in {base, f"{base}/callback"}:
+            return _clear_google_oauth_cookie(_google_login_redirect("google_sign_in_disabled"))
+        if path == f"{base}/mfa" or path.startswith(f"{base}/mfa/"):
+            return _google_no_store_response(jsonify({
+                "error": "google_sign_in_disabled",
+                "message": "Google sign-in is disabled. Sign in with your email and password.",
+            })), 403
+    return None
+
+
+if not any(
+    hook.__name__ == "_deny_disabled_google_sign_in" for hook in app.before_request_funcs.get(None, ())
+):
+    app.before_request(_deny_disabled_google_sign_in)
 
 
 def _google_error_response(code: str, status_code: int) -> Response:
