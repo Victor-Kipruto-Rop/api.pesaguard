@@ -1903,6 +1903,9 @@ def process_batch_import_job(import_id: str, database_url: Optional[str] = None)
 def process_queued_imports(database_url: Optional[str] = None, limit: int = 10) -> Dict[str, Any]:
     """Bounded scheduler entry point for daily and historical import runs."""
     from pesaguard_backend_pipeline.event_store import EventStore
+    from pesaguard.workers.ingestion.status_evidence import (
+        is_technical_import_failure, record_import_outcomes,
+    )
 
     url = database_url or os.getenv("DATABASE_URL")
     if not url:
@@ -1918,10 +1921,13 @@ def process_queued_imports(database_url: Optional[str] = None, limit: int = 10) 
     session_factory = create_session_factory(engine)
     event_store = EventStore(database_url=url)
     processed = []
+    status_observations = []
     try:
         with session_factory() as session:
             service = BatchImportService(IngestionService(event_store))
-            service.recover_stale_jobs(session)
+            stale_recovered = service.recover_stale_jobs(session)
+            if stale_recovered:
+                status_observations.append({"technical_failure": True})
             jobs = (
                 session.query(ImportJob)
                 .filter(ImportJob.status == "queued")
@@ -1937,8 +1943,9 @@ def process_queued_imports(database_url: Optional[str] = None, limit: int = 10) 
                 else:
                     job = service.process(session, queued.id)
                 processed.append({"import_id": job.id, "status": job.status})
-        from pesaguard.workers.ingestion.status_evidence import record_import_outcomes
-        record_import_outcomes(processed)
+                technical_failure = is_technical_import_failure(job.error_summary)
+                status_observations.append({"status": job.status, "technical_failure": technical_failure})
+        record_import_outcomes(status_observations)
         return {"processed": processed, "count": len(processed)}
     finally:
         if event_store.engine is not None:

@@ -11,6 +11,13 @@ import public_status_rq
 from pesaguard.workers.ingestion import status_evidence
 
 
+def test_data_quality_rejection_does_not_count_as_platform_failure():
+    assert not status_evidence.is_technical_import_failure([{"code": "IMPORT_RECORD_INVALID"}])
+    assert not status_evidence.is_technical_import_failure([{"code": "DATA_QUALITY_REJECTED"}])
+    assert status_evidence.is_technical_import_failure([{"code": "IMPORT_TECHNICAL_FAILURE"}])
+    assert status_evidence.is_technical_import_failure([{"code": "IMPORT_WORKER_LEASE_EXPIRED"}])
+
+
 class FakeRedis:
     def __init__(self):
         self.values = {}
@@ -80,6 +87,8 @@ def test_completed_import_is_required_for_ingestion_operational(monkeypatch):
     assert public_status_rq._collect()["transaction-ingestion"]["status"] == "operational"
     assert b"secret" not in repr(connection.values).encode()
     status_evidence.record_import_outcomes([{"import_id": "secret", "status": "failed"}])
+    assert public_status_rq._collect()["transaction-ingestion"]["status"] == "operational"
+    status_evidence.record_import_outcomes([{"import_id": "secret", "status": "failed", "technical_failure": True}])
     assert public_status_rq._collect()["transaction-ingestion"]["status"] == "degraded"
 
 

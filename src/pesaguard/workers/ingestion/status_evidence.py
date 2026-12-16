@@ -9,6 +9,18 @@ from collections.abc import Iterable, Mapping
 from pesaguard.infrastructure.cache.redis import create_redis_client
 
 logger = logging.getLogger("pesaguard.ingestion_status")
+TECHNICAL_ERROR_CODES = frozenset({
+    "IMPORT_TECHNICAL_FAILURE", "IMPORT_PERSISTENCE_FAILED", "IMPORT_WORKER_LEASE_EXPIRED",
+})
+
+
+def is_technical_import_failure(errors: object) -> bool:
+    if not isinstance(errors, list):
+        return False
+    return any(
+        isinstance(error, dict) and error.get("code") in TECHNICAL_ERROR_CODES
+        for error in errors
+    )
 
 
 def import_progress_key() -> str:
@@ -18,8 +30,13 @@ def import_progress_key() -> str:
 
 def record_import_outcomes(processed: Iterable[Mapping[str, object]]) -> None:
     """Record only terminal outcome times, never import or tenant identifiers."""
-    statuses = {item.get("status") for item in processed if isinstance(item, Mapping)}
-    outcome = "failure" if "failed" in statuses else "success" if "completed" in statuses else None
+    observations = tuple(item for item in processed if isinstance(item, Mapping))
+    outcome = (
+        "failure" if any(item.get("technical_failure") is True for item in observations)
+        else None if any(item.get("status") == "failed" for item in observations)
+        else "success" if any(item.get("status") == "completed" for item in observations)
+        else None
+    )
     if outcome is None:
         return
     try:
