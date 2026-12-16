@@ -10,7 +10,7 @@ Email links must use the browser-facing origin for their own environment, not an
 | Welcome and saved setup | App `/onboarding`; returns to saved progress after sign-in, not an unapproved dashboard. |
 | Submission/re-submission, review, correction, withdrawal, decision, provisioning delay | Authenticated App `/applications/<reference>` for the specific application where the event carries its reference. A generic saved/status reminder can use `/onboarding/status`. |
 | Document verification | App documents or status according to the outcome. No private document, credential or session data in a link. |
-| Successful activation | App `/dashboard` after the server confirms approval and provisioning. |
+| Successful activation | App `/dashboard`. Before each delivery attempt, the latest independently approved application, active provisioning and owner membership, and the original verified recipient must still match. Cancel an obsolete notification instead of sending “workspace ready.” |
 | New sign-in alert | App `/login?next=/active-sessions`. An alternate `/forgot-password` link works without a dashboard session. |
 | Other security alerts | App `/login?next=/security` for authorized workspace users. If access is unavailable, use account recovery or the support address. |
 | Access revoked and support-only messages | Support address; no CTA claiming the recipient still has workspace access. |

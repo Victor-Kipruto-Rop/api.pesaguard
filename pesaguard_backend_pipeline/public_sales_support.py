@@ -182,17 +182,15 @@ def _validate_support(payload: dict[str, Any]) -> tuple[dict[str, str], dict[str
     errors: dict[str, str] = {}
     full_name = _clean_text(payload.get("full_name"))
     email = _clean_text(payload.get("work_email"))
-    organization = _clean_text(payload.get("organization"))
+    organization, organization_error = _optional_text(payload, "organization", 160)
     if not full_name or len(full_name) < 2:
         errors["full_name"] = "Enter your full name using at least 2 characters."
     elif len(full_name) > 120:
         errors["full_name"] = "Use 120 characters or fewer."
     if not email or len(email) > 254 or not EMAIL_PATTERN.fullmatch(email):
-        errors["work_email"] = "Enter a valid work email address."
-    if not organization:
-        errors["organization"] = "Enter your organization."
-    elif len(organization) > 160:
-        errors["organization"] = "Use 160 characters or fewer."
+        errors["work_email"] = "Enter a valid email address."
+    if organization_error:
+        errors["organization"] = organization_error
 
     category = _clean_text(payload.get("issue_category"))
     if category not in SUPPORT_CATEGORIES:

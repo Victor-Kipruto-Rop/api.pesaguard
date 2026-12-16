@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
@@ -8,7 +10,9 @@ from pesaguard_backend_pipeline.communications.mailer import MailResult, sender_
 from pesaguard_backend_pipeline.communications.models import CommunicationNotification, CommunicationOutboxEntry
 from pesaguard_backend_pipeline.communications.onboarding_events import enqueue_onboarding_event_email
 from pesaguard_backend_pipeline.communications.worker import process_outbox_once
-from pesaguard_backend_pipeline.models import Base, OnboardingSubmission, Organization, OrganizationMembership, UserAccount
+from pesaguard_backend_pipeline.models import (
+    Base, OnboardingApplicationDecision, OnboardingSubmission, Organization, OrganizationMembership, UserAccount,
+)
 
 
 @pytest.fixture
@@ -103,6 +107,39 @@ def test_email_never_crosses_tenants_or_targets_an_unverified_recipient(applican
     assert not session.query(CommunicationNotification).first()
 
 
+def _set_active_workspace(session, *, approved=True):
+    submission = session.get(OnboardingSubmission, "app-a")
+    submission.application_status = "ACTIVE"
+    submission.provisioning_status = "ACTIVE"
+    submission.organization_verification_status = "VERIFIED"
+    session.get(Organization, "org-a").status = "active"
+    session.add(OrganizationMembership(
+        id="membership-a", tenant_id="tenant-a", organization_id="org-a",
+        user_id="owner", role="owner", active=True,
+    ))
+    if approved:
+        _review(session, "approve", "independent-reviewer", "initial")
+
+
+def _review(session, decision, reviewer, marker):
+    session.add(OnboardingApplicationDecision(
+        id=f"decision-{marker}", tenant_id="tenant-a", organization_id="org-a",
+        submission_id="app-a", decision=decision, reviewer_id=reviewer,
+        customer_reason="Synthetic review decision",
+        decided_at=datetime.now(timezone.utc) + timedelta(seconds=1 if marker == "latest" else 0),
+    ))
+
+
+def test_activation_email_waits_for_canonical_independent_approval(applicant_session):
+    session = applicant_session
+    _set_active_workspace(session, approved=False)
+    assert not _queue(session, "workspace_activated")
+    _review(session, "approve", "owner", "initial")
+    assert not _queue(session, "workspace_activated")
+    _review(session, "approve", "independent-reviewer", "latest")
+    assert _queue(session, "workspace_activated")
+
+
 def test_activation_email_waits_for_real_workspace_and_reaches_outbox_worker(applicant_session, monkeypatch):
     from pesaguard_backend_pipeline.communications import mailer
 
@@ -115,15 +152,7 @@ def test_activation_email_waits_for_real_workspace_and_reaches_outbox_worker(app
 
     monkeypatch.setattr(mailer, "send_transactional_email", fake_send)
     assert not _queue(session, "workspace_activated")
-    submission = session.get(OnboardingSubmission, "app-a")
-    submission.application_status = "ACTIVE"
-    submission.provisioning_status = "ACTIVE"
-    session.get(Organization, "org-a").status = "active"
-    assert not _queue(session, "workspace_activated"), "an active owner membership is required"
-    session.add(OrganizationMembership(
-        id="membership-a", tenant_id="tenant-a", organization_id="org-a",
-        user_id="owner", role="owner", active=True,
-    ))
+    _set_active_workspace(session)
     assert _queue(session, "workspace_activated")
     assert not _queue(session, "application_approved"), "do not send both when activation is immediate"
     session.commit()
@@ -133,8 +162,42 @@ def test_activation_email_waits_for_real_workspace_and_reaches_outbox_worker(app
     assert sent[0]["to"] == "owner@example.test"
     assert sent[0]["template_type"] == "WORKSPACE_ACTIVATED"
     assert 'href="http://localhost:5173/dashboard"' in sent[0]["markup"]
+    assert "http://localhost:5173/dashboard" in sent[0]["text"]
     assert "Connect M-Pesa" in sent[0]["text"]
     assert "import" in sent[0]["text"].lower()
     assert session.query(CommunicationNotification).one().status == "accepted"
     assert session.query(CommunicationOutboxEntry).one().status == "completed"
     assert process_outbox_once(session, worker_id="test-worker", publish_events=False) == 0
+
+
+@pytest.mark.parametrize("change", ["suspension", "lost_membership", "changed_recipient", "unverified", "rejected", "new_application"])
+def test_activation_cta_is_not_sent_after_it_becomes_obsolete(applicant_session, monkeypatch, change):
+    from pesaguard_backend_pipeline.communications import mailer
+
+    session = applicant_session
+    _set_active_workspace(session)
+    assert _queue(session, "workspace_activated")
+    session.commit()
+
+    if change == "suspension":
+        session.get(Organization, "org-a").status = "suspended"
+    elif change == "lost_membership":
+        session.get(OrganizationMembership, "membership-a").active = False
+    elif change == "changed_recipient":
+        session.get(UserAccount, "owner").email = "new-owner@example.test"
+    elif change == "unverified":
+        session.get(UserAccount, "owner").attributes = {"email_verified": False}
+    elif change == "rejected":
+        _review(session, "reject", "independent-reviewer", "latest")
+    else:
+        session.add(OnboardingSubmission(
+            id="new-submission", tenant_id="tenant-a", organization_id="org-a", requested_by_user_id="owner",
+            application_reference="PG-20261216-LATER", application_status="SUBMITTED", status="submitted",
+            idempotency_key="new-application-key", activation_workflow_id="approval-b",
+            created_at=datetime.now(timezone.utc) + timedelta(seconds=1),
+        ))
+    session.commit()
+    monkeypatch.setattr(mailer, "send_transactional_email", lambda **_kwargs: pytest.fail("stale activation mail"))
+    assert process_outbox_once(session, worker_id="test-worker", publish_events=False) == 1
+    assert session.query(CommunicationNotification).one().status == "cancelled"
+    assert session.query(CommunicationOutboxEntry).one().status == "completed"

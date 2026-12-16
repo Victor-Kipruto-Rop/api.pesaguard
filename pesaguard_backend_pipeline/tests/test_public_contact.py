@@ -395,6 +395,43 @@ def test_support_submission_keeps_customer_impact_separate_from_internal_priorit
         session.close()
 
 
+@pytest.mark.parametrize("include_blank", [False, True])
+def test_account_access_support_accepts_unknown_organization_and_queues_ack(public_contact_client, include_blank):
+    client, session_factory, _provider = public_contact_client
+    body = valid_support_payload(issue_category="Login and account access", tenant_reference="", external_reference="")
+    if include_blank:
+        body["organization"] = " "
+    else:
+        body.pop("organization")
+    response = post_contact(client, str(uuid.uuid4()), body, path="/support/tickets")
+    assert response.status_code == 201
+    reference = response.get_json()["reference"]
+    with session_factory() as session:
+        enquiry = session.query(PublicContactEnquiry).one()
+        assert enquiry.reference_number == reference
+        assert not enquiry.organization
+        assert enquiry.details_json["issue_category"] == "Login and account access"
+        assert "tenant_id" not in enquiry.details_json
+        acknowledgement = session.query(CommunicationNotification).filter_by(
+            recipient=body["work_email"],
+        ).one()
+        assert f"/track-request/{reference}" in str(acknowledgement.metadata_json)
+        assert session.query(CommunicationOutboxEntry).count() == 2
+
+
+def test_supplied_support_org_is_validated_but_sales_still_requires_it(public_contact_client):
+    client, session_factory, _provider = public_contact_client
+    for bad_org in ({}, "A" * 161):
+        support = post_contact(client, str(uuid.uuid4()), valid_support_payload(organization=bad_org), path="/support/tickets")
+        assert support.status_code == 400
+        assert "organization" in support.get_json()["fields"]
+    sales = post_contact(client, str(uuid.uuid4()), valid_sales_payload(organization=""), path="/sales/enquiries")
+    assert sales.status_code == 400
+    assert "organization" in sales.get_json()["fields"]
+    with session_factory() as session:
+        assert session.query(PublicContactEnquiry).count() == 0
+
+
 def test_sales_and_support_validation_rejects_bad_choices_without_persistence(
     public_contact_client,
 ):

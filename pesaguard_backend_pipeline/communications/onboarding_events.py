@@ -9,16 +9,19 @@ from dataclasses import dataclass
 from sqlalchemy.orm import Session
 
 from ..models import OnboardingSubmission, Organization, OrganizationMembership, UserAccount
+from ..workspace_activation import workspace_has_staff_approval
 from .application.notification_service import NotificationService
 from .core.enums import CommunicationChannel, CommunicationPriority
 from .core.exceptions import PermanentCommunicationError
 from .core.interfaces import NotificationRequest
+from .models import CommunicationNotification
 from .mailer import (
     EmailEvent, RenderedEmail, _email_action_button, _layout, _plain_label, application_tracking_email_url,
 )
 from .providers.email import CentralizedTransactionalEmailProvider
 
 logger = logging.getLogger(__name__)
+WORKSPACE_ACTIVATED_TEMPLATE = "onboarding.workspace_activated"
 
 
 
@@ -128,6 +131,63 @@ def _render_application_update(
     return RenderedEmail(subject=subject, text=text, html=markup)
 
 
+def _workspace_activation_matches(
+    session: Session, organization: Organization, submission: OnboardingSubmission, user_id: str,
+) -> bool:
+    if (
+        organization.status != "active"
+        or organization.owner_user_id != user_id
+        or submission.application_status != "ACTIVE"
+        or submission.provisioning_status != "ACTIVE"
+    ):
+        return False
+    scope = {"tenant_id": organization.tenant_id, "organization_id": organization.id}
+    latest = session.query(OnboardingSubmission.id).filter_by(**scope).order_by(
+        OnboardingSubmission.created_at.desc(), OnboardingSubmission.id.desc(),
+    ).first()
+    return (
+        latest is not None and latest[0] == submission.id
+        and workspace_has_staff_approval(session, organization, submission)
+        and session.query(OrganizationMembership.id).filter_by(
+            **scope, user_id=user_id, role="owner", active=True,
+        ).first() is not None
+    )
+
+
+def _verified_recipient(account: UserAccount | None, provider: CentralizedTransactionalEmailProvider) -> str | None:
+    if (
+        account is None or account.status != "active"
+        or not isinstance(account.attributes, dict) or account.attributes.get("email_verified") is not True
+    ):
+        return None
+    try:
+        return provider.validate_recipient(CommunicationChannel.EMAIL, account.email or "")
+    except PermanentCommunicationError:
+        return None
+
+
+def workspace_activation_email_is_current(session: Session, notification: CommunicationNotification) -> bool:
+    """Before provider delivery or retry, suppress an obsolete dashboard invitation."""
+    if notification.template_id != WORKSPACE_ACTIVATED_TEMPLATE:
+        return False
+    submission = session.query(OnboardingSubmission).filter_by(
+        id=notification.correlation_id, tenant_id=notification.tenant_id,
+    ).first()
+    if submission is None or notification.channel != CommunicationChannel.EMAIL.value:
+        return False
+    organization = session.query(Organization).filter_by(
+        id=submission.organization_id, tenant_id=submission.tenant_id,
+    ).first()
+    if organization is None or not _workspace_activation_matches(
+        session, organization, submission, submission.requested_by_user_id,
+    ):
+        return False
+    owner = session.query(UserAccount).filter_by(
+        id=submission.requested_by_user_id, tenant_id=submission.tenant_id,
+    ).first()
+    return _verified_recipient(owner, CentralizedTransactionalEmailProvider()) == notification.recipient
+
+
 def enqueue_onboarding_event_email(
     session: Session,
     *,
@@ -152,16 +212,7 @@ def enqueue_onboarding_event_email(
         return False
 
     if activation:
-        if (
-            organization.status != "active"
-            or organization.owner_user_id != user_id
-            or submission.application_status != "ACTIVE"
-            or submission.provisioning_status != "ACTIVE"
-            or session.query(OrganizationMembership.id).filter_by(
-                tenant_id=tenant_id, organization_id=organization_id, user_id=user_id,
-                role="owner", active=True,
-            ).first() is None
-        ):
+        if not _workspace_activation_matches(session, organization, submission, user_id):
             return False
     elif (
         update is None
@@ -171,16 +222,10 @@ def enqueue_onboarding_event_email(
         return False
 
     account = session.query(UserAccount).filter_by(id=user_id, tenant_id=tenant_id).first()
-    if (
-        account is None or account.status != "active"
-        or not isinstance(account.attributes, dict) or account.attributes.get("email_verified") is not True
-    ):
-        return False
     provider = CentralizedTransactionalEmailProvider()
-    try:
-        recipient = provider.validate_recipient(CommunicationChannel.EMAIL, account.email or "")
-    except PermanentCommunicationError:
-        logger.warning("Onboarding email skipped: invalid recipient (event=%s, submission_id=%s).", event_type, submission.id)
+    recipient = _verified_recipient(account, provider)
+    if not recipient:
+        logger.warning("Onboarding email skipped: no verified recipient (event=%s, submission_id=%s).", event_type, submission.id)
         return False
 
     if activation:
@@ -205,7 +250,7 @@ def enqueue_onboarding_event_email(
         priority=CommunicationPriority.NORMAL,
         notification_id=f"onboard_event_email_{digest[:40]}",
         idempotency_key=f"onboarding-event:{digest}",
-        template_id=f"onboarding.{event_type}",
+        template_id=WORKSPACE_ACTIVATED_TEMPLATE if activation else f"onboarding.{event_type}",
         variables={"purpose": purpose, "subject": rendered.subject, "text": rendered.text, "html": rendered.html},
         correlation_id=submission.id,
     ))

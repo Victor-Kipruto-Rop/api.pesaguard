@@ -155,7 +155,7 @@ def process_outbox_once(
         notification.status = transition(notification.status, "processing")
         marketing = is_marketing_email(notification.channel, notification.template_id, notification.metadata_json)
         if (
-            not _reminder_is_current(session, notification)
+            not _queued_email_is_current(session, notification)
             or (marketing and not marketing_is_current(session, notification))
         ):
             notification.status = transition(notification.status, "cancelled")
@@ -239,7 +239,13 @@ def process_outbox_once(
     return len(entries)
 
 
-def _reminder_is_current(session: Session, notification: CommunicationNotification) -> bool:
+def _queued_email_is_current(session: Session, notification: CommunicationNotification) -> bool:
+    # Import the canonical module only when relevant. This worker also has a
+    # supported legacy top-level communications import during isolated startup.
+    if notification.template_id == "onboarding.workspace_activated":
+        from pesaguard_backend_pipeline.communications.onboarding_events import workspace_activation_email_is_current
+
+        return workspace_activation_email_is_current(session, notification)
     from pesaguard_backend_pipeline.communications.lifecycle import TEMPLATES, enabled, lifecycle_reminder_is_current
     from pesaguard_backend_pipeline.communications.team_invitation_reminders import TEAM_INVITATION_REMINDER_TEMPLATE, team_invitation_reminder_is_current
 
