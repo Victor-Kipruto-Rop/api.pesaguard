@@ -193,6 +193,10 @@ def service_values(service: str, values: dict[str, str | None]) -> dict[str, str
         } | {
             "PESAGUARD_EMAIL_PROVIDER",
             "PESAGUARD_NOTIFICATION_TOPIC",
+            "PESAGUARD_LIFECYCLE_REMINDERS_ENABLED",
+            "PESAGUARD_LIFECYCLE_UNSUBSCRIBE_KEY",
+            "PESAGUARD_LIFECYCLE_APP_ORIGIN",
+            "PESAGUARD_LIFECYCLE_API_ORIGIN",
         }
     elif service == "rq_worker":
         allowed = BASE_NAMES | LEDGER_CONNECTOR_NAMES | {

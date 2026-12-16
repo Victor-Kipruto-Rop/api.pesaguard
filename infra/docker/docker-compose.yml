@@ -399,6 +399,7 @@ services:
       - ${PESAGUARD_COMPOSE_ENV_FILE:-../../.env}
     environment:
       <<: [*residency-env, *observability-env]
+      PESAGUARD_COMMUNICATIONS_WORKER_ONLY: "1"
       OTEL_SERVICE_NAME: pesaguard-communications-worker
       DATABASE_URL: ${DATABASE_URL_DOCKER:?DATABASE_URL_DOCKER must be set}
       REDIS_URL: ${REDIS_URL_DOCKER:?REDIS_URL_DOCKER must be set}

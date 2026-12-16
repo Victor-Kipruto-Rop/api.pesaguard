@@ -10,6 +10,7 @@ from sqlalchemy import and_, func, select
 from sqlalchemy.orm import Session
 
 from pesaguard_backend_pipeline.models import Organization, OrganizationInvitation
+from pesaguard_backend_pipeline.workspace_activation import confirmed_workspace_clause
 from .application.notification_service import NotificationService
 from .core.enums import CommunicationChannel, CommunicationPriority
 from .core.exceptions import PermanentCommunicationError
@@ -55,7 +56,7 @@ def _active_organization_join():
     return and_(
         Organization.id == OrganizationInvitation.organization_id,
         Organization.tenant_id == OrganizationInvitation.tenant_id,
-        Organization.status == "active",
+        confirmed_workspace_clause(),
     )
 
 

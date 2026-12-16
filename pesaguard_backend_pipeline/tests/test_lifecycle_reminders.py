@@ -20,7 +20,7 @@ NOW = datetime.now(timezone.utc)
 
 @pytest.fixture
 def sessions(monkeypatch):
-    monkeypatch.setenv("JWT_SECRET_KEY", "test-secret-only-" * 4)
+    monkeypatch.setenv("PESAGUARD_LIFECYCLE_UNSUBSCRIBE_KEY", "test-secret-only-" * 4)
     from sqlalchemy.pool import StaticPool
     engine = create_engine("sqlite://", poolclass=StaticPool)
     Base.metadata.create_all(engine)
@@ -39,6 +39,10 @@ def seed(db, *, status="active", consent=None, idle=32):
         OrganizationMembership(id="member", tenant_id="tenant", organization_id=org.id, user_id=account.id, role="owner"),
         UserSession(id="session", tenant_id="tenant", user_id=account.id, last_activity_at=NOW - timedelta(days=idle)),
     ])
+    if status == "active":
+        from workspace_activation_fixtures import seed_application
+        seed_application(db, org.tenant_id, org.id, account.id, status="ACTIVE", provisioning="ACTIVE",
+                         approved=True, created_at=NOW - timedelta(days=1))
     db.commit()
     return account, org
 
@@ -178,3 +182,89 @@ def test_consent_api_and_one_click_unsubscribe_are_separate_from_login(sessions)
     assert client.patch(prefs, json={"marketing_email": True}).json == {"marketing_email": True}
     assert client.post(link, data={"List-Unsubscribe": "One-Click"}).status_code == 200
     assert client.get(prefs).json == {"marketing_email": True}
+
+
+def test_superseded_action_stops_queued_reminder(sessions):
+    from workspace_activation_fixtures import seed_application
+
+    with sessions() as db:
+        account, org = seed(db, status="pending")
+        app = seed_application(db, org.tenant_id, org.id, account.id,
+                               status="ACTION_REQUIRED", created_at=NOW - timedelta(days=5))
+        db.add(OnboardingInformationRequest(
+            id="correction", tenant_id=org.tenant_id, organization_id=org.id,
+            submission_id=app.id, decision_id="old-decision", section="documents",
+            responsible_party="applicant", requested_by_user_id="staff",
+            encrypted_request="not shared", requested_at=NOW - timedelta(days=4), status="open",
+        ))
+        db.commit()
+        assert lifecycle.enqueue_due_lifecycle_reminders(db, now=NOW)[0] == 1
+        note, = notifications(db)
+        assert lifecycle.lifecycle_reminder_is_current(db, note, now=NOW)
+        seed_application(db, org.tenant_id, org.id, account.id, status="SUBMITTED", created_at=NOW)
+        db.flush()
+        assert not lifecycle.lifecycle_reminder_is_current(db, note, now=NOW)
+
+
+def test_marketing_needs_confirmed_activation_and_only_the_dedicated_key(sessions, monkeypatch):
+    from workspace_activation_fixtures import seed_application
+
+    with sessions() as db:
+        user, org = seed(db, consent=90, idle=32)
+        monkeypatch.delenv("PESAGUARD_LIFECYCLE_UNSUBSCRIBE_KEY")
+        assert lifecycle.unsubscribe_token(user) == ""
+        assert lifecycle.enqueue_due_lifecycle_reminders(db, now=NOW)[0] == 0
+        monkeypatch.delenv("JWT_SECRET_KEY", raising=False)
+        monkeypatch.setenv("PESAGUARD_LIFECYCLE_UNSUBSCRIBE_KEY", "dedicated-test-key-" * 4)
+        assert lifecycle.unsubscribe_token(user)
+        assert lifecycle.enqueue_due_lifecycle_reminders(db, now=NOW)[0] == 1
+        note, = notifications(db)
+        assert "https://app.pesaguard.co.ke/dashboard" in note.message
+        assert 'data-pesaguard-email-shell="1"' in note.metadata_json["html"]
+        assert "https://api.pesaguard.co.ke/auth/email/marketing/unsubscribe?" in note.message
+        seed_application(db, org.tenant_id, org.id, user.id, status="SUBMITTED",
+                         created_at=NOW + timedelta(seconds=1))
+        db.flush()
+        assert not lifecycle.lifecycle_reminder_is_current(db, note, now=NOW)
+
+
+def test_scoped_worker_boot_and_settings_need_no_api_jwt():
+    import os
+    import subprocess
+    import sys
+
+    from infra.service_env import service_values
+
+    settings = {
+        "JWT_SECRET_KEY": "api-test-key-not-for-worker",
+        "PESAGUARD_LIFECYCLE_REMINDERS_ENABLED": "false",
+        "PESAGUARD_LIFECYCLE_UNSUBSCRIBE_KEY": "dedicated-fixture-key-" * 4,
+        "PESAGUARD_LIFECYCLE_API_ORIGIN": "https://api.staging.pesaguard.co.ke",
+        "PESAGUARD_LIFECYCLE_APP_ORIGIN": "https://app.staging.pesaguard.co.ke",
+    }
+    scoped = service_values("communications_worker", settings)
+    assert "JWT_SECRET_KEY" not in scoped
+    assert scoped == {k: v for k, v in settings.items() if k != "JWT_SECRET_KEY"}
+    assert service_values("dashboard_api", settings)["PESAGUARD_LIFECYCLE_UNSUBSCRIBE_KEY"] == scoped[
+        "PESAGUARD_LIFECYCLE_UNSUBSCRIBE_KEY"
+    ]
+    for service in ("migrate", "webhook_receiver", "reconciliation_job", "workflow_scheduler", "rq_worker"):
+        assert "PESAGUARD_LIFECYCLE_UNSUBSCRIBE_KEY" not in service_values(service, settings)
+
+    env = {key: value for key, value in os.environ.items() if key not in {"JWT_SECRET_KEY", "JWT_KEYS_JSON"}}
+    env.update(scoped, PESAGUARD_COMMUNICATIONS_WORKER_ONLY="1", PYTHON_DOTENV_DISABLED="1",
+               DATABASE_URL="sqlite://")
+    script = """
+import sys
+from pesaguard_backend_pipeline.communications.worker import (
+    _session_factory, process_outbox_once, schedule_reminders_once,
+)
+from pesaguard_backend_pipeline.models import Base
+with _session_factory() as session:
+    Base.metadata.create_all(session.get_bind())
+    assert schedule_reminders_once(session) == ""
+    assert process_outbox_once(session, publish_events=False) == 0
+assert "pesaguard_backend_pipeline.auth_rbac" not in sys.modules
+"""
+    result = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stderr

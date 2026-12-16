@@ -27,7 +27,7 @@ def session():
     engine.dispose()
 
 
-def _seed_invitation(session, key, *, tenant="team-a", organization_status="active", **overrides):
+def _seed_invitation(session, key, *, tenant="team-a", organization_status="active", canonical=True, **overrides):
     row = OrganizationInvitation(
         id=f"invitation-{key}",
         tenant_id=tenant,
@@ -51,8 +51,13 @@ def _seed_invitation(session, key, *, tenant="team-a", organization_status="acti
         name="<North & Partners>",
         slug=f"north-{key}",
         status=organization_status,
+        owner_user_id=f"admin-{key}",
     ))
     session.add(row)
+    if canonical and organization_status == "active":
+        from workspace_activation_fixtures import seed_application
+        seed_application(session, tenant, row.organization_id, f"admin-{key}", status="ACTIVE",
+                         provisioning="ACTIVE", approved=True, created_at=NOW - timedelta(days=1))
     session.commit()
     return row
 
@@ -208,3 +213,18 @@ def test_worker_schedules_and_only_dispatches_current_invitation(session, monkey
         assert calls[0]["to"] == invitation.email
         assert "original PesaGuard invitation email" in calls[0]["text"]
     assert process_outbox_once(session, worker_id="test-reminder-worker", publish_events=False) == 0
+
+
+def test_inactive_canonical_workspace_cannot_queue_or_send_an_invitation_reminder(session):
+    from workspace_activation_fixtures import seed_application
+
+    _seed_invitation(session, "raw-active", canonical=False)
+    assert enqueue_due_team_invitation_reminders(session, now=NOW) == 0
+    invite = _seed_invitation(session, "activated")
+    assert enqueue_due_team_invitation_reminders(session, now=NOW) == 1
+    note = _one_notification(session)
+    assert team_invitation_reminder_is_current(session, note, now=NOW)
+    seed_application(session, invite.tenant_id, invite.organization_id, invite.invited_by_user_id,
+                     status="SUBMITTED", created_at=NOW + timedelta(seconds=1))
+    session.flush()
+    assert not team_invitation_reminder_is_current(session, note, now=NOW)

@@ -18,6 +18,7 @@ from pesaguard_backend_pipeline.models import (
     OnboardingInformationRequest, OnboardingSubmission, OnboardingVerificationRequest,
     Organization, OrganizationMembership, UserAccount, UserSession,
 )
+from pesaguard_backend_pipeline.workspace_activation import workspace_has_confirmed_activation
 from .application.notification_service import NotificationService
 from .core.enums import CommunicationChannel, CommunicationPriority
 from .core.exceptions import PermanentCommunicationError
@@ -109,7 +110,7 @@ def subscribed(account) -> bool:
 
 
 def _secret() -> bytes:
-    value = os.getenv("JWT_SECRET_KEY", "").encode()
+    value = os.getenv("PESAGUARD_LIFECYCLE_UNSUBSCRIBE_KEY", "").encode()
     if len(value) < 32:
         return b""
     return hmac.digest(value, b"pesaguard-lifecycle-marketing-unsubscribe-v1", "sha256")
@@ -158,15 +159,24 @@ def unsubscribe_url(account) -> str:
 
 
 def _active_membership(session, account):
-    return (
-        session.query(OrganizationMembership.id)
-        .join(Organization, and_(Organization.id == OrganizationMembership.organization_id,
-                                Organization.tenant_id == OrganizationMembership.tenant_id))
+    # Match the dashboard authorization scope, not organization status alone.
+    organizations = (
+        session.query(Organization)
+        .join(OrganizationMembership, and_(
+            Organization.id == OrganizationMembership.organization_id,
+            Organization.tenant_id == OrganizationMembership.tenant_id,
+        ))
         .filter(OrganizationMembership.tenant_id == account.tenant_id,
                 OrganizationMembership.user_id == account.id,
-                OrganizationMembership.active.is_(True), Organization.status == "active")
-        .first() is not None
+                OrganizationMembership.active.is_(True))
     )
+    scoped_id = _attributes(account).get("organization_id")
+    if isinstance(scoped_id, str) and scoped_id.strip():
+        organization = organizations.filter(Organization.id == scoped_id.strip()).one_or_none()
+    else:
+        memberships = organizations.limit(2).all()
+        organization = memberships[0] if len(memberships) == 1 else None
+    return workspace_has_confirmed_activation(session, organization)
 
 
 def _marketing_suppressed(session, account) -> bool:
@@ -201,7 +211,7 @@ def _context(session, account, name):
             return None
         submission = session.query(OnboardingSubmission).filter_by(
             organization_id=organization.id, tenant_id=account.tenant_id,
-        ).first()
+        ).order_by(OnboardingSubmission.created_at.desc(), OnboardingSubmission.id.desc()).first()
         if submission and submission.application_status not in {"DRAFT", "IN_PROGRESS"}:
             return None
         settings = organization.settings if isinstance(organization.settings, dict) else {}
@@ -210,20 +220,34 @@ def _context(session, account, name):
         recent = _activity(session, account)
         return (max(saved, _utc(recent)) if recent else saved, organization.id) if saved else None
     if name == "application_action":
+        workspaces = session.query(Organization).filter_by(
+            tenant_id=account.tenant_id, owner_user_id=account.id,
+        )
+        scoped_id = attrs.get("organization_id")
+        if isinstance(scoped_id, str) and scoped_id.strip():
+            workspaces = workspaces.filter(Organization.id == scoped_id.strip())
+        organization = workspaces.order_by(Organization.updated_at.desc(), Organization.id.desc()).first()
+        if organization is None:
+            return None
         app = session.query(OnboardingSubmission).filter_by(
-            tenant_id=account.tenant_id, requested_by_user_id=account.id, application_status="ACTION_REQUIRED",
-        ).order_by(OnboardingSubmission.updated_at.desc(), OnboardingSubmission.id).first()
-        if app is None:
+            tenant_id=account.tenant_id, organization_id=organization.id,
+        ).order_by(OnboardingSubmission.created_at.desc(), OnboardingSubmission.id.desc()).first()
+        if (
+            app is None or app.requested_by_user_id != account.id
+            or app.application_status != "ACTION_REQUIRED"
+        ):
             return None
         candidates = []
         for model, statuses in ((OnboardingInformationRequest, ("open",)), (OnboardingVerificationRequest, ("REQUESTED", "REJECTED"))):
             query = session.query(model).filter_by(
                 submission_id=app.id, tenant_id=app.tenant_id, organization_id=app.organization_id,
-            ).filter(model.status.in_(statuses))
+            )
             if model is OnboardingInformationRequest:
-                query = query.filter(model.responsible_party.in_(("applicant", "business")))
-            latest = query.order_by(model.requested_at.desc(), model.id).first()
-            if latest:
+                query = query.filter(
+                    model.status.in_(statuses), model.responsible_party.in_(("applicant", "business")),
+                )
+            latest = query.order_by(model.requested_at.desc(), model.id.desc()).first()
+            if latest and latest.status in statuses:
                 timestamp = latest.requested_at
                 if model is OnboardingVerificationRequest and latest.status == "REJECTED" and latest.reviewed_at:
                     timestamp = latest.reviewed_at

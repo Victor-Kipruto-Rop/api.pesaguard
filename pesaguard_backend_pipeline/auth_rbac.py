@@ -56,6 +56,10 @@ from sqlalchemy.orm import declarative_base, sessionmaker
 from sqlalchemy.pool import StaticPool
 from sqlalchemy.exc import SQLAlchemyError
 
+from pesaguard_backend_pipeline.workspace_activation import (
+    workspace_has_confirmed_activation, workspace_has_staff_approval,
+)
+
 from pesaguard_backend_pipeline.auth_models import (
     _RevocationBase,
     RefreshTokenRecord,
@@ -2205,55 +2209,6 @@ def _organization_lifecycle_restricts_access(user: User) -> bool:
     except SQLAlchemyError as exc:
         raise AuthenticationUnavailable("Organization lifecycle state is unavailable") from exc
 
-
-
-def workspace_has_staff_approval(session, organization, submission) -> bool:
-    """Check the latest canonical review, not editable legacy activation metadata."""
-    if organization is None or submission is None:
-        return False
-    owner_id = str(organization.owner_user_id or "").strip()
-    if (
-        not owner_id
-        or submission.requested_by_user_id != owner_id
-        or submission.tenant_id != organization.tenant_id
-        or submission.organization_id != organization.id
-        or submission.organization_verification_status not in {"VERIFIED", "NOT_REQUIRED"}
-    ):
-        return False
-    try:
-        from pesaguard_backend_pipeline.models import OnboardingApplicationDecision
-    except ImportError:
-        from models import OnboardingApplicationDecision
-    latest_review = session.query(OnboardingApplicationDecision).filter_by(
-        tenant_id=organization.tenant_id,
-        organization_id=organization.id,
-        submission_id=submission.id,
-    ).order_by(
-        OnboardingApplicationDecision.decided_at.desc(), OnboardingApplicationDecision.id.desc(),
-    ).first()
-    if latest_review is None or latest_review.decision != "approve":
-        return False
-    reviewer = str(latest_review.reviewer_id or "").strip()
-    return bool(reviewer and reviewer != owner_id)
-
-
-def workspace_has_confirmed_activation(session, organization) -> bool:
-    """Require staff review and persisted activation for every workspace role."""
-    if organization is None or str(organization.status or "").strip().lower() != "active":
-        return False
-    try:
-        from pesaguard_backend_pipeline.models import OnboardingSubmission
-    except ImportError:
-        from models import OnboardingSubmission
-    submission = session.query(OnboardingSubmission).filter_by(
-        tenant_id=organization.tenant_id, organization_id=organization.id,
-    ).order_by(OnboardingSubmission.created_at.desc(), OnboardingSubmission.id.desc()).first()
-    return (
-        submission is not None
-        and submission.application_status == "ACTIVE"
-        and submission.provisioning_status == "ACTIVE"
-        and workspace_has_staff_approval(session, organization, submission)
-    )
 
 
 def _workspace_approval_is_granted(user: User) -> bool:

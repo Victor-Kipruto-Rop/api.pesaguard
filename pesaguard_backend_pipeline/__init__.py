@@ -35,7 +35,8 @@ for module_name in [
     "validators",
 ]:
     if (
-        os.getenv("PESAGUARD_MIGRATION_METADATA_ONLY") == "1"
+        (os.getenv("PESAGUARD_MIGRATION_METADATA_ONLY") == "1"
+         or os.getenv("PESAGUARD_COMMUNICATIONS_WORKER_ONLY") == "1")
         and module_name not in {"models", "action_audit"}
     ):
         continue
