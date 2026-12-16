@@ -276,14 +276,15 @@ class MpesaConfigurationService:
         providers = query.order_by(
             PaymentProvider.updated_at.desc(), PaymentProvider.id.desc()
         ).all()
-        if account_type is None:
-            return providers[0] if providers else None
         return next(
             (
                 provider
                 for provider in providers
-                if str((provider.account_configuration or {}).get("account_type") or "PAYBILL")
-                == account_type
+                if (
+                    account_type is None
+                    or str((provider.account_configuration or {}).get("account_type") or "PAYBILL")
+                    == account_type
+                )
                 and (
                     environment is None
                     or str((provider.api_configuration or {}).get("environment") or "sandbox")
@@ -589,7 +590,12 @@ class MpesaConfigurationService:
                 session, tenant_id, account_type, environment, organization_id
             )
             result = self._public(provider, tenant_id, account_type)
-            if provider is not None:
+            if provider is None:
+                if environment is not None:
+                    result["environment"] = environment
+                    if environment != "sandbox":
+                        result["environmentCredentialsAvailable"] = False
+            else:
                 try:
                     result["transactionIngestionStatus"] = self._transaction_ingestion_status(
                         session, provider
