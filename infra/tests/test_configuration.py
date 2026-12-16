@@ -584,6 +584,37 @@ def test_production_compose_scopes_secrets_authenticates_redis_and_persists_impo
 
 
 @pytest.mark.skipif(not shutil.which("docker"), reason="Docker CLI unavailable")
+def test_opt_in_vps_observability_uses_separate_telemetry_network(deployment):
+    result = invoke(
+        deployment,
+        "compose",
+        "--",
+        "-f",
+        str(COMPOSE / "docker-compose.yml"),
+        "-f",
+        str(COMPOSE / "docker-compose.production.yml"),
+        "-f",
+        str(COMPOSE / "docker-compose.vps.yml"),
+        "-f",
+        str(COMPOSE / "docker-compose.vps-observability.yml"),
+        "--profile",
+        "full-stack",
+        "config",
+        "--format",
+        "json",
+    )
+    assert result.returncode == 0, result.stderr
+    services = json.loads(result.stdout)["services"]
+    for name in ("dashboard_api", "reconciliation_job", "workflow_scheduler",
+                 "rq_worker", "communications_worker"):
+        service = services[name]
+        assert service["environment"]["OTEL_EXPORTER_OTLP_ENDPOINT"] == "http://alloy:4317"
+        assert set(service["networks"]) == {"default", "pesaguard-telemetry"}
+    for name in ("prometheus", "alertmanager", "grafana", "jaeger", "otel_collector"):
+        assert services[name]["profiles"] == ["full-stack"]
+
+
+@pytest.mark.skipif(not shutil.which("docker"), reason="Docker CLI unavailable")
 def test_lean_vps_compose_disables_local_broker_and_observability(deployment):
     result = invoke(
         deployment,

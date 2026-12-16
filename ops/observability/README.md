@@ -20,6 +20,12 @@ This directory owns the independently deployable VPS monitoring configuration in
 
 The Compose stack is separate from Terraform's AWS-managed observability modules. Running it does not create AWS resources or alter AWS Terraform state. It is intended for the Linux VPS deployment path. Existing AWS modules remain available for a future AWS environment and are not connected to this stack by default.
 
+## Production integration gate
+
+The API's lean `infra/docker/docker-compose.vps.yml` overlay profiles out its bundled development Prometheus, Grafana, Alertmanager, Jaeger and OTEL Collector. It also sets `OTEL_EXPORTER_OTLP_ENDPOINT` to an empty value on the API and workers and does not attach them to `pesaguard-telemetry`. Deploying this monitoring stack alone therefore does **not** produce API application traces or OTLP metrics. Host and public endpoint probes can still run, but application panels remain unverified.
+
+Before claiming application telemetry in production, measure the VPS capacity with both stacks. The opt-in `infra/docker/docker-compose.vps-observability.yml` overlay attaches the API and worker containers to `pesaguard-telemetry` and sets their OTLP endpoint to `http://alloy:4317`. Apply it after `docker-compose.vps.yml` only when that network exists and the host has capacity; update the API systemd Compose command consistently for config, up and down. Verify a real request and worker job arrive in Prometheus, Loki and Tempo. Keep the lean profile's disabled OTLP setting until this workload and capacity check passes.
+
 ## Deployment
 
 Run from `ops/observability` on the VPS. The stack requires Docker Compose v2.33.1 or newer for deterministic default-gateway selection on the isolated egress network:

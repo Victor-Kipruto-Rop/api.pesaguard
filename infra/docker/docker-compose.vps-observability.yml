@@ -1,0 +1,38 @@
+# Optional VPS telemetry overlay. Apply after docker-compose.vps.yml only when
+# the host has capacity for the separate ops/observability Compose stack.
+# The monitoring stack must create pesaguard-telemetry before this overlay runs.
+services:
+  dashboard_api:
+    environment:
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://alloy:4317
+      OTEL_SERVICE_NAME: pesaguard-api
+    networks: [default, pesaguard-telemetry]
+
+  reconciliation_job:
+    environment:
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://alloy:4317
+      OTEL_SERVICE_NAME: pesaguard-reconciliation
+    networks: [default, pesaguard-telemetry]
+
+  workflow_scheduler:
+    environment:
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://alloy:4317
+      OTEL_SERVICE_NAME: pesaguard-workflow-scheduler
+    networks: [default, pesaguard-telemetry]
+
+  rq_worker:
+    environment:
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://alloy:4317
+      OTEL_SERVICE_NAME: pesaguard-rq-worker
+    networks: [default, pesaguard-telemetry]
+
+  communications_worker:
+    environment:
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://alloy:4317
+      OTEL_SERVICE_NAME: pesaguard-communications
+    networks: [default, pesaguard-telemetry]
+
+networks:
+  pesaguard-telemetry:
+    external: true
+    name: pesaguard-telemetry
