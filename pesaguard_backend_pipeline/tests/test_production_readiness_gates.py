@@ -57,6 +57,36 @@ def test_staging_requires_redis_and_kafka_for_readiness(monkeypatch):
     assert health.REDIS_REQUIRED_FOR_OK is True
 
 
+def test_daraja_health_cache_cannot_outlive_status_measurement(monkeypatch):
+    health = _reload_health(
+        monkeypatch,
+        PESAGUARD_ENVIRONMENT="test",
+        DATABASE_URL="sqlite:///:memory:",
+        PESAGUARD_DARAJA_HEALTH_CACHE_SECONDS="180",
+        DARAJA_CONSUMER_KEY="test-key",
+        DARAJA_CONSUMER_SECRET="test-secret",
+    )
+    assert health.DARAJA_CHECK_CACHE_SECONDS == 60
+    clock = [1000.0]
+    monkeypatch.setattr(health.time, "monotonic", lambda: clock[0])
+
+    class Response:
+        status_code = 200
+
+        def json(self):
+            return {"access_token": "test-only-token"}
+
+    calls = []
+    monkeypatch.setattr(health.requests, "get", lambda *args, **kwargs: calls.append(1) or Response())
+    first = health.check_daraja_connectivity()
+    assert first["daraja"]["checkedAt"]
+    clock[0] += 59
+    assert health.check_daraja_connectivity() == first
+    clock[0] += 1
+    assert health.check_daraja_connectivity()["daraja"]["checkedAt"]
+    assert len(calls) == 2
+
+
 def test_production_reports_ok_when_required_dependencies_are_healthy(monkeypatch):
     health = _reload_health(
         monkeypatch,

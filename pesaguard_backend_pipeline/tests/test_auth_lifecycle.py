@@ -10038,6 +10038,7 @@ def test_dashboard_access_requires_active_application_organization_and_membershi
         session.commit()
     application_resolution = resolve_access()
     assert application_resolution["destination"] == "application_status"
+    assert access_dashboard() == 403
     with SessionLocal() as session:
         submission = session.query(OnboardingSubmission).filter_by(
             id=submission_id,

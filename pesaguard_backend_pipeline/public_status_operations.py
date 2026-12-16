@@ -13,10 +13,12 @@ import threading
 import time
 import requests
 from urllib.parse import urlparse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from flask import Blueprint, jsonify, request
+from sqlalchemy import and_, exists, or_, select, text
+from sqlalchemy.exc import SQLAlchemyError
 
 from models import PublicStatusHeartbeat, PublicStatusIncident, PublicStatusMaintenance
 from public_status_catalog import sanitize_public_record
@@ -37,6 +39,7 @@ PUBLIC_SERVICE_IDS = {
 
 
 HEARTBEAT_SERVICES = {
+    "transaction-ingestion": "Transaction Ingestion",
     "transaction-processing": "Transaction Processing",
     "reconciliation": "Reconciliation Engine",
     "notifications-email": "Notifications & Email Delivery",
@@ -45,6 +48,13 @@ HEARTBEAT_SERVICES = {
     "webhooks": "Webhook Ingestion",
 }
 HEARTBEAT_TTL_SECONDS = 120
+EMAIL_DELIVERY_EVIDENCE_MAX_RECEIPTS = 64
+EMAIL_DELIVERY_OBSERVATION_SECONDS = 120
+# Any delivery confirmation must age out within an hour, even if the last
+# measurement is still used during a missed poll. Reserve its full validity.
+EMAIL_DELIVERY_EVIDENCE_TTL = timedelta(hours=1, seconds=-EMAIL_DELIVERY_OBSERVATION_SECONDS)
+EMAIL_DELIVERY_SOURCE = "provider-delivery-receipt"
+EMAIL_FAILURE_SOURCE = "provider-outbox-outcome"
 
 
 def _now() -> datetime:
@@ -470,14 +480,109 @@ def sync_monitor_incident(session: Any, payload: dict[str, Any]) -> None:
         }]
 
 
-def attach_service_heartbeats(payload: dict[str, Any], session_factory: Callable[[], Any]) -> dict[str, Any]:
+def _has_recent_email_delivery(session, now: datetime) -> bool:
+    """Read only event timestamps, never message or recipient data."""
+    from pesaguard_backend_pipeline.communications.models import (
+        CommunicationDeliveryReport as Report,
+        CommunicationWebhookEvent as Event,
+    )
+
+    cutoff = now - EMAIL_DELIVERY_EVIDENCE_TTL
+    # Top-level created_at is when Resend created the event. data.created_at is
+    # the message creation time; receipt time alone could bless an old replay.
+    timestamps = (
+        select(Event.payload["created_at"].as_string(), Event.received_at)
+        .join(Report, and_(
+            Report.provider == Event.provider,
+            Report.provider_event_id == Event.provider_event_id,
+        ))
+        .where(
+            Event.provider == "resend",
+            Event.event_type == "email.delivered",
+            Event.processing_status == "processed",
+            Event.signature_valid == 1,
+            Event.received_at >= cutoff,
+            Event.received_at <= now,
+            Report.status == "delivered",
+        )
+        .order_by(Event.received_at.desc(), Event.id)
+        .limit(EMAIL_DELIVERY_EVIDENCE_MAX_RECEIPTS)
+    )
+    try:
+        return any(
+            cutoff <= occurred <= now and occurred <= _as_utc(received_at) + timedelta(seconds=5)
+            for value, received_at in session.execute(timestamps)
+            if (occurred := _parse_time(value)) is not None
+        )
+    except SQLAlchemyError:
+        # Optional delivery evidence must not turn off the status feed.
+        return False
+
+
+def _email_pipeline_state(session, now: datetime) -> str:
+    """Read aggregate email backlog and provider failures without recipient data."""
+    from pesaguard_backend_pipeline.communications.models import (
+        CommunicationNotification as Notification,
+        CommunicationOutboxEntry as Outbox,
+    )
+
+    email_outbox = Outbox.__table__.join(
+        Notification.__table__, Outbox.notification_id == Notification.id
+    )
+    email = Notification.channel == "email"
+    failed = exists(select(1).select_from(email_outbox).where(
+        email, Outbox.status == "dead_letter",
+    ))
+    failed = or_(failed, exists(select(1).select_from(Notification).where(
+        email,
+        # A failure must not age out while an older success receipt can still
+        # make the signal operational. Both use the same bounded horizon.
+        Notification.updated_at >= now - EMAIL_DELIVERY_EVIDENCE_TTL,
+        Notification.provider_outcome.in_(("submission_rejected", "bounced", "complained", "failed")),
+    )))
+    stalled = exists(select(1).select_from(email_outbox).where(
+        email,
+        or_(
+            and_(Outbox.status.in_(("pending", "retrying")),
+                 Outbox.available_at <= now - timedelta(minutes=5)),
+            and_(Outbox.status == "leased", Outbox.lease_expires_at <= now),
+        ),
+    ))
+    pending = exists(select(1).select_from(email_outbox).where(
+        email, Outbox.status.in_(("pending", "retrying", "leased")),
+    ))
+    unknown_outcome = exists(select(1).select_from(Notification).where(
+        email, Notification.provider_outcome.in_(("accepted", "outcome_unknown")),
+    ))
+    try:
+        if session.get_bind().dialect.name == "postgresql":
+            session.execute(text("SET LOCAL statement_timeout = '250ms'"))
+        has_failure, has_stall, has_pending, has_unknown = session.execute(
+            select(failed, stalled, pending, unknown_outcome)
+        ).one()
+    except SQLAlchemyError:
+        return "unknown"
+    if has_failure or has_stall:
+        return "degraded"
+    if has_pending or has_unknown:
+        return "unknown"
+    return "operational"
+
+
+def attach_service_heartbeats(
+    payload: dict[str, Any], session_factory: Callable[[], Any], *,
+    include_email_delivery: bool = False,
+) -> dict[str, Any]:
     """Merge worker heartbeats into the public service registry; stale signals fail closed."""
     now = _now()
     session = session_factory()
     try:
         records = session.query(PublicStatusHeartbeat).all()
         by_service: dict[str, list[PublicStatusHeartbeat]] = {}
+        expected_environment = os.getenv("PESAGUARD_ENVIRONMENT", "development").strip().lower()
         for record in records:
+            if record.environment != expected_environment:
+                continue
             by_service.setdefault(record.service_id, []).append(record)
         existing = {item.get("id"): item for item in payload.get("services", []) if isinstance(item, dict)}
         for service_id, service_name in HEARTBEAT_SERVICES.items():
@@ -490,12 +595,14 @@ def attach_service_heartbeats(payload: dict[str, Any], session_factory: Callable
                 if seen.tzinfo is None:
                     seen = seen.replace(tzinfo=timezone.utc)
                 age = (now - seen.astimezone(timezone.utc)).total_seconds()
-                states.append("outage" if age > HEARTBEAT_TTL_SECONDS else instance.status)
+                states.append("unknown" if age < 0 or age > HEARTBEAT_TTL_SECONDS else instance.status)
                 if instance.latency_ms is not None:
                     latencies.append(instance.latency_ms)
                 if latest_seen is None or seen > latest_seen:
                     latest_seen = seen
             if not states:
+                status = "unknown"
+            elif "unknown" in states:
                 status = "unknown"
             elif all(state == "outage" for state in states):
                 status = "outage"
@@ -516,6 +623,29 @@ def attach_service_heartbeats(payload: dict[str, Any], session_factory: Callable
             service["latency"] = min(latencies) if latencies else None
             service["latencyMs"] = min(latencies) if latencies else None
             service["instancesReporting"] = len(instances)
+        if include_email_delivery:
+            # The public observation path only: this must not change the
+            # internal legacy monitor, notifications, or scheduled mail.
+            delivered = _has_recent_email_delivery(session, now)
+            pipeline_state = _email_pipeline_state(session, now)
+            email_service = next(item for item in payload["services"] if item["id"] == "notifications-email")
+            worker_ready = email_service.get("status") == "operational"
+            email_service["status"] = (
+                email_service["status"] if email_service.get("status") == "outage" else
+                "degraded" if pipeline_state == "degraded" else
+                "operational" if delivered and worker_ready and pipeline_state == "operational" else
+                email_service["status"] if email_service.get("status") == "degraded" else
+                "unknown"
+            )
+            delivery_verified = delivered and worker_ready and pipeline_state == "operational"
+            failure_verified = pipeline_state == "degraded" and email_service["status"] == "degraded"
+            email_service["verified"] = delivery_verified or failure_verified
+            if failure_verified:
+                email_service["evidenceSource"] = EMAIL_FAILURE_SOURCE
+                email_service["evidenceObservedAt"] = _iso(now)
+            elif delivery_verified:
+                email_service["evidenceSource"] = EMAIL_DELIVERY_SOURCE
+                email_service["evidenceObservedAt"] = _iso(now)
         return payload
     finally:
         session.close()
@@ -931,7 +1061,7 @@ def create_public_status_operations_blueprint(session_factory: Callable[[], Any]
         body = request.get_json(silent=True) or {}
         service_id = body.get("serviceId")
         instance_id = body.get("instanceId", "default")
-        status = body.get("status", "operational")
+        status = body.get("status")
         latency = body.get("latencyMs")
         environment = body.get("environment")
         if service_id not in HEARTBEAT_SERVICES:
@@ -942,7 +1072,8 @@ def create_public_status_operations_blueprint(session_factory: Callable[[], Any]
             return jsonify({"error": "invalid_status"}), 400
         if latency is not None and (not isinstance(latency, int) or isinstance(latency, bool) or latency < 0 or latency > 60000):
             return jsonify({"error": "invalid_latency"}), 400
-        if environment is not None and (not isinstance(environment, str) or len(environment) > 32):
+        expected_environment = os.getenv("PESAGUARD_ENVIRONMENT", "development").strip().lower()
+        if environment != expected_environment:
             return jsonify({"error": "invalid_environment"}), 400
         now = _now()
         session = session_factory()

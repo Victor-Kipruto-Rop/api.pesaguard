@@ -36,6 +36,31 @@ from models import (
 )
 import public_status
 import public_status_operations
+import public_status_rq
+
+
+@pytest.mark.parametrize("status_code,body,expected", [
+    (200, {"password_enabled": True, "mfa": True}, "operational"),
+    (200, {"password_enabled": True}, "degraded"),
+    (503, {}, "outage"),
+])
+def test_api_performance_probe_uses_application_route_contract(monkeypatch, status_code, body, expected):
+    class Response:
+        def __init__(self):
+            self.status_code = status_code
+
+        def json(self):
+            return body
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(public_status.requests, "get", lambda *_a, **_kw: Response())
+    result = public_status._probe_site(
+        "api-performance", "API Performance & Availability",
+        "https://api.pesaguard.co.ke/auth/sign-in/options",
+    )
+    assert result["status"] == expected
 
 
 @pytest.fixture(autouse=True)
@@ -87,6 +112,7 @@ def public_status_client(monkeypatch):
         {"id": "documentation", "name": "Documentation", "status": "operational"},
         {"id": "status-site", "name": "Status website", "status": "operational"},
     ])
+    monkeypatch.setattr(public_status_rq, "attach_rq_evidence", lambda payload, _health: payload)
     deliveries = []
 
     def send_email(recipient, subject, text, html):
@@ -137,12 +163,55 @@ def test_public_status_lists_each_backend_check_and_deployed_site(public_status_
     assert all(service["status"] == "unknown" for service in payload["services"] if service["id"] != "core-api")
     assert next(service for service in payload["services"] if service["id"] == "core-api")["status"] == "operational"
     assert payload["verified"] is True
+    assert payload["measurementContractVersion"] == 1
+    measurements = {measurement["id"]: measurement for measurement in payload["measurements"]}
+    assert len(measurements) == 15
+    assert measurements["database"]["verified"] is True
+    assert measurements["authentication-access"]["status"] == "unknown"
+    assert measurements["authentication-access"]["verified"] is False
+    assert all(measurement["environment"] == "production" for measurement in measurements.values())
+    assert all(measurement["observedAt"] and measurement["validUntil"] and measurement["source"] for measurement in measurements.values())
+
+
+def test_cached_daraja_evidence_keeps_its_actual_observation_time(public_status_client):
+    client, health, _, _ = public_status_client
+    observed = datetime.now(timezone.utc) - timedelta(seconds=45)
+    health["checks"]["daraja"]["checkedAt"] = observed.isoformat().replace("+00:00", "Z")
+    measurement = next(item for item in client.get("/public/status").get_json()["measurements"] if item["id"] == "daraja")
+    assert measurement["observedAt"] == observed.isoformat().replace("+00:00", "Z")
+    assert measurement["status"] == "operational"
+
+    health["checks"]["daraja"]["checkedAt"] = (observed - timedelta(minutes=2)).isoformat().replace("+00:00", "Z")
+    measurement = next(item for item in client.get("/public/status").get_json()["measurements"] if item["id"] == "daraja")
+    assert measurement["status"] == "unknown"
+    assert measurement["verified"] is False
+
+
+@pytest.mark.parametrize("dependency", ["database", "redis", "kafka", "daraja"])
+def test_dependency_failure_is_reflected_in_public_measurements(public_status_client, dependency):
+    client, health, _, _ = public_status_client
+    health["checks"][dependency]["status"] = "failed"
+    response = client.get("/public/status")
+    assert response.status_code == 503
+    body = response.get_json()
+    measurement = next(item for item in body["measurements"] if item["id"] == dependency)
+    assert measurement["status"] == "outage"
+    assert measurement["verified"] is True
+    assert body["overall"]["status"] != "operational"
+    affected = {
+        "database": "core-api",
+        "redis": "core-api",
+        "kafka": "payment-processing",
+        "daraja": "payment-processing",
+    }[dependency]
+    category = next(item for item in body["services"] if item["id"] == affected)
+    assert category["status"] != "operational"
 
 
 def test_public_status_probe_urls_use_canonical_domains():
     assert public_status.STATUS_SITE_URL == "https://status.pesaguard.co.ke/"
     probe_urls = {url for _, _, url in public_status.SITE_PROBES}
-    assert "https://api.pesaguard.co.ke/livez" in probe_urls
+    assert "https://api.pesaguard.co.ke/auth/sign-in/options" in probe_urls
     assert "https://www.pesaguard.co.ke/" in probe_urls
     assert "https://app.pesaguard.co.ke/" in probe_urls
     assert "https://docs.pesaguard.co.ke/" in probe_urls
@@ -633,10 +702,23 @@ def test_authenticated_worker_heartbeat_is_published_and_expires(public_status_c
         "environment": "production",
     })
     assert response.status_code == 202
+    wrong_environment = client.post("/internal/status/heartbeat", headers=headers, json={
+        "serviceId": "reconciliation", "instanceId": "worker-02",
+        "status": "operational", "environment": "staging",
+    })
+    assert wrong_environment.status_code == 400
+    missing_status = client.post("/internal/status/heartbeat", headers=headers, json={
+        "serviceId": "reconciliation", "instanceId": "worker-02",
+        "environment": "production",
+    })
+    assert missing_status.status_code == 400
 
     status = client.get("/public/status")
     service = next(item for item in status.get_json()["services"] if item["id"] == "payment-reconciliation")
     assert service["status"] == "unknown"
+    measurement = next(item for item in status.get_json()["measurements"] if item["id"] == "reconciliation")
+    assert measurement["status"] == "unknown"
+    assert measurement["source"] == "worker-heartbeat"
     with session_factory() as session:
         assert session.query(PublicStatusHeartbeat).filter_by(service_id="reconciliation").one().latency_ms == 42
 
@@ -647,7 +729,7 @@ def test_authenticated_worker_heartbeat_is_published_and_expires(public_status_c
 
     status = client.get("/public/status")
     service = next(item for item in status.get_json()["services"] if item["id"] == "payment-reconciliation")
-    assert service["status"] == "outage"
+    assert service["status"] == "unknown"
 
 
 
@@ -897,6 +979,9 @@ def test_resend_webhook_signature_deduplicates_and_suppresses_complaints(public_
 
 def test_resend_webhook_updates_auth_email_delivery_with_verified_full_payload(public_status_client, monkeypatch):
     client, _, _, session_factory = public_status_client
+    from pesaguard.workers import status_webhook_evidence
+    recorded_outcomes = []
+    monkeypatch.setattr(status_webhook_evidence, "record_webhook_outcome", lambda source, outcome: recorded_outcomes.append((source, outcome)))
     signing_key = b"auth-email-webhook-test-secret"
     monkeypatch.setenv("RESEND_WEBHOOK_SECRET", "whsec_" + base64.b64encode(signing_key).decode("ascii"))
     with session_factory() as session:
@@ -937,6 +1022,7 @@ def test_resend_webhook_updates_auth_email_delivery_with_verified_full_payload(p
     duplicate = client.post("/webhooks/resend", data=body, headers=headers)
     assert duplicate.status_code == 200
     assert duplicate.get_json()["status"] == "duplicate"
+    assert recorded_outcomes == [("resend", "success")]
     with session_factory() as session:
         notification = session.get(EmailNotification, "auth-reset-email-1")
         assert notification.delivery_status == "delivered"
@@ -1024,6 +1110,115 @@ def test_canonical_resend_webhook_updates_assisted_onboarding_notification(
         assert report.notification_id == notification.id
         assert report.tenant_id == "pesaguard-assisted-onboarding"
         assert report.status == "delivered"
+
+
+@pytest.mark.parametrize(("event_type", "matched", "age_minutes", "sign", "expected"), [
+    ("email.delivered", True, 1, True, "operational"),
+    ("email.delivered", True, 57, True, "operational"),
+    ("email.delivered", True, 59, True, "unknown"),
+    ("email.delivered", True, 61, True, "unknown"),
+    ("email.delivered", True, -5, True, "unknown"),
+    ("email.delivered", True, 1, False, "unknown"),
+    ("email.delivered", False, 1, True, "unknown"),
+    ("email.failed", True, 1, True, "unknown"),
+    ("email.sent", True, 1, True, "unknown"),
+])
+def test_public_email_delivery_uses_only_recent_signed_matched_receipts(
+    public_status_client, monkeypatch, event_type, matched, age_minutes, sign, expected,
+):
+    client, _, deliveries, session_factory = public_status_client
+    signing_key = b"test-provider-evidence-signing-key"
+    monkeypatch.setenv("RESEND_WEBHOOK_SECRET", "whsec_" + base64.b64encode(signing_key).decode("ascii"))
+    heartbeat_token = "heartbeat-secret-thats-long-enough-for-tests"
+    monkeypatch.setenv("PESAGUARD_STATUS_HEARTBEAT_TOKEN", heartbeat_token)
+    assert client.post(
+        "/internal/status/heartbeat",
+        headers={"Authorization": "Bearer " + heartbeat_token},
+        json={"serviceId": "notifications-email", "instanceId": "test-worker", "status": "operational",
+              "environment": "production"},
+    ).status_code == 202
+
+    def delivery_service():
+        status = client.get("/public/status")
+        assert status.status_code == 503
+        return next(row for row in status.get_json()["services"] if row["id"] == "notifications")
+
+    assert delivery_service()["status"] == "unknown"
+    assert delivery_service()["verified"] is False
+
+    private_recipient = "privacy-test-user@example.com"
+    provider_message_id = "redacted-provider-message-id"
+    if matched:
+        with session_factory() as session:
+            session.add(EmailNotification(
+                id="email-evidence-fixture",
+                tenant_id="tenant-not-in-public-output",
+                recipient_email=private_recipient,
+                report_type="password_reset",
+                subject="Do not expose this subject",
+                status="sent",
+                provider="resend",
+                provider_message_id=provider_message_id,
+                delivery_status="accepted",
+                correlation_id="email-evidence-test",
+            ))
+            session.commit()
+
+    now = datetime.now(timezone.utc)
+    body = json.dumps({
+        "type": event_type,
+        "created_at": (now - timedelta(minutes=age_minutes)).isoformat(),
+        # This timestamp is when the email was created, not when the event happened.
+        "data": {"created_at": now.isoformat(), "email_id": provider_message_id, "to": [private_recipient]},
+    }).encode()
+    event_id = "redacted-provider-event-id"
+    timestamp = str(int(time.time()))
+    signed = event_id.encode() + b"." + timestamp.encode() + b"." + body
+    digest = base64.b64encode(hmac.new(signing_key, signed, hashlib.sha256).digest()).decode()
+    response = client.post("/webhooks/resend", data=body, headers={
+        "svix-id": event_id,
+        "svix-timestamp": timestamp,
+        "svix-signature": "v1," + (digest if sign else "invalid"),
+        "Content-Type": "application/json",
+    })
+    assert response.status_code == (200 if sign else 400)
+    service = delivery_service()
+    assert service["status"] == expected
+    assert service["verified"] is (expected == "operational")
+    payload = client.get("/public/status").get_json()
+    evidence = next(row for row in payload["measurements"] if row["id"] == "notifications-email")
+    assert evidence["status"] == expected
+    assert evidence["verified"] is (expected == "operational")
+    assert evidence["source"] == ("provider-delivery-receipt" if expected == "operational" else "worker-heartbeat")
+    assert evidence["environment"] == "production"
+    measured_at = datetime.fromisoformat(evidence["observedAt"])
+    valid_until = datetime.fromisoformat(evidence["validUntil"])
+    assert valid_until - measured_at == timedelta(seconds=120)
+    if expected == "operational":
+        assert measured_at >= now
+    serialized = json.dumps(payload)
+    for private_value in (private_recipient, provider_message_id, event_id, "tenant-not-in-public-output",
+                          "Do not expose this subject"):
+        assert private_value not in serialized
+    assert not deliveries
+
+    if expected == "operational":
+        monkeypatch.setattr(public_status_operations, "_now", lambda: now + timedelta(hours=2))
+        assert delivery_service()["status"] == "unknown"
+        assert delivery_service()["verified"] is False
+
+
+def test_public_status_still_serves_core_health_when_receipt_storage_is_unavailable(public_status_client):
+    client, _, _, session_factory = public_status_client
+    with session_factory() as session:
+        CommunicationDeliveryReport.__table__.drop(session.get_bind())
+
+    status = client.get("/public/status")
+    assert status.status_code == 503
+    services = {item["id"]: item for item in status.get_json()["services"]}
+    assert services["core-api"]["status"] == "operational"
+    assert services["notifications"]["status"] == "unknown"
+    assert services["notifications"]["verified"] is False
 
 
 def test_resend_webhook_rejects_invalid_and_stale_signatures(public_status_client, monkeypatch):
@@ -1170,3 +1365,84 @@ def test_status_event_detection_notifies_new_timeline_updates_without_state_chan
     assert {(event, category) for event, category, _ in events} == {
         ("incident_update", "incidents"), ("maintenance_update", "maintenance"),
     }
+
+
+def test_provider_delivery_cannot_hide_missing_email_worker(public_status_client, monkeypatch):
+    client, _, _, _ = public_status_client
+    monkeypatch.setattr(public_status_operations, "_has_recent_email_delivery", lambda *_: True)
+    payload = client.get("/public/status").get_json()
+    service = next(row for row in payload["services"] if row["id"] == "notifications")
+    measurement = next(row for row in payload["measurements"] if row["id"] == "notifications-email")
+    assert service["status"] == "unknown"
+    assert service["verified"] is False
+    assert measurement["status"] == "unknown"
+
+
+def test_email_pipeline_evidence_requires_clear_backlog_and_provider_outcome(public_status_client):
+    _, _, _, session_factory = public_status_client
+    now = datetime.now(timezone.utc)
+    with session_factory() as session:
+        notification = CommunicationNotification(
+            id="email-pipeline-evidence", tenant_id="private-tenant", channel="email",
+            recipient="private@example.com", message="private message",
+            idempotency_key="email-pipeline-evidence", status="queued",
+            provider_outcome="not_submitted", created_at=now, updated_at=now,
+        )
+        entry = CommunicationOutboxEntry(
+            id="email-pipeline-outbox", notification_id=notification.id,
+            tenant_id=notification.tenant_id, status="pending", available_at=now,
+            created_at=now,
+        )
+        session.add_all((notification, entry))
+        session.commit()
+        assert public_status_operations._email_pipeline_state(session, now) == "unknown"
+        assert public_status_operations._email_pipeline_state(session, now + timedelta(minutes=6)) == "degraded"
+        entry.status = "completed"
+        notification.provider_outcome = "accepted"
+        session.commit()
+        assert public_status_operations._email_pipeline_state(session, now) == "unknown"
+        notification.provider_outcome = "delivered"
+        session.commit()
+        assert public_status_operations._email_pipeline_state(session, now) == "operational"
+        notification.provider_outcome = "failed"
+        session.commit()
+        assert public_status_operations._email_pipeline_state(session, now) == "degraded"
+
+
+def test_email_delivery_cannot_hide_pending_work(public_status_client, monkeypatch):
+    client, _, _, session_factory = public_status_client
+    monkeypatch.setattr(public_status_operations, "_has_recent_email_delivery", lambda *_: True)
+    token = "heartbeat-secret-thats-long-enough-for-tests"
+    monkeypatch.setenv("PESAGUARD_STATUS_HEARTBEAT_TOKEN", token)
+    assert client.post(
+        "/internal/status/heartbeat",
+        headers={"Authorization": "Bearer " + token},
+        json={"serviceId": "notifications-email", "instanceId": "test-worker",
+              "status": "operational", "environment": "production"},
+    ).status_code == 202
+    now = datetime.now(timezone.utc)
+    with session_factory() as session:
+        session.add(CommunicationNotification(
+            id="pending-email-evidence", tenant_id="private-tenant", channel="email",
+            recipient="private@example.com", message="private message",
+            idempotency_key="pending-email-evidence", status="queued",
+            provider_outcome="not_submitted", created_at=now, updated_at=now,
+        ))
+        session.add(CommunicationOutboxEntry(
+            id="pending-email-outbox", notification_id="pending-email-evidence",
+            tenant_id="private-tenant", status="pending", available_at=now, created_at=now,
+        ))
+        session.commit()
+    payload = client.get("/public/status").get_json()
+    measurement = next(row for row in payload["measurements"] if row["id"] == "notifications-email")
+    assert measurement["status"] == "unknown"
+    assert measurement["verified"] is False
+    with session_factory() as session:
+        entry = session.get(CommunicationOutboxEntry, "pending-email-outbox")
+        entry.available_at = now - timedelta(minutes=6)
+        session.commit()
+    payload = client.get("/public/status").get_json()
+    measurement = next(row for row in payload["measurements"] if row["id"] == "notifications-email")
+    assert measurement["status"] == "degraded"
+    assert measurement["verified"] is True
+    assert measurement["source"] == "provider-outbox-outcome"
