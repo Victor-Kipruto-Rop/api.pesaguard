@@ -11,10 +11,11 @@ workflow records decisions only and does not send instructions to Daraja.
 
 M-Pesa integration responses expose `outboundInitiation` as `disabled` or
 `sandbox_only`. This is the release policy, not user authorization, service
-readiness, or an indication that a transaction is approved. Development and
-test runtimes can opt in to requests for a saved Daraja sandbox integration
-via `PESAGUARD_ENABLE_SANDBOX_MPESA_INITIATION=true`. No setting enables
-production initiation. Any future release enabling it requires a separate
+readiness, or an indication that a transaction is approved. Set
+`PESAGUARD_ENVIRONMENT=development` or `test` explicitly and opt in with
+`PESAGUARD_ENABLE_SANDBOX_MPESA_INITIATION=true` to use a saved Daraja
+sandbox integration. An unset, invalid, or conflicting runtime environment
+keeps initiation disabled. No setting enables production initiation. Any future release enabling it requires a separate
 review of applicable requirements, provider authorization, and platform
 controls.
 

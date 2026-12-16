@@ -19,6 +19,8 @@ def clean_policy_settings(monkeypatch):
 
 
 @pytest.mark.parametrize("runtime,flag,daraja,expected", [
+    (None, "true", "sandbox", "disabled"),
+    (" ", "true", "sandbox", "disabled"),
     ("development", None, "sandbox", "disabled"),
     ("development", "1", "sandbox", "disabled"),
     ("development", "TRUE", "sandbox", "disabled"),
@@ -31,7 +33,8 @@ def clean_policy_settings(monkeypatch):
     ("unknown", "true", "sandbox", "disabled"),
 ])
 def test_initiation_rollout_is_fail_closed(monkeypatch, runtime, flag, daraja, expected):
-    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", runtime)
+    if runtime is not None:
+        monkeypatch.setenv("PESAGUARD_ENVIRONMENT", runtime)
     if flag is not None:
         monkeypatch.setenv("PESAGUARD_ENABLE_SANDBOX_MPESA_INITIATION", flag)
     assert mpesa_initiation_policy(daraja) == expected

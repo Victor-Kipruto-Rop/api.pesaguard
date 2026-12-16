@@ -2222,8 +2222,9 @@ def test_dashboard_returns_503_not_429_when_distributed_limiter_is_unavailable(
     assert response.headers["Retry-After"] == "1"
 
 
+@pytest.mark.parametrize("runtime, opt_in", [("development", False), (None, True)])
 def test_outbound_mpesa_initiation_is_disabled_for_authorized_admin(
-    dashboard_app, dashboard_auth_token, monkeypatch,
+    dashboard_app, dashboard_auth_token, monkeypatch, runtime, opt_in,
 ):
     client, app_module = dashboard_app
     seed_account(app_module.SessionLocal, user_id="fixture-owner", tenant_id="tenant-a", roles=["org-admin"])
@@ -2236,7 +2237,13 @@ def test_outbound_mpesa_initiation_is_disabled_for_authorized_admin(
             user_id="test-admin", role="admin", active=True,
         ))
         session.commit()
-    monkeypatch.delenv("PESAGUARD_ENABLE_SANDBOX_MPESA_INITIATION", raising=False)
+    for name in ("PESAGUARD_ENVIRONMENT", "PESAGUARD_ENV", "ENVIRONMENT", "FLASK_ENV",
+                 "PESAGUARD_ENABLE_SANDBOX_MPESA_INITIATION"):
+        monkeypatch.delenv(name, raising=False)
+    if runtime:
+        monkeypatch.setenv("PESAGUARD_ENVIRONMENT", runtime)
+    if opt_in:
+        monkeypatch.setenv("PESAGUARD_ENABLE_SANDBOX_MPESA_INITIATION", "true")
     headers = {"Authorization": f"Bearer {dashboard_auth_token}", "Idempotency-Key": "fixture-key"}
     base = "/api/v1/integrations/mpesa"
     for path in ("operations/B2C", "operations/B2B", "operations/REVERSAL", "stk-push"):

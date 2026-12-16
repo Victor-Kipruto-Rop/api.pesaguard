@@ -15,7 +15,7 @@ def mpesa_initiation_policy(daraja_environment: str | None) -> str:
     if os.getenv("PESAGUARD_ENABLE_SANDBOX_MPESA_INITIATION") != "true":
         return "disabled"
     try:
-        runtime = runtime_environment()
+        runtime = runtime_environment(require_explicit=True)
     except RuntimeError:
         return "disabled"
     return "sandbox_only" if runtime in {"development", "test"} else "disabled"

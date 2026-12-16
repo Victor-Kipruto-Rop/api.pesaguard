@@ -25,7 +25,7 @@ _ENVIRONMENT_VARIABLES = (
 )
 
 
-def runtime_environment() -> str:
+def runtime_environment(*, require_explicit: bool = False) -> str:
     """Resolve one consistent application environment across legacy aliases."""
     configured = [
         (name, os.getenv(name, "").strip().lower())
@@ -42,6 +42,8 @@ def runtime_environment() -> str:
         names = ", ".join(name for name, _ in values)
         raise RuntimeError(f"Conflicting application environment variables are set: {names}")
     if not values:
+        if require_explicit:
+            raise RuntimeError("Application environment must be explicitly configured")
         return "development"
     value = values[0][1]
     if value not in {"development", "test", "production", "staging"}:

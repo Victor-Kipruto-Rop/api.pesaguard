@@ -250,20 +250,37 @@ def test_support_request_attachments_use_tenant_scoped_storage(workflow_client, 
 
 
 def test_settlement_and_refund_apis_only_record_review_requests(workflow_client):
-    client, _, headers = workflow_client
+    client, app_module, headers = workflow_client
+    from models import Organization, OrganizationMembership
+
+    # The optional refund/reversal review workflow is available only to an
+    # approved workspace. Seed an invited admin instead of relaxing that gate.
+    seed_account(app_module.SessionLocal, user_id="workflow-owner", tenant_id="tenant-a", roles=["org-admin"])
+    with app_module.SessionLocal() as session:
+        session.add(Organization(
+            id="workflow-active-org", tenant_id="tenant-a", name="Synthetic workspace",
+            slug="workflow-active-org", owner_user_id="workflow-owner", status="active",
+        ))
+        session.flush()
+        session.add(OrganizationMembership(
+            id="workflow-active-admin", tenant_id="tenant-a", organization_id="workflow-active-org",
+            user_id="workflow-admin", role="admin", active=True,
+        ))
+        session.commit()
     rejected = client.post(
         "/api/v1/refund-reversal-requests",
         headers=headers,
         json={"title": "Refund request", "payload": {"amount": 100, "currency": "KES", "execute_payment": True}},
     )
-    assert rejected.status_code == 400
+    assert rejected.status_code == 400, rejected.get_json()
+    assert rejected.get_json()["error"] == "validation_error"
 
     created = client.post(
         "/api/v1/refund-reversal-requests",
         headers=headers,
         json={"title": "Refund review request", "payload": {"amount": 100, "currency": "KES", "transaction_id": "txn_test"}},
     )
-    assert created.status_code == 201
+    assert created.status_code == 201, created.get_json()
     assert created.get_json()["item"]["status"] == "requested"
 
 
