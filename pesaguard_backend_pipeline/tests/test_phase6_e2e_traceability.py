@@ -134,6 +134,7 @@ def test_gateway_to_notification_trace_survives_every_boundary(monkeypatch, capl
 
     import api_core_jobs
     import reconciliation_job
+    monkeypatch.setattr(reconciliation_job, "_RUNNING", True)
     from pesaguard.modules.transactions.application.mpesa_callback_inbox import (
         MpesaCallbackInbox,
     )

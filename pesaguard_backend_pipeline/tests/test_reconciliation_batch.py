@@ -4,6 +4,7 @@ import reconciliation_job
 
 
 def test_polled_batch_preserves_partition_order_and_bounds_batch(monkeypatch):
+    monkeypatch.setattr(reconciliation_job, "_RUNNING", True)
     seen = []
 
     def fake_process(event, consumer, producer, registry):
@@ -21,6 +22,7 @@ def test_polled_batch_preserves_partition_order_and_bounds_batch(monkeypatch):
 
 
 def test_polled_batch_retries_at_the_failed_offset_and_continues_other_partitions(monkeypatch):
+    monkeypatch.setattr(reconciliation_job, "_RUNNING", True)
     committed = []
     retried = []
 

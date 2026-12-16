@@ -137,6 +137,14 @@ def test_public_status_lists_each_backend_check_and_deployed_site(public_status_
     assert all(service["status"] == "unknown" for service in payload["services"] if service["id"] != "core-api")
     assert next(service for service in payload["services"] if service["id"] == "core-api")["status"] == "operational"
     assert payload["verified"] is True
+    assert payload["measurementContractVersion"] == 1
+    measurements = {measurement["id"]: measurement for measurement in payload["measurements"]}
+    assert len(measurements) == 15
+    assert measurements["database"]["verified"] is True
+    assert measurements["authentication-access"]["status"] == "unknown"
+    assert measurements["authentication-access"]["verified"] is False
+    assert all(measurement["environment"] == "production" for measurement in measurements.values())
+    assert all(measurement["observedAt"] and measurement["validUntil"] and measurement["source"] for measurement in measurements.values())
 
 
 def test_public_status_probe_urls_use_canonical_domains():
@@ -633,10 +641,23 @@ def test_authenticated_worker_heartbeat_is_published_and_expires(public_status_c
         "environment": "production",
     })
     assert response.status_code == 202
+    wrong_environment = client.post("/internal/status/heartbeat", headers=headers, json={
+        "serviceId": "reconciliation", "instanceId": "worker-02",
+        "status": "operational", "environment": "staging",
+    })
+    assert wrong_environment.status_code == 400
+    missing_status = client.post("/internal/status/heartbeat", headers=headers, json={
+        "serviceId": "reconciliation", "instanceId": "worker-02",
+        "environment": "production",
+    })
+    assert missing_status.status_code == 400
 
     status = client.get("/public/status")
     service = next(item for item in status.get_json()["services"] if item["id"] == "payment-reconciliation")
     assert service["status"] == "unknown"
+    measurement = next(item for item in status.get_json()["measurements"] if item["id"] == "reconciliation")
+    assert measurement["status"] == "unknown"
+    assert measurement["source"] == "worker-heartbeat"
     with session_factory() as session:
         assert session.query(PublicStatusHeartbeat).filter_by(service_id="reconciliation").one().latency_ms == 42
 
@@ -647,7 +668,7 @@ def test_authenticated_worker_heartbeat_is_published_and_expires(public_status_c
 
     status = client.get("/public/status")
     service = next(item for item in status.get_json()["services"] if item["id"] == "payment-reconciliation")
-    assert service["status"] == "outage"
+    assert service["status"] == "unknown"
 
 
 

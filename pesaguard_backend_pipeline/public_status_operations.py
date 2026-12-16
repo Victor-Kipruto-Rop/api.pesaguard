@@ -37,6 +37,7 @@ PUBLIC_SERVICE_IDS = {
 
 
 HEARTBEAT_SERVICES = {
+    "transaction-ingestion": "Transaction Ingestion",
     "transaction-processing": "Transaction Processing",
     "reconciliation": "Reconciliation Engine",
     "notifications-email": "Notifications & Email Delivery",
@@ -477,7 +478,10 @@ def attach_service_heartbeats(payload: dict[str, Any], session_factory: Callable
     try:
         records = session.query(PublicStatusHeartbeat).all()
         by_service: dict[str, list[PublicStatusHeartbeat]] = {}
+        expected_environment = os.getenv("PESAGUARD_ENVIRONMENT", "development").strip().lower()
         for record in records:
+            if record.environment != expected_environment:
+                continue
             by_service.setdefault(record.service_id, []).append(record)
         existing = {item.get("id"): item for item in payload.get("services", []) if isinstance(item, dict)}
         for service_id, service_name in HEARTBEAT_SERVICES.items():
@@ -490,12 +494,14 @@ def attach_service_heartbeats(payload: dict[str, Any], session_factory: Callable
                 if seen.tzinfo is None:
                     seen = seen.replace(tzinfo=timezone.utc)
                 age = (now - seen.astimezone(timezone.utc)).total_seconds()
-                states.append("outage" if age > HEARTBEAT_TTL_SECONDS else instance.status)
+                states.append("unknown" if age < 0 or age > HEARTBEAT_TTL_SECONDS else instance.status)
                 if instance.latency_ms is not None:
                     latencies.append(instance.latency_ms)
                 if latest_seen is None or seen > latest_seen:
                     latest_seen = seen
             if not states:
+                status = "unknown"
+            elif "unknown" in states:
                 status = "unknown"
             elif all(state == "outage" for state in states):
                 status = "outage"
@@ -931,7 +937,7 @@ def create_public_status_operations_blueprint(session_factory: Callable[[], Any]
         body = request.get_json(silent=True) or {}
         service_id = body.get("serviceId")
         instance_id = body.get("instanceId", "default")
-        status = body.get("status", "operational")
+        status = body.get("status")
         latency = body.get("latencyMs")
         environment = body.get("environment")
         if service_id not in HEARTBEAT_SERVICES:
@@ -942,7 +948,8 @@ def create_public_status_operations_blueprint(session_factory: Callable[[], Any]
             return jsonify({"error": "invalid_status"}), 400
         if latency is not None and (not isinstance(latency, int) or isinstance(latency, bool) or latency < 0 or latency > 60000):
             return jsonify({"error": "invalid_latency"}), 400
-        if environment is not None and (not isinstance(environment, str) or len(environment) > 32):
+        expected_environment = os.getenv("PESAGUARD_ENVIRONMENT", "development").strip().lower()
+        if environment != expected_environment:
             return jsonify({"error": "invalid_environment"}), 400
         now = _now()
         session = session_factory()

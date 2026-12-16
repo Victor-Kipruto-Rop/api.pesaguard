@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+from urllib.parse import urlsplit
 
 import requests
 
@@ -20,6 +21,10 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s %(message)s",
 )
 logger = logging.getLogger("pesaguard.status_worker")
+SERVICE_IDS = {
+    "transaction-ingestion", "transaction-processing", "reconciliation",
+    "notifications-email", "background-processing", "workflow-scheduler", "webhooks",
+}
 
 
 def main() -> int:
@@ -31,8 +36,18 @@ def main() -> int:
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not command:
         parser.error("A worker command must follow --.")
+    if not set(args.service_id) <= SERVICE_IDS or len(set(args.service_id)) != len(args.service_id):
+        parser.error("Service IDs must be unique canonical heartbeat IDs.")
 
     api_url = os.getenv("PESAGUARD_API_URL", "https://api.pesaguard.co.ke").rstrip("/")
+    parsed_api = urlsplit(api_url)
+    if (parsed_api.scheme != "https" or not parsed_api.hostname
+            or parsed_api.hostname not in {
+                "api.pesaguard.co.ke", "pesaguard-staging-api.onrender.com",
+            }
+            or parsed_api.username or parsed_api.password or parsed_api.query
+            or parsed_api.fragment or parsed_api.path):
+        parser.error("PESAGUARD_API_URL must be an HTTPS PesaGuard API origin.")
     token = os.getenv("PESAGUARD_STATUS_HEARTBEAT_TOKEN", "")
     instance_id = os.getenv("RENDER_INSTANCE_ID") or socket.gethostname()
     environment = os.getenv("PESAGUARD_ENVIRONMENT", "production")
@@ -62,7 +77,7 @@ def main() -> int:
                     if response.status_code != 202:
                         logger.warning("Status heartbeat for %s returned HTTP %s.", service_id, response.status_code)
             except requests.RequestException as exc:
-                logger.warning("Status heartbeat could not be delivered: %s", exc)
+                logger.warning("Status heartbeat could not be delivered: %s", type(exc).__name__)
             elapsed = time.monotonic() - started
             stop.wait(max(5, args.interval_seconds - elapsed))
 

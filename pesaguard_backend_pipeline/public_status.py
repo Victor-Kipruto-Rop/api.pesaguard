@@ -276,6 +276,60 @@ def build_public_status_payload(health: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+MONITOR_MEASUREMENT_IDS = (
+    "core-api", "api-performance", "database", "redis", "kafka", "daraja",
+    "tenant-dashboard", "authentication-access", "transaction-ingestion",
+    "transaction-processing", "background-processing", "webhooks",
+    "reconciliation", "workflow-scheduler", "notifications-email",
+)
+
+
+def _monitor_measurements(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """Expose bounded, sanitized dependency evidence without changing public categories."""
+    environment = os.getenv("PESAGUARD_ENVIRONMENT", "development").strip().lower()
+    observed = datetime.now(timezone.utc)
+    services = {item.get("id"): item for item in payload.get("services", []) if isinstance(item, dict)}
+    measurements = []
+    for service_id in MONITOR_MEASUREMENT_IDS:
+        service = services.get(service_id, {})
+        status = service.get("status", "unknown")
+        if status not in {"operational", "degraded", "outage", "maintenance", "unknown"}:
+            status = "unknown"
+        source = "worker-heartbeat" if service_id in {
+            "transaction-ingestion", "transaction-processing", "background-processing",
+            "webhooks", "reconciliation", "workflow-scheduler", "notifications-email",
+        } else "api-health-check" if service_id in {
+            "core-api", "database", "redis", "kafka", "daraja",
+        } else "http-probe" if service_id in {"api-performance", "tenant-dashboard"} else "unconfigured"
+        observed_at = observed
+        if source == "worker-heartbeat":
+            heartbeat_at = service.get("lastSeenAt")
+            try:
+                observed_at = datetime.fromisoformat(heartbeat_at.replace("Z", "+00:00")) if heartbeat_at else observed
+                if observed_at.tzinfo is None:
+                    raise ValueError("naive heartbeat")
+            except (TypeError, ValueError, AttributeError):
+                observed_at = observed
+                status = "unknown"
+        # A process heartbeat is liveness evidence, not evidence of queue progress,
+        # delivery, or successful financial processing.
+        if source in {"unconfigured", "worker-heartbeat"}:
+            status = "unknown"
+        validity = observed_at + timedelta(seconds=120)
+        if validity <= observed or observed_at > observed + timedelta(seconds=5):
+            status = "unknown"
+        measurements.append({
+            "id": service_id,
+            "status": status,
+            "verified": status != "unknown",
+            "observedAt": observed_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "source": source,
+            "environment": environment,
+            "validUntil": validity.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
+        })
+    return measurements
+
+
 def _deliver_email(
     recipient: str,
     subject: str,
@@ -719,7 +773,14 @@ def create_public_status_blueprint(
         from public_status_operations import attach_public_operations, attach_service_heartbeats
         payload = attach_service_heartbeats(payload, session_factory)
         payload = attach_public_operations(payload, session_factory)
+        measurements = _monitor_measurements(payload)
+        measured_states = {item["id"]: item["status"] for item in measurements}
+        for service in payload.get("services", []):
+            if service.get("id") in measured_states:
+                service["status"] = measured_states[service["id"]]
         payload = public_status_payload(payload)
+        payload["measurementContractVersion"] = 1
+        payload["measurements"] = measurements
         code = 200 if payload["overall"]["status"] == "operational" else 503
         return jsonify(payload), code
 
