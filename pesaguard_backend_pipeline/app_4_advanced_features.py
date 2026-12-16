@@ -7355,10 +7355,12 @@ def submit_onboarding_application():
                         organization_id=organization_id,
                         submission_id=submission_id,
                         event_type="applicant_application_confirmed",
-                        idempotency_key=(
-                            f"applicant-confirmation:{submission_id}:"
-                            f"{revision_number}:{current_application_version}"
-                        ),
+                        # The complete receipt tuple can exceed the timeline's
+                        # 128-character key on PostgreSQL. Hash the full tuple
+                        # so revisions/versions remain distinct across retries.
+                        idempotency_key="applicant-confirmation:" + hashlib.sha256(
+                            f"{submission_id}:{revision_number}:{current_application_version}".encode("utf-8")
+                        ).hexdigest(),
                         actor_user_id=user_id,
                         to_status="SUBMITTED",
                         visibility="customer",

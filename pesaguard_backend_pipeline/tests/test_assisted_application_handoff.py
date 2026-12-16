@@ -1,5 +1,6 @@
 """Synthetic end-to-end checks for the assisted applicant ownership boundary."""
 
+import hashlib
 from io import BytesIO
 from types import SimpleNamespace
 from uuid import uuid4
@@ -11,7 +12,7 @@ import background_tasks
 import reconciliation_job
 from auth_rbac import AuthRBAC
 from models import (
-    AssistedOnboardingCase, OnboardingSubmission, Organization, OrganizationApproval,
+    AssistedOnboardingCase, OnboardingSubmission, OnboardingTimelineEvent, Organization, OrganizationApproval,
     OrganizationInvitation, UserAccount,
 )
 from pesaguard_backend_pipeline import api_core_jobs
@@ -152,6 +153,18 @@ def test_assisted_case_ownership_receipt_correction_and_canonical_activation(set
             correlation_id=submission_id, recipient=case["administrator_email"],
             template_id="onboarding.application_submission_confirmation",
         ).count() == 1
+        receipt = session.query(OnboardingTimelineEvent).filter_by(
+            tenant_id=tenant, submission_id=submission_id, event_type="applicant_application_confirmed",
+        ).one()
+        version = receipt.details["application_version"]
+        revision = receipt.details["revision_number"]
+        # SQLite ignores String(length), so assert the PostgreSQL contract
+        # here as well as preserving the original input in the receipt.
+        timeline_key_limit = OnboardingTimelineEvent.__table__.c.idempotency_key.type.length
+        assert len(f"applicant-confirmation:{submission_id}:{revision}:{version}") > timeline_key_limit
+        expected = hashlib.sha256(f"{submission_id}:{revision}:{version}".encode("utf-8")).hexdigest()
+        assert receipt.idempotency_key == f"applicant-confirmation:{expected}"
+        assert len(receipt.idempotency_key) <= timeline_key_limit
 
     blocked_cancel = client.post(f"/auth/onboarding/admin/assisted-cases/{case_id}/cancel", headers=staff)
     assert blocked_cancel.status_code == 409, blocked_cancel.get_json()
