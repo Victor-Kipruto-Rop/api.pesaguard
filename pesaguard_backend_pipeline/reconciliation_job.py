@@ -906,8 +906,8 @@ def run():
         now = time.monotonic()
         if now - last_outbox_publish >= 5:
             try:
-                publish_reconciliation_outbox_batch(producer, limit=BATCH_SIZE)
-                outbox_healthy = True
+                outbox_result = publish_reconciliation_outbox_batch(producer, limit=BATCH_SIZE)
+                outbox_healthy = not outbox_result.get("failed", 0)
             except Exception:
                 outbox_healthy = False
                 logger.exception("Reconciliation outbox recovery pass failed; continuing Kafka consumption")

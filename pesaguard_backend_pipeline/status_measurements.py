@@ -129,6 +129,7 @@ def finalize_measurements(payload, session_factory):
               "outage": "Service disruption detected", "unknown": "Monitoring coverage incomplete"}
     payload.update(measurementContract="1.1.0", environment=env, generatedAt=now, lastUpdated=now,
                    verified=True, services=list(entries.values()),
+                   note="Independent Status consumes sanitized readiness and worker observations; no payment or login is simulated.",
                    overall={"status": overall, "label": labels[overall],
                             "description": "Status is based on current service measurements; missing evidence is unknown."})
     return payload

@@ -80,12 +80,16 @@ def _probe_site(service_id: str, name: str, url: str) -> dict[str, Any]:
 
 
 def _site_services() -> list[dict[str, str]]:
-    probes = list(SITE_PROBES)
+    from environment import runtime_environment
+    if runtime_environment() in {"production", "staging"}:
+        probes = [probe for probe in SITE_PROBES if probe[0] in {"api-performance", "tenant-dashboard", "webhook-readiness"}]
+    else:
+        probes = list(SITE_PROBES)
     developer_api_url = os.getenv("PESAGUARD_STATUS_DEVELOPER_API_URL", "").strip()
     developer_api_base = os.getenv("PESAGUARD_STATUS_DEVELOPER_API_BASE_URL", "").strip().rstrip("/")
     if not developer_api_url and developer_api_base:
         developer_api_url = developer_api_base + "/health/ready"
-    if developer_api_url:
+    if developer_api_url and runtime_environment() not in {"production", "staging"}:
         parsed = urlparse(developer_api_url)
         local_probe = parsed.hostname in {"localhost", "127.0.0.1"} and parsed.scheme == "http"
         if (
@@ -702,12 +706,18 @@ def create_public_status_blueprint(
         health = health_payload_provider()
         payload = build_public_status_payload(health)
         from public_status_operations import attach_public_operations, attach_service_heartbeats
-        payload = attach_service_heartbeats(payload, session_factory)
-        payload = attach_public_operations(payload, session_factory, include_developer=False)
         from status_measurements import finalize_measurements
         from environment import runtime_environment
         if runtime_environment() in {"production", "staging"}:
+            try:
+                payload = attach_service_heartbeats(payload, session_factory)
+            except Exception:
+                current_app.logger.warning("Worker status registry unavailable; worker evidence is unknown.")
+            # The independent Status platform owns incidents and maintenance.
             payload = finalize_measurements(payload, session_factory)
+        else:
+            payload = attach_service_heartbeats(payload, session_factory)
+            payload = attach_public_operations(payload, session_factory, include_developer=False)
         code = 200 if payload["overall"]["status"] == "operational" else 503
         return jsonify(payload), code
 
