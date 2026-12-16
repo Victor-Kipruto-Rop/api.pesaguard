@@ -39,6 +39,30 @@ import public_status_operations
 import public_status_rq
 
 
+@pytest.mark.parametrize("status_code,body,expected", [
+    (200, {"password_enabled": True, "mfa": True}, "operational"),
+    (200, {"password_enabled": True}, "degraded"),
+    (503, {}, "outage"),
+])
+def test_api_performance_probe_uses_application_route_contract(monkeypatch, status_code, body, expected):
+    class Response:
+        def __init__(self):
+            self.status_code = status_code
+
+        def json(self):
+            return body
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(public_status.requests, "get", lambda *_a, **_kw: Response())
+    result = public_status._probe_site(
+        "api-performance", "API Performance & Availability",
+        "https://api.pesaguard.co.ke/auth/sign-in/options",
+    )
+    assert result["status"] == expected
+
+
 @pytest.fixture(autouse=True)
 def _production_email_urls(monkeypatch):
     monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "production")
@@ -187,7 +211,7 @@ def test_dependency_failure_is_reflected_in_public_measurements(public_status_cl
 def test_public_status_probe_urls_use_canonical_domains():
     assert public_status.STATUS_SITE_URL == "https://status.pesaguard.co.ke/"
     probe_urls = {url for _, _, url in public_status.SITE_PROBES}
-    assert "https://api.pesaguard.co.ke/livez" in probe_urls
+    assert "https://api.pesaguard.co.ke/auth/sign-in/options" in probe_urls
     assert "https://www.pesaguard.co.ke/" in probe_urls
     assert "https://app.pesaguard.co.ke/" in probe_urls
     assert "https://docs.pesaguard.co.ke/" in probe_urls
@@ -955,6 +979,9 @@ def test_resend_webhook_signature_deduplicates_and_suppresses_complaints(public_
 
 def test_resend_webhook_updates_auth_email_delivery_with_verified_full_payload(public_status_client, monkeypatch):
     client, _, _, session_factory = public_status_client
+    from pesaguard.workers import status_webhook_evidence
+    recorded_outcomes = []
+    monkeypatch.setattr(status_webhook_evidence, "record_webhook_outcome", lambda source, outcome: recorded_outcomes.append((source, outcome)))
     signing_key = b"auth-email-webhook-test-secret"
     monkeypatch.setenv("RESEND_WEBHOOK_SECRET", "whsec_" + base64.b64encode(signing_key).decode("ascii"))
     with session_factory() as session:
@@ -995,6 +1022,7 @@ def test_resend_webhook_updates_auth_email_delivery_with_verified_full_payload(p
     duplicate = client.post("/webhooks/resend", data=body, headers=headers)
     assert duplicate.status_code == 200
     assert duplicate.get_json()["status"] == "duplicate"
+    assert recorded_outcomes == [("resend", "success")]
     with session_factory() as session:
         notification = session.get(EmailNotification, "auth-reset-email-1")
         assert notification.delivery_status == "delivered"

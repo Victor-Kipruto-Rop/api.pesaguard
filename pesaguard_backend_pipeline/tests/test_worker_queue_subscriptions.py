@@ -41,7 +41,7 @@ def test_worker_subscribes_to_dedicated_queues_even_with_default_producer_name(t
         check=True,
     )
     arguments = result.stdout.splitlines()
-    assert arguments[arguments.index("--worker-class") + 1] == "rq.Worker"
+    assert arguments[arguments.index("--worker-class") + 1] == "pesaguard.workers.status_reporting_rq.StatusReportingWorker"
     assert arguments[-6:] == [
         "critical_alerts", producer_names[0], "webhooks",
         producer_names[1], producer_names[2], "default",

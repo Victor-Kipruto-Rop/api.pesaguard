@@ -2088,6 +2088,7 @@ def queue_account_email_reminders(
 def main() -> None:
     import logging as _logging
     from pesaguard.workers.reporting.reports import wake_report_artifact_worker
+    from pesaguard.workers.scheduled.status_evidence import cycle_state, record_cycle
 
     _logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper())
     database_url = required_env("DATABASE_URL")
@@ -2118,6 +2119,10 @@ def main() -> None:
             if now - last_status_check >= status_interval:
                 run_public_status_monitor()
                 last_status_check = time.monotonic()
+            record_cycle(cycle_state(
+                due_stats, run_stats, report_stats, sla_stats, email_stats,
+                invitation_expiry_stats, mpesa_callback_stats, transaction_outbox_stats,
+            ))
             logger.info(
                 "Workflow scheduler cycle: schedules=%s reconciliation_runs=%s report_runs=%s contact_sla=%s account_emails=%s invitation_expiry=%s mpesa_callback_recovery=%s transaction_outbox_recovery=%s",
                 due_stats,

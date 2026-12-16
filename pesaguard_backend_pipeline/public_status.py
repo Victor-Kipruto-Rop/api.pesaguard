@@ -37,7 +37,7 @@ STATUS_SITE_URL = "https://status.pesaguard.co.ke/"
 EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 TOKEN_TTL = timedelta(hours=24)
 SITE_PROBES = (
-    ("api-performance", "API Performance & Availability", "https://api.pesaguard.co.ke/livez"),
+    ("api-performance", "API Performance & Availability", "https://api.pesaguard.co.ke/auth/sign-in/options"),
     ("public-website", "Public Website", "https://www.pesaguard.co.ke/"),
     ("tenant-dashboard", "Tenant Dashboard", "https://app.pesaguard.co.ke/"),
     ("developer-platform", "Developer Platform", "https://docs.pesaguard.co.ke/"),
@@ -59,6 +59,14 @@ def _probe_site(service_id: str, name: str, url: str) -> dict[str, Any]:
         try:
             if 200 <= response.status_code < 400:
                 status = "degraded" if latency_ms > 1000 else "operational"
+                if service_id == "api-performance":
+                    try:
+                        body = response.json()
+                        if (not isinstance(body, dict) or body.get("password_enabled") is not True
+                                or body.get("mfa") is not True):
+                            status = "degraded"
+                    except ValueError:
+                        status = "degraded"
             elif response.status_code == 429:
                 status = "degraded"
             elif response.status_code >= 500:
@@ -75,7 +83,7 @@ def _probe_site(service_id: str, name: str, url: str) -> dict[str, Any]:
         "status": status,
         "latency": latency_ms,
         "description": (
-            "External API availability and response latency."
+            "Public authentication route availability, response contract, and latency."
             if service_id == "api-performance"
             else "Public HTTP reachability check from the PesaGuard API."
         ),
@@ -332,11 +340,22 @@ def _monitor_measurements(
             "transaction-processing", "background-processing",
         }:
             source = "rq-queue"
+        if service.get("evidenceSource") == "import-outcome" and service_id == "transaction-ingestion":
+            source = "import-outcome"
+        if service.get("evidenceSource") == "workflow-cycle" and service_id == "workflow-scheduler":
+            source = "workflow-cycle"
+        if service.get("evidenceSource") == "reconciliation-progress" and service_id == "reconciliation":
+            source = "reconciliation-progress"
+        if service.get("evidenceSource") == "webhook-progress" and service_id == "webhooks":
+            source = "webhook-progress"
         observed_at = observed
         source_observed_at = (
             service.get("evidenceObservedAt") if source == EMAIL_DELIVERY_SOURCE else service.get("observedAt")
         )
-        if source == EMAIL_DELIVERY_SOURCE or (source_observed_at and source in {"api-health-check", "rq-queue"}):
+        if source_observed_at and source in {
+            EMAIL_DELIVERY_SOURCE, "api-health-check", "rq-queue", "workflow-cycle",
+            "import-outcome", "reconciliation-progress", "webhook-progress",
+        }:
             try:
                 observed_at = datetime.fromisoformat(source_observed_at.replace("Z", "+00:00"))
                 if observed_at.tzinfo is None:
@@ -360,7 +379,7 @@ def _monitor_measurements(
         validity = observed_at + timedelta(
             seconds=EMAIL_DELIVERY_OBSERVATION_SECONDS if source == EMAIL_DELIVERY_SOURCE else 120
         )
-        if source == "rq-queue" and status == "operational":
+        if source in {"rq-queue", "workflow-cycle", "import-outcome", "reconciliation-progress", "webhook-progress"} and status == "operational":
             heartbeat_at = service.get("lastSeenAt")
             try:
                 heartbeat_time = datetime.fromisoformat(heartbeat_at.replace("Z", "+00:00"))
@@ -840,8 +859,14 @@ def create_public_status_blueprint(
         payload = build_public_status_payload(health)
         from public_status_operations import attach_public_operations, attach_service_heartbeats
         from public_status_rq import attach_rq_evidence
+        from public_status_workflow import attach_workflow_cycle_evidence
+        from public_status_reconciliation import attach_reconciliation_evidence
+        from public_status_webhooks import attach_webhook_evidence
         payload = attach_service_heartbeats(payload, session_factory, include_email_delivery=True)
         payload = attach_rq_evidence(payload, health)
+        payload = attach_workflow_cycle_evidence(payload, health)
+        payload = attach_reconciliation_evidence(payload, health)
+        payload = attach_webhook_evidence(payload, health)
         payload = attach_public_operations(payload, session_factory)
         from pesaguard_backend_pipeline.payment_status_evidence import read_payment_evidence
         from pesaguard_backend_pipeline.reconciliation_status_evidence import read_reconciliation_evidence
@@ -1182,12 +1207,17 @@ def create_public_status_blueprint(
                         subscriber.confirmation_token_hash = None
                         subscriber.confirmation_expires_at = None
             session.commit()
+            if communications_result["status"] == "processed":
+                from pesaguard.workers.status_webhook_evidence import record_webhook_outcome
+                record_webhook_outcome("resend", "success")
             return jsonify({"status": "accepted", "communications": communications_result["status"]}), 200
         except IntegrityError:
             session.rollback()
             return jsonify({"status": "duplicate"}), 200
         except Exception:
             session.rollback()
+            from pesaguard.workers.status_webhook_evidence import record_webhook_outcome
+            record_webhook_outcome("resend", "failure")
             current_app.logger.exception("Unable to process verified Resend status webhook.")
             return jsonify({"error": "webhook_processing_failed"}), 503
         finally:
@@ -1204,9 +1234,18 @@ def create_public_status_blueprint(
             return jsonify({"error": "unauthorized"}), 401
 
         try:
-            payload = build_public_status_payload(health_payload_provider())
+            health = health_payload_provider()
+            payload = build_public_status_payload(health)
             from public_status_operations import attach_public_operations, attach_service_heartbeats, sync_monitor_incident
+            from public_status_rq import attach_rq_evidence
+            from public_status_workflow import attach_workflow_cycle_evidence
+            from public_status_reconciliation import attach_reconciliation_evidence
+            from public_status_webhooks import attach_webhook_evidence
             payload = attach_service_heartbeats(payload, session_factory)
+            payload = attach_rq_evidence(payload, health)
+            payload = attach_workflow_cycle_evidence(payload, health)
+            payload = attach_reconciliation_evidence(payload, health)
+            payload = attach_webhook_evidence(payload, health)
             payload = attach_public_operations(payload, session_factory)
             incident_session = session_factory()
             try:
