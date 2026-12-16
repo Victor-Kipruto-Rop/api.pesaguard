@@ -2945,6 +2945,11 @@ class OnboardingReapplication(Base):
             "new_submission_id",
             name="uq_onboarding_reapplication_pair",
         ),
+        UniqueConstraint(
+            "tenant_id",
+            "previous_submission_id",
+            name="uq_onboarding_reapplication_origin",
+        ),
         CheckConstraint("length(trim(policy_snapshot)) > 0", name="ck_onboarding_reapplication_policy"),
     )
 
