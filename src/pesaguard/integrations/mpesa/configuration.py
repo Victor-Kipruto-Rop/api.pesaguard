@@ -512,18 +512,30 @@ class MpesaConfigurationService:
     @staticmethod
     def _transaction_ingestion_status(session: Session, provider: PaymentProvider) -> str:
         """Require current, scope-matched callback and ledger evidence; return no customer data."""
-        checked_at = provider.connection_checked_at
+        health = provider.health_details or {}
         environment = (provider.api_configuration or {}).get("environment")
         shortcode = (provider.account_configuration or {}).get("shortcode")
         if (
             provider.status != "active"
             or provider.connection_status != "connected"
-            or (provider.health_details or {}).get("callback_status") != "received"
-            or checked_at is None
+            or health.get("check") != "daraja_callback_registration"
+            or health.get("environment") != environment
+            or health.get("callback_status") != "received"
             or environment not in {"sandbox", "production"}
             or not provider.organization_id
             or not shortcode
         ):
+            return "not_observed"
+        # The generic provider health API can change connection_checked_at.
+        # Only the successful Daraja registration marker may start this window.
+        registered_at = health.get("callback_registered_at") or health.get("checked_at")
+        if not isinstance(registered_at, str):
+            return "not_observed"
+        try:
+            checked_at = datetime.fromisoformat(registered_at)
+        except ValueError:
+            return "not_observed"
+        if checked_at.utcoffset() is None:
             return "not_observed"
 
         integration_id = (
@@ -1129,6 +1141,7 @@ class MpesaConfigurationService:
                 "environment": environment,
                 "callback_status": "registered",
                 "callback_auth_mode": "token",
+                "callback_registered_at": provider.connection_checked_at.isoformat(),
                 "checked_at": provider.connection_checked_at.isoformat(),
             }
             provider.updated_at = provider.connection_checked_at
