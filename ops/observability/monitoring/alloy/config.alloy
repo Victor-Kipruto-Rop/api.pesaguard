@@ -1,0 +1,163 @@
+// PesaGuard telemetry gateway.
+// Applications should send OTLP to alloy:4317 (gRPC) or alloy:4318 (HTTP)
+// from containers attached to the pesaguard-telemetry Docker network.
+
+// Read Docker's json-file logs without mounting the Docker daemon socket.
+local.file_match "docker_logs" {
+  path_targets = [{
+    "__path__" = "/var/lib/docker/containers/*/*-json.log",
+    "job"      = "docker",
+    "platform" = "pesaguard",
+  }]
+  sync_period = "10s"
+}
+
+loki.source.file "docker_logs" {
+  targets       = local.file_match.docker_logs.targets
+  forward_to    = [loki.process.docker_logs.receiver]
+  tail_from_end = true
+}
+
+loki.process "docker_logs" {
+  // Docker json-file entries contain log, stream and RFC3339Nano time fields.
+  // The built-in stage parses all three and preserves the original event time.
+  stage.docker {}
+  // PesaGuard JSON logs use bounded service/level values. Trace identifiers
+  // are structured metadata, never Loki index labels.
+  stage.json {
+    expressions = {
+      service  = "service",
+      level    = "level",
+      trace_id = "trace_id",
+      span_id  = "span_id",
+    }
+  }
+  stage.labels {
+    values = {
+      service = "",
+      level   = "",
+      stream  = "",
+    }
+  }
+  stage.structured_metadata {
+    values = {
+      trace_id = "",
+      span_id  = "",
+    }
+  }
+  forward_to = [loki.write.local.receiver]
+}
+loki.write "local" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}
+
+otelcol.receiver.otlp "apps" {
+  grpc {
+    endpoint = "0.0.0.0:4317"
+  }
+  http {
+    endpoint = "0.0.0.0:4318"
+  }
+  output {
+    metrics = [otelcol.processor.memory_limiter.apps.input]
+    logs    = [otelcol.processor.memory_limiter.apps.input]
+    traces  = [otelcol.processor.memory_limiter.apps.input]
+  }
+}
+
+otelcol.processor.memory_limiter "apps" {
+  check_interval = "1s"
+  limit          = "160MiB"
+  spike_limit    = "32MiB"
+  output {
+    metrics = [otelcol.processor.batch.apps.input]
+    logs    = [otelcol.processor.batch.apps.input]
+    traces  = [otelcol.processor.batch.apps.input]
+  }
+}
+
+otelcol.processor.batch "apps" {
+  timeout = "5s"
+  send_batch_size = 1024
+  output {
+    metrics = [otelcol.processor.transform.metrics.input]
+    logs    = [otelcol.exporter.otlphttp.logs.input]
+    traces  = [otelcol.processor.tail_sampling.traces.input]
+  }
+}
+
+// Promote only bounded resource attributes to metric labels. Do not convert
+// every resource attribute, which can create unbounded Prometheus cardinality.
+otelcol.processor.transform "metrics" {
+  error_mode = "ignore"
+  metric_statements {
+    context = "datapoint"
+    statements = [
+      `set(attributes["service"], resource.attributes["service.name"]) where resource.attributes["service.name"] != nil`,
+      `set(attributes["environment"], resource.attributes["deployment.environment.name"]) where resource.attributes["deployment.environment.name"] != nil`,
+    ]
+  }
+  output {
+    metrics = [otelcol.exporter.prometheus.apps.input]
+  }
+}
+
+otelcol.exporter.prometheus "apps" {
+  forward_to = [prometheus.remote_write.apps.receiver]
+}
+
+prometheus.remote_write "apps" {
+  endpoint {
+    url = "http://prometheus:9090/api/v1/write"
+  }
+}
+
+otelcol.exporter.otlphttp "logs" {
+  client {
+    endpoint = "http://loki:3100/otlp"
+  }
+}
+
+otelcol.processor.tail_sampling "traces" {
+  // Single Alloy instance: all spans for a trace arrive at the same sampler.
+  // Keep errors and slow traces, plus a 10% baseline sample.
+  decision_wait               = "5s"
+  num_traces                  = 500
+  expected_new_traces_per_sec = 10
+  maximum_trace_size_bytes    = 262144
+
+  policy {
+    name = "errors"
+    type = "status_code"
+    status_code {
+      status_codes = ["ERROR"]
+    }
+  }
+
+  policy {
+    name = "slow-traces"
+    type = "latency"
+    latency {
+      threshold_ms = 1000
+    }
+  }
+
+  policy {
+    name = "baseline"
+    type = "probabilistic"
+    probabilistic {
+      sampling_percentage = 10
+    }
+  }
+
+  output {
+    traces = [otelcol.exporter.otlphttp.traces.input]
+  }
+}
+otelcol.exporter.otlphttp "traces" {
+  client {
+    endpoint = "http://tempo:4318"
+  }
+}

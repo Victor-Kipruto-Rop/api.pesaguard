@@ -1,0 +1,37 @@
+rule_files:
+  - /etc/prometheus/alerts.yml
+evaluation_interval: 30s
+tests:
+  - interval: 30s
+    input_series:
+      - series: 'up{job="status-metrics-proxy"}'
+        values: '1+0x8'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: StatusMetricsTargetMissing
+        exp_alerts:
+          - exp_labels:
+              job: pesaguard-status
+              severity: critical
+              team: platform
+            exp_annotations:
+              summary: "Status backend metrics target is missing"
+              description: "The Status metrics proxy is active, but Prometheus has no configured Status backend target."
+
+  - interval: 30s
+    input_series:
+      - series: 'up{job="pesaguard-status"}'
+        values: '1+0x8'
+      - series: 'up{job="status-metrics-proxy"}'
+        values: '1+0x8'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: StatusMonitorWorkerMetricMissing
+        exp_alerts:
+          - exp_labels:
+              service: status
+              severity: critical
+              team: platform
+            exp_annotations:
+              summary: "Status worker evidence is missing"
+              description: "The Status metrics endpoint is reachable, but it no longer reports worker liveness."

@@ -1,0 +1,131 @@
+global:
+  scrape_interval: 30s
+  scrape_timeout: 10s
+  evaluation_interval: 30s
+  external_labels:
+    platform: pesaguard
+    environment: production
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["prometheus:9090"]
+
+  - job_name: alertmanager
+    static_configs:
+      - targets: ["alertmanager:9093"]
+
+  - job_name: grafana
+    static_configs:
+      - targets: ["grafana:3000"]
+
+  - job_name: loki
+    static_configs:
+      - targets: ["loki:3100"]
+
+  - job_name: tempo
+    static_configs:
+      - targets: ["tempo:3200"]
+
+  - job_name: alloy
+    static_configs:
+      - targets: ["alloy:12345"]
+
+  - job_name: node
+    static_configs:
+      - targets: ["node-exporter:9100"]
+
+  - job_name: cadvisor
+    static_configs:
+      - targets: ["cadvisor:8080"]
+
+  - job_name: blackbox-exporter
+    static_configs:
+      - targets: ["blackbox-exporter:9115"]
+
+  # These exporters run only with COMPOSE_PROFILES=data-services.
+  # Configure the connection strings in monitoring/.env before enabling.
+  - job_name: postgres
+    file_sd_configs:
+      - files: ["/etc/prometheus/targets/postgres.yml"]
+        refresh_interval: 30s
+    relabel_configs:
+      - source_labels: [__address__]
+        regex: "postgres-exporter:9187"
+        target_label: service
+        replacement: postgres
+
+  - job_name: redis
+    file_sd_configs:
+      - files: ["/etc/prometheus/targets/redis.yml"]
+        refresh_interval: 30s
+    relabel_configs:
+      - source_labels: [__address__]
+        regex: "redis-exporter:9121"
+        target_label: service
+        replacement: redis
+
+  - job_name: pesaguard-applications
+    metrics_path: /metrics
+    file_sd_configs:
+      - files: ["/etc/prometheus/targets/applications.yml"]
+        refresh_interval: 30s
+
+  - job_name: pesaguard-status
+    metrics_path: /metrics
+    file_sd_configs:
+      - files: ["/etc/prometheus/targets/status.yml"]
+        refresh_interval: 30s
+
+  - job_name: status-metrics-proxy
+    metrics_path: /proxy-metrics
+    file_sd_configs:
+      - files: ["/etc/prometheus/targets/status-proxy.yml"]
+        refresh_interval: 30s
+
+  # Public synthetic checks for all five PesaGuard web properties.
+  # API liveness and dependency readiness are separate probes.
+  - job_name: pesaguard-public-endpoints
+    metrics_path: /probe
+    params:
+      module: [http_2xx]
+    static_configs:
+      - targets:
+          - https://api.pesaguard.co.ke/livez
+        labels:
+          service: api
+      - targets:
+          - https://api.pesaguard.co.ke/readyz
+        labels:
+          service: api-readiness
+      - targets:
+          - https://app.pesaguard.co.ke/
+        labels:
+          service: application
+      - targets:
+          - https://www.pesaguard.co.ke/
+        labels:
+          service: public
+      - targets:
+          - https://docs.pesaguard.co.ke/
+        labels:
+          service: documentation
+      - targets:
+          - https://status.pesaguard.co.ke/
+        labels:
+          service: status
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: blackbox-exporter:9115

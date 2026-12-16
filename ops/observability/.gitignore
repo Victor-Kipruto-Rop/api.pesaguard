@@ -1,0 +1,5 @@
+monitoring/.env
+monitoring/.env.external
+monitoring/alertmanager/alertmanager.yml
+*.pyc
+__pycache__/
