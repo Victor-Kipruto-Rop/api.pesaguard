@@ -503,17 +503,34 @@ def run_worker(session_factory: Callable[[], Session], *, provider_factory: Call
         time.sleep(interval)
 
 
-def _session_factory() -> Session:
+def _build_worker_database():
+    """Create one engine and session factory for the serial outbox process."""
     from sqlalchemy import create_engine
+    from sqlalchemy.engine import make_url
     from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import NullPool
 
-    engine = create_engine(required_env("DATABASE_URL"), pool_pre_ping=True)
+    database_url = make_url(required_env("DATABASE_URL"))
+    options: dict[str, Any] = {"pool_pre_ping": True}
+    if database_url.get_backend_name() == "postgresql":
+        # Release the server slot at the end of each poll rather than retaining
+        # connections in a newly created pool on every poll.
+        options.update(poolclass=NullPool, connect_args={"application_name": "pesaguard-communications"})
+    engine = create_engine(database_url, **options)
     try:
         from metrics import instrument_engine_query_timing
         instrument_engine_query_timing(engine)
     except Exception:
         logger.debug("Communications worker engine query timing instrumentation skipped.", exc_info=True)
-    return sessionmaker(bind=engine, expire_on_commit=False)()
+    return engine, sessionmaker(bind=engine, expire_on_commit=False)
+
+
+def main() -> None:
+    engine, session_factory = _build_worker_database()
+    try:
+        run_worker(session_factory)
+    finally:
+        engine.dispose()
 
 
 def _retry_delay(attempt: int) -> int:
@@ -525,4 +542,4 @@ def _retry_delay(attempt: int) -> int:
 
 
 if __name__ == "__main__":
-    run_worker(lambda: _session_factory())
+    main()
