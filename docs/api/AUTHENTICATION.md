@@ -166,3 +166,51 @@ This list is derived from route decorators in the current backend source. It int
 - Confirm token expiry, key status, tenant binding, and operation-specific permissions before troubleshooting an authorization failure.
 
 See [Lifecycle reminders and optional email](../domains/communications/LIFECYCLE_REMINDERS.md) for scheduling, unsubscribe, and rollout.
+
+
+### Versioned account signup agreements
+
+`GET /api/v1/auth/signup-agreements` (also mounted on the legacy auth prefixes)
+is an unauthenticated, non-cacheable disclosure endpoint. When the policy is
+disabled it returns `{"required":false,"terms":null,"privacy_notice":null}`. This
+keeps existing clients compatible without recording a receipt for an old checkbox
+or backfilling any account. In enforced mode the same endpoint returns
+`required: true` and two `{version, url}` objects. The privacy action is a notice
+acknowledgment, not consent to optional processing or marketing.
+
+After a responsible operator has approved and published the exact documents at
+public, version-specific HTTPS URLs, set all five deployment variables together.
+The allowed hosts are the PesaGuard apex, www, app, and docs origins. The generic
+public Website Terms, Privacy, and Cookies pages are not valid account document
+versions; URLs may not include credentials, a port, query parameters, or a fragment.
+
+- `PESAGUARD_REQUIRE_SIGNUP_AGREEMENTS=true`
+- `PESAGUARD_ACCOUNT_TERMS_VERSION` and `PESAGUARD_ACCOUNT_TERMS_URL`
+- `PESAGUARD_ACCOUNT_PRIVACY_NOTICE_VERSION` and `PESAGUARD_ACCOUNT_PRIVACY_NOTICE_URL`
+
+Use distinct stable IDs when documents change, and retain the exact published
+versions under the applicable internal retention policy. The API validates the
+configuration format, not the legal content or ownership of the documents.
+Roll out the new signup client before enabling the flag. Never populate sample
+versions or URLs as if they were approved terms.
+
+For enforced `POST /api/v1/auth/register`, send `terms_accepted: true`,
+`terms_version`, `privacy_notice_acknowledged: true`, and
+`privacy_notice_version`. Missing or non-Boolean acknowledgments return
+`signup_agreements_required` (400); mismatched versions return
+`signup_agreements_stale` (409, re-fetch and re-present the documents); missing
+or unsafe server configuration returns `signup_agreements_unavailable` (503).
+If a pending legacy signup has no evidence when enforcement starts, restart
+registration using the current disclosure rather than retroactively accepting it.
+Previously verified accounts can continue signing in. In enforced mode Google
+cannot create or verify a new/unverified identity because that callback cannot
+present these agreements.
+
+The server stages the chosen versions and a server UTC submission time on the
+pending identity, carries them through verification resends, and records one
+append-only `registration.signup_agreements_recorded` authentication audit event
+only when that account's email OTP is verified. The same transaction clears
+the staged data and activates the local identity. The event records the user ID,
+document versions and URLs, and server verification time; it contains no OTP,
+password, or email address. This does not create a public export/deletion API or
+change workspace onboarding agreements.

@@ -72,6 +72,15 @@ from pesaguard_backend_pipeline.escalation_engine import EscalationEngine
 from pesaguard_backend_pipeline.on_call_service import OnCallService
 from pesaguard_backend_pipeline.search_engine import AdvancedSearchEngine
 from pesaguard_backend_pipeline.action_audit import ActionAuditEntry
+from pesaguard_backend_pipeline.signup_agreements import (
+    SIGNUP_AGREEMENT_AUDIT_ACTION,
+    SignupAgreementError,
+    set_pending_signup_agreement,
+    signup_agreement_disclosure,
+    signup_agreements_enforced,
+    take_verified_signup_agreement,
+    validate_signup_agreements,
+)
 from pesaguard_backend_pipeline.onboarding_roles import ASSISTED_ONBOARDING_REPRESENTATIVE_ROLES
 from pesaguard_backend_pipeline.models import (
     Base,
@@ -1993,6 +2002,28 @@ def _registration_audit(session, account: UserAccount, action: str, outcome: str
     ))
 
 
+def _record_verified_signup_agreement(session, account: UserAccount, verified_at: datetime) -> None:
+    # Persist an append-only receipt alongside the email verification transaction.
+    pending = take_verified_signup_agreement(account)
+    if pending is None:
+        return
+    session.add(ActionAuditEntry(
+        tenant_id=account.tenant_id,
+        actor=account.id,
+        actor_id=account.id,
+        actor_type="user",
+        actor_authentication_method="email_otp",
+        action=SIGNUP_AGREEMENT_AUDIT_ACTION,
+        category="authentication",
+        outcome="success",
+        resource_type="user_identity",
+        resource_id=account.id,
+        details={**pending, "email_verified_at": verified_at.isoformat()},
+        created_at=verified_at,
+        idempotency_key=f"signup-agreements:{account.id}",
+    ))
+
+
 def _apply_pending_registration_update(
     session,
     account: UserAccount,
@@ -2122,6 +2153,10 @@ def _register_local_user(data: Dict[str, Any]) -> Dict[str, Any]:
         return {"error": "weak_password", "message": policy_error}
     if "@" not in email:
         return {"error": "invalid_email", "message": "A valid email address is required."}
+    try:
+        signup_agreement = validate_signup_agreements(data, now=_now_utc())
+    except SignupAgreementError as exc:
+        return exc.public_payload()
 
     session = SessionLocal()
     try:
@@ -2183,6 +2218,7 @@ def _register_local_user(data: Dict[str, Any]) -> Dict[str, Any]:
                     "message": "That username is already in use. Choose another username.",
                 }
 
+            set_pending_signup_agreement(existing, signup_agreement)
             pending_registration = {
                 "username": username,
                 "password_hash": _argon2_hash_password(password),
@@ -2289,6 +2325,7 @@ def _register_local_user(data: Dict[str, Any]) -> Dict[str, Any]:
             mfa_enabled=False,
             status="pending_verification",
         )
+        set_pending_signup_agreement(account, signup_agreement)
         session.add(account)
         session.flush()
         _rotate_password_credential(session, account, password, "initial credential")
@@ -4473,11 +4510,27 @@ def passkey_login_verify():
     return _api_error("passkey_not_enabled", "Passkey sign-in is not enabled for this account.", 404)
 
 
+@_idempotent_route("/auth/signup-agreements", methods=["GET"])
+@rate_limit(max_requests_per_minute=60, endpoint_name="auth_signup_agreements")
+def get_signup_agreements():
+    # Return the current public account agreement disclosures; no account lookup.
+    try:
+        response = jsonify(signup_agreement_disclosure())
+        status = 200
+    except SignupAgreementError as exc:
+        response = jsonify(exc.public_payload())
+        status = exc.status
+    response.headers["Cache-Control"] = "no-store"
+    return response, status
+
+
 @_idempotent_route("/auth/register", methods=["POST"])
 @rate_limit(max_requests_per_minute=12, endpoint_name="auth_register")
 def register_user():
     """Create a new local user account with password and email verification rules."""
-    data = request.json or {}
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return _api_error("invalid_request", "A JSON object is required.", 400)
     result = _register_local_user(data)
     if result.get("status") == "accepted":
         return jsonify({"status": "accepted"}), 202
@@ -4503,13 +4556,14 @@ def register_user():
             **({"errorReason": result["error_reason"]} if result.get("error_reason") else {}),
         }), 200
     if "error" in result:
-        status = 429 if result["error"] == "otp_rate_limited" else (
-            409 if result["error"] in {
-                "EMAIL_ALREADY_VERIFIED",
-                "account_unavailable",
-                "username_already_exists",
-            } else 400
-        )
+        status = {
+            "otp_rate_limited": 429,
+            "EMAIL_ALREADY_VERIFIED": 409,
+            "account_unavailable": 409,
+            "username_already_exists": 409,
+            "signup_agreements_stale": 409,
+            "signup_agreements_unavailable": 503,
+        }.get(result["error"], 400)
         return jsonify(result), status
     return jsonify({
         "ok": True,
@@ -4611,6 +4665,12 @@ def verify_email():
                                 "The pending registration could not be applied. Please restart registration.",
                                 409,
                             )
+
+                        try:
+                            _record_verified_signup_agreement(challenge, stored, now)
+                        except SignupAgreementError as exc:
+                            challenge.rollback()
+                            return _api_error(exc.code, str(exc), exc.status)
 
                         verified_attributes = dict(stored.attributes or {})
                         verified_attributes["email_verified"] = True
@@ -10483,8 +10543,13 @@ def verify_session_step_up():
                     "The pending registration could not be applied. Please restart registration.",
                     409,
                 )
-        attrs = dict(stored.attributes or {})
         if purpose == "email_verification":
+            try:
+                _record_verified_signup_agreement(session, stored, now)
+            except SignupAgreementError as exc:
+                session.rollback()
+                return _api_error(exc.code, str(exc), exc.status)
+            attrs = dict(stored.attributes or {})
             attrs["email_verified"] = True
             attrs["email_verified_at"] = now.isoformat()
             stored.attributes = attrs
@@ -12209,6 +12274,10 @@ def _link_google_account(
             or not account.mfa_enabled
         ):
             raise GoogleOIDCError("invalid_mfa_challenge", 401)
+        if signup_agreements_enforced() and (
+            account is None or not bool((account.attributes or {}).get("email_verified", False))
+        ):
+            raise GoogleOIDCError("signup_agreements_required", 403)
         if account is None:
             tenant_id = f"tenant-{uuid.uuid4().hex}"
             username = email.split("@", 1)[0][:64] or f"google-{uuid.uuid4().hex[:12]}"
