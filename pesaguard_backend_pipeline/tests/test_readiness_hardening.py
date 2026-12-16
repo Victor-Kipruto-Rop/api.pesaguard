@@ -320,6 +320,9 @@ def test_sandbox_c2b_callback_routes_by_organization_and_replay_is_idempotent(
 
     import api_core_jobs
     import reconciliation_job
+    from pesaguard.workers import status_webhook_evidence
+    recorded_outcomes = []
+    monkeypatch.setattr(status_webhook_evidence, "record_webhook_outcome", lambda source, outcome, **kwargs: recorded_outcomes.append((source, outcome, kwargs)))
     from pesaguard.modules.transactions.application.mpesa_callback_inbox import (
         MpesaCallbackInbox,
     )
@@ -342,6 +345,7 @@ def test_sandbox_c2b_callback_routes_by_organization_and_replay_is_idempotent(
         lambda: {"status": "queued"},
     )
     drain_result = api_core_jobs.drain_mpesa_callback_inbox(limit=10)
+    assert recorded_outcomes == [("mpesa", "success", {"saturated": False})]
     assert drain_result == {
         "status": "ok",
         "claimed": 1,

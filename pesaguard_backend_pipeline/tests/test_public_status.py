@@ -955,6 +955,9 @@ def test_resend_webhook_signature_deduplicates_and_suppresses_complaints(public_
 
 def test_resend_webhook_updates_auth_email_delivery_with_verified_full_payload(public_status_client, monkeypatch):
     client, _, _, session_factory = public_status_client
+    from pesaguard.workers import status_webhook_evidence
+    recorded_outcomes = []
+    monkeypatch.setattr(status_webhook_evidence, "record_webhook_outcome", lambda source, outcome: recorded_outcomes.append((source, outcome)))
     signing_key = b"auth-email-webhook-test-secret"
     monkeypatch.setenv("RESEND_WEBHOOK_SECRET", "whsec_" + base64.b64encode(signing_key).decode("ascii"))
     with session_factory() as session:
@@ -995,6 +998,7 @@ def test_resend_webhook_updates_auth_email_delivery_with_verified_full_payload(p
     duplicate = client.post("/webhooks/resend", data=body, headers=headers)
     assert duplicate.status_code == 200
     assert duplicate.get_json()["status"] == "duplicate"
+    assert recorded_outcomes == [("resend", "success")]
     with session_factory() as session:
         notification = session.get(EmailNotification, "auth-reset-email-1")
         assert notification.delivery_status == "delivered"

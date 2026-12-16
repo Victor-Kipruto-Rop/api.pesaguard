@@ -314,9 +314,11 @@ def _monitor_measurements(payload: dict[str, Any]) -> list[dict[str, Any]]:
             source = "workflow-cycle"
         if service.get("evidenceSource") == "reconciliation-progress" and service_id == "reconciliation":
             source = "reconciliation-progress"
+        if service.get("evidenceSource") == "webhook-progress" and service_id == "webhooks":
+            source = "webhook-progress"
         observed_at = observed
         source_observed_at = service.get("observedAt")
-        if source_observed_at and source in {"api-health-check", "rq-queue", "workflow-cycle", "import-outcome", "reconciliation-progress"}:
+        if source_observed_at and source in {"api-health-check", "rq-queue", "workflow-cycle", "import-outcome", "reconciliation-progress", "webhook-progress"}:
             try:
                 observed_at = datetime.fromisoformat(source_observed_at.replace("Z", "+00:00"))
                 if observed_at.tzinfo is None:
@@ -338,7 +340,7 @@ def _monitor_measurements(payload: dict[str, Any]) -> list[dict[str, Any]]:
         if source in {"unconfigured", "worker-heartbeat"}:
             status = "unknown"
         validity = observed_at + timedelta(seconds=120)
-        if source in {"rq-queue", "workflow-cycle", "import-outcome", "reconciliation-progress"} and status == "operational":
+        if source in {"rq-queue", "workflow-cycle", "import-outcome", "reconciliation-progress", "webhook-progress"} and status == "operational":
             heartbeat_at = service.get("lastSeenAt")
             try:
                 heartbeat_time = datetime.fromisoformat(heartbeat_at.replace("Z", "+00:00"))
@@ -808,10 +810,12 @@ def create_public_status_blueprint(
         from public_status_rq import attach_rq_evidence
         from public_status_workflow import attach_workflow_cycle_evidence
         from public_status_reconciliation import attach_reconciliation_evidence
+        from public_status_webhooks import attach_webhook_evidence
         payload = attach_service_heartbeats(payload, session_factory)
         payload = attach_rq_evidence(payload, health)
         payload = attach_workflow_cycle_evidence(payload, health)
         payload = attach_reconciliation_evidence(payload, health)
+        payload = attach_webhook_evidence(payload, health)
         payload = attach_public_operations(payload, session_factory)
         measurements = _monitor_measurements(payload)
         measured_states = {item["id"]: item["status"] for item in measurements}
@@ -1141,12 +1145,17 @@ def create_public_status_blueprint(
                         subscriber.confirmation_token_hash = None
                         subscriber.confirmation_expires_at = None
             session.commit()
+            if communications_result["status"] == "processed":
+                from pesaguard.workers.status_webhook_evidence import record_webhook_outcome
+                record_webhook_outcome("resend", "success")
             return jsonify({"status": "accepted", "communications": communications_result["status"]}), 200
         except IntegrityError:
             session.rollback()
             return jsonify({"status": "duplicate"}), 200
         except Exception:
             session.rollback()
+            from pesaguard.workers.status_webhook_evidence import record_webhook_outcome
+            record_webhook_outcome("resend", "failure")
             current_app.logger.exception("Unable to process verified Resend status webhook.")
             return jsonify({"error": "webhook_processing_failed"}), 503
         finally:
@@ -1169,10 +1178,12 @@ def create_public_status_blueprint(
             from public_status_rq import attach_rq_evidence
             from public_status_workflow import attach_workflow_cycle_evidence
             from public_status_reconciliation import attach_reconciliation_evidence
+            from public_status_webhooks import attach_webhook_evidence
             payload = attach_service_heartbeats(payload, session_factory)
             payload = attach_rq_evidence(payload, health)
             payload = attach_workflow_cycle_evidence(payload, health)
             payload = attach_reconciliation_evidence(payload, health)
+            payload = attach_webhook_evidence(payload, health)
             payload = attach_public_operations(payload, session_factory)
             incident_session = session_factory()
             try:

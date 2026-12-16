@@ -17,6 +17,8 @@ The verified RQ validity period ends no later than the worker heartbeat's expiry
 
 `reconciliation` combines a recent batch whose Kafka offset commits finished with broker-reported lag for the reconciliation consumer group and raw transaction topic. A fresh authenticated worker heartbeat, recent committed progress, and zero lag are required for operational status. A recent processing failure or lag above 100 is degraded. Smaller lag, absent broker offsets, or missing recent progress remains unknown. The API bounds and caches the broker query; consumer events and tenant records are not exposed.
 
+`webhooks` requires recent durable processing of both M-Pesa callbacks and signature-verified Resend events, a clean RQ transaction queue, and a fresh authenticated webhook worker heartbeat. Retry or dead-letter failures and queue faults are degraded; a saturated callback drain or missing provider progress remains unknown. Invalid signatures and rejected customer payloads do not count as platform failures. Only aggregate timestamps are stored in Redis.
+
 Daraja OAuth checks may be cached for at most 60 seconds. The measurement retains the OAuth check's actual observation time, so an expired cached result becomes unknown rather than appearing fresh at each public request. `PESAGUARD_DARAJA_HEALTH_CACHE_SECONDS` may shorten this interval but cannot extend it past 60 seconds.
 
 Worker heartbeat writers use the shared `PESAGUARD_STATUS_HEARTBEAT_TOKEN` through the `Authorization: Bearer` header. The API validates canonical service IDs and isolates records by `PESAGUARD_ENVIRONMENT`; stale heartbeat records become unknown. Production and staging must use different tokens, databases, and environment values.
