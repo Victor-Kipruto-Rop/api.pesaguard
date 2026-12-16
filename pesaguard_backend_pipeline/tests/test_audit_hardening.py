@@ -309,13 +309,13 @@ def test_dashboard_cors_allows_expected_app_origin_and_headers(audit_dashboard_c
     assert "retry-after" in exposed_headers
 
 
-def test_public_sales_and_support_preflight_allow_only_the_public_site_origin(
+def test_public_contact_intake_preflight_allows_only_the_public_site_origin(
     audit_dashboard_client,
     monkeypatch,
 ):
     client, _ = audit_dashboard_client
     monkeypatch.setenv("PESAGUARD_CORS_ALLOWED_ORIGINS", "https://app.pesaguard.co.ke")
-    for path in ("/sales/enquiries", "/sales/demo-requests", "/support/tickets"):
+    for path in ("/sales/enquiries", "/sales/demo-requests", "/support/tickets", "/security/reports"):
         response = client.options(
             path,
             headers={
@@ -338,7 +338,7 @@ def test_public_sales_and_support_preflight_allow_only_the_public_site_origin(
         assert rejected.get_json()["error"] == "cors_origin_denied"
 
 
-def test_public_sales_and_support_posts_do_not_require_admin_auth(
+def test_public_contact_intake_posts_do_not_require_admin_auth(
     audit_dashboard_client,
     monkeypatch,
 ):
@@ -351,7 +351,7 @@ def test_public_sales_and_support_posts_do_not_require_admin_auth(
             return True, {}
 
     monkeypatch.setattr(rate_limiter, "_redis_limiter", AllowRateLimit())
-    for path in ("/sales/enquiries", "/support/tickets"):
+    for path in ("/sales/enquiries", "/support/tickets", "/security/reports"):
         response = client.post(
             path,
             json={},
@@ -359,6 +359,7 @@ def test_public_sales_and_support_posts_do_not_require_admin_auth(
         )
         assert response.status_code == 400
         assert response.get_json()["error"] == "validation_failed"
+        assert response.headers["Cache-Control"] == "no-store"
 
 
 def test_dashboard_rejects_unapproved_cors_origin(audit_dashboard_client, monkeypatch):

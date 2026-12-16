@@ -23,6 +23,7 @@ from .core.exceptions import CommunicationError, PermanentCommunicationError
 from .cost import build_cost
 from .incidents import report_incident, sla_breach
 from .models import CommunicationAttempt, CommunicationNotification
+from .marketing_email import is_marketing_email, marketing_is_current
 from .outbox import claim_entries, complete_entry, fail_entry
 from .providers.factory import build_default_provider_for_channel
 
@@ -152,7 +153,11 @@ def process_outbox_once(
     for entry in entries:
         notification = session.query(CommunicationNotification).filter_by(id=entry.notification_id).one()
         notification.status = transition(notification.status, "processing")
-        if not _reminder_is_current(session, notification):
+        marketing = is_marketing_email(notification.channel, notification.template_id, notification.metadata_json)
+        if (
+            not _reminder_is_current(session, notification)
+            or (marketing and not marketing_is_current(session, notification))
+        ):
             notification.status = transition(notification.status, "cancelled")
             complete_entry(session, entry, worker_id=worker_id)
             session.commit()
@@ -181,7 +186,7 @@ def process_outbox_once(
                 provider = build_default_provider_for_channel(channel)
             elif use_configured_provider_factory and channel is CommunicationChannel.EMAIL:
                 if (
-                    notification.provider == "centralized_email"
+                    marketing or notification.provider == "centralized_email"
                     or notification.template_id == "onboarding.application_submission_confirmation"
                 ):
                     from .providers.email import CentralizedTransactionalEmailProvider

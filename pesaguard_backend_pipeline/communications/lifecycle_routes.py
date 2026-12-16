@@ -57,7 +57,12 @@ def create_lifecycle_blueprint(session_factory, require_auth):
     def unsubscribe():
         account_id = request.args.get("account", "")
         token = request.args.get("token", "")
-        if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", account_id) or not re.fullmatch(r"[a-f0-9]{64}", token):
+        if (
+            set(request.args) != {"account", "token"}
+            or len(request.args.getlist("account")) != 1 or len(request.args.getlist("token")) != 1
+            or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", account_id)
+            or not re.fullmatch(r"[a-f0-9]{64}", token)
+        ):
             return notice("<p>This unsubscribe link is invalid.</p>", 400)
         if request.method == "GET":
             # Mailbox link scanners must not mutate preferences merely by opening the link.
@@ -68,7 +73,7 @@ def create_lifecycle_blueprint(session_factory, require_auth):
             )
         if request.content_length is not None and request.content_length > 4096:
             return notice("<p>This request could not be processed.</p>", 413)
-        if request.form.get("List-Unsubscribe") != "One-Click":
+        if set(request.form) != {"List-Unsubscribe"} or request.form.getlist("List-Unsubscribe") != ["One-Click"]:
             return notice("<p>This request could not be processed.</p>", 400)
         with session_factory() as session:
             account = session.query(UserAccount).filter_by(id=account_id).with_for_update().one_or_none()

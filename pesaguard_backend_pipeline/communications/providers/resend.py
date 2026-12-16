@@ -75,6 +75,18 @@ class ResendEmailProvider(ProviderAdapter):
         return render_branded_email(title, subject, content)
 
     def _send(self, request: NotificationRequest) -> ProviderMessage:
+        from ..marketing_email import is_marketing_email, validate_marketing_wire
+
+        if is_marketing_email(request.channel, request.template_id, request.variables):
+            try:
+                validate_marketing_wire(
+                    request.variables.get("headers"), request.variables.get("text") or request.message,
+                    request.variables.get("html"),
+                )
+            except ValueError as exc:
+                raise PermanentCommunicationError(
+                    "marketing unsubscribe action is required", code="MARKETING_UNSUBSCRIBE_REQUIRED",
+                ) from exc
         recipient = self.validate_recipient(request.channel, request.recipient)
         variables = dict(request.variables or {})
         subject = str(variables.get("subject") or variables.get("title") or "PesaGuard account notification").strip()

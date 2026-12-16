@@ -9,6 +9,7 @@ from ..core.enums import CommunicationChannel, NotificationStatus
 from ..core.exceptions import CommunicationError
 from ..core.interfaces import CommunicationProvider, NotificationRequest
 from ..models import CommunicationNotification
+from ..marketing_email import is_marketing_email
 from .notification_service import NotificationService
 from ..providers.email import (
     EmailProviderAnalytics,
@@ -75,6 +76,9 @@ class EmailService:
             )
             return notification
 
+        # No consent or current account can be verified without the database.
+        if is_marketing_email(request.channel, request.template_id, request.variables):
+            raise ValueError("marketing email must use the consent-checked outbox")
         # Local/off-DB execution path for deterministic repository resilience work.
         if not request.idempotency_key:
             raise ValueError("idempotency_key is required for notification delivery")

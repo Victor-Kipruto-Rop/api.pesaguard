@@ -231,6 +231,7 @@ def _cors_origin_allowed(origin: str | None, path: str) -> bool:
         "/sales/enquiries",
         "/sales/demo-requests",
         "/support/tickets",
+        "/security/reports",
     }:
         return True
     return origin == "https://status.pesaguard.co.ke" and path.startswith("/public/status")
@@ -3058,6 +3059,7 @@ def enforce_api_security():
                 "/sales/enquiries",
                 "/sales/demo-requests",
                 "/support/tickets",
+                "/security/reports",
             }
             or is_resend_webhook_request
             or is_communications_console_request
@@ -3713,6 +3715,7 @@ def _inject_security_headers(response: Response) -> Response:
         "/sales/enquiries",
         "/sales/demo-requests",
         "/support/tickets",
+        "/security/reports",
     }:
         response.headers["Cache-Control"] = "no-store"
     if _request_is_https():

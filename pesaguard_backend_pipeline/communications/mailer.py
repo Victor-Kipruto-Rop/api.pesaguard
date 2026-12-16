@@ -23,6 +23,7 @@ from .core.enums import CommunicationChannel
 from .core.exceptions import CommunicationError
 from .core.interfaces import NotificationRequest
 from .providers.factory import build_resend_email_provider, build_smtp_email_provider
+from .security_notice import SecurityNoticeObservation
 
 if TYPE_CHECKING:
     from pesaguard_backend_pipeline.email_branding import render_branded_email, render_email_action
@@ -344,6 +345,7 @@ _AUTH_DELIVERY_ERRORS_LOCK = Lock()
 
 _EVENT_SENDER_TYPES = {
     "LIFECYCLE_MARKETING": "welcome",
+    "CAMPAIGN_MARKETING": "welcome",
     EmailEvent.EMAIL_VERIFY.value: "otp",
     EmailEvent.RESEND_OTP.value: "otp",
     EmailEvent.SESSION_STEP_UP_OTP.value: "otp",
@@ -790,6 +792,23 @@ def _send(
     correlation_id: str | None = None,
     provider_send: Callable | None = None,
 ) -> MailResult:
+    diagnostic_provider = os.getenv("PESAGUARD_EMAIL_DIAGNOSTIC_PROVIDER", "").strip().lower()
+    if diagnostic_provider not in {"", "resend", "smtp"}:
+        return MailResult(
+            False,
+            error_code="INVALID_DIAGNOSTIC_PROVIDER",
+            error_reason="PESAGUARD_EMAIL_DIAGNOSTIC_PROVIDER must be resend or smtp.",
+        )
+    if diagnostic_provider:
+        banner = "TEST ONLY: Synthetic delivery check. This does not describe activity on your account. No action is required."
+        subject = f"[TEST ONLY] {subject}"
+        text = f"{banner}\n\n{text}"
+        banner_html = f'<p style="padding:12px;background:#fff4ce;font-weight:700;">{banner}</p>'
+        markup, count = re.subn(
+            r"<body\b[^>]*>", lambda match: match.group() + banner_html, markup, count=1, flags=re.I,
+        )
+        if count == 0:
+            markup = banner_html + markup
     sender = from_email or sender_address(purpose)
     purpose_name = purpose.value if isinstance(purpose, EmailEvent) else str(purpose)
     reply_to = DEFAULT_REPLY_TO
@@ -805,6 +824,17 @@ def _send(
     if not isinstance(correlation_id, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", correlation_id):
         correlation_id = None
     provider_headers = dict(headers or {})
+    from .marketing_email import is_marketing_email, validate_marketing_wire
+
+    marketing = is_marketing_email(CommunicationChannel.EMAIL, None, {"purpose": purpose_name})
+    if marketing:
+        try:
+            validate_marketing_wire(provider_headers, text, markup)
+        except ValueError:
+            return MailResult(
+                False, error_code="MARKETING_UNSUBSCRIBE_REQUIRED", retryable=False,
+                error_reason="A valid marketing unsubscribe action is required.",
+            )
     if correlation_id:
         provider_headers.setdefault("X-PesaGuard-Correlation-ID", correlation_id)
     request = NotificationRequest(
@@ -825,13 +855,6 @@ def _send(
         correlation_id=correlation_id,
     )
     resend_error: Exception | None = None
-    diagnostic_provider = os.getenv("PESAGUARD_EMAIL_DIAGNOSTIC_PROVIDER", "").strip().lower()
-    if diagnostic_provider not in {"", "resend", "smtp"}:
-        return MailResult(
-            False,
-            error_code="INVALID_DIAGNOSTIC_PROVIDER",
-            error_reason="PESAGUARD_EMAIL_DIAGNOSTIC_PROVIDER must be resend or smtp.",
-        )
     resend_configured = (
         diagnostic_provider != "smtp"
         and (bool(os.getenv("RESEND_API_KEY", "").strip()) or provider_send is not None)
@@ -916,14 +939,14 @@ def _send(
 
     # Do not bypass Resend's recipient/suppression rules or unsubscribe
     # headers by falling back to the transactional SMTP route for marketing.
-    if diagnostic_provider == "resend" or purpose_name == "LIFECYCLE_MARKETING":
+    if diagnostic_provider == "resend" or marketing:
         failure = resend_error or CommunicationError(
             "Resend failed without a provider error",
             code="PROVIDER_UNAVAILABLE",
         )
         return MailResult(
             False,
-            error_code="EMAIL_DELIVERY_FAILED",
+            error_code=str(getattr(failure, "code", "PROVIDER_UNAVAILABLE")) if marketing else "EMAIL_DELIVERY_FAILED",
             retryable=bool(getattr(failure, "retryable", False)),
             error_reason=_safe_delivery_error(f"Resend {getattr(failure, 'code', 'PROVIDER_UNAVAILABLE')}: {failure}"),
             provider="none",
@@ -1244,20 +1267,31 @@ def send_password_reset_email(
     )
 
 
+def _email_utc_time(when: datetime) -> datetime:
+    # Naive timestamps persisted by SQLAlchemy/SQLite represent UTC.
+    return when.replace(tzinfo=UTC) if when.tzinfo is None else when.astimezone(UTC)
+
+
 def send_login_security_otp_email(
-    *, to: str, code: str, ip_address: str, device: str, user_id: str, otp_window_id: str,
-    expires_in_minutes: int = 5,
+    *, to: str, code: str, user_id: str, otp_window_id: str, expires_at: datetime,
+    action: Literal["sign_in", "mfa_email_verification", "mfa_reset"] = "sign_in",
 ) -> MailResult:
-    if not re.fullmatch(r"[0-9]{6}", code) or expires_in_minutes != 5:
-        raise ValueError("Sign-in verification codes must be six digits and expire in five minutes.")
-    subject = "Confirm your PesaGuard sign-in"
-    text = f"Your sign-in verification code is {code}. It expires in {expires_in_minutes} minutes. Device: {device}. IP: {ip_address}."
+    action_copy = {
+        "sign_in": ("Confirm your PesaGuard sign-in", "complete your sign-in"),
+        "mfa_email_verification": ("Verify your PesaGuard MFA email", "verify your email for multi-factor authentication"),
+        "mfa_reset": ("Confirm your PesaGuard MFA reset", "confirm the multi-factor authentication reset"),
+    }.get(action)
+    if action_copy is None or not re.fullmatch(r"[0-9]{6}", code) or not isinstance(expires_at, datetime):
+        raise ValueError("Security codes require six digits, a supported action and the recorded expiry time.")
+    subject, description = action_copy
+    expires = _email_utc_time(expires_at).strftime("%d %b %Y, %H:%M:%S UTC")
+    instruction = f"Use this verification code to {description}:"
+    text = f"{instruction} {code}\n\nThis code expires at {expires}. If you didn't request this, don't share the code."
     markup = _layout(
-        "Confirm your sign-in",
-        f'<p>Use this verification code to complete your sign-in:</p>'
+        subject,
+        f"<p>{instruction}</p>"
         f'<p style="font-size:32px;font-weight:700;letter-spacing:8px">{html.escape(code)}</p>'
-        f"<p>This code expires in {expires_in_minutes} minutes.</p>"
-        f"<p>This request came from {html.escape(device)} ({html.escape(ip_address)}).</p>",
+        f"<p>This code expires at {expires}. If you didn’t request this, don’t share the code.</p>",
     )
     return _send(
         to=to, subject=subject, text=text, markup=markup, purpose=EmailEvent.LOGIN_2FA_OTP,
@@ -1374,56 +1408,56 @@ def send_new_login_detected_email(
     to: str,
     user_id: str,
     login_event_id: str,
-    ip_address: str,
-    country: str,
-    device: str,
+    observation: SecurityNoticeObservation | None = None,
     occurred_at: datetime | None = None,
 ) -> MailResult:
-    ip_address = _plain_label(ip_address, limit=64)
-    country = _plain_label(country, limit=80)
-    device = _plain_label(device, limit=120)
-    event_time = occurred_at or datetime.now(UTC)
-    if event_time.tzinfo is None:
-        event_time = event_time.replace(tzinfo=UTC)
-    event_time = event_time.astimezone(UTC)
-    utc_label = event_time.strftime("%d %b %Y, %H:%M:%S UTC")
-    try:
-        nairobi_label = event_time.astimezone(ZoneInfo("Africa/Nairobi")).strftime("%d %b %Y, %H:%M:%S EAT")
-    except Exception:
-        nairobi_label = "Unavailable"
+    rows = observation.email_rows() if observation is not None else []
+    has_network_context = bool(rows)
+    if occurred_at is not None:
+        event_time = _email_utc_time(occurred_at)
+        rows.append(("Time (UTC)", event_time.strftime("%d %b %Y, %H:%M:%S UTC")))
+        try:
+            local_time = event_time.astimezone(ZoneInfo("Africa/Nairobi"))
+        except LookupError:
+            pass  # No timezone data: provide the genuine UTC timestamp only.
+        else:
+            rows.append(("Time (East Africa)", local_time.strftime("%d %b %Y, %H:%M:%S EAT")))
+    description = "A sign-in to your PesaGuard account was completed."
+    network_note = (
+        "Browser and platform details are client-reported. "
+        "An IP address identifies a network connection, not a device or physical location."
+    )
+    detail_text = "\n".join(f"{label}: {value}" for label, value in rows)
+    detail_html = "".join(
+        '<tr><td style="padding:12px 16px;color:#52635a;font-size:12px;">'
+        f'{html.escape(label)}</td><td style="padding:12px 16px;color:#15251b;font-size:14px;">'
+        f'{html.escape(value)}</td></tr>'
+        for label, value in rows
+    )
     subject = "New sign-in detected on your PesaGuard account"
     security_url = _account_security_url("/active-sessions")
     recovery_url = _nonsensitive_email_origin("app") + "/forgot-password"
+    guidance = "If you did not complete this sign-in, review your sessions, reset your password, and contact PesaGuard support."
+    details = f"\n\n{detail_text}" if detail_text else ""
+    note = f"\n\n{network_note}" if has_network_context else ""
     text = (
-        "A new sign-in to your PesaGuard account was completed from a device or location not previously recorded.\n\n"
-        f"Device: {device}\nIP address: {ip_address}\nCountry/region code: {country}\n"
-        f"Time (East Africa): {nairobi_label}\nTime (UTC): {utc_label}\n\n"
-        "If you do not recognize this completed sign-in, review your active sessions, secure your account, "
-        "and contact support@pesaguard.co.ke.\n\n"
+        f"{description}{details}{note}\n\n{guidance}\n\n"
         f"Review active sessions: {security_url}\n"
         f"Reset your password (no dashboard access required): {recovery_url}"
     )
-    markup = _layout(
-        "New sign-in detected",
-        '<p>A sign-in to your PesaGuard account was completed from a device or location not previously recorded.</p>'
+    table = (
         '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" '
         'style="border-collapse:collapse;background:#f4f8f5;border:1px solid #dce8df;border-radius:8px;">'
-        f'<tr><td style="padding:12px 16px;color:#52635a;font-size:12px;">DEVICE</td>'
-        f'<td style="padding:12px 16px;color:#15251b;font-size:14px;font-weight:600;">{html.escape(device)}</td></tr>'
-        f'<tr><td style="padding:12px 16px;color:#52635a;font-size:12px;">IP ADDRESS</td>'
-        f'<td style="padding:12px 16px;color:#15251b;font-size:14px;">{html.escape(ip_address)}</td></tr>'
-        f'<tr><td style="padding:12px 16px;color:#52635a;font-size:12px;">COUNTRY / REGION CODE</td>'
-        f'<td style="padding:12px 16px;color:#15251b;font-size:14px;">{html.escape(country)}</td></tr>'
-        f'<tr><td style="padding:12px 16px;color:#52635a;font-size:12px;">TIME (EAT)</td>'
-        f'<td style="padding:12px 16px;color:#15251b;font-size:14px;">{html.escape(nairobi_label)}</td></tr>'
-        f'<tr><td style="padding:12px 16px;color:#52635a;font-size:12px;">TIME (UTC)</td>'
-        f'<td style="padding:12px 16px;color:#15251b;font-size:14px;">{html.escape(utc_label)}</td></tr>'
-        '</table>'
-        f"{_email_action_button('Review active sessions', security_url)}"
-        '<p style="margin-top:18px;">If you did not complete this sign-in, change your password, revoke unfamiliar sessions, '
-        'and contact <a href="mailto:support@pesaguard.co.ke">PesaGuard support</a>.</p>'
+        f"{detail_html}</table>"
+    ) if detail_html else ""
+    markup = _layout(
+        "New sign-in detected",
+        f"<p>{description}</p>{table}"
+        + (f"<p>{network_note}</p>" if note else "")
+        + f"{_email_action_button('Review active sessions', security_url)}"
+        f'<p>{guidance}</p>'
         f'<p><a href="{html.escape(recovery_url, quote=True)}">Reset your password without opening the dashboard</a></p>',
-        preheader="A new device or location completed a sign-in to your PesaGuard account.",
+        preheader=description,
         eyebrow="Account security",
     )
     return _send(

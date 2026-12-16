@@ -91,7 +91,9 @@ def create_product_blueprint(session_factory, require_auth_fn, current_user_fn):
         payload = request.get_json(silent=True) or {}
         try:
             session = session_factory()
-            consent = set_consent(session, tenant_id=tenant_id(), recipient=recipient, channel=CommunicationChannel(str(payload["channel"]).lower()), purpose=str(payload.get("purpose", "transactional")), granted=bool(payload["granted"]), source=str(payload.get("source", "api")))
+            if not isinstance(payload, dict) or type(payload.get("granted")) is not bool:
+                return jsonify({"error": "Consent must be true or false."}), 400
+            consent = set_consent(session, tenant_id=tenant_id(), recipient=recipient, channel=CommunicationChannel(str(payload["channel"]).lower()), purpose=str(payload.get("purpose", "transactional")), granted=payload["granted"], source=str(payload.get("source", "api")))
             session.commit()
             return jsonify({"id": consent.id, "granted": bool(consent.granted)})
         except (KeyError, ValueError) as exc:
@@ -134,6 +136,9 @@ def create_product_blueprint(session_factory, require_auth_fn, current_user_fn):
         payload = request.get_json(silent=True) or {}
         session = session_factory()
         try:
+            from .campaigns import email_audience_is_valid
+            if str(payload.get("channel", "")).lower() == "email" and not email_audience_is_valid(payload.get("audience")):
+                return jsonify({"error": "Email campaigns require unique valid recipients."}), 400
             campaign = CommunicationCampaign(id=f"campaign_{uuid.uuid4().hex}", tenant_id=tenant_id(), name=str(payload["name"]), template_id=str(payload["template_id"]), channel=str(payload["channel"]).lower(), audience=payload.get("audience", []), scheduled_at=_parse_datetime(payload.get("scheduled_at")), status="scheduled" if payload.get("scheduled_at") else "queued")
             session.add(campaign)
             session.commit()

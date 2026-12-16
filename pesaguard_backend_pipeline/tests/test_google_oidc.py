@@ -239,7 +239,7 @@ def test_new_google_user_is_verified_resumes_onboarding_and_sets_shared_session_
         base_url="https://api.pesaguard.co.ke",
         headers={
             "CF-IPCountry": "KE",
-            "X-Forwarded-For": "203.0.113.25",
+            "X-Forwarded-For": "8.8.4.4",
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0",
         },
         environ_base={"REMOTE_ADDR": "10.0.0.1"},
@@ -257,9 +257,9 @@ def test_new_google_user_is_verified_resumes_onboarding_and_sets_shared_session_
     assert len(welcomes) == 1
     assert welcomes[0]["to"] == email
     assert len(alerts) == 1
-    assert alerts[0]["ip_address"] == "203.0.113.25"
-    assert alerts[0]["country"] == "KE"
-    assert "Chrome" in alerts[0]["device"]
+    assert alerts[0]["observation"].public_network_address == "8.8.4.4"
+    assert alerts[0]["observation"].reported_client == "Chrome on Windows"
+    assert "country" not in alerts[0]
     with SessionLocal() as session:
         account = session.query(UserAccount).filter_by(email=email).one()
         assert account.attributes["email_verified"] is True
@@ -362,7 +362,6 @@ def test_login_alert_ignores_geo_headers_from_untrusted_peer(client, monkeypatch
         },
         environ_base={"REMOTE_ADDR": "203.0.113.25"},
     ):
-        assert advanced._login_alert_country() == "Unknown"
         assert advanced._trusted_location_from_request() == {}
 
 

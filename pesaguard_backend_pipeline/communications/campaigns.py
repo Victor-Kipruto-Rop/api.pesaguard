@@ -6,6 +6,7 @@ rows, and pause/resume/cancel state survives worker restarts.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import uuid
 from datetime import datetime, timezone
@@ -135,7 +136,10 @@ def _hydrate_batch(session: Session, campaign: CommunicationCampaign, offset: in
     audience = campaign.audience or []
     hydrated = 0
     for item in audience[offset:offset + batch_size]:
-        recipient = str(item.get("recipient") if isinstance(item, dict) else item)
+        target = item.get("recipient") if isinstance(item, dict) else item
+        recipient = target.strip() if isinstance(target, str) else ""
+        if campaign.channel == "email":
+            recipient = recipient.lower()
         if not recipient:
             continue
         exists = session.query(CommunicationCampaignRecipient.id).filter_by(campaign_id=campaign.id, recipient=recipient).one_or_none()
@@ -149,6 +153,27 @@ def _hydrate_batch(session: Session, campaign: CommunicationCampaign, offset: in
         hydrated += 1
     session.flush()
     return hydrated
+
+
+def email_audience_is_valid(audience) -> bool:
+    """Reject ambiguous legacy lists rather than starving a later audience slice."""
+    if not isinstance(audience, list) or not audience:
+        return False
+    recipients = set()
+    for item in audience:
+        address = item.get("recipient") if isinstance(item, dict) else item
+        if not isinstance(address, str):
+            return False
+        normalized = address.strip().lower()
+        local, sep, domain = normalized.partition("@")
+        if (
+            not local or not sep or not domain or "." not in domain or "@" in domain
+            or any(char.isspace() for char in normalized) or len(normalized) > 254
+            or normalized in recipients
+        ):
+            return False
+        recipients.add(normalized)
+    return True
 
 
 def enqueue_due_campaign(
@@ -178,6 +203,11 @@ def enqueue_due_campaign(
             scheduled_at = scheduled_at.replace(tzinfo=timezone.utc)
         if scheduled_at > now:
             return 0
+
+    if campaign.channel == "email" and not email_audience_is_valid(campaign.audience):
+        campaign.last_error = "email campaign requires unique valid recipients"
+        session.flush()
+        return 0
 
     template = session.query(CommunicationTemplate).filter_by(
         id=campaign.template_id, tenant_id=campaign.tenant_id, status="approved"
@@ -215,20 +245,31 @@ def enqueue_due_campaign(
                 break  # respect the campaign rate limit; resume on next tick
         variables = {}
         for item in campaign.audience or []:
-            candidate = str(item.get("recipient") if isinstance(item, dict) else item)
+            target = item.get("recipient") if isinstance(item, dict) else item
+            candidate = target.strip() if isinstance(target, str) else ""
+            if campaign.channel == "email":
+                candidate = candidate.lower()
             if candidate == row.recipient:
                 variables = item if isinstance(item, dict) else {}
                 break
         try:
             message = render_template(template, variables)
+            email_campaign = campaign.channel == "email"
+            delivery_key = (
+                f"{campaign.id}:email:{hashlib.sha256(row.recipient.encode()).hexdigest()}"
+                if email_campaign else f"{campaign.id}:{row.recipient}"
+            )
             notification = service.enqueue(NotificationRequest(
                 tenant_id=campaign.tenant_id,
                 recipient=row.recipient,
                 message=message,
                 channel=CommunicationChannel(campaign.channel),
-                idempotency_key=f"{campaign.id}:{row.recipient}",
+                idempotency_key=delivery_key,
                 template_id=template.id,
-                variables={**variables, "purpose": "marketing", "campaign_id": campaign.id},
+                variables={
+                    **({} if email_campaign else variables),
+                    "purpose": "marketing", "campaign_id": campaign.id,
+                },
             ))
             row.notification_id = notification.id
             row.status = "queued"

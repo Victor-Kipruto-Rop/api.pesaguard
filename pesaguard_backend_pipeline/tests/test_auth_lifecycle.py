@@ -1,4 +1,5 @@
 import hashlib
+import re
 import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -3627,16 +3628,18 @@ def test_verification_sends_welcome_once_and_login_alert_failure_does_not_block(
         "/auth/login",
         headers={
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/124.0",
-            "X-Forwarded-For": "203.0.113.17",
+            "X-Forwarded-For": "8.8.4.4",
             "CF-IPCountry": "KE",
         },
         json={"email": email, "password": TEST_PASSWORD, "tenant_id": tenant_id},
     )
     assert login.status_code == 200
     assert len(login_alert_calls) == 1
-    assert login_alert_calls[0]["ip_address"] == "203.0.113.17"
-    assert login_alert_calls[0]["country"] == "KE"
-    assert login_alert_calls[0]["device"] == "Chrome on Windows"
+    observation = login_alert_calls[0]["observation"]
+    assert observation.public_network_address == "8.8.4.4"
+    assert observation.reported_client == "Chrome on Windows"
+    assert "country" not in login_alert_calls[0]
+    assert login_alert_calls[0]["occurred_at"].tzinfo is not None
     assert login_alert_calls[0]["login_event_id"] == login.get_json()["session_id"]
     _clean_user_email(email, tenant_id)
 
@@ -3689,15 +3692,6 @@ def test_email_verification_lockout_sends_one_security_alert(client, monkeypatch
     assert alerts[0]["to"] == email
     assert alerts[0]["purpose"] == "email verification"
     _clean_user_email(email, tenant_id)
-
-
-def test_login_alert_device_names_cover_mobile_and_linux_user_agents():
-    assert advanced_features._login_alert_device(
-        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) Version/17.0 Mobile Safari/604.1",
-    ) == "Safari on iPhone"
-    assert advanced_features._login_alert_device(
-        "Mozilla/5.0 (X11; Linux x86_64) Firefox/124.0",
-    ) == "Firefox on Linux"
 
 
 def test_verified_account_requires_sign_in_again_after_session_expiry(client, monkeypatch):
@@ -4077,29 +4071,64 @@ def test_totp_recovery_email_and_reset_workflow(client, monkeypatch):
     )
     assert reused_recovery.status_code == 401
 
-    email_challenge = client.post("/auth/mfa/email/request", headers=headers, json={})
+    from pesaguard_backend_pipeline.communications import mailer
+    from models import MFAChallenge, MFAFactor, MFARecovery
+
+    sent = []
+
+    def capture(**payload):
+        sent.append(payload)
+        return mailer.MailResult(ok=True)
+
+    # Exercise real rendering/expiry with no transport and no returned test code.
+    with monkeypatch.context() as local:
+        local.setattr(mailer, "_send", capture)
+        local.setattr(advanced_features, "send_login_security_otp_email", mailer.send_login_security_otp_email)
+        local.setattr(advanced_features, "_is_production_environment", lambda: True)
+        email_challenge = client.post("/auth/mfa/email/request", headers=headers, json={})
     assert email_challenge.status_code == 201, email_challenge.get_data(as_text=True)
     email_body = email_challenge.get_json()
+    assert "verification_code" not in email_body
+    assert sent[-1]["subject"] == "Verify your PesaGuard MFA email"
+    assert email_body["expires_in"] == 600
+    with SessionLocal() as session:
+        email_record = session.get(MFAChallenge, email_body["challenge_id"])
+        expected_expiry = email_record.expires_at.strftime("%d %b %Y, %H:%M:%S UTC")
+    assert email_body["challenge_id"] in sent[-1]["idempotency_key"]
+    assert expected_expiry in sent[-1]["text"] and expected_expiry in sent[-1]["markup"]
     email_verified = client.post(
         "/auth/mfa/email/verify",
         headers=headers,
-        json={"challenge_id": email_body["challenge_id"], "code": email_body["verification_code"]},
+        json={"challenge_id": email_body["challenge_id"], "code": re.search(r"\b\d{6}\b", sent[-1]["text"]).group()},
     )
     assert email_verified.status_code == 200
     assert email_verified.get_json()["verified"] is True
 
-    from models import MFAFactor, MFARecovery
-
     reset_without_factor = client.post("/auth/mfa/reset/request", headers=headers, json={})
     assert reset_without_factor.status_code == 401
+    assert len(sent) == 1
 
-    reset_request = client.post(
-        "/auth/mfa/reset/request", headers=headers,
-        json={"recovery_code": enrollment_body["recovery_codes"][1]},
-    )
+    with monkeypatch.context() as local:
+        local.setattr(mailer, "_send", capture)
+        local.setattr(advanced_features, "send_login_security_otp_email", mailer.send_login_security_otp_email)
+        local.setattr(advanced_features, "_allow_test_verification_tokens", lambda: False)
+        actual_policy = advanced_features._mfa_policy_for_tenant
+        local.setattr(advanced_features, "_mfa_policy_for_tenant", lambda tenant: {**actual_policy(tenant), "challenge_ttl_seconds": 367})
+        reset_request = client.post(
+            "/auth/mfa/reset/request", headers=headers,
+            json={"recovery_code": enrollment_body["recovery_codes"][1]},
+        )
     assert reset_request.status_code == 201, reset_request.get_data(as_text=True)
     reset_body = reset_request.get_json()
-    confirmation = {"challenge_id": reset_body["challenge_id"], "code": reset_body["verification_code"]}
+    assert "verification_code" not in reset_body
+    assert sent[-1]["subject"] == "Confirm your PesaGuard MFA reset"
+    assert reset_body["expires_in"] == 367
+    with SessionLocal() as session:
+        reset_record = session.get(MFAChallenge, reset_body["challenge_id"])
+        expected_expiry = reset_record.expires_at.strftime("%d %b %Y, %H:%M:%S UTC")
+    assert reset_body["challenge_id"] in sent[-1]["idempotency_key"]
+    assert expected_expiry in sent[-1]["text"] and expected_expiry in sent[-1]["markup"]
+    confirmation = {"challenge_id": reset_body["challenge_id"], "code": re.search(r"\b\d{6}\b", sent[-1]["text"]).group()}
 
     with SessionLocal() as session:
         affected_account = session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).one()

@@ -43,6 +43,13 @@ CONTACT_SUBJECTS = (
     "Compliance inquiry",
     "Other",
 )
+SECURITY_REPORT_SUBJECTS = {
+    "Suspected vulnerability": "Security and compliance",
+    "Exposed or misused data": "Security incident",
+    "Account or credential compromise": "Security incident",
+    "Compliance inquiry": "Compliance inquiry",
+    "Other security concern": "Security and compliance",
+}
 EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 CONTACT_REPLY_DOMAIN_PATTERN = re.compile(
     r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$"
@@ -204,7 +211,19 @@ def _enqueue_contact_email(
         "support": "support ticket",
     }.get(enquiry_type, "enquiry")
     organization = values["organization"] or "Not provided"
-    if team_notification:
+    if team_notification and enquiry.source == "security_report":
+        # Staff can open the authenticated inbox by reference. Do not duplicate
+        # confidential reports, sender info or arbitrary submission metadata by email.
+        cta_text, cta_html = contact_inbox_email_action()
+        subject = f"PesaGuard security report: {enquiry.reference_number}"
+        text = f"New PesaGuard security report\n\nReference: {enquiry.reference_number}\n\n{cta_text}"
+        markup = (
+            "<h2>New PesaGuard security report</h2>"
+            f"<p>Reference: <strong>{html.escape(enquiry.reference_number)}</strong></p>"
+            + cta_html
+        )
+        reply_to = None
+    elif team_notification:
         cta_text, cta_html = contact_inbox_email_action()
         message_preview = values["message"].strip()
         if len(message_preview) > 500:
@@ -261,7 +280,10 @@ def _enqueue_contact_email(
         )
         reply_to = values["work_email"]
     else:
-        if enquiry_type == "sales":
+        if enquiry.source == "security_report":
+            subject = "Your PesaGuard security report was received"
+            acknowledgement = "Your report has been recorded for review."
+        elif enquiry_type == "sales":
             subject = "Thank you for your interest in PesaGuard"
             acknowledgement = "Your sales enquiry has been received. Our team will review the details and get back to you."
         elif enquiry_type == "support":
@@ -381,6 +403,7 @@ def create_public_contact_blueprint(
 
     @blueprint.post("/contact")
     @blueprint.post("/public/contact")
+    @blueprint.post("/security/reports")
     @rate_limit(
         max_requests_per_minute=30,
         endpoint_name="public_contact",
@@ -407,7 +430,24 @@ def create_public_contact_blueprint(
         except (ValueError, AttributeError):
             return _error("invalid_idempotency_key", "Refresh the page and try again.", 400)
 
-        values, validation_errors = _validate_payload(payload)
+        is_security_report = request.path == "/security/reports"
+        details: dict[str, str] = {}
+        if is_security_report:
+            category = _clean_text(payload.get("report_category"))
+            title = _clean_text(payload.get("subject"))
+            routing_subject = SECURITY_REPORT_SUBJECTS.get(category or "")
+            values, validation_errors = _validate_payload(
+                {**payload, "subject": routing_subject or "Security and compliance"},
+            )
+            if routing_subject is None:
+                validation_errors["report_category"] = "Choose a security category."
+            if not title or not 3 <= len(title) <= 160:
+                validation_errors["subject"] = "Use between 3 and 160 characters."
+            if payload.get("privacy_consent") is not True:
+                validation_errors["privacy_consent"] = "Confirm we may use your details to respond."
+            details = {"request_category": category or "", "report_summary": title or ""}
+        else:
+            values, validation_errors = _validate_payload(payload)
         if validation_errors:
             return _error(
                 "validation_failed",
@@ -462,7 +502,11 @@ def create_public_contact_blueprint(
             )
 
         fingerprint = hashlib.sha256(
-            json.dumps(values, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            json.dumps(
+                {"type": "security_report", "values": values, "details": details}
+                if is_security_report else values,
+                sort_keys=True, separators=(",", ":"),
+            ).encode("utf-8")
         ).hexdigest()
         session = session_factory()
         reservations: list[tuple[str, str, str]] = []
@@ -527,6 +571,7 @@ def create_public_contact_blueprint(
                     payload_fingerprint=fingerprint,
                     idempotency_client_fingerprint=client_fingerprint,
                     enquiry_type="contact",
+                    **({"source": "security_report", "details_json": details} if is_security_report else {}),
                     full_name=values["full_name"],
                     work_email=values["work_email"],
                     organization=values["organization"] or None,

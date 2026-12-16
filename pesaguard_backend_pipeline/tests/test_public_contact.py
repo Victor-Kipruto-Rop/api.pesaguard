@@ -2859,3 +2859,94 @@ def test_invalid_public_and_staff_ctas_never_leak_tracking_token_or_link_cross_e
             combined = email.message + email.metadata_json["html"]
             assert "href=" not in combined
             assert all(val not in combined for val in (details["tracking_token"], "https://admin.pesaguard.co.ke", "invalid.example"))
+
+
+def valid_security_report_payload(**overrides):
+    return valid_payload(**{
+        "report_category": "Suspected vulnerability",
+        "subject": "Synthetic report summary",
+        "message": "Synthetic confidential report body for the secure inbox.",
+        "privacy_consent": True,
+        **overrides,
+    })
+
+
+def test_web_security_report_has_private_content_and_a_reference(public_contact_client):
+    client, session_factory, _provider = public_contact_client
+    key = str(uuid.uuid4())
+    payload = valid_security_report_payload(utm_source="should-not-be-recorded-or-emailed")
+    received = post_contact(client, key, payload, path="/security/reports")
+    assert received.status_code == 201
+    reference = received.get_json()["reference"]
+    assert post_contact(client, key, payload, path="/security/reports").get_json()["reference"] == reference
+    assert post_contact(
+        client, key, {**payload, "subject": "A different summary"}, path="/security/reports",
+    ).status_code == 409
+
+    with session_factory() as session:
+        enquiry = session.query(PublicContactEnquiry).one()
+        assert enquiry.reference_number == reference
+        assert enquiry.source == "security_report"
+        assert enquiry.subject == "Security and compliance"
+        assert enquiry.details_json == {
+            "request_category": payload["report_category"],
+            "report_summary": payload["subject"],
+        }
+        assert enquiry.message == payload["message"]
+        team = session.query(CommunicationNotification).filter_by(recipient="security@example.com").one()
+        customer = session.query(CommunicationNotification).filter_by(recipient=payload["work_email"]).one()
+        assert session.query(CommunicationNotification).count() == 2
+        for notice in (team, customer):
+            mail = str(notice.metadata_json) + notice.message
+            assert reference in mail
+            assert payload["subject"] not in mail
+            assert payload["message"] not in mail
+            assert payload["utm_source"] not in mail
+        assert "http://localhost:5173/contact-inbox" in str(team.metadata_json)
+        assert f"http://localhost:3000/track-request/{reference}" in str(customer.metadata_json)
+
+
+def test_web_security_report_requires_valid_category_and_consent(public_contact_client):
+    client, session_factory, _provider = public_contact_client
+    response = post_contact(
+        client, str(uuid.uuid4()),
+        valid_security_report_payload(report_category="Billing", subject="A", privacy_consent=False),
+        path="/security/reports",
+    )
+    assert response.status_code == 400
+    assert set(response.get_json()["fields"]) == {"report_category", "subject", "privacy_consent"}
+    with session_factory() as session:
+        assert session.query(PublicContactEnquiry).count() == 0
+
+
+def test_web_security_report_fails_closed_without_a_security_recipient(public_contact_client, monkeypatch):
+    client, session_factory, _provider = public_contact_client
+    monkeypatch.delenv("PESAGUARD_SECURITY_RECIPIENT")
+    response = post_contact(client, str(uuid.uuid4()), valid_security_report_payload(), path="/security/reports")
+    assert response.status_code == 503
+    with session_factory() as session:
+        assert session.query(PublicContactEnquiry).count() == 0
+        assert session.query(CommunicationNotification).count() == 0
+
+
+@pytest.mark.parametrize("path,payload_factory", [
+    ("/support/tickets", valid_support_payload),
+    ("/sales/enquiries", valid_sales_payload),
+    ("/sales/demo-requests", valid_sales_payload),
+])
+def test_typed_contact_intake_returns_503_without_leaking_limiter_failure(
+    public_contact_client, monkeypatch, path, payload_factory,
+):
+    client, session_factory, _provider = public_contact_client
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("Fixture infrastructure details")
+
+    monkeypatch.setattr("public_sales_support._reserve_hourly_submission", unavailable)
+    response = post_contact(client, str(uuid.uuid4()), payload_factory(), path=path)
+    assert response.status_code == 503
+    assert response.get_json()["error"] == "rate_limiter_unavailable"
+    assert "Fixture infrastructure details" not in response.get_data(as_text=True)
+    with session_factory() as session:
+        assert session.query(PublicContactEnquiry).count() == 0
+        assert session.query(CommunicationNotification).count() == 0

@@ -8,6 +8,7 @@ import os
 import secrets
 import sys
 import uuid
+from datetime import UTC, datetime, timedelta
 from email.utils import parseaddr
 from pathlib import Path
 
@@ -70,10 +71,9 @@ def _send_test_messages(run_id: str) -> list[tuple[str, str, mailer.MailResult]]
             lambda: mailer.send_login_security_otp_email(
                 to=RECIPIENT,
                 code=code,
-                ip_address="203.0.113.10",
-                device="PesaGuard test runner",
                 user_id=user_id,
                 otp_window_id=f"login-2fa-{run_id}",
+                expires_at=datetime.now(UTC) + timedelta(minutes=5),
             ),
         ),
         (
@@ -101,9 +101,7 @@ def _send_test_messages(run_id: str) -> list[tuple[str, str, mailer.MailResult]]
                 to=RECIPIENT,
                 user_id=user_id,
                 login_event_id=run_id,
-                ip_address="203.0.113.10",
-                country="TEST",
-                device="PesaGuard test runner",
+
             ),
         ),
         (

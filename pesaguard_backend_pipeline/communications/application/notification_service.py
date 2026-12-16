@@ -14,6 +14,7 @@ from ..models import CommunicationConsent, CommunicationPreference
 from ..domain import is_allowed_now
 from ..outbox import enqueue_notification
 from ..core.state_machine import transition
+from ..marketing_email import is_marketing_email, prepare_marketing_request
 
 
 class NotificationService:
@@ -28,7 +29,10 @@ class NotificationService:
         if not request.idempotency_key:
             raise ValueError("idempotency_key is required for notification delivery")
         purpose = str(request.variables.get("purpose", "transactional"))
-        if purpose == "marketing":
+        marketing = is_marketing_email(request.channel, request.template_id, request.variables)
+        if marketing:
+            request = prepare_marketing_request(self.session, request)
+        elif purpose == "marketing":
             consent = self.session.query(CommunicationConsent).filter_by(
                 tenant_id=request.tenant_id, recipient=request.recipient, channel=request.channel.value, granted=1,
             ).one_or_none()
@@ -61,7 +65,7 @@ class NotificationService:
             priority=request.priority.value,
             status=NotificationStatus.QUEUED.value,
             idempotency_key=request.idempotency_key,
-            provider=self.provider.name,
+            provider="centralized_email" if marketing else self.provider.name,
             correlation_id=request.correlation_id,
             trace_id=request.trace_id,
             metadata_json=metadata,
@@ -73,6 +77,8 @@ class NotificationService:
         return notification
 
     def send(self, request: NotificationRequest, *, cost: dict[str, Any] | None = None, latency_ms: int | None = None) -> CommunicationNotification:
+        if is_marketing_email(request.channel, request.template_id, request.variables):
+            raise ValueError("marketing email must use the consent-checked outbox")
         if not request.idempotency_key:
             raise ValueError("idempotency_key is required for notification delivery")
         existing = self.session.query(CommunicationNotification).filter_by(

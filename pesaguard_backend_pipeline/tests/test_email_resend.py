@@ -154,9 +154,7 @@ def test_welcome_and_new_login_mailers_use_deterministic_keys_and_context(monkey
         to="alex@example.test",
         user_id="user-7",
         login_event_id="session-9",
-        ip_address="203.0.113.9",
-        country="KE",
-        device="Chrome on Windows",
+        observation=mailer.SecurityNoticeObservation("8.8.4.4", "Chrome on Windows"),
         occurred_at=datetime(2026, 11, 26, 2, 30, 0, tzinfo=UTC),
     )
 
@@ -167,7 +165,7 @@ def test_welcome_and_new_login_mailers_use_deterministic_keys_and_context(monkey
     assert captured[1].idempotency_key == "login-alert/user-7/session-9"
     assert captured[0].variables["from_email"] == "PesaGuard <welcome@pesaguard.co.ke>"
     assert captured[1].variables["from_email"] == "PesaGuard Security <security@pesaguard.co.ke>"
-    assert all(value in captured[1].message for value in ("203.0.113.9", "KE", "Chrome on Windows"))
+    assert all(value in captured[1].message for value in ("8.8.4.4", "Client-reported browser/platform", "Chrome on Windows"))
     assert "26 Nov 2026, 02:30:00 UTC" in captured[1].message
     assert "26 Nov 2026, 05:30:00 EAT" in captured[1].message
     assert "Review active sessions" in captured[1].variables["html"]
@@ -534,6 +532,10 @@ def test_explicit_smtp_diagnostic_bypasses_resend(monkeypatch):
     assert result.provider == "smtp"
     assert result.fallback_used is False
     assert len(calls) == 1
+    request = calls[0]
+    assert request.variables["subject"].startswith("[TEST ONLY] ")
+    assert "Synthetic delivery check" in request.message
+    assert "Synthetic delivery check" in request.variables["html"]
 
 
 def test_resend_failure_uses_smtp_with_same_otp_and_idempotency_key(monkeypatch, caplog):
@@ -697,8 +699,7 @@ def test_last_auth_delivery_errors_preserve_sanitized_provider_details(monkeypat
             {
                 "to": "alex@example.test",
                 "code": "483921",
-                "ip_address": "192.0.2.1",
-                "device": "test device",
+                "expires_at": datetime(2026, 11, 26, tzinfo=UTC),
                 "user_id": "user-7",
                 "otp_window_id": "window-login",
             },
@@ -822,7 +823,6 @@ def test_email_action_buttons_use_registered_dashboard_routes_and_match_plain_te
     )
     mailer.send_new_login_detected_email(
         to="person@example.test", user_id="user-1", login_event_id="event-3",
-        ip_address="203.0.113.1", country="KE", device="Chrome",
     )
     mailer.send_password_changed_email(to="person@example.test", user_id="user-1", event_id="event-4")
     mailer.send_credentials_changed_email(

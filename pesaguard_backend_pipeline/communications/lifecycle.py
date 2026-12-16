@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import html
 import os
 import re
 import uuid
@@ -25,6 +24,7 @@ from .core.enums import CommunicationChannel, CommunicationPriority
 from .core.exceptions import PermanentCommunicationError
 from .core.interfaces import NotificationRequest
 from .mailer import EmailEvent, _email_action_button, _layout
+from .marketing_email import LIFECYCLE_MARKETING_PURPOSE, UNSUBSCRIBE_FIELD, render_optional_email
 from .models import CommunicationNotification
 from .providers.email import CentralizedTransactionalEmailProvider
 
@@ -293,22 +293,27 @@ def _enqueue(session, account, name: str, episode: str) -> bool:
     if not cta:
         return False
     unsub = unsubscribe_url(account) if rule.marketing else ""
-    if rule.marketing and not unsub:
+    if rule.marketing and not unsub.startswith("https://"):
+        # The email header, unlike a manually visited local route, requires HTTPS.
         return False
-    keep = f"\n\nUnsubscribe from optional PesaGuard emails: {unsub}" if unsub else ""
-    footer = f'<p><a href="{html.escape(unsub, quote=True)}">Unsubscribe from optional emails</a></p>' if unsub else ""
-    text = f"{rule.copy}\n\n{rule.button}: {cta}{keep}"
-    markup = _layout(rule.heading, f"<p>{html.escape(rule.copy)}</p>"
-                     + _email_action_button(rule.button, cta) + footer, preheader=rule.copy,
-                     eyebrow="Product tips" if rule.marketing else "Account reminder")
+    text = f"{rule.copy}\n\n{rule.button}: {cta}"
+    action = _email_action_button(rule.button, cta)
+    if rule.marketing:
+        text, markup = render_optional_email(
+            rule.heading, rule.copy, text=text, unsubscribe=unsub,
+            action_html=action, eyebrow="Product tips",
+        )
+    else:
+        markup = _layout(rule.heading, f"<p>{rule.copy}</p>" + action,
+                         preheader=rule.copy, eyebrow="Account reminder")
     variables = {
-        "purpose": "LIFECYCLE_MARKETING" if rule.marketing else EmailEvent.ONBOARDING_SAVED_REMINDER.value,
+        "purpose": LIFECYCLE_MARKETING_PURPOSE if rule.marketing else EmailEvent.ONBOARDING_SAVED_REMINDER.value,
         "subject": f"PesaGuard | {rule.heading}", "html": markup, "text": text,
         "lifecycle_episode": episode,
         "lifecycle_cta": cta,
     }
     if unsub:
-        variables["lifecycle_unsubscribe"] = unsub
+        variables[UNSUBSCRIBE_FIELD] = unsub
     NotificationService(session, provider).enqueue(NotificationRequest(
         tenant_id=account.tenant_id, recipient=recipient, message=text,
         channel=CommunicationChannel.EMAIL, priority=CommunicationPriority.LOW,

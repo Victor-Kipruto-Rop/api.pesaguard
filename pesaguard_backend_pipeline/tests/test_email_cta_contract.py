@@ -1,7 +1,8 @@
 """Render real user email producers across every supported runtime; never send."""
+
 import html
 import re
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -46,7 +47,7 @@ def test_account_application_html_and_text_point_to_actual_same_stage_actions(st
         (lambda: mailer.send_password_reset_email(**recipient, reset_id="reset", reset_url=f"{app}/reset-password?token={DEMO_TOKEN}"), {f"{app}/reset-password?token={DEMO_TOKEN}"}),
         (lambda: mailer.send_team_invite_email(to=recipient["to"], invitation_id="invite", workspace_name="Test", invited_by="Test",
                                              invite_url=f"{app}/accept-invite?token={DEMO_TOKEN}"), {f"{app}/accept-invite?token={DEMO_TOKEN}"}),
-        (lambda: mailer.send_new_login_detected_email(**recipient, login_event_id="login", ip_address="192.0.2.24", country="KE", device="Test"),
+        (lambda: mailer.send_new_login_detected_email(**recipient, login_event_id="login"),
          {app + "/login?next=%2Factive-sessions", app + "/forgot-password"}),
         (lambda: mailer.send_password_changed_email(**recipient, event_id="password"), {app + "/login?next=%2Fsecurity", app + "/forgot-password"}),
         (lambda: mailer.send_credentials_changed_email(**recipient, event_id="credentials", credential_label="Test"), {app + "/login?next=%2Fsecurity", app + "/forgot-password"}),
@@ -54,7 +55,7 @@ def test_account_application_html_and_text_point_to_actual_same_stage_actions(st
         (lambda: mailer.send_verification_otp_email(**recipient, code="123456", expires_in_minutes=5, otp_window_id="verify"), set()),
         (lambda: mailer.send_resend_otp_email(**recipient, code="123456", expires_in_minutes=5, otp_window_id="resend"), set()),
         (lambda: mailer.send_password_reset_otp_email(**recipient, code="123456", expires_in_minutes=5, otp_window_id="reset-code"), set()),
-        (lambda: mailer.send_login_security_otp_email(**recipient, code="123456", ip_address="192.0.2.24", device="Test", otp_window_id="login-code"), set()),
+        (lambda: mailer.send_login_security_otp_email(**recipient, code="123456", otp_window_id="login-code", expires_at=datetime(2026, 11, 26, tzinfo=UTC)), set()),
         (lambda: mailer.send_request_tracking_otp_email(to=recipient["to"], code="123456", reference="PG-SYNTHETIC", challenge_id="track"), set()),
         (lambda: mailer.send_excess_otp_attempts_email(**recipient, challenge_id="code", purpose="sign-in"), set()),
         (lambda: mailer.send_access_updated_email(**recipient, organization_id="org", event_id="removed",

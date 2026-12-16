@@ -165,6 +165,7 @@ from pesaguard_backend_pipeline.communications.mailer import (
     send_welcome_onboarding_email,
     send_team_invite_email,
 )
+from pesaguard_backend_pipeline.communications.security_notice import SecurityNoticeObservation
 from pesaguard_backend_pipeline.security_helpers import (
     get_client_ip,
     is_trusted_proxy_request,
@@ -607,52 +608,18 @@ def _trusted_location_from_request() -> Dict[str, Any]:
     return location
 
 
-def _login_alert_country() -> str:
-    if (
-        os.getenv("PESAGUARD_TRUST_GEO_HEADERS", "0").strip().lower()
-        not in {"1", "true", "yes"}
-        or not is_trusted_proxy_request(request)
-    ):
-        return "Unknown"
-    for header in ("CF-IPCountry", "X-Vercel-IP-Country", "X-Geo-Country"):
-        country = request.headers.get(header, "").strip().upper()
-        if re.fullmatch(r"[A-Z]{2}", country) and country != "XX":
-            return country
-    return "Unknown"
-
-
-def _login_alert_device(user_agent: Optional[str]) -> str:
-    browser, operating_system = _browser_and_os(user_agent)
-    user_agent_lower = (user_agent or "").lower()
-    if "iphone" in user_agent_lower:
-        operating_system = "iPhone"
-    elif "ipad" in user_agent_lower:
-        operating_system = "iPad"
-    if browser != "Unknown browser":
-        return f"{browser} on {operating_system}" if operating_system != "Unknown OS" else browser
-    if operating_system in {"iOS", "iPadOS", "Android"}:
-        return f"{operating_system} device"
-    if operating_system != "Unknown OS":
-        return f"{operating_system} Workstation"
-    return "Unknown device"
-
-
 def _send_login_detected_alert_for_email(user_id: str, email: Optional[str], login_session_id: str) -> None:
     email = str(email or "").strip()
     if not email:
         return
-    ip_address = get_client_ip(request) or "Unknown"
-    try:
-        ip_address = str(ipaddress.ip_address(ip_address))
-    except ValueError:
-        ip_address = "Unknown"
     result = send_new_login_detected_email(
         to=email,
         user_id=user_id,
         login_event_id=login_session_id,
-        ip_address=ip_address,
-        country=_login_alert_country(),
-        device=_login_alert_device(request.headers.get("User-Agent")),
+        observation=SecurityNoticeObservation.from_request_values(
+            resolved_ip=get_client_ip(request),
+            user_agent=request.headers.get("User-Agent"),
+        ),
         occurred_at=_now_utc(),
     )
     if not result.ok:
@@ -3729,11 +3696,9 @@ def _start_login_email_mfa_challenge(
         delivered = send_login_security_otp_email(
             to=account.email or "",
             code=code,
-            ip_address=get_client_ip(request) or "unknown",
-            device=request.headers.get("User-Agent", "Unknown device")[:160],
             user_id=account.id,
             otp_window_id=challenge.id,
-            expires_in_minutes=5,
+            expires_at=challenge.expires_at,
         )
         if not delivered.ok:
             challenge.consumed_at = datetime.now(timezone.utc)
@@ -15012,13 +14977,14 @@ def request_mfa_email_verification_route():
             return _api_error("email_unavailable", "No verified email is available for this account.", 400)
         code = f"{secrets.randbelow(1_000_000):06d}"
         challenge_id = f"mfa_email_{uuid.uuid4().hex[:12]}"
+        expires_at = _now_utc() + timedelta(minutes=10)
         session.add(MFAChallenge(
             id=challenge_id,
             user_id=account.id,
             tenant_id=account.tenant_id,
             code_hash=hashlib.sha256(code.encode("utf-8")).hexdigest(),
             status="pending",
-            expires_at=_now_utc() + timedelta(minutes=10),
+            expires_at=expires_at,
             attempts=0,
         ))
         session.commit()
@@ -15026,11 +14992,10 @@ def request_mfa_email_verification_route():
             mail_result = send_login_security_otp_email(
                 to=account.email,
                 code=code,
-                ip_address=get_client_ip(request) or "unknown",
-                device=request.headers.get("User-Agent", "Unknown device")[:160],
                 user_id=account.id,
                 otp_window_id=challenge_id,
-                expires_in_minutes=10,
+                expires_at=expires_at,
+                action="mfa_email_verification",
             )
             delivered, delivery_error = mail_result.ok, mail_result.error_code
             if not delivered:
@@ -15166,6 +15131,7 @@ def request_mfa_reset_route():
         challenge_id = f"mfa_reset_{uuid.uuid4().hex}"
         expires_in = min(actor_policy["challenge_ttl_seconds"], 900)
         test_code_allowed = _allow_test_verification_tokens()
+        expires_at = _now_utc() + timedelta(seconds=expires_in)
         session.add(MFAChallenge(
             id=challenge_id, user_id=account.id, tenant_id=account.tenant_id,
             challenge_type=_MFA_RESET_CHALLENGE_TYPE,
@@ -15178,7 +15144,7 @@ def request_mfa_reset_route():
                 "target_email": account.email,
             },
             status="pending" if test_code_allowed else "delivery_pending",
-            expires_at=_now_utc() + timedelta(seconds=expires_in), attempts=0,
+            expires_at=expires_at, attempts=0,
         ))
         recipient = account.email
         account_id = account.id
@@ -15186,9 +15152,8 @@ def request_mfa_reset_route():
 
     if not test_code_allowed:
         result = send_login_security_otp_email(
-            to=recipient, code=code, ip_address=get_client_ip(request) or "unknown",
-            device="MFA reset", user_id=account_id, otp_window_id=challenge_id,
-            expires_in_minutes=(expires_in + 59) // 60,
+            to=recipient, code=code, user_id=account_id, otp_window_id=challenge_id,
+            expires_at=expires_at, action="mfa_reset",
         )
         with SessionLocal() as session:
             challenge = session.get(MFAChallenge, challenge_id)

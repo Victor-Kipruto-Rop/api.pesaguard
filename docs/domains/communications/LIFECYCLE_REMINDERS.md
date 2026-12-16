@@ -78,3 +78,32 @@ the worker-only bootstrap, which does not require a JWT key.
 
 See Render's [Blueprint YAML reference](https://render.com/docs/blueprint-spec#setting-environment-variables)
 and [Environment Variables and Secrets](https://render.com/docs/configure-environment-variables).
+
+### Optional email and the unsubscribe action
+
+The optional lifecycle inventory is **getting started**, **30-day check-in** and
+**60-day check-in**. The existing email campaign queue uses the same visible
+unsubscribe button, plaintext link and one-click headers whenever it is used.
+This does not turn on campaign scheduling or turn a public sales enquiry into
+a mailing-list entry. Security, account, application, support, billing and
+incident mail do not gain a marketing footer; independently opted-in public
+status announcements keep their own status subscription controls.
+
+Marketing requires a verified active account, confirmed workspace access and
+the user's personal opt-in. Campaigns also require an approved matching
+campaign and explicit recipient consent for marketing. The worker checks these
+facts, the current destination and the same consent-bound unsubscribe URL
+again before delivery and retry. Withdrawal, consent replacement or a stale or
+incomplete envelope cancels delivery. Transactional SMTP is not a marketing
+fallback. Marketing cannot be submitted through the generic transactional
+email endpoint.
+
+[RFC 8058](https://www.rfc-editor.org/rfc/rfc8058.html#section-3.1) requires
+HTTPS and DKIM coverage of both unsubscribe headers. The local HTTP unsubscribe
+landing remains usable for route tests but cannot appear in outgoing one-click
+email; use a synthetic HTTPS origin and stub provider in tests. The link in the
+message opens a confirmation page; pressing unsubscribe there or sending the
+receiver's one-click POST revokes optional email without signing in. Opening a
+GET does not unsubscribe. Before any separately approved real deployment that
+enables optional email, verify the delivered DKIM signature covers
+`List-Unsubscribe` and `List-Unsubscribe-Post` in a controlled test mailbox.

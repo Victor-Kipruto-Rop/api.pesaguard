@@ -8,6 +8,7 @@ from .core.enums import CommunicationChannel, CommunicationPriority
 from .core.interfaces import NotificationRequest
 from .providers.factory import build_sms_provider, build_default_provider_for_channel
 from .mailer import reply_to_address, sender_address
+from .marketing_email import is_marketing_email
 
 
 def create_webhook_blueprint(
@@ -59,6 +60,13 @@ def create_webhook_blueprint(
         session = session_factory()
         try:
             priority = CommunicationPriority(str(payload.get("priority", "normal")).lower())
+            variables = payload.get("variables") or {}
+            if not isinstance(variables, dict):
+                return jsonify({"error": {"code": "INVALID_REQUEST", "message": "variables must be an object."}}), 400
+            if any(is_marketing_email(CommunicationChannel.EMAIL, payload.get("template_id"), candidate) for candidate in
+                   (variables, {"purpose": payload.get("purpose")})):
+                return jsonify({"error": {"code": "MARKETING_REQUIRES_CAMPAIGN",
+                    "message": "Optional marketing must use the consent-checked campaign workflow."}}), 400
             provider = (
                 email_provider_factory()
                 if email_provider_factory is not None
@@ -66,9 +74,6 @@ def create_webhook_blueprint(
             )
             if getattr(provider, "name", None) not in {"resend", "smtp"}:
                 raise RuntimeError("Application email delivery requires the configured SMTP or Resend provider.")
-            variables = payload.get("variables") or {}
-            if not isinstance(variables, dict):
-                return jsonify({"error": {"code": "INVALID_REQUEST", "message": "variables must be an object."}}), 400
             # Sender identity and provider are deployment-controlled.
             variables = {
                 key: value

@@ -336,13 +336,24 @@ def create_public_sales_support_blueprint(
                 ):
                     return _error("idempotency_key_conflict", "Refresh the page and try again.", 409)
             else:
-                reserved, retry_after = _reserve_hourly_submission(
-                    hourly_limiter,
-                    client_ip=client_ip,
-                    email=values["work_email"],
-                    idempotency_key=idempotency_key,
-                    enquiry_type=enquiry_type,
-                )
+                try:
+                    reserved, retry_after = _reserve_hourly_submission(
+                        hourly_limiter,
+                        client_ip=client_ip,
+                        email=values["work_email"],
+                        idempotency_key=idempotency_key,
+                        enquiry_type=enquiry_type,
+                    )
+                except RuntimeError as error:
+                    current_app.logger.error(
+                        "Public %s hourly rate limiter is unavailable (%s).",
+                        enquiry_type, type(error).__name__,
+                    )
+                    return _error(
+                        "rate_limiter_unavailable",
+                        "Submission protection is temporarily unavailable. Please try again.",
+                        503,
+                    )
                 if reserved is None:
                     response = jsonify({
                         "success": False,

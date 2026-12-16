@@ -13,6 +13,7 @@ from ..core.interfaces import (
     ProviderMessage,
 )
 from ..core.exceptions import PermanentCommunicationError, TransientCommunicationError
+from ..marketing_email import UNSUBSCRIBE_FIELD, is_marketing_email, marketing_headers
 from .factory import configured_email_provider_name
 from .resend import ResendEmailProvider
 from .router import ProviderRouter
@@ -69,12 +70,14 @@ class CentralizedTransactionalEmailProvider:
 
         send_email = self._send_email or send_transactional_email
         delivery_options: dict[str, Any] = {}
-        unsubscribe = variables.get("lifecycle_unsubscribe")
-        if purpose == "LIFECYCLE_MARKETING" and isinstance(unsubscribe, str) and unsubscribe:
-            delivery_options["headers"] = {
-                "List-Unsubscribe": f"<{unsubscribe}>",
-                "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
-            }
+        marketing = is_marketing_email(request.channel, request.template_id, variables)
+        if marketing:
+            try:
+                delivery_options["headers"] = marketing_headers(variables.get(UNSUBSCRIBE_FIELD), text, markup)
+            except ValueError as exc:
+                raise PermanentCommunicationError(
+                    "marketing unsubscribe action is required", code="MARKETING_UNSUBSCRIBE_REQUIRED",
+                ) from exc
         result = send_email(
             to=self.validate_recipient(request.channel, request.recipient),
             subject=subject,
@@ -84,7 +87,7 @@ class CentralizedTransactionalEmailProvider:
             idempotency_key=request.idempotency_key,
             **delivery_options,
         )
-        if result.ok and result.message_id and result.provider in {"resend", "smtp"}:
+        if result.ok and result.message_id and result.provider in ({"resend"} if marketing else {"resend", "smtp"}):
             return ProviderMessage(
                 provider=result.provider,
                 provider_message_id=result.message_id,

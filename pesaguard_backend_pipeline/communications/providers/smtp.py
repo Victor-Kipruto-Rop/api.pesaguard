@@ -232,6 +232,12 @@ class SMTPEmailProvider(ProviderAdapter):
             raise
 
     def _send(self, request: NotificationRequest) -> ProviderMessage:
+        from ..marketing_email import is_marketing_email
+
+        if is_marketing_email(request.channel, request.template_id, request.variables):
+            raise PermanentCommunicationError(
+                "marketing email cannot use transactional SMTP", code="MARKETING_TRANSPORT_UNSUPPORTED",
+            )
         recipient = self.validate_recipient(request.channel, request.recipient)
         configuration_error = smtp_configuration_error()
         if configuration_error:

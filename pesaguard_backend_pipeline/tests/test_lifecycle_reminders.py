@@ -25,6 +25,7 @@ def sessions(monkeypatch):
                 "PESAGUARD_APP_URL", "PESAGUARD_EMAIL_APP_ORIGIN", "PESAGUARD_EMAIL_API_ORIGIN"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "test")
+    monkeypatch.setenv("PESAGUARD_LIFECYCLE_API_ORIGIN", "https://localhost:5001")
     monkeypatch.setenv("PESAGUARD_LIFECYCLE_UNSUBSCRIBE_KEY", "test-secret-only-" * 4)
     from sqlalchemy.pool import StaticPool
     engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
@@ -231,7 +232,7 @@ def test_marketing_needs_confirmed_activation_and_only_the_dedicated_key(session
         note, = notifications(db)
         assert "http://localhost:5173/dashboard" in note.message
         assert 'data-pesaguard-email-shell="1"' in note.metadata_json["html"]
-        assert "http://localhost:5001/auth/email/marketing/unsubscribe?" in note.message
+        assert "https://localhost:5001/auth/email/marketing/unsubscribe?" in note.message
         seed_application(db, org.tenant_id, org.id, user.id, status="SUBMITTED",
                          created_at=NOW + timedelta(seconds=1))
         db.flush()
@@ -281,8 +282,8 @@ assert "pesaguard_backend_pipeline.auth_rbac" not in sys.modules
 
 
 @pytest.mark.parametrize("runtime,app_origin,api_origin", [
-    ("development", "http://localhost:5173", "http://localhost:5001"),
-    ("test", "http://localhost:5173", "http://localhost:5001"),
+    ("development", "http://localhost:5173", "https://localhost:5001"),
+    ("test", "http://localhost:5173", "https://localhost:5001"),
     ("staging", "https://app.staging.pesaguard.co.ke", "https://api.staging.pesaguard.co.ke"),
     ("production", "https://app.pesaguard.co.ke", "https://api.pesaguard.co.ke"),
 ])
@@ -291,6 +292,7 @@ def test_all_lifecycle_message_links_are_runtime_scoped(sessions, monkeypatch, r
     from urllib.parse import urlsplit
 
     monkeypatch.setenv("PESAGUARD_ENVIRONMENT", runtime)
+    monkeypatch.setenv("PESAGUARD_LIFECYCLE_API_ORIGIN", api_origin)
     with sessions() as session:
         account, _ = seed(session, consent=90)
         for name, rule in lifecycle._RULES.items():
@@ -332,6 +334,7 @@ def test_all_lifecycle_message_links_are_runtime_scoped(sessions, monkeypatch, r
 ])
 def test_invalid_staging_override_does_not_enqueue_cross_environment_mail(sessions, monkeypatch, surface, wrong):
     monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "staging")
+    monkeypatch.setenv("PESAGUARD_LIFECYCLE_API_ORIGIN", "https://api.staging.pesaguard.co.ke")
     monkeypatch.setenv(f"PESAGUARD_LIFECYCLE_{surface}_ORIGIN", wrong)
     with sessions() as session:
         seed(session, consent=90)
@@ -347,6 +350,7 @@ def test_staged_unsubscribe_url_hits_actual_asgi_route_without_login(sessions, m
     from pesaguard_backend_pipeline import fastapi_app
 
     monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "staging")
+    monkeypatch.setenv("PESAGUARD_LIFECYCLE_API_ORIGIN", "https://api.staging.pesaguard.co.ke")
     caplog.set_level("WARNING", logger="httpx")
     # Flask may have been registered through the top-level compatibility module
     # first; inject the test DB into the actual mounted endpoint's factory.

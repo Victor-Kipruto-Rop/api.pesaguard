@@ -120,7 +120,8 @@ idempotency key. Configure both transports in the deployment secret store:
 
 `PESAGUARD_EMAIL_DIAGNOSTIC_PROVIDER` is for isolated diagnostics only. Leave
 it unset in production so normal Resend-primary, SMTP-fallback delivery runs;
-setting it to `resend` or `smtp` intentionally pins a single provider.
+setting it to `resend` or `smtp` intentionally pins a single provider and labels
+all diagnostic email examples TEST ONLY in the subject and both body formats.
 
 ```dotenv
 PESAGUARD_EMAIL_PROVIDER=resend
