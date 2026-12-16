@@ -37,7 +37,7 @@ STATUS_SITE_URL = "https://status.pesaguard.co.ke/"
 EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 TOKEN_TTL = timedelta(hours=24)
 SITE_PROBES = (
-    ("api-performance", "API Performance & Availability", "https://api.pesaguard.co.ke/livez"),
+    ("api-performance", "API Performance & Availability", "https://api.pesaguard.co.ke/auth/sign-in/options"),
     ("public-website", "Public Website", "https://www.pesaguard.co.ke/"),
     ("tenant-dashboard", "Tenant Dashboard", "https://app.pesaguard.co.ke/"),
     ("developer-platform", "Developer Platform", "https://docs.pesaguard.co.ke/"),
@@ -59,6 +59,14 @@ def _probe_site(service_id: str, name: str, url: str) -> dict[str, Any]:
         try:
             if 200 <= response.status_code < 400:
                 status = "degraded" if latency_ms > 1000 else "operational"
+                if service_id == "api-performance":
+                    try:
+                        body = response.json()
+                        if (not isinstance(body, dict) or body.get("password_enabled") is not True
+                                or body.get("mfa") is not True):
+                            status = "degraded"
+                    except ValueError:
+                        status = "degraded"
             elif response.status_code == 429:
                 status = "degraded"
             elif response.status_code >= 500:
@@ -75,7 +83,7 @@ def _probe_site(service_id: str, name: str, url: str) -> dict[str, Any]:
         "status": status,
         "latency": latency_ms,
         "description": (
-            "External API availability and response latency."
+            "Public authentication route availability, response contract, and latency."
             if service_id == "api-performance"
             else "Public HTTP reachability check from the PesaGuard API."
         ),
