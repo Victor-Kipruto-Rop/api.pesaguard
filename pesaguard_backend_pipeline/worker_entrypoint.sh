@@ -28,5 +28,5 @@ exec rq worker \
   --path /app \
   --path /app/pesaguard_backend_pipeline \
   --url "${REDIS_URL}" \
-  --worker-class rq.Worker \
+  --worker-class pesaguard.workers.status_reporting_rq.StatusReportingWorker \
   ${RQ_QUEUES}

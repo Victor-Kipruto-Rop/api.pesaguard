@@ -38,10 +38,11 @@ def _queue_names() -> dict[str, tuple[str, ...]]:
     }
 
 
-def _collect() -> dict[str, str]:
+def _collect() -> dict[str, dict[str, str]]:
     from rq import Queue, Worker
     from rq.registry import FailedJobRegistry, StartedJobRegistry
     from pesaguard.infrastructure.cache.redis import create_redis_client
+    from pesaguard.workers.status_reporting_rq import progress_key
 
     connection = create_redis_client(
         os.getenv("REDIS_URL", "redis://localhost:6379/0"),
@@ -49,34 +50,53 @@ def _collect() -> dict[str, str]:
         socket_timeout=1,
     )
     workers = Worker.all(connection=connection)
+    redis_now = int(connection.time()[0])
     subscribed: dict[str, list[Any]] = {}
     for worker in workers:
         for name in worker.queue_names():
             subscribed.setdefault(name, []).append(worker)
     names_by_service = _queue_names()
-    queue_states: dict[str, str] = {}
+    queue_states: dict[str, tuple[str, int]] = {}
     for name in set().union(*names_by_service.values()):
         queue = Queue(name=name, connection=connection)
         pending = queue.count
         failed = FailedJobRegistry(queue=queue).count
         started = StartedJobRegistry(queue=queue).count
+        progress = connection.hgetall(progress_key(name))
+        try:
+            last_success = int(progress.get(b"last_success_at", 0))
+            last_failure = int(progress.get(b"last_failure_at", 0))
+        except (TypeError, ValueError):
+            last_success = last_failure = 0
+        recent_success = last_success > 0 and 0 <= redis_now - last_success <= 120
+        recent_failure = last_failure > 0 and 0 <= redis_now - last_failure <= 300
         queue_workers = subscribed.get(name, [])
         if not queue_workers:
             state = "outage"
-        elif failed or pending > 100:
+        elif failed or recent_failure or pending > 100:
             state = "degraded"
-        elif pending or started or not any(worker.get_state() == "idle" for worker in queue_workers):
+        elif pending:
             state = "unknown"
+        elif started or not any(worker.get_state() == "idle" for worker in queue_workers):
+            state = "operational" if recent_success else "unknown"
         else:
             state = "operational"
-        queue_states[name] = state
+        observed_seconds = last_success if state == "operational" and (started or not any(
+            worker.get_state() == "idle" for worker in queue_workers
+        )) else redis_now
+        queue_states[name] = (state, observed_seconds)
     result = {}
     for service_id, names in names_by_service.items():
-        states = {queue_states[name] for name in names}
-        result[service_id] = next(
+        states = {queue_states[name][0] for name in names}
+        status = next(
             (state for state in ("outage", "degraded", "unknown") if state in states),
             "operational",
         )
+        observed_seconds = min(queue_states[name][1] for name in names) if status == "operational" else redis_now
+        result[service_id] = {
+            "status": status,
+            "observedAt": datetime.fromtimestamp(observed_seconds, timezone.utc).isoformat().replace("+00:00", "Z"),
+        }
     return result
 
 
@@ -106,9 +126,10 @@ def attach_rq_evidence(payload: dict[str, Any], health: dict[str, Any]) -> dict[
             observed_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
             _cache["observed_at"] = observed_at
     by_id = {service.get("id"): service for service in payload.get("services", []) if isinstance(service, dict)}
-    for service_id, status in result.items():
+    for service_id, evidence in result.items():
         service = by_id.get(service_id)
         if service is not None:
+            status = evidence["status"] if isinstance(evidence, dict) else evidence
             heartbeat_status = service.get("status")
             if heartbeat_status == "outage":
                 status = "outage"
@@ -118,5 +139,5 @@ def attach_rq_evidence(payload: dict[str, Any], health: dict[str, Any]) -> dict[
                 status = "unknown"
             service["status"] = status
             service["evidenceSource"] = "rq-queue"
-            service["observedAt"] = observed_at
+            service["observedAt"] = evidence.get("observedAt", observed_at) if isinstance(evidence, dict) else observed_at
     return payload
