@@ -161,6 +161,27 @@ def test_cached_daraja_evidence_keeps_its_actual_observation_time(public_status_
     assert measurement["verified"] is False
 
 
+@pytest.mark.parametrize("dependency", ["database", "redis", "kafka", "daraja"])
+def test_dependency_failure_is_reflected_in_public_measurements(public_status_client, dependency):
+    client, health, _, _ = public_status_client
+    health["checks"][dependency]["status"] = "failed"
+    response = client.get("/public/status")
+    assert response.status_code == 503
+    body = response.get_json()
+    measurement = next(item for item in body["measurements"] if item["id"] == dependency)
+    assert measurement["status"] == "outage"
+    assert measurement["verified"] is True
+    assert body["overall"]["status"] != "operational"
+    affected = {
+        "database": "core-api",
+        "redis": "core-api",
+        "kafka": "payment-processing",
+        "daraja": "payment-processing",
+    }[dependency]
+    category = next(item for item in body["services"] if item["id"] == affected)
+    assert category["status"] != "operational"
+
+
 def test_public_status_probe_urls_use_canonical_domains():
     assert public_status.STATUS_SITE_URL == "https://status.pesaguard.co.ke/"
     probe_urls = {url for _, _, url in public_status.SITE_PROBES}
