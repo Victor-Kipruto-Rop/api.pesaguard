@@ -9001,7 +9001,7 @@ def submit_onboarding_verification():
                     "type": "organization_evidence",
                     "status": "review_required",
                     "required": True,
-                    "message": "Organization evidence is awaiting review.",
+                    "message": "Organization evidence is ready for review after you submit your application.",
                 }],
                 "created_at": submitted_at,
                 "updated_at": submitted_at,
@@ -9021,8 +9021,18 @@ def submit_onboarding_verification():
         return _api_error("verification_submission_failed", "Organization verification could not be submitted. Try again.", 503)
 
 
+def _submitted_onboarding_verification_accounts(session, tenant_id: str):
+    from pesaguard.modules.onboarding.formal_review import organization_has_current_formal_application
+
+    return session.query(UserAccount).filter_by(tenant_id=tenant_id).filter(
+        organization_has_current_formal_application(
+            UserAccount.tenant_id, UserAccount.attributes["organization_id"].as_string(),
+        ),
+    )
+
+
 def _find_onboarding_review_job(session, tenant_id: str, job_id: str, *, lock: bool = False):
-    query = session.query(UserAccount).filter_by(tenant_id=tenant_id)
+    query = _submitted_onboarding_verification_accounts(session, tenant_id)
     if lock:
         query = query.with_for_update()
     for account in query.all():
@@ -9045,7 +9055,7 @@ def list_onboarding_verification_reviews():
         return _api_error("invalid_pagination", "Use a valid review queue limit and offset.", 400)
     items = []
     with SessionLocal() as session:
-        for account in session.query(UserAccount).filter_by(tenant_id=tenant_id).all():
+        for account in _submitted_onboarding_verification_accounts(session, tenant_id).all():
             attributes = dict(account.attributes or {})
             verification = attributes.get("organization_verification", {})
             if not isinstance(verification, dict) or verification.get("status") != "review_required":
