@@ -5078,10 +5078,6 @@ class _OnboardingEvidenceEmailQueueError(RuntimeError):
     pass
 
 
-class _OnboardingReviewTeamNotificationUnavailable(RuntimeError):
-    pass
-
-
 def _validated_onboarding_evidence_upload(upload):
     if upload is None:
         return None, ("missing_document", "Choose a file to upload.", 400)
@@ -5546,8 +5542,6 @@ def _queue_onboarding_application_admin_notification(
             ),
         },
     )
-    if queued == 0:
-        raise _OnboardingReviewTeamNotificationUnavailable
     return queued
 
 
@@ -6505,6 +6499,8 @@ def _queue_onboarding_document_uploaded_email(session, document, organization):
 @_idempotent_route("/auth/onboarding/admin/document-reviews", methods=["GET"])
 @require_auth("manage:all_tenants")
 def list_onboarding_evidence_reviews():
+    from pesaguard.modules.onboarding.formal_review import organization_has_current_formal_application
+
     try:
         limit = min(100, max(1, int(request.args.get("limit", "50"))))
         offset = max(0, int(request.args.get("offset", "0")))
@@ -6520,6 +6516,10 @@ def list_onboarding_evidence_reviews():
             OnboardingEvidenceDocument.is_current.is_(True),
             OnboardingEvidenceDocument.storage_status == "stored",
             OnboardingEvidenceDocument.verification_status.in_(review_statuses),
+            organization_has_current_formal_application(
+                OnboardingEvidenceDocument.tenant_id,
+                OnboardingEvidenceDocument.organization_id,
+            ),
         )
         total = query.count()
         rows = query.order_by(
@@ -6555,12 +6555,17 @@ def list_onboarding_evidence_reviews():
 )
 @require_auth("manage:all_tenants")
 def download_onboarding_evidence_review_document(organization_id: str, document_id: str):
+    from pesaguard.modules.onboarding.formal_review import organization_has_current_formal_application
+
     with SessionLocal() as session:
         document = session.query(OnboardingEvidenceDocument).filter_by(
             id=document_id,
             organization_id=organization_id,
             is_current=True,
-        ).first()
+        ).filter(organization_has_current_formal_application(
+            OnboardingEvidenceDocument.tenant_id,
+            OnboardingEvidenceDocument.organization_id,
+        )).first()
         if document is None:
             return _api_error("document_not_found", "The verification document could not be found.", 404)
         encrypted_payload = document.encrypted_content
@@ -6597,6 +6602,8 @@ def download_onboarding_evidence_review_document(organization_id: str, document_
 )
 @require_auth("manage:all_tenants")
 def review_onboarding_evidence_document(document_id: str):
+    from pesaguard.modules.onboarding.formal_review import organization_has_current_formal_application
+
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict) or set(payload) != {"decision", "reason"}:
         return _api_error("invalid_document_review", "Check the document review decision and try again.", 400)
@@ -6623,7 +6630,10 @@ def review_onboarding_evidence_document(document_id: str):
                     id=document_id,
                     is_current=True,
                     storage_status="stored",
-                ).with_for_update().first()
+                ).filter(organization_has_current_formal_application(
+                    OnboardingEvidenceDocument.tenant_id,
+                    OnboardingEvidenceDocument.organization_id,
+                )).with_for_update().first()
                 if document is None:
                     return _api_error("document_not_found", "The verification document could not be found.", 404)
                 if document.storage_status != "stored":
@@ -6655,8 +6665,10 @@ def review_onboarding_evidence_document(document_id: str):
                 submission = session.query(OnboardingSubmission).filter_by(
                     tenant_id=document.tenant_id,
                     organization_id=document.organization_id,
+                ).filter(OnboardingSubmission.application_status != "EXPIRED").order_by(
+                    OnboardingSubmission.created_at.desc(), OnboardingSubmission.id.desc(),
                 ).with_for_update().first()
-                if submission is not None and submission.application_status not in {
+                if submission is None or submission.application_status not in {
                     "SUBMITTED", "UNDER_REVIEW", "ACTION_REQUIRED",
                 }:
                     return _api_error(
@@ -7862,18 +7874,6 @@ def submit_onboarding_application():
                         idempotency_key=f"onboarding.submission:{submission_id}",
                         created_at=now,
                     ))
-                _queue_onboarding_application_admin_notification(
-                    session,
-                    submission_id=submission_id,
-                    application_reference=application_reference,
-                    revision_number=revision_number,
-                    organization=organization,
-                    organization_name=str(data["organization_name"]),
-                    account=account,
-                    identity=identity,
-                    submitted_at=now,
-                    document_count=len(stored_documents),
-                )
                 should_enqueue = True
 
         if not should_enqueue:
@@ -8028,22 +8028,33 @@ def submit_onboarding_application():
                 to_status="SUBMITTED",
                 visibility="customer",
             )
+            # Flush the authoritative submission before isolating the notification outbox write.
+            session.flush()
+            if account is not None and organization is not None:
+                try:
+                    with session.begin_nested():
+                        identity = session.get(UserIdentity, user_id)
+                        notified = _queue_onboarding_application_admin_notification(
+                            session,
+                            submission_id=submission_id,
+                            application_reference=application_reference,
+                            revision_number=revision_number,
+                            organization=organization,
+                            organization_name=str(data["organization_name"]),
+                            account=account,
+                            identity=identity,
+                            submitted_at=queue_accepted_at,
+                            document_count=len(stored_documents),
+                        )
+                    if not notified:
+                        logger.warning("Application accepted with no eligible platform reviewer to notify.")
+                except (SQLAlchemyError, ValueError, RuntimeError):
+                    logger.exception("Reviewer notification could not be queued; the application remains submitted.")
             session.commit()
         return jsonify({
             "application_reference": application_reference,
             "status": "queued",
         }), 202
-    except _OnboardingReviewTeamNotificationUnavailable:
-        logger.error(
-            "Onboarding application was not submitted because no eligible Super Admin notification recipient was available (tenant_id=%s organization_id=%s).",
-            tenant_id,
-            organization_id,
-        )
-        return _api_error(
-            "review_team_unavailable",
-            "The review team could not be notified, so the application was not submitted. Try again later.",
-            503,
-        )
     except SQLAlchemyError:
         logger.exception(
             "Onboarding application persistence failed (user_id=%s, organization_id=%s).",
@@ -8990,7 +9001,7 @@ def submit_onboarding_verification():
                     "type": "organization_evidence",
                     "status": "review_required",
                     "required": True,
-                    "message": "Organization evidence is awaiting review.",
+                    "message": "Organization evidence is ready for review after you submit your application.",
                 }],
                 "created_at": submitted_at,
                 "updated_at": submitted_at,
@@ -9010,8 +9021,18 @@ def submit_onboarding_verification():
         return _api_error("verification_submission_failed", "Organization verification could not be submitted. Try again.", 503)
 
 
+def _submitted_onboarding_verification_accounts(session, tenant_id: str):
+    from pesaguard.modules.onboarding.formal_review import organization_has_current_formal_application
+
+    return session.query(UserAccount).filter_by(tenant_id=tenant_id).filter(
+        organization_has_current_formal_application(
+            UserAccount.tenant_id, UserAccount.attributes["organization_id"].as_string(),
+        ),
+    )
+
+
 def _find_onboarding_review_job(session, tenant_id: str, job_id: str, *, lock: bool = False):
-    query = session.query(UserAccount).filter_by(tenant_id=tenant_id)
+    query = _submitted_onboarding_verification_accounts(session, tenant_id)
     if lock:
         query = query.with_for_update()
     for account in query.all():
@@ -9034,7 +9055,7 @@ def list_onboarding_verification_reviews():
         return _api_error("invalid_pagination", "Use a valid review queue limit and offset.", 400)
     items = []
     with SessionLocal() as session:
-        for account in session.query(UserAccount).filter_by(tenant_id=tenant_id).all():
+        for account in _submitted_onboarding_verification_accounts(session, tenant_id).all():
             attributes = dict(account.attributes or {})
             verification = attributes.get("organization_verification", {})
             if not isinstance(verification, dict) or verification.get("status") != "review_required":

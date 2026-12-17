@@ -28,6 +28,7 @@ from pesaguard.modules.identity.auth_rbac import (
     require_auth,
 )
 from pesaguard.modules.identity.tenant_bootstrap import new_account_tenant_id
+from pesaguard.modules.onboarding.formal_review import formal_review_eligible
 from pesaguard_backend_pipeline.data_protection import decrypt_value, encrypt_value
 from pesaguard_backend_pipeline.onboarding_roles import (
     ASSISTED_ONBOARDING_REPRESENTATIVE_ROLES,
@@ -1347,7 +1348,8 @@ def process_queued_onboarding_provisioning(session_factory, *, now=None, limit: 
                     submission = session.query(OnboardingSubmission).filter_by(
                         id=candidate.submission_id,
                         tenant_id=candidate.tenant_id,
-                    ).with_for_update(skip_locked=True).first()
+                        organization_id=candidate.organization_id,
+                    ).filter(formal_review_eligible()).with_for_update(skip_locked=True).first()
                     if submission is None:
                         job = session.query(OnboardingProvisioningJob).filter_by(
                             id=job_id,
@@ -2142,7 +2144,7 @@ def extend_onboarding_invitation(invitation_id: str):
 @require_auth("manage:all_tenants")
 def onboarding_admin_summary():
     with _session_factory()() as session:
-        applications = session.query(OnboardingSubmission)
+        applications = session.query(OnboardingSubmission).filter(formal_review_eligible())
         methods = {
             method: applications.filter_by(onboarding_method=method).count()
             for method in sorted(METHODS)
@@ -2191,6 +2193,9 @@ def onboarding_admin_applications():
         return jsonify({"error": "invalid_pagination"}), 400
     method = str(request.args.get("method") or "").strip().upper()
     status = str(request.args.get("status") or "").strip().upper()
+    reference = str(request.args.get("reference") or "").strip()
+    if reference and not re.fullmatch(r"PG-[A-Z0-9-]{8,40}", reference):
+        return jsonify({"error": "invalid_application_reference"}), 400
     status_group = str(request.args.get("status_group") or "").strip().lower()
     if status_group not in {"", "approved"}:
         return jsonify({"error": "invalid_status_group"}), 400
@@ -2202,6 +2207,9 @@ def onboarding_admin_applications():
             (Organization.id == OnboardingSubmission.organization_id)
             & (Organization.tenant_id == OnboardingSubmission.tenant_id),
         )
+        query = query.filter(formal_review_eligible())
+        if reference:
+            query = query.filter(OnboardingSubmission.application_reference == reference)
         if method:
             query = query.filter(OnboardingSubmission.onboarding_method == method)
         if status:
@@ -2279,6 +2287,7 @@ def onboarding_admin_application_detail(application_reference: str):
             & (Organization.tenant_id == OnboardingSubmission.tenant_id),
         ).filter(
             OnboardingSubmission.application_reference == application_reference,
+            formal_review_eligible(),
         ).limit(2).all()
         if not matches:
             return jsonify({"error": "application_not_found"}), 404
@@ -2424,6 +2433,12 @@ def review_onboarding_application(application_reference: str):
     reapplication_allowed = bool(payload.get("reapplication_allowed", False))
     appeal_allowed = bool(payload.get("appeal_allowed", False))
     appeal_deadline = payload.get("appeal_deadline")
+    expected_status = payload.get("expected_application_status")
+    if expected_status is not None and expected_status not in ("SUBMITTED", "UNDER_REVIEW", "ACTION_REQUIRED"):
+        return jsonify({"error": "invalid_application_status"}), 400
+    expected_revision = payload.get("expected_revision_number")
+    if expected_revision is not None and (type(expected_revision) is not int or expected_revision < 1):
+        return jsonify({"error": "invalid_application_revision"}), 400
     evidence_required = payload.get("evidence_required")
     if evidence_required is None:
         evidence_required = []
@@ -2502,11 +2517,32 @@ def review_onboarding_application(application_reference: str):
     try:
         with _session_factory()() as session:
             with session.begin():
-                submission = session.query(OnboardingSubmission).filter_by(
+                matches = session.query(OnboardingSubmission).filter_by(
                     application_reference=application_reference,
-                ).with_for_update().first()
-                if submission is None:
+                ).filter(formal_review_eligible()).with_for_update().limit(2).all()
+                if not matches:
                     return jsonify({"error": "application_not_found"}), 404
+                if len(matches) > 1:
+                    return jsonify({"error": "ambiguous_application_reference"}), 409
+                submission = matches[0]
+                if actor_id == submission.requested_by_user_id:
+                    return jsonify({"error": "reviewer_separation_of_duties"}), 409
+                if expected_status is not None and expected_status != submission.application_status:
+                    return jsonify({
+                        "error": "application_changed_since_review",
+                        "message": "The application status changed. Reload its details before recording a review decision.",
+                    }), 409
+                if expected_revision is not None:
+                    latest_revision = session.query(func.max(OnboardingSubmissionRevision.revision_number)).filter_by(
+                        tenant_id=submission.tenant_id,
+                        organization_id=submission.organization_id,
+                        submission_id=submission.id,
+                    ).scalar()
+                    if expected_revision != latest_revision:
+                        return jsonify({
+                            "error": "application_changed_since_review",
+                            "message": "The applicant updated this application. Reload its details before recording a review decision.",
+                        }), 409
                 allowed_states = (
                     {"SUBMITTED", "UNDER_REVIEW", "ACTION_REQUIRED"}
                     if decision != "start_review"
@@ -4346,14 +4382,22 @@ def invite_assisted_onboarding_administrator(case_id: str):
 @require_auth("manage:all_tenants")
 def onboarding_provisioning_status(organization_id: str):
     with _session_factory()() as session:
-        submission = session.query(OnboardingSubmission).filter_by(
+        reference = str(request.args.get("reference") or "").strip()
+        query = session.query(OnboardingSubmission).filter_by(
             organization_id=organization_id,
-        ).first()
-        if submission is None:
+        ).filter(formal_review_eligible())
+        if reference:
+            query = query.filter_by(application_reference=reference)
+        matches = query.limit(2).all()
+        if not matches:
             return jsonify({"error": "provisioning_not_found"}), 404
+        if len(matches) > 1:
+            return jsonify({"error": "ambiguous_application_reference"}), 409
+        submission = matches[0]
         job = session.query(OnboardingProvisioningJob).filter_by(
             tenant_id=submission.tenant_id,
             organization_id=organization_id,
+            submission_id=submission.id,
         ).first()
         organization = session.query(Organization).filter_by(
             id=organization_id,
@@ -4362,6 +4406,7 @@ def onboarding_provisioning_status(organization_id: str):
         if organization is None:
             return jsonify({"error": "provisioning_not_found"}), 404
         response = jsonify({
+            "application_reference": submission.application_reference,
             "application_status": submission.application_status,
             "provisioning_status": submission.provisioning_status,
             "activation_email": _activation_email_projection(session, submission, organization),
@@ -4384,18 +4429,20 @@ def onboarding_provisioning_status(organization_id: str):
                     "created_at": step.created_at.isoformat(),
                     "completed_at": step.completed_at.isoformat(),
                 }
-                for step in (
+                for step in (() if job is None else (
                     session.query(OnboardingProvisioningStep)
                     .filter_by(
                         tenant_id=submission.tenant_id,
                         organization_id=organization_id,
+                        job_id=job.id,
+                        submission_id=submission.id,
                     )
                     .order_by(
                         OnboardingProvisioningStep.attempt_number.asc(),
                         OnboardingProvisioningStep.step_order.asc(),
                     )
                     .all()
-                )
+                ))
             ],
         })
         response.headers["Cache-Control"] = "private, no-store"
@@ -4412,11 +4459,18 @@ def retry_workspace_activation_email(organization_id: str):
     actor_id = _user_id(_principal())
 
     with _session_factory()() as session:
-        submission = session.query(OnboardingSubmission).filter_by(
+        reference = str(request.args.get("reference") or "").strip()
+        query = session.query(OnboardingSubmission).filter_by(
             organization_id=organization_id,
-        ).with_for_update().first()
-        if submission is None:
+        ).filter(formal_review_eligible())
+        if reference:
+            query = query.filter_by(application_reference=reference)
+        matches = query.with_for_update().limit(2).all()
+        if not matches:
             return jsonify({"error": "provisioning_not_found"}), 404
+        if len(matches) > 1:
+            return jsonify({"error": "ambiguous_application_reference"}), 409
+        submission = matches[0]
         organization = session.query(Organization).filter_by(
             id=organization_id,
             tenant_id=submission.tenant_id,
@@ -4514,17 +4568,26 @@ def retry_onboarding_provisioning(organization_id: str):
     now = _now()
     with _session_factory()() as session:
         with session.begin():
-            submission = session.query(OnboardingSubmission).filter_by(
+            reference = str(request.args.get("reference") or "").strip()
+            query = session.query(OnboardingSubmission).filter_by(
                 organization_id=organization_id,
-            ).with_for_update().first()
-            if submission is None:
+            ).filter(formal_review_eligible())
+            if reference:
+                query = query.filter_by(application_reference=reference)
+            matches = query.with_for_update().limit(2).all()
+            if not matches:
                 return jsonify({"error": "provisioning_not_found"}), 404
+            if len(matches) > 1:
+                return jsonify({"error": "ambiguous_application_reference"}), 409
+            submission = matches[0]
             if submission.application_status != "APPROVED":
                 return jsonify({"error": "application_not_approved"}), 409
             job = session.query(OnboardingProvisioningJob).filter_by(
                 tenant_id=submission.tenant_id,
                 organization_id=organization_id,
             ).with_for_update().first()
+            if job is not None and job.submission_id != submission.id:
+                return jsonify({"error": "provisioning_job_scope_mismatch"}), 409
             if job is None:
                 job = OnboardingProvisioningJob(
                     id=f"provision_{uuid.uuid4().hex[:20]}", tenant_id=submission.tenant_id,
@@ -4805,6 +4868,7 @@ def list_verification_requests():
             (Organization.id == OnboardingVerificationRequest.organization_id)
             & (Organization.tenant_id == OnboardingVerificationRequest.tenant_id),
         )
+        query = query.filter(formal_review_eligible())
         if status:
             query = query.filter(OnboardingVerificationRequest.status == status)
         else:
@@ -4892,8 +4956,15 @@ def review_verification_request(request_id: str):
         ).with_for_update().first()
         if verification_request is None:
             return jsonify({"error": "verification_request_not_found"}), 404
-        if verification_request.status not in {"REQUESTED", "SUBMITTED", "UNDER_REVIEW"}:
+        if verification_request.status not in {"SUBMITTED", "UNDER_REVIEW"}:
             return jsonify({"error": "verification_request_not_reviewable"}), 409
+        parent_is_submitted = session.query(OnboardingSubmission.id).filter_by(
+            id=verification_request.submission_id,
+            tenant_id=verification_request.tenant_id,
+            organization_id=verification_request.organization_id,
+        ).filter(formal_review_eligible()).first()
+        if parent_is_submitted is None:
+            return jsonify({"error": "application_not_found"}), 404
         documents = []
         verified_types = set()
         if decision == "satisfied":
@@ -6133,7 +6204,7 @@ def reopen_withdrawn_application(application_reference: str):
             with session.begin():
                 submission = session.query(OnboardingSubmission).filter_by(
                     application_reference=application_reference,
-                ).with_for_update().one_or_none()
+                ).filter(formal_review_eligible()).with_for_update().one_or_none()
                 if submission is None:
                     return jsonify({"error": "application_not_found"}), 404
                 if submission.application_status != "WITHDRAWN":

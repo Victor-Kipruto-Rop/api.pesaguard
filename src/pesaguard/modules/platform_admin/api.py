@@ -52,6 +52,7 @@ from pesaguard_backend_pipeline.communications.email_preview import (
     email_template_preview_catalog,
     render_email_template_preview,
 )
+from pesaguard.modules.onboarding.formal_review import formal_review_eligible
 from pesaguard.modules.audit.action_audit import (
     ActionAuditEntry,
     ActionAuditRecord,
@@ -398,7 +399,7 @@ def admin_overview(
             "pending_onboarding": _count(
                 session,
                 OnboardingSubmission,
-                OnboardingSubmission.application_status.in_(pending_states),
+                and_(OnboardingSubmission.application_status.in_(pending_states), formal_review_eligible()),
             ),
         },
         "transactions": transaction_summary(session, now),
@@ -608,6 +609,7 @@ def admin_onboarding(
             ),
         )
     )
+    query = query.filter(formal_review_eligible())
     normalized_search = search.strip()
     if normalized_search:
         pattern = f"%{normalized_search}%"
