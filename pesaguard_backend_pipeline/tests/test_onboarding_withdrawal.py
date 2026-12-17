@@ -1,15 +1,17 @@
 """Withdrawal route regressions; no real providers or production data."""
 
 from datetime import datetime, timezone
+from importlib import import_module
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, call
 
 import pytest
-from communications import email_catalog
 from flask import Flask
 from sqlalchemy.exc import SQLAlchemyError
 
 from pesaguard.modules.onboarding import workflow_routes as routes
+
+email_catalog = import_module("communications.email_catalog")
 
 
 @pytest.fixture
