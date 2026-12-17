@@ -28,7 +28,11 @@ from pesaguard.modules.identity.auth_rbac import (
     require_auth,
 )
 from pesaguard.modules.identity.tenant_bootstrap import new_account_tenant_id
-from pesaguard.modules.onboarding.formal_review import formal_review_eligible
+from pesaguard.modules.onboarding.formal_review import (
+    applicant_status_during_delivery,
+    formal_review_eligible,
+    pending_applicant_submission_delivery,
+)
 from pesaguard_backend_pipeline.data_protection import decrypt_value, encrypt_value
 from pesaguard_backend_pipeline.onboarding_roles import (
     ASSISTED_ONBOARDING_REPRESENTATIVE_ROLES,
@@ -5560,9 +5564,12 @@ def resolve_onboarding_access():
             if approval_code is not None:
                 return access_resolution("dashboard", approval_code)
         if submission is not None:
-            status = submission.application_status
+            delivery = pending_applicant_submission_delivery(session, submission)
+            status = applicant_status_during_delivery(
+                submission, delivery, previously_completed=attributes.get("onboarding_completed") is True,
+            ) or submission.application_status
             if status in {"DRAFT", "INVITED", "IN_PROGRESS"}:
-                return access_resolution("onboarding", "ONBOARDING_INCOMPLETE")
+                return access_resolution("onboarding", delivery or "ONBOARDING_INCOMPLETE")
             if status in {"WITHDRAWN", "CANCELED", "CANCELLED"}:
                 return access_resolution("application_status", status)
             appeal = session.query(OnboardingAppeal).filter_by(
