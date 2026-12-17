@@ -623,6 +623,53 @@ def test_admin_registers_are_paginated_and_do_not_return_payment_personal_data(
     engine.dispose()
 
 
+def test_pending_organization_filter_groups_only_submitted_workspace_stages(
+    control_plane,
+    monkeypatch,
+):
+    _authorize_as(monkeypatch, control_plane, _principal(["super-admin"], ["manage:all_tenants"]))
+    admin_api = importlib.import_module("pesaguard_backend_pipeline.admin_api")
+    engine = create_engine(
+        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine, tables=[Organization.__table__])
+    states = (
+        "pending_verification", "pending_approval", "pending_provisioning", "pending",
+        "draft", "active", "suspended", "rejected",
+    )
+    with Session(engine) as session:
+        session.add_all([
+            Organization(
+                id=f"org-{state}", tenant_id=f"tenant-{state}", name=f"Workspace {state}",
+                slug=f"workspace-{state}", status=state,
+            )
+            for state in states
+        ])
+        session.commit()
+
+    def test_session():
+        with Session(engine) as session:
+            yield session
+
+    control_plane.app.dependency_overrides[admin_api.get_admin_session] = test_session
+    client = TestClient(control_plane.app)
+    headers = {"Authorization": "Bearer valid"}
+    try:
+        first = client.get("/api/v1/admin/organizations", params={"status": "pending", "limit": 2}, headers=headers)
+        second = client.get("/api/v1/admin/organizations", params={"status": "pending", "limit": 2, "offset": 2}, headers=headers)
+        assert first.status_code == second.status_code == 200
+        first, second = first.json(), second.json()
+        assert first["total"] == second["total"] == 4
+        assert first["status_filter"] == second["status_filter"] == "pending"
+        assert {item["status"] for item in first["items"] + second["items"]} == set(states[:4])
+        exact = client.get("/api/v1/admin/organizations", params={"status": "pending_approval"}, headers=headers)
+        assert exact.status_code == 200
+        assert [item["status"] for item in exact.json()["items"]] == ["pending_approval"]
+    finally:
+        control_plane.app.dependency_overrides.clear()
+        engine.dispose()
+
+
 def test_user_directory_filters_admin_roles_and_never_exposes_credentials(control_plane, monkeypatch):
     from pesaguard_backend_pipeline.models import UserAccount
     _authorize_as(monkeypatch, control_plane, _principal(["super-admin"], ["manage:all_tenants"]))

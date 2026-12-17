@@ -453,7 +453,16 @@ def admin_organizations(
             )
         )
     normalized_status = status.strip().lower() if status else ""
-    if normalized_status:
+    if normalized_status == "pending":
+        query = query.filter(
+            func.lower(Organization.status).in_((
+                "pending",
+                "pending_verification",
+                "pending_approval",
+                "pending_provisioning",
+            )),
+        )
+    elif normalized_status:
         query = query.filter(func.lower(Organization.status) == normalized_status)
 
     total = int(query.with_entities(func.count(Organization.id)).scalar() or 0)
@@ -480,6 +489,7 @@ def admin_organizations(
         "total": total,
         "limit": limit,
         "offset": offset,
+        "status_filter": normalized_status or None,
     }
 
 
