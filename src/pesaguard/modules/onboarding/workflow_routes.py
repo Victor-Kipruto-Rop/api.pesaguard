@@ -2433,6 +2433,9 @@ def review_onboarding_application(application_reference: str):
     reapplication_allowed = bool(payload.get("reapplication_allowed", False))
     appeal_allowed = bool(payload.get("appeal_allowed", False))
     appeal_deadline = payload.get("appeal_deadline")
+    expected_status = payload.get("expected_application_status")
+    if expected_status is not None and expected_status not in ("SUBMITTED", "UNDER_REVIEW", "ACTION_REQUIRED"):
+        return jsonify({"error": "invalid_application_status"}), 400
     expected_revision = payload.get("expected_revision_number")
     if expected_revision is not None and (type(expected_revision) is not int or expected_revision < 1):
         return jsonify({"error": "invalid_application_revision"}), 400
@@ -2522,6 +2525,13 @@ def review_onboarding_application(application_reference: str):
                 if len(matches) > 1:
                     return jsonify({"error": "ambiguous_application_reference"}), 409
                 submission = matches[0]
+                if actor_id == submission.requested_by_user_id:
+                    return jsonify({"error": "reviewer_separation_of_duties"}), 409
+                if expected_status is not None and expected_status != submission.application_status:
+                    return jsonify({
+                        "error": "application_changed_since_review",
+                        "message": "The application status changed. Reload its details before recording a review decision.",
+                    }), 409
                 if expected_revision is not None:
                     latest_revision = session.query(func.max(OnboardingSubmissionRevision.revision_number)).filter_by(
                         tenant_id=submission.tenant_id,
