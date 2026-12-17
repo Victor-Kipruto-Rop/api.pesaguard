@@ -371,12 +371,105 @@ def drain_mpesa_callback_inbox(limit: int = 50) -> dict[str, int | str]:
     return result
 
 
+
+def queue_accepted_onboarding_receipt(session, submission, revision, account):
+    """Create one outbox receipt for an accepted revision, independent of later decisions."""
+    from datetime import timezone
+    import hashlib
+    from zoneinfo import ZoneInfo
+
+    from communications.email_catalog import queue_catalog_email_for_account
+    from data_protection import decrypt_value
+    from models import UserIdentity
+
+    if not revision.queued_at or revision.status == "QUEUE_FAILED":
+        raise RuntimeError("The onboarding revision has not been accepted.")
+    if (
+        revision.submission_id != submission.id
+        or revision.tenant_id != submission.tenant_id
+        or revision.organization_id != submission.organization_id
+        or revision.submitted_by_user_id != account.id
+        or account.tenant_id != submission.tenant_id
+    ):
+        raise ValueError("The applicant receipt scope did not match the accepted revision.")
+    snapshot = decrypt_value(revision.encrypted_snapshot)
+    data = snapshot.get("onboarding_data") if isinstance(snapshot, dict) else None
+    name = str(data.get("organization_name") or "").strip() if isinstance(data, dict) else ""
+    if not name:
+        raise RuntimeError("The accepted revision has no organization name.")
+    identity = session.query(UserIdentity).filter_by(
+        tenant_id=submission.tenant_id, user_id=account.id,
+    ).one_or_none()
+    display_name = (identity.first_name or identity.display_name if identity else None) or account.username
+    timestamp = revision.queued_at
+    if timestamp.tzinfo is None:
+        timestamp = timestamp.replace(tzinfo=timezone.utc)
+    cycle_key = hashlib.sha256(f"{submission.id}\0{revision.id}".encode("utf-8")).hexdigest()
+    notification = queue_catalog_email_for_account(
+        session,
+        key="organization_application_submitted",
+        tenant_id=submission.tenant_id,
+        account=account,
+        event_id=submission.application_reference,
+        recipient_name=display_name.strip().split(maxsplit=1)[0] if display_name.strip() else None,
+        onboarding_submission_confirmation=True,
+        event_timestamp=timestamp,
+        action_url=app_url("/applications/submitted"),
+        idempotency_key=f"onboarding-application-submitted:{cycle_key}",
+        organization_id=submission.organization_id,
+        template_variables={"event_timezone": "Africa/Nairobi"},
+        details={
+            "organization_name": name,
+            "application_id": submission.application_reference,
+            "submission_date": timestamp.astimezone(ZoneInfo("Africa/Nairobi")).strftime("%B %d, %Y"),
+            "current_application_status": "Submission received",
+        },
+    )
+    if notification is None:
+        raise RuntimeError("The accepted revision receipt could not be queued.")
+    return notification
+
+
+def _retry_accepted_onboarding_receipt(
+    tenant_id: str, organization_id: str, submission_id: str, revision_id: str,
+) -> dict[str, str]:
+    import reconciliation_job
+    from models import OnboardingSubmission, OnboardingSubmissionRevision, UserAccount
+
+    # Match the HTTP acceptance transaction's lock order so a job that starts
+    # early sees either the already accepted revision or a retryable wait.
+    with reconciliation_job.AuditSession() as session, session.begin():
+        submission = session.query(OnboardingSubmission).filter_by(
+            id=submission_id, tenant_id=tenant_id, organization_id=organization_id,
+        ).with_for_update().one_or_none()
+        revision = session.query(OnboardingSubmissionRevision).filter_by(
+            id=revision_id, submission_id=submission_id,
+            tenant_id=tenant_id, organization_id=organization_id,
+        ).with_for_update().one_or_none()
+        if submission is None or revision is None:
+            return {"status": "not_found"}
+        if revision.status == "QUEUE_FAILED":
+            return {"status": "queue_failed"}
+        if revision.queued_at is None:
+            raise RuntimeError("Waiting for durable onboarding submission acceptance.")
+        account = session.query(UserAccount).filter_by(
+            id=revision.submitted_by_user_id, tenant_id=tenant_id,
+        ).one_or_none()
+        if account is None:
+            raise RuntimeError("The onboarding receipt recipient is unavailable.")
+        queue_accepted_onboarding_receipt(session, submission, revision, account)
+        return {"status": "receipt_queued", "application_reference": submission.application_reference}
+
+
 def process_onboarding_submission(
     tenant_id: str,
     organization_id: str,
     submission_id: str,
+    revision_id: str | None = None,
 ) -> dict[str, str]:
-    """Mark a persisted application submitted and enqueue its confirmation email."""
+    """Send a durable per-revision receipt, or drain a legacy submission job."""
+    if revision_id is not None:
+        return _retry_accepted_onboarding_receipt(tenant_id, organization_id, submission_id, revision_id)
     import reconciliation_job
     from datetime import datetime, timezone
     import hashlib
@@ -399,6 +492,8 @@ def process_onboarding_submission(
             ).with_for_update().one_or_none()
             if submission is None:
                 return {"status": "not_found"}
+            if (submission.metadata_json or {}).get("applicant_receipt_revision_id"):
+                return {"status": "revision_managed", "application_reference": submission.application_reference}
             workflow = session.query(OrganizationApproval).filter_by(
                 id=submission.activation_workflow_id,
                 tenant_id=tenant_id,
@@ -427,6 +522,8 @@ def process_onboarding_submission(
             ).with_for_update().one_or_none()
             if submission is None or submission.status != "submitted":
                 return {"status": submission.status if submission else "not_found"}
+            if (submission.metadata_json or {}).get("applicant_receipt_revision_id"):
+                return {"status": "revision_managed", "application_reference": submission.application_reference}
             organization = session.query(Organization).filter_by(
                 id=organization_id,
                 tenant_id=tenant_id,
@@ -496,7 +593,7 @@ def process_onboarding_submission(
                     "organization_name": organization_name,
                     "application_id": submission.application_reference,
                     "submission_date": submission_date,
-                    "current_application_status": "Pending Review",
+                    "current_application_status": "Submission received",
                 },
             )
             if notification is None:
