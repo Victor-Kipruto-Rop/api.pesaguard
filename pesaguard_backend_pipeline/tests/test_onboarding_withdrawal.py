@@ -2,11 +2,12 @@
 
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock, call
 
 import pytest
 from communications import email_catalog
 from flask import Flask
+from sqlalchemy.exc import SQLAlchemyError
 
 from pesaguard.modules.onboarding import workflow_routes as routes
 
@@ -21,6 +22,7 @@ def withdrawal(monkeypatch):
     endpoint = f"{routes.bp.name}.withdraw_self_service_application"
     app.view_functions[endpoint] = routes.withdraw_self_service_application.__wrapped__
     session = Mock()
+    session.begin_nested.side_effect = [MagicMock(), MagicMock()]
     models = {}
 
     def query(model):
@@ -112,8 +114,43 @@ def test_withdrawal_does_not_depend_on_admin_email_recipients(withdrawal, caplog
     assert "no eligible platform admin" in caplog.text
 
 
-def test_withdrawal_never_claims_success_if_owner_receipt_cannot_be_queued(withdrawal):
+def test_withdrawal_succeeds_if_owner_receipt_is_suppressed(withdrawal, caplog):
     email_catalog.queue_catalog_email_for_account.return_value = None
+
+    response = withdrawal.post()
+
+    assert response.status_code == 200
+    assert response.json["status"] == "WITHDRAWN"
+    withdrawal.session.commit.assert_called_once_with()
+    withdrawal.session.rollback.assert_not_called()
+    email_catalog.queue_catalog_email_for_platform_admins.assert_called_once()
+    assert "receipt was not queued" in caplog.text
+
+
+@pytest.mark.parametrize("failing_notice", ["applicant", "admin"])
+def test_withdrawal_survives_an_outbox_error(withdrawal, failing_notice, caplog):
+    applicant = email_catalog.queue_catalog_email_for_account
+    admin = email_catalog.queue_catalog_email_for_platform_admins
+    (applicant if failing_notice == "applicant" else admin).side_effect = SQLAlchemyError("outbox failed")
+
+    response = withdrawal.post()
+
+    assert response.status_code == 200
+    assert response.json["new_application_reference"] == "PG-RESTART"
+    assert withdrawal.original.application_status == "WITHDRAWN"
+    routes._event.assert_called_once()
+    assert routes._event.call_args.kwargs["event_type"] == "application_withdrawn"
+    applicant.assert_called_once()
+    admin.assert_called_once()
+    assert [method for method in withdrawal.session.method_calls if method in (
+        call.flush(), call.begin_nested(), call.commit()
+    )] == [call.flush(), call.begin_nested(), call.begin_nested(), call.commit()]
+    withdrawal.session.rollback.assert_not_called()
+    assert "SQLAlchemyError" in caplog.text
+
+
+def test_withdrawal_fails_when_core_persistence_cannot_flush(withdrawal):
+    withdrawal.session.flush.side_effect = SQLAlchemyError("withdrawal audit write failed")
 
     response = withdrawal.post()
 
@@ -121,4 +158,43 @@ def test_withdrawal_never_claims_success_if_owner_receipt_cannot_be_queued(withd
     assert response.json == {"error": "application_withdrawal_unavailable"}
     withdrawal.session.commit.assert_not_called()
     withdrawal.session.rollback.assert_called_once_with()
+    email_catalog.queue_catalog_email_for_account.assert_not_called()
     email_catalog.queue_catalog_email_for_platform_admins.assert_not_called()
+
+
+def test_withdrawal_keeps_core_and_admin_writes_when_receipt_savepoint_fails(withdrawal):
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import Session
+
+    engine = create_engine("sqlite://")
+    with engine.begin() as connection:
+        connection.execute(text("CREATE TABLE writes (kind TEXT PRIMARY KEY)"))
+    with Session(engine) as db:
+        write = text("INSERT INTO writes VALUES (:kind)")
+        withdrawal.session.begin_nested.side_effect = db.begin_nested
+        withdrawal.session.commit.side_effect = db.commit
+        withdrawal.session.rollback.side_effect = db.rollback
+
+        def create_restart(*args, **kwargs):
+            db.execute(write, {"kind": "withdrawal_and_restart"})
+            return withdrawal.replacement
+
+        def queue_receipt(*args, **kwargs):
+            db.execute(write, {"kind": "applicant_notice"})
+            db.execute(write, {"kind": "applicant_notice"})
+
+        routes._create_onboarding_restart_draft.side_effect = create_restart
+        email_catalog.queue_catalog_email_for_account.side_effect = queue_receipt
+        def queue_admin(*args, **kwargs):
+            db.execute(write, {"kind": "admin_notice"})
+            return 1
+
+        email_catalog.queue_catalog_email_for_platform_admins.side_effect = queue_admin
+
+        response = withdrawal.post()
+
+        assert response.status_code == 200
+        assert db.execute(text("SELECT kind FROM writes ORDER BY kind")).scalars().all() == [
+            "admin_notice", "withdrawal_and_restart",
+        ]
+    engine.dispose()
