@@ -1348,7 +1348,8 @@ def process_queued_onboarding_provisioning(session_factory, *, now=None, limit: 
                     submission = session.query(OnboardingSubmission).filter_by(
                         id=candidate.submission_id,
                         tenant_id=candidate.tenant_id,
-                    ).with_for_update(skip_locked=True).first()
+                        organization_id=candidate.organization_id,
+                    ).filter(formal_review_eligible()).with_for_update(skip_locked=True).first()
                     if submission is None:
                         job = session.query(OnboardingProvisioningJob).filter_by(
                             id=job_id,
@@ -4945,8 +4946,15 @@ def review_verification_request(request_id: str):
         ).with_for_update().first()
         if verification_request is None:
             return jsonify({"error": "verification_request_not_found"}), 404
-        if verification_request.status not in {"REQUESTED", "SUBMITTED", "UNDER_REVIEW"}:
+        if verification_request.status not in {"SUBMITTED", "UNDER_REVIEW"}:
             return jsonify({"error": "verification_request_not_reviewable"}), 409
+        parent_is_submitted = session.query(OnboardingSubmission.id).filter_by(
+            id=verification_request.submission_id,
+            tenant_id=verification_request.tenant_id,
+            organization_id=verification_request.organization_id,
+        ).filter(formal_review_eligible()).first()
+        if parent_is_submitted is None:
+            return jsonify({"error": "application_not_found"}), 404
         documents = []
         verified_types = set()
         if decision == "satisfied":
