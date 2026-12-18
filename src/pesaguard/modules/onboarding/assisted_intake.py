@@ -769,15 +769,15 @@ def _queue_request_emails(
     )
     admin_url = _operations_request_url(record.reference_number)
     operations_action = (
-        f"Open the Operations workspace: {admin_url}"
+        f"Review request: {admin_url}"
         if admin_url
-        else f"Open the Operations workspace and search for request {record.reference_number}."
+        else f"Review request {record.reference_number} in the Operations workspace."
     )
     operations_action_markup = (
-        f'<p><a href="{html.escape(admin_url, quote=True)}">Open the Operations workspace</a></p>'
+        f'<p><a href="{html.escape(admin_url, quote=True)}">Review request</a></p>'
         if admin_url
         else (
-            "<p>Open the Operations workspace and search for request "
+            "<p>Review request "
             f"<strong>{html.escape(record.reference_number)}</strong>.</p>"
         )
     )
@@ -960,6 +960,23 @@ def _queue_request_emails(
                 if notification is None:
                     queued = False
             session.commit()
+            if include_operations and is_access_application:
+                operations_recipient = _email(recipient)
+                if not operations_recipient:
+                    raise ValueError("No valid Operations notification recipient is configured.")
+                operations_message = messages[0]
+                _enqueue_email(
+                    session,
+                    provider,
+                    recipient=operations_recipient,
+                    subject=operations_message["subject"],
+                    text=operations_message["text"],
+                    markup=operations_message["markup"],
+                    purpose=operations_message["purpose"],
+                    idempotency_key=operations_message["idempotency_key"],
+                    reply_to=operations_message["reply_to"],
+                )
+                session.commit()
         except (SQLAlchemyError, ValueError) as error:
             queued = False
             session.rollback()
@@ -1296,6 +1313,12 @@ def _customer_status_email_payload(
         introduction = "PesaGuard Operations updated your assisted onboarding request."
         next_step = "Track your request for the latest status."
     action_label = "View application status" if is_access_application else "Track your request securely"
+    support_url = public_url("/contact") if is_access_application and item.status == "REJECTED" else None
+    support_action_text = f"\nContact support: {support_url}\n" if support_url else ""
+    support_action_markup = (
+        f'<p><a href="{html.escape(support_url, quote=True)}">Contact support</a></p>'
+        if support_url else ""
+    )
     return {
         "recipient": item.work_email,
         "recipient_source": None,
@@ -1303,7 +1326,8 @@ def _customer_status_email_payload(
         "text": (
             f"Hello {item.full_name},\n\n"
             f"{introduction}\nStatus: {status_label}\n\n{update}\n\n"
-            f"{next_step}\n\n{action_label}: {track_url}\n\nPesaGuard"
+            f"{next_step}\n\n{action_label}: {track_url}\n"
+            f"{support_action_text}\nPesaGuard"
         ),
         "markup": (
             f"<p>Hello {html.escape(item.full_name)},</p>"
@@ -1312,6 +1336,7 @@ def _customer_status_email_payload(
             f"<p>{html.escape(update)}</p>"
             f"<p>{html.escape(next_step)}</p>"
             f'<p><a href="{html.escape(track_url, quote=True)}">{html.escape(action_label)}</a></p>'
+            f"{support_action_markup}"
             "<p>PesaGuard</p>"
         ),
         "purpose": "assisted_onboarding_request_status_update",
