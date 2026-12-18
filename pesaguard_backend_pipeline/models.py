@@ -1472,6 +1472,30 @@ def _normalize_user_account_email(_mapper, _connection, target: UserAccount) -> 
     target.permissions = AuthRBAC._get_permissions_for_roles(normalized_roles)
 
 
+class FirstPlatformOperatorSetup(Base):
+    """Singleton enrollment state, serialized by a row lock in PostgreSQL."""
+
+    __tablename__ = "first_platform_operator_setup"
+    __table_args__ = (
+        CheckConstraint("id = 1", name="ck_first_platform_operator_singleton"),
+        CheckConstraint("failures >= 0", name="ck_first_platform_operator_failures"),
+    )
+
+    id = Column(Integer, primary_key=True)
+    attempt_id = Column(String(32))
+    recipient = Column(String(254))
+    environment = Column(String(16))
+    authorizer = Column(String(254))
+    change_ref = Column(String(128))
+    link_hash = Column(String(64))
+    mail_code_hash = Column(String(64))
+    browser_hash = Column(String(64))
+    totp_encrypted = Column(Text)
+    expires_at = Column(DateTime(timezone=True))
+    completed_at = Column(DateTime(timezone=True))
+    failures = Column(Integer, nullable=False, default=0, server_default="0")
+
+
 class GoogleOAuthState(Base):
     """One-use server-side state for Google OAuth browser handshakes."""
 
