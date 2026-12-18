@@ -303,6 +303,96 @@ def post_contact(client, key, payload, path="/public/contact"):
     )
 
 
+@pytest.mark.parametrize(
+    ("path", "flow", "source"),
+    [
+        ("/contact", "contact", None),
+        ("/sales/enquiries", "sales", "website"),
+        ("/sales/demo-requests", "sales", "request_demo"),
+        ("/support/tickets", "support", "website"),
+        ("/security/reports", "security", "responsible_disclosure"),
+    ],
+)
+def test_required_public_form_fields_are_committed_before_receipt(
+    public_contact_client, path, flow, source,
+):
+    client, session_factory, _provider = public_contact_client
+    common = {
+        "full_name": "Example Person",
+        "work_email": "Person@example.com",
+        "privacy_consent": True,
+        "website": "",
+    }
+    subject = "General enquiry" if flow == "contact" else "Example request"
+    body = "Please review these synthetic details."
+    details = {}
+    values = {"subject": subject, "message": body}
+    if flow == "contact":
+        values["category"] = "General Inquiry"
+        details["contact_category"] = values["category"]
+    elif flow == "sales":
+        values = {
+            "organization": "Example Ltd",
+            "organization_type": "Fintech",
+            "areas_of_interest": ["Transaction reconciliation", "API integration"],
+        }
+        details = {k: values[k] for k in ("organization_type", "areas_of_interest")}
+        subject = "Sales enquiry"
+        body = "Areas of interest: Transaction reconciliation, API integration"
+        if source == "website":
+            values["estimated_transaction_volume"] = "1,001–10,000 per month"
+            values["additional_information"] = (
+                "Enquiry type: Pricing consultation\nPackage of interest: Growth"
+            )
+            details["estimated_transaction_volume"] = values["estimated_transaction_volume"]
+            body += "\n\nAdditional information: " + values["additional_information"]
+    elif flow == "support":
+        values.update(
+            organization="Example Ltd",
+            issue_category="API and webhooks",
+            customer_impact="workflow_disrupted",
+        )
+        details = {
+            "issue_category": values["issue_category"],
+            "customer_reported_impact": values["customer_impact"],
+        }
+    else:
+        values["report_category"] = "Other security concern"
+        details["report_category"] = values["report_category"]
+
+    key = str(uuid.uuid4())
+    payload = {**common, **values}
+    response = post_contact(client, key, payload, path=path)
+    assert response.status_code == 201
+    reference = response.get_json()["reference"]
+    assert response.get_json()["status"] == "received"
+    retry = post_contact(client, key, payload, path=path)
+    assert retry.status_code == 201
+    assert retry.get_json()["reference"] == reference
+
+    with session_factory() as session:
+        enquiry = session.query(PublicContactEnquiry).one()
+        assert enquiry.reference_number == reference
+        assert enquiry.enquiry_type == flow
+        if source is not None:
+            assert enquiry.source == source
+        assert enquiry.full_name == common["full_name"]
+        assert enquiry.work_email == common["work_email"].lower()
+        assert enquiry.organization == values.get("organization")
+        assert enquiry.subject == subject
+        assert enquiry.message == body
+        assert enquiry.privacy_consent is True
+        assert enquiry.privacy_consent_at is not None
+        assert enquiry.privacy_consent_version == "public-contact-v1"
+        assert {k: enquiry.details_json[k] for k in details} == details
+        assert "website" not in (enquiry.details_json or {})
+        initial = session.query(PublicContactMessage).filter_by(
+            enquiry_id=enquiry.id, message_type="initial",
+        ).one()
+        assert initial.message == body
+        assert session.query(CommunicationOutboxEntry).count() == 2
+
+
 def test_contact_is_available_at_canonical_and_legacy_paths(public_contact_client):
     client, _, _provider = public_contact_client
     key = str(uuid.uuid4())
