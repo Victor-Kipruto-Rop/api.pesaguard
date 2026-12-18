@@ -22,13 +22,14 @@ def test_can_only_prove_own_current_phone_and_consume_once(monkeypatch):
 
     with SessionLocal() as db:
         for user_id in (actor_a, actor_b):
+            actor_tenant_id = tenant_id if user_id == actor_a else f"{tenant_id}-other"
             email = f"{user_id}-{uuid4().hex}@example.test"
             db.add(UserAccount(
-                id=user_id, tenant_id=tenant_id, username=email, email=email,
+                id=user_id, tenant_id=actor_tenant_id, username=email, email=email,
                 status="active", attributes={"email_verified": True},
             ))
             db.add(UserIdentity(
-                user_id=user_id, tenant_id=tenant_id, external_id=user_id, email=email,
+                user_id=user_id, tenant_id=actor_tenant_id, external_id=user_id, email=email,
                 email_verified=True, phone=phone, status="ACTIVE", updated_at=original,
             ))
         db.commit()
@@ -63,8 +64,13 @@ def test_can_only_prove_own_current_phone_and_consume_once(monkeypatch):
 
     proof = {"challenge_id": challenge_id, "code": code}
     current.user_id = actor_b
+    current.tenant_id = f"{tenant_id}-other"
     assert client.post(prefix + "confirm", json=proof).status_code == 400
+    limited = client.post(prefix + "start", json={"consent": True})
+    assert limited.status_code == 429 and limited.headers["Retry-After"] == "60"
+    assert len(sent) == 1
     current.user_id = actor_a
+    current.tenant_id = tenant_id
     wrong = "000000"
     assert client.post(prefix + "confirm", json={**proof, "code": wrong}).status_code == 400
     with SessionLocal() as db:
@@ -93,3 +99,25 @@ def test_can_only_prove_own_current_phone_and_consume_once(monkeypatch):
         assert audit.details["purpose"] == "notification_contact"
         assert phone not in str(audit.details)
         assert code not in str(audit.details)
+
+
+
+def test_environment_hourly_send_budget_fails_closed():
+    with SessionLocal() as db:
+        now = datetime.now(UTC)
+        for ix in range(30):
+            db.add(CommunicationOtpChallenge(
+                id=f"otp_{uuid4().hex}",
+                tenant_id=f"fixture-traffic-{ix}",
+                recipient=f"fixture-recipient-{ix}",
+                purpose="notification_phone_ownership",
+                code_hash="fixture-code-hash",
+                ip_address="192.0.2.19",
+                expires_at=now + timedelta(minutes=5),
+                created_at=now,
+            ))
+        db.flush()
+        assert routes._reserve_abuse_window(
+            db, recipient="fixture-new-recipient", ip="192.0.2.99", now=now
+        ) == 3600
+        db.rollback()

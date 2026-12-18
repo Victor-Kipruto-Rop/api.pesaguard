@@ -8,7 +8,10 @@ import re
 from datetime import datetime, timedelta, timezone
 
 from flask import Blueprint, jsonify, request
+from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
+
+from pesaguard.core.config.environment import runtime_environment
 
 from pesaguard.modules.identity.otp import OtpRateLimited, _otp_pepper, issue_otp, verify_otp
 from pesaguard.modules.identity.phone_otp_transport import (
@@ -48,10 +51,42 @@ def _active_identity(session, principal, *, lock: bool = True):
     return (identities.with_for_update() if lock else identities).one_or_none()
 
 
-def _recipient_key(tenant_id: str, phone: str) -> str:
-    # Keep the phone out of the OTP ledger and its publicly constructible recipient namespace.
-    material = f"{_PURPOSE}:{tenant_id}:{phone}".encode("utf-8")
-    return "notification-phone:" + hmac.new(_otp_pepper().encode("utf-8"), material, hashlib.sha256).hexdigest()
+def _private_key(scope: str, value: str) -> bytes:
+    material = f"{_PURPOSE}:{scope}:{value}".encode("utf-8")
+    return hmac.new(_otp_pepper().encode("utf-8"), material, hashlib.sha256).digest()
+
+
+def _recipient_key(phone: str) -> str:
+    # Correlate requests to the same phone for abuse limits across tenant boundaries,
+    # without keeping the raw number or a reversible identifier in the OTP ledger.
+    return "notification-phone:" + _private_key("recipient", phone).hex()
+
+
+def _reserve_abuse_window(session, *, recipient: str, ip: str, now: datetime) -> int | None:
+    """Return a conservative Retry-After; serialize paid sends across tenants."""
+    dialect = session.get_bind().dialect.name
+    if dialect == "postgresql":
+        for scope, value in (("deployment-lock", "core"), ("recipient-lock", recipient), ("network-lock", ip)):
+            lock_key = int.from_bytes(_private_key(scope, value)[:8], "big", signed=True)
+            if not session.scalar(text("SELECT pg_try_advisory_xact_lock(:key)"), {"key": lock_key}):
+                return 60
+    elif runtime_environment() != "test":
+        return 60
+
+    recent = session.query(CommunicationOtpChallenge).filter(
+        CommunicationOtpChallenge.purpose == _PURPOSE,
+        CommunicationOtpChallenge.created_at >= now - timedelta(hours=1),
+    )
+    recipient_activity = recent.filter(CommunicationOtpChallenge.recipient == recipient)
+    if recipient_activity.filter(CommunicationOtpChallenge.created_at > now - timedelta(seconds=60)).first():
+        return 60
+    if (
+        recipient_activity.limit(5).count() >= 5
+        or recent.filter(CommunicationOtpChallenge.ip_address == ip).limit(12).count() >= 12
+        or recent.limit(30).count() >= 30
+    ):
+        return 3600
+    return None
 
 
 def _version(identity: UserIdentity) -> str:
@@ -85,7 +120,7 @@ def create_phone_ownership_blueprint(session_factory):
             return _error("phone_verification_unavailable", 503)
 
     @bp.post("/auth/account/phone-verification/start")
-    @rate_limit(max_requests_per_minute=3, tokens_per_request=1, endpoint_name="phone_ownership_start")
+    @rate_limit(max_requests_per_minute=3, tokens_per_request=1, endpoint_name="phone_ownership_start", fail_closed=True)
     @require_auth()
     def start():
         provider = configured_phone_ownership_provider()
@@ -119,10 +154,14 @@ def create_phone_ownership_blueprint(session_factory):
                 ).count()
                 if count >= 3:
                     return _error("phone_verification_rate_limited", 429, retry_after=3600)
+                recipient = _recipient_key(phone)
+                retry_after = _reserve_abuse_window(session, recipient=recipient, ip=ip, now=now)
+                if retry_after is not None:
+                    return _error("phone_verification_rate_limited", 429, retry_after=retry_after)
                 challenge, code = issue_otp(
                     session,
                     tenant_id=identity.tenant_id,
-                    recipient=_recipient_key(identity.tenant_id, phone),
+                    recipient=recipient,
                     purpose=_PURPOSE,
                     ip_address=ip,
                     context={
@@ -155,7 +194,7 @@ def create_phone_ownership_blueprint(session_factory):
         return response, 202
 
     @bp.post("/auth/account/phone-verification/confirm")
-    @rate_limit(max_requests_per_minute=8, tokens_per_request=1, endpoint_name="phone_ownership_confirm")
+    @rate_limit(max_requests_per_minute=8, tokens_per_request=1, endpoint_name="phone_ownership_confirm", fail_closed=True)
     @require_auth()
     def confirm():
         if configured_phone_ownership_provider() is None:
@@ -181,7 +220,7 @@ def create_phone_ownership_blueprint(session_factory):
                 challenge = session.query(CommunicationOtpChallenge).filter_by(
                     id=challenge_id,
                     tenant_id=identity.tenant_id,
-                    recipient=_recipient_key(identity.tenant_id, phone),
+                    recipient=_recipient_key(phone),
                     purpose=_PURPOSE,
                 ).with_for_update().one_or_none()
                 context = (challenge.context_json or {}) if challenge else {}
