@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from .admin_email_copy import ADMIN_ACCOUNT_EMAIL_COPY
 from .email_catalog_design import (
     ONBOARDING_TEMPLATE_KEYS as _ONBOARDING_EMAIL_KEYS,
     render_email_catalog_text,
@@ -24,7 +25,7 @@ from .core.interfaces import NotificationRequest
 from .email_catalog_spec import EMAIL_CONTENT_SPECS, SPEC_VERSION
 from .models import CommunicationNotification, CommunicationPreference
 from pesaguard.modules.identity.auth_rbac import AuthRBAC
-from .urls import admin_forgot_password_url, admin_url, api_url, app_url, is_url_for, public_url, status_url
+from .urls import admin_account_entry_url, admin_forgot_password_url, admin_url, api_url, app_url, is_url_for, public_url, status_url
 
 if TYPE_CHECKING:
     from pesaguard_backend_pipeline.models import UserAccount
@@ -646,6 +647,7 @@ def render_catalog_email(
     preview_only: bool = False,
     footer_links: Sequence[tuple[str, str]] = (),
     onboarding_submission_confirmation: bool = False,
+    admin_account: bool = False,
 ) -> RenderedCatalogEmail:
     try:
         template = EMAIL_CATALOG[key]
@@ -661,6 +663,26 @@ def render_catalog_email(
         details = {}
     if onboarding_submission_confirmation and key != "organization_application_submitted":
         raise ValueError("Onboarding submission copy is only valid for application submissions.")
+    if admin_account and (key not in ADMIN_ACCOUNT_EMAIL_COPY or preview_only):
+        raise ValueError("This catalog event does not support Admin account rendering.")
+    variant = ADMIN_ACCOUNT_EMAIL_COPY.get(key) if admin_account else None
+    if variant:
+        expected_admin = admin_forgot_password_url() if variant.recovery else admin_account_entry_url()
+        if action_url is not None and action_url != expected_admin:
+            raise ValueError("Admin account emails require the correct Admin destination.")
+        details = dict(details)
+        for field in ("password_reset_link", "account_recovery_link", "sign_in_link"):
+            if field in details:
+                details[field] = expected_admin
+        for field in (
+            "instructions_if_the_sign_in_is_unfamiliar",
+            "recommended_account_protection_steps",
+            "available_next_steps",
+            "instructions_if_the_change_was_unauthorized",
+            "instructions_for_re_enabling_mfa",
+        ):
+            if field in details:
+                details[field] = variant.next_step
     spec = EMAIL_CONTENT_SPECS[key]
     allowed_detail_keys = {field_key for field_key, _label in (*spec.required_fields, *spec.optional_fields)}
     if set(details) - allowed_detail_keys:
@@ -695,7 +717,7 @@ def render_catalog_email(
     if not isinstance(event_reference, str) or not _EVENT_REFERENCE.fullmatch(event_reference):
         raise ValueError("event_reference must be a short opaque reference.")
 
-    trusted_action_url = _action_url(
+    trusted_action_url = expected_admin if variant else _action_url(
         template,
         action_url,
         preview_only=preview_only,
@@ -714,8 +736,8 @@ def render_catalog_email(
     admin_password_changed = key == "password_changed" and is_url_for(
         "admin", trusted_action_url, allow_query=False, allow_fragment=False,
     ) and urlsplit(trusted_action_url).path == "/forgot-password"
-    if admin_password_changed:
-        subject = "Your PesaGuard Admin password was changed"
+    if variant or admin_password_changed:
+        subject = (variant or ADMIN_ACCOUNT_EMAIL_COPY["password_changed"]).subject
     is_access_request = (
         key == "organization_application_submitted"
         and not onboarding_submission_confirmation
@@ -728,6 +750,7 @@ def render_catalog_email(
     cta_label = (
         "Track application"
         if is_access_request
+        else variant.cta if variant
         else "Open Admin recovery" if admin_password_changed
         else spec.cta
     )
@@ -781,6 +804,7 @@ def render_catalog_email(
             test_mode=test_mode,
             footer_links=footer_links,
             onboarding_submission_confirmation=onboarding_submission_confirmation,
+            admin_account=admin_account,
         )
 
     return RenderedCatalogEmail(
@@ -789,10 +813,10 @@ def render_catalog_email(
         html=render_email_catalog_document(
                 preheader=(
                     "Track your request while we review it."
-                    if is_access_request else f"{template.title}. {template.audience}."
+                    if is_access_request else variant.lead if variant else f"{template.title}. {template.audience}."
                 ),
                 template_key=key,
-                title="Access request received" if is_access_request else template.title,
+                title="Access request received" if is_access_request else variant.title if variant else template.title,
                 subject_label=f"{spec.number:02d} · {subject}",
                 category_label=template.category.replace("_", " ").title(),
                 recipient_name=name,
@@ -803,6 +827,7 @@ def render_catalog_email(
                 test_mode=test_mode,
                 footer_links=footer_links,
                 onboarding_submission_confirmation=onboarding_submission_confirmation,
+                admin_account=admin_account,
         ),
         sender_event=template.sender_event,
     )
@@ -826,6 +851,7 @@ def _queue_catalog_email(
     footer_links: Sequence[tuple[str, str]] = (),
     provider_headers: Mapping[str, str] | None = None,
     explicit_opt_in: bool = False,
+    admin_account: bool = False,
 ) -> CommunicationNotification | None:
     try:
         template = EMAIL_CATALOG[key]
@@ -892,6 +918,7 @@ def _queue_catalog_email(
         test_mode=test_mode,
         footer_links=footer_links,
         onboarding_submission_confirmation=onboarding_submission_confirmation,
+        admin_account=admin_account,
     )
     digest = hashlib.sha256(f"{tenant_id}:{key}:{event_id}:{recipient}".encode("utf-8")).hexdigest()
     priority = (
@@ -1097,6 +1124,7 @@ def queue_catalog_email_for_account(
         or account.status not in allowed_statuses
     ):
         raise ValueError("Email recipient is not a verified user in this tenant.")
+    admin_account = key in ADMIN_ACCOUNT_EMAIL_COPY and AuthRBAC.has_role(account, "super-admin")
     queue_security_in_app_notification(
         session,
         key=key,
@@ -1104,6 +1132,7 @@ def queue_catalog_email_for_account(
         user_id=account.id,
         organization_id=organization_id or attributes.get("organization_id"),
         event_id=event_id,
+        admin_account=admin_account,
     )
     return _queue_catalog_email(
         session,
@@ -1113,13 +1142,14 @@ def queue_catalog_email_for_account(
         recipient=account.email,
         recipient_name=(recipient_name.strip() if isinstance(recipient_name, str) else "")
         or account.username,
-        action_url=action_url,
+        action_url=None if admin_account else action_url,
         details=details,
         template_variables=template_variables,
         event_timestamp=event_timestamp,
         test_mode=False,
         idempotency_key=idempotency_key,
         onboarding_submission_confirmation=onboarding_submission_confirmation,
+        admin_account=admin_account,
     )
 
 
@@ -1131,6 +1161,7 @@ def queue_security_in_app_notification(
     user_id: str,
     organization_id: object,
     event_id: str,
+    admin_account: bool = False,
 ) -> None:
     """Persist one in-app security notice with the same event as its email."""
     copy = _SECURITY_IN_APP_COPY.get(key)
@@ -1151,7 +1182,10 @@ def queue_security_in_app_notification(
         idempotency_key=idempotency_key,
     ).first() is not None:
         return
-    action_path = EMAIL_CATALOG[key].action_path
+    variant = ADMIN_ACCOUNT_EMAIL_COPY.get(key) if admin_account else None
+    action_url = (
+        admin_forgot_password_url() if variant.recovery else admin_account_entry_url()
+    ) if variant else app_url(EMAIL_CATALOG[key].action_path)
     organization = (
         organization_id.strip()
         if isinstance(organization_id, str) and organization_id.strip()
@@ -1167,7 +1201,7 @@ def queue_security_in_app_notification(
                 notification_type="risk_alert" if key == "high_priority_risk_alert" else "account_security",
                 title=copy[0],
                 message=copy[1],
-                href=app_url(action_path),
+                href=action_url,
                 idempotency_key=idempotency_key,
                 created_at=datetime.now(UTC),
             ))

@@ -540,7 +540,9 @@ def _login_alert_device(user_agent: Optional[str]) -> str:
     return "Unknown device"
 
 
-def _send_login_detected_alert_for_email(user_id: str, email: Optional[str], login_session_id: str) -> None:
+def _send_login_detected_alert_for_email(
+    user_id: str, email: Optional[str], login_session_id: str, *, admin_account: bool = False,
+) -> None:
     email = str(email or "").strip()
     if not email:
         return
@@ -557,6 +559,7 @@ def _send_login_detected_alert_for_email(user_id: str, email: Optional[str], log
         country=_login_alert_country(),
         device=_login_alert_device(request.headers.get("User-Agent")),
         occurred_at=_now_utc(),
+        **({"admin_account": True} if admin_account else {}),
     )
     if not result.ok:
         logger.error(
@@ -672,7 +675,11 @@ def _send_login_detected_alert(user_record: UserAccount, login_session_id: str) 
                         type(error).__name__,
                     )
                     return
-    _send_login_detected_alert_for_email(user_record.id, user_record.email, login_session_id)
+        admin_account = account is not None and AuthRBAC.has_role(account, "super-admin")
+    _send_login_detected_alert_for_email(
+        user_record.id, user_record.email, login_session_id,
+        admin_account=admin_account,
+    )
 
 
 def _queue_suspicious_sign_in_alert(
@@ -916,6 +923,7 @@ def _send_credentials_changed_alert(
             tenant_id=tenant_id,
         ).first()
         email = account.email if account is not None else None
+        admin_account = account is not None and AuthRBAC.has_role(account, "super-admin")
     if not email:
         logger.warning(
             "Credential change alert skipped because the account email is unavailable (user_id=%s).",
@@ -927,6 +935,7 @@ def _send_credentials_changed_alert(
         user_id=user_id,
         event_id=event_id,
         credential_label=credential_label,
+        **({"admin_account": True} if admin_account else {}),
     )
     if not result.ok:
         logger.error(
@@ -12504,6 +12513,7 @@ def verify_account_email_change():
             ),
             event_id=challenge.id,
             changed_at=now,
+            **({"admin_account": True} if AuthRBAC.has_role(account, "super-admin") else {}),
         )
         previous_notification = queue_account_email_changed_email(
             session,
@@ -12521,6 +12531,7 @@ def verify_account_email_change():
             ),
             event_id=challenge.id,
             changed_at=now,
+            **({"admin_account": True} if AuthRBAC.has_role(account, "super-admin") else {}),
             recipient_role="previous",
         )
         session.add(ActionAuditEntry(

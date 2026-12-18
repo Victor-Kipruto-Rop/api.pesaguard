@@ -197,6 +197,11 @@ def admin_forgot_password_url() -> str:
     return _admin_recovery_url("/forgot-password")
 
 
+def admin_account_entry_url() -> str:
+    """Use the exact Admin origin, where unauthenticated users see Admin sign-in."""
+    return _admin_recovery_url("/")
+
+
 def docs_url(path: str = "/", **kwargs) -> str:
     return url_for("docs", path, **kwargs)
 

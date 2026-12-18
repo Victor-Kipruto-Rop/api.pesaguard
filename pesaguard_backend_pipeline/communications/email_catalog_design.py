@@ -1,7 +1,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from html import escape
 import re
 from typing import Sequence
@@ -15,6 +15,8 @@ except ImportError:
     from communications.email_design_tokens import EMAIL_DESIGN_TOKENS
     from communications.urls import public_url
 
+
+from .admin_email_copy import ADMIN_ACCOUNT_EMAIL_COPY
 
 # ---------------------------------------------------------------------------
 # Shared design constants
@@ -1445,8 +1447,9 @@ def _render_plain_content(
     test_mode: bool,
     footer_links: Sequence[tuple[str, str]] = (),
     onboarding_submission_confirmation: bool = False,
+    admin_account: bool = False,
 ) -> str:
-    spec = _design_spec(template_key)
+    spec = _account_design_spec(template_key, admin_account)
     clean_fields = _compact_fields(fields)
     access_receipt = _access_request_receipt(
         template_key, clean_fields, recipient_name, event_reference,
@@ -1587,6 +1590,7 @@ def render_email_catalog_text(
     test_mode: bool,
     footer_links: Sequence[tuple[str, str]] = (),
     onboarding_submission_confirmation: bool = False,
+    admin_account: bool = False,
 ) -> str:
     return _render_plain_content(
         template_key=template_key,
@@ -1599,6 +1603,7 @@ def render_email_catalog_text(
         test_mode=test_mode,
         footer_links=footer_links,
         onboarding_submission_confirmation=onboarding_submission_confirmation,
+        admin_account=admin_account,
     )
 
 
@@ -2304,6 +2309,14 @@ def _render_composition(
 # Public document renderer
 # ---------------------------------------------------------------------------
 
+def _account_design_spec(template_key: str, admin_account: bool) -> EmailDesignSpec:
+    spec = _design_spec(template_key)
+    if admin_account:
+        variant = ADMIN_ACCOUNT_EMAIL_COPY[template_key]
+        return replace(spec, lead=variant.lead, next_step=variant.next_step)
+    return spec
+
+
 def render_email_catalog_document(
     *,
     preheader: str,
@@ -2319,8 +2332,9 @@ def render_email_catalog_document(
     test_mode: bool,
     footer_links: Sequence[tuple[str, str]] = (),
     onboarding_submission_confirmation: bool = False,
+    admin_account: bool = False,
 ) -> str:
-    spec = _design_spec(template_key)
+    spec = _account_design_spec(template_key, admin_account)
 
     content = _render_composition(
         spec,
