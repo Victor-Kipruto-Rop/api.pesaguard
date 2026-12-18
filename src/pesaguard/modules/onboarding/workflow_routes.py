@@ -6144,54 +6144,82 @@ def withdraw_self_service_application(application_reference: str):
                 },
                 customer_status_explanation="Start a new application after withdrawing the previous application.",
             )
+            # Flush withdrawal, audit, and restart state before opening savepoints.
+            # SQLAlchemy flushes pending changes on begin_nested(); a core write
+            # failure must abort the withdrawal, not be treated as a mail failure.
+            session.flush()
             from communications.email_catalog import (
                 catalog_admin_action_url,
                 queue_catalog_email_for_account,
                 queue_catalog_email_for_platform_admins,
             )
 
-            notification = queue_catalog_email_for_account(
-                session,
-                key="organization_application_withdrawn",
-                tenant_id=tenant_id,
-                account=owner,
-                event_id=submission.id,
-                event_timestamp=now,
-                idempotency_key=f"application-withdrawn-email:{submission.id}",
-                action_url=app_url("/onboarding"),
-                details={
-                    "organization_name": organization.name,
-                    "application_reference": submission.application_reference,
-                    "new_application_reference": new_submission.application_reference,
-                    "withdrawal_timestamp": now,
-                },
-            )
-            if notification is None:
-                raise ValueError("Application withdrawal email was not queued.")
-            admin_action_url = catalog_admin_action_url(
-                "application_withdrawal_admin_notice",
-                reference=submission.application_reference,
-            )
-            notified_admins = queue_catalog_email_for_platform_admins(
-                session,
-                key="application_withdrawal_admin_notice",
-                event_id=submission.id,
-                action_url=admin_action_url,
-                event_timestamp=now,
-                idempotency_key_prefix=f"application-withdrawn-admin:{submission.id}",
-                template_variables={"organization_name": organization.name},
-                details={
-                    "organization_name": organization.name,
-                    "application_reference": submission.application_reference,
-                    "previous_status": previous_status,
-                    "withdrawal_timestamp": now,
-                    "reason": withdrawal_reason or "No reason provided.",
-                },
-            )
-            if notified_admins < 1:
+            # Notification construction and outbox writes are independent of
+            # accepting the withdrawal and of each other. The normal outbox
+            # worker still delivers any successfully queued notice.
+            try:
+                with session.begin_nested():
+                    notification = queue_catalog_email_for_account(
+                        session,
+                        key="organization_application_withdrawn",
+                        tenant_id=tenant_id,
+                        account=owner,
+                        event_id=submission.id,
+                        event_timestamp=now,
+                        idempotency_key=f"application-withdrawn-email:{submission.id}",
+                        action_url=app_url("/onboarding"),
+                        details={
+                            "organization_name": organization.name,
+                            "application_reference": submission.application_reference,
+                            "new_application_reference": new_submission.application_reference,
+                            "withdrawal_timestamp": now,
+                        },
+                    )
+                    if notification is None:
+                        logger.warning(
+                            "Application withdrawal receipt was not queued (submission_id=%s).",
+                            submission_id,
+                        )
+            except (SQLAlchemyError, ValueError, RuntimeError) as error:
                 logger.warning(
-                    "Application withdrawal has no eligible platform admin email recipient (submission_id=%s).",
+                    "Application withdrawal receipt could not be queued "
+                    "(submission_id=%s error_type=%s).",
                     submission_id,
+                    type(error).__name__,
+                )
+            try:
+                with session.begin_nested():
+                    admin_action_url = catalog_admin_action_url(
+                        "application_withdrawal_admin_notice",
+                        reference=submission.application_reference,
+                    )
+                    notified_admins = queue_catalog_email_for_platform_admins(
+                        session,
+                        key="application_withdrawal_admin_notice",
+                        event_id=submission.id,
+                        action_url=admin_action_url,
+                        event_timestamp=now,
+                        idempotency_key_prefix=f"application-withdrawn-admin:{submission.id}",
+                        template_variables={"organization_name": organization.name},
+                        details={
+                            "organization_name": organization.name,
+                            "application_reference": submission.application_reference,
+                            "previous_status": previous_status,
+                            "withdrawal_timestamp": now,
+                            "reason": withdrawal_reason or "No reason provided.",
+                        },
+                    )
+                    if notified_admins < 1:
+                        logger.warning(
+                            "Application withdrawal has no eligible platform admin email recipient (submission_id=%s).",
+                            submission_id,
+                        )
+            except (SQLAlchemyError, ValueError, RuntimeError) as error:
+                logger.warning(
+                    "Application withdrawal Admin notice could not be queued "
+                    "(submission_id=%s error_type=%s).",
+                    submission_id,
+                    type(error).__name__,
                 )
             response = jsonify({
                 "application_reference": submission.application_reference,
