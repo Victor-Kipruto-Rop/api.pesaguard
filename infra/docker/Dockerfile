@@ -41,6 +41,7 @@ COPY --chown=pesaguard:pesaguard src/ ./src/
 COPY --chown=pesaguard:pesaguard pesaguard_backend_pipeline/ ./pesaguard_backend_pipeline/
 COPY --chown=pesaguard:pesaguard docs/api/ ./docs/api/
 COPY --chown=pesaguard:pesaguard scripts/run_status_monitored_worker.py ./scripts/
+COPY --chown=pesaguard:pesaguard scripts/check_clamd.py ./scripts/
 COPY --chown=pesaguard:pesaguard alembic.ini ./
 RUN sed -i 's/\r$//' pesaguard_backend_pipeline/worker_entrypoint.sh
 

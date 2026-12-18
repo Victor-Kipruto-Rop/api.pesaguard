@@ -153,6 +153,13 @@ def is_payload_within_limit(request: Request, max_body_bytes: int | None = None)
     return len(body or b"") <= effective_limit
 
 
+def public_application_body_limit(method: str, path: str, default_limit: int) -> int:
+    """Allow one bounded certificate upload without raising limits for other routes."""
+    if method == "POST" and path == "/auth/onboarding/public/organization-applications":
+        return 10 * 1024 * 1024 + 64 * 1024
+    return default_limit
+
+
 def is_allowed_source(
     client_ip: str,
     request: Request,

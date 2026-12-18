@@ -158,7 +158,6 @@ def _developer_platform_operations() -> dict[str, Any]:
         or (not local and not (
             parsed.hostname == "pesaguard.co.ke"
             or parsed.hostname.endswith(".pesaguard.co.ke")
-            or parsed.hostname.endswith(".onrender.com")
         ))
         or parsed.username or parsed.password or parsed.query or parsed.fragment
         or parsed.path not in {"", "/"}

@@ -32,6 +32,7 @@ def client(monkeypatch):
             name="Tenant A",
             slug="tenant-a",
             status="active",
+            settings={"activation": {"status": "ACTIVE", "activated_by_user_id": "test-admin"}},
         ))
         session.add(UserAccount(
             id="dashboard-feature-user",

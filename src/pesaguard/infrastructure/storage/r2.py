@@ -23,10 +23,9 @@ class R2ObjectStore:
         self.access_key_id = os.environ["CLOUDFLARE_R2_ACCESS_KEY_ID"].strip()
         self.secret_access_key = os.environ["CLOUDFLARE_R2_SECRET_ACCESS_KEY"].strip()
         self.bucket = os.environ["CLOUDFLARE_R2_BUCKET"].strip()
-        self.endpoint_url = os.getenv(
-            "CLOUDFLARE_R2_ENDPOINT",
-            f"https://{self.account_id}.r2.cloudflarestorage.com",
-        ).strip()
+        self.endpoint_url = os.getenv("CLOUDFLARE_R2_ENDPOINT", "").strip() or (
+            f"https://{self.account_id}.r2.cloudflarestorage.com"
+        )
         self.region = os.getenv("CLOUDFLARE_R2_REGION", "auto").strip() or "auto"
 
     def _client(self):

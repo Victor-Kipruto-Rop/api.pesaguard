@@ -7,6 +7,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from .modules.support.public_partners import router as public_partners_router
+
 try:
     from a2wsgi import WSGIMiddleware
     from fastapi import APIRouter, FastAPI, Header, HTTPException
@@ -239,6 +241,7 @@ def create_app(dependencies: ApplicationDependencies) -> FastAPI:
         _RestoreMountPrefix(WSGIMiddleware(dependencies.authentication_app), "/auth"),
     )
     app.include_router(dependencies.admin_router)
+    app.include_router(public_partners_router)
     app.mount(
         "/webhook",
         _RestoreMountPrefix(WSGIMiddleware(dependencies.webhook_app), "/webhook"),

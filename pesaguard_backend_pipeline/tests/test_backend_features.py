@@ -78,6 +78,7 @@ def test_export_routes_and_deadletters_and_transactions(tmp_path):
             name="Tenant One",
             slug="tenant-one",
             status="active",
+            settings={"activation": {"status": "ACTIVE", "activated_by_user_id": "test-admin"}},
         ))
         user = UserAccount(
             id="test-user",

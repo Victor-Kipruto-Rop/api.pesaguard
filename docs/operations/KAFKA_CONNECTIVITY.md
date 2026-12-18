@@ -41,17 +41,17 @@ docker compose -f infra/docker/docker-compose.yml exec redpanda rpk cluster info
 
 If the project uses a non-default Compose env file, pass it consistently with `--env-file`.
 
-## Render and production
+## VPS and production
 
-A Render service cannot resolve the Docker-only name `redpanda` on your Windows computer. It also cannot reach your computer's `localhost:19092`. Your laptop may be offline, behind NAT, or changing networks, so it is not a production broker host.
+The VPS cannot resolve the Docker-only name `redpanda` on your Windows computer. It also cannot reach your computer's `localhost:19092`. Your laptop may be offline, behind NAT, or changing networks, so it is not a production broker host.
 
-Do not set Render's `KAFKA_BOOTSTRAP_SERVERS` to either local address. Do not expose the development listener publicly. Production must use a separately deployed, reachable Kafka/Redpanda cluster or a managed Kafka provider, with TLS and the provider's required SASL/authentication settings. Configure the production bootstrap address and credentials only in the Render environment settings; never commit them to this repository.
+Do not set the VPS `KAFKA_BOOTSTRAP_SERVERS` to either local address. Do not expose the development listener publicly. Production must use a separately deployed, reachable Kafka/Redpanda cluster or a managed Kafka provider, with TLS and the provider's required SASL/authentication settings. Configure the production bootstrap address and credentials only in the private VPS runtime environment; never commit them to this repository.
 
 Until a production broker is provisioned, the current production Kafka connectivity failure is expected. Do not mask it by marking Kafka optional if reconciliation streaming depends on it. Keep `/livez` as the process liveness check and `/health` as dependency readiness.
 
 ## Safety notes
 
-- This change does not alter PostgreSQL, Redis, application data, or Render environment variables.
+- This change does not alter PostgreSQL, Redis, or application data.
 - Keep the existing named `redpanda_data` volume.
 - Never use `docker compose down -v` for routine restarts or listener changes.
 - Local Docker development and production streaming infrastructure are separate environments.

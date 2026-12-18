@@ -608,7 +608,6 @@ def assert_auth_configuration() -> None:
     )
     validate_cloudflare_r2_environment(
         required=environment in {"production", "staging"}
-        and os.getenv("PESAGUARD_DOCUMENT_STORAGE", "database").strip().lower() == "r2"
     )
     if environment == "production":
         validate_production_url_environment()
