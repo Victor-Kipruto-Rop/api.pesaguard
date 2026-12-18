@@ -235,6 +235,19 @@ def service_values(service: str, values: dict[str, str | None]) -> dict[str, str
     else:
         allowed = set(selected)
 
+    whatsapp_scopes = {
+        "PESAGUARD_REAWAP_ENABLED", "PESAGUARD_REAWAP_PRODUCTION_APPROVED",
+        "PESAGUARD_REAWAP_PILOT_TENANT_ID", "PESAGUARD_REAWAP_PILOT_ORGANIZATION_ID",
+        "PESAGUARD_REAWAP_NUMBER_ID",
+    }
+    allowed -= {"PESAGUARD_REAWAP_API_KEY", "PESAGUARD_REAWAP_WEBHOOK_SECRET"}
+    if service in {"dashboard_api", "reconciliation_job", "workflow_scheduler", "communications_worker", "rq_worker", "webhook_receiver"}:
+        allowed |= whatsapp_scopes
+    if service == "dashboard_api":
+        allowed.add("PESAGUARD_REAWAP_WEBHOOK_SECRET")
+    elif service == "communications_worker":
+        allowed.add("PESAGUARD_REAWAP_API_KEY")
+
     if service in {"dashboard_api", "webhook_receiver", "reconciliation_job", "workflow_scheduler", "rq_worker"}:
         allowed |= AUDIT_SIGNING_NAMES
 

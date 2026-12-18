@@ -2979,12 +2979,14 @@ def enforce_api_security():
         if not _api_auth_required():
             return jsonify({"error": "not_found", "message": "Documentation is disabled."}), 404
 
-    is_resend_webhook_request = request.path == "/webhooks/resend"
+    is_signed_communications_webhook_request = request.path in {
+        "/webhooks/resend", "/api/v1/webhooks/reawap",
+    }
     is_communications_console_request = request.path in {"/communications", "/communications/", "/communications/app.js"}
     is_webhook_request = (
         request.path in {"/webhook", "/webhook/", "/webhook/mpesa/confirmation", "/webhook/mpesa/validation"}
         or request.path.startswith("/webhook/")
-        or is_resend_webhook_request
+        or is_signed_communications_webhook_request
     )
     is_import_upload = request.method == "POST" and request.path == "/api/v1/imports"
     body_limit = (
@@ -3001,7 +3003,7 @@ def enforce_api_security():
         return jsonify({"error": "request_too_large", "message": "Payload exceeds maximum allowed size."}), 413
 
     client_ip = get_client_ip(request)
-    if is_webhook_request and not is_resend_webhook_request and not is_allowed_source(client_ip, request):
+    if is_webhook_request and not is_signed_communications_webhook_request and not is_allowed_source(client_ip, request):
         record_security_event()
         logger.warning("Rejected API request from unauthorized source IP: %s", client_ip)
         return jsonify({"error": "forbidden_source", "message": "Access denied from this source."}), 403
@@ -3101,7 +3103,7 @@ def enforce_api_security():
                 "/sales/demo-requests",
                 "/support/tickets",
             }
-            or is_resend_webhook_request
+            or is_signed_communications_webhook_request
             or is_communications_console_request
         )
         and not internal_key_sync

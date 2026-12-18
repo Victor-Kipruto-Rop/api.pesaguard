@@ -22,6 +22,42 @@ def create_webhook_blueprint(
 
     blueprint = Blueprint("communications_webhooks", __name__)
 
+    @blueprint.post("/api/v1/webhooks/reawap")
+    def reawap_webhook():
+        import hashlib
+        import os
+
+        from .whatsapp_alerts import process_verified_event, receipt_scope
+
+        scope = receipt_scope()
+        secret = os.getenv("PESAGUARD_REAWAP_WEBHOOK_SECRET", "").strip()
+        if not scope or not secret:
+            return "", 404
+        request.max_content_length = min(request.max_content_length or 65536, 65536)
+        body = request.get_data(cache=False)
+        if len(body) > 65536:
+            return "", 413
+        from .providers.reawap import parse_reawap_webhook
+
+        try:
+            event = parse_reawap_webhook(
+                body, request.headers.get("Reawap-Signature", ""),
+                secret=secret, expected_number_id=scope[2],
+            )
+        except ValueError:
+            return "", 401
+        if event is None:
+            return "", 204
+        try:
+            with session_factory() as session:
+                process_verified_event(session, event, payload_hash=hashlib.sha256(body).hexdigest())
+                session.commit()
+        except Exception:
+            # Acknowledgement follows commit; delivery events can safely retry.
+            current_app.logger.warning("Reawap receipt persistence did not complete")
+            return "", 503
+        return "", 204
+
     @blueprint.post("/api/v1/communications/sms")
     @require_auth_fn("send:communications")
     def send_sms():

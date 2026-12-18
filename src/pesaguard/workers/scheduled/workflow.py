@@ -860,6 +860,21 @@ def run_due_workflows(session_factory, *, now: datetime | None = None, limit: in
                         and report_type == "reconciliation_summary"
                         and digest_key is not None
                     )
+                    if digest_key == "daily_reconciliation_summary" and report_type == "reconciliation_summary":
+                        from pesaguard_backend_pipeline.communications.whatsapp_alerts import _scope, queue_alert
+
+                        pilot = _scope()
+                        if pilot and pilot[0] == schedule.tenant_id:
+                            # Report generation predates per-workspace scoping. Do
+                            # not route it if the tenant contains multiple workspaces.
+                            organizations = session.query(Organization.id).filter_by(tenant_id=schedule.tenant_id).limit(2).all()
+                            if organizations == [(pilot[1],)]:
+                                queue_alert(
+                                    session, tenant_id=schedule.tenant_id, organization_id=pilot[1],
+                                    user_id=schedule.created_by,
+                                    event_id=due_at.astimezone(ZoneInfo(timezone_name)).date().isoformat(),
+                                    kind="daily_digest",
+                                )
                     if digest_opted_in:
                         assert digest_key is not None
                         recipient_account = session.query(UserAccount).filter_by(
