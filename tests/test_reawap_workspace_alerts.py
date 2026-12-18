@@ -87,7 +87,9 @@ def test_outbox_safe_copy_scoping_and_dedup(pilot):
     assert row is not None and row.status == "queued"
     assert row.provider_outcome == "not_submitted"
     assert row.id == queue(db).id
-    assert row.recipient not in row.message
+    assert row.recipient.startswith("wa-user:")
+    assert "+254700123456" not in row.recipient
+    assert "+254700123456" not in row.message
     assert "critical-1" not in row.message
     assert db.query(CommunicationOutboxEntry).count() == 1
     membership.role = "auditor"
@@ -121,7 +123,9 @@ def test_receipts_out_of_order_before_acceptance_no_false_delivery(pilot, monkey
     assert db.query(CommunicationDeliveryReport).count() == 4
     assert not fallbacks
     for audit in db.query(CommunicationWebhookEvent):
-        assert row.recipient not in repr(audit.payload)
+        assert "+254700123456" not in repr(audit.payload)
+    for report in db.query(CommunicationDeliveryReport):
+        assert "recipient_hash" not in report.raw_payload
 
 
 def test_stop_persists_while_paused_and_prevents_queued_send(pilot, monkeypatch):

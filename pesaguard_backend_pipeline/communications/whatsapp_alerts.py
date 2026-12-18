@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy.exc import IntegrityError
@@ -39,14 +40,19 @@ _ALERTS = {
     "daily_digest": ("daily_digest", "Your daily reconciliation summary is ready.", "/reconciliation"),
 }
 _PHONE = re.compile(r"\+[1-9][0-9]{7,14}\Z")
+_ROUTING_KEY = re.compile(r"wa-user:[a-f0-9]{64}\Z")
+
+
+def _routing_key(tenant, organization, user):
+    return "wa-user:" + hashlib.sha256(repr((tenant, organization, user)).encode()).hexdigest()
 
 
 class _QueueOnlyProvider:
     name = PROVIDER
 
     def validate_recipient(self, channel, recipient):
-        if channel is not CommunicationChannel.WHATSAPP or not _PHONE.fullmatch(recipient):
-            raise ValueError("A verified WhatsApp destination is required.")
+        if channel is not CommunicationChannel.WHATSAPP or not _ROUTING_KEY.fullmatch(recipient):
+            raise ValueError("A scoped WhatsApp routing key is required.")
         return recipient
 
 
@@ -221,21 +227,23 @@ def queue_alert(session, *, tenant_id, organization_id, user_id, event_id, kind)
             ).one_or_none()
             if previous is not None:
                 return previous
+            routing_key = _routing_key(tenant_id, organization_id, user_id)
             limit = session.query(CommunicationNotification.id).filter(
                 CommunicationNotification.tenant_id == tenant_id,
                 CommunicationNotification.provider == PROVIDER,
-                CommunicationNotification.recipient == phone[0],
+                CommunicationNotification.recipient == routing_key,
                 CommunicationNotification.created_at >= datetime.now(UTC) - timedelta(hours=1),
             ).limit(10).all()
             if len(limit) == 10:
                 return None
             return NotificationService(session, _QueueOnlyProvider()).enqueue(NotificationRequest(
-                tenant_id=tenant_id, recipient=phone[0], message=f"PesaGuard: {body} {app_url(path)}",
+                tenant_id=tenant_id, recipient=routing_key, message=f"PesaGuard: {body} {app_url(path)}",
                 channel=CommunicationChannel.WHATSAPP,
                 priority=CommunicationPriority.NORMAL if kind == "daily_digest" else CommunicationPriority.HIGH,
                 template_id=f"whatsapp.{kind}", idempotency_key=key,
                 variables={"organization_id": organization_id, "user_id": user_id, "kind": kind,
-                           "phone_binding": phone[1], "number_id": scope[2], "purpose": "workspace_alert"},
+                           "phone_binding": phone[1], "number_id": scope[2], "purpose": "workspace_alert",
+                           "recipient_hash": hashlib.sha256(phone[0].encode()).hexdigest()},
             ))
     except IntegrityError:
         # The existing unique tenant/idempotency key suppresses concurrent enqueue.
@@ -271,7 +279,11 @@ def deliver_alert(session, notification, request):
         raise PermanentCommunicationError("Notification is outside the permitted WhatsApp alert types.", code="VALIDATION_ERROR")
     account = _account(session, notification.tenant_id, metadata.get("user_id"), lock=True)
     phone = _authorized_phone(session, account, metadata["organization_id"], _ALERTS[kind][0], lock=True)
-    if phone != (notification.recipient, metadata.get("phone_binding")):
+    if (
+        phone is None or phone[1] != metadata.get("phone_binding")
+        or _routing_key(notification.tenant_id, metadata["organization_id"], metadata.get("user_id")) != notification.recipient
+        or hashlib.sha256(phone[0].encode()).hexdigest() != metadata.get("recipient_hash")
+    ):
         raise PermanentCommunicationError("WhatsApp alert consent is no longer current.", code="WHATSAPP_CONSENT_REVOKED")
     first_attempt = notification.first_provider_attempt_at
     if first_attempt and _as_utc(first_attempt) + timedelta(hours=23) <= datetime.now(UTC):
@@ -281,7 +293,9 @@ def deliver_alert(session, notification, request):
         raise PermanentCommunicationError("WhatsApp sending is not configured.", code="PROVIDER_NOT_CONFIGURED")
     from pesaguard_backend_pipeline.communications.providers.reawap import ReawapWhatsAppProvider
 
-    return ReawapWhatsAppProvider(api_key, expected_number_id=scope[2]).send(request)
+    return ReawapWhatsAppProvider(api_key, expected_number_id=scope[2]).send(
+        replace(request, recipient=phone[0]),
+    )
 
 
 def enqueue_email_fallback(session, notification):
@@ -334,7 +348,9 @@ def process_verified_event(session, event, *, payload_hash):
             tenant_id=scope[0], phone=event.recipient, phone_verified=True,
         ).all()
         for (user_id,) in identities:
-            account = _account(session, scope[0], user_id, lock=True)
+            account = session.query(UserAccount).filter_by(
+                tenant_id=scope[0], id=user_id,
+            ).with_for_update().one_or_none()
             if account is None:
                 continue
             saved = _preferences(account, scope[1])
@@ -361,7 +377,8 @@ def _apply_receipt(session, event_row, scope, now):
     if (
         len(targets) != 1 or data.get("number_id") != scope[2]
         or (targets[0].metadata_json or {}).get("number_id") != scope[2]
-        or data.get("recipient_hash") != hashlib.sha256(targets[0].recipient.encode()).hexdigest()
+        or not data.get("recipient_hash")
+        or data["recipient_hash"] != (targets[0].metadata_json or {}).get("recipient_hash")
     ):
         event_row.processing_status = event_row.status = "ignored"
         event_row.processed_at = now
@@ -385,7 +402,8 @@ def _apply_receipt(session, event_row, scope, now):
     session.add(CommunicationDeliveryReport(
         id=f"reawap_{uuid.uuid4().hex}", notification_id=notification.id, tenant_id=scope[0],
         provider=PROVIDER, provider_event_id=event_row.provider_event_id, status=status,
-        raw_payload=data, received_at=event_row.received_at,
+        raw_payload={key: value for key, value in data.items() if key != "recipient_hash"},
+        received_at=event_row.received_at,
         delivered_at=notification.delivered_at if status in {"delivered", "opened"} else None,
     ))
     event_row.processing_status = event_row.status = "processed"
