@@ -1259,22 +1259,46 @@ def _customer_status_email_payload(
     )
     update = item.customer_visible_update or _request_next_action(item)
     status_label = item.status.replace("_", " ")
+    is_access_application = item.request_type == "access_application"
+    if is_access_application and item.status == "APPROVED":
+        subject = f"Your PesaGuard access application was approved: {item.reference_number}"
+        introduction = "Your organization access application was approved."
+        next_step = (
+            "Check your email for a separate, secure invitation. Open its link to set up "
+            "your account. Dashboard access begins only after account setup and workspace activation."
+        )
+    elif is_access_application and item.status == "REJECTED":
+        subject = f"Decision on your PesaGuard access application: {item.reference_number}"
+        introduction = "Your organization access application was not approved."
+        next_step = (
+            "Review the decision below. If you need clarification or want to discuss "
+            "a new application, contact support and quote your reference."
+        )
+    elif is_access_application:
+        subject = f"Update on your PesaGuard access application {item.reference_number}"
+        introduction = "PesaGuard updated your organization access application."
+        next_step = "View your application status for the latest review progress."
+    else:
+        subject = f"Update on your PesaGuard request {item.reference_number}"
+        introduction = "PesaGuard Operations updated your assisted onboarding request."
+        next_step = "Track your request for the latest status."
+    action_label = "View application status" if is_access_application else "Track your request securely"
     return {
         "recipient": item.work_email,
         "recipient_source": None,
-        "subject": f"Update on your PesaGuard request {item.reference_number}",
+        "subject": subject,
         "text": (
             f"Hello {item.full_name},\n\n"
-            "PesaGuard Operations updated your assisted onboarding request.\n"
-            f"Status: {status_label}\n\n{update}\n\n"
-            f"Track your request securely: {track_url}\n\nPesaGuard"
+            f"{introduction}\nStatus: {status_label}\n\n{update}\n\n"
+            f"{next_step}\n\n{action_label}: {track_url}\n\nPesaGuard"
         ),
         "markup": (
             f"<p>Hello {html.escape(item.full_name)},</p>"
-            "<p>PesaGuard Operations updated your assisted onboarding request.</p>"
+            f"<p>{html.escape(introduction)}</p>"
             f"<p><strong>Status:</strong> {html.escape(status_label)}</p>"
             f"<p>{html.escape(update)}</p>"
-            f'<p><a href="{html.escape(track_url, quote=True)}">Track your request securely</a></p>'
+            f"<p>{html.escape(next_step)}</p>"
+            f'<p><a href="{html.escape(track_url, quote=True)}">{html.escape(action_label)}</a></p>'
             "<p>PesaGuard</p>"
         ),
         "purpose": "assisted_onboarding_request_status_update",

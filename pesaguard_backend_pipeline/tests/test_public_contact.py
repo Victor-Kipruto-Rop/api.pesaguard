@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import onboarding_workflow_routes
+import assisted_onboarding_intake as assisted_intake
 import pytest
 from action_audit import ActionAuditEntry
 from assisted_onboarding_intake import (
@@ -72,6 +73,37 @@ def platform_admin_sessions_are_mfa_verified(monkeypatch):
         "has_verified_mfa_session",
         classmethod(lambda _cls, _user: True),
     )
+
+
+@pytest.mark.parametrize("status", ["APPROVED", "REJECTED"])
+def test_access_application_decision_email_names_next_step_and_safe_cta(monkeypatch, status):
+    monkeypatch.setattr(assisted_intake, "_tracking_secret", lambda: "test-secret")
+    monkeypatch.setattr(assisted_intake, "_tracking_token", lambda *_: "test-tracking-token")
+    application = SimpleNamespace(
+        id="synthetic-request",
+        idempotency_key="synthetic-idempotency",
+        reference_number="PG-ASSIST-2026-ABCDEF1234",
+        request_type="access_application",
+        status=status,
+        customer_visible_update="Review note <script>hidden</script>",
+        full_name="Synthetic Applicant",
+        work_email="applicant@example.invalid",
+    )
+
+    message = assisted_intake._customer_status_email_payload(application, update_id="decision-1")
+
+    assert message["recipient"] == "applicant@example.invalid"
+    assert "access application" in message["subject"]
+    assert "View application status:" in message["text"]
+    assert "/assisted-onboarding/track?reference=PG-ASSIST-2026-ABCDEF1234" in message["text"]
+    assert "<script>" not in message["markup"]
+    assert "Review note &lt;script&gt;hidden&lt;/script&gt;" in message["markup"]
+    if status == "APPROVED":
+        assert "separate, secure invitation" in message["text"]
+        assert "only after account setup and workspace activation" in message["text"]
+    else:
+        assert "was not approved" in message["text"]
+        assert "contact support and quote your reference" in message["text"]
 
 
 def test_legacy_public_contact_import_is_canonical_module_alias():
