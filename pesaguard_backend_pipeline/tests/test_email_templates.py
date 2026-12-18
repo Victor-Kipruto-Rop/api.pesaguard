@@ -25,7 +25,7 @@ def test_reconciliation_email_uses_branded_responsive_layout():
     assert 'lang="en"' in html
     assert 'name="viewport"' in html
     assert "PesaGuard" in html
-    assert "background:#FFFFFF" in html
+    assert 'bgcolor="#F8FCF7"' in html
     assert "Total discrepancies" in html
     assert ">92<span" in html
     assert "14 minutes" in html
@@ -192,7 +192,7 @@ def test_application_submission_email_renders_responsive_secure_tracking_and_esc
     assert "<!doctype html>" in email.html
     assert 'name="viewport"' in email.html
     assert 'width="600"' in email.html
-    assert "background:#FFFFFF" in email.html
+    assert 'bgcolor="#F8FCF7"' in email.html
     assert "Amina &amp; Sons &lt;Finance&gt;" in email.html
     assert "<script>" not in email.html
     assert "22 November 2026" in email.html

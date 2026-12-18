@@ -59,6 +59,31 @@ def escape_email_value(value: object) -> str:
     )
 
 
+def render_email_action(label: str, url: str, *, accessible_label: str = "") -> str:
+    """Render a centered CTA. Callers validate the destination before rendering."""
+    t = EMAIL_DESIGN_TOKENS
+    title = escape_email_value(label)
+    href = escape_email_value(url)
+    aria = f' aria-label="{escape_email_value(accessible_label)}"' if accessible_label else ""
+    # The central cell and bgcolor also work without modern CSS support.
+    return (
+        '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" '
+        'data-pesaguard-email-cta="1" style="width:100%;"><tr>'
+        '<td align="center" style="padding:18px 0;text-align:center;">'
+        '<table role="presentation" align="center" cellspacing="0" cellpadding="0" border="0" '
+        'style="margin:0 auto;border-collapse:separate;"><tr>'
+        f'<td align="center" bgcolor="{t["primary"]}" '
+        f'style="background-color:{t["primary"]};background-image:{t["button_gradient"]};'
+        f'border:1px solid {t["button_border"]};border-radius:{t["button_radius"]};'
+        'mso-padding-alt:12px 24px;text-align:center;">'
+        f'<a href="{href}"{aria} style="display:inline-block;text-align:center;'
+        f'padding:{t["button_padding_y"]} {t["button_padding_x"]};'
+        f'color:{t["button_ink"]};font-size:14px;line-height:20px;'
+        f'font-weight:700;text-decoration:none;">{title}</a>'
+        '</td></tr></table></td></tr></table>'
+    )
+
+
 def _is_internal_communication(eyebrow: str) -> bool:
     """Determine whether the email is intended for internal operations."""
     normalized = eyebrow.casefold()
@@ -237,14 +262,16 @@ def render_branded_email(
     # Central design tokens.
     tokens = EMAIL_DESIGN_TOKENS
 
-    primary = tokens["primary"]
     forest = tokens["forest"]
     ink = tokens["ink"]
     muted = tokens["text_muted"]
     faint = tokens["text_faint"]
     border = tokens["border"]
     paper = tokens["paper"]
-    background = tokens["paper_sunken"]
+    background = tokens["auth_background"]
+    canvas_gradient = tokens["canvas_gradient"]
+    glass_gradient = tokens["glass_gradient"]
+    glass_shadow = tokens["glass_shadow"]
     font_stack = tokens["font_stack"]
     content_width = tokens["content_width"]
     heading_size = tokens["heading_size"]
@@ -324,7 +351,7 @@ def render_branded_email(
 </head>
 
 <body
-    style="margin:0;padding:0;background:{background};color:{ink};
+    style="margin:0;padding:0;background-color:{background};background-image:{canvas_gradient};color:{ink};
     font-family:{font_stack};-webkit-text-size-adjust:100%;"
 >
 <div
@@ -340,13 +367,14 @@ def render_branded_email(
     cellspacing="0"
     cellpadding="0"
     border="0"
-    style="width:100%;background:{background};"
+    bgcolor="{background}"
+    style="width:100%;background-color:{background};background-image:{canvas_gradient};"
 >
 <tr>
 <td
     align="center"
     class="pg-outer-padding"
-    style="padding:18px 10px;"
+    style="padding:26px 12px;"
 >
 
 <table
@@ -356,15 +384,17 @@ def render_branded_email(
     cellspacing="0"
     cellpadding="0"
     border="0"
-    style="width:100%;max-width:{content_width}px;
-    background:{paper};"
+    bgcolor="{paper}"
+    style="width:100%;max-width:{content_width}px;border-collapse:separate;
+    border:1px solid {border};border-radius:24px;background-color:{paper};
+    background-image:{glass_gradient};box-shadow:{glass_shadow};"
 >
 
 <tr>
 <td
     class="pg-header"
-    style="padding:13px 20px;border-top:3px solid {primary};
-    border-bottom:1px solid {border};"
+    style="padding:17px 24px;background-image:{glass_gradient};
+    border-radius:24px 24px 0 0;border-bottom:1px solid {border};"
 >
 <table
     role="presentation"
@@ -384,7 +414,7 @@ def render_branded_email(
     src="{brand_icon_url}"
     width="24"
     height="24"
-    alt="PesaGuard"
+    alt=""
     style="display:inline-block;width:24px;height:24px;
     vertical-align:middle;margin-right:7px;"
 >
@@ -412,7 +442,7 @@ M-Pesa Reconciliation and Data Intelligence Infrastructure
 <tr>
 <td
     class="pg-content"
-    style="padding:22px 20px 24px;font-size:{body_size};
+    style="padding:26px 24px 28px;overflow-wrap:anywhere;font-size:{body_size};
     line-height:1.6;color:{ink};"
 >
 <h1
@@ -430,7 +460,8 @@ M-Pesa Reconciliation and Data Intelligence Infrastructure
 <tr>
 <td
     class="pg-footer"
-    style="padding:12px 20px 15px;
+    style="padding:16px 24px 18px;background-image:{glass_gradient};
+    border-radius:0 0 24px 24px;
     border-top:1px solid {border};color:{muted};"
 >
 

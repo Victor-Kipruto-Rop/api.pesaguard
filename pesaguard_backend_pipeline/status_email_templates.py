@@ -6,7 +6,7 @@ plain-text alternative. These are operational messages, not marketing emails.
 from __future__ import annotations
 
 from typing import Any
-from email_branding import escape_email_value, render_branded_email
+from email_branding import escape_email_value, render_branded_email, render_email_action
 from communications.urls import is_url_for, status_url
 
 
@@ -33,9 +33,9 @@ def render_status_email(event_type: str, payload: dict[str, Any]) -> tuple[str, 
     for key, value in details.items():
         if value is not None and str(value).strip():
             rows.append(
-                '<tr><td style="padding:10px 0;color:#68776e;font-size:13px;border-bottom:1px solid #e8ede9;">'
+                '<tr><td style="padding:10px 8px 10px 14px;color:#52665d;font-size:13px;border-bottom:1px solid #e8ede9;">'
                 + escape_email_value(key.replace("_", " ").title())
-                + '</td><td align="right" style="padding:10px 0;color:#1d2d24;font-size:13px;font-weight:700;border-bottom:1px solid #e8ede9;">'
+                + '</td><td align="right" style="padding:10px 14px 10px 8px;color:#15392d;font-size:13px;font-weight:700;border-bottom:1px solid #e8ede9;">'
                 + escape_email_value(value)
                 + "</td></tr>"
             )
@@ -43,14 +43,10 @@ def render_status_email(event_type: str, payload: dict[str, Any]) -> tuple[str, 
     if not is_url_for("status", action_url):
         raise ValueError("Status email action URL must use the configured status origin.")
     action_label = payload.get("action_label") or "View PesaGuard status"
-    button = (
-        '<table role="presentation" cellspacing="0" cellpadding="0" border="0" style="margin-top:22px;"><tr><td bgcolor="#176b45" style="border-radius:9px;">'
-        f'<a href="{escape_email_value(action_url)}" style="display:inline-block;padding:12px 18px;color:#ffffff;text-decoration:none;font-size:14px;font-weight:700;">{escape_email_value(action_label)}</a>'
-        "</td></tr></table>"
-    )
+    button = render_email_action(action_label, action_url)
     content = (
         f'<p style="margin:0 0 16px;color:#506158;font-size:15px;line-height:1.7;">{escape_email_value(detail)}</p>'
-        + (f'<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="border:1px solid #e4ebe6;border-radius:12px;padding:8px 16px;">{"".join(rows)}</table>' if rows else "")
+        + (f'<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="border-collapse:separate;border:1px solid #dce8e0;border-radius:12px;background-color:#edf6e9;background-image:linear-gradient(135deg,#f8fcf7,#eaf5e9);">{"".join(rows)}</table>' if rows else "")
         + button
     )
     html = render_branded_email(title, preheader, content, "en", eyebrow="PESAGUARD SYSTEM STATUS")

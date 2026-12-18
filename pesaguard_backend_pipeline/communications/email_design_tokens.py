@@ -1,7 +1,7 @@
 
 """Central PesaGuard email design tokens.
 
-The values in this module follow the PesaGuard application design system.
+The values in this module follow the Public website Request Access design system.
 Email templates use a light-only presentation and must remain readable
 across common email clients.
 
@@ -16,7 +16,7 @@ EMAIL_DESIGN_TOKENS: dict[str, str] = {
     # Brand colors
     # ------------------------------------------------------------------
     "primary": "#2CB34A",
-    "primary_hover": "#249A3E",
+    "primary_hover": "#31BF53",
     "forest": "#0B5D3B",
     "secondary_green": "#0B5D3B",
     "brand_mark": "#43A951",
@@ -24,22 +24,33 @@ EMAIL_DESIGN_TOKENS: dict[str, str] = {
     # ------------------------------------------------------------------
     # Text colors
     # ------------------------------------------------------------------
-    "ink": "#1B2A1F",
-    "text": "#1B2A1F",
+    "ink": "#15392D",
+    "text": "#15392D",
     "text_muted": "#52665D",
-    "text_faint": "#718078",
+    "text_faint": "#52665D",
 
     # ------------------------------------------------------------------
     # Background colors
     # ------------------------------------------------------------------
-    "paper": "#FFFFFF",
-    "paper_sunken": "#F2F7F4",
-    "auth_background": "#F6FAF5",
+    "paper": "#F8FCF7",
+    "paper_sunken": "#EDF6E9",
+    "auth_background": "#FBFDF8",
+    # Solid colors above remain legible when a client strips gradients.
+    "canvas_gradient": (
+        "radial-gradient(ellipse at 13% 12%, #F5FFDB 0%, transparent 52%),"
+        "radial-gradient(ellipse at 88% 82%, #E3FAE8 0%, transparent 58%),"
+        "linear-gradient(135deg,#FCFEF9,#F7FBF5)"
+    ),
+    "glass_gradient": "linear-gradient(135deg,rgba(255,255,255,.68),rgba(235,248,236,.54))",
+    "glass_shadow": "0 14px 36px rgba(28,76,44,.10)",
+    "button_ink": "#15392D",
+    "button_gradient": "linear-gradient(135deg,#46BF5E,#2CB34A)",
+    "button_border": "#2AA849",
 
     # ------------------------------------------------------------------
     # Borders and separators
     # ------------------------------------------------------------------
-    "border": "#DCE8DD",
+    "border": "#DCE8E0",
     "border_soft": "#E8F0E9",
 
     # ------------------------------------------------------------------
@@ -58,9 +69,9 @@ EMAIL_DESIGN_TOKENS: dict[str, str] = {
         "Arial, Helvetica, sans-serif"
     ),
     "content_width": "600",
-    "heading_size": "23px",
+    "heading_size": "28px",
     "subheading_size": "17px",
-    "body_size": "14px",
+    "body_size": "15px",
     "detail_label_size": "12px",
     "small_text_size": "11px",
 
@@ -87,6 +98,6 @@ EMAIL_DESIGN_TOKENS: dict[str, str] = {
     "email_mobile_padding": "18px",
     "section_spacing": "20px",
     "button_padding_y": "12px",
-    "button_padding_x": "18px",
-    "button_radius": "6px",
+    "button_padding_x": "24px",
+    "button_radius": "999px",
 }
