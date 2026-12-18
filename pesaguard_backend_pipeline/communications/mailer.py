@@ -19,7 +19,7 @@ from .core.enums import CommunicationChannel
 from .core.exceptions import CommunicationError
 from .core.interfaces import NotificationRequest
 from .providers.factory import build_resend_email_provider, build_smtp_email_provider
-from .urls import admin_password_reset_url, app_url, is_url_for, public_url
+from .urls import admin_forgot_password_url, admin_password_reset_url, app_url, is_url_for, public_url
 
 if TYPE_CHECKING:
     from pesaguard_backend_pipeline.email_branding import render_branded_email, render_email_action
@@ -1450,6 +1450,7 @@ def send_new_login_detected_email(
     country: str,
     device: str,
     occurred_at: datetime | None = None,
+    admin_account: bool = False,
 ) -> MailResult:
     ip_address = _plain_label(ip_address, limit=64)
     country = _plain_label(country, limit=80)
@@ -1463,18 +1464,25 @@ def send_new_login_detected_email(
         nairobi_label = event_time.astimezone(ZoneInfo("Africa/Nairobi")).strftime("%d %b %Y, %H:%M:%S EAT")
     except Exception:
         nairobi_label = "Unavailable"
-    subject = "New sign-in detected on your PesaGuard account"
-    security_url = _account_security_url()
+    from .admin_email_copy import ADMIN_ACCOUNT_EMAIL_COPY
+
+    variant = ADMIN_ACCOUNT_EMAIL_COPY["new_device_sign_in"] if admin_account else None
+    subject = variant.subject if variant else "New sign-in detected on your PesaGuard account"
+    security_url = admin_forgot_password_url() if variant else _account_security_url()
+    lead = (variant.lead if variant else
+            "A sign-in to your PesaGuard account was completed from a device or location not previously recorded.")
+    next_step = (variant.next_step if variant else
+                 "If you did not complete this sign-in, change your password, revoke unfamiliar sessions, and contact PesaGuard support.")
+    cta = variant.cta if variant else "Review active sessions"
     text = (
-        "A new sign-in to your PesaGuard account was completed from a device or location not previously recorded.\n\n"
+        f"{lead}\n\n"
         f"Device: {device}\nIP address: {ip_address}\nCountry/region code: {country}\n"
         f"Time (East Africa): {nairobi_label}\nTime (UTC): {utc_label}\n\n"
-        "If you do not recognize this completed sign-in, review your active sessions, secure your account, "
-        f"and contact support: {security_url}"
+        f"{next_step}\n{cta}: {security_url}"
     )
     markup = _layout(
-        "New sign-in detected",
-        '<p>A sign-in to your PesaGuard account was completed from a device or location not previously recorded.</p>'
+        variant.title if variant else "New sign-in detected",
+        f"<p>{html.escape(lead)}</p>"
         '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" '
         'style="border-collapse:collapse;background:#f4f8f5;border:1px solid #dce8df;border-radius:8px;">'
         f'<tr><td style="padding:12px 16px;color:#52635a;font-size:12px;">DEVICE</td>'
@@ -1488,10 +1496,9 @@ def send_new_login_detected_email(
         f'<tr><td style="padding:12px 16px;color:#52635a;font-size:12px;">TIME (UTC)</td>'
         f'<td style="padding:12px 16px;color:#15251b;font-size:14px;">{html.escape(utc_label)}</td></tr>'
         '</table>'
-        f"{_email_action_button('Review active sessions', security_url)}"
-        '<p style="margin-top:18px;">If you did not complete this sign-in, change your password, revoke unfamiliar sessions, '
-        'and contact <a href="mailto:support@pesaguard.co.ke">PesaGuard support</a>.</p>',
-        preheader="A new device or location completed a sign-in to your PesaGuard account.",
+        f"{_email_action_button(cta, security_url)}"
+        f'<p style="margin-top:18px;">{html.escape(next_step)}</p>',
+        preheader=lead,
         eyebrow="Account security",
     )
     return _send(
@@ -1598,6 +1605,7 @@ def queue_account_email_changed_email(
     event_id: str,
     changed_at: datetime,
     recipient_role: Literal["new", "previous"] = "new",
+    admin_account: bool = False,
 ) -> object:
     """Queue the post-verification confirmation or prior-address security notice."""
     normalized_recipient = str(recipient or "").strip().lower()
@@ -1637,12 +1645,18 @@ def queue_account_email_changed_email(
             f"<strong>{html.escape(changed_at_text)}</strong>.</p>"
         )
         idempotency_key = f"account-email-changed/{user_id}/{event_id}"
+    recovery_url = admin_forgot_password_url() if admin_account else app_url("/forgot-password")
+    recovery_label = "Reset your Admin password" if admin_account else "Reset your password"
+    if admin_account:
+        subject = subject.replace("PesaGuard account", "PesaGuard Admin account")
+        text = text.replace("PesaGuard account", "PesaGuard Admin account") + f"\n\n{recovery_label}: {recovery_url}"
+        body = body.replace("PesaGuard account", "PesaGuard Admin account")
     markup = _layout(
         heading,
         body
         + '<p>If you did not make this change, reset your password and contact '
         '<a href="mailto:support@pesaguard.co.ke">PesaGuard support</a> immediately.</p>'
-        + render_email_action("Reset your password", app_url("/forgot-password")),
+        + render_email_action(recovery_label, recovery_url),
         preheader="Your PesaGuard account email was changed.",
         eyebrow="Account Security",
     )
@@ -1681,12 +1695,13 @@ def queue_account_email_changed_email(
         user_id=user_id,
         organization_id=organization_id,
         event_id=event_id,
+        admin_account=admin_account,
     )
     return notification
 
 
 def send_credentials_changed_email(
-    *, to: str, user_id: str, event_id: str, credential_label: str,
+    *, to: str, user_id: str, event_id: str, credential_label: str, admin_account: bool = False,
 ) -> MailResult:
     credential_label = _plain_label(credential_label, limit=100)
     safe_label = html.escape(credential_label)
@@ -1695,12 +1710,17 @@ def send_credentials_changed_email(
         f"{credential_label} was created, rotated, or revoked on your PesaGuard account. "
         "If you did not make this change, contact support@pesaguard.co.ke."
     )
-    security_url = _account_security_url()
-    text += f" Review account security: {security_url}"
+    security_url = admin_forgot_password_url() if admin_account else _account_security_url()
+    cta = "Open Admin recovery" if admin_account else "Review account security"
+    if admin_account:
+        subject = "A credential for your PesaGuard Admin account changed"
+        text = text.replace("PesaGuard account", "PesaGuard Admin account")
+    account_label = "PesaGuard Admin account" if admin_account else "PesaGuard account"
+    text += f" {cta}: {security_url}"
     markup = _layout(
         "Credential changed",
-        f"<p>{safe_label} was created, rotated, or revoked on your PesaGuard account.</p>"
-        f"{_email_action_button('Review account security', security_url)}"
+        f"<p>{safe_label} was created, rotated, or revoked on your {account_label}.</p>"
+        f"{_email_action_button(cta, security_url)}"
         '<p style="margin-top:18px;">If you did not make this change, contact '
         '<a href="mailto:support@pesaguard.co.ke">PesaGuard support</a>.</p>',
     )
