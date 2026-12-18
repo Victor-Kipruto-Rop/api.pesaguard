@@ -3536,10 +3536,13 @@ def test_unified_organization_request_scans_stores_and_requires_certificate_revi
         "terms_acknowledgement": True,
         "authorized_submission": True,
         "consent": True,
+        "website_honeypot": "",
     }
     key = str(uuid.uuid4())
 
-    def submit(content=b"%PDF-1.7\ncertificate"):
+    certificate_bytes = b"%PDF-1.7\ncertificate"
+
+    def submit(content=certificate_bytes):
         return client.post(
             "/auth/onboarding/public/organization-applications",
             data={"application": json.dumps(application), "certificate": (io.BytesIO(content), "registration.pdf", "application/pdf")},
@@ -3549,6 +3552,8 @@ def test_unified_organization_request_scans_stores_and_requires_certificate_revi
 
     first = submit()
     assert first.status_code == 201
+    receipt = first.get_json()
+    assert receipt["status"] == "received"
     replay = submit()
     assert replay.status_code == 201
     assert replay.get_json()["reference"] == first.get_json()["reference"]
@@ -3560,14 +3565,36 @@ def test_unified_organization_request_scans_stores_and_requires_certificate_revi
     assert len(stored) == 1
     with session_factory() as session:
         item = session.query(AssistedOnboardingRequest).one()
-        assert item.work_email == "amina.wanjiku@example.com"
+        assert item.reference_number == receipt["reference"]
+        assert item.full_name == application["full_name"]
+        assert item.work_email == application["work_email"].strip().lower()
+        assert item.organization_name == application["organization_name"]
+        assert item.request_type == "access_application"
+        assert item.status == "RECEIVED"
+        assert item.consent_at is not None
+        assert item.tracking_token_hash == hashlib.sha256(
+            receipt["tracking_token"].encode("utf-8"),
+        ).hexdigest()
         details = json.loads(decrypt_value(item.encrypted_details))
+        expected = {
+            field: value for field, value in application.items()
+            if field not in {"consent", "work_email", "website_honeypot"}
+        }
+        expected["work_email"] = item.work_email
+        assert {field: details[field] for field in expected} == expected
+        assert "website_honeypot" not in details
         assert details["intake_version"] == "unified_v1"
         assert details["certificate"]["review_status"] == "pending_review"
+        digest = hashlib.sha256(certificate_bytes).hexdigest()
+        assert details["certificate_sha256"] == digest
+        assert details["certificate"]["sha256"] == digest
+        assert details["certificate"]["file_name"] == "registration.pdf"
+        assert details["certificate"]["content_type"] == "application/pdf"
         object_key = details["certificate"]["object_key"]
+        assert object_key == f"organization-applications/{item.id}/{digest}"
         assert stored[object_key][1] == "application/octet-stream"
         assert not stored[object_key][0].startswith(b"%PDF-")
-        assert decrypt_document_bytes(stored[object_key][0], object_key=object_key).startswith(b"%PDF-")
+        assert decrypt_document_bytes(stored[object_key][0], object_key=object_key) == certificate_bytes
         assert details["certificate"]["encryption"] == "AES-256-GCM-v1"
         request_id = item.id
 
@@ -3593,7 +3620,7 @@ def test_unified_organization_request_scans_stores_and_requires_certificate_revi
     assert reviewed.status_code == 200
     download = client.get(f"/auth/onboarding/admin/assisted-requests/{request_id}/certificate", headers=admin_headers)
     assert download.status_code == 200
-    assert download.data.startswith(b"%PDF-")
+    assert download.data == certificate_bytes
     encrypted_bytes, encrypted_type = stored[object_key]
     stored[object_key] = (encrypted_bytes[:-1] + bytes([encrypted_bytes[-1] ^ 1]), encrypted_type)
     tampered_download = client.get(f"/auth/onboarding/admin/assisted-requests/{request_id}/certificate", headers=admin_headers)
