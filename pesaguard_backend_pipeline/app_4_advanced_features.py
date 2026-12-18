@@ -12,7 +12,10 @@ from environment import (
     validate_cloudflare_r2_environment,
     validate_google_oidc_environment,
 )
-from communications.urls import app_redirect_url, app_url, is_url_for, public_url
+from communications.urls import (
+    admin_forgot_password_url, admin_password_reset_url, app_redirect_url, app_url,
+    is_url_for, public_url,
+)
 from communications.urls import app_url, public_url
 
 import hashlib
@@ -786,6 +789,8 @@ def _send_password_changed_alert(
         from communications.email_catalog import queue_catalog_email_for_account
 
         try:
+            admin = AuthRBAC.has_role(account, "super-admin")
+            recovery_url = admin_forgot_password_url() if admin else app_url("/forgot-password")
             notification = queue_catalog_email_for_account(
                 session,
                 key="password_changed",
@@ -795,6 +800,7 @@ def _send_password_changed_alert(
                 event_timestamp=event_timestamp,
                 idempotency_key=f"password-changed/{user_id}/{event_id}",
                 allow_suspended=True,
+                action_url=recovery_url if admin else None,
                 details={
                     "recipient_s_name": (
                         str(attributes.get("display_name") or "").strip()
@@ -808,7 +814,7 @@ def _send_password_changed_alert(
                     "instructions_if_the_change_was_unauthorized": (
                         "If you did not make this change, reset your password and contact support immediately."
                     ),
-                    "account_recovery_link": app_url("/forgot-password"),
+                    "account_recovery_link": recovery_url,
                     "session_security_information_where_appropriate": (
                         "Previous sessions were revoked. Sign in again on your devices."
                     ),
@@ -1881,6 +1887,8 @@ def _deliver_password_reset_link(
     reset_id: str,
     reset_url: str,
     correlation_id: Optional[str] = None,
+    *,
+    admin: bool = False,
 ) -> bool:
     result = send_password_reset_email(
         to=email,
@@ -1889,6 +1897,7 @@ def _deliver_password_reset_link(
         reset_id=reset_id,
         expires_in_minutes=15,
         correlation_id=correlation_id,
+        admin=admin,
     )
     delivered = result.ok
     now = _now_utc()
@@ -1899,7 +1908,7 @@ def _deliver_password_reset_link(
             tenant_id=tenant_id,
             recipient_email=email,
             report_type="password_reset",
-            subject="Reset your PesaGuard password",
+            subject="Reset your PesaGuard Admin password" if admin else "Reset your PesaGuard password",
             status="sent" if delivered else "failed",
             content_hash=hashlib.sha256(
                 f"password-reset-link:{user_id}:{reset_id}".encode("utf-8")
@@ -13082,7 +13091,8 @@ def forgot_password():
     )
     now = _now_utc()
     reset_id = ""
-    reset_token = ""
+    reset_url = ""
+    admin_reset = False
     recipient = ""
     tenant_id = ""
     user_id = ""
@@ -13098,32 +13108,42 @@ def forgot_password():
             if len(accounts) == 1:
                 account = accounts[0]
                 if _account_allows_password_recovery(account):
-                    user_id = account.id
-                    tenant_id = account.tenant_id
-                    recipient = (account.email or "").strip().lower()
-                    session.query(PasswordResetState).filter_by(
-                        user_id=user_id,
-                        tenant_id=tenant_id,
-                        status="PENDING",
-                    ).update(
-                        {PasswordResetState.status: "REVOKED"},
-                        synchronize_session=False,
-                    )
-                    reset_id = f"reset_{uuid.uuid4().hex}"
+                    # Select the portal from the persisted role, never caller-supplied origins.
+                    admin_reset = AuthRBAC.has_role(account, "super-admin")
                     reset_token = secrets.token_urlsafe(32)
-                    token_generation_outcome = "generated"
-                    token_generation_reason = "eligible_account"
-                    session.add(PasswordResetState(
-                        reset_id=reset_id,
-                        user_id=user_id,
-                        tenant_id=tenant_id,
-                        token_hash=hashlib.sha256(reset_token.encode("utf-8")).hexdigest(),
-                        status="PENDING",
-                        requested_at=now,
-                        expires_at=now + timedelta(minutes=15),
-                        consumed_at=None,
-                        attempts=0,
-                    ))
+                    try:
+                        reset_url = (
+                            admin_password_reset_url(reset_token) if admin_reset
+                            else app_url("/reset-password", query={"token": reset_token})
+                        )
+                    except ValueError:
+                        token_generation_reason = "recovery_portal_not_configured"
+                    if reset_url:
+                        user_id = account.id
+                        tenant_id = account.tenant_id
+                        recipient = (account.email or "").strip().lower()
+                        session.query(PasswordResetState).filter_by(
+                            user_id=user_id,
+                            tenant_id=tenant_id,
+                            status="PENDING",
+                        ).update(
+                            {PasswordResetState.status: "REVOKED"},
+                            synchronize_session=False,
+                        )
+                        reset_id = f"reset_{uuid.uuid4().hex}"
+                        token_generation_outcome = "generated"
+                        token_generation_reason = "eligible_account"
+                        session.add(PasswordResetState(
+                            reset_id=reset_id,
+                            user_id=user_id,
+                            tenant_id=tenant_id,
+                            token_hash=hashlib.sha256(reset_token.encode("utf-8")).hexdigest(),
+                            status="PENDING",
+                            requested_at=now,
+                            expires_at=now + timedelta(minutes=15),
+                            consumed_at=None,
+                            attempts=0,
+                        ))
                 else:
                     token_generation_reason = "account_not_recoverable"
         else:
@@ -13132,14 +13152,13 @@ def forgot_password():
     finally:
         session.close()
 
-    if reset_token:
+    if reset_url:
         logger.info(
             "Password reset token generation outcome (correlation_id=%s, user_id=%s, outcome=%s).",
             correlation_id,
             user_id,
             token_generation_outcome,
         )
-        reset_url = app_url("/reset-password", query={"token": reset_token})
         _deliver_password_reset_link(
             tenant_id,
             user_id,
@@ -13147,6 +13166,7 @@ def forgot_password():
             reset_id,
             reset_url,
             correlation_id=correlation_id,
+            admin=admin_reset,
         )
     else:
         logger.info(

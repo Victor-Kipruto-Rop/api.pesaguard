@@ -24,7 +24,7 @@ from .core.interfaces import NotificationRequest
 from .email_catalog_spec import EMAIL_CONTENT_SPECS, SPEC_VERSION
 from .models import CommunicationNotification, CommunicationPreference
 from pesaguard.modules.identity.auth_rbac import AuthRBAC
-from .urls import admin_url, api_url, app_url, is_url_for, public_url, status_url
+from .urls import admin_forgot_password_url, admin_url, api_url, app_url, is_url_for, public_url, status_url
 
 if TYPE_CHECKING:
     from pesaguard_backend_pipeline.models import UserAccount
@@ -452,6 +452,13 @@ def _action_url(
         ):
             return expected
         raise ValueError("action_url must be a trusted PesaGuard HTTPS URL.")
+    if template.key == "password_changed" and supplied is not None and is_url_for(
+        "admin", supplied, allow_query=False, allow_fragment=False,
+    ):
+        expected_admin = admin_forgot_password_url()
+        if supplied == expected_admin:
+            return expected_admin
+        raise ValueError("Admin password-change emails require the Admin recovery page.")
     expected = app_url(template.action_path)
     if supplied is None:
         return expected
@@ -704,12 +711,18 @@ def render_catalog_email(
         supplied=template_variables,
     )
     subject = _render_subject(spec.subject, values)
+    admin_password_changed = key == "password_changed" and is_url_for(
+        "admin", trusted_action_url, allow_query=False, allow_fragment=False,
+    ) and urlsplit(trusted_action_url).path == "/forgot-password"
+    if admin_password_changed:
+        subject = "Your PesaGuard Admin password was changed"
     if test_mode:
         subject = f"[TEST] {subject}"
     cta_label = (
         "Track application"
         if key == "organization_application_submitted"
         and str(details.get("request_type", "")).strip().casefold() == "access application"
+        else "Open Admin recovery" if admin_password_changed
         else spec.cta
     )
     rendered_fields: list[tuple[str, str]] = []
