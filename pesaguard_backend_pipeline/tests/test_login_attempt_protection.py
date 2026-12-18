@@ -102,6 +102,7 @@ def test_per_account_lockout_and_admin_unlock(client, monkeypatch):
             name="Login Protection Tenant",
             slug="login-protection",
             status="active",
+            settings={"activation": {"status": "ACTIVE", "activated_by_user_id": "test-platform-admin"}},
         ))
         user.attributes = {
             **(user.attributes or {}),

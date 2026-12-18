@@ -92,6 +92,7 @@ from pesaguard.modules.identity.device_identity import (
 from pesaguard.modules.identity.session_records import add_user_session
 from pesaguard.modules.identity.role_bindings import bind_organization_role
 from pesaguard.modules.identity.tenant_bootstrap import (
+    allow_legacy_registration_in_test_context,
     lock_registration_email,
     new_account_tenant_id,
 )
@@ -2280,6 +2281,12 @@ def _register_local_user(data: Dict[str, Any]) -> Dict[str, Any]:
                 result["verification_token"] = verification_token
             return result
 
+        if registration_invitation is None and not allow_legacy_registration_in_test_context():
+            return {
+                "error": "invitation_required",
+                "message": "Request organization access and use the invitation sent after approval.",
+            }
+
         username_owner = session.query(UserAccount).filter_by(
             tenant_id=tenant_id,
             username=username,
@@ -2842,6 +2849,11 @@ def _normalize_mfa_policy(
         policy["email_otp_for_login"] = False
         invalid = True
     return None if strict and invalid else policy
+
+
+def _reject_nonstandard_json_constant(value: str) -> None:
+    """Reject NaN and Infinity in environment-backed MFA policy JSON."""
+    raise ValueError(f"non-standard JSON constant: {value}")
 
 
 def _mfa_policy_for_tenant(tenant_id: Optional[str], session=None) -> Dict[str, Any]:
@@ -4711,6 +4723,7 @@ def register_user():
         }), 200
     if "error" in result:
         status = 429 if result["error"] == "otp_rate_limited" else (
+            403 if result["error"] == "invitation_required" else
             409 if result["error"] in {
                 "EMAIL_ALREADY_VERIFIED",
                 "account_unavailable",
@@ -10997,6 +11010,64 @@ def accept_organization_invitation():
                 )
             account.roles = AuthRBAC._normalize_roles_for_token([membership_role])
             account.permissions = AuthRBAC._get_permissions_for_roles(account.roles)
+            direct_submission = None
+            if onboarding_admin_invitation:
+                direct_submission = session.query(OnboardingSubmission).filter_by(
+                    tenant_id=tenant_id,
+                    organization_id=organization.id,
+                    invitation_id=invitation.id,
+                ).with_for_update().one_or_none()
+                if direct_submission is not None and (direct_submission.metadata_json or {}).get("direct_access") is True:
+                    source_request = session.query(AssistedOnboardingRequest).filter_by(
+                        id=(direct_submission.metadata_json or {}).get("source_access_request_id"),
+                        status="APPROVED",
+                    ).with_for_update().one_or_none()
+                    if source_request is None or source_request.work_email != normalized_email:
+                        return _api_error("invitation_unavailable", "This approved request is no longer available.", 409)
+                    direct_submission.requested_by_user_id = user_id
+                    direct_submission.application_status = "APPROVED"
+                    direct_submission.organization_verification_status = "VERIFIED"
+                    direct_submission.provisioning_status = "PROVISIONING"
+                    direct_submission.review_status = "approved"
+                    direct_submission.status = "approved"
+                    direct_submission.current_step = "complete"
+                    direct_submission.submitted_at = direct_submission.submitted_at or _now_utc()
+                    direct_submission.updated_at = _now_utc()
+                    direct_submission.customer_status_explanation = "Your request was approved. We are preparing your workspace."
+                    organization.status = "pending_verification"
+                    attributes = dict(account.attributes or {})
+                    attributes["onboarding_completed"] = False
+                    attributes["onboarding_current_step"] = "complete"
+                    attributes["organization_verification"] = {"status": "verified", "source": "approved_public_request"}
+                    account.attributes = attributes
+                    flag_modified(account, "attributes")
+                    workflow = session.query(OrganizationApproval).filter_by(
+                        id=direct_submission.activation_workflow_id,
+                        tenant_id=tenant_id,
+                        organization_id=organization.id,
+                    ).with_for_update().one_or_none()
+                    if workflow is None:
+                        return _api_error("invitation_unavailable", "This approved request is no longer available.", 409)
+                    workflow.status = "approved"
+                    workflow.approver_id = invitation.invited_by_user_id
+                    workflow.reason = "Approved organization request and verified registration certificate."
+                    workflow.reviewed_at = source_request.updated_at or _now_utc()
+                    job = session.query(OnboardingProvisioningJob).filter_by(
+                        tenant_id=tenant_id, organization_id=organization.id,
+                    ).with_for_update().one_or_none()
+                    if job is None:
+                        session.add(OnboardingProvisioningJob(
+                            id=f"provision_{uuid.uuid4().hex[:20]}",
+                            tenant_id=tenant_id,
+                            organization_id=organization.id,
+                            submission_id=direct_submission.id,
+                            status="queued",
+                            attempt_count=0,
+                            cycle_number=1,
+                            idempotency_key=f"onboarding-provision:{direct_submission.id}",
+                            created_at=_now_utc(),
+                            updated_at=_now_utc(),
+                        ))
             if not onboarding_admin_invitation and str(organization.status or "").strip().lower() == "active":
                 attributes = dict(account.attributes or {})
                 attributes["onboarding_completed"] = True
@@ -11040,7 +11111,9 @@ def accept_organization_invitation():
                             idempotency_key=event_key,
                             created_at=invitation.accepted_at,
                         ))
-            if onboarding_admin_invitation and invitation.assisted_case_id:
+            if onboarding_admin_invitation and invitation.assisted_case_id and not (
+                direct_submission is not None and (direct_submission.metadata_json or {}).get("direct_access") is True
+            ):
                 assisted_case = session.query(AssistedOnboardingCase).filter_by(
                     id=invitation.assisted_case_id,
                     tenant_id=tenant_id,
@@ -11092,7 +11165,7 @@ def accept_organization_invitation():
                     submission_id=None,
                     event_type="invitation_accepted",
                     from_status="INVITED",
-                    to_status="IN_PROGRESS",
+                    to_status="PROVISIONING" if direct_submission is not None and (direct_submission.metadata_json or {}).get("direct_access") is True else "IN_PROGRESS",
                     actor_user_id=user_id,
                     visibility="customer",
                     details={"invitation_id": invitation.id},
@@ -15308,6 +15381,11 @@ def google_auth_start():
             "code": "TERMS_ACCEPTANCE_REQUIRED",
             "message": "Accept the Terms and Privacy Notice before creating an account.",
         }), 400
+    if intent == "register" and not allow_legacy_registration_in_test_context() and not source.get("invitation_token"):
+        return jsonify({
+            "error": "invitation_required",
+            "message": "Request organization access and use the invitation sent after approval.",
+        }), 403
     invitation_token_digest = None
     invitation_token = str(source.get("invitation_token") or "").strip()
     if invitation_token:

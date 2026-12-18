@@ -7,12 +7,16 @@ import hashlib
 import hmac
 import json
 import os
+import secrets
 from typing import Any
 
 from cryptography.fernet import Fernet, InvalidToken
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from environment import runtime_environment
 
 _ENCRYPTED_PREFIX = "enc:v1:"
+_DOCUMENT_PREFIX = b"PGRDOC1"
 _SENSITIVE_KEYS = {
     "msisdn",
     "phone",
@@ -69,6 +73,28 @@ def decrypt_value(value: Any) -> Any:
         except (InvalidToken, ValueError, TypeError, json.JSONDecodeError):
             continue
     raise ValueError("Unable to decrypt protected value with configured encryption keys")
+
+
+def encrypt_document_bytes(content: bytes, *, object_key: str) -> bytes:
+    """Seal a bounded private document before uploading it to object storage."""
+    nonce = secrets.token_bytes(12)
+    key = hashlib.sha256(_configured_secrets()[0].encode("utf-8")).digest()
+    ciphertext = AESGCM(key).encrypt(nonce, content, object_key.encode("utf-8"))
+    return _DOCUMENT_PREFIX + nonce + ciphertext
+
+
+def decrypt_document_bytes(content: bytes, *, object_key: str) -> bytes:
+    if not content.startswith(_DOCUMENT_PREFIX) or len(content) < len(_DOCUMENT_PREFIX) + 12 + 16:
+        raise ValueError("Invalid encrypted document")
+    nonce = content[len(_DOCUMENT_PREFIX):len(_DOCUMENT_PREFIX) + 12]
+    ciphertext = content[len(_DOCUMENT_PREFIX) + 12:]
+    for secret in _configured_secrets():
+        key = hashlib.sha256(secret.encode("utf-8")).digest()
+        try:
+            return AESGCM(key).decrypt(nonce, ciphertext, object_key.encode("utf-8"))
+        except (InvalidTag, ValueError):
+            continue
+    raise ValueError("Unable to decrypt document with configured encryption keys")
 
 
 def rotate_encrypted_value(value: Any) -> Any:

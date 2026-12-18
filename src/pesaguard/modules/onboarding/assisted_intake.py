@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import html
+import io
 import json
 import logging
 import os
@@ -19,8 +20,9 @@ from communications.core.interfaces import CommunicationProvider, NotificationRe
 from communications.models import CommunicationNotification, CommunicationOutboxEntry
 from communications.outbox import replay_dead_letter
 from communications.providers.factory import build_default_provider_for_channel
-from flask import Blueprint, current_app, jsonify, request
-from sqlalchemy import func, or_
+from flask import Blueprint, current_app, jsonify, request, send_file
+from werkzeug.utils import secure_filename
+from sqlalchemy import func, or_, text
 from pesaguard_backend_pipeline.models import (
     AssistedOnboardingCase,
     AssistedOnboardingRequest,
@@ -32,6 +34,8 @@ from pesaguard_backend_pipeline.models import (
     UserAccount,
 )
 from pesaguard.modules.identity.auth_rbac import AuthRBAC
+from pesaguard.modules.identity.tenant_bootstrap import new_account_tenant_id
+from pesaguard.core.config.environment import runtime_environment
 from pesaguard.modules.onboarding.workflow_routes import (
     _email,
     _event,
@@ -45,6 +49,9 @@ from pesaguard.modules.onboarding.workflow_routes import (
     _utc_isoformat,
     _user_id,
     _notify,
+    _make_organization_and_invitation,
+    _create_invited_submission,
+    _invitation_email,
 )
 from public_contact import (
     _release_hourly_reservations,
@@ -55,11 +62,30 @@ from rate_limiter import RateLimiter, rate_limit
 from pesaguard.core.security.request_security import get_client_ip
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
-from pesaguard_backend_pipeline.data_protection import decrypt_value, encrypt_value
+from pesaguard_backend_pipeline.data_protection import (
+    decrypt_document_bytes,
+    decrypt_value,
+    encrypt_document_bytes,
+    encrypt_value,
+)
 from communications.urls import app_url, public_url
+from pesaguard.infrastructure.storage.r2 import R2ConfigurationError, R2ObjectStore, R2StorageError
+from pesaguard.modules.support.attachment_scanning import (
+    AttachmentMalwareDetected,
+    AttachmentScannerUnavailable,
+    scan_request_attachment,
+)
+from pesaguard.workers.notifications.delivery_capabilities import DeliveryCapabilityError
 
 logger = logging.getLogger("pesaguard.assisted_onboarding")
 MAX_BODY_BYTES = 32_768
+MAX_CERTIFICATE_BYTES = 10 * 1024 * 1024
+CERTIFICATE_TYPES = {
+    "pdf": ("application/pdf", b"%PDF-"),
+    "jpg": ("image/jpeg", b"\xff\xd8\xff"),
+    "jpeg": ("image/jpeg", b"\xff\xd8\xff"),
+    "png": ("image/png", b"\x89PNG\r\n\x1a\n"),
+}
 REQUEST_STATUSES = {
     "RECEIVED",
     "CONTACT_PENDING",
@@ -136,6 +162,91 @@ def _tracking_token(secret: bytes, request_id: str, idempotency_key: str) -> str
     ).hexdigest()
 
 
+def _lock_public_application_identity(session, values: dict[str, Any]) -> None:
+    """Serialize matching public applications through commit on production PostgreSQL."""
+    bind = session.get_bind()
+    if bind is None or bind.dialect.name != "postgresql":
+        return
+    identities = [f"email:{values['work_email']}"]
+    registration_number = values.get("registration_number")
+    if registration_number:
+        identities.append(f"registration:{_registration_digest(registration_number)}")
+    for identity in sorted(identities):
+        lock_key = int.from_bytes(
+            hashlib.sha256(f"public-application:{identity}".encode("utf-8")).digest()[:8],
+            byteorder="big", signed=True,
+        )
+        session.execute(text("SELECT pg_advisory_xact_lock(:lock_key)"), {"lock_key": lock_key})
+
+
+def _prepare_approved_organization_access(session, item, details, *, actor_id: str,
+                                          duplicate_review_reason: str | None):
+    """Create one draft organization and one invitation for an approved public request."""
+    if item.possible_duplicate and not duplicate_review_reason:
+        raise ValueError("duplicate_review_required")
+    if not actor_id:
+        raise ValueError("reviewer_unavailable")
+    tenant_id = new_account_tenant_id(session)
+    organization, invitation, token = _make_organization_and_invitation(
+        session,
+        tenant_id=tenant_id,
+        actor_user_id=actor_id,
+        organization_name=item.organization_name,
+        administrator_email=item.work_email,
+        registration_number=details.get("registration_number"),
+        intended_administrator_name=item.full_name,
+    )
+    case = AssistedOnboardingCase(
+        id=f"assist_{uuid.uuid4().hex[:20]}",
+        tenant_id=tenant_id,
+        source_request_id=item.id,
+        organization_id=organization.id,
+        assigned_to_user_id=None,
+        created_by_user_id=actor_id,
+        status="awaiting_administrator",
+        encrypted_details=encrypt_value(json.dumps({
+            **{key: value for key, value in details.items() if key != "certificate"},
+            "request_id": item.id,
+            "request_reference": item.reference_number,
+            "administrator_email": item.work_email,
+        }, ensure_ascii=False)),
+        created_at=_now(),
+        updated_at=_now(),
+    )
+    session.add(case)
+    session.flush()
+    case.invitation_id = invitation.id
+    invitation.assisted_case_id = case.id
+    submission = _create_invited_submission(
+        session,
+        tenant_id=tenant_id,
+        organization=organization,
+        invitation=invitation,
+        applicant_user_id=actor_id,
+        assisted_case_id=case.id,
+    )
+    submission.metadata_json = {
+        **dict(submission.metadata_json or {}),
+        "source_access_request_id": item.id,
+        "direct_access": True,
+    }
+    submission.customer_status_explanation = "Your request is approved. Set up your account using the emailed invitation."
+    item.converted_at = _now()
+    _record_request_event(
+        session, request_id=item.id, event_type="approved_access_prepared",
+        idempotency_key=f"approved-access-prepared:{item.id}",
+        actor_user_id=actor_id,
+        details={
+            "organization_id": organization.id,
+            "case_id": case.id,
+            "invitation_id": invitation.id,
+            "application_reference": submission.application_reference,
+            **({"duplicate_review_reason": duplicate_review_reason} if duplicate_review_reason else {}),
+        },
+    )
+    return organization, invitation, token
+
+
 def _clean(value: Any, *, limit: int, required: bool = False) -> str | None:
     if not isinstance(value, str):
         return None if required else ""
@@ -157,6 +268,7 @@ def _validate_payload(payload: dict[str, Any]) -> tuple[dict[str, Any] | None, d
     }:
         errors["request_type"] = "Choose a valid request type."
         request_type = "assisted_onboarding"
+    unified_access = request_type == "access_application" and payload.get("intake_version") == "unified_v1"
     full_name = _clean(payload.get("full_name"), limit=120, required=True)
     work_email = _email(payload.get("work_email"))
     phone = _clean(payload.get("phone"), limit=16, required=True)
@@ -195,6 +307,8 @@ def _validate_payload(payload: dict[str, Any]) -> tuple[dict[str, Any] | None, d
     additional_notes = _clean(payload.get("additional_notes"), limit=2000)
     assistance = payload.get("assistance")
     has_used_reconciliation_system = payload.get("has_used_reconciliation_system")
+    if unified_access and has_used_reconciliation_system is None:
+        has_used_reconciliation_system = False
     if not isinstance(has_used_reconciliation_system, bool):
         errors["has_used_reconciliation_system"] = "Choose whether your organization has used a reconciliation system."
         has_used_reconciliation_system = False
@@ -212,23 +326,23 @@ def _validate_payload(payload: dict[str, Any]) -> tuple[dict[str, Any] | None, d
         errors["phone"] = "Enter a phone number in international format, such as +254712345678."
     if not preferred_contact_method or preferred_contact_method not in CONTACT_METHODS:
         errors["preferred_contact_method"] = "Choose a valid preferred contact method."
-    if not job_title:
+    if not job_title and not unified_access:
         errors["job_title"] = "Enter your job title or position."
     if department is None:
         errors["department"] = "Enter a department or team of 120 characters or fewer."
     if not organization_name:
         errors["organization_name"] = "Enter your organization name."
-    if not registration_number and request_type in {"assisted_onboarding", "membership_access"}:
+    if not registration_number and (unified_access or request_type in {"assisted_onboarding", "membership_access"}):
         errors["registration_number"] = "Enter your registration number."
     if not organization_type and request_type != "membership_access":
         errors["organization_type"] = "Choose your organization type."
     if not country and request_type != "membership_access":
         errors["country"] = "Enter your country."
-    if not county and request_type != "membership_access":
+    if not county and request_type != "membership_access" and not unified_access:
         errors["county"] = "Enter your county or region."
     if request_type != "membership_access" and has_used_reconciliation_system and not reconciliation_system_details:
         errors["reconciliation_system_details"] = "Tell us which reconciliation system you used."
-    if not description or len(description) < 10:
+    if (not description or len(description) < 10) and not unified_access:
         errors["description"] = "Describe the help you need in at least 10 characters."
     if website and not re.fullmatch(r"https?://[^\s]+", website, re.IGNORECASE):
         errors["website"] = "Enter a website address beginning with https://."
@@ -239,7 +353,9 @@ def _validate_payload(payload: dict[str, Any]) -> tuple[dict[str, Any] | None, d
             errors["preferred_meeting_date"] = "Choose a valid preferred meeting date."
     if preferred_meeting_time and not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", preferred_meeting_time):
         errors["preferred_meeting_time"] = "Choose a valid preferred meeting time."
-    if request_type != "membership_access" and (not isinstance(assistance, list) or not assistance):
+    if unified_access and assistance is None:
+        assistance = []
+    if not isinstance(assistance, list) or (request_type != "membership_access" and not unified_access and not assistance):
         errors["assistance"] = "Choose at least one type of assistance."
     elif isinstance(assistance, list) and any(
         not isinstance(item, str) or item not in ASSISTANCE_OPTIONS for item in assistance
@@ -262,7 +378,7 @@ def _validate_payload(payload: dict[str, Any]) -> tuple[dict[str, Any] | None, d
         "work_email": work_email,
         "phone": phone,
         "preferred_contact_method": preferred_contact_method,
-        "job_title": job_title,
+        "job_title": job_title or "",
         "department": department or "",
         "requested_role": requested_role,
         "organization_name": organization_name,
@@ -270,7 +386,7 @@ def _validate_payload(payload: dict[str, Any]) -> tuple[dict[str, Any] | None, d
         "organization_type": organization_type,
         "registration_number": registration_number,
         "country": country,
-        "county": county,
+        "county": county or "",
         "operating_address": operating_address,
         "website": website,
         "organization_size": organization_size,
@@ -280,13 +396,14 @@ def _validate_payload(payload: dict[str, Any]) -> tuple[dict[str, Any] | None, d
             reconciliation_system_details if has_used_reconciliation_system else ""
         ),
         "assistance": list(dict.fromkeys(assistance)),
-        "description": description,
+        "description": description or "",
         "preferred_contact_time": preferred_contact_time,
         "preferred_meeting_date": preferred_meeting_date,
         "preferred_meeting_time": preferred_meeting_time,
         "additional_notes": additional_notes,
         "terms_acknowledgement": payload.get("terms_acknowledgement") is True,
         "authorized_submission": payload.get("authorized_submission") is True,
+        "intake_version": "unified_v1" if unified_access else None,
     }, {}
 
 
@@ -1780,14 +1897,69 @@ def create_assisted_onboarding_blueprint(
         url_prefix="/auth/onboarding",
     )
 
+    @blueprint.post("/public/organization-applications")
     @blueprint.post("/public/assisted-requests")
     @rate_limit(max_requests_per_minute=30, endpoint_name="assisted_onboarding_request", fail_closed=True)
     def submit_assisted_request():
-        if not request.is_json:
-            return _error("unsupported_media_type", "Send the form as JSON.", 415)
-        if len(request.get_data(cache=True)) > MAX_BODY_BYTES:
-            return _error("request_too_large", "The form is too large.", 413)
-        payload = request.get_json(silent=True)
+        unified_access = request.path.endswith("/public/organization-applications")
+        certificate = None
+        certificate_filename = certificate_type = certificate_digest = None
+        if unified_access:
+            if request.content_length is None or request.content_length > MAX_CERTIFICATE_BYTES + 65_536:
+                return _error("request_too_large", "The certificate must be 10 MB or smaller.", 413)
+            if request.mimetype != "multipart/form-data":
+                return _error("unsupported_media_type", "Send the application and certificate together.", 415)
+            raw_application = request.form.get("application", "")
+            if len(raw_application.encode("utf-8")) > MAX_BODY_BYTES:
+                return _error("request_too_large", "The form is too large.", 413)
+            try:
+                payload = json.loads(raw_application)
+            except (ValueError, TypeError):
+                payload = None
+            certificate = request.files.get("certificate")
+            certificate_filename = secure_filename(certificate.filename or "") if certificate else ""
+            extension = certificate_filename.rsplit(".", 1)[-1].lower() if "." in certificate_filename else ""
+            expected = CERTIFICATE_TYPES.get(extension)
+            if certificate is None or not certificate_filename or expected is None:
+                return _error("invalid_certificate", "Upload a PDF, JPEG, or PNG registration certificate.", 400,
+                              {"certificate": "Choose a PDF, JPEG, or PNG registration certificate."})
+            try:
+                certificate.stream.seek(0, os.SEEK_END)
+                certificate_size = certificate.stream.tell()
+                certificate.stream.seek(0)
+            except (OSError, ValueError, AttributeError):
+                return _error("invalid_certificate", "This certificate could not be read.", 400)
+            if certificate_size < 1 or certificate_size > MAX_CERTIFICATE_BYTES:
+                return _error("invalid_certificate", "The certificate must be 10 MB or smaller.", 413)
+            certificate_type, signature = expected
+            if certificate.mimetype != certificate_type or not certificate.stream.read(len(signature)).startswith(signature):
+                return _error("invalid_certificate", "The certificate content does not match its file type.", 400)
+            certificate.stream.seek(0)
+            digest = hashlib.sha256()
+            while chunk := certificate.stream.read(64 * 1024):
+                digest.update(chunk)
+            certificate_digest = digest.hexdigest()
+            certificate.stream.seek(0)
+            try:
+                scan_request_attachment(certificate.stream)
+            except AttachmentMalwareDetected:
+                return _error("certificate_rejected", "This certificate could not be accepted.", 422)
+            except AttachmentScannerUnavailable:
+                return _error("certificate_scan_unavailable", "Certificate scanning is temporarily unavailable.", 503)
+            certificate.stream.seek(0)
+            if isinstance(payload, dict):
+                payload.update({
+                    "request_type": "access_application",
+                    "intake_version": "unified_v1",
+                    "requested_role": "owner",
+                    "preferred_contact_method": "email",
+                })
+        else:
+            if not request.is_json:
+                return _error("unsupported_media_type", "Send the form as JSON.", 415)
+            if len(request.get_data(cache=True)) > MAX_BODY_BYTES:
+                return _error("request_too_large", "The form is too large.", 413)
+            payload = request.get_json(silent=True)
         if not isinstance(payload, dict):
             return _error("invalid_request", "Check the form and try again.", 400)
         if payload.get("website_honeypot"):
@@ -1795,6 +1967,10 @@ def create_assisted_onboarding_blueprint(
         values, validation_errors = _validate_payload(payload)
         if validation_errors:
             return _error("validation_failed", "Check the highlighted fields and try again.", 400, validation_errors)
+        if not unified_access and values["request_type"] != "membership_access" and runtime_environment() in {"staging", "production"}:
+            return _error("request_access_required", "Submit new organization applications at /request-access.", 410)
+        if unified_access:
+            values["certificate_sha256"] = certificate_digest
 
         if values["request_type"] == "access_application":
             with session_factory() as account_session:
@@ -1847,6 +2023,7 @@ def create_assisted_onboarding_blueprint(
         token = ""
         notifications_queued = True
         membership_context = None
+        stored_certificate_key = None
         try:
             record = session.query(AssistedOnboardingRequest).filter_by(
                 idempotency_key=idempotency_key,
@@ -1902,12 +2079,50 @@ def create_assisted_onboarding_blueprint(
                 if not continue_submission:
                     session.rollback()
                 else:
+                    if unified_access:
+                        _lock_public_application_identity(session, values)
+                    duplicate_result = _find_possible_access_duplicate(session, values, secret)
+                    duplicate_match, organization_fingerprint, registration_fingerprint = duplicate_result
+                    if (
+                        unified_access
+                        and duplicate_match is not None
+                        and duplicate_match["status"] not in {"REJECTED", "CANCELLED", "CLOSED", "EXPIRED", "DUPLICATE", "SPAM"}
+                        and set(duplicate_match["reasons"]) & {"email", "registration_number"}
+                    ):
+                        if reservations:
+                            _release_hourly_reservations(hourly_limiter, reservations)
+                        return _error(
+                            "application_already_exists",
+                            "An application for this email or registration number already exists. Use the original tracking link or contact support.",
+                            409,
+                        )
                     now = _now()
                     record_id = f"assisted_request_{uuid.uuid4().hex[:20]}"
                     reference = f"PG-ASSIST-{now:%Y}-{uuid.uuid4().hex[:10].upper()}"
                     token = _tracking_token(secret, record_id, idempotency_key)
                     try:
-                        encrypted_details = encrypt_value(json.dumps(values, ensure_ascii=False))
+                        details = dict(values)
+                        if unified_access:
+                            stored_certificate_key = f"organization-applications/{record_id}/{certificate_digest}"
+                            try:
+                                plaintext = certificate.stream.read(MAX_CERTIFICATE_BYTES + 1)
+                                if len(plaintext) != certificate_size:
+                                    raise ValueError("Certificate size changed during scan")
+                                sealed = encrypt_document_bytes(plaintext, object_key=stored_certificate_key)
+                                R2ObjectStore().put_stream(stored_certificate_key, io.BytesIO(sealed), "application/octet-stream")
+                            except (R2ConfigurationError, R2StorageError, RuntimeError, ValueError):
+                                if reservations:
+                                    _release_hourly_reservations(hourly_limiter, reservations)
+                                return _error("certificate_storage_unavailable", "Certificate storage is temporarily unavailable.", 503)
+                            details["certificate"] = {
+                                "object_key": stored_certificate_key,
+                                "file_name": certificate_filename,
+                                "content_type": certificate_type,
+                                "sha256": certificate_digest,
+                                "encryption": "AES-256-GCM-v1",
+                                "review_status": "pending_review",
+                            }
+                        encrypted_details = encrypt_value(json.dumps(details, ensure_ascii=False))
                     except (ValueError, TypeError):
                         if reservations:
                             _release_hourly_reservations(hourly_limiter, reservations)
@@ -1917,8 +2132,6 @@ def create_assisted_onboarding_blueprint(
                             "We couldn't send your request. Please try again.",
                             503,
                         )
-                    duplicate_result = _find_possible_access_duplicate(session, values, secret)
-                    duplicate_match, organization_fingerprint, registration_fingerprint = duplicate_result
                     record = AssistedOnboardingRequest(
                         id=record_id,
                         reference_number=reference,
@@ -1980,6 +2193,7 @@ def create_assisted_onboarding_blueprint(
             if record is not None:
                 _queue_assisted_request_catalog_email(session, record, values)
                 session.commit()
+                stored_certificate_key = None
         except IntegrityError:
             session.rollback()
             existing = session.query(AssistedOnboardingRequest).filter_by(
@@ -2044,6 +2258,11 @@ def create_assisted_onboarding_blueprint(
             return _error("submission_unavailable", "We couldn't send your request. Please try again.", 503)
         finally:
             session.close()
+            if stored_certificate_key:
+                try:
+                    R2ObjectStore().delete(stored_certificate_key)
+                except (R2ConfigurationError, R2StorageError):
+                    logger.error("Unattached application certificate cleanup failed.")
 
         if membership_context is not None and membership_context["outcome"] is not None:
             notifications_queued = _queue_membership_access_outcome_email(
@@ -2635,6 +2854,19 @@ def create_assisted_onboarding_blueprint(
             except (ValueError, TypeError, json.JSONDecodeError):
                 logger.exception("Assisted request details could not be decrypted (request_id=%s).", item.id)
                 return _error("request_data_unavailable", "Request details are temporarily unavailable.", 503)
+            if not isinstance(details, dict):
+                return _error("request_data_unavailable", "Request details are temporarily unavailable.", 503)
+            public_details = dict(details)
+            certificate_info = public_details.get("certificate")
+            if isinstance(certificate_info, dict):
+                public_details["certificate"] = {
+                    "file_name": certificate_info.get("file_name"),
+                    "content_type": certificate_info.get("content_type"),
+                    "sha256": certificate_info.get("sha256"),
+                    "encryption": certificate_info.get("encryption"),
+                    "review_status": certificate_info.get("review_status"),
+                    "download_url": f"/auth/onboarding/admin/assisted-requests/{item.id}/certificate",
+                }
             events = session.query(AssistedOnboardingRequestEvent).filter_by(
                 request_id=item.id,
             ).order_by(AssistedOnboardingRequestEvent.created_at.asc()).all()
@@ -2800,7 +3032,7 @@ def create_assisted_onboarding_blueprint(
                     "expired_at": item.expired_at.isoformat() if item.expired_at else None,
                     "allowed_transitions": sorted(REQUEST_TRANSITIONS.get(item.status, set())),
                     "customer_visible_update": item.customer_visible_update,
-                    "details": details,
+                    "details": public_details,
                     "created_at": item.created_at.isoformat(),
                     "updated_at": item.updated_at.isoformat(),
                     "converted": bool(item.converted_at),
@@ -3249,6 +3481,105 @@ def create_assisted_onboarding_blueprint(
             )
         return jsonify({"status": "queued", "idempotent_replay": False}), 202
 
+    @blueprint.get("/admin/assisted-requests/<request_id>/certificate")
+    @require_auth("manage:all_tenants")
+    def download_organization_certificate(request_id: str):
+        with session_factory() as session:
+            item = session.query(AssistedOnboardingRequest).filter_by(
+                id=request_id, request_type="access_application",
+            ).one_or_none()
+            if item is None:
+                return _error("request_not_found", "This request could not be found.", 404)
+            try:
+                details = json.loads(decrypt_value(item.encrypted_details))
+            except (ValueError, TypeError, json.JSONDecodeError):
+                return _error("certificate_unavailable", "The certificate is temporarily unavailable.", 503)
+            certificate_info = details.get("certificate") if isinstance(details, dict) else None
+            if not isinstance(certificate_info, dict) or not certificate_info.get("object_key"):
+                return _error("certificate_not_found", "This request has no certificate.", 404)
+            try:
+                stream = R2ObjectStore().open_stream(certificate_info["object_key"])
+                try:
+                    sealed = stream.read(MAX_CERTIFICATE_BYTES + 36)
+                finally:
+                    stream.close()
+                if len(sealed) > MAX_CERTIFICATE_BYTES + 35:
+                    raise ValueError("Encrypted certificate exceeds limit")
+                plaintext = decrypt_document_bytes(sealed, object_key=certificate_info["object_key"])
+                if not hmac.compare_digest(hashlib.sha256(plaintext).hexdigest(), certificate_info["sha256"]):
+                    raise ValueError("Certificate integrity mismatch")
+                response = send_file(
+                    io.BytesIO(plaintext),
+                    mimetype=certificate_info["content_type"],
+                    as_attachment=True,
+                    download_name=secure_filename(certificate_info["file_name"]) or "registration-certificate",
+                    max_age=0,
+                )
+                response.headers["Cache-Control"] = "private, no-store"
+                response.headers["X-Content-Type-Options"] = "nosniff"
+                response.headers["Content-Security-Policy"] = "sandbox"
+                response.headers["X-Download-Options"] = "noopen"
+                response.headers["Referrer-Policy"] = "no-referrer"
+                return response
+            except (R2ConfigurationError, R2StorageError, RuntimeError, ValueError):
+                return _error("certificate_unavailable", "The certificate is temporarily unavailable.", 503)
+
+    @blueprint.post("/admin/assisted-requests/<request_id>/certificate/review")
+    @require_auth("manage:all_tenants")
+    def review_organization_certificate(request_id: str):
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict) or set(payload) - {"decision", "reason"}:
+            return _error("invalid_review", "Check the document review and try again.", 400)
+        decision = payload.get("decision")
+        reason = payload.get("reason")
+        if decision not in {"verified", "rejected"} or (
+            decision == "rejected" and (not isinstance(reason, str) or not reason.strip() or len(reason.strip()) > 1000)
+        ):
+            return _error("invalid_review", "Record a valid decision and rejection reason.", 400)
+        raw_key = request.headers.get("Idempotency-Key", "")
+        try:
+            event_key = f"certificate-review:{uuid.UUID(raw_key)}"
+        except (ValueError, AttributeError):
+            return _error("invalid_idempotency_key", "Refresh the page and try again.", 400)
+        with session_factory() as session:
+            item = session.query(AssistedOnboardingRequest).filter_by(
+                id=request_id, request_type="access_application",
+            ).with_for_update().one_or_none()
+            if item is None:
+                return _error("request_not_found", "This request could not be found.", 404)
+            prior = session.query(AssistedOnboardingRequestEvent.id).filter_by(
+                request_id=item.id, idempotency_key=event_key,
+            ).first()
+            if prior:
+                return jsonify({"status": "recorded", "idempotent_replay": True}), 200
+            if item.status in {"APPROVED", "CONVERTED_TO_CASE", "FULFILLED", "REJECTED", "CLOSED", "CANCELLED"}:
+                return _error("review_closed", "This request can no longer be reviewed.", 409)
+            try:
+                details = json.loads(decrypt_value(item.encrypted_details))
+            except (ValueError, TypeError, json.JSONDecodeError):
+                return _error("request_data_invalid", "The certificate could not be reviewed.", 409)
+            certificate_info = details.get("certificate") if isinstance(details, dict) else None
+            if not isinstance(certificate_info, dict) or not certificate_info.get("object_key"):
+                return _error("certificate_not_found", "This request has no certificate.", 404)
+            previous = certificate_info.get("review_status")
+            certificate_info["review_status"] = decision
+            details["certificate"] = certificate_info
+            item.encrypted_details = encrypt_value(json.dumps(details, ensure_ascii=False))
+            item.updated_at = _now()
+            _record_request_event(
+                session, request_id=item.id,
+                event_type="certificate_reviewed", idempotency_key=event_key,
+                actor_user_id=_user_id(_principal()),
+                details={"from_status": previous, "to_status": decision,
+                         **({"reason": reason.strip()} if decision == "rejected" else {})},
+            )
+            try:
+                session.commit()
+            except SQLAlchemyError:
+                session.rollback()
+                return _error("review_unavailable", "The document review could not be saved.", 503)
+            return jsonify({"status": decision, "idempotent_replay": False}), 200
+
     @blueprint.patch("/admin/assisted-requests/<request_id>")
     @require_auth("manage:all_tenants")
     def update_assisted_request(request_id: str):
@@ -3262,6 +3593,15 @@ def create_assisted_onboarding_blueprint(
             return _error("invalid_idempotency_key", "Refresh the page and try again.", 400)
         requested_status = payload.get("status")
         update = payload.get("customer_visible_update")
+        duplicate_review_reason = payload.get("duplicate_review_reason")
+        if set(payload) - {"status", "customer_visible_update", "duplicate_review_reason"}:
+            return _error("invalid_request_update", "Check the request update and try again.", 400)
+        if duplicate_review_reason is not None and (
+            not isinstance(duplicate_review_reason, str)
+            or not duplicate_review_reason.strip()
+            or len(duplicate_review_reason.strip()) > 1000
+        ):
+            return _error("invalid_duplicate_review", "Add a concise duplicate-review rationale.", 400)
         if requested_status is not None and (
             not isinstance(requested_status, str) or requested_status.upper() not in REQUEST_STATUSES
         ):
@@ -3280,12 +3620,25 @@ def create_assisted_onboarding_blueprint(
                 {"customer_visible_update": "Add the update that will be shared with the applicant."},
             )
         actor = _principal()
+        prepared_access = None
         with session_factory() as session:
             item = session.query(AssistedOnboardingRequest).filter_by(
                 id=request_id,
             ).with_for_update().one_or_none()
             if item is None:
                 return _error("request_not_found", "This request could not be found.", 404)
+            if isinstance(requested_status, str) and requested_status.upper() == "APPROVED" and item.request_type == "access_application":
+                try:
+                    details = json.loads(decrypt_value(item.encrypted_details))
+                except (ValueError, TypeError, json.JSONDecodeError):
+                    return _error("request_data_invalid", "The application could not be reviewed.", 409)
+                if not isinstance(details, dict):
+                    return _error("request_data_invalid", "The application could not be reviewed.", 409)
+                if details.get("intake_version") == "unified_v1" and (
+                    not isinstance(details.get("certificate"), dict)
+                    or details["certificate"].get("review_status") != "verified"
+                ):
+                    return _error("certificate_verification_required", "Verify the registration certificate before approval.", 409)
             event_key = f"request-update:{idempotency_key}"
             replay = session.query(AssistedOnboardingRequestEvent).filter_by(
                 request_id=item.id,
@@ -3301,6 +3654,26 @@ def create_assisted_onboarding_blueprint(
                 }), 200
             before = item.status
             prior_update = item.customer_visible_update
+            if (isinstance(requested_status, str) and requested_status.upper() == "APPROVED"
+                    and before != "APPROVED" and item.request_type == "access_application"
+                    and details.get("intake_version") == "unified_v1"):
+                if item.possible_duplicate and not duplicate_review_reason:
+                    return _error("duplicate_review_required", "Record the duplicate review before approving.", 409)
+                try:
+                    prepared_access = _prepare_approved_organization_access(
+                        session, item, details,
+                        actor_id=_user_id(actor),
+                        duplicate_review_reason=duplicate_review_reason.strip() if duplicate_review_reason else None,
+                    )
+                except DeliveryCapabilityError:
+                    session.rollback()
+                    return _error("invitation_unavailable", "Account invitation is temporarily unavailable.", 503)
+                except (ValueError, IntegrityError):
+                    session.rollback()
+                    return _error("organization_match_requires_review", "A matching organization exists. Review it before approving.", 409)
+                except SQLAlchemyError:
+                    session.rollback()
+                    return _error("request_update_unavailable", "This request could not be updated.", 503)
             if requested_status:
                 status = requested_status.upper()
                 if status == "CONVERTED_TO_CASE":
@@ -3373,11 +3746,35 @@ def create_assisted_onboarding_blueprint(
                     type(error).__name__,
                 )
                 return _error("request_update_unavailable", "This request could not be updated.", 503)
+            invitation_email_accepted = None
+            if prepared_access is not None:
+                organization, invitation, token = prepared_access
+                try:
+                    delivery = _invitation_email(
+                        invitation_id=invitation.id,
+                        email=invitation.email,
+                        role=invitation.role,
+                        token=token,
+                        organization_id=organization.id,
+                        organization_name=organization.name,
+                        inviter=_user_id(actor),
+                    )
+                    invitation_email_accepted = bool(delivery.ok)
+                except Exception as error:
+                    logger.error("Approved access invitation could not be sent (error_type=%s).", type(error).__name__)
+                    invitation_email_accepted = False
+                with session_factory() as delivery_session:
+                    stored_invitation = delivery_session.query(OrganizationInvitation).filter_by(id=invitation.id).with_for_update().one_or_none()
+                    if stored_invitation is not None:
+                        stored_invitation.provider_status = "accepted" if invitation_email_accepted else "failed"
+                        delivery_session.commit()
             return jsonify({
                 "reference": item.reference_number,
                 "status": item.status,
                 "notification_queued": notification_queued,
                 "idempotent_replay": False,
+                **({"invitation_email_accepted": invitation_email_accepted,
+                    "delivery_confirmed": False} if prepared_access is not None else {}),
             }), 200
 
     @blueprint.get("/admin/organizations/matches")
@@ -3587,7 +3984,7 @@ def create_assisted_onboarding_blueprint(
                         session.add(organization)
                         session.flush()
                     case_details = {
-                        **details,
+                        **{key: value for key, value in details.items() if key != "certificate"},
                         "organization_name": organization.name,
                         "request_id": item.id,
                         "request_reference": item.reference_number,

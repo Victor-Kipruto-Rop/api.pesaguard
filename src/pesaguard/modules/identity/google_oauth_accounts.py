@@ -22,6 +22,7 @@ from pesaguard.modules.identity.auth_rbac import AuthRBAC
 from pesaguard.modules.identity.google_oidc import GoogleOIDCError
 from pesaguard.modules.identity.session_records import add_user_session
 from pesaguard.modules.identity.tenant_bootstrap import (
+    allow_legacy_registration_in_test_context,
     lock_registration_email,
     new_account_tenant_id,
 )
@@ -149,6 +150,8 @@ def _link_google_account_transaction(
             if account is None and intent == "login":
                 raise GoogleOIDCError("ACCOUNT_NOT_FOUND", 404)
         if account is None:
+            if registration_invitation is None and not allow_legacy_registration_in_test_context():
+                raise GoogleOIDCError("INVITATION_REQUIRED", 403)
             tenant_id = (
                 registration_invitation.tenant_id
                 if registration_invitation is not None

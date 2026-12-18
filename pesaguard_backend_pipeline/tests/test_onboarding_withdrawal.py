@@ -1,11 +1,11 @@
 """Withdrawal route regressions; no real providers or production data."""
 
 from datetime import datetime, timezone
+from importlib import import_module
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from communications import email_catalog
 from flask import Flask
 
 from pesaguard.modules.onboarding import workflow_routes as routes
@@ -13,6 +13,9 @@ from pesaguard.modules.onboarding import workflow_routes as routes
 
 @pytest.fixture
 def withdrawal(monkeypatch):
+    # Other suites reload this module; the package attribute can retain the old
+    # object while the route imports the current module from sys.modules.
+    email_catalog = import_module("communications.email_catalog")
     app = Flask(__name__)
     app.config["TESTING"] = True
     # Exercise the real blueprint route with a trusted synthetic principal. The
@@ -69,6 +72,7 @@ def withdrawal(monkeypatch):
         original=original,
         replacement=replacement,
         owner=owner,
+        email_catalog=email_catalog,
     )
 
 
@@ -89,8 +93,8 @@ def test_completed_withdrawal_replay_returns_the_same_reference(withdrawal):
         "new_application_reference": "PG-RESTART",
     }
     routes._create_onboarding_restart_draft.assert_not_called()
-    email_catalog.queue_catalog_email_for_account.assert_not_called()
-    email_catalog.queue_catalog_email_for_platform_admins.assert_not_called()
+    withdrawal.email_catalog.queue_catalog_email_for_account.assert_not_called()
+    withdrawal.email_catalog.queue_catalog_email_for_platform_admins.assert_not_called()
     withdrawal.session.commit.assert_not_called()
 
 
@@ -102,8 +106,8 @@ def test_withdrawal_does_not_depend_on_admin_email_recipients(withdrawal, caplog
     assert withdrawal.original.application_status == "WITHDRAWN"
     withdrawal.session.commit.assert_called_once_with()
     withdrawal.session.rollback.assert_not_called()
-    email_catalog.queue_catalog_email_for_account.assert_called_once()
-    _, kwargs = email_catalog.queue_catalog_email_for_account.call_args
+    withdrawal.email_catalog.queue_catalog_email_for_account.assert_called_once()
+    _, kwargs = withdrawal.email_catalog.queue_catalog_email_for_account.call_args
     assert kwargs["account"] is withdrawal.owner
     assert kwargs["key"] == "organization_application_withdrawn"
     assert kwargs["action_url"] == "https://app.example.test/onboarding"
@@ -113,7 +117,7 @@ def test_withdrawal_does_not_depend_on_admin_email_recipients(withdrawal, caplog
 
 
 def test_withdrawal_never_claims_success_if_owner_receipt_cannot_be_queued(withdrawal):
-    email_catalog.queue_catalog_email_for_account.return_value = None
+    withdrawal.email_catalog.queue_catalog_email_for_account.return_value = None
 
     response = withdrawal.post()
 
@@ -121,4 +125,4 @@ def test_withdrawal_never_claims_success_if_owner_receipt_cannot_be_queued(withd
     assert response.json == {"error": "application_withdrawal_unavailable"}
     withdrawal.session.commit.assert_not_called()
     withdrawal.session.rollback.assert_called_once_with()
-    email_catalog.queue_catalog_email_for_platform_admins.assert_not_called()
+    withdrawal.email_catalog.queue_catalog_email_for_platform_admins.assert_not_called()

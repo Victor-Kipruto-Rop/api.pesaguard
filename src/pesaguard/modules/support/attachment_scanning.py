@@ -69,8 +69,8 @@ def scan_request_attachment(stream: BinaryIO) -> None:
     finally:
         stream.seek(0)
 
-    if result.endswith(b" OK"):
+    if result == b"stream: OK":
         return
-    if result.endswith(b" FOUND"):
+    if result.startswith(b"stream: ") and result.endswith(b" FOUND"):
         raise AttachmentMalwareDetected("The request attachment did not pass malware scanning.")
     raise AttachmentScannerUnavailable("The request attachment scanner could not confirm a clean result.")

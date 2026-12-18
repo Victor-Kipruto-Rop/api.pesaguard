@@ -1,6 +1,6 @@
 # Local Docker development and verification
 
-This is the first deployment target. It is isolated from every Render production service and uses only local volumes, generated development secrets, synthetic records and Safaricom Daraja sandbox credentials.
+This is the first deployment target. It is isolated from the VPS production stack and uses only local volumes, generated development secrets, synthetic records and Safaricom Daraja sandbox credentials.
 
 ## Services in the default Compose stack
 

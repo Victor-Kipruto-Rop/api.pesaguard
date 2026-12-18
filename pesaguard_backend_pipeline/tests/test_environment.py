@@ -423,6 +423,15 @@ def test_cloudflare_r2_configuration_accepts_valid_values(monkeypatch):
 
     environment.validate_cloudflare_r2_environment(required=True)
 
+    monkeypatch.setenv("CLOUDFLARE_R2_BUCKET", "pesaguard-documents/")
+    with pytest.raises(RuntimeError, match="bucket name without a path"):
+        environment.validate_cloudflare_r2_environment(required=True)
+
+    monkeypatch.setenv("CLOUDFLARE_R2_BUCKET", "pesaguard-documents")
+    monkeypatch.setenv("CLOUDFLARE_R2_ENDPOINT", "https://attacker.example")
+    with pytest.raises(RuntimeError, match="Cloudflare HTTPS R2 account endpoint"):
+        environment.validate_cloudflare_r2_environment(required=True)
+
 
 def _set_valid_production_url_environment(monkeypatch):
     values = {

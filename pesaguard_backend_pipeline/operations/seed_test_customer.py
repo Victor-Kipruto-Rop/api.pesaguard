@@ -310,7 +310,7 @@ def seed_test_customer(
         organization.settings = {
             "time_zone": "Africa/Nairobi",
             "currency": "KES",
-            "activation": {"status": "ACTIVE"},
+            "activation": {"status": "ACTIVE", "activated_by_user_id": "test-seeder"},
             "onboarding_state": {
                 "current_step": "complete",
                 "verification_status": "verified",

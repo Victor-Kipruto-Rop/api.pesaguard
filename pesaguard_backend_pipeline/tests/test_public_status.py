@@ -1323,7 +1323,7 @@ def test_status_event_detection_returns_all_changed_categories():
 
 
 
-def test_developer_api_probe_uses_only_a_configured_pesaguard_or_render_origin(monkeypatch):
+def test_developer_api_probe_uses_only_a_configured_pesaguard_origin(monkeypatch):
     monkeypatch.setenv("PESAGUARD_STATUS_DEVELOPER_API_BASE_URL", "https://docs.pesaguard.co.ke")
     monkeypatch.delenv("PESAGUARD_STATUS_DEVELOPER_API_URL", raising=False)
     monkeypatch.setitem(public_status._site_cache, "checked_at", 0.0)
@@ -1338,6 +1338,17 @@ def test_developer_api_probe_uses_only_a_configured_pesaguard_or_render_origin(m
     services = public_status._site_services()
     assert any(item["id"] == "developer-api" for item in services)
     assert ("developer-api", "https://docs.pesaguard.co.ke/health/ready") in observed
+
+    monkeypatch.setenv("PESAGUARD_STATUS_DEVELOPER_API_URL", "https://legacy.onrender.com/health/ready")
+    monkeypatch.delenv("PESAGUARD_STATUS_DEVELOPER_API_BASE_URL", raising=False)
+    monkeypatch.setitem(public_status._site_cache, "checked_at", 0.0)
+    observed.clear()
+    with Flask(__name__).app_context():
+        services = public_status._site_services()
+    assert not any(item["id"] == "developer-api" for item in services)
+    assert not any(service_id == "developer-api" for service_id, _ in observed)
+    monkeypatch.setenv("PESAGUARD_STATUS_DEVELOPER_API_BASE_URL", "https://legacy.onrender.com")
+    assert public_status_operations._developer_platform_operations()["status"] == "invalid_configuration"
 
 
 

@@ -546,9 +546,13 @@ def test_google_login_for_existing_unlinked_password_account_explains_account_li
         assert session.query(UserSession).filter_by(user_id=user_id).count() == 0
 
 
-def test_concurrent_google_registration_creates_one_canonical_account_and_identity():
+def test_concurrent_google_registration_creates_one_canonical_account_and_identity(monkeypatch):
     from pesaguard.modules.identity.google_oauth_accounts import link_google_account
     from pesaguard.modules.identity.google_oidc import GoogleOIDCError
+
+    # Direct legacy registration is available only in isolated tests. Public
+    # production registration requires an approved organization invitation.
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "test")
 
     email = f"concurrent-{uuid.uuid4().hex}@example.test"
     subject = f"concurrent-sub-{uuid.uuid4().hex}"

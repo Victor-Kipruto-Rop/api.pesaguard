@@ -1,0 +1,30 @@
+# Apply alongside docker-compose.yml when the API and scanner share one private
+# Compose network. No ClamAV port is published on the VPS host.
+services:
+  clamd:
+    container_name: pesaguard-clamd
+    build:
+      context: ../..
+      dockerfile: infra/docker/clamav/Dockerfile
+    image: pesaguard-clamd:1.5.5-low-memory
+    restart: unless-stopped
+    mem_limit: ${PESAGUARD_CLAMD_MEMORY_LIMIT:-1400m}
+    memswap_limit: ${PESAGUARD_CLAMD_MEMORY_SWAP_LIMIT:-1800m}
+    cpus: ${PESAGUARD_CLAMD_CPUS:-0.5}
+    pids_limit: 128
+    volumes:
+      - clamav_signatures:/var/lib/clamav
+
+  dashboard_api:
+    environment:
+      PESAGUARD_CLAMD_HOST: clamd
+      PESAGUARD_CLAMD_PORT: "3310"
+      PESAGUARD_CLAMD_TIMEOUT_SECONDS: "30"
+    depends_on:
+      clamd:
+        condition: service_started
+
+volumes:
+  clamav_signatures:
+    name: pesaguard_clamav_signatures
+    external: true

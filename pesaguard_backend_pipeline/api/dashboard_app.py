@@ -165,7 +165,10 @@ from public_status import create_public_status_blueprint
 from public_status_operations import create_public_status_operations_blueprint
 from rate_limiter import ENABLE_REDIS_RATE_LIMITING, RateLimiter
 from runtime_config import RuntimeConfig
-from security_helpers import get_client_ip, is_allowed_source, is_payload_within_limit
+from security_helpers import (
+    get_client_ip, is_allowed_source, is_payload_within_limit,
+    public_application_body_limit,
+)
 from sqlalchemy import and_, case, func, or_, text
 from sqlalchemy.exc import (
     DBAPIError,
@@ -2989,7 +2992,7 @@ def enforce_api_security():
         if is_webhook_request
         else MAX_IMPORT_BYTES + _IMPORT_MULTIPART_OVERHEAD_BYTES
         if is_import_upload
-        else runtime_config.api_body_limit
+        else public_application_body_limit(request.method, request.path, runtime_config.api_body_limit)
     )
     request.max_content_length = body_limit
     if is_import_upload and request.content_length is None:
