@@ -931,6 +931,11 @@ def test_mfa_enrollment_is_optional_unless_administrator_enforcement_is_explicit
     assert advanced_features._mfa_is_required(account) is True
 
 
+def test_mfa_policy_rejects_nonstandard_json_constants(monkeypatch):
+    monkeypatch.setenv("PESAGUARD_MFA_POLICY", '{"attempt_limit":NaN}')
+    assert advanced_features._mfa_policy_for_tenant(None)["attempt_limit"] == 5
+
+
 def test_enforced_mfa_policy_does_not_block_login_without_authenticator(client, monkeypatch):
     monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "development")
     monkeypatch.setenv("PESAGUARD_ENV", "development")

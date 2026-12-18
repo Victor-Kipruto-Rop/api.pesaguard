@@ -2851,6 +2851,11 @@ def _normalize_mfa_policy(
     return None if strict and invalid else policy
 
 
+def _reject_nonstandard_json_constant(value: str) -> None:
+    """Reject NaN and Infinity in environment-backed MFA policy JSON."""
+    raise ValueError(f"non-standard JSON constant: {value}")
+
+
 def _mfa_policy_for_tenant(tenant_id: Optional[str], session=None) -> Dict[str, Any]:
     """Resolve and bound environment-backed defaults and persisted tenant MFA policy."""
     policy = dict(_DEFAULT_MFA_POLICY)
