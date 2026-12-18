@@ -136,6 +136,7 @@ POST /api/v1/organizations/<organization_id>/departments -> manage:departments
 POST /api/v1/organizations/<organization_id>/members -> manage:organizations
 POST /api/v1/organizations/<organization_id>/teams -> manage:teams
 POST /api/v1/webhooks/africastalking/delivery -> UNMAPPED
+POST /api/v1/webhooks/reawap -> UNMAPPED
 POST /auth/account/unlock -> manage:users
 POST /auth/admin/users/<user_id>/emergency-credential-rotation -> manage:security
 POST /auth/admin/users/<user_id>/password-reset -> manage:users
@@ -258,6 +259,8 @@ GET /auth/account/profile -> session
 PATCH /auth/account/profile -> session
 GET /auth/account/preferences -> session
 PATCH /auth/account/preferences -> session
+GET /auth/account/whatsapp-preferences -> session
+PATCH /auth/account/whatsapp-preferences -> session
 GET /auth/account/activity -> session
 GET /auth/account/lifecycle-requests -> session
 POST /auth/account/lifecycle-requests -> session
