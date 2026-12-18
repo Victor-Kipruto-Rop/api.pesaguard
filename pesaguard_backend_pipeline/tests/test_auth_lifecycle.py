@@ -3885,6 +3885,12 @@ def test_onboarding_application_submission_is_persisted_and_tenant_isolated(clie
             organization_id=organization_id,
         ).count() == 0
 
+    review_state = client.post(
+        "/auth/onboarding/progress", headers=headers,
+        json={"current_step": "review", "data": {"terms_accepted": True}},
+    )
+    assert review_state.status_code == 200
+
     assisted_case_id = f"assist-application-{uuid.uuid4().hex[:12]}"
     with SessionLocal() as session:
         account = session.query(UserAccount).filter_by(id=user_id, tenant_id=tenant_id).one()
