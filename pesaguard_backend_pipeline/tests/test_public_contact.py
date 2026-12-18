@@ -104,6 +104,8 @@ def test_access_application_decision_email_names_next_step_and_safe_cta(monkeypa
     else:
         assert "was not approved" in message["text"]
         assert "contact support and quote your reference" in message["text"]
+        assert f"Contact support: {assisted_intake.public_url('/contact')}" in message["text"]
+        assert '>Contact support</a>' in message["markup"]
 
 
 def test_legacy_public_contact_import_is_canonical_module_alias():
@@ -3289,6 +3291,45 @@ def test_assisted_request_catalog_email_targets_verified_platform_admins_once(
                 "unauthorized.admin@example.com",
             }),
         ).count() == 0
+
+
+def test_access_application_without_platform_admin_queues_operations_fallback(
+    public_contact_client, monkeypatch,
+):
+    client, session_factory, _provider = public_contact_client
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "development")
+    key = str(uuid.uuid4())
+    payload = valid_assisted_onboarding_payload(
+        request_type="access_application",
+        terms_acknowledgement=True,
+        authorized_submission=True,
+    )
+    response = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        json=payload,
+        headers={"Idempotency-Key": key},
+    )
+    assert response.status_code == 201
+    assert response.get_json()["notifications_queued"] is True
+    replay = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        json=payload,
+        headers={"Idempotency-Key": key},
+    )
+    assert replay.status_code == 201
+    with session_factory() as session:
+        record = session.query(AssistedOnboardingRequest).filter_by(
+            reference_number=response.get_json()["reference"],
+        ).one()
+        fallback = session.query(CommunicationNotification).filter_by(
+            idempotency_key=f"assisted-request:{record.id}:operations",
+        ).one()
+        assert fallback.recipient == "sales@example.com"
+        assert "Review request:" in fallback.message
+        assert record.reference_number in fallback.message
+        assert session.query(CommunicationNotification).filter_by(
+            idempotency_key=f"assisted-request:{record.id}:operations",
+        ).count() == 1
 
 
 def test_access_application_catalog_email_uses_operations_review_route(
