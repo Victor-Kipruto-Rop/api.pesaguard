@@ -96,6 +96,11 @@ PHONE_OWNERSHIP_WHATSAPP_NAMES = {
     "PESAGUARD_REAWAP_PHONE_API_KEY",
 }
 
+PLATFORM_SETUP_NAMES = {
+    "PESAGUARD_FIRST_OPERATOR_ENABLED",
+    "PESAGUARD_FIRST_OPERATOR_EMAIL",
+}
+
 BASE_NAMES = {
     "PESAGUARD_ENVIRONMENT",
     "PESAGUARD_CORS_ALLOWED_ORIGINS",
@@ -150,7 +155,7 @@ def _is_api_runtime_name(name: str) -> bool:
         ("PESAGUARD_STATUS_", "NEXT_PUBLIC_", "VITE_", "MONITOR_", "STATUS_")
     ):
         return False
-    return name in BASE_NAMES or name.startswith(RUNTIME_PREFIXES)
+    return name in BASE_NAMES or name in PLATFORM_SETUP_NAMES or name.startswith(RUNTIME_PREFIXES)
 
 
 def service_values(service: str, values: dict[str, str | None]) -> dict[str, str]:
@@ -161,7 +166,7 @@ def service_values(service: str, values: dict[str, str | None]) -> dict[str, str
         for name, value in values.items()
         if value is not None
         and _is_api_runtime_name(name)
-        and (service == "dashboard_api" or name not in PHONE_OWNERSHIP_WHATSAPP_NAMES)
+        and (service == "dashboard_api" or name not in (PHONE_OWNERSHIP_WHATSAPP_NAMES | PLATFORM_SETUP_NAMES))
     }
 
     if service == "migrate":

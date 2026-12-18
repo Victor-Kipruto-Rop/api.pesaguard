@@ -75,7 +75,10 @@ jobs:
           PESAGUARD_RUN_POSTGRES_INTEGRATION: "1"
           PYTHON_DOTENV_DISABLED: "1"
           PYTHONPATH: .
-        run: pytest -q --require-integration-tests pesaguard_backend_pipeline/tests/test_postgres_concurrency.py
+        run: >-
+          pytest -q --require-integration-tests
+          pesaguard_backend_pipeline/tests/test_postgres_concurrency.py
+          pesaguard_backend_pipeline/tests/test_first_platform_operator.py
 
       - name: Verify shared Redis rate-limit state
         env:

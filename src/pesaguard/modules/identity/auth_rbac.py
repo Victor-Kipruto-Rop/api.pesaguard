@@ -102,6 +102,9 @@ if len(SECRET_KEY.encode("utf-8")) < 32:
 ALGORITHM = "HS256"
 JWT_ISSUER = os.getenv("JWT_ISSUER", "pesaguard")
 JWT_AUDIENCE = os.getenv("JWT_AUDIENCE", "pesaguard-api")
+FIRST_PLATFORM_OPERATOR_TENANT = "first-platform-operator"
+_PLATFORM_OPERATOR_LOGIN_METHODS = frozenset({"password+mfa", "password+webauthn"})
+
 TENANT_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 JWT_LEEWAY_SECONDS = 30
 JWT_ACTIVE_KID = os.getenv("JWT_ACTIVE_KID", "current")
@@ -1525,6 +1528,9 @@ class AuthRBAC:
             email_verified=email_verified,
             onboarding_completed=onboarding_completed,
         )
+        if tenant_id == FIRST_PLATFORM_OPERATOR_TENANT and "super-admin" in normalized_roles:
+            if not cls.has_verified_mfa_session(principal):
+                return None
         principal.permissions = sorted(
             set(principal.permissions).union(cls._assigned_role_permissions(principal))
         )
@@ -2183,7 +2189,12 @@ class AuthRBAC:
                     active=True,
                     state="ACTIVE",
                 ).one_or_none()
-                return bool(row and row.mfa_verified)
+                return bool(
+                    row and row.mfa_verified and (
+                        user.tenant_id != FIRST_PLATFORM_OPERATOR_TENANT
+                        or row.authentication_method in _PLATFORM_OPERATOR_LOGIN_METHODS
+                    )
+                )
             finally:
                 session.close()
         except AuthenticationUnavailable:

@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from .modules.platform_admin.first_operator_web import router as first_operator_router
 from .modules.support.public_partners import router as public_partners_router
 
 try:
@@ -241,6 +242,7 @@ def create_app(dependencies: ApplicationDependencies) -> FastAPI:
         _RestoreMountPrefix(WSGIMiddleware(dependencies.authentication_app), "/auth"),
     )
     app.include_router(dependencies.admin_router)
+    app.include_router(first_operator_router)
     app.include_router(public_partners_router)
     app.mount(
         "/webhook",

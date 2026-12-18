@@ -64,6 +64,7 @@ from werkzeug.utils import secure_filename
 from werkzeug.exceptions import HTTPException
 
 from pesaguard_backend_pipeline.webhook_manager import WebhookManager
+from pesaguard.modules.identity.auth_rbac import FIRST_PLATFORM_OPERATOR_TENANT
 from pesaguard_backend_pipeline.auth_rbac import AuthenticationUnavailable, AuthRBAC, IdentityAccessService, RefreshTokenRotationInProgress, _ensure_revocation_store_ready, _jwt_signing_key, configure_revocation_store, dev_auth_bypass_active_for_request, dev_auth_bypass_principal, require_auth, require_tenant_access, require_resource_access, get_current_user, session_policy_for_roles, trusted_cookie_auth_origin
 from pesaguard_backend_pipeline.rate_limiter import ENABLE_REDIS_RATE_LIMITING, RateLimiter, rate_limit, get_rate_limit_status
 from pesaguard_backend_pipeline.email_service import EmailService
@@ -3653,6 +3654,8 @@ def _start_login_email_mfa_challenge(
     authentication_method: str = "password+email_otp",
     welcome_required: bool = False,
 ) -> Response:
+    if account.tenant_id == FIRST_PLATFORM_OPERATOR_TENANT:
+        return _api_error("mfa_required", "Use your enrolled authenticator or a recovery code.", 401)
     session = SessionLocal()
     try:
         latest_challenge = session.query(CommunicationOtpChallenge).filter_by(
@@ -4362,7 +4365,7 @@ def verify_login_email_otp():
             id=str(context.get("user_id") or ""),
             tenant_id=tenant_id,
         ).with_for_update().first()
-        if account is None:
+        if account is None or account.tenant_id == FIRST_PLATFORM_OPERATOR_TENANT:
             session.rollback()
             return _api_error("invalid_login_challenge", "The verification code is invalid or has expired.", 400)
         authentication_method = str(context.get("authentication_method") or "password+email_otp")
@@ -4503,7 +4506,7 @@ def resend_login_email_otp():
             tenant_id=tenant_id,
             email=challenge.recipient,
         ).first()
-        if account is None:
+        if account is None or account.tenant_id == FIRST_PLATFORM_OPERATOR_TENANT:
             return _api_error("invalid_login_challenge", "The verification request is invalid or has expired.", 400)
 
         next_path = _validated_post_otp_path(context.get("next_path")) or "/dashboard"
@@ -12759,7 +12762,8 @@ def request_session_step_up():
             id=account.id,
             tenant_id=tenant_id,
         ).with_for_update().first()
-        if stored is None or stored.status not in {"active", "pending_verification"}:
+        if (stored is None or stored.tenant_id == FIRST_PLATFORM_OPERATOR_TENANT
+                or stored.status not in {"active", "pending_verification"}):
             return jsonify(generic_response), 202
         try:
             challenge, code, purpose = _session_step_up_challenge(
@@ -12846,7 +12850,8 @@ def resend_session_step_up():
             id=account.id,
             tenant_id=tenant_id,
         ).with_for_update().first()
-        if stored is None or stored.status not in {"active", "pending_verification"}:
+        if (stored is None or stored.tenant_id == FIRST_PLATFORM_OPERATOR_TENANT
+                or stored.status not in {"active", "pending_verification"}):
             return jsonify(generic_response), 202
         purpose = "email_verification" if not bool((stored.attributes or {}).get("email_verified", False)) else "session_step_up"
         latest = session.query(CommunicationOtpChallenge).filter_by(
@@ -12921,7 +12926,7 @@ def verify_session_step_up():
             id=account.id,
             tenant_id=tenant_id,
         ).with_for_update().one_or_none()
-        if stored is None:
+        if stored is None or stored.tenant_id == FIRST_PLATFORM_OPERATOR_TENANT:
             return _api_error("OTP_INVALID", "The verification code is incorrect or has expired.", 400, {"remaining_attempts": 0})
         purpose = "email_verification" if not bool((stored.attributes or {}).get("email_verified", False)) else "session_step_up"
         allowed_statuses = {"pending_verification", "active"} if purpose == "email_verification" else {"active"}

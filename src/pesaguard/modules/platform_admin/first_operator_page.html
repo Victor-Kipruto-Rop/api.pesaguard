@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PesaGuard Admin | First operator setup</title>
+<style nonce="__PAGE_NONCE__">
+:root{color-scheme:light;font:1rem/1.55 system-ui;color:#122b24;background:#edf8f3}
+body{margin:0;padding:clamp(1rem,5vw,4rem);background:radial-gradient(ellipse at top right,#b4ebd2,transparent 75%)}
+main{box-sizing:border-box;max-width:35rem;margin:auto;padding:clamp(1rem,4vw,2.5rem);border:1px solid #b3d5c9;border-radius:1.25rem;background:#ffffff69;box-shadow:0 15px 50px #102f2012}
+h1{line-height:1.15}label{display:block;margin:1rem 0 .3rem;font-weight:600}
+input{box-sizing:border-box;width:100%;padding:.75rem;border-radius:.5rem;border:1px solid #56756a;background:#ffffff8c;color:inherit;font:inherit}
+button,a{font:inherit;color:#fff;background:#116846;padding:.6rem 1rem;border:0;border-radius:.5rem}
+button{margin-top:1rem;cursor:pointer}button:disabled{opacity:.65}a{display:inline-block}
+:focus-visible{outline:2px solid #05492e;outline-offset:3px}
+code,pre{overflow-wrap:anywhere;white-space:pre-wrap;font-size:1rem} [role=alert]{color:#8a1830}
+</style></head>
+<body><main>
+<p>PesaGuard Admin</p><h1>Set up the first Super Admin</h1>
+<noscript>Enable JavaScript, then open the original link from your setup email.</noscript>
+<form id="claim" hidden>
+  <label for="setup-code">Setup code from your email</label>
+  <input id="setup-code" type="text" required minlength="16" maxlength="16" autocomplete="off" spellcheck="false" autocapitalize="none">
+  <button type="submit">Verify mailbox</button>
+</form>
+<form id="finish" hidden>
+  <p>In your authenticator app, add a time-based entry for PesaGuard Admin. Enter this setup key manually and keep it private:</p>
+  <p><code id="authenticator-key"></code></p>
+  <label for="password">New Admin password</label>
+  <input id="password" type="password" autocomplete="new-password" required minlength="12" maxlength="128">
+  <label for="confirm">Confirm password</label>
+  <input id="confirm" type="password" autocomplete="new-password" required minlength="12" maxlength="128">
+  <label for="totp">Six-digit code from your authenticator</label>
+  <input id="totp" type="text" autocomplete="one-time-code" inputmode="numeric" required pattern="[0-9]{6}" maxlength="6">
+  <button type="submit">Complete setup</button>
+</form>
+<p id="error" role="alert"></p>
+<section id="done" hidden>
+  <h2 tabindex="-1" id="done-heading">Your account is ready</h2>
+  <p>Save these recovery codes in your password manager. They are shown once. On the Admin sign-in page, use your new password and the next code from your authenticator.</p>
+  <pre id="recovery"></pre>
+  <a id="admin" rel="noreferrer">Go to Admin sign-in</a>
+</section>
+</main><script nonce="__PAGE_NONCE__">
+"use strict";
+const byId = id => document.getElementById(id);
+const claim = byId("claim");
+const finish = byId("finish");
+const error = byId("error");
+let token = location.hash.slice(1);
+if (location.hash || location.search) history.replaceState(null, "", location.pathname);
+if (/^[A-Za-z0-9_-]{43}$/.test(token)) claim.hidden = false;
+else error.textContent = "Open the original one-time link from your setup email.";
+async function submit(form, action, body, onSuccess) {
+  const button = form.querySelector("button");
+  button.disabled = true;
+  error.textContent = "";
+  try {
+    const response = await fetch(location.pathname + "/" + action, {
+      method: "POST", credentials: "same-origin", redirect: "error",
+      headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.message || "Setup could not continue.");
+    onSuccess(result);
+  } catch (failure) {
+    error.textContent = failure instanceof Error ? failure.message : "Setup could not continue.";
+  } finally {
+    button.disabled = false;
+  }
+}
+claim.addEventListener("submit", event => {
+  event.preventDefault();
+  submit(claim, "claim", {token, code: byId("setup-code").value}, result => {
+    token = ""; claim.reset(); claim.hidden = true;
+    byId("authenticator-key").textContent = result.secret;
+    finish.hidden = false; byId("password").focus();
+  });
+});
+finish.addEventListener("submit", event => {
+  event.preventDefault();
+  submit(finish, "finish", {password: byId("password").value,
+    confirmation: byId("confirm").value, code: byId("totp").value}, result => {
+    finish.reset(); finish.hidden = true; byId("authenticator-key").textContent = "";
+    byId("recovery").textContent = result.recovery_codes.join("\n");
+    byId("admin").href = result.admin_url; byId("done").hidden = false; byId("done-heading").focus();
+  });
+});
+</script></body></html>
