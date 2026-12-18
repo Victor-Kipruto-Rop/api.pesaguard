@@ -37,8 +37,10 @@ is required in every environment where customer uploads are enabled.
 
 For the VPS API, apply `infra/docker/docker-compose.clamav.yml` after the base,
 production, and VPS Compose files. The overlay
-starts the pinned official ClamAV image, persists signature updates, sets the API's
-scanner host to `clamd`, and publishes no scanner port on the VPS. ClamAV recommends
+starts a pinned official ClamAV base with non-concurrent database reloads,
+persists signature updates, caps scanner memory by default, sets the API's
+scanner host to `clamd`, and publishes no scanner port on the VPS. Scanner
+failure does not block API startup; uploads still fail closed. ClamAV recommends
 at least 3 GiB RAM for the scanner alone and 4 GiB preferred. A shared API host needs
 additional memory for its API, database, workers, and signature reload peaks. Do not
 add the overlay to a resource-constrained live host until a measured capacity trial

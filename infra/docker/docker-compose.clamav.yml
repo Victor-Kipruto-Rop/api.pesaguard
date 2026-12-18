@@ -2,8 +2,15 @@
 # Compose network. No ClamAV port is published on the VPS host.
 services:
   clamd:
-    image: clamav/clamav:1.5.5
+    build:
+      context: ../..
+      dockerfile: infra/docker/clamav/Dockerfile
+    image: pesaguard-clamd:1.5.5-low-memory
     restart: unless-stopped
+    mem_limit: ${PESAGUARD_CLAMD_MEMORY_LIMIT:-1200m}
+    memswap_limit: ${PESAGUARD_CLAMD_MEMORY_SWAP_LIMIT:-1500m}
+    cpus: ${PESAGUARD_CLAMD_CPUS:-0.5}
+    pids_limit: 128
     volumes:
       - clamav_signatures:/var/lib/clamav
 
@@ -14,7 +21,7 @@ services:
       PESAGUARD_CLAMD_TIMEOUT_SECONDS: "30"
     depends_on:
       clamd:
-        condition: service_healthy
+        condition: service_started
 
 volumes:
   clamav_signatures:
