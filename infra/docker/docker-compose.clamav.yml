@@ -2,6 +2,7 @@
 # Compose network. No ClamAV port is published on the VPS host.
 services:
   clamd:
+    container_name: pesaguard-clamd
     build:
       context: ../..
       dockerfile: infra/docker/clamav/Dockerfile
@@ -25,3 +26,5 @@ services:
 
 volumes:
   clamav_signatures:
+    name: pesaguard_clamav_signatures
+    external: true

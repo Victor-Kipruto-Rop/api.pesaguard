@@ -47,8 +47,13 @@ add the overlay to a resource-constrained live host until a measured capacity tr
 shows stable memory and no sustained swapping. Before enabling customer uploads,
 check memory and disk capacity, wait for the scanner health check, then
 run the clean and EICAR test from inside the API container:
+If replacing the standalone `pesaguard-clamd` container used during the VPS
+capacity trial, stop and remove that container first; keep the
+`pesaguard_clamav_signatures` volume. Compose uses the same container name and
+volume, preventing two scanners from running on the constrained host.
 
 ```bash
+docker volume create pesaguard_clamav_signatures
 docker compose --env-file .env -f infra/docker/docker-compose.yml \
   -f infra/docker/docker-compose.production.yml -f infra/docker/docker-compose.vps.yml \
   -f infra/docker/docker-compose.clamav.yml config --quiet
