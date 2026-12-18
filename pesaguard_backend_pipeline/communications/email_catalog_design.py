@@ -1455,6 +1455,9 @@ def _render_plain_content(
     if is_access_request:
         first_name = (recipient_name or "there").strip().split(" ", 1)[0]
         fields_by_label = {label: value for label, value in clean_fields}
+        certificate_note = fields_by_label.get("Document submission status", "")
+        if not certificate_note.startswith("Registration certificate received;"):
+            certificate_note = ""
         output.extend((
             "Your organization application has been successfully submitted and is under review by PesaGuard.",
             "", "Request details",
@@ -1463,9 +1466,12 @@ def _render_plain_content(
             f"Requested role: {fields_by_label.get('Requested role', 'Owner')}",
             f"Submission date: {fields_by_label.get('Submission date', fields_by_label.get('Submission Date', ''))}",
             "Status: Under review", "", "What happens next?",
-            "PesaGuard's onboarding team will review your organization details. You will receive an email when a decision is made or if additional information is required.",
+            "PesaGuard's onboarding team will review your organization details. "
+            f"{certificate_note + ' ' if certificate_note else ''}"
+            "You will receive an email when a decision is made or if additional information is required.",
             "", "Submitting an application does not activate a workspace. Access will be available after approval and completion of the owner invitation process.",
             "", "You can use your request reference when contacting PesaGuard support about this submission.",
+            "", f"{cta_label}: {action_url}",
             "", "Regards,", "PesaGuard Team", "https://www.pesaguard.co.ke",
             "Need help? support@pesaguard.co.ke", "",
         ))
@@ -1744,6 +1750,9 @@ def _render_composition(
             for label, value in clean_fields
         ):
             fields_by_label = {label: value for label, value in clean_fields}
+            certificate_note = fields_by_label.get("Document submission status", "")
+            if not certificate_note.startswith("Registration certificate received;"):
+                certificate_note = ""
             first_name = (recipient_name or "there").strip().split(" ", 1)[0]
             organization_name = fields_by_label.get("Organization name", "")
             request_ref = fields_by_label.get("Request reference", fields_by_label.get("Application reference", event_reference or ""))
@@ -1754,7 +1763,9 @@ def _render_composition(
                 '<p style="margin:0 0 18px;color:#40584B;line-height:1.6;">Your organization application has been successfully submitted and is under review by PesaGuard.</p>'
                 f'{_render_group("Request details", [("Request reference", request_ref), ("Organization", organization_name), ("Requested role", fields_by_label.get("Requested role", "Owner")), ("Submission date", submission_date), ("Status", "Under review")], spec.accent)}'
                 '<h3 style="color:#0B2E24;">What happens next?</h3>'
-                '<p style="color:#40584B;line-height:1.6;">PesaGuard\'s onboarding team will review your organization details. You will receive an email when a decision is made or if additional information is required.</p>'
+                '<p style="color:#40584B;line-height:1.6;">PesaGuard\'s onboarding team will review your organization details. '
+                f'{_esc(certificate_note) + " " if certificate_note else ""}'
+                'You will receive an email when a decision is made or if additional information is required.</p>'
                 '<p style="color:#40584B;line-height:1.6;">Submitting an application does not activate a workspace. Access will be available after approval and completion of the owner invitation process.</p>'
                 '<p style="color:#40584B;line-height:1.6;">You can use your request reference when contacting PesaGuard support about this submission.</p>'
                 f'<p style="color:#40584B;">Regards,<br><strong>PesaGuard Team</strong><br><a href="{_esc(public_url("/"))}">www.pesaguard.co.ke</a></p>'

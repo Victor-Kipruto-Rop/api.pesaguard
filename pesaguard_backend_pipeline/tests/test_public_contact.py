@@ -3525,6 +3525,8 @@ def test_unified_organization_request_scans_stores_and_requires_certificate_revi
     monkeypatch.setattr(intake, "R2ObjectStore", FakeObjectStore)
     monkeypatch.setattr(intake, "scan_request_attachment", lambda _stream: None)
     monkeypatch.setenv("PESAGUARD_EMAIL_DELIVERY_ENCRYPTION_KEY", base64.b64encode(b"k" * 32).decode())
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "development")
+    _seed_catalog_platform_admins(session_factory)
     application = {
         "full_name": "Amina Wanjiku",
         "work_email": " AMINA.WANJIKU@EXAMPLE.COM ",
@@ -3585,6 +3587,18 @@ def test_unified_organization_request_scans_stores_and_requires_certificate_revi
         assert "website_honeypot" not in details
         assert details["intake_version"] == "unified_v1"
         assert details["certificate"]["review_status"] == "pending_review"
+        applicant_email = session.query(CommunicationNotification).filter_by(
+            template_id="email.catalog.organization_application_submitted",
+            correlation_id=item.id,
+        ).one()
+        admin_email = session.query(CommunicationNotification).filter_by(
+            template_id="email.catalog.new_organization_submission",
+            correlation_id=item.id,
+        ).one()
+        for notification in (applicant_email, admin_email):
+            assert "Registration certificate received; pending verification." in notification.message
+            assert "Not submitted at access-application intake." not in notification.message
+        assert "Track application:" in applicant_email.message
         digest = hashlib.sha256(certificate_bytes).hexdigest()
         assert details["certificate_sha256"] == digest
         assert details["certificate"]["sha256"] == digest
