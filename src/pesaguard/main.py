@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pesaguard.modules.identity.phone_ownership_routes import create_phone_ownership_blueprint
 from pesaguard.modules.platform_admin.api import router as admin_router
 from pesaguard_backend_pipeline import app as _webhook_gateway
 from pesaguard_backend_pipeline import app_4_advanced_features as _advanced_features
@@ -24,6 +25,11 @@ except ImportError:  # pragma: no cover - package-only import environments
     from pesaguard_backend_pipeline.observability import init_opentelemetry
 
 from .bootstrap import ApplicationDependencies, create_app
+
+if "notification_phone_ownership" not in _advanced_features.app.blueprints:
+    _advanced_features.app.register_blueprint(
+        create_phone_ownership_blueprint(_advanced_features.SessionLocal)
+    )
 
 app = create_app(
     ApplicationDependencies(
