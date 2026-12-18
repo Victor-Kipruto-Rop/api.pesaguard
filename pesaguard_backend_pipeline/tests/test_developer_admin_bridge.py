@@ -63,7 +63,7 @@ def test_directory_bridge_uses_one_capability_and_returns_bounded_data(monkeypat
     monkeypatch.setattr(developer_bridge.requests, "Session", Session)
     data = developer_bridge.read_developer_resource(_admin(), "credentials", 0, 25)
     assert data["items"] == []
-    assert seen["url"] == "http://developer_backend:8080/internal/credentials"
+    assert seen["url"] == "http://developer-api:8080/internal/credentials"
     assert seen["allow_redirects"] is False
     assert seen["trust_env"] is False
     token = seen["headers"]["Authorization"].removeprefix("Bearer pgop_")
@@ -82,3 +82,47 @@ def test_directory_bridge_rejects_unknown_and_unconfigured_requests(monkeypatch)
     with pytest.raises(HTTPException) as unavailable:
         developer_bridge.read_developer_resource(_admin(), "organizations", 0, 25)
     assert unavailable.value.status_code == 503
+
+
+def test_ticket_resolution_requires_reason_and_separate_write_capability(monkeypatch):
+    key = b"b" * 32
+    monkeypatch.setenv("PESAGUARD_DEVELOPER_OPERATOR_HMAC_KEY", base64.b64encode(key).decode())
+    captured = {}
+
+    class Response:
+        status_code = 200
+        class Raw:
+            def read(self, *_args, **_kwargs):
+                return b'{"data":{"id":"SUP-0123456789ABCDEF","status":"RESOLVED"}}'
+        raw = Raw()
+        def __enter__(self):
+            return self
+        def __exit__(self, *_args):
+            return False
+
+    class Session:
+        trust_env = True
+        def __enter__(self):
+            return self
+        def __exit__(self, *_args):
+            return False
+        def post(self, url, **kwargs):
+            captured.update(url=url, trust_env=self.trust_env, **kwargs)
+            return Response()
+
+    monkeypatch.setattr(developer_bridge.requests, "Session", Session)
+    with pytest.raises(HTTPException) as invalid:
+        developer_bridge.resolve_developer_ticket(_admin(), "../../internal/credentials", "done", "why")
+    assert invalid.value.status_code == 422
+    with pytest.raises(HTTPException) as invalid_reason:
+        developer_bridge.resolve_developer_ticket(_admin(), "SUP-0123456789ABCDEF", "done", "why\r\nInjected: yes")
+    assert invalid_reason.value.status_code == 422
+    result = developer_bridge.resolve_developer_ticket(
+        _admin(), "SUP-0123456789ABCDEF", "Resolved with evidence", "Verified the issue")
+    assert result["status"] == "RESOLVED"
+    assert captured["trust_env"] is False
+    assert captured["url"] == "http://developer-api:8080/internal/support/tickets/SUP-0123456789ABCDEF/resolve"
+    assert captured["json"] == {"note": "Resolved with evidence"}
+    assert captured["headers"]["X-Operator-Reason"] == "Verified the issue"
+    encoded = captured["headers"]["Authorization"].removeprefix("Bearer pgop_").split(".")[0]
+    assert base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).endswith(b"\nSUPPORT_RESOLVE,")
