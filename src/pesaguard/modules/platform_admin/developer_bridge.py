@@ -59,23 +59,29 @@ def read_developer_resource(principal: User, resource: str, page: int, page_size
         raise HTTPException(status_code=422, detail={"error": "invalid_page"})
     path, capability = target
     try:
-        with requests.get(
-            _TARGET + path,
-            params={"page": page, "pageSize": page_size},
-            headers={"Authorization": f"Bearer {_operator_token(principal, capability)}"},
-            timeout=(2, 7),
-            allow_redirects=False,
-            stream=True,
-        ) as response:
-            if response.status_code in (401, 403):
-                raise HTTPException(status_code=502, detail={"error": "developer_operator_denied"})
-            if response.status_code != 200:
-                raise HTTPException(status_code=503, detail={"error": "developer_operations_unavailable"})
-            if int(response.headers.get("Content-Length", "0")) > _MAX_RESPONSE_BYTES:
-                raise HTTPException(status_code=502, detail={"error": "developer_response_invalid"})
-            body = response.raw.read(_MAX_RESPONSE_BYTES + 1, decode_content=True)
-            if len(body) > _MAX_RESPONSE_BYTES:
-                raise HTTPException(status_code=502, detail={"error": "developer_response_invalid"})
+        with requests.Session() as client:
+            client.trust_env = False
+            with client.get(
+                _TARGET + path,
+                params={"page": page, "pageSize": page_size},
+                headers={"Authorization": f"Bearer {_operator_token(principal, capability)}"},
+                timeout=(2, 7),
+                allow_redirects=False,
+                stream=True,
+            ) as response:
+                if response.status_code in (401, 403):
+                    raise HTTPException(status_code=502, detail={"error": "developer_operator_denied"})
+                if response.status_code != 200:
+                    raise HTTPException(status_code=503, detail={"error": "developer_operations_unavailable"})
+                try:
+                    declared_size = int(response.headers.get("Content-Length", "0"))
+                except ValueError as exc:
+                    raise HTTPException(status_code=502, detail={"error": "developer_response_invalid"}) from exc
+                if declared_size > _MAX_RESPONSE_BYTES:
+                    raise HTTPException(status_code=502, detail={"error": "developer_response_invalid"})
+                body = response.raw.read(_MAX_RESPONSE_BYTES + 1, decode_content=True)
+                if len(body) > _MAX_RESPONSE_BYTES:
+                    raise HTTPException(status_code=502, detail={"error": "developer_response_invalid"})
     except requests.RequestException as exc:
         raise HTTPException(status_code=503, detail={"error": "developer_operations_unavailable"}) from exc
     try:

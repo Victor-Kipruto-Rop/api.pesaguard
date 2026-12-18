@@ -47,15 +47,25 @@ def test_directory_bridge_uses_one_capability_and_returns_bounded_data(monkeypat
         def __exit__(self, *_):
             return False
 
-    def fake_get(url, **kwargs):
-        seen.update(url=url, **kwargs)
-        return Response()
+    class Session:
+        trust_env = True
 
-    monkeypatch.setattr(developer_bridge.requests, "get", fake_get)
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def get(self, url, **kwargs):
+            seen.update(url=url, trust_env=self.trust_env, **kwargs)
+            return Response()
+
+    monkeypatch.setattr(developer_bridge.requests, "Session", Session)
     data = developer_bridge.read_developer_resource(_admin(), "credentials", 0, 25)
     assert data["items"] == []
     assert seen["url"] == "http://developer_backend:8080/internal/credentials"
     assert seen["allow_redirects"] is False
+    assert seen["trust_env"] is False
     token = seen["headers"]["Authorization"].removeprefix("Bearer pgop_")
     encoded, signature = token.split(".")
     payload = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
