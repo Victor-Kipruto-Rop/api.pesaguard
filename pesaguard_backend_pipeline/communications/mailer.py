@@ -19,7 +19,7 @@ from .core.enums import CommunicationChannel
 from .core.exceptions import CommunicationError
 from .core.interfaces import NotificationRequest
 from .providers.factory import build_resend_email_provider, build_smtp_email_provider
-from .urls import app_url, is_url_for, public_url
+from .urls import admin_password_reset_url, app_url, is_url_for, public_url
 
 if TYPE_CHECKING:
     from pesaguard_backend_pipeline.email_branding import render_branded_email, render_email_action
@@ -339,6 +339,7 @@ _AUTH_DELIVERY_EVENTS = {
     EmailEvent.PASSWORD_CHANGED.value,
     EmailEvent.CREDENTIALS_CHANGED.value,
     "password_reset_link",
+    "admin_password_reset_link",
     "verification_otp",
     "verification_otp_resend",
 }
@@ -360,6 +361,7 @@ _EVENT_SENDER_TYPES = {
     EmailEvent.NEW_LOGIN_DETECTED.value: "security",
     EmailEvent.PASSWORD_CHANGED.value: "security",
     "password_reset_link": "security",
+    "admin_password_reset_link": "security",
     EmailEvent.CREDENTIALS_CHANGED.value: "security",
     EmailEvent.EXCESS_OTP_ATTEMPTS.value: "security",
     EmailEvent.ORG_VERIFICATION_STATUS.value: "onboarding",
@@ -703,7 +705,7 @@ def render_application_submission_confirmation(
     return RenderedEmail(subject=subject, text=text, html=markup)
 
 
-def _safe_one_time_url(value: str, *, path: str) -> str | None:
+def _safe_one_time_url(value: str, *, path: str, target: Literal["app", "admin"] = "app") -> str | None:
     if not isinstance(value, str):
         return None
     try:
@@ -712,7 +714,7 @@ def _safe_one_time_url(value: str, *, path: str) -> str | None:
     except ValueError:
         return None
     if (
-        not is_url_for("app", value, allow_fragment=False)
+        not is_url_for(target, value, allow_fragment=False)
         or parsed.username is not None
         or parsed.password is not None
         or parsed.path != path
@@ -722,6 +724,11 @@ def _safe_one_time_url(value: str, *, path: str) -> str | None:
         or not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", query[0][1])
     ):
         return None
+    if target == "admin":
+        try:
+            return admin_password_reset_url(query[0][1])
+        except ValueError:
+            return None
     return app_url(path, query={"token": query[0][1]})
 
 
@@ -1258,40 +1265,48 @@ def send_password_reset_email(
     reset_id: str,
     expires_in_minutes: int = 15,
     correlation_id: str | None = None,
+    admin: bool = False,
 ) -> MailResult:
-    safe_reset_url = _safe_one_time_url(reset_url, path="/reset-password")
+    safe_reset_url = _safe_one_time_url(reset_url, path="/reset-password", target="admin" if admin else "app")
     if safe_reset_url is None:
-        raise ValueError("Password reset URL must be a one-time PesaGuard app link.")
+        raise ValueError("Password reset URL must be a one-time link for the correct PesaGuard portal.")
     if not isinstance(expires_in_minutes, int) or isinstance(expires_in_minutes, bool) or expires_in_minutes < 1:
         raise ValueError("Password reset link expiry must be a positive number of minutes.")
-    subject = "Reset your PesaGuard password"
+    title = "Reset your Admin password" if admin else "Reset your password"
+    subject = "Reset your PesaGuard Admin password" if admin else "Reset your PesaGuard password"
+    intro = (
+        "If you requested a password reset for PesaGuard Admin, use the secure link below."
+        if admin else "If you requested a password reset for a PesaGuard account, use the secure link below."
+    )
+    reminder = "You’ll still need your enrolled authenticator or a recovery code to sign in. " if admin else ""
     text = (
-        "If you requested a password reset for a PesaGuard account, use the secure link below. "
+        f"{intro} "
         f"This link expires in {expires_in_minutes} minutes and can be used once.\n\n"
-        f"Reset your password: {safe_reset_url}\n\n"
+        f"{title}: {safe_reset_url}\n\n"
+        f"{reminder}"
         "If you did not request a password reset, you can safely ignore this email."
     )
     escaped_url = html.escape(safe_reset_url, quote=True)
     markup = _layout(
-        "Reset your password",
-        '<p>If you requested a password reset for a PesaGuard account, use the button below.</p>'
-        f"{render_email_action('Reset your password', safe_reset_url)}"
+        title,
+        f"<p>{html.escape(intro)}</p>"
+        f"{render_email_action(title, safe_reset_url)}"
         f'<p style="margin:20px 0 0;color:#40584b;font-size:14px;line-height:1.6;">'
         f"This link expires in {expires_in_minutes} minutes and can only be used once.</p>"
         '<p style="margin:12px 0 0;color:#40584b;font-size:14px;line-height:1.6;">'
-        "If you did not request a password reset, you can safely ignore this email.</p>"
+        f"{html.escape(reminder)}If you did not request a password reset, you can safely ignore this email.</p>"
         '<p style="margin:20px 0 0;color:#52635a;font-size:12px;line-height:1.6;">'
         "If the button does not work, copy and paste this link into your browser:<br>"
         f'<a href="{escaped_url}" style="color:#145c3d;word-break:break-all">{escaped_url}</a></p>',
-        preheader="A secure, single-use link to reset your PesaGuard password.",
-        eyebrow="Account Recovery",
+        preheader=subject + " using a secure, single-use link.",
+        eyebrow="Admin Account Recovery" if admin else "Account Recovery",
     )
     return _send(
         to=to,
         subject=subject,
         text=text,
         markup=markup,
-        purpose="password_reset_link",
+        purpose="admin_password_reset_link" if admin else "password_reset_link",
         idempotency_key=f"password-reset-link/{user_id}/{reset_id}",
         from_email="PesaGuard Security <security@pesaguard.co.ke>",
         reply_to=DEFAULT_REPLY_TO,

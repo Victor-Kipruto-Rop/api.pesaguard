@@ -1,3 +1,5 @@
+import base64
+import secrets
 import hashlib
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -581,3 +583,103 @@ def test_reset_email_payload_uses_security_sender_and_sequential_resend_smtp_fal
     assert [provider for provider, _request in order] == ["resend", "smtp"]
     assert order[0][1] is order[1][1]
     assert order[0][1].idempotency_key == "password-reset-link/user-1/reset-2"
+
+
+def test_platform_admin_email_uses_admin_portal_and_keeps_mfa(client, monkeypatch):
+    from models import MFAFactor
+
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "production")
+    monkeypatch.setenv("PESAGUARD_ADMIN_APP_URL", "https://admin.pesaguard.co.ke")
+    monkeypatch.setenv("PESAGUARD_AUDIT_SIGNING_KEY", base64.b64encode(secrets.token_bytes(32)).decode())
+    monkeypatch.setenv("PESAGUARD_PAYLOAD_ENCRYPTION_KEY", "synthetic-payload-key-for-reset-tests-only")
+    emitted = []
+    monkeypatch.setattr(mailer, "_send", lambda **data: emitted.append(data) or _accepted_email())
+
+    email = f"admin-reset-{uuid.uuid4().hex}@example.test"
+    tenant = "first-platform-operator"
+    user_id = f"admin-reset-{uuid.uuid4().hex}"
+    with SessionLocal.begin() as session:
+        account = UserAccount(
+            id=user_id, tenant_id=tenant, username="Platform Operator", email=email,
+            roles=["super-admin"], status="active", mfa_enabled=True,
+            attributes={"email_verified": True, "onboarding_completed": True},
+        )
+        session.add(account)
+        session.flush()
+        advanced_features._store_password_credential_hash(
+            session, account, advanced_features._argon2_hash_password("Synthetic old password 76!"),
+            "test setup",
+        )
+        session.add(MFAFactor(
+            tenant_id=tenant, user_id=user_id, factor_type="totp", factor_kind="totp",
+            status="active", secret_encrypted=advanced_features.encrypt_value("JBSWY3DPEHPK3PXP"),
+            confirmed_at=datetime.now(UTC),
+        ))
+
+    sent = client.post(
+        "/auth/forgot-password",
+        json={"email": email, "redirect_url": "https://example.test/collect"},
+        headers={"Origin": "https://admin.pesaguard.co.ke"},
+    )
+    assert sent.status_code == 202 and sent.json == {"status": "accepted"}
+    notice, = emitted
+    assert notice["subject"] == "Reset your PesaGuard Admin password"
+    assert notice["purpose"] == "admin_password_reset_link"
+    assert "Reset your Admin password" in notice["markup"]
+    assert "enrolled authenticator or a recovery code" in notice["text"]
+    prefix = "Reset your Admin password: "
+    reset_url = next(line[len(prefix):] for line in notice["text"].splitlines() if line.startswith(prefix))
+    assert reset_url.startswith("https://admin.pesaguard.co.ke/reset-password?token=")
+    assert reset_url in notice["markup"]
+    assert "https://example.test/collect" not in notice["markup"]
+
+    body = {"token": _reset_token(reset_url), "new_password": "Synthetic updated password 192!"}
+    done = client.post("/auth/reset-password", json=body, headers={"Origin": "https://admin.pesaguard.co.ke"})
+    assert done.status_code == 200 and done.json["status"] == "success"
+    assert not ({"token", "session_id", "access_token"} & done.json.keys())
+    assert client.post("/auth/reset-password", json=body).status_code == 400
+    with SessionLocal() as session:
+        account = session.get(UserAccount, user_id)
+        assert account.mfa_enabled is True and account.roles == ["super-admin"]
+        notification = session.query(CommunicationNotification).filter_by(
+            tenant_id=tenant, recipient=email, template_id="email.catalog.password_changed",
+        ).one()
+        assert notification.status == "queued"
+        assert "https://admin.pesaguard.co.ke/forgot-password" in notification.message
+        factor = session.query(MFAFactor).filter_by(user_id=user_id).one()
+        assert factor.status == "active"
+        assert advanced_features.decrypt_value(factor.secret_encrypted) == "JBSWY3DPEHPK3PXP"
+        active = session.query(PasswordCredential).filter_by(user_id=user_id, status="ACTIVE").one()
+        assert advanced_features._argon2_verify_password(active.password_hash, body["new_password"])
+
+    from pesaguard.modules.platform_admin.api import require_platform_admin
+
+    monkeypatch.setattr(advanced_features, "ENABLE_REDIS_RATE_LIMITING", True)
+    monkeypatch.setattr(advanced_features, "_send_login_detected_alert", lambda *_a, **_kw: None)
+    login = {"email": email, "password": body["new_password"]}
+    assert client.post("/auth/login", json=login).status_code == 401
+    logged_in = client.post("/auth/login", json={
+        **login, "totp_code": advanced_features._totp_code("JBSWY3DPEHPK3PXP"),
+    })
+    assert logged_in.status_code == 200, logged_in.json
+    principal = require_platform_admin(authorization="Bearer " + logged_in.json["access_token"])
+    assert principal.user_id == user_id
+
+
+def test_admin_template_refuses_tenant_or_off_domain_link_and_supports_staging(monkeypatch):
+    from communications.urls import admin_password_reset_url
+
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "staging")
+    monkeypatch.setenv("PESAGUARD_ADMIN_APP_URL", "https://staging-admin.pesaguard.co.ke")
+    token = "s" * 43
+    target = admin_password_reset_url(token)
+    assert target == "https://staging-admin.pesaguard.co.ke/reset-password?token=" + token
+    for href in ("https://app.pesaguard.co.ke", "https://example.test", "https://admin.pesaguard.co.ke"):
+        with pytest.raises(ValueError):
+            mailer.send_password_reset_email(
+                to="operator@example.test", reset_url=href + "/reset-password?token=" + token,
+                user_id="operator", reset_id="synthetic", admin=True,
+            )
+    monkeypatch.setenv("PESAGUARD_ADMIN_APP_URL", "https://example.test")
+    with pytest.raises(ValueError):
+        admin_password_reset_url(token)

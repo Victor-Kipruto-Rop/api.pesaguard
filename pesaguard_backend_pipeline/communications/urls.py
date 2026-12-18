@@ -178,6 +178,25 @@ def admin_url(path: str = "/", **kwargs) -> str:
     return url_for("admin", path, **kwargs)
 
 
+def _admin_recovery_url(path: str, **kwargs) -> str:
+    """Use only the exact Admin recovery origin for the active deployment."""
+    environment = deployment_environment()
+    origin = _validated_origin("admin")
+    if environment in {"production", "staging"} and origin != _URLS["admin"][environment]:
+        raise ValueError("The Admin password reset origin does not match the deployment.")
+    if environment in {"development", "test"} and urlsplit(origin).hostname not in _LOCAL_HOSTS:
+        raise ValueError("A local Admin password reset origin is required for local recovery.")
+    return admin_url(path, **kwargs)
+
+
+def admin_password_reset_url(token: str) -> str:
+    return _admin_recovery_url("/reset-password", query={"token": token})
+
+
+def admin_forgot_password_url() -> str:
+    return _admin_recovery_url("/forgot-password")
+
+
 def docs_url(path: str = "/", **kwargs) -> str:
     return url_for("docs", path, **kwargs)
 
