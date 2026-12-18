@@ -13,6 +13,8 @@ from pesaguard_backend_pipeline.models import UserAccount, UserIdentity
 
 
 def test_can_only_prove_own_current_phone_and_consume_once(monkeypatch):
+    monkeypatch.setattr(routes, "runtime_environment", lambda: "test")
+    monkeypatch.setattr(routes, "_PURPOSE", f"notification_phone_ownership_{uuid4().hex}")
     tenant_id = f"phone-test-{uuid4().hex}"
     phone = "+254712345678"
     original = datetime.now(UTC)
@@ -102,7 +104,10 @@ def test_can_only_prove_own_current_phone_and_consume_once(monkeypatch):
 
 
 
-def test_environment_hourly_send_budget_fails_closed():
+def test_environment_hourly_send_budget_fails_closed(monkeypatch):
+    monkeypatch.setattr(routes, "runtime_environment", lambda: "test")
+    purpose = f"notification_phone_ownership_{uuid4().hex}"
+    monkeypatch.setattr(routes, "_PURPOSE", purpose)
     with SessionLocal() as db:
         now = datetime.now(UTC)
         for ix in range(30):
@@ -110,7 +115,7 @@ def test_environment_hourly_send_budget_fails_closed():
                 id=f"otp_{uuid4().hex}",
                 tenant_id=f"fixture-traffic-{ix}",
                 recipient=f"fixture-recipient-{ix}",
-                purpose="notification_phone_ownership",
+                purpose=purpose,
                 code_hash="fixture-code-hash",
                 ip_address="192.0.2.19",
                 expires_at=now + timedelta(minutes=5),
