@@ -6,14 +6,16 @@ name: Sync docs
 #
 #   notify-docs   tells the docs repo to regenerate its API reference now
 #                 (docs repo: .github/workflows/sync-openapi.yml)
-#   refresh-spec  regenerates docs/api/openapi.implemented.json, the file served
-#                 at /openapi.json, and opens a pull request if it changed
+#   refresh-spec  proposes a source-based reference snapshot. It is not the
+#                 native FastAPI schema served by the deployed /openapi.json.
 #
 # Setup (one time)
 #   1. Secret DOCS_DISPATCH_TOKEN: a fine-grained personal access token with
 #      "Contents: read and write" on the docs repository only. Without it,
 #      notify-docs is skipped and the docs repo syncs on its daily schedule.
-#   2. Settings > Actions > General > "Allow GitHub Actions to create and
+#   2. Secret DOCS_CHECKOUT_TOKEN: a fine-grained credential with Contents: read
+#      restricted to the private Docs repository. Keep it separate from the dispatch token.
+#   3. Settings > Actions > General > "Allow GitHub Actions to create and
 #      approve pull requests" enabled for this repository.
 #
 # Pull requests opened with the default GITHUB_TOKEN do not start other
@@ -26,6 +28,7 @@ on:
     paths:
       - "pesaguard_backend_pipeline/**"
       - "!pesaguard_backend_pipeline/tests/**"
+      - "src/pesaguard/**"
       - ".github/workflows/sync-docs.yml"
   workflow_dispatch:
 
@@ -64,11 +67,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check Docs checkout credential
+        env:
+          DOCS_CHECKOUT_TOKEN: ${{ secrets.DOCS_CHECKOUT_TOKEN }}
+        run: |
+          if [ -z "$DOCS_CHECKOUT_TOKEN" ]; then
+            echo "::error::Configure DOCS_CHECKOUT_TOKEN with read access to the private Docs repository."
+            exit 1
+          fi
+
       - name: Check out the docs repo (generator scripts and hand-written base)
         uses: actions/checkout@v4
         with:
           repository: ${{ env.DOCS_REPO }}
           path: docs-site
+          token: ${{ secrets.DOCS_CHECKOUT_TOKEN }}
+          persist-credentials: false
 
       - uses: actions/setup-python@v5
         with:
@@ -82,8 +96,12 @@ jobs:
       - name: Generate the implemented spec from the registered routes
         env:
           DATABASE_URL: sqlite:////tmp/pesaguard-spec.db
-          PESAGUARD_API_URL: https://api.pesaguard.co.ke
-        run: python docs-site/scripts/generate-openapi.py . --out /tmp/openapi.implemented.json
+          PESAGUARD_API_URL: http://127.0.0.1:5001
+          PYTHON_DOTENV_DISABLED: "1"
+          OTP_HMAC_SECRET: docs-reference-fixture-secret-not-for-deployment
+        run: |
+          python -m unittest discover -s docs-site/tests -p "test_backend_routes.py"
+          python docs-site/scripts/generate-openapi.py . --out /tmp/openapi.implemented.json
 
       - name: Replace the committed copy if the content changed
         run: |
@@ -108,16 +126,17 @@ jobs:
       - name: Open or update the refresh pull request
         uses: peter-evans/create-pull-request@v7
         with:
+          draft: true
           branch: sync/openapi-implemented
           delete-branch: true
           add-paths: docs/api/openapi.implemented.json
           commit-message: "Refresh docs/api/openapi.implemented.json from registered routes"
           title: "Refresh implemented OpenAPI spec"
           body: |
-            `docs/api/openapi.implemented.json` is what `/openapi.json` serves. It was
+            This repository snapshot is not the deployed native `/openapi.json` schema. It was
             regenerated from the routes registered at `${{ github.sha }}`, using
             `scripts/generate-openapi.py` from the docs repository.
 
-            The hand-maintained planned contract (`docs/api/openapi.json`, served at
-            `/openapi.contract.json`) is not touched.
+            Review schema and permission changes before merge. The hand-maintained
+            planned contract (`docs/api/openapi.json`) is not touched.
           labels: openapi, automated
