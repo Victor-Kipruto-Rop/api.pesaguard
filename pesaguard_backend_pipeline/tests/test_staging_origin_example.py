@@ -19,4 +19,3 @@ def test_staging_browser_origins_match_onboarding_links():
         assert not (parsed.path or parsed.query or parsed.fragment or parsed.username or parsed.password)
         assert origin in cors_origins
     assert "*" not in cors_origins
-
