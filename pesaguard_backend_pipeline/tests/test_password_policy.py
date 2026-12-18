@@ -53,6 +53,7 @@ def test_passphrase_policy_change_and_admin_reset(client, monkeypatch):
             name="Password Policy Tenant",
             slug="password-policy",
             status="active",
+            settings={"activation": {"status": "ACTIVE", "activated_by_user_id": "test-platform-admin"}},
         ))
         account.attributes = {
             **(account.attributes or {}),

@@ -126,6 +126,23 @@ def validate_cloudflare_r2_environment(*, required: bool = False) -> None:
         raise RuntimeError("CLOUDFLARE_R2_ACCOUNT_ID must be a 32-character Cloudflare account ID")
     if not access_key or not secret_key or not bucket:
         raise RuntimeError("Cloudflare R2 credentials and bucket must be configured")
+    if not re.fullmatch(r"[a-zA-Z0-9._-]{1,255}", bucket):
+        raise RuntimeError("CLOUDFLARE_R2_BUCKET must be an R2 bucket name without a path")
+    custom_endpoint = os.getenv("CLOUDFLARE_R2_ENDPOINT", "").strip()
+    if custom_endpoint:
+        parsed = urlsplit(custom_endpoint)
+        host = (parsed.hostname or "").lower()
+        try:
+            port = parsed.port
+        except ValueError:
+            port = -1
+        if (
+            parsed.scheme != "https"
+            or not (host.startswith(f"{account_id.lower()}.") and host.endswith(".r2.cloudflarestorage.com"))
+            or port not in (None, 443)
+            or parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment
+        ):
+            raise RuntimeError("CLOUDFLARE_R2_ENDPOINT must be a Cloudflare HTTPS R2 account endpoint")
 
 
 def validate_mpesa_credentials_environment(*, required: bool = False) -> None:

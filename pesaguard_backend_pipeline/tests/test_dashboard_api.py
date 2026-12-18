@@ -43,6 +43,8 @@ def dashboard_app(monkeypatch):
                     tenant_id="tenant-a",
                     name="Organization A",
                     slug="organization-a",
+                    status="active",
+                    settings={"activation": {"status": "ACTIVE", "activated_by_user_id": "test-platform-admin"}},
                 ),
                 app_2.UserAccount(
                     id="test-admin",
@@ -670,8 +672,8 @@ def test_organization_updates_cannot_bypass_lifecycle_or_invitation_acceptance(
             tenant_id="tenant-a",
         ).one()
         organization.settings = {
-            "activation": {"status": "DRAFT"},
-            "onboarding_state": {"current_step": "organization"},
+            "activation": {"status": "ACTIVE", "activated_by_user_id": "test-platform-admin"},
+            "onboarding_state": {"current_step": "complete"},
         }
         session.commit()
 
@@ -705,7 +707,7 @@ def test_organization_updates_cannot_bypass_lifecycle_or_invitation_acceptance(
     assert updated.status_code == 200
     assert updated.get_json()["organization"]["status"] == "active"
     assert updated.get_json()["organization"]["settings"]["contact_email"] == "finance@example.com"
-    assert updated.get_json()["organization"]["settings"]["activation"] == {"status": "DRAFT"}
+    assert updated.get_json()["organization"]["settings"]["activation"]["status"] == "ACTIVE"
 
     add_member_bypass = client.post(
         "/api/v1/organizations/org-a/members",

@@ -42,14 +42,12 @@ def main() -> int:
     api_url = os.getenv("PESAGUARD_API_URL", "https://api.pesaguard.co.ke").rstrip("/")
     parsed_api = urlsplit(api_url)
     if (parsed_api.scheme != "https" or not parsed_api.hostname
-            or parsed_api.hostname not in {
-                "api.pesaguard.co.ke", "pesaguard-staging-api.onrender.com",
-            }
+            or parsed_api.hostname != "api.pesaguard.co.ke"
             or parsed_api.username or parsed_api.password or parsed_api.query
             or parsed_api.fragment or parsed_api.path):
         parser.error("PESAGUARD_API_URL must be an HTTPS PesaGuard API origin.")
     token = os.getenv("PESAGUARD_STATUS_HEARTBEAT_TOKEN", "")
-    instance_id = os.getenv("RENDER_INSTANCE_ID") or socket.gethostname()
+    instance_id = os.getenv("PESAGUARD_WORKER_INSTANCE_ID") or socket.gethostname()
     environment = os.getenv("PESAGUARD_ENVIRONMENT", "production")
     stop = threading.Event()
     child: subprocess.Popen | None = None

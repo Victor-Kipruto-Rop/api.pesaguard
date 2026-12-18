@@ -20,7 +20,7 @@ def test_approved_businesses_include_active_and_provisioning_but_exclude_rejecte
             session.add(OnboardingSubmission(id=f"submission-{index}", tenant_id=f"tenant-{index}", organization_id=f"org-{index}",
                 requested_by_user_id="owner", application_reference=f"PG-{index}", onboarding_method="SELF_SERVICE",
                 application_status=status, idempotency_key=f"request-{index}", activation_workflow_id=f"workflow-{index}", current_step="review", status="submitted",
-                created_at=datetime.now(UTC), updated_at=datetime.now(UTC)))
+                created_at=datetime.now(UTC), updated_at=datetime.now(UTC), submitted_at=datetime.now(UTC)))
         session.commit()
     app = Flask(__name__)
     try:

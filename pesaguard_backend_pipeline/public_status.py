@@ -103,7 +103,6 @@ def _site_services() -> list[dict[str, str]]:
             (parsed.scheme == "https" and parsed.hostname and (
                 parsed.hostname == "pesaguard.co.ke"
                 or parsed.hostname.endswith(".pesaguard.co.ke")
-                or parsed.hostname.endswith(".onrender.com")
             ))
             or local_probe
         ) and not parsed.username and not parsed.password and not parsed.query and not parsed.fragment:

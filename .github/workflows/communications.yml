@@ -9,7 +9,6 @@ on:
       - 'pesaguard_backend_pipeline/communications/**'
       - 'docs/integrations/communications/RESEND_EMAIL_NOTIFICATIONS.md'
       - 'pesaguard_backend_pipeline/public_status.py'
-      - 'render.yaml'
       - '.env.example'
       - '.env.staging.example'
       - 'pesaguard_backend_pipeline/tests/test_resend_provider.py'

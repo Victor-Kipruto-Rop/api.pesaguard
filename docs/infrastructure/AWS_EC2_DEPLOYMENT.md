@@ -1,6 +1,6 @@
 # AWS EC2 Deployment
 
-This is an optional AWS EC2 deployment recipe, not evidence that the current production service runs on EC2. The repository's release workflow currently uses a configured Render deployment hook; use this guide only if EC2 is the explicitly chosen deployment target. Confirm which DNS provider is authoritative before editing records. If the domain's nameservers point to Cloudflare, manage its records in Cloudflare. The public request path for this EC2 option is:
+This is an optional AWS EC2 deployment recipe, not evidence that the current production service runs on EC2. Use this guide only if EC2 is the explicitly chosen deployment target. Confirm which DNS provider is authoritative before editing records. If the domain's nameservers point to Cloudflare, manage its records in Cloudflare. The public request path for this EC2 option is:
 
 `api.pesaguard.co.ke` -> Elastic IP -> host Nginx/TLS -> Docker Nginx -> backend services
 

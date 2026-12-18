@@ -36,8 +36,9 @@ from pesaguard_backend_pipeline.onboarding_roles import (
 from pesaguard_backend_pipeline.models import (
     AuditEvent,
     AssistedOnboardingCase,
-    AssistedOnboardingContactActivity,
+    AssistedOnboardingRequest,
     AssistedOnboardingRequestEvent,
+    AssistedOnboardingContactActivity,
     AssistedOnboardingFollowUpTask,
     AssistedOnboardingSession,
     OnboardingAppeal,
@@ -1260,6 +1261,30 @@ def _activate_workspace(session, submission: OnboardingSubmission, actor_user_id
     submission.application_status = "ACTIVE"
     submission.provisioning_status = "ACTIVE"
     submission.updated_at = now
+    if (submission.metadata_json or {}).get("direct_access") is True:
+        source_request = session.query(AssistedOnboardingRequest).filter_by(
+            id=(submission.metadata_json or {}).get("source_access_request_id"),
+            status="APPROVED",
+        ).with_for_update().one_or_none()
+        if source_request is not None:
+            source_request.status = "FULFILLED"
+            source_request.customer_visible_update = "Your workspace is active. Sign in to continue."
+            source_request.updated_at = now
+            event_key = f"approved-access-activated:{submission.id}"
+            if session.query(AssistedOnboardingRequestEvent.id).filter_by(
+                request_id=source_request.id, idempotency_key=event_key,
+            ).first() is None:
+                session.add(AssistedOnboardingRequestEvent(
+                    id=f"assisted_request_event_{uuid.uuid4().hex[:24]}",
+                    request_id=source_request.id,
+                    event_type="request_fulfilled",
+                    from_status="APPROVED",
+                    to_status="FULFILLED",
+                    actor_user_id=actor_user_id,
+                    details={"organization_id": organization.id, "submission_id": submission.id},
+                    idempotency_key=event_key,
+                    created_at=now,
+                ))
     job.status = "completed"
     job.completed_at = now
     job.updated_at = now

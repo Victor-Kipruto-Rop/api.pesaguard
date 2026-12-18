@@ -44,8 +44,14 @@ def iam_token(monkeypatch):
             UserAccount.id.in_(["iam_admin", "iam_other", "iam_limited", "iam_resource_reader"])
         ).delete(synchronize_session=False)
         for organization in (
-            Organization(id="org-iam-tenant", tenant_id="iam-tenant", name="IAM Tenant", slug="iam-tenant", status="active"),
-            Organization(id="org-other-tenant", tenant_id="other-tenant", name="Other Tenant", slug="other-tenant", status="active"),
+            Organization(
+                id="org-iam-tenant", tenant_id="iam-tenant", name="IAM Tenant", slug="iam-tenant", status="active",
+                settings={"activation": {"status": "ACTIVE", "activated_by_user_id": "test-platform-admin"}},
+            ),
+            Organization(
+                id="org-other-tenant", tenant_id="other-tenant", name="Other Tenant", slug="other-tenant", status="active",
+                settings={"activation": {"status": "ACTIVE", "activated_by_user_id": "test-platform-admin"}},
+            ),
         ):
             session.merge(organization)
         for account in (

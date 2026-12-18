@@ -5,6 +5,9 @@ from __future__ import annotations
 import hashlib
 import secrets
 
+from flask import current_app, has_app_context
+from pesaguard.core.config.environment import runtime_environment
+
 from sqlalchemy import text
 
 _TENANT_ID_ALLOCATION_LOCK_KEY = int.from_bytes(
@@ -13,6 +16,16 @@ _TENANT_ID_ALLOCATION_LOCK_KEY = int.from_bytes(
     signed=True,
 )
 _TENANT_ID_ALLOCATION_ATTEMPTS = 32
+
+
+def allow_legacy_registration_in_test_context() -> bool:
+    """Keep old lifecycle fixtures usable without reopening deployed registration."""
+    environment = runtime_environment()
+    return environment == "test" or (
+        environment == "development"
+        and has_app_context()
+        and current_app.config.get("TESTING") is True
+    )
 
 
 def lock_registration_email(session, normalized_email: str) -> None:

@@ -11,11 +11,11 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from pesaguard.modules.onboarding import workflow_routes as routes
 
-email_catalog = import_module("communications.email_catalog")
-
-
 @pytest.fixture
 def withdrawal(monkeypatch):
+    # Other suites reload this module; the package attribute can retain the old
+    # object while the route imports the current module from sys.modules.
+    email_catalog = import_module("communications.email_catalog")
     app = Flask(__name__)
     app.config["TESTING"] = True
     # Exercise the real blueprint route with a trusted synthetic principal. The
@@ -73,6 +73,7 @@ def withdrawal(monkeypatch):
         original=original,
         replacement=replacement,
         owner=owner,
+        email_catalog=email_catalog,
     )
 
 
@@ -93,8 +94,8 @@ def test_completed_withdrawal_replay_returns_the_same_reference(withdrawal):
         "new_application_reference": "PG-RESTART",
     }
     routes._create_onboarding_restart_draft.assert_not_called()
-    email_catalog.queue_catalog_email_for_account.assert_not_called()
-    email_catalog.queue_catalog_email_for_platform_admins.assert_not_called()
+    withdrawal.email_catalog.queue_catalog_email_for_account.assert_not_called()
+    withdrawal.email_catalog.queue_catalog_email_for_platform_admins.assert_not_called()
     withdrawal.session.commit.assert_not_called()
 
 
@@ -106,8 +107,8 @@ def test_withdrawal_does_not_depend_on_admin_email_recipients(withdrawal, caplog
     assert withdrawal.original.application_status == "WITHDRAWN"
     withdrawal.session.commit.assert_called_once_with()
     withdrawal.session.rollback.assert_not_called()
-    email_catalog.queue_catalog_email_for_account.assert_called_once()
-    _, kwargs = email_catalog.queue_catalog_email_for_account.call_args
+    withdrawal.email_catalog.queue_catalog_email_for_account.assert_called_once()
+    _, kwargs = withdrawal.email_catalog.queue_catalog_email_for_account.call_args
     assert kwargs["account"] is withdrawal.owner
     assert kwargs["key"] == "organization_application_withdrawn"
     assert kwargs["action_url"] == "https://app.example.test/onboarding"
@@ -117,7 +118,7 @@ def test_withdrawal_does_not_depend_on_admin_email_recipients(withdrawal, caplog
 
 
 def test_withdrawal_succeeds_if_owner_receipt_is_suppressed(withdrawal, caplog):
-    email_catalog.queue_catalog_email_for_account.return_value = None
+    withdrawal.email_catalog.queue_catalog_email_for_account.return_value = None
 
     response = withdrawal.post()
 
@@ -125,14 +126,14 @@ def test_withdrawal_succeeds_if_owner_receipt_is_suppressed(withdrawal, caplog):
     assert response.json["status"] == "WITHDRAWN"
     withdrawal.session.commit.assert_called_once_with()
     withdrawal.session.rollback.assert_not_called()
-    email_catalog.queue_catalog_email_for_platform_admins.assert_called_once()
+    withdrawal.email_catalog.queue_catalog_email_for_platform_admins.assert_called_once()
     assert "receipt was not queued" in caplog.text
 
 
 @pytest.mark.parametrize("failing_notice", ["applicant", "admin"])
 def test_withdrawal_survives_an_outbox_error(withdrawal, failing_notice, caplog):
-    applicant = email_catalog.queue_catalog_email_for_account
-    admin = email_catalog.queue_catalog_email_for_platform_admins
+    applicant = withdrawal.email_catalog.queue_catalog_email_for_account
+    admin = withdrawal.email_catalog.queue_catalog_email_for_platform_admins
     (applicant if failing_notice == "applicant" else admin).side_effect = SQLAlchemyError("outbox failed")
 
     response = withdrawal.post()
@@ -160,8 +161,8 @@ def test_withdrawal_fails_when_core_persistence_cannot_flush(withdrawal):
     assert response.json == {"error": "application_withdrawal_unavailable"}
     withdrawal.session.commit.assert_not_called()
     withdrawal.session.rollback.assert_called_once_with()
-    email_catalog.queue_catalog_email_for_account.assert_not_called()
-    email_catalog.queue_catalog_email_for_platform_admins.assert_not_called()
+    withdrawal.email_catalog.queue_catalog_email_for_account.assert_not_called()
+    withdrawal.email_catalog.queue_catalog_email_for_platform_admins.assert_not_called()
 
 
 def test_withdrawal_keeps_core_and_admin_writes_when_receipt_savepoint_fails(withdrawal):
@@ -186,12 +187,12 @@ def test_withdrawal_keeps_core_and_admin_writes_when_receipt_savepoint_fails(wit
             db.execute(write, {"kind": "applicant_notice"})
 
         routes._create_onboarding_restart_draft.side_effect = create_restart
-        email_catalog.queue_catalog_email_for_account.side_effect = queue_receipt
+        withdrawal.email_catalog.queue_catalog_email_for_account.side_effect = queue_receipt
         def queue_admin(*args, **kwargs):
             db.execute(write, {"kind": "admin_notice"})
             return 1
 
-        email_catalog.queue_catalog_email_for_platform_admins.side_effect = queue_admin
+        withdrawal.email_catalog.queue_catalog_email_for_platform_admins.side_effect = queue_admin
 
         response = withdrawal.post()
 
